@@ -4,12 +4,12 @@ use crate::web::{self, PanelConfig, StaffSession};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{Path, Query, State, rejection::QueryRejection},
+    extract::{FromRequest, Path, Query, Request, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use oteryn_web::session::BrowserSession;
+use oteryn_web::session::{BrowserSession, SessionMutationDeadline, with_post_deadline};
 use std::sync::Arc;
 
 struct Panel<A, B> {
@@ -28,6 +28,8 @@ impl<A, B: Backend> Panel<A, B> {
         &[]
     }
 }
+pub(crate) const REPORTS_PATH: &str = "/admin/moderation/reports";
+pub(crate) const REPORTS_FLAG: &str = "OTERYN_REPORTS_ENABLED";
 const MAX_PAGE: u32 = 10000;
 const APPEALS_PATH: &str = "/admin/moderation/enforcement/appeals";
 const CHARACTER_ENFORCEMENT_FLAG: &str = "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED";
@@ -115,7 +117,7 @@ pub fn configured_router_from<B: Backend>(
             backend: backend.clone(),
             game_enforcement: lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true"),
         });
-        routes = routes.merge(web::configured_guard_from(
+        routes = routes.merge(web::configured_guard_any_from(
             area_routes(area, state, character_enabled),
             pool.clone(),
             area.permissions(),
@@ -141,7 +143,7 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
             // The injected issuer supplies the configured profiles for this constructor.
             game_enforcement: true,
         });
-        routes = routes.merge(web::guarded(
+        routes = routes.merge(web::guarded_any(
             area_routes(area, state, false),
             pool.clone(),
             config.clone(),
@@ -159,6 +161,14 @@ fn base(area: Area) -> &'static str {
         Area::Enforcement => "/admin/moderation/enforcement",
     }
 }
+
+/// Apply outside shared chrome to cover enforcement submissions from their first session read.
+pub fn with_browser_deadline(app: Router) -> Router {
+    with_post_deadline(app, |path| {
+        path.strip_suffix("/{id}") == Some(base(Area::Enforcement))
+    })
+}
+
 fn area_routes<A: AccountStateReader + 'static, B: Backend>(
     area: Area,
     state: Arc<Panel<A, B>>,
@@ -217,17 +227,34 @@ fn status(error: Error, lang: &str) -> Response {
         Error::Denied => StatusCode::FORBIDDEN,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
-        Error::Conflict => StatusCode::CONFLICT,
+        Error::Conflict | Error::StaleTicketVersion | Error::TicketStateConflict => {
+            StatusCode::CONFLICT
+        }
     };
     let key = match error {
         Error::Unavailable => "error-unavailable",
         Error::Denied => "error-denied",
         Error::NotFound => "error-not-found",
         Error::Invalid => "error-invalid",
-        Error::Conflict => "error-conflict",
+        Error::Conflict | Error::StaleTicketVersion | Error::TicketStateConflict => {
+            "error-conflict"
+        }
     };
     (code, text(lang, key)).into_response()
 }
+fn invalid_mutation(headers: &HeaderMap) -> Response {
+    let language = if language(headers) == "en" {
+        oteryn_web::Language::En
+    } else {
+        oteryn_web::Language::Pl
+    };
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        language.text("error-422-description"),
+    )
+        .into_response()
+}
+
 fn language(headers: &HeaderMap) -> &'static str {
     if headers
         .get("accept-language")
@@ -465,10 +492,11 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
     Query(paging): Query<Paging>,
     headers: HeaderMap,
 ) -> Response {
+    let lang = language(&headers);
     const PAGE_SIZE: usize = 30;
     let page = paging.page.unwrap_or(1);
     if !(1..=MAX_PAGE).contains(&page) {
-        return status(Error::Invalid);
+        return status(Error::Invalid, lang);
     }
     let rows = sqlx::query_as::<_, QueueAppeal>(
         "SELECT a.sanction_id AS id, s.public_reason AS title, a.status
@@ -483,9 +511,8 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
     .fetch_all(&s.pool)
     .await;
     let Ok(rows) = rows else {
-        return status(Error::Unavailable);
+        return status(Error::Unavailable, lang);
     };
-    let lang = language(&headers);
     let page = AppealsPage {
         lang,
         path: APPEALS_PATH,
@@ -495,7 +522,7 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
     };
     match page.render() {
         Ok(body) => shell(lang, body),
-        Err(_) => status(Error::Unavailable),
+        Err(_) => status(Error::Unavailable, lang),
     }
 }
 
@@ -533,7 +560,7 @@ async fn show<A: AccountStateReader, B: Backend>(
             .as_ref()
             .is_some_and(|details| !uuid_v7(details.character_id) || record.enforcement.is_none())
     {
-        return status(Error::Unavailable);
+        return status(Error::Unavailable, lang);
     }
     if record.forum_post.is_some()
         && s.auth
@@ -556,6 +583,7 @@ async fn show<A: AccountStateReader, B: Backend>(
     render_record(
         area,
         record,
+        Details::default(),
         session,
         headers,
         RecordView {
@@ -589,6 +617,7 @@ async fn create_page<A: AccountStateReader, B: Backend>(
     render_record(
         Area::Enforcement,
         record,
+        Details::default(),
         session,
         headers,
         RecordView {
@@ -625,11 +654,11 @@ async fn render_record(
         character_enabled,
         character,
     } = view;
+    let lang = language(&headers);
     let csrf = match session.csrf_token().await {
         Ok(v) => v,
         Err(_) => return status(Error::Unavailable, lang),
     };
-    let lang = language(&headers);
     let mut body = format!("<h2>{}</h2>", escape(&record.title));
     body.push_str(&format!(
         "<nav class=\"op-row\" aria-label=\"{}\"><a href=\"/admin\">{}</a><a href=\"{}\">{}</a></nav>",
@@ -827,6 +856,11 @@ async fn render_record(
             } else if choices.is_empty() {
                 body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\">{}</textarea></label></p>",text(lang,field),escape(&value)));
             } else {
+                let required = if *field == "appeal_status" {
+                    " required"
+                } else {
+                    ""
+                };
                 body.push_str(&format!(
                     "<p><label>{}<select class=\"op-input\" name=\"{field}\">",
                     text(
@@ -838,6 +872,12 @@ async fn render_record(
                         }
                     )
                 ));
+                if *field == "appeal_status" {
+                    body.push_str(&format!(
+                        "<option value=\"\" selected disabled>{}</option>",
+                        text(lang, "choose_decision")
+                    ));
+                }
                 for choice in choices {
                     if *field == "profile" && !create && *choice != value {
                         continue;
@@ -856,7 +896,7 @@ async fn render_record(
         }
         body.push_str(&format!(
             "<button class=\"op-button\" type=\"submit\">{}</button></form>",
-            text(lang, action)
+            text(lang, if create { "create" } else { action })
         ));
     }
     if !game_profiles.is_empty() {
@@ -869,7 +909,7 @@ async fn render_record(
             csrf: &csrf,
         };
         let Ok(form) = form.render() else {
-            return status(Error::Unavailable);
+            return status(Error::Unavailable, lang);
         };
         body.push_str(&form);
     }
@@ -969,12 +1009,19 @@ async fn change<A: AccountStateReader, B: Backend>(
         area,
         character_enabled,
     }): Extension<AreaConfig>,
-    Path(id): Path<Uuid>,
-    Form(input): Form<Input>,
+    id: Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
+    deadline: Option<Extension<SessionMutationDeadline>>,
+    request: Request,
 ) -> Response {
     let lang = language(&headers);
     let Ok(Path(id)) = id else {
         return (StatusCode::BAD_REQUEST, text(lang, "error-invalid")).into_response();
+    };
+    let deadline = deadline.as_deref();
+    let input = match web::read_request(deadline, Form::<Input>::from_request(request, &())).await {
+        Ok(input) => input,
+        Err(status) => return status.into_response(),
     };
     let input = match input {
         Ok(Form(input)) => input,
@@ -984,29 +1031,33 @@ async fn change<A: AccountStateReader, B: Backend>(
         return status(Error::Invalid, lang);
     }
     if !character_enabled && matches!(input.command, Command::CharacterSanction { .. }) {
-        return status(Error::NotFound);
+        return status(Error::NotFound, lang);
     }
+    let reason = match input.reason() {
+        Ok(reason) => reason,
+        Err(error) => return status(error, lang),
+    };
     let destination = if let Command::IssueGameSanction(sanction) = &input.command {
         if !s.game_profiles().contains(&sanction.profile) {
-            return status(Error::NotFound);
+            return status(Error::NotFound, lang);
         }
         base(area).to_owned()
     } else {
         format!("{}/{id}", base(area))
     };
-    match execute(
+    match execute_with_deadline(
         &s.pool,
         &s.auth,
         &s.backend,
         context,
         (id, input.lock_version),
         &input.command,
-        Some(reason),
+        (deadline, Some(reason)),
     )
     .await
     {
         Ok(()) => Redirect::to(&destination).into_response(),
-        Err(e) => status(e),
+        Err(e) => status(e, lang),
     }
 }
 
@@ -1083,8 +1134,44 @@ mod tests {
         assert!(!html.contains("<script>"));
         assert!(html.contains("&#60;script&#62;&#34;&#38;"));
     }
+
+    #[tokio::test]
+    async fn invalid_submissions_use_the_panel_language() {
+        for (lang, message) in [
+            (
+                "en",
+                "Some information could not be accepted. Check your input and try again.",
+            ),
+            (
+                "pl",
+                "Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("accept-language", lang.parse().unwrap());
+            let response = invalid_mutation(&headers);
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = axum::body::to_bytes(response.into_body(), 256)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), message.as_bytes());
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "support_pagination_tests.rs"]
 mod pagination_tests;
+
+fn shell(lang: &str, body: String) -> Response {
+    axum::response::Html(format!("<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><title>{}</title><body class=\"op-theme\"><main class=\"op-stack\"><h1>{}</h1>{body}</main></body></html>",text(lang,"title"),text(lang,"title"))).into_response()
+}
+
+fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}

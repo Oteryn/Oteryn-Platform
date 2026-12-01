@@ -179,7 +179,7 @@ pub(crate) fn language(headers: &HeaderMap) -> &'static str {
 }
 fn locale(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<&'static str, Error> {
     match uri.path().split('/').nth(1) {
-        Some("wiki") => Ok(language(headers)),
+        Some("wiki") => Ok(oteryn_ui::preferred_language(headers)),
         Some("pl") => Ok("pl"),
         Some("en") => Ok("en"),
         _ => Err(Error::NotFound),

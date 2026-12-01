@@ -4,7 +4,7 @@ use axum::{
     Extension, Form, Router,
     body::{Body, Bytes, to_bytes},
     extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::FormRejection},
-    http::{Method, StatusCode, header},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::Next,
     response::{Html, IntoResponse, Response},
     routing::get,
@@ -25,6 +25,9 @@ use uuid::Uuid;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 const UPLOAD_BODY_LIMIT: usize = MAX_BYTES + 16384;
 const UPLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_DECODE_BYTES: usize = 160_000_000;
+const JPEG_MAX_COMPONENTS: u8 = 4;
+const THUMBNAIL_EDGE: u32 = 320;
 const REFERENCE_PREVIEW: i64 = 5;
 static DECODERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 fn unavailable(_: impl std::fmt::Display) -> StatusCode {
@@ -42,20 +45,7 @@ pub struct ProcessedImage {
     pub width: u32,
     pub height: u32,
 }
-fn file_format(name: &str) -> Result<(ImageFormat, &'static str), StatusCode> {
-    let extension = name
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match extension.as_str() {
-        "jpg" | "jpeg" => Ok((ImageFormat::Jpeg, "image/jpeg")),
-        "png" => Ok((ImageFormat::Png, "image/png")),
-        "webp" => Ok((ImageFormat::WebP, "image/webp")),
-        _ => Err(StatusCode::UNPROCESSABLE_ENTITY),
-    }
-}
-
+/// Decode only verified containers with bounded dimensions and allocation.
 /// Decode only verified containers with bounded dimensions and allocation.
 pub fn process(name: &str, bytes: &[u8]) -> Result<ProcessedImage, StatusCode> {
     let (format, mime) = file_format(name)?;
@@ -423,13 +413,7 @@ fn configured_router_from(
         .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT))
         .layer(axum::middleware::from_fn(headers)),
         lookup,
-    )?;
-    let routes = staff
-        .wrap(admin_router(pool))
-        .layer(axum::middleware::from_fn_with_state(staff, multipart_csrf))
-        .layer(DefaultBodyLimit::max(MAX_BYTES + 16384))
-        .layer(axum::middleware::from_fn(headers));
-    oteryn_admin::web::configured_host_boundary_from(routes, lookup)
+    )
 }
 
 async fn read_upload_body(body: Body, read_error: StatusCode) -> Result<Bytes, StatusCode> {
@@ -456,7 +440,6 @@ async fn multipart_csrf(mut request: Request, next: Next) -> Result<Response, St
         && request.uri().path() == "/admin/media"
         && !request.headers().contains_key("x-csrf-token")
     {
-        let started = Instant::now();
         let content_type = request
             .headers()
             .get(header::CONTENT_TYPE)
@@ -518,7 +501,6 @@ struct MediaPage {
     next: u64,
     previous: Option<u32>,
     more: bool,
-    next_label: String,
     lang: &'static str,
     query: String,
     messages: FluentBundle<FluentResource>,
@@ -574,7 +556,6 @@ async fn index(
     Extension(context): Extension<CheckContext>,
     Extension(auth): Extension<MutationAuthorization>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
-    language: Option<Extension<Language>>,
     Query(options): Query<Options>,
 ) -> Result<Html<String>, StatusCode> {
     use askama::Template;
@@ -700,14 +681,12 @@ async fn upload(
     State(pool): State<PgPool>,
     Extension(context): Extension<CheckContext>,
     Extension(auth): Extension<MutationAuthorization>,
-    Query(options): Query<Options>,
     headers: HeaderMap,
-    CheckedMultipart(mut multipart): CheckedMultipart,
+    mut multipart: Multipart,
 ) -> Result<Response, StatusCode> {
-    let bad = StatusCode::UNPROCESSABLE_ENTITY;
     let mut upload_key = None;
-    for value in headers.get_all("idempotency-key") {
-        set_upload_key(&mut upload_key, value.to_str().map_err(invalid)?)?;
+    for key in headers.get_all("idempotency-key") {
+        set_upload_key(&mut upload_key, key.to_str().map_err(invalid)?)?;
     }
     let mut image = None;
     let mut alt = None;
@@ -722,10 +701,13 @@ async fn upload(
                 let mime = field.content_type().map(str::to_owned);
                 validate_upload_metadata(&name, mime.as_deref())?;
                 let bytes = field.bytes().await.map_err(invalid)?;
-                image = Some((name, declared_type, bytes));
+                image = Some((name, bytes));
             }
             Some("_csrf") => {
                 let _ = field.text().await.map_err(invalid)?;
+            }
+            Some("upload_key") => {
+                set_upload_key(&mut upload_key, &field.text().await.map_err(invalid)?)?;
             }
             Some("lang") if lang.is_none() => {
                 let value = field.text().await.map_err(invalid)?;
@@ -742,6 +724,14 @@ async fn upload(
     }
     let alt = validated_alt(alt.as_deref().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?)?;
     let (name, bytes) = image.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    let fingerprint = upload_key.map(|key| {
+        let mut hash = Sha256::new();
+        for value in [name.as_bytes(), alt.as_bytes(), bytes.as_ref()] {
+            hash.update((value.len() as u64).to_be_bytes());
+            hash.update(value);
+        }
+        (key, hash.finalize())
+    });
     let processed = process_upload(name.clone(), bytes.to_vec()).await?;
     // Persist only after processing, with fresh transactional authorization.
     let mut tx = pool.begin().await.map_err(unavailable)?;
@@ -787,9 +777,8 @@ async fn upload(
             return Err(StatusCode::CONFLICT);
         }
         tx.commit().await.map_err(unavailable)?;
-        return Ok(media_redirect(&options));
+        return Ok(library_redirect(lang.as_deref(), None));
     }
-    let processed = processed.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let recent: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE actor=$1 AND action='editorial_media.uploaded' AND created_at > now()-interval '1 minute'").bind(context.account).fetch_one(&mut *tx).await.map_err(unavailable)?;
     if recent >= 10 {
         return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -799,6 +788,11 @@ async fn upload(
         .bind(id).bind(alt).bind(processed.mime).bind(processed.width as i32).bind(processed.height as i32)
         .bind(&processed.content).bind(Sha256::digest(&processed.content).to_vec()).bind(&processed.thumbnail)
         .bind(processed.thumbnail.as_ref().map(|b| Sha256::digest(b).to_vec())).bind(name).execute(&mut *tx).await.map_err(unavailable)?;
+    if let Some((key, fingerprint)) = fingerprint {
+        sqlx::query("INSERT INTO editorial_media_upload_receipts(account_id, upload_key, fingerprint) VALUES($1,$2,$3)")
+            .bind(context.account).bind(key).bind(fingerprint.as_slice())
+            .execute(&mut *tx).await.map_err(unavailable)?;
+    }
     record(&mut tx, context, id, "editorial_media.uploaded").await?;
     crate::revalidate(
         &auth,
@@ -1170,41 +1164,7 @@ async fn replace_in_news(
 mod media_tests;
 
 async fn headers(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let native_form = request.method() == axum::http::Method::POST
-        && request.uri().path() == "/admin/media"
-        && !request.headers().contains_key("x-csrf-token")
-        && request
-            .headers()
-            .get(header::ACCEPT)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|accept| accept.contains("text/html"));
-    let language = native_form.then(|| {
-        request
-            .extensions()
-            .get::<Language>()
-            .copied()
-            .unwrap_or_else(|| {
-                Query::<Options>::try_from_uri(request.uri())
-                    .unwrap_or(Query(Options::default()))
-                    .language()
-            })
-    });
     let mut response = next.run(request).await;
-    if let Some(language) = language
-        && let Some(body) = upload_error_page(response.status(), language)
-    {
-        let (mut parts, _) = response.into_parts();
-        parts.headers.remove(header::CONTENT_LENGTH);
-        parts.headers.insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("text/html; charset=utf-8"),
-        );
-        parts.headers.insert(
-            header::CONTENT_LANGUAGE,
-            header::HeaderValue::from_static(language.code()),
-        );
-        response = Response::from_parts(parts, axum::body::Body::from(body));
-    }
     for (name, value) in [
         ("cache-control", "private, no-store"),
         ("x-content-type-options", "nosniff"),
@@ -1224,4 +1184,42 @@ async fn headers(request: axum::extract::Request, next: axum::middleware::Next) 
             .insert(name, axum::http::HeaderValue::from_static(value));
     }
     response
+}
+
+fn set_upload_key(key: &mut Option<Uuid>, value: &str) -> Result<(), StatusCode> {
+    let parsed = Uuid::parse_str(value).map_err(invalid)?;
+    if parsed.is_nil() || key.is_some() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    *key = Some(parsed);
+    Ok(())
+}
+
+async fn upload_receipt<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    actor: Uuid,
+    key: Uuid,
+) -> Result<Option<Vec<u8>>, StatusCode> {
+    sqlx::query_scalar(
+        "SELECT fingerprint FROM editorial_media_upload_receipts WHERE account_id=$1 AND upload_key=$2",
+    )
+    .bind(actor)
+    .bind(key)
+    .fetch_optional(executor)
+    .await
+    .map_err(unavailable)
+}
+
+fn file_format(name: &str) -> Result<(ImageFormat, &'static str), StatusCode> {
+    let extension = name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "jpg" | "jpeg" => Ok((ImageFormat::Jpeg, "image/jpeg")),
+        "png" => Ok((ImageFormat::Png, "image/png")),
+        "webp" => Ok((ImageFormat::WebP, "image/webp")),
+        _ => Err(StatusCode::UNPROCESSABLE_ENTITY),
+    }
 }

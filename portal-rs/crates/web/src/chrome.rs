@@ -1,11 +1,11 @@
 //! Read the existing browser session for presentation without adding a CSRF gate.
-use crate::{Language, session::SessionLayer};
+use crate::session::SessionLayer;
 use axum::{
     body::Body,
-    extract::{Query, Request, State},
+    extract::{Request, State},
     http::header,
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use oteryn_ui::Registry;
 
@@ -31,11 +31,6 @@ impl std::fmt::Debug for StaffDashboard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StaffDashboard").finish_non_exhaustive()
     }
-}
-
-#[derive(serde::Deserialize)]
-struct LocaleQuery {
-    lang: Option<String>,
 }
 
 /// CSP for portal HTML that only loads same-origin scripts and styles.
@@ -99,13 +94,25 @@ pub async fn with_chrome(
         .or_else(|| crate::surface::path_language(request.uri().path()))
         .unwrap_or_else(|| crate::surface::negotiate(request.headers()))
         .code();
-    let account = crate::session::chrome_account(&shell.sessions, &mut request).await;
+    let (account, account_id) = if let Some(deadline) = request
+        .extensions()
+        .get::<crate::BoundedBrowserRead>()
+        .copied()
+    {
+        match crate::session::bounded_chrome_account(&shell.sessions, &mut request, deadline).await
+        {
+            Ok(account) => account,
+            Err(_) => return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else {
+        crate::session::chrome_account(&shell.sessions, &mut request).await
+    };
     let path = request.uri().path().to_owned();
     let local = path
         .strip_prefix("/pl/")
         .or_else(|| path.strip_prefix("/en/"))
         .unwrap_or(path.trim_start_matches('/'));
-    if request.method() == axum::http::Method::GET
+    if matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD)
         && matches!(account, oteryn_ui::Account::Anonymous)
         // The passkey page doubles as the anonymous passkey sign-in ceremony.
         && local != "account/passkeys"
@@ -116,10 +123,18 @@ pub async fn with_chrome(
             || local.starts_with("support/reports")
             || matches!(local, "pass" | "atlas/places"))
     {
-        use axum::response::IntoResponse;
+        if crate::session::cookie_id(request.headers()).is_err() {
+            return axum::http::StatusCode::BAD_REQUEST.into_response();
+        }
         return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
     }
     let mut chrome = shell.registry.chrome(lang, &path, account);
+    if let Some(account_id) = account_id
+        && let Some(dashboard) = request.extensions().get::<StaffDashboard>()
+        && (dashboard.allows)(account_id).await
+    {
+        chrome.staff_dashboard = Some(dashboard.url.clone());
+    }
     customize(&mut chrome);
     request.extensions_mut().insert(chrome.clone());
     let browser = accepts_html(&request);
@@ -130,17 +145,35 @@ pub async fn with_chrome(
     {
         return response;
     }
-    if browser && (response.status().is_client_error() || response.status().is_server_error()) {
+    let ticket_conflict = response.extensions().get::<TicketConflict>();
+    if (browser || ticket_conflict.is_some())
+        && (response.status().is_client_error() || response.status().is_server_error())
+    {
         let html = response
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/html"));
         if !html {
-            let mut replacement = oteryn_ui::error(&chrome, response.status());
+            let status = response.status();
+            let mut replacement = match (status, ticket_conflict) {
+                (
+                    axum::http::StatusCode::CONFLICT,
+                    Some(TicketConflict::StaleVersion { recovery_path }),
+                ) => oteryn_ui::stale_form(&chrome, recovery_path),
+                (axum::http::StatusCode::CONFLICT, Some(TicketConflict::State)) => {
+                    oteryn_ui::error_with_message(
+                        &chrome,
+                        status,
+                        &chrome.text("error-409-ticket-state-description"),
+                    )
+                }
+                _ => oteryn_ui::error(&chrome, status),
+            };
             for name in [
                 header::ALLOW,
                 header::RETRY_AFTER,
+                header::WWW_AUTHENTICATE,
                 header::CONTENT_SECURITY_POLICY,
                 header::STRICT_TRANSPORT_SECURITY,
                 header::X_CONTENT_TYPE_OPTIONS,
@@ -148,9 +181,12 @@ pub async fn with_chrome(
                 header::CONTENT_LANGUAGE,
                 header::VARY,
                 axum::http::HeaderName::from_static("permissions-policy"),
+                axum::http::HeaderName::from_static("x-robots-tag"),
             ] {
-                if let Some(value) = response.headers().get(&name) {
-                    replacement.headers_mut().insert(name, value.clone());
+                for value in response.headers().get_all(&name) {
+                    replacement
+                        .headers_mut()
+                        .append(name.clone(), value.clone());
                 }
             }
             for name in [header::SET_COOKIE, header::CACHE_CONTROL, header::PRAGMA] {
@@ -376,7 +412,15 @@ fn brand_title(head: &str) -> std::borrow::Cow<'_, str> {
 
 // Inspect only actual attributes of the opening body element.
 fn has_shell_classes(tag: &str) -> bool {
-    let mut rest = &tag[5..];
+    attribute(&tag[5..], "class").is_some_and(|value| {
+        ["op-theme", "op-shell"]
+            .iter()
+            .all(|class| value.split_ascii_whitespace().any(|token| token == *class))
+    })
+}
+
+// Inspect opening-tag attributes without matching names embedded in another value.
+fn attribute<'a>(mut rest: &'a str, wanted: &str) -> Option<&'a str> {
     while !rest.trim_start().is_empty() {
         rest = rest.trim_start();
         let end = rest
@@ -397,14 +441,12 @@ fn has_shell_classes(tag: &str) -> bool {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             (&rest[..end], &rest[end..])
         };
-        if name.eq_ignore_ascii_case("class") {
-            return ["op-theme", "op-shell"]
-                .iter()
-                .all(|class| value.split_ascii_whitespace().any(|token| token == *class));
+        if name.eq_ignore_ascii_case(wanted) {
+            return Some(value);
         }
         rest = tail;
     }
-    false
+    None
 }
 
 // Older standalone documents have a main landmark but no skip-link target.
@@ -462,7 +504,7 @@ fn without_attribute(tag: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_landmark, inject, shell_asset_policy};
+    use super::{WRAP_LIMIT, content_landmark, inject, shell_asset_policy, wrap_document};
 
     #[test]
     fn article_shell_phrase_does_not_suppress_composition() -> Result<(), &'static str> {
@@ -533,6 +575,28 @@ mod tests {
         assert!(out.contains("<body class=\"op-theme op-shell page\"><header>H</header><div class=\"op-shell__page\"><main id=\"main\" tabindex=\"-1\">tresc</main></div><footer>F</footer></body></html>"));
         assert!(out.contains("<title>x · Oteryn</title>"));
         assert!(inject(&out, "<header>H</header>", "<footer>F</footer>").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shell_uses_the_document_language_for_a_fixed_locale_alias()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::response::IntoResponse;
+
+        let registry = oteryn_ui::Registry::default();
+        for (document, request) in [("pl", "en"), ("en", "pl")] {
+            let path = "/legacy";
+            let chrome = registry.chrome(request, path, oteryn_ui::Account::Anonymous);
+            let response = axum::response::Html(format!(
+                "<!doctype html><html data-language='ignored' LANG = '{document}'><head><title>Legacy</title></head><body><main>Text</main></body></html>"
+            )).into_response();
+            let html = wrap_document(response, &registry, path, &chrome, |_| {}).await;
+            let bytes = axum::body::to_bytes(html.into_body(), WRAP_LIMIT).await?;
+            let body = std::str::from_utf8(&bytes)?;
+            assert!(body.contains(&format!("LANG = '{document}'")));
+            assert!(body.contains(&oteryn_ui::text(document, "skip")));
+            assert!(!body.contains(&oteryn_ui::text(request, "skip")));
+        }
         Ok(())
     }
 
@@ -855,6 +919,17 @@ mod response_tests {
                     (StatusCode::SERVICE_UNAVAILABLE, headers, "")
                 }),
             )
+            .route(
+                "/{lang}/refused",
+                get(|| async {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        [(header::WWW_AUTHENTICATE, "Bearer")],
+                        "private unauthorized detail",
+                    )
+                })
+                .post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "private database detail") }),
+            )
             .route("/api/refused", get(|| async { StatusCode::FORBIDDEN }))
             .route(
                 "/{lang}/account/privacy",
@@ -949,6 +1024,49 @@ mod response_tests {
             assert!(html.contains("id=\"portal-header\""));
             assert!(html.contains("class=\"foot foot-interior\""));
             assert!(html.contains("/static/thais/interior.css"));
+            for (method, status, title) in [
+                (
+                    axum::http::Method::GET,
+                    StatusCode::UNAUTHORIZED,
+                    if lang == "pl" {
+                        "Wymagane logowanie"
+                    } else {
+                        "Sign-in required"
+                    },
+                ),
+                (
+                    axum::http::Method::POST,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    if lang == "pl" {
+                        "Wystąpił błąd"
+                    } else {
+                        "Something went wrong"
+                    },
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(format!("/{lang}/refused"))
+                            .header(header::ACCEPT, "text/html")
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), status);
+                assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                if status == StatusCode::UNAUTHORIZED {
+                    assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+                }
+                let body = axum::body::to_bytes(response.into_body(), 100000).await?;
+                let body = std::str::from_utf8(&body)?;
+                assert!(body.contains("id=\"portal-header\""));
+                assert!(body.contains(&format!("<h1>{title}</h1>")));
+                assert!(!body.contains("private unauthorized detail"));
+                assert!(!body.contains("private database detail"));
+            }
             let response = app
                 .clone()
                 .oneshot(Request::get(format!("/{lang}/account/privacy")).body(Body::empty())?)
@@ -1014,4 +1132,14 @@ fn has_no_store(value: &header::HeaderValue) -> bool {
             false
         })
         .any(|directive| directive.trim_ascii().eq_ignore_ascii_case(b"no-store"))
+}
+
+/// A ticket mutation's conflict reason from the authorized, locked domain check.
+#[derive(Clone, Debug)]
+pub enum TicketConflict {
+    StaleVersion {
+        /// Server-built same-origin GET path of the current ticket form.
+        recovery_path: String,
+    },
+    State,
 }

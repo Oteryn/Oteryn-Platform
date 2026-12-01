@@ -102,7 +102,8 @@ function formAction(url, method, contentType, body, referer) {
   return null;
 }
 
-const directory = fileURLToPath(new URL('../test-results/ledger/', import.meta.url));
+const directory = process.env.PORTAL_E2E_LEDGER_HITS ??
+  fileURLToPath(new URL('../test-results/ledger/', import.meta.url));
 const testDirectory = fileURLToPath(new URL('../', import.meta.url));
 const sessionCookie = /(?:^|;\s*)__Host-oteryn_session=([^;]+)/;
 const attempts = new WeakMap();
@@ -112,6 +113,7 @@ async function sessionActor(token) {
   if (!database) {
     database = pool();
     database.options.allowExitOnIdle = true;
+    database.options.max = 2;
   }
   const hash = createHash('sha256').update(token).digest();
   const { rows } = await database.query(`

@@ -80,47 +80,8 @@ ACTIONS = {
     "templates/wiki/index.html": [(), ("/wiki", "/{lang}/wiki", "/wiki/search", "/{lang}/wiki/search")],
 }
 
-EXPRESSION_BODY = r"(?:[^{}]|\{(?![{%#])|\}(?!\}))*"
-ASKAMA = re.compile(
-    rf"\{{\{{{EXPRESSION_BODY}\}}\}}|\{{%(?:[^%{{]|\{{(?![{{%#])|%(?!\}}))*%\}}"
-    r"|\{#(?:[^#{]|\{(?![{%#])|#(?!\}))*#\}",
-)
+ASKAMA = re.compile(r"{{(?:(?!{{|}}).)*}}|{%(?:(?!{%|%}).)*%}|{#(?:(?!{#|#}).)*#}", re.S)
 PARAM = re.compile(r"{([^{}]+)}")
-STATEMENT_BODY = r"(?:(?!\{%|%\}).)*"
-BRANCH_BODY = r"(?:(?!\{%).)*"
-CONDITIONAL = re.compile(
-    rf"\{{%\s*if\b{STATEMENT_BODY}%\}}({BRANCH_BODY})"
-    rf"(?:\{{%\s*else\s*%\}}({BRANCH_BODY}))?\{{%\s*endif\s*%\}}"
-)
-CALCULATOR = "templates/wiki/calculators/page.html"
-
-# These Rust renderers build forms at runtime. Their write registrations
-# contribute route evidence, while the mutation inventory retains their markup.
-ROUTE_ONLY_RENDERERS = {
-    "crates/admin/src/bazaar.rs",
-    "crates/admin/src/control/controls_http.rs",
-    "crates/admin/templates/support_record.html",
-    "crates/bazaar/src/game/runtime/browser.rs",
-    "crates/bazaar/src/moderation_web.rs",
-    "crates/characters/src/create_web/page.rs",
-    "crates/community/src/party/party_view.rs",
-    "crates/community/src/referrals/web.rs",
-    "crates/content/src/news.rs",
-    "crates/identity/src/consents_http.rs",
-    "crates/identity/src/credentials_http.rs",
-    "crates/identity/src/email_change_http.rs",
-    "crates/identity/src/export_http.rs",
-    "crates/identity/src/privacy_web.rs",
-    "crates/identity/src/recovery_key_http.rs",
-    "crates/identity/src/sessions_http.rs",
-    "crates/minigames/src/collection_pvp/http.rs",
-    "crates/minigames/src/puzzles/http.rs",
-    "crates/playerdata/src/places/http.rs",
-    "crates/playerdata/src/reports/render.rs",
-    "crates/store/src/web.rs",
-    "crates/support/src/reports/web.rs",
-    "crates/web/src/routes/verify.rs",
-}
 
 
 class Forms(HTMLParser):
@@ -166,16 +127,29 @@ class Forms(HTMLParser):
 
 
 def expand(action):
-    if action in ("/{{ lang }}{{ login_path }}", "/{{ lang }}{{ self.login_path() }}"):
-        # The staff dashboard return target is a query on the same login route.
-        yield "/{lang}/login"
-        return
-    conditional = CONDITIONAL.search(action)
-    if conditional:
-        for value in (conditional[1], conditional[2] or ""):
-            yield from expand(action[:conditional.start()] + value + action[conditional.end():])
-        return
-    yield re.sub(rf"\{{\{{({EXPRESSION_BODY})\}}\}}", lambda m: "{" + m[1].strip().split(".")[-1] + "}", action)
+    opening = alternative = None
+    for token in ASKAMA.finditer(action):
+        if not token[0].startswith("{%"):
+            continue
+        directive = token[0][2:-2].strip()
+        if opening is None:
+            if re.match(r"if\b", directive):
+                opening = token
+        elif directive == "else" and alternative is None:
+            alternative = token
+        elif directive == "endif":
+            positive = action[opening.end():alternative.start() if alternative else token.start()]
+            negative = action[alternative.end():token.start()] if alternative else ""
+            for branch in (positive, negative):
+                yield from expand(action[:opening.start()] + branch + action[token.end():])
+            return
+
+    def parameter(token):
+        if token[0].startswith("{{"):
+            return "{" + token[0][2:-2].strip().split(".")[-1] + "}"
+        return token[0]
+
+    yield ASKAMA.sub(parameter, action)
 
 
 def segments(pattern):

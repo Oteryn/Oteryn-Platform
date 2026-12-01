@@ -421,3 +421,16 @@ pub(crate) async fn page<B: Backend>(
 #[cfg(test)]
 #[path = "audit_tests.rs"]
 mod tests;
+
+pub(crate) struct DiffLabels {
+    pub field: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub field: String,
+    pub before: String,
+    pub after: String,
+}

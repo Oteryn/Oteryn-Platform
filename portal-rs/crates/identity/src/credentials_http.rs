@@ -70,25 +70,31 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
     if !std::env::var("OTERYN_ACCOUNT_CREDENTIALS").is_ok_and(|v| v == "true") {
         return Router::new();
     }
-    // Security messages never use unsubscribe links. Keep the optional service
-    // unconfigured if its signing configuration cannot be constructed.
-    let Ok(unsubscribe) =
+    configured_service(pool).map_or_else(Router::new, router)
+}
+
+fn configured_service(pool: sqlx::PgPool) -> Option<Credentials> {
+    // Security messages never use unsubscribe links.
+    let unsubscribe =
         oteryn_notify::Unsubscribe::new(vec![0; 32], "https://localhost/unsubscribe".into())
-    else {
-        return Router::new();
-    };
-    let service = Credentials {
+            .ok()?;
+    Some(Credentials {
         pool: pool.clone(),
         enabled: true,
         revoker: Arc::new(credentials::TransactionalRevoker),
         notifications: Arc::new(oteryn_notify::Notifications {
             pool: pool.clone(),
-            accounts: Arc::new(AccountState(Accounts { pool: pool.clone() })),
+            accounts: Arc::new(AccountState(Accounts { pool })),
             unsubscribe,
         }),
-    };
-    router(service)
+    })
 }
+
+#[path = "staff_confirmation_http.rs"]
+mod staff_confirmation_http;
+use staff_confirmation_http::StaffConfirmation;
+pub use staff_confirmation_http::routes as staff_confirmation_routes;
+
 /// Supply the real T16/T21 revoker at composition once those modules are integrated.
 pub fn router(service: Credentials) -> Router {
     if !service.enabled {
@@ -107,7 +113,6 @@ pub fn router(service: Credentials) -> Router {
             .trusted_origins
             .push(format!("https://{authority}"));
     }
-    let limiter = RateLimiter::new(service.pool.clone());
     let mut routes = Router::new();
     for prefix in ["", "/pl", "/en"] {
         routes = routes
@@ -133,11 +138,18 @@ pub fn router(service: Credentials) -> Router {
                 ),
             );
     }
-    let routes = routes
-        .route_layer(axum::middleware::from_fn_with_state(
+    rate_limited(
+        routes.route_layer(axum::middleware::from_fn_with_state(
             sessions,
             session::middleware,
-        ))
+        )),
+        service,
+    )
+}
+
+fn rate_limited(routes: Router<Credentials>, service: Credentials) -> Router {
+    let limiter = RateLimiter::new(service.pool.clone());
+    let routes = routes
         .layer(axum::middleware::from_fn_with_state(
             limiter,
             oteryn_web::ratelimit::supply,
@@ -361,8 +373,11 @@ async fn change(
     State(service): State<Credentials>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
-    oteryn_web::ratelimit::ClientSource(peer): oteryn_web::ratelimit::ClientSource,
-    headers: HeaderMap,
+    (oteryn_web::ratelimit::ClientSource(peer), headers): (
+        oteryn_web::ratelimit::ClientSource,
+        HeaderMap,
+    ),
+    method: Method,
     Form(input): Form<Input>,
 ) -> Result<Response, StatusCode> {
     if let Err(response) = check(
@@ -377,7 +392,7 @@ async fn change(
         return Ok(*response);
     }
     let hash = session_hash(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    match service
+    let mut response = match service
         .change(
             &hash,
             PasswordChange {
@@ -404,7 +419,11 @@ async fn change(
             refuse(lang, &session, "password/change").await
         }
         Outcome::Unavailable => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }?;
+    if method == Method::PUT && response.status() == StatusCode::FOUND {
+        *response.status_mut() = StatusCode::SEE_OTHER;
     }
+    Ok(response)
 }
 #[derive(Default, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -422,7 +441,7 @@ struct SudoQuery {
 }
 
 async fn sudo(
-    Query(destination): Query<SudoQuery>,
+    (Query(query), staff): (Query<SudoQuery>, Option<Extension<StaffConfirmation>>),
     Extension(lang): Extension<Language>,
     State(service): State<Credentials>,
     (Extension(session), Extension(limiter)): (Extension<BrowserSession>, Extension<RateLimiter>),

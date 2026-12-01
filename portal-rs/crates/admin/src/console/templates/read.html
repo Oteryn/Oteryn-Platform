@@ -19,4 +19,4 @@
 </form>
 {% endif %}
 {% if let Some(rows) = audit_rows %}<section class="op-stack"><h2>{{ rows.heading }}</h2><p>{{ rows.count }}</p><ul class="op-prose">{% for row in rows.entries %}<li>{{ row.details }} · <time datetime="{{ row.datetime }}">{{ row.timestamp }}</time></li>{% endfor %}</ul></section>{% endif %}
-{% for section in sections %}<section class="op-stack"><h2>{{ section.title }}</h2><ul>{% for line in section.lines %}<li><p>{{ line }}</p></li>{% endfor %}</ul></section>{% endfor %}</main></body></html>
+{% for section in sections %}<section class="op-stack"><h2>{{ section.title }}</h2><ul>{% for line in section.lines %}<li><p>{{ line.text }}</p></li>{% endfor %}</ul></section>{% endfor %}</main></body></html>

@@ -1,12 +1,9 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import {expect} from './fixtures.mjs';
-import {register,login,submit,pool,csrfRejected} from './helpers.mjs';
-import {enrollMfa,staffState} from './staff-rbac-helpers.mjs';
 import {TOTP,Secret} from 'otpauth';
 import {expect} from './fixtures.mjs';
 import {register,login,submit,pool,csrfRejected} from './helpers.mjs';
-import {seededStaff} from './staff-rbac-helpers.mjs';
+import {enrollMfa,seededStaff,staffState} from './staff-rbac-helpers.mjs';
 import {uuid7} from './support/bazaar-game.mjs';
 export {uuid7};
 export async function actor(browser,info,{staff=false,mfa=false,funded=false}={}) {

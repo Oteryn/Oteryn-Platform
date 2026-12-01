@@ -11,7 +11,6 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     middleware,
     response::{IntoResponse, Redirect, Response},
-    routing::get,
 };
 use oteryn_web::{
     Language,
@@ -29,6 +28,7 @@ struct ExportState {
     journal_enabled: bool,
     journal_preparations: Arc<Semaphore>,
     limiter: RateLimiter,
+    password_confirmation: bool,
 }
 
 pub(super) fn session_cookie(headers: &HeaderMap) -> Option<&str> {
@@ -44,6 +44,24 @@ pub(super) fn session_cookie(headers: &HeaderMap) -> Option<&str> {
         }
     }
     found
+}
+
+/// The owner can reach the download form or its mounted password confirmation.
+pub(super) async fn link_available(
+    pool: &PgPool,
+    headers: &HeaderMap,
+    account: sqlx::types::Uuid,
+    password_confirmation: bool,
+) -> bool {
+    let Some(session) = session_cookie(headers) else {
+        return false;
+    };
+    if crate::export::validate_request(&ExportConfig { enabled: true }, session).is_err() {
+        return false;
+    }
+    crate::export::session_access(pool, session)
+        .await
+        .is_ok_and(|(owner, confirmed)| owner == account && (confirmed || password_confirmation))
 }
 
 #[derive(Template)]
@@ -97,12 +115,12 @@ async fn confirmation(
             }),
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
-        Ok(false) if query.start && navigation::sudo_enabled() => {
+        Ok(false) if query.start && state.password_confirmation => {
             Redirect::to(&SudoReturn::Export.sudo_path(language.code())).into_response()
         }
         Ok(false)
             if method == Method::GET
-                && navigation::sudo_enabled()
+                && state.password_confirmation
                 && headers
                     .get("sec-fetch-site")
                     .is_some_and(|site| site == "same-origin")
@@ -118,7 +136,7 @@ async fn confirmation(
             ))
             .into_response()
         }
-        Ok(false) if navigation::sudo_enabled() => (
+        Ok(false) if state.password_confirmation => (
             StatusCode::FORBIDDEN,
             oteryn_web::render(&Confirmation {
                 language,
@@ -308,10 +326,23 @@ fn private_response(mut response: Response) -> Response {
     response
 }
 
-pub(super) fn router(pool: PgPool, config: ExportConfig) -> Router {
-    router_with_journal_flag(
+#[cfg(test)]
+pub(super) fn router(pool: PgPool, config: ExportConfig, password_confirmation: bool) -> Router {
+    router_with_options(pool, config, password_confirmation, false)
+}
+
+pub(super) fn configured_router(
+    pool: PgPool,
+    config: ExportConfig,
+    password_confirmation: bool,
+) -> Router {
+    if !config.enabled || !password_confirmation {
+        return Router::new();
+    }
+    router_with_options(
         pool,
         config,
+        password_confirmation,
         std::env::var("OTERYN_PLAYERDATA_JOURNAL_EXPORT_ENABLED").as_deref() == Ok("true"),
     )
 }
@@ -321,6 +352,18 @@ pub(super) fn router_with_journal_flag(
     config: ExportConfig,
     journal_enabled: bool,
 ) -> Router {
+    router_with_options(pool, config, navigation::sudo_enabled(), journal_enabled)
+}
+
+fn router_with_options(
+    pool: PgPool,
+    config: ExportConfig,
+    password_confirmation: bool,
+    journal_enabled: bool,
+) -> Router {
+    if !config.enabled {
+        return Router::new();
+    }
     let mut sessions = SessionLayer::new(pool.clone());
     if let Ok(origin) = std::env::var("OTERYN_PUBLIC_ORIGIN") {
         sessions.csrf.trusted_origins.push(origin);
@@ -336,6 +379,7 @@ pub(super) fn router_with_journal_flag(
         pool,
         config,
         journal_enabled,
+        password_confirmation,
     };
     Router::new()
         .route(

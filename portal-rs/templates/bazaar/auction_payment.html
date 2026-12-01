@@ -1,27 +1,27 @@
-{% if let Some(reserve) = card.bid_reserve %}<dl><dt>{{ self.text("bid-reserve") }}</dt><dd>{{ reserve }} {{ card.currency }}</dd></dl>{% endif %}
+{% if let Some(reserve) = card.bid_reserve %}<dl><dt>{{ self.text("bid-reserve") }}</dt><dd>{{ reserve }} {{ self.text(card.currency_key) }}</dd></dl>{% endif %}
 {% if let Some(sale) = card.sale %}
-<p><span>{{ self.text("sale-commission") }}: {{ sale.commission }} {{ card.currency }}</span> {{ self.sale_commission_rate(card.commission_bps) }}</p>
-<p>{{ self.text("sale-net-proceeds") }}: {{ sale.seller_net }} {{ card.currency }}</p>
+<p><span>{{ self.text("sale-commission") }}: {{ sale.commission }} {{ self.text(card.currency_key) }}</span> {{ self.sale_commission_rate(card.commission_bps) }}</p>
+<p>{{ self.text("sale-net-proceeds") }}: {{ sale.seller_net }} {{ self.text(card.currency_key) }}</p>
 {% endif %}
 {% if let Some(proceeds) = card.proceeds %}
 <dl>
-  <dt>{{ self.text("transferable-proceeds") }}</dt><dd>{{ proceeds.transferable }} {{ card.currency }}</dd>
-  <dt>{{ self.text("pending-proceeds") }}</dt><dd>{{ proceeds.pending }} {{ card.currency }}</dd>
+  <dt>{{ self.text("transferable-proceeds") }}</dt><dd>{{ proceeds.transferable }} {{ self.text(card.currency_key) }}</dd>
+  <dt>{{ self.text("pending-proceeds") }}</dt><dd>{{ proceeds.pending }} {{ self.text(card.currency_key) }}</dd>
   {% for (date, amount) in proceeds.pending_by_maturity %}
-  <dt>{{ self.maturity_date(date) }}</dt><dd>{{ amount }} {{ card.currency }}</dd>
+  <dt>{{ self.maturity_date(date) }}</dt><dd>{{ amount }} {{ self.text(card.currency_key) }}</dd>
   {% endfor %}
 </dl>
 {% endif %}{% if let Some(payment) = card.payment %}
 <dl>
   <dt>{{ self.text("payment-reserve-applied") }}</dt>
-  <dd>{{ payment.applied }} {{ card.currency }}</dd>
+  <dd>{{ payment.applied }} {{ self.text(card.currency_key) }}</dd>
   {% if payment.released > 0 %}
   <dt>{{ self.text("payment-reserve-released") }}</dt>
-  <dd>{{ payment.released }} {{ card.currency }}</dd>
+  <dd>{{ payment.released }} {{ self.text(card.currency_key) }}</dd>
   {% endif %}
   {% if payment.payable %}
   <dt>{{ self.text("payment-amount-due") }}</dt>
-  <dd>{{ payment.due }} {{ card.currency }}</dd>
+  <dd>{{ payment.due }} {{ self.text(card.currency_key) }}</dd>
   <dt>{{ self.text("payment-deadline") }}</dt>
   <dd><time datetime="{{ payment.deadline }}">{{ payment.deadline }}</time></dd>
   {% endif %}

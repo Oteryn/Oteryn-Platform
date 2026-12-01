@@ -893,6 +893,40 @@ async fn database_navigation_authorization_csrf_and_owner() {
             );
         }
     }
+    for (lang, input, status, message) in [
+        (
+            "en",
+            "action=create&key=&permissions=admin.access",
+            StatusCode::BAD_REQUEST,
+            "Check the request and try again.",
+        ),
+        (
+            "pl",
+            "action=grant&account=invalid",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.",
+        ),
+    ] {
+        let response = app(pool.clone(), identity, true)
+            .oneshot(
+                Request::post("/admin/roles")
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", &cookie)
+                    .header("x-csrf-token", csrf)
+                    .header("accept-language", lang)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(input))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap().as_ref(),
+            message.as_bytes()
+        );
+    }
     let target = Uuid::now_v7();
     let protected_role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='panel_test'")
         .fetch_one(&pool)
@@ -905,7 +939,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    let disabled = router_with_reports(
+    let disabled = panel_router_with_confirmation(
         pool.clone(),
         PanelConfig {
             admin_panel: true,
@@ -931,6 +965,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
     let page = to_bytes(page.into_body(), 100_000).await.unwrap();
     let page = std::str::from_utf8(&page).unwrap();
     assert!(page.contains("value=\"revoke\""));
+    assert!(!page.contains("/admin/roles/confirm"));
     assert!(!page.contains("return_to=roles"));
     assert!(!page.contains("value=\"grant\""));
     let disabled_grant = disabled
@@ -1020,6 +1055,8 @@ async fn database_navigation_authorization_csrf_and_owner() {
     let panel = Panel {
         config: PanelConfig::default(),
         required: Vec::new(),
+        grant_confirmation: false,
+        use_any_permission: false,
         players_enabled: false,
         identity: Identity(identity),
         auth: Arc::new(Authorizer::new(pool.clone(), Identity(identity))),

@@ -51,6 +51,10 @@ env.OTERYN_COIN_OP_AUTH_ENABLED=process.env.OTERYN_COIN_OP_AUTH_ENABLED ?? 'fals
 for(const key of ['OTERYN_ACCOUNT_LOGIN','OTERYN_ACCOUNT_MFA','OTERYN_ACCOUNT_PASSKEYS','OTERYN_ACCOUNT_PASSWORD_RESET','OTERYN_ACCOUNT_SESSIONS','OTERYN_ACCOUNT_CREDENTIALS','OTERYN_ACCOUNT_EMAIL_CHANGE','OTERYN_ACCOUNT_RECOVERY_KEYS','OTERYN_ADMIN_PANEL','OTERYN_ADMIN_CONSOLE','OTERYN_ADMIN_PLAYERS','OTERYN_ADMIN_PLAYER_CHARACTERS','OTERYN_ADMIN_COMMERCE','OTERYN_ADMIN_CONTROL','OTERYN_WORLD_ADMIN','OTERYN_BAZAAR_MODERATION','OTERYN_BAZAAR_PROFILES','OTERYN_BAZAAR_PROMOTIONS','OTERYN_SUPPORT_TICKETS','OTERYN_PLAYERDATA_HUNTS_READ','OTERYN_PLAYERDATA_PLACES_AGGREGATE']) env[key]='true';
 // The loopback-only HTTPS proxy forwards synthetic client addresses in quota tests.
 env.TRUSTED_PROXIES='127.0.0.1';
+
+// Focused panel cases also qualify the flag-off deployment.
+for(const flag of ['OTERYN_ADMIN_CONSOLE','OTERYN_ACCOUNT_CREDENTIALS','PORTAL_ACCOUNT_TERMINATION_ENABLED'])
+ env[flag]=process.env[flag] ?? 'true';
 Object.assign(env,{
  OTERYN_SHOP_TEST_PAYMENT_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_SHOP_TOP_UP_PACKAGES:JSON.stringify([{key:'e2e-coins',coins:1234,minor_units:250,currency:'PLN'}]),
  OTERYN_ADMIN_ANALYTICS_INGEST:'true',OTERYN_ADMIN_ANALYTICS_PRESENT:'true',OTERYN_ADMIN_ANALYTICS_AUTHORITY:'e2e-local',OTERYN_ADMIN_ANALYTICS_PRIVACY:'e2e-local',
@@ -172,6 +176,9 @@ const queryEnv={
  PORTAL_NATIVE_ADMISSION_BIND:'127.0.0.1:0',
 };
 
+env.PORTAL_OAUTH_CONFIG = process.env.PORTAL_OAUTH_CONFIG || JSON.stringify({
+  enabled:true,clients:[{client_id:'e2e-local',redirect_uris:['https://localhost:18443/__oauth/callback']}],
+});
 const gatewayEnv=prepareGameApi(scratch,binary,env);
 if(!process.env.PORTAL_OAUTH_CONFIG){
  const oauth = JSON.parse(env.PORTAL_OAUTH_CONFIG);
@@ -230,7 +237,11 @@ starttls.on('error',error=>console.error('Local SMTP error:',error.code));
 starttls.listen(587,'127.0.0.1');
 // A browser submission can spend seconds on proof of work between API probes.
 // Keep pooled Playwright connections open across that gap.
-const proxy=https.createServer({...tls,keepAliveTimeout:120_000},(req,res)=>{
+function forward(req,res,port,headers=req.headers,localAddress='127.0.0.1'){
+ const upstream=http.request({hostname:'127.0.0.1',port,path:req.url,method:req.method,localAddress,headers},response=>{res.writeHead(response.statusCode,response.headers);response.pipe(res);});
+ upstream.on('error',()=>{res.writeHead(502);res.end();});req.pipe(upstream);
+}
+function proxyRequest(req,res,port=18080) {
  // Browser fixture controls invoke the producer, which makes the mTLS exchanges.
  if(req.url.startsWith('/__bazaar_game/')){
   void bazaarGame.control(req,res,req.url.slice('/__bazaar_game'.length));

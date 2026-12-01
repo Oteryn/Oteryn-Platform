@@ -9,6 +9,18 @@ test('login and sudo rotate sessions, and logout removes the active session', as
   const lang = info.project.metadata.locale;
   const account = await seedAccount(lang);
   const exportPath = `/${lang}/account/privacy/export`;
+  const sudoPath = `/${lang}/account/sudo`;
+  const exportRequiresConfirmation = async (screen) => {
+    const confirmation = await screen.request.get(exportPath, { maxRedirects: 0 });
+    expect(confirmation.status()).toBe(303);
+    expect(confirmation.headers().location).toBe(`${sudoPath}?return_to=export`);
+    const csrf = await csrfPage(screen.request, sudoPath);
+    const denied = await screen.request.post(exportPath, {
+      form: { _csrf: csrf }, headers: { origin: new URL(screen.url()).origin }, maxRedirects: 0,
+    });
+    expect(denied.status()).toBe(403);
+    expect(denied.headers()['content-disposition']).toBeUndefined();
+  };
   const second = await otherBrowser(browser, info);
   try {
     await page.goto(`/${lang}/login`);
@@ -33,10 +45,10 @@ test('login and sudo rotate sessions, and logout removes the active session', as
     await login(other, lang, account);
     await expectSession(await cookie(second), account.id);
 
-    await page.goto(`/${lang}/account/sudo`);
+    await page.goto(sudoPath);
     const refused = await postForm(page, 'main form', { current_password: password() });
     expect(refused.status()).toBe(302);
-    expect(refused.headers().location).toBe(`/${lang}/account/sudo`);
+    expect(refused.headers().location).toBe(sudoPath);
     await expectSession(signedIn, account.id);
     await requiresSudo(page.request);
     await submit(page, 'main form', { current_password: account.password });

@@ -380,7 +380,7 @@ fn owner(path: &Path) -> Result<&str, String> {
             "bazaar" => "bazaar",
             "badges" | "profile" | "services" => "characters",
             "guilds" | "houses" | "profiles" | "today" => "community",
-            "events" | "pages" => "content",
+            "content" | "events" | "pages" => "content",
             "oauth" => "gameauth",
             "pass" => "minigames",
             "playerdata" => "playerdata",

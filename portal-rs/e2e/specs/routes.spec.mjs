@@ -51,7 +51,7 @@ for(const row of rows)test(row.case??`route ${row.crate} ${row.route}`,async({pa
  page.on('console',m=>{
    if(m.type()!=='error')return;
    const expected=documentPath;
-   if(new URL(m.location().url||'https://localhost/').pathname===expected&&m.text()===`Failed to load resource: the server responded with a status of ${row.status} (${({400:'Bad Request',401:'Unauthorized',403:'Forbidden',404:'Not Found',422:'Unprocessable Entity',503:'Service Unavailable'})[row.status]})`)return;
+   if(new URL(m.location().url||'https://localhost/').pathname===expected&&m.text()===`Failed to load resource: the server responded with a status of ${expectedStatus} (${({400:'Bad Request',401:'Unauthorized',403:'Forbidden',404:'Not Found',422:'Unprocessable Entity',503:'Service Unavailable'})[expectedStatus]})`)return;
    errors.push(m.text());
  });
  if (row.method === 'GET') await waitForWikiBudget(target, 2);
@@ -65,18 +65,21 @@ for(const row of rows)test(row.case??`route ${row.crate} ${row.route}`,async({pa
    }, {timeout: 65_000, intervals: [1000]}).toBeLessThanOrEqual(7);
  }
  const response=await page.request.fetch(target,{method:row.method,headers:{accept:'text/html',origin:'https://localhost:18443','accept-language':lang},...(row.method==='GET'?{}:{form:row.route==='/oauth/token'?{client_id:'e2e-local'}:{}})});
- expect(response.status(),`${target}: ${row.reason}`).toBe(row.status);
- if(row.status===503)expect(response.headers()['cache-control']).toContain('no-store');
+ expect(response.status(),`${target}: ${row.reason}`).toBe(expectedStatus);
+ if(expectedStatus===503)expect(response.headers()['cache-control']).toContain('no-store');
  documentPath=new URL(response.url()).pathname;
  if (row.method === 'GET' && (row.exactPath || (row.actor === 'staff' || gmRoute))) {
    expect(documentPath, 'terminal route').toBe(new URL(row.redirect ? sample(row.redirect, lang) : target, response.url()).pathname);
  }
  const text=await response.text();
  if(row.method==='GET'&&response.headers()['content-type']?.startsWith('text/html')&&/<html[\s>]/i.test(text)) {
-   expect((await page.goto(target)).status()).toBe(row.status);
-   if (row.route.endsWith('/privacy/export')) expect(new URL(page.url()).searchParams.get('return_to')).toBe('export');
+   expect((await page.goto(target)).status()).toBe(expectedStatus);
+   if (row.route === '/{lang}/account/privacy/export') {
+     expect(new URL(page.url()).pathname).toBe('/'+lang+'/account/sudo');
+     expect(new URL(page.url()).searchParams.get('return_to')).toBe('export');
+   }
    expect(new URL(page.url()).pathname).toBe(documentPath);
-   await assertShell(page,{status:row.status});
+   await assertShell(page,{status:expectedStatus});
  }
  if(row.route==='/oauth/token') {
    const anonymousClient=await page.request.post(target,{form:{}});

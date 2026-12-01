@@ -30,7 +30,7 @@ CREATE TABLE support_character_enforcement_decisions (
     CHECK (reconcile_at_ms IS NULL OR
         (expires_at_ms IS NOT NULL AND reconcile_at_ms = expires_at_ms))
 );
-CREATE INDEX support_enforcement_expiry_due
+CREATE INDEX support_character_enforcement_expiry_due
     ON support_character_enforcement_decisions(reconcile_at_ms, sanction_id)
     WHERE reconcile_at_ms IS NOT NULL;
 CREATE INDEX support_enforcement_commands_target

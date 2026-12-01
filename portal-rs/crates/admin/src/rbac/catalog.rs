@@ -17,6 +17,9 @@ pub enum Permission {
     ResolvePortalErrors,
     IgnorePortalErrors,
     ViewSystem,
+    ViewRateLimits,
+    ViewEffectiveFlags,
+    ViewPlatformHealth,
     ManageRoles,
     ListStaffInvites,
     CreateStaffInvite,
@@ -159,6 +162,9 @@ impl Permission {
         Self::ResolvePortalErrors,
         Self::IgnorePortalErrors,
         Self::ViewSystem,
+        Self::ViewRateLimits,
+        Self::ViewEffectiveFlags,
+        Self::ViewPlatformHealth,
         Self::ManageRoles,
         Self::ListStaffInvites,
         Self::CreateStaffInvite,
@@ -278,6 +284,9 @@ impl Permission {
         match self {
             Self::AdminAnalyticsView => "admin.analytics.view",
             Self::AdminAnalyticsExport => "admin.analytics.export",
+            Self::ViewRateLimits => "admin.rate_limits.view",
+            Self::ViewEffectiveFlags => "admin.flags.view",
+            Self::ViewPlatformHealth => "admin.health.view",
             Self::Access => "admin.access",
             Self::ViewPortalErrors => "admin.errors.view",
             Self::ResolvePortalErrors => "admin.errors.resolve",
@@ -489,6 +498,9 @@ impl BuiltInRole {
                 Permission::ResolvePortalErrors,
                 Permission::IgnorePortalErrors,
                 Permission::ViewSystem,
+                Permission::ViewRateLimits,
+                Permission::ViewEffectiveFlags,
+                Permission::ViewPlatformHealth,
                 Permission::Access,
                 Permission::StatusView,
                 Permission::StatusIncidentCreate,
@@ -751,6 +763,30 @@ impl BuiltInRole {
 
 /// Platform and Game panel sections reuse the permissions enforced by their routes.
 pub const ADMIN_PANEL_SECTIONS: &[(&str, &str, Permission, Option<&str>)] = &[
+    (
+        "/admin/operations/statistics",
+        "ops-statistics",
+        Permission::AdminAnalyticsView,
+        None,
+    ),
+    (
+        "/admin/operations/rate-limits",
+        "ops-rate-limits",
+        Permission::ViewRateLimits,
+        None,
+    ),
+    (
+        "/admin/operations/flags",
+        "ops-flags",
+        Permission::ViewEffectiveFlags,
+        None,
+    ),
+    (
+        "/admin/operations/health",
+        "ops-health",
+        Permission::ViewPlatformHealth,
+        None,
+    ),
     ("/admin", "panel-admin", Permission::Access, None),
     (
         "/admin/roles?lang={lang}",
@@ -770,28 +806,52 @@ pub const ADMIN_PANEL_SECTIONS: &[(&str, &str, Permission, Option<&str>)] = &[
         Permission::ManageMarketplace,
         Some("OTERYN_BAZAAR_MODERATION"),
     ),
+    (
+        "/admin/store-catalog?lang={lang}",
+        "commerce-catalog",
+        Permission::ImportStoreCatalog,
+        Some("OTERYN_PANEL_STORE_CATALOG_ENABLED"),
+    ),
+    (
+        "/admin/store-activation?lang={lang}",
+        "commerce-activation",
+        Permission::ActivateStoreCatalog,
+        Some("OTERYN_PANEL_STORE_CATALOG_ENABLED"),
+    ),
+    (
+        "/admin/payment-review?lang={lang}",
+        "commerce-payment-review",
+        Permission::ReconcilePayments,
+        Some("OTERYN_PANEL_PAYMENTS_ENABLED"),
+    ),
 ];
 
-pub const GM_PANEL_SECTIONS: &[(&str, &str, Permission)] = &[
+use crate::console::Operation;
+
+pub const GM_PANEL_SECTIONS: &[(&str, &str, Permission, Operation)] = &[
     (
         "/console/dashboard?lang={lang}",
         "panel-game-overview",
         Permission::GameOpsRead,
+        Operation::Overview,
     ),
     (
         "/console/worlds?lang={lang}",
         "panel-worlds",
         Permission::GameWorldRead,
+        Operation::Worlds,
     ),
     (
         "/console/nodes?lang={lang}",
         "panel-nodes",
         Permission::GameNodeRead,
+        Operation::Nodes,
     ),
     (
         "/console/database?lang={lang}",
         "panel-database",
         Permission::GameDbRead,
+        Operation::Database,
     ),
 ];
 
@@ -811,6 +871,9 @@ mod panel_permissions {
                 permission.as_str().parse::<Permission>().ok(),
                 Some(permission)
             );
+        }
+        for &(_, _, permission, operation) in GM_PANEL_SECTIONS {
+            assert_eq!(permission.as_str(), operation.permission());
         }
         assert_ne!(Permission::GrantRoles, Permission::ManageRoles);
         for role in BuiltInRole::ALL {

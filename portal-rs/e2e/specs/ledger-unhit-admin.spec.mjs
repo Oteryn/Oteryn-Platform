@@ -15,7 +15,14 @@ test('staff submits filters on each analytics page', async ({browser}, info) => 
         expect((await page.goto(path)).status()).toBe(200);
         const form = page.locator('main form[method=get]:has([name=world])');
         const world = uuid7();
+        const end = new Date();
+        end.setUTCHours(0, 0, 0, 0);
+        end.setUTCDate(end.getUTCDate() - 2);
+        const start = new Date(end);
+        start.setUTCDate(start.getUTCDate() - 1);
         await form.locator('[name=world]').fill(world);
+        await form.locator('[name=from]').fill(start.toISOString().slice(0, 16));
+        await form.locator('[name=to]').fill(end.toISOString().slice(0, 16));
         const [response] = await Promise.all([
           page.waitForResponse(r => r.request().isNavigationRequest() && new URL(r.url()).pathname === path),
           form.getByRole('button').click(),
@@ -59,9 +66,9 @@ test('staff approval requires an existing control preview', async ({browser}, in
   test.setTimeout(300_000);
   const {context, page} = await isolatedAdmin(browser, info);
   try {
-    expect((await page.goto('/admin/control/step-up')).status()).toBe(200);
-    const csrf = await page.locator('main form [name=_csrf]').inputValue();
     const id = uuid7();
+    expect((await page.goto(`/admin/control/step-up?request_id=${id}`)).status()).toBe(200);
+    const csrf = await page.locator('main form [name=_csrf]').inputValue();
     const denied = await page.request.post(`/admin/control/approvals/${id}`, {
       form: {_csrf: csrf},
       headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,

@@ -270,7 +270,10 @@ pub(crate) fn fail(error: Error, language: &str) -> Response {
         Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Denied => StatusCode::FORBIDDEN,
-        Error::Conflict | Error::RequestKeyConflict => StatusCode::CONFLICT,
+        Error::Conflict
+        | Error::RequestKeyConflict
+        | Error::StaleVersion
+        | Error::StateConflict => StatusCode::CONFLICT,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
     (code, text::text(language, "error")).into_response()
@@ -548,8 +551,12 @@ async fn mark_read(
         Ok(v) => v,
         Err(e) => return e.into_response(),
     };
-    let Ok(Form(form)) = form else {
-        return fail(Error::Invalid, &language);
+    let Form(form) = match form {
+        Ok(form) => form,
+        Err(rejection) if rejection.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            return fail(Error::Invalid, &language);
+        }
+        Err(rejection) => return rejection.into_response(),
     };
     match t
         .load_page(owner, false, id, form.after, Acknowledge::Reply(form.reply))
@@ -724,13 +731,7 @@ fn form_bool<'de, D: serde::Deserializer<'de>>(
 pub(crate) fn redirect(language: &str, staff: bool, id: Uuid) -> Response {
     (
         StatusCode::FOUND,
-        [(
-            header::LOCATION,
-            format!(
-                "/{language}/{}support/tickets/{id}",
-                if staff { "admin/" } else { "" }
-            ),
-        )],
+        [(header::LOCATION, ticket_path(language, staff, id))],
     )
         .into_response()
 }
@@ -815,7 +816,21 @@ async fn mutate(
         .await
     {
         Ok(_) => redirect(&language, staff.is_some(), id),
-        Err(e) => fail(e, &language),
+        Err(error) => {
+            use oteryn_web::chrome::TicketConflict;
+            let reason = match error {
+                Error::StaleVersion => Some(TicketConflict::StaleVersion {
+                    recovery_path: ticket_path(&language, staff.is_some(), id),
+                }),
+                Error::StateConflict => Some(TicketConflict::State),
+                _ => None,
+            };
+            let mut response = fail(error, &language);
+            if let Some(reason) = reason {
+                response.extensions_mut().insert(reason);
+            }
+            response
+        }
     }
 }
 

@@ -317,6 +317,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_admin::status::configured_router(db.clone())?);
             let app = app.merge(oteryn_downloads::admin::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::analytics::configured_router(db.clone())?);
+            let app = app.merge(oteryn_admin::operations::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::console::access::configured_router(
                 db.clone(),
             )?);
@@ -345,6 +346,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             )));
             let app = app.merge(oteryn_support::reports::configured_router(db.clone()));
             let app = app.merge(oteryn_support::appeals::router(db.clone(), &origin));
+            let app = app.merge(oteryn_support::appeals::panel_router(db.clone(), &origin));
             let app = app.merge(oteryn_admin::players::http::configured_router(db.clone())?);
             let wizard_pool = db.clone();
             let wizard = oteryn_identity::security_wizard::configured(wizard_pool.clone())
@@ -380,8 +382,14 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone()),
             );
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
-            let app = app.merge(credentials_http::configured_router(db.clone()));
-            let export = export_http::router(db.clone(), export::ExportConfig::configured());
+            let credentials = credentials_http::configured_router(db.clone());
+            let password_confirmation = credentials.has_routes();
+            let app = app.merge(credentials);
+            let export = export_http::configured_router(
+                db.clone(),
+                export::ExportConfig::configured(),
+                password_confirmation,
+            );
             let export_enabled = export.has_routes();
             let app = app.merge(export);
             let app = app.merge(profile_http::configured_router(db.clone()));
@@ -394,6 +402,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let email_change_enabled = email_change.has_routes();
             let app = app.merge(email_change);
             let app = app.merge(oteryn_admin::commerce::configured_router(db.clone())?);
+            let app = app.merge(oteryn_admin::commerce::panels::configured(db.clone())?);
             let app = app.merge(oteryn_admin::controls::http::configured_router(db.clone())?);
             let app = sessions_http::configured(app, db.clone());
             let app = app.merge(privacy_web::configured_router(db.clone()));
@@ -416,7 +425,9 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .merge(oteryn_playerdata::dashboard::configured_router(db.clone()))
                 .layer(axum::Extension(account_reads));
-            let app = app.merge(oteryn_support::tickets::configured_staff_router(db.clone())?);
+            let app = app.merge(oteryn_support::tickets::configured_staff_router(
+                db.clone(),
+            )?);
             let app = app.merge(oteryn_atlas::spawns::configured_router(db.clone()));
             let app = app.layer(axum::middleware::from_fn(
                 oteryn_atlas::spawns::viewer_policy,
@@ -516,6 +527,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 db.clone(),
             ));
             let app = app.merge(oteryn_admin::bazaar::configured_router(db.clone())?);
+            let app = app.merge(oteryn_bazaar::activity::configured_router(db.clone()));
             let app = app.merge(oteryn_playerdata::places::configured_router(db.clone()));
             let app = app.merge(oteryn_playerdata::reports::http::configured_router(
                 db.clone(),
@@ -550,7 +562,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ),
                 (export_enabled, "account/privacy/export", "panel-export"),
                 (
-                    closure.terminations.accepts_requests(),
+                    true, // The owner check includes pending cancellations.
                     "account/privacy/delete",
                     "panel-delete",
                 ),
@@ -590,6 +602,37 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 },
                 staff_host::shell,
             ));
+            let terminations = closure.terminations.clone();
+            let export_pool = db.clone();
+            let app = app.layer(axum::Extension(vec![
+                oteryn_web::chrome::OwnerLink {
+                    route: "account/privacy/export",
+                    allows: std::sync::Arc::new(move |account, headers| {
+                        let pool = export_pool.clone();
+                        Box::pin(async move {
+                            export_http::link_available(
+                                &pool,
+                                headers,
+                                account,
+                                player_confirmation,
+                            )
+                            .await
+                        })
+                    }),
+                },
+                oteryn_web::chrome::OwnerLink {
+                    route: "account/privacy/delete",
+                    allows: std::sync::Arc::new(move |account, _| {
+                        let terminations = terminations.clone();
+                        Box::pin(async move {
+                            terminations
+                                .deletion_page(account)
+                                .await
+                                .is_ok_and(|page| page.is_some())
+                        })
+                    }),
+                },
+            ]));
             let app = if let Some(dashboard) =
                 oteryn_admin::web::configured_dashboard_link(db.clone())?
             {
@@ -597,6 +640,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 app
             };
+            let app = oteryn_support::appeals::with_browser_deadline(app);
+            let app = oteryn_admin::support::web::with_browser_deadline(app);
             // Internal-only exports stay off the public and native listeners.
             // Apply browser configuration after all public modules are merged.
             let app = oteryn_web::register::configured(app);
@@ -640,12 +685,16 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let public_app = if let Some(path) = route_report {
                 let mut routers = vec![format!("{public_app:?}")];
                 routers.extend(fallback_routes.filter(|snapshot| !snapshot.is_empty()));
-                std::fs::write(path, serde_json::to_vec(&serde_json::json!({
-                    "routers": routers,
-                    "legacy": oteryn_web::redirects::MAPPINGS,
-                    "mfaLoginRewrite": routers.len() > 1,
-                }))?)?;
-                observe_route_matches(public_app).layer(axum::middleware::from_fn(report_route_match))
+                std::fs::write(
+                    path,
+                    serde_json::to_vec(&serde_json::json!({
+                        "routers": routers,
+                        "legacy": oteryn_web::redirects::MAPPINGS,
+                        "mfaLoginRewrite": routers.len() > 1,
+                    }))?,
+                )?;
+                observe_route_matches(public_app)
+                    .layer(axum::middleware::from_fn(report_route_match))
             } else {
                 public_app
             };

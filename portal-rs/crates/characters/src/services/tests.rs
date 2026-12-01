@@ -1670,7 +1670,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .status(),
         StatusCode::BAD_REQUEST
     );
-    let public_post = || {
+    let public_post = |csrf: &str| {
         HttpRequest::post(format!("/en/account/characters/{c}/services"))
             .header("origin", "https://portal.example.test")
             .header("content-type", "application/x-www-form-urlencoded")
@@ -1678,14 +1678,14 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .body(Body::from(fields(csrf)))
             .unwrap()
     };
-    let public_get = HttpRequest::get(format!("/en/account/characters/{c}/services"))
+    let disabled_public_get = HttpRequest::get(format!("/en/account/characters/{c}/services"))
         .header("cookie", format!("__Host-oteryn_session={token}"))
         .body(Body::empty())
         .unwrap();
     assert_eq!(
         public_app
             .clone()
-            .oneshot(public_get)
+            .oneshot(disabled_public_get)
             .await
             .unwrap()
             .status(),
@@ -1765,7 +1765,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     assert_eq!(
         public_app
             .clone()
-            .oneshot(public_post())
+            .oneshot(public_post(&csrf))
             .await
             .unwrap()
             .status(),

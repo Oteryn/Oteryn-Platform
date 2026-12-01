@@ -56,8 +56,14 @@ export async function csrfRejected(page, action, fields={}) {
     target.searchParams.delete('token');
     delete clean.token;
   }
-  const response=await page.request.post(target.href,{...payload,headers:{origin:new URL(page.url()).origin},maxRedirects:0});
-  expect(response.status(), `missing authorization token: ${target.pathname}`).toBe(signedMail?422:403);
+  const response=await page.request.post(target.href,{
+    ...payload,headers:{origin:new URL(page.url()).origin,connection:'close'},maxRedirects:0,
+  });
+  try {
+    expect(response.status(), `missing authorization token: ${target.pathname}`).toBe(signedMail?422:403);
+  } finally {
+    await response.dispose();
+  }
 }
 export async function submit(page, selector='main form', values={}, { timeout=30_000 }={}) {
   const form=page.locator(selector).first();
@@ -109,7 +115,16 @@ export async function seedPasswordRange(fixture = 'changed') {
 export async function seedBreachRange(prefix, suffixes) {
   const db=pool();
   try {
-    await expect.poll(async()=>Number((await db.query("SELECT COALESCE(max(count),0) AS count FROM web_rate_limits WHERE limiter_name='identity-registration' AND window_start=date_trunc('minute',clock_timestamp())")).rows[0].count),{timeout:65000,intervals:[1000]}).toBeLessThan(5);
+    // Challenge requests and failed proofs can spend budget before signup reaches the registration handler.
+    await expect.poll(async () => {
+      const {rows: [{count}]} = await db.query(`
+        SELECT COALESCE(max(count), 0)::int AS count
+        FROM web_rate_limits
+        WHERE limiter_name IN ('identity-registration', 'identity-registration-attempt', 'identity-registration-challenge')
+          AND window_start = date_trunc('minute', clock_timestamp())
+      `);
+      return count;
+    }, {timeout: 65_000, intervals: [1000]}).toBeLessThan(5);
     await db.query('UPDATE registration_abuse_policy SET enabled=true WHERE singleton=true');
     await db.query("INSERT INTO world_status(id,name) SELECT uuidv7(),'Local Browser World' WHERE NOT EXISTS(SELECT 1 FROM world_status)");
     const result=await db.query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,$2::text[],now()+interval '1 hour',true,pg_current_xact_id()) ON CONFLICT(prefix) DO UPDATE SET suffixes=EXCLUDED.suffixes,expires_at=EXCLUDED.expires_at,complete=true,complete_xact=pg_current_xact_id()",[prefix,suffixes]);
@@ -143,7 +158,9 @@ export async function register(page,lang,email=`browser-${crypto.randomUUID()}@l
   ]);
   expect(submitted.status(), 'registration form submission').toBe(303);
   await expect(page).toHaveURL(new RegExp(`/${lang}/register/check-inbox`),{timeout:90_000});
-  const link=await mailLink(page,email,/https:\/\/localhost:18443\/(?:pl|en)\/verify-email\?token=[a-f0-9]+/);
+  const verificationUrl = new URL(`/${lang}/verify-email`, registration.url());
+  const verificationPath = verificationUrl.href.replace(/[\^$.*+?()[\]{}|\\]/g, '\\$&');
+  const link = await mailLink(page, email, new RegExp(verificationPath + '\\?token=[a-f0-9]+'));
   // Reserve room for the verification GET and form submissions in the current minute.
   const db=pool();
   try {
@@ -169,7 +186,7 @@ export async function register(page,lang,email=`browser-${crypto.randomUUID()}@l
 export async function logout(page,lang) {
  await page.goto(`/${lang}/`);
  const formSelector = 'form[action$="/logout"]';
- const form = page.locator(formSelector);
+ const form = page.locator(formSelector).first();
  if (!await form.count()) return;
  const menu = page.locator('#portal-menu-toggle');
  if (await menu.isVisible()) await menu.click();
@@ -184,7 +201,7 @@ export async function logout(page,lang) {
  // Wait until the server has ended the session; a later page load would otherwise race the rotation.
  const ended = page.waitForResponse(response => response.request().method() === 'POST'
   && new URL(response.url()).pathname.endsWith('/logout') && response.status() < 400);
- await submit(page, formSelector);
+ await submit(page, `${formSelector}:visible`);
  await ended;
  await page.waitForLoadState();
 }

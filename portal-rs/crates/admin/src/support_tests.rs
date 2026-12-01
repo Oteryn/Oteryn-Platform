@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
-use crate::rbac::{AccountState, AccountStateUnavailable};
+use crate::rbac::{AccountState, AccountStateUnavailable, SessionProof};
+use sha2::{Digest, Sha256};
 #[test]
 fn transitions_success_refusal_and_bad_input() {
     let reply = Command::Reply {
@@ -420,11 +421,12 @@ async fn postgres_support_atomic_audit_and_refusal() {
     sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(actor).execute(&pool).await.unwrap();
     let auth = Authorizer::new(pool.clone(), Active);
     let backend = TestBackend::default();
+    let proof = crate::test_staff::proof(&pool, actor).await.unwrap();
     let context = CheckContext {
         account: actor,
         require_staff_mfa: true,
         mfa_verified: true,
-        session_proof: None,
+        session_proof: Some(proof),
     };
     assert_game_issuance_dispatch(&pool, &auth, context).await;
     let command = Command::Reply {
@@ -439,14 +441,66 @@ async fn postgres_support_atomic_audit_and_refusal() {
         execute(&pool, &auth, &backend, context, id, 2, &command).await,
         Err(Error::Conflict)
     );
-    let denied = CheckContext {
-        account: Uuid::now_v7(),
+    let without_mfa = CheckContext {
+        mfa_verified: false,
+        session_proof: None,
         ..context
     };
+    let denied = CheckContext {
+        account: Uuid::now_v7(),
+        session_proof: None,
+        ..context
+    };
+    assert_eq!(
+        execute(&pool, &auth, &backend, without_mfa, id, 1, &command).await,
+        Err(Error::Denied)
+    );
     assert_eq!(
         execute(&pool, &auth, &backend, denied, id, 1, &command).await,
         Err(Error::Denied)
     );
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        execute(&pool, &auth, &backend, context, id, 1, &command).await,
+        Err(Error::Denied)
+    );
+    sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='game_support'")
+        .bind(actor).execute(&pool).await.unwrap();
+    auth.check(context, Permission::Access).await.unwrap();
+    assert_eq!(
+        execute(&pool, &auth, &backend, context, id, 1, &command).await,
+        Err(Error::Denied)
+    );
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('support_ticket_only') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,$2)")
+        .bind(role)
+        .bind(Permission::ManageSupportTickets.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE account_roles SET role_id=$1 WHERE account_id=$2")
+        .bind(role)
+        .bind(actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    auth.check(context, Permission::ManageSupportTickets)
+        .await
+        .unwrap();
+    assert_eq!(
+        execute(&pool, &auth, &backend, context, id, 1, &command).await,
+        Err(Error::Denied)
+    );
+    sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(actor).execute(&pool).await.unwrap();
     assert_eq!(
         execute(&pool, &auth, &backend, context, id, 0, &command).await,
         Err(Error::Invalid)
@@ -462,6 +516,15 @@ async fn postgres_support_atomic_audit_and_refusal() {
     assert_eq!(
         execute(&pool, &auth, &backend, context, id, 1, &command).await,
         Err(Error::Unavailable)
+    );
+    sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1")
+        .bind(proof.grant_hash.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        execute(&pool, &auth, &backend, context, id, 1, &command).await,
+        Err(Error::Denied)
     );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM support_probe")
         .fetch_one(&pool)

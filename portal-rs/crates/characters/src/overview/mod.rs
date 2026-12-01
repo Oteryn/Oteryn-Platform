@@ -62,6 +62,7 @@ struct Page {
     title: String,
     facts: Vec<(String, String)>,
     characters_label: String,
+    lifecycle: Vec<String>,
     create_character: Option<String>,
     recent_requests_label: String,
     recent_requests: Vec<(Uuid, String)>,
@@ -88,6 +89,11 @@ struct Page {
     security_shortcut_label: String,
     security_actions: Vec<oteryn_ui::NavLink>,
     links: Vec<Link>,
+}
+impl Page {
+    fn label(&self, key: &str) -> String {
+        oteryn_ui::text(self.lang, key)
+    }
 }
 struct Character {
     name: String,
@@ -436,6 +442,16 @@ async fn load(
         (read_state == Some(ReadState::Ready) && characters.is_empty()).then(|| t("roster-empty"));
     let game_history = game_login_reader.map(|_| t("game-history"));
     let page = Page {
+        lifecycle: [
+            "panel-characters-rename",
+            "panel-characters-world-transfer",
+            "panel-characters-owner-transfer",
+            "panel-characters-delete",
+            "panel-characters-restore",
+            "panel-characters-outfit-edit",
+        ]
+        .map(|key| oteryn_ui::text(lang, key))
+        .to_vec(),
         lang,
         title: t("overview"),
         facts,

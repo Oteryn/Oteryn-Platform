@@ -11,18 +11,22 @@ ROUTE = re.compile(r"\.route\(\s*")
 TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[(),]')
 # A template token ends at its first closing delimiter. Each plain-text
 # alternative excludes the opening characters handled by the other branches.
-TEMPLATE = r"\{\{(?:[^{}]|\{(?![{%])|\}(?!\}))*\}\}|\{%(?:[^%{]|\{(?![{%])|%(?!\}))*%\}"
+TEMPLATE = r"\{\{(?:[^}]|\}(?!\}))*\}\}|\{%(?:[^%]|%(?!\}))*%\}"
 LONE_BRACE = r"\{(?![{%])"
 DOUBLE_QUOTED = rf'(?:{TEMPLATE}|{LONE_BRACE}|[^"{{])*'
 SINGLE_QUOTED = rf"(?:{TEMPLATE}|{LONE_BRACE}|[^'{{])*"
 TAG = re.compile(
-    rf"""<(form|input|button|select|textarea)\b((?:{TEMPLATE}|{LONE_BRACE}|"{DOUBLE_QUOTED}"|'{SINGLE_QUOTED}'|[^<>"'{{])*)>""",
+    rf"""<(form|input|button|select|option|textarea)\b((?:{TEMPLATE}|{LONE_BRACE}|"{DOUBLE_QUOTED}"|'{SINGLE_QUOTED}'|[^<>"'{{])*)>""",
     re.I,
 )
 ATTRIBUTE = re.compile(
     rf"""(?<![\w:-])([\w:-]+)\s*=\s*(?:"({DOUBLE_QUOTED})"|'({SINGLE_QUOTED})'|([^\s>"']+))""",
 )
-FORM = re.compile(r"<form\b(?:(?!</?form\b).)*</form\s*>", re.I | re.S)
+FORM_BOUNDARY = re.compile(r"(?P<open><form\b)|</form\s*>", re.I)
+ACTION_FIELDS = {
+    "accepted", "action", "allowed", "currency", "decision", "kind", "op",
+    "operation", "participating", "publication_state", "severity", "status",
+}
 INLINE_METHOD = re.compile(r"MethodFilter::(POST|PUT|PATCH|DELETE)\b")
 CONSTANT = re.compile(r'\bconst (\w+)\s*:\s*&str\s*=\s*"([^"]+)"')
 STATEMENT_BODY = r"(?:(?!\{%|%\}).)*"
@@ -50,6 +54,20 @@ ROUTE_BINDINGS = {
 }
 
 
+# These bindings resolve only on private Game and admin analytics ingress routers.
+PRIVATE_BINDINGS = {
+    ("crates/admin/src/analytics/mod.rs", "&path"),
+    ("crates/characters/src/bootstrap/http.rs", "PATH"),
+    ("crates/characters/src/lcfa/http.rs", "path"),
+    ("crates/characters/src/restore/http.rs", "PATH"),
+    ("crates/minigames/src/league/config.rs", "path"),
+    ("crates/minigames/src/league/transport.rs", "path"),
+    ("crates/playerdata/src/sessions.rs", "path"),
+    ("crates/store/src/delivery_http.rs", "path"),
+    ("crates/store/src/purchase_http.rs", "path"),
+}
+
+
 def location(path, source, offset):
     return f"{path}:{source.count(chr(10), 0, offset) + 1}"
 
@@ -61,8 +79,47 @@ def attributes(tag):
     }
 
 
+def option_values(source, dynamic):
+    for option in TAG.finditer(source):
+        if option[1].lower() != "option":
+            continue
+        value = attributes(option[2]).get("value")
+        if value is not None:
+            yield from dynamic.get(value, [value])
+            continue
+        label = source[option.end():].split("</option", 1)[0].strip()
+        variable = re.fullmatch(r"{{\s*(\w+)\s*}}", label)
+        if variable:
+            loop = re.search(r"{% for " + re.escape(variable[1]) + r" in (\[[^\]]+\]) %}", source)
+            if loop:
+                yield from json.loads(loop[1])
+        elif label and "{" not in label and "<" not in label:
+            yield label
+
+
+def support_choices(source):
+    choices = source.split("let choices: &[&str] =", 1)[1].split("if choices.is_empty()", 1)[0]
+    for name, values in re.findall(r'\("(\w+)",\s*[^)]+\)\s*=>\s*(?:\{\s*)?&\[(.*?)\]', choices, re.S):
+        for value in re.findall(r'"([^"]+)"', values):
+            yield {"name": name, "value": value}
+
+
 def bindings(path, source, all_sources):
     """Read the finite discriminants supplied to shared form templates."""
+    if path == "crates/identity/src/recovery_key_http.rs":
+        modes = [("account/", ""), ("account/", "/confirm"), ("", "")]
+        form = next(tag for tag in TAG.finditer(source) if tag[1] == "form")
+        target = attributes(form[2])["action"]
+        account = re.search(r'{% if mode != "recover" %}.*?{% endif %}', target)[0]
+        confirmation = re.search(r'{% if mode == "confirm" %}.*?{% endif %}', target)[0]
+        paths = [
+            target.replace(account, prefix).replace(confirmation, suffix)
+            for prefix, suffix in modes
+        ]
+        return {target: paths}
+    if path == "crates/bazaar/src/moderation_web.rs":
+        paths = re.findall(r'\.route\(\s*"(/\{lang\}/account/bazaar/[^"]+)"', source)
+        return {"": paths}
     if path == "templates/account/lifecycle.html":
         router = all_sources["crates/identity/src/account_lifecycle_http.rs"]
         targets = re.findall(r'\.route\(\s*"(/\{lang\}/[^"]+)"', router)
@@ -85,44 +142,59 @@ def bindings(path, source, all_sources):
         router = all_sources["crates/admin/src/commerce/http.rs"]
         commands = router.split("for (key, command) in [", 1)[1].split("] {", 1)[0]
         return {"{{action.key}}": re.findall(r'\("([^"]+)", Command::', commands)}
+    if path == "crates/admin/src/console/templates/page.html":
+        console = all_sources["crates/admin/src/console/mod.rs"]
+        operations = console.split("pub enum Operation {", 1)[1].split("}", 1)[0]
+        return {
+            "{{ path }}": re.findall(r'\.route\(\s*"(/console/[^"]+)"', console),
+            "{{ section.operation }}": re.findall(r'#\[serde\(rename = "([^"]+)"\)\]', operations),
+        }
     if path == "crates/admin/src/bazaar.rs":
         panel = source.split("let forms = vec![", 1)[1].split("\n    ];", 1)[0]
         return {"{{ form.action }}": re.findall(r'\bform\(\s*"([^"]+)"', panel)}
-    if path == "crates/admin/templates/support_record.html":
-        panel = all_sources["crates/admin/src/support_web.rs"]
-        actions = panel.split("let actions:", 1)[1].split("let mut forms", 1)[0]
-        controls = re.findall(r'\(\s*"([^"]+)",\s*&\[([^\]]*)\]', actions)
+    if path == "crates/support/src/tickets/page.html":
+        domain = all_sources["crates/support/src/tickets/mod.rs"]
+        statuses = domain.split("pub const STATUSES:", 1)[1].split("];", 1)[0]
+        return {"{{ option.value }}": re.findall(r'"([^"]+)"', statuses)}
+    if path == "crates/minigames/src/collection_pvp/http.rs":
+        operations = source.split("let options = [", 1)[1].split("]", 1)[0]
+        return {"{{ option.0 }}": re.findall(r'"([^"]+)"', operations)}
+    if path == "crates/admin/src/support_web.rs":
+        panel = source.split("let actions:", 1)[1].split("for (action, fields)", 1)[0]
+        areas = source.split("fn base(area: Area)", 1)[1].split("fn area_routes", 1)[0]
         return {
-            "{{ action_path }}": ROUTE_BINDINGS[
-                ("crates/admin/src/support_web.rs", '&format!("{}/{{id}}", base(area))')
-            ],
-            "{{ form.action }}": [action for action, _ in controls],
-            "{{ field.name }}": list(dict.fromkeys(
-                name for _, fields in controls for name in re.findall(r'"([^"]+)"', fields)
-            )),
+            "{action}": re.findall(r'\(\s*"([^"]+)",\s*&\[', panel),
+            "{}/{}": [f"{base}/{{id}}" for base in re.findall(r'Area::\w+ => "([^"]+)"', areas)],
         }
+    if path == "crates/content/src/news.rs":
+        action = source.split("let action = id.map_or_else(", 1)[1].split(");", 1)[0]
+        return {"{action}": re.findall(r'"(/admin/news[^"]*)"', action)}
+    if path == "crates/identity/src/consents_http.rs":
+        consents = all_sources["crates/identity/src/consents.rs"]
+        codes = consents.split("pub fn code(self)", 1)[1].split("}", 1)[0]
+        return {"{{ item.kind }}": re.findall(r'Self::\w+ => "([^"]+)"', codes)}
     return {}
 
 
-def conditional_actions(path, target):
-    if path == "crates/identity/src/recovery_key_http.rs":
-        # Both conditionals use the same mode for any one rendered form.
-        def branch(match, mode):
-            condition, yes, no = match.groups()
-            operator, value = re.fullmatch(r'mode (==|!=) "(\w+)"', condition).groups()
-            return (yes if (mode == value) == (operator == "==") else no) or ""
+def form_blocks(source):
+    start = None
+    for boundary in FORM_BOUNDARY.finditer(source):
+        if boundary.lastgroup == "open":
+            if start is None:
+                start = boundary.start()
+        elif start is not None:
+            yield start, source[start:boundary.end()]
+            start = None
 
-        return [
-            ACTION_CONDITIONAL.sub(lambda match: branch(match, mode), target)
-            for mode in ("manage", "recover", "confirm")
-        ]
-    conditional = ACTION_CONDITIONAL.search(target)
-    if not conditional:
+
+def conditional_targets(target):
+    before, opening, condition = target.partition("{% if ")
+    _, condition_end, branches = condition.partition(" %}")
+    choices, closing, after = branches.partition("{% endif %}")
+    if not (opening and condition_end and closing):
         return []
-    return [
-        target[:conditional.start()] + (branch or "") + target[conditional.end():]
-        for branch in conditional.groups()[1:]
-    ]
+    positive, _, negative = choices.partition("{% else %}")
+    return [before + branch + after for branch in (positive, negative)]
 
 
 def forms(path, source, all_sources):
@@ -130,8 +202,8 @@ def forms(path, source, all_sources):
     source = source.replace(r'\"', '"')
     dynamic = bindings(path, source, all_sources)
     same_line = {}
-    for form in FORM.finditer(source):
-        tags = list(TAG.finditer(form[0]))
+    for start, form in form_blocks(source):
+        tags = list(TAG.finditer(form))
         if not tags:
             continue
         attrs = attributes(tags[0][2])
@@ -143,25 +215,41 @@ def forms(path, source, all_sources):
         for tag in tags[1:]:
             field = attributes(tag[2])
             name = field.get("name")
+            if tag[1].lower() == "select" and name == "{{ field.0 }}":
+                condition = re.search(
+                    r'{% (?:else )?if field\.0 == "(\w+)" %}\s*$', form[:tag.start()],
+                )
+                if condition:
+                    name = condition[1]
             if name:
                 fields.extend(dynamic.get(name, [name]))
             if tag[1].lower() == "button" or field.get("type") in {"submit", "image"}:
                 if field.get("type") in {"button", "reset"}:
                     continue
                 submits.append({key: field[key] for key in ("name", "value", "formaction") if key in field})
-            elif name in {"action", "operation", "decision", "kind"} and field.get("type") == "hidden":
+            elif name in ACTION_FIELDS and field.get("type") in {"hidden", "radio"}:
                 value = field.get("value", "")
                 submits.extend({"name": name, "value": choice} for choice in dynamic.get(value, [value]))
-        action_variants = conditional_actions(path, target) if "{% if" in target else []
+            elif name in ACTION_FIELDS and tag[1].lower() == "select":
+                options = form[tag.end():].split("</select", 1)[0]
+                submits.extend({"name": name, "value": choice} for choice in option_values(options, dynamic))
+            elif name == "{field}" and tag[1].lower() == "select" and path == "crates/admin/src/support_web.rs":
+                for choice in support_choices(source):
+                    fields.append(choice["name"])
+                    if choice not in submits:
+                        submits.append(choice)
+        action_variants = conditional_targets(target)
         if "{{ action }}" in target:
             # Literal action loops in Askama templates emit one form per action.
-            loop = re.search(r'{% for action in (\[[^\]]+\]) %}(?:(?!{% endfor %}).)*$', source[:form.start()], re.S)
+            loop = re.search(r'{% for action in (\[[^\]]+\]) %}(?:(?!{% endfor %}).)*$', source[:start], re.S)
             if loop:
                 action_variants = [target.replace("{{ action }}", action) for action in json.loads(loop[1])]
         for placeholder, choices in dynamic.items():
-            if placeholder in target:
+            if not placeholder and not target:
+                action_variants.extend(choices)
+            elif placeholder and placeholder in target:
                 action_variants = [target.replace(placeholder, choice) for choice in choices]
-        location_key = location(path, source, form.start())
+        location_key = location(path, source, start)
         same_line[location_key] = same_line.get(location_key, 0) + 1
         yield dict(source=location_key, ordinal=same_line[location_key], action=target,
                    actionVariants=action_variants, fields=list(dict.fromkeys(fields)), submits=submits)
@@ -245,7 +333,12 @@ def inventory():
             methods.extend((method, "|") for method in INLINE_METHOD.findall(tail))
             if not methods:
                 continue
-            for endpoint in route_paths(path, expression.strip(), constants, source):
+            binding = expression.strip()
+            endpoints = route_paths(path, binding, constants, source)
+            if not endpoints and (path, binding) not in PRIVATE_BINDINGS:
+                site = location(path, source, offset)
+                raise ValueError(f"{site} has an unresolved write-route binding: {binding}")
+            for endpoint in endpoints:
                 if (not endpoint.startswith("/") or endpoint.startswith("/internal/")
                         or endpoint in NON_BROWSER or endpoint.startswith("/api/v1/game-auth/")
                         or path == "crates/admin/src/control/http.rs"

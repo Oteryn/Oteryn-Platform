@@ -167,6 +167,47 @@
   },
   {
     "crate": "admin",
+    "route": "/console",
+    "actor": "staff",
+    "method": "GET",
+    "status": 403,
+    "disabled": {"flag": "OTERYN_ADMIN_CONSOLE", "status": 404},
+    "reason": "Platform-only staff lack the Game read permission"
+  },
+  {
+    "crate": "admin",
+    "route": "/console/dashboard",
+    "actor": "staff",
+    "method": "GET",
+    "status": 403,
+    "reason": "Platform-only staff lack the Game read permission"
+  },
+  {
+    "crate": "admin",
+    "route": "/console/worlds",
+    "actor": "staff",
+    "method": "GET",
+    "status": 403,
+    "reason": "Platform-only staff lack the Game read permission"
+  },
+  {
+    "crate": "admin",
+    "route": "/console/nodes",
+    "actor": "staff",
+    "method": "GET",
+    "status": 403,
+    "reason": "Platform-only staff lack the Game read permission"
+  },
+  {
+    "crate": "admin",
+    "route": "/console/database",
+    "actor": "staff",
+    "method": "GET",
+    "status": 403,
+    "reason": "Platform-only staff lack the Game read permission"
+  },
+  {
+    "crate": "admin",
     "route": "/admin/control/step-up",
     "actor": "staff",
     "method": "GET",
@@ -220,6 +261,14 @@
     "method": "GET",
     "status": 200,
     "reason": "page, redirect alias or resource read"
+  },
+  {
+    "crate": "identity",
+    "route": "/{lang}/admin/roles/confirm",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff password confirmation requires grant access"
   },
   {
     "crate": "atlas",
@@ -312,6 +361,14 @@
   {
     "crate": "bazaar",
     "route": "/{lang}/account/bazaar",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "page, redirect alias or resource read"
+  },
+  {
+    "crate": "bazaar",
+    "route": "/{lang}/account/bazaar/activity",
     "actor": "player",
     "method": "GET",
     "status": 200,
@@ -836,6 +893,46 @@
     "method": "POST",
     "status": 403,
     "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/operations/flags",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "permissioned Platform operations dashboard or read-only CSV export"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/operations/health",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "permissioned Platform operations dashboard or read-only CSV export"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/operations/rate-limits",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "permissioned Platform operations dashboard or read-only CSV export"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/operations/rate-limits.csv",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "permissioned Platform operations dashboard or read-only CSV export"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/operations/statistics",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "permissioned Platform operations dashboard or read-only CSV export"
   },
   {
     "crate": "content",
@@ -1768,6 +1865,22 @@
     "reason": "signed test-provider protocol refuses absent signature; positive flow in wallet-topup.spec.mjs"
   },
   {
+    "crate": "store",
+    "route": "/{lang}/account/store-orders",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "buyer can open order history"
+  },
+  {
+    "crate": "store",
+    "route": "/{lang}/account/store-orders/{id}",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "missing or foreign order is hidden"
+  },
+  {
     "crate": "support",
     "route": "/{lang}/support/reports",
     "actor": "player",
@@ -1790,6 +1903,30 @@
     "method": "GET",
     "status": 404,
     "reason": "missing fixture reference is refused"
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/support/appeals",
+    "actor": "owner",
+    "method": "GET",
+    "status": 200,
+    "reason": "signed-in player can read their appeal list"
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/support/appeals/{id}",
+    "actor": "owner",
+    "method": "GET",
+    "status": 404,
+    "reason": "missing sanction reference is refused"
+  },
+  {
+    "crate": "support",
+    "route": "/{lang}/support/appeals/{id}",
+    "actor": "owner",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
   },
   {
     "crate": "support",
@@ -2414,6 +2551,78 @@
     "method": "GET",
     "status": 200,
     "reason": "page, redirect alias or resource read"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/commerce/reconcile",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "existing entry shows versioned payment evidence"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/commerce/reconcile",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before review"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/commerce/cancellations/{id}",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before cancellation"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/store-catalog",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff can read active offers and proposals"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/store-catalog",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before proposal"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/store-activation",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff can inspect verified catalog revisions"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/store-activation",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before activation"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/payment-review",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff can search payments and reconciliation evidence"
+  },
+  {
+    "crate": "admin",
+    "route": "/admin/payment-review",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before review"
   },
   {
     "crate": "identity",

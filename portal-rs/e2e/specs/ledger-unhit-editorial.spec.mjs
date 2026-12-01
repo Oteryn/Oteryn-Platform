@@ -38,7 +38,12 @@ test('staff creates and edits a bilingual announcement', async ({browser}, info)
   test.setTimeout(300_000);
   const {context, page} = await isolatedAdmin(browser, info);
   try {
+    const locale = info.project.metadata.locale;
+    await page.setExtraHTTPHeaders({'accept-language': locale});
+    expect((await page.goto('/admin/announcements')).status()).toBe(200);
+    await expect(page.locator('html')).toHaveAttribute('lang', locale);
     expect((await page.goto('/admin/announcements/create')).status()).toBe(200);
+    await expect(page.getByRole('button', {name: locale === 'pl' ? 'Zapisz ogłoszenie' : 'Save announcement', exact: true})).toBeVisible();
     const title = `Ledger announcement ${randomUUID()}`;
     await submit(page, 'main form', {
       title,
@@ -47,6 +52,7 @@ test('staff creates and edits a bilingual announcement', async ({browser}, info)
       body_pl: 'Lokalny komunikat redakcyjny.',
     });
     await expect(page).toHaveURL(/\/admin\/announcements\/[a-f0-9-]+\/edit$/);
+    await expect(page.locator('html')).toHaveAttribute('lang', locale);
     await expect(page.locator('textarea[name=title]')).toHaveValue(title);
     await submit(page, 'main form', {body: 'Updated local editorial announcement.'});
     expect((await page.reload()).status()).toBe(200);
@@ -114,11 +120,12 @@ test('staff uses the editorial PUT endpoints to edit news and publish an event',
     const updatedNews = await page.request.put(newsPath, {
       form: {...newsData, body: 'News updated with PUT.'}, headers, maxRedirects: 0,
     });
-    expect(updatedNews.status()).toBe(302);
+    expect(updatedNews.status()).toBe(303);
     expect((await page.goto(`/en/news/${slug}`)).status()).toBe(200);
     await expect(page.locator('main')).toContainText('News updated with PUT.');
 
     expect((await page.goto('/admin/events/create')).status()).toBe(200);
+    const reason = 'Verify the editorial schedule and published details';
     await submit(page, 'main form', {
       reason: 'Create an editorial event',
       starts_at: new Date(Date.now() - 3_600_000).toISOString().slice(0, 16),

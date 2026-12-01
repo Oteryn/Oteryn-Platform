@@ -30,7 +30,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -422,23 +422,13 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
         pool,
     })
 }
-/// Embedders must wrap these routes with web::guarded (trusted staff context + CSRF).
-const GM_NAV_OPERATIONS: [Operation; 4] = [
-    Operation::Overview,
-    Operation::Worlds,
-    Operation::Nodes,
-    Operation::Database,
-];
-
 async fn navigation<P: Permissions>(
     permissions: &P,
     context: CheckContext,
     language: &str,
 ) -> Vec<panels::Link> {
     let mut registry = panels::Registry::default();
-    for (&(route, label, permission), operation) in
-        rbac::GM_PANEL_SECTIONS.iter().zip(GM_NAV_OPERATIONS)
-    {
+    for &(route, label, permission, operation) in rbac::GM_PANEL_SECTIONS {
         registry.register(
             permissions.check(context, operation).await.is_ok(),
             panels::Entry {
@@ -456,6 +446,7 @@ async fn landing<P: Permissions, C: Channel>(
     State(s): State<Arc<Console<P, C>>>,
     Extension(context): Extension<CheckContext>,
     headers: HeaderMap,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
     Query(q): Query<Selection>,
 ) -> Result<Response, Error> {
     if !s.enabled {
@@ -463,14 +454,20 @@ async fn landing<P: Permissions, C: Channel>(
     }
     q.validate()?;
     s.permissions.navigation(context).await?;
-    let links = navigation(&s.permissions, context, lang(&headers, &q)).await;
+    let links = navigation(
+        &s.permissions,
+        context,
+        lang(&headers, chrome.as_deref(), &q),
+    )
+    .await;
     let first = links.first().ok_or(Error::Denied)?;
     Ok(Redirect::to(&first.url).into_response())
 }
 
+/// Embedders must wrap these routes with web::guarded (trusted staff context + CSRF).
 fn routes<P: Permissions, C: Channel>(console: Console<P, C>) -> Router {
     Router::new()
-        .route(Panel::Gm.root(), get(landing::<P, C>))
+        .route("/console", get(landing::<P, C>))
         .route(
             "/console/dashboard",
             get(dashboard_page::<P, C>).post(submit::<P, C>),
@@ -508,6 +505,18 @@ pub fn router<P: Permissions, C: Channel, I: web::StaffSession, A: AccountStateR
     .route_layer(axum::middleware::from_fn(locale::response_language))
 }
 
+fn lang(
+    headers: &HeaderMap,
+    chrome: Option<&oteryn_ui::Chrome>,
+    selection: &Selection,
+) -> &'static str {
+    match selection.lang.as_deref() {
+        Some("pl") => "pl",
+        Some("en") => "en",
+        _ => oteryn_web::negotiate(headers).code(),
+    }
+}
+
 fn with_refusal_locale(router: Router) -> Router {
     router.route_layer(axum::middleware::from_fn(console_refusal_locale))
 }
@@ -522,8 +531,8 @@ async fn console_refusal_locale(
     if selection.validate().is_err() {
         return next.run(request).await;
     }
-    let locale = lang(request.headers(), &selection);
     let existing = request.extensions().get::<oteryn_ui::Chrome>();
+    let locale = lang(request.headers(), existing, &selection);
     let chrome = existing
         .filter(|chrome| selection.lang.is_none() || chrome.lang == locale)
         .cloned()
@@ -645,7 +654,7 @@ async fn render<P: Permissions, C: Channel>(
     s: Arc<Console<P, C>>,
     context: CheckContext,
     session: BrowserSession,
-    headers: HeaderMap,
+    language: &'static str,
     q: Selection,
     operations: &[Operation],
 ) -> Result<Response, Error> {
@@ -653,7 +662,6 @@ async fn render<P: Permissions, C: Channel>(
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     q.validate()?;
-    let language = locale::select(q.lang.as_deref(), &headers).ok_or(Error::Invalid)?;
     if q.target.is_some()
         && !operations
             .iter()
@@ -823,6 +831,7 @@ macro_rules! page_handler {
             Extension(context): Extension<CheckContext>,
             Extension(session): Extension<BrowserSession>,
             headers: HeaderMap,
+            chrome: Option<Extension<oteryn_ui::Chrome>>,
             Query(mut q): Query<Selection>,
         ) -> Result<Response, Error> {
             if q.agent.as_deref() == Some("") {
@@ -832,7 +841,8 @@ macro_rules! page_handler {
                 q.target = None;
             }
             let op = if q.target.is_some() { $detail } else { $base };
-            render(s, context, session, headers, q, &[op]).await
+            let language = lang(&headers, chrome.as_deref(), &q);
+            render(s, context, session, language, q, &[op]).await
         }
     };
 }
@@ -844,6 +854,7 @@ async fn database_page<P: Permissions, C: Channel>(
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     headers: HeaderMap,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
     Query(mut q): Query<Selection>,
 ) -> Result<Response, Error> {
     if q.agent.as_deref() == Some("") {
@@ -856,7 +867,7 @@ async fn database_page<P: Permissions, C: Channel>(
         s,
         context,
         session,
-        headers,
+        lang(&headers, chrome.as_deref(), &q),
         q,
         &[Operation::Database, Operation::Migrations],
     )

@@ -10,6 +10,7 @@ use std::future::Future;
 use uuid::Uuid;
 
 mod edit;
+mod edits;
 pub mod http;
 mod projection;
 mod search;

@@ -2,8 +2,10 @@
 //! deliberately no public publishing endpoint. A UTC day is complete only when
 //! all three puzzles are answered correctly. Each puzzle permits one attempt.
 mod assets;
+mod cli_publication;
 mod http;
 mod publication;
+pub use cli_publication::{PreparedPublication, Publication as CliPublication};
 mod store;
 
 pub use assets::Media;

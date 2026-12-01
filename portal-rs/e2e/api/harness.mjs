@@ -11,10 +11,18 @@ import { trustHarnessCa } from '../trust.mjs';
 
 const e2e = fileURLToPath(new URL('../', import.meta.url));
 // An existing Playwright worker can use the isolated portal through exercise.
-export async function run({ config, args, portalOptions = {}, harnessEnv = {} }, exercise) {
+export async function run({ config, args, portalOptions = {}, harnessEnv = {}, browser = false }, exercise) {
   const binary = path.resolve(process.env.PORTAL_E2E_BINARY
     || path.join(e2e, '../target/debug/oteryn-portal'));
   fs.accessSync(binary, fs.constants.X_OK);
+  // run.mjs trusts the shared browser harness CA before launching Playwright.
+  const browserTls = browser ? {
+    OTERYN_NATIVE_TLS_CERT_FILE: process.env.OTERYN_INTERNAL_TLS_CERT_FILE,
+    OTERYN_NATIVE_TLS_KEY_FILE: process.env.OTERYN_INTERNAL_TLS_KEY_FILE,
+  } : {};
+  if (Object.values(browserTls).some(file => !file)) {
+    throw new Error('Start the shared browser harness and launch this spec with run.mjs');
+  }
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'portal-api-contracts-'));
   const output = path.join(scratch, 'harness');
   const launch = path.join(scratch, 'launch-portal.mjs');
@@ -63,6 +71,7 @@ export async function run({ config, args, portalOptions = {}, harnessEnv = {} },
     env: { ...process.env, ...${JSON.stringify(options)},
       OTERYN_NATIVE_TLS_CERT_FILE: process.env.OTERYN_INTERNAL_TLS_CERT_FILE,
       OTERYN_NATIVE_TLS_KEY_FILE: process.env.OTERYN_INTERNAL_TLS_KEY_FILE,
+      ...${JSON.stringify(browserTls)},
       SSL_CERT_FILE: process.env.OTERYN_INTERNAL_TLS_CLIENT_CA_FILE,
     }, stdio: 'inherit',
   });

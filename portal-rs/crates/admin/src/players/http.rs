@@ -127,6 +127,7 @@ struct Action {
 #[template(path = "page.html", config = "src/players/askama.toml")]
 struct Page {
     lang: &'static str,
+    audit_label: Option<String>,
     title: String,
     search: String,
     query_label: String,
@@ -228,6 +229,7 @@ impl Page {
 
     fn new(lang: &'static str) -> Self {
         Self {
+            audit_label: None,
             lang,
             title: text(lang, "title"),
             search: text(lang, "search"),

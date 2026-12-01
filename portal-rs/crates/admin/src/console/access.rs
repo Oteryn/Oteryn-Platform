@@ -40,7 +40,10 @@ impl IntoResponse for Error {
         match self {
             Self::Denied => StatusCode::FORBIDDEN,
             Self::BadInput => StatusCode::BAD_REQUEST,
-            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Conflict => StatusCode::CONFLICT,
+            Self::Unavailable | Self::SanctionsUnavailable | Self::Terminal(..) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::Read(error, lang) => {
                 return super::locale::error_page(lang, error.status(), tr(lang, error.key()));
             }
@@ -222,44 +225,8 @@ impl<A: crate::rbac::AccountStateReader> StoredMetadata<A> {
         }
     }
 }
-impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMetadata<A> {
-    fn for_session(&self, session: oteryn_web::session::BrowserSession) -> Self {
-        let mut backend = self.clone();
-        backend.session = Some(session);
-        backend
-    }
-    async fn permitted(&self, actor: CheckContext, permission: &'static str) -> bool {
-        let Ok(permission) = permission.parse::<Permission>() else {
-            return false;
-        };
-        self.auth.check(actor, permission).await.is_ok()
-    }
-    async fn advertised(&self, operation: &str) -> bool {
-        if crate::control::catalog::advertised_kind(operation, 1)
-            != Some(crate::control::signer::Kind::Query)
-        {
-            return false;
-        }
-        let Ok(agents) = self.store.agents().await else {
-            return false;
-        };
-        // Without a target-specific query adapter, multiple live owners are ambiguous.
-        let mut live = agents.into_iter().filter(|a| a.connected);
-        let Some(agent) = live.next() else {
-            return false;
-        };
-        live.next().is_none()
-            && self
-                .channel
-                .as_ref()
-                .is_some_and(|channel| channel.has_result_authority(&agent))
-            && agent.advertised_operations.iter().any(|op| {
-                op.operation == operation
-                    && op.operation_version == 1
-                    && op.kind == crate::control::Kind::Query
-            })
-    }
-    async fn players(
+impl<A: crate::rbac::AccountStateReader + Clone + 'static> StoredMetadata<A> {
+    async fn player_query(
         &self,
         actor: CheckContext,
         input: &super::players::Input,
@@ -339,13 +306,29 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         self.auth.check(actor, permission).await.is_ok()
     }
     async fn advertised(&self, operation: &str) -> bool {
-        let Ok(mut conn) = self.pool.acquire().await else {
+        if crate::control::catalog::advertised_kind(operation, 1)
+            != Some(crate::control::signer::Kind::Query)
+        {
+            return false;
+        }
+        let Ok(agents) = self.store.agents().await else {
             return false;
         };
-        self.store
-            .sole_live_query_agent(&mut conn, operation)
-            .await
-            .is_ok_and(|agent| agent.is_some())
+        // Without a target-specific query adapter, multiple live owners are ambiguous.
+        let mut live = agents.into_iter().filter(|a| a.connected);
+        let Some(agent) = live.next() else {
+            return false;
+        };
+        live.next().is_none()
+            && self
+                .channel
+                .as_ref()
+                .is_some_and(|channel| channel.has_result_authority(&agent))
+            && agent.advertised_operations.iter().any(|op| {
+                op.operation == operation
+                    && op.operation_version == 1
+                    && op.kind == crate::control::Kind::Query
+            })
     }
 
     async fn players(
@@ -666,6 +649,8 @@ pub(crate) struct Page {
     pub is_access: bool,
     pub approvals: String,
     pub sanction_reviews: Option<String>,
+    pub retries: Vec<super::players::Retry>,
+    pub retry_csrf: String,
     pub search: bool,
     pub csrf: String,
     pub audit_filter: Option<super::audit::Filter>,
@@ -709,6 +694,8 @@ impl Page {
             is_access: title == "access",
             approvals: tr(lang, "approvals"),
             sanction_reviews: None,
+            retries: Vec::new(),
+            retry_csrf: String::new(),
             search: false,
             csrf: String::new(),
             audit_filter: None,

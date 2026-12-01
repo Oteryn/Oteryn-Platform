@@ -488,6 +488,7 @@ pub(super) async fn retry<B: Backend>(
         _ => return Err(Error::BadInput),
     };
     let input = Input {
+        remediation: None,
         q: None,
         lang: form.lang,
         character: Some(form.character),

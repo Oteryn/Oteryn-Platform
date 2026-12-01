@@ -37,6 +37,15 @@ impl Change<'_> {
             Self::SetPermissions { role, .. } => (None, Some(*role)),
             Self::Grant { account, .. } | Self::Revoke { account, .. } => (Some(*account), None),
         };
+        Self::revoke_affected_browser_credentials(connection, context, account, role).await
+    }
+
+    pub(crate) async fn revoke_affected_browser_credentials(
+        connection: &mut PgConnection,
+        context: CheckContext,
+        account: Option<Uuid>,
+        role: Option<Uuid>,
+    ) -> Result<(), Error> {
         let expiry = super::SessionExpiry::capture(connection, context).await?;
         sqlx::query("WITH affected AS (SELECT $1::uuid AS id WHERE $1 IS NOT NULL UNION ALL SELECT account_id FROM account_roles WHERE role_id=$2),
             revoked_sessions AS (DELETE FROM web_sessions WHERE account_id IN (SELECT id FROM affected))
@@ -108,13 +117,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         self.check_in(connection, context, Permission::ManageRoles)
             .await?;
         ensure_panel_role_grant(connection, role).await?;
-        if !grant_membership(connection, &self.accounts, context.account, account, role).await? {
-            return Ok(false);
-        }
-        Change::Grant { account, role }
-            .revoke_browser_credentials(connection, context)
-            .await?;
-        Ok(true)
+        grant_membership(connection, &self.accounts, context.account, account, role).await
     }
 
     async fn change_impl(
@@ -439,4 +442,147 @@ async fn role_holders(
         .bind(role)
         .fetch_all(connection)
         .await
+}
+
+async fn ensure_panel_role_grant(
+    connection: &mut sqlx::PgConnection,
+    role: Uuid,
+) -> Result<(), Error> {
+    if requires_grant_approval(connection, &[role]).await? {
+        Err(Error::Denied)
+    } else {
+        Ok(())
+    }
+}
+
+async fn grant_membership<A: AccountStateReader>(
+    connection: &mut sqlx::PgConnection,
+    accounts: &A,
+    actor: Uuid,
+    account: Uuid,
+    role: Uuid,
+) -> Result<bool, Error> {
+    require_role(connection, role).await?;
+    // A different manager must make the grant, and the recipient must be active.
+    if account == actor
+        || !matches!(
+            accounts.state_in(connection, account).await,
+            Ok(AccountState::Active)
+        )
+    {
+        return Err(Error::Denied);
+    }
+    let permissions: Vec<String> =
+        sqlx::query_scalar("SELECT permission FROM role_permissions WHERE role_id=$1")
+            .bind(role)
+            .fetch_all(&mut *connection)
+            .await?;
+    for permission in permissions {
+        let permission = permission.parse().map_err(|_| Error::Denied)?;
+        Authorizer::<A>::check_permission(connection, actor, permission).await?;
+    }
+    let result = sqlx::query(
+        "INSERT INTO account_roles (account_id, role_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(account)
+    .bind(role)
+    .execute(connection)
+    .await
+    .map_err(|error| {
+        if error
+            .as_database_error()
+            .and_then(|error| error.constraint())
+            == Some("role_grant_assisted_email_reversible")
+        {
+            Error::Denied
+        } else {
+            error.into()
+        }
+    })?;
+    Ok(result.rows_affected() == 1)
+}
+
+async fn set_role_permissions<A: AccountStateReader>(
+    connection: &mut PgConnection,
+    actor: CheckContext,
+    role: Uuid,
+    permissions: &[Permission],
+    may_grant_permissions: bool,
+) -> Result<Option<(Vec<String>, bool)>, Error> {
+    validate_permissions(permissions)?;
+    require_role(connection, role).await?;
+    let (key, built_in): (String, bool) =
+        sqlx::query_as("SELECT key,built_in FROM roles WHERE id=$1")
+            .bind(role)
+            .fetch_one(&mut *connection)
+            .await?;
+    restrict_analytics(&key, built_in, permissions)?;
+    let before: Vec<String> = sqlx::query_scalar(
+        "SELECT permission FROM role_permissions WHERE role_id = $1 ORDER BY permission",
+    )
+    .bind(role)
+    .fetch_all(&mut *connection)
+    .await?;
+    let after = permission_ids(permissions);
+    if before == after {
+        return Ok(None);
+    }
+    let mut changes_grants = false;
+    let mut adds_grant_permission = false;
+    for &permission in permissions {
+        if !before
+            .iter()
+            .any(|existing| existing == permission.as_str())
+        {
+            Authorizer::<A>::check_permission(connection, actor.account, permission).await?;
+            changes_grants = true;
+            adds_grant_permission |= permission == Permission::GrantRoles;
+        }
+    }
+    let mut escalates_grant = adds_grant_permission;
+    if changes_grants {
+        let (assigned, held): (bool, bool) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM account_roles WHERE role_id=$1),
+                    EXISTS(SELECT 1 FROM account_roles WHERE role_id=$1 AND account_id=$2)",
+        )
+        .bind(role)
+        .bind(actor.account)
+        .fetch_one(&mut *connection)
+        .await?;
+        escalates_grant |= assigned;
+        if held || (!may_grant_permissions && escalates_grant) {
+            return Err(Error::Denied);
+        }
+    }
+    sqlx::query("DELETE FROM role_permissions WHERE role_id = $1")
+        .bind(role)
+        .execute(&mut *connection)
+        .await?;
+    write_permissions(connection, role, permissions).await?;
+    sqlx::query("UPDATE roles SET updated_at = now() WHERE id = $1")
+        .bind(role)
+        .execute(connection)
+        .await?;
+    Ok(Some((before, escalates_grant)))
+}
+
+macro_rules! protected_role_sql {
+    () => { "(r.key IN ('owner','platform_admin') OR EXISTS(
+    SELECT 1 FROM role_permissions rp WHERE rp.role_id=r.id AND rp.permission IN ('admin.roles.manage','admin.roles.grant')
+))" };
+}
+pub(crate) use protected_role_sql;
+
+pub(crate) async fn requires_grant_approval(
+    connection: &mut sqlx::PgConnection,
+    roles: &[Uuid],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT EXISTS(SELECT 1 FROM roles r WHERE r.id=ANY($1) AND ",
+        protected_role_sql!(),
+        ")"
+    ))
+    .bind(roles)
+    .fetch_one(connection)
+    .await
 }

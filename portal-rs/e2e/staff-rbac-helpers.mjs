@@ -1,10 +1,10 @@
 import {expect} from '@playwright/test';
 import * as OTPAuth from 'otpauth';
+import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import {pool,csrfRejected,submit,register,login,password,waitForLoginBudget} from './helpers.mjs';
 export const unique=()=>`staff_rbac_${crypto.randomBytes(10).toString('hex')}`;
 // admin.spec writes this state; a shard without it signs in a seeded staff account instead.

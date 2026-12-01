@@ -114,14 +114,18 @@ test('personal export requires sudo and throttles repeat downloads', async ({pag
   const anonymous = await page.request.get(target, {maxRedirects: 0});
   expect(anonymous.status()).toBe(303);
   expect(anonymous.headers().location).toBe(`/${lang}/login`);
-  const malformed = await page.request.head(target, {
+  const invalidSession = await page.request.head(target, {
     headers: {cookie: '__Host-oteryn_session=malformed'},
     maxRedirects: 0,
   });
-  expect(malformed.status()).toBe(400);
+  expect(invalidSession.status()).toBe(400);
+  expect(invalidSession.headers().location).toBeUndefined();
+  expect(invalidSession.headers()['content-disposition']).toBeUndefined();
 
   const account = await loginSeededAccount(page, lang);
-  const needsSudo = await page.request.get(target, {maxRedirects: 0});
+  const needsSudo = await page.request.get(target, {
+    headers: {'sec-fetch-site': 'same-origin', accept: 'text/html'}, maxRedirects: 0,
+  });
   expect(needsSudo.status()).toBe(303);
   expect(needsSudo.headers().location).toBe(`/${lang}/account/sudo?return_to=export`);
   const source = testSource();

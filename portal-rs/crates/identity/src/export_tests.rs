@@ -1,5 +1,5 @@
 use super::{
-    http::{configured_router, router, session_cookie},
+    http::{configured_router, link_available, router, session_cookie},
     *,
 };
 use axum::{
@@ -212,32 +212,70 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
             .clone()
             .oneshot(request(axum::http::Method::POST)?)
             .await?;
-        assert_eq!(missing.status(), StatusCode::FORBIDDEN);
-        assert_eq!(count().await?, before);
-
-        post.headers_mut()
-            .insert("x-csrf-token", "c".repeat(64).parse()?);
-        let response = app.clone().oneshot(post).await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response.headers()[header::CACHE_CONTROL],
-            "no-store, private"
-        );
-        assert_eq!(
-            response.headers()[header::CONTENT_DISPOSITION],
-            "attachment; filename=\"account-data.json\""
-        );
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
-        let exported: Value = serde_json::from_slice(&body)?;
-        // The browser middleware refreshes the current session's last-seen time.
-        let mut expected = data.clone();
-        expected["sessions"][0]["last_seen_at"] =
-            sqlx::query_scalar("SELECT to_jsonb(last_seen_at) FROM web_sessions WHERE id_hash=$1")
-                .bind(Sha256::digest(token.as_bytes()).to_vec())
+        let app = router(pool.clone(), config.clone(), password_confirmation);
+        for locale in ["pl", "en"] {
+            let target = format!("/{locale}/account/privacy/export");
+            let request = |method| -> Result<_, Box<dyn std::error::Error>> {
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri(&target)
+                    .header(header::COOKIE, format!("__Host-oteryn_session={token}"))
+                    .extension(ConnectInfo("192.0.2.1:1000".parse::<SocketAddr>()?))
+                    .body(axum::body::Body::empty())
+                    .map_err(Into::into)
+            };
+            let count = || {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT coalesce(sum(count),0)::bigint FROM web_rate_limits",
+                )
                 .fetch_one(&pool)
+            };
+            let before = count().await?;
+            for method in [axum::http::Method::GET, axum::http::Method::HEAD] {
+                let response = app.clone().oneshot(request(method)?).await?;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(!response.headers().contains_key(header::CONTENT_DISPOSITION));
+                assert!(
+                    response.headers()[header::CONTENT_SECURITY_POLICY]
+                        .to_str()?
+                        .split(';')
+                        .any(|directive| directive.trim() == "frame-ancestors 'none'")
+                );
+                assert_eq!(count().await?, before);
+            }
+            let mut post = request(axum::http::Method::POST)?;
+            let missing = app
+                .clone()
+                .oneshot(request(axum::http::Method::POST)?)
                 .await?;
-        assert_eq!(exported, expected);
-        assert_eq!(count().await?, before + 2);
+            assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+            assert_eq!(count().await?, before);
+
+            post.headers_mut()
+                .insert("x-csrf-token", "c".repeat(64).parse()?);
+            let response = app.clone().oneshot(post).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, private"
+            );
+            assert_eq!(
+                response.headers()[header::CONTENT_DISPOSITION],
+                "attachment; filename=\"account-data.json\""
+            );
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+            let exported: Value = serde_json::from_slice(&body)?;
+            // The browser middleware refreshes the current session's last-seen time.
+            let mut expected = data.clone();
+            expected["sessions"][0]["last_seen_at"] = sqlx::query_scalar(
+                "SELECT to_jsonb(last_seen_at) FROM web_sessions WHERE id_hash=$1",
+            )
+            .bind(Sha256::digest(token.as_bytes()).to_vec())
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(exported, expected);
+            assert_eq!(count().await?, before + 2);
+        }
     }
     assert_eq!(data["consents"].as_array().map(Vec::len), Some(194));
     assert!(include_str!("export.rs").contains("FETCH FORWARD 64"));
@@ -254,6 +292,11 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
     ] {
         assert!(!encoded.contains(forbidden));
     }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        format!("__Host-oteryn_session={token}").parse()?,
+    );
     for (query, expected) in [
         ("UPDATE web_sessions SET sudo_until=NULL", Ok(None)),
         (
@@ -276,6 +319,11 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
         assert_eq!(
             stream_download(&pool, &config, &token).await.err(),
             Some(StatusCode::FORBIDDEN)
+        );
+        assert!(!link_available(&pool, &headers, id, false).await);
+        assert_eq!(
+            link_available(&pool, &headers, id, true).await,
+            query.ends_with("sudo_until=NULL")
         );
         for locale in ["en", "pl"] {
             let response = router(pool.clone(), config.clone(), true)
@@ -355,7 +403,7 @@ async fn audit3_unread_export_delivers_terminal_error() -> TestResult {
 async fn ordinary_browser_export(pool: &PgPool, token: &str) -> TestResult<Value> {
     use tower::ServiceExt;
 
-    let response = router(pool.clone(), ExportConfig { enabled: true })
+    let response = router(pool.clone(), ExportConfig { enabled: true }, true)
         .oneshot(journal_post(token, None, true)?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -517,7 +565,7 @@ async fn journal_opt_in_is_off_by_default() -> TestResult {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let (pool, admin, schema) = deadline_database::database(&url).await?;
     let (id, token) = journal_owner(&pool, "off", 'a').await?;
-    let app = router(pool.clone(), ExportConfig { enabled: true });
+    let app = router(pool.clone(), ExportConfig { enabled: true }, true);
     let response = app
         .clone()
         .oneshot(journal_post(&token, Some("include_journal=true"), true)?)

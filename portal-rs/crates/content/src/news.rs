@@ -100,11 +100,11 @@ struct Options {
     media_id: Option<Uuid>,
 }
 impl Options {
-    fn lang(&self, headers: &axum::http::HeaderMap) -> &str {
-        match self.lang.as_deref() {
-            Some("en") => "en",
-            Some(_) => "pl",
-            None => oteryn_ui::preferred_language(headers),
+    fn lang(&self) -> &str {
+        if self.lang.as_deref() == Some("en") {
+            "en"
+        } else {
+            "pl"
         }
     }
     fn staff_lang(&self, chrome: Option<&oteryn_ui::Chrome>, headers: &HeaderMap) -> &'static str {
@@ -119,12 +119,8 @@ impl Options {
         if !(1..=MAX_PAGE).contains(&n) {
             Err(StatusCode::UNPROCESSABLE_ENTITY)
         } else {
-            crate::staff_language(headers)
+            Ok((n - 1) * size)
         }
-    }
-    fn offset(&self, size: i64) -> Option<i64> {
-        let n = self.page.unwrap_or(1);
-        (1..=MAX_PAGE).contains(&n).then(|| (n - 1) * size)
     }
 }
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -316,24 +312,16 @@ fn excerpt(body: &str, limit: usize) -> String {
 async fn show(
     State(pool): State<PgPool>,
     Path(slug): Path<String>,
-    Query(_): Query<Options>,
-    OriginalUri(uri): OriginalUri,
-    headers: axum::http::HeaderMap,
-) -> Result<impl IntoResponse, StatusCode> {
-    let lang = oteryn_web::document_language(&uri, &headers).code();
-    let html = article(&pool, lang, &slug).await?;
-    Ok((
-        [(axum::http::header::CONTENT_LANGUAGE, lang.to_owned())],
-        html,
-    ))
+    Query(q): Query<Options>,
+) -> Result<Html<String>, StatusCode> {
+    article(&pool, q.lang(), &slug).await
 }
 async fn local_show(
     State(pool): State<PgPool>,
     Path((lang, slug)): Path<(String, String)>,
-) -> Result<impl IntoResponse, StatusCode> {
+) -> Result<Html<String>, StatusCode> {
     language(&lang)?;
-    let html = article(&pool, &lang, &slug).await?;
-    Ok(([(axum::http::header::CONTENT_LANGUAGE, lang)], html))
+    article(&pool, &lang, &slug).await
 }
 async fn article(pool: &PgPool, lang: &str, slug: &str) -> Result<Html<String>, StatusCode> {
     if !slug_valid(slug) {
@@ -576,7 +564,6 @@ async fn new(
     Extension(context): Extension<CheckContext>,
     Extension(auth): Extension<MutationAuthorization>,
     Extension(session): Extension<BrowserSession>,
-    headers: axum::http::HeaderMap,
     Query(q): Query<Options>,
     headers: HeaderMap,
     chrome: Option<Extension<oteryn_ui::Chrome>>,
@@ -604,7 +591,6 @@ async fn edit(
     ),
     Extension(session): Extension<BrowserSession>,
     Path(id): Path<Uuid>,
-    headers: axum::http::HeaderMap,
     Query(q): Query<Options>,
     (headers, chrome): (HeaderMap, Option<Extension<oteryn_ui::Chrome>>),
 ) -> Result<Html<String>, StatusCode> {

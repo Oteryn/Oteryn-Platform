@@ -2,10 +2,9 @@
 #[path = "../../../../test-support/clock.rs"]
 mod test_clock;
 use super::*;
-use axum::http::header;
 use axum::{
     body::{Body, to_bytes},
-    http::Request,
+    http::{Request, header},
 };
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -584,104 +584,16 @@
     ]
   },
   {
-    "template": "crates/support/src/tickets/page.html",
-    "line": 8,
-    "action": "/{lang}/support/tickets",
+    "template": "crates/support/templates/appeals/page.html",
+    "line": 27,
+    "action": "/{lang}/support/appeals/{id}",
     "method": "POST",
-    "route_pattern": "/{lang}/support/tickets",
+    "route_pattern": "/{lang}/support/appeals/{id}",
     "crate": "support",
     "fields": [
       "_csrf",
-      "body",
-      "category",
-      "request_key",
-      "subject"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "crates/support/src/tickets/page.html",
-    "line": 11,
-    "action": "/{lang}/support/tickets/{id}/read",
-    "method": "POST",
-    "route_pattern": "/{lang}/support/tickets/{id}/read",
-    "crate": "support",
-    "fields": [
-      "_csrf",
-      "after",
-      "reply"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "crates/support/src/tickets/page.html",
-    "line": 13,
-    "action": "/{lang}/admin/support/tickets/{id}/reply",
-    "method": "POST",
-    "route_pattern": "/{lang}/admin/support/tickets/{id}/reply",
-    "crate": "support",
-    "fields": [
-      "_csrf",
-      "body",
-      "internal",
-      "lock_version",
-      "reason"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "crates/support/src/tickets/page.html",
-    "line": 13,
-    "action": "/{lang}/support/tickets/{id}/reply",
-    "method": "POST",
-    "route_pattern": "/{lang}/support/tickets/{id}/reply",
-    "crate": "support",
-    "fields": [
-      "_csrf",
-      "body",
-      "internal",
-      "lock_version",
-      "reason"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "crates/support/src/tickets/page.html",
-    "line": 14,
-    "action": "/{lang}/admin/support/tickets/{id}/status",
-    "method": "POST",
-    "route_pattern": "/{lang}/admin/support/tickets/{id}/status",
-    "crate": "support",
-    "fields": [
-      "_csrf",
-      "lock_version",
-      "reason",
-      "status"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "crates/support/src/tickets/page.html",
-    "line": 14,
-    "action": "/{lang}/support/tickets/{id}/status",
-    "method": "POST",
-    "route_pattern": "/{lang}/support/tickets/{id}/status",
-    "crate": "support",
-    "fields": [
-      "_csrf",
-      "lock_version",
-      "reason",
-      "status"
+      "message",
+      "version"
     ],
     "buttons": [
       null
@@ -835,7 +747,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 25,
+    "line": 22,
     "action": "/{lang}/mfa/confirm",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/confirm",
@@ -851,23 +763,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 25,
-    "action": "/{lang}/mfa/replace/confirm",
-    "method": "POST",
-    "route_pattern": "/{lang}/mfa/replace/confirm",
-    "crate": "identity",
-    "fields": [
-      "_csrf",
-      "code",
-      "password"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "templates/account/mfa/page.html",
-    "line": 36,
+    "line": 33,
     "action": "/{lang}/mfa/enroll",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/enroll",
@@ -882,24 +778,7 @@
   },
   {
     "template": "templates/account/mfa/page.html",
-    "line": 42,
-    "action": "/{lang}/mfa/manage",
-    "method": "POST",
-    "route_pattern": "/{lang}/mfa/manage",
-    "crate": "identity",
-    "fields": [
-      "_csrf",
-      "action",
-      "code",
-      "password"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "templates/account/mfa/page.html",
-    "line": 56,
+    "line": 38,
     "action": "/{lang}/mfa/devices",
     "method": "POST",
     "route_pattern": "/{lang}/mfa/devices",
@@ -1015,7 +894,7 @@
   },
   {
     "template": "templates/admin/analytics.html",
-    "line": 5,
+    "line": 22,
     "action": "/admin/analytics",
     "method": "GET",
     "route_pattern": "/admin/analytics",
@@ -1032,7 +911,7 @@
   },
   {
     "template": "templates/admin/analytics.html",
-    "line": 5,
+    "line": 22,
     "action": "/admin/analytics/activity",
     "method": "GET",
     "route_pattern": "/admin/analytics/activity",
@@ -1049,7 +928,7 @@
   },
   {
     "template": "templates/admin/analytics.html",
-    "line": 5,
+    "line": 22,
     "action": "/admin/analytics/creatures",
     "method": "GET",
     "route_pattern": "/admin/analytics/creatures",
@@ -1066,7 +945,7 @@
   },
   {
     "template": "templates/admin/analytics.html",
-    "line": 5,
+    "line": 22,
     "action": "/admin/analytics/health",
     "method": "GET",
     "route_pattern": "/admin/analytics/health",
@@ -1083,7 +962,7 @@
   },
   {
     "template": "templates/admin/analytics.html",
-    "line": 5,
+    "line": 22,
     "action": "/admin/analytics/levels",
     "method": "GET",
     "route_pattern": "/admin/analytics/levels",
@@ -1100,7 +979,7 @@
   },
   {
     "template": "templates/admin/analytics_economy.html",
-    "line": 5,
+    "line": 13,
     "action": "/admin/analytics/economy",
     "method": "GET",
     "route_pattern": "/admin/analytics/economy",
@@ -1254,7 +1133,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 7,
+    "line": 6,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -1277,7 +1156,7 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 10,
+    "line": 9,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",
@@ -1296,7 +1175,26 @@
   },
   {
     "template": "templates/admin/roles.html",
-    "line": 19,
+    "line": 18,
+    "action": "/admin/roles",
+    "method": "POST",
+    "route_pattern": "/admin/roles",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "key",
+      "permissions"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "create-grant-role"
+      }
+    ]
+  },
+  {
+    "template": "templates/admin/roles.html",
+    "line": 28,
     "action": "/admin/roles",
     "method": "POST",
     "route_pattern": "/admin/roles",

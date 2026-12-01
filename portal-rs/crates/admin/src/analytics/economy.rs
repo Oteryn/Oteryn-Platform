@@ -21,8 +21,6 @@ enum UnavailableReason {
 
 #[derive(serde::Serialize)]
 struct Group {
-    #[serde(skip)]
-    label_key: &'static str,
     family: String,
     source: &'static str,
     columns: &'static str,
@@ -35,6 +33,7 @@ struct Group {
     age: u64,
     cells: Vec<EconomyCell>,
 }
+
 #[derive(Template)]
 #[template(path = "admin/analytics_economy.html", config = "src/web_askama.toml")]
 struct EconomyPage {
@@ -73,11 +72,22 @@ impl EconomyPage {
         self.text(key)
     }
 
-    fn group_label(&self, group: &Group, suffix: &str) -> String {
-        self.text(&format!("economy-{}-{suffix}", group.label_key))
+    fn group_label(&self, group: &Group, field: &str) -> String {
+        self.group_text(group, field)
+    }
+
+    fn group_text(&self, group: &Group, field: &str) -> String {
+        let family = match group.family.as_str() {
+            "economy_circulation_daily" => "circulation",
+            "economy_flows_daily" => "flows",
+            "economy_trades_daily" => "trades",
+            "economy_market_daily" => "market",
+            "economy_store_daily" => "store",
+            _ => "purchases",
+        };
+        self.text(&format!("ops-economy-{family}-{field}"))
     }
 }
-
 pub(super) async fn read<I: StaffSession, A: AccountStateReader>(
     s: Arc<Context<I, A>>,
     request: Request,
@@ -117,27 +127,20 @@ pub(super) async fn read<I: StaffSession, A: AccountStateReader>(
         .is_none_or(|expiry| expiry <= now);
     let released = end.checked_add(86400).is_some_and(|release| release <= now);
     let mut groups = Vec::new();
-    for (family, label_key, columns) in [
+    for (family, columns) in [
         (
             "economy_circulation_daily",
-            "circulation",
             "gold (end-of-day stock by location)",
         ),
-        ("economy_flows_daily", "flows", "gold_in / gold_out"),
-        ("economy_trades_daily", "trades", "trades / traded_gold"),
+        ("economy_flows_daily", "gold_in / gold_out"),
+        ("economy_trades_daily", "trades / traded_gold"),
         (
             "economy_market_daily",
-            "market",
             "traded_units / traded_gold / offers_created / median_unit_price",
         ),
-        (
-            "economy_store_daily",
-            "store",
-            "count / amount (currency units)",
-        ),
+        ("economy_store_daily", "count / amount (currency units)"),
     ] {
         let mut group = Group {
-            label_key,
             family: family.into(),
             source: "Game",
             columns,
@@ -199,6 +202,7 @@ pub(super) async fn read<I: StaffSession, A: AccountStateReader>(
     }
     let released = end.checked_add(86400).is_some_and(|release| release <= now);
     let mut purchased = Group {
+        unavailable_reason: None,
         family: "purchased — Platform wallet ledger (all worlds)".into(),
         source: "Platform",
         columns: "credited top-ups / coins; paid amounts in minor units by payment currency",
@@ -307,7 +311,6 @@ mod tests {
                 to: String::new(),
                 policy: String::new(),
                 groups: vec![Group {
-                    label_key: "circulation",
                     family: "economy_circulation_daily".into(),
                     source: "Game",
                     columns: "",

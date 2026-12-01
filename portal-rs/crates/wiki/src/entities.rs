@@ -156,17 +156,7 @@ fn language(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<&'static str, 
     match uri.path().split('/').nth(1) {
         Some("pl") => Ok("pl"),
         Some("en") => Ok("en"),
-        Some("wiki") => Ok(
-            if headers
-                .get(header::ACCEPT_LANGUAGE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.starts_with("pl"))
-            {
-                "pl"
-            } else {
-                "en"
-            },
-        ),
+        Some("wiki") => Ok(oteryn_ui::preferred_language(headers)),
         _ => Err(StatusCode::NOT_FOUND),
     }
 }
@@ -496,6 +486,12 @@ async fn list(
         Err(s) => return error(s, "en"),
     };
     if !KINDS.contains(&kind.as_str()) {
+        if uri.path().starts_with("/wiki/") {
+            let legacy = oteryn_web::redirects::redirect(OriginalUri(uri), headers).await;
+            if legacy.status() == StatusCode::MOVED_PERMANENTLY {
+                return legacy;
+            }
+        }
         return error(StatusCode::NOT_FOUND, lang);
     }
     let mut filters = match query {

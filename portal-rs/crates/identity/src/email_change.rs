@@ -279,7 +279,7 @@ impl Service {
             }
             return Ok(Outcome::Refused);
         };
-        if let Requester::SignedIn(actor) = requester {
+        if let Requester::SignedIn(actor) = &requester {
             if !actor.live(&mut tx).await? {
                 return Ok(Outcome::Refused);
             }
@@ -304,6 +304,21 @@ impl Service {
             return Ok(Outcome::Refused);
         }
         let kind = if input.backup { "backup" } else { "primary" };
+        // Carry staff provenance only when the authenticated owner explicitly
+        // requests the same address with their password and independent proof.
+        let assisted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM account_email_changes
+                WHERE account_id=$1 AND kind='primary' AND old_email=$2 AND new_email=$3
+                  AND initiated_by_staff AND applied_at IS NULL AND cancelled_at IS NULL
+                  AND reverted_at IS NULL AND expires_at>clock_timestamp())",
+        )
+        .bind(account)
+        .bind(&old)
+        .bind(&new)
+        .fetch_one(&mut *tx)
+        .await?;
+        let assisted = assisted && !input.backup && matches!(requester, Requester::SignedIn(_));
+        let immediate = !assisted && (input.recovery || input.backup);
         if input.recovery {
             if !self.revoke_sessions(&mut tx, account).await? {
                 return Ok(Outcome::Refused);

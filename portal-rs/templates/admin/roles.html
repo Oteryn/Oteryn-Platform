@@ -85,6 +85,17 @@
 {% call role_reason("create-reason") %}{% endcall %}
 <button class="op-button" name="action" value="create">{% if lang == "pl" %}Utwórz rolę{% else %}Create role{% endif %}</button>
 </form>
+{% if can_grant %}
+<form method="post" action="/admin/roles" class="op-stack">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<label for="grant-role-key">{% if lang == "pl" %}Klucz nowej roli z prawem nadawania ról{% else %}New role key with role-grant authority{% endif %}</label>
+<input class="op-input" id="grant-role-key" name="key" required maxlength="64">
+<label for="grant-role-permissions">{% if lang == "pl" %}Uprawnienia (oddzielone spacjami){% else %}Permissions (separated by spaces){% endif %}</label>
+<textarea class="op-input" id="grant-role-permissions" name="permissions" required>admin.roles.grant</textarea>
+{% call role_reason("create-grant-reason") %}{% endcall %}
+<button class="op-button" name="action" value="create-grant-role">{% if lang == "pl" %}Utwórz rolę z prawem nadawania ról{% else %}Create role with role-grant authority{% endif %}</button>
+</form>
+{% endif %}
 <form method="post" action="/admin/roles" class="op-stack">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <label for="edit-role">{{ role_label }}</label>

@@ -94,6 +94,10 @@ async fn private(request: Request, next: Next) -> Response {
             .insert(name, HeaderValue::from_static(value));
     }
     response
+        .headers_mut()
+        .entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
+    response
 }
 
 async fn unavailable() -> StatusCode {
@@ -249,6 +253,18 @@ struct CheckoutPage {
     refund_request: Uuid,
 }
 
+impl CheckoutPage {
+    fn response(&self) -> Response {
+        let mut response = oteryn_web::render(self);
+        // Chromium sends Origin: null on form POSTs from a no-referrer page.
+        response.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("same-origin"),
+        );
+        response
+    }
+}
+
 #[derive(Deserialize)]
 struct Decision {
     action: String,
@@ -329,7 +345,7 @@ async fn page(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let sandbox = !stripe && order.sandbox;
-    oteryn_web::render(&CheckoutPage {
+    CheckoutPage {
         locale,
         browser: sandbox && order.character_id.is_none(),
         review: order.review_required,
@@ -345,7 +361,34 @@ async fn page(
             && !order.review_required,
         refund_request: oteryn_core::new_id(),
         sandbox,
-    })
+    }
+    .response()
+}
+
+fn invalid_checkout_action(chrome: Option<Extension<Chrome>>, headers: &HeaderMap) -> Response {
+    if let Some(Extension(chrome)) = chrome {
+        let language = if chrome.lang == "pl" { "pl" } else { "en" };
+        return (
+            [(header::CONTENT_LANGUAGE, language)],
+            oteryn_ui::error(&chrome, StatusCode::BAD_REQUEST),
+        )
+            .into_response();
+    }
+    let language = if headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("pl"))
+    {
+        oteryn_web::Language::Pl
+    } else {
+        oteryn_web::Language::En
+    };
+    (
+        StatusCode::BAD_REQUEST,
+        [(header::CONTENT_LANGUAGE, language.code())],
+        language.text("error-400-description"),
+    )
+        .into_response()
 }
 
 /// CSRF is verified by the session layer before this runs.
@@ -354,6 +397,8 @@ async fn act(
     Extension(session): Extension<BrowserSession>,
     Path(order): Path<String>,
     Query(query): Query<CheckoutQuery>,
+    chrome: Option<Extension<Chrome>>,
+    headers: HeaderMap,
     Form(decision): Form<Decision>,
 ) -> Response {
     let Ok(locale) = query.locale() else {
@@ -381,7 +426,7 @@ async fn act(
     let paid = match decision.action.as_str() {
         "pay" => true,
         "fail" => false,
-        _ => return StatusCode::BAD_REQUEST.into_response(),
+        _ => return invalid_checkout_action(chrome, &headers),
     };
     match service.sandbox_complete(account, order, paid).await {
         Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
@@ -430,6 +475,55 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()[header::REFERRER_POLICY], policy);
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkout_form_keeps_the_origin_for_csrf_verification() {
+        let response = CheckoutPage {
+            locale: Locale("en"),
+            browser: true,
+            review: false,
+            sandbox: true,
+            awaiting: true,
+            refundable: false,
+            refund_request: Uuid::now_v7(),
+            csrf: "local-test-value".into(),
+            order_id: Uuid::now_v7(),
+            coins: 1,
+            price: "1.00 PLN".into(),
+            state: "Awaiting payment".into(),
+        }
+        .response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "same-origin");
+    }
+
+    #[tokio::test]
+    async fn invalid_checkout_action_has_localized_feedback() -> Result<(), axum::Error> {
+        for (lang, message) in [
+            ("en", "Check the request and try again."),
+            ("pl", "Sprawdź żądanie i spróbuj ponownie."),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static(lang));
+            let response = invalid_checkout_action(None, &headers);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            let body = to_bytes(response.into_body(), 256).await?;
+            assert_eq!(&body[..], message.as_bytes());
+
+            let chrome = oteryn_ui::Registry::default().chrome(
+                lang,
+                CHECKOUT_PATH,
+                oteryn_ui::Account::Anonymous,
+            );
+            let response = invalid_checkout_action(Some(Extension(chrome)), &headers);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            let body = to_bytes(response.into_body(), 128 * 1024).await?;
+            assert!(String::from_utf8_lossy(&body).contains(message));
         }
         Ok(())
     }

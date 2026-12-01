@@ -51,14 +51,17 @@ pub fn routes() -> Router<AppState> {
         )
         .merge(
             Router::new()
-                .route("/verify-email/correct", get(correction_form).post(correct))
+                .route(
+                    "/verify-email/correct",
+                    crate::html::get(correction_form).post(correct),
+                )
                 .route(
                     "/pl/verify-email/correct",
-                    get(correction_form).post(correct),
+                    crate::html::get(correction_form).post(correct),
                 )
                 .route(
                     "/en/verify-email/correct",
-                    get(correction_form).post(correct),
+                    crate::html::get(correction_form).post(correct),
                 )
                 .route_layer(axum::middleware::from_fn(gate_correction)),
         )

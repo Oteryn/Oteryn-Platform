@@ -29,6 +29,7 @@ pub enum Permission {
     AccountOwner,
     AccountPasskeys,
     Staff(&'static str),
+    PasskeyManagement,
 }
 
 #[derive(Clone, Copy, Debug)]

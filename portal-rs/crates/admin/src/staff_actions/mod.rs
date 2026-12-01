@@ -1,7 +1,7 @@
 //! Transactional staff form mutations. Mount routes behind the existing staff guard.
 use crate::{
     audit::{self, AuditContext, Entry},
-    rbac::{self, CheckContext, MutationAuthorization, MutationCheck, Permission},
+    rbac::{self, Change, CheckContext, MutationAuthorization, MutationCheck, Permission},
 };
 use axum::{http::StatusCode, response::Response};
 use oteryn_ui::Chrome;
@@ -73,7 +73,7 @@ impl Error {
             oteryn_ui::error_with_message(
                 chrome,
                 status,
-                &chrome.text("staff-action-reason-invalid"),
+                &chrome.text("staff-action-approved-reason-required"),
             )
         } else if matches!(self, Self::StepUp) {
             oteryn_ui::error_with_message(
@@ -91,6 +91,7 @@ impl From<rbac::Error> for Error {
     fn from(error: rbac::Error) -> Self {
         match error {
             rbac::Error::Denied => Self::Forbidden,
+            rbac::Error::Conflict => Self::Conflict,
             rbac::Error::InvalidInput | rbac::Error::RoleNotFound => Self::Invalid,
             rbac::Error::Storage(error) => error.into(),
         }
@@ -114,6 +115,7 @@ impl From<sqlx::Error> for Error {
 /// value types. Form data and arbitrary runtime values never reach this API.
 #[derive(Debug)]
 pub enum AuditChange {
+    Commerce(crate::commerce::audit_change::CommerceAudit),
     RoleGrant {
         account: Uuid,
         role: Uuid,
@@ -142,8 +144,16 @@ pub enum AuditChange {
 }
 
 impl AuditChange {
+    fn request_id(&self) -> Uuid {
+        match self {
+            Self::Commerce(change) => change.request_id(),
+            _ => Uuid::now_v7(),
+        }
+    }
+
     fn project(self) -> (&'static str, Uuid, Value, Value) {
         match self {
+            Self::Commerce(change) => change.project(),
             Self::RoleGrant { account, role } => (
                 "rbac.role.granted",
                 account,
@@ -272,39 +282,6 @@ where
         &permissions,
     )
     .await?;
-    check_step_up(&mut tx, guard.actor, action.step_up).await?;
-    let change = mutate(&mut tx, input).await?;
-    let changed = change.is_some();
-    if let Some(change) = change {
-        let (event, target, before, after) = change.project();
-        audit::append_with_reason(
-            &mut tx,
-            Entry {
-                context: AuditContext {
-                    actor: Some(guard.actor.account),
-                    request_id: Uuid::now_v7(),
-                },
-                action: event,
-                target: &target.to_string(),
-                before,
-                after,
-            },
-            Some(reason),
-        )
-        .await?;
-    }
-    for permission in permissions {
-        guard
-            .authority
-            .check(&mut tx, guard.actor, permission)
-            .await?;
-    }
-    check_step_up(&mut tx, guard.actor, action.step_up).await?;
-    if changed {
-        tx.commit().await?;
-    } else {
-        tx.rollback().await?;
-    }
     Ok(())
 }
 

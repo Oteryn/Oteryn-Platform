@@ -32,7 +32,7 @@ async function assertModuleNavigation(page) {
   }
 }
 
-export async function assertShell(page, {accessibility=true,status=200}={}) {
+export async function assertShell(page, {accessibility=true,status=200,isolateLanguageProbes=false}={}) {
   const home = isHome(page);
   if (home) {
     await expect(page.locator('header a.om-brand')).toHaveAttribute('aria-current','page');

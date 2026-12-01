@@ -54,11 +54,13 @@ for(const [path,label] of surfaces) test(gameRefusals[path]?`${label}: documente
    expect(challenge.headers().location).toBe(sudo);
    expect((await page.goto(sudo)).status()).toBe(200);
    await csrfRejected(page, sudo, {current_password: account.password});
-   const token = await page.locator('main input[name=_csrf]').inputValue();
-   const confirmed = await page.request.post(sudo, {
-     form: {_csrf: token, current_password: account.password},
-     headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
-   });
+   const passwordForm = page.locator('main form');
+   await passwordForm.locator('[name=current_password]').fill(account.password);
+   const [confirmed] = await Promise.all([
+     page.waitForResponse(response => response.request().method() === 'POST'
+       && new URL(response.url()).pathname === new URL(sudo, page.url()).pathname),
+     passwordForm.getByRole('button').click(),
+   ]);
    expect(confirmed.status()).toBe(302);
    expect(confirmed.headers().location).toBe(target);
    const exported=await page.request.post(target,await exportOptions(page,lang));

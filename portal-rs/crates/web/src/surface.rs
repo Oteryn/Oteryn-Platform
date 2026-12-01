@@ -96,6 +96,10 @@ impl Language {
             Self::En => "en",
         }
     }
+    /// Resolve the browser language preference from its cookie or Accept-Language.
+    pub fn from_headers(headers: &HeaderMap) -> Self {
+        negotiate(headers)
+    }
     /// Translate a message from the shared Fluent catalog.
     pub fn text(self, id: &str) -> String {
         message(self, id)
@@ -137,6 +141,10 @@ pub fn document_language(uri: &axum::http::Uri, headers: &HeaderMap) -> Language
         return Language::parse(lang).unwrap_or(Language::Pl);
     }
     negotiate(headers)
+}
+
+pub(crate) fn request_language(request: &Request) -> Language {
+    document_language(request.uri(), request.headers())
 }
 
 fn message(lang: Language, id: &str) -> String {
@@ -216,22 +224,132 @@ async fn switch_language(Path(lang): Path<String>) -> Response {
     response
 }
 
-fn wants_json(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|accept| {
-            accept.split(',').any(|item| {
-                let mut parts = item.trim().split(';');
-                parts.next() == Some("application/json") && !parts.any(|p| p.trim() == "q=0")
-            })
-        })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ErrorRepresentation {
+    DefaultHtml,
+    Html,
+    Json,
+    Unacceptable,
+}
+
+fn split_media_header(value: &str, delimiter: char) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    value.split(move |character| {
+        if escaped {
+            escaped = false;
+        } else if quoted && character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            quoted = !quoted;
+        } else if !quoted && character == delimiter {
+            return true;
+        }
+        false
+    })
+}
+
+fn accepts_utf8(value: &str) -> bool {
+    let Some(quoted) = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
+        return value.eq_ignore_ascii_case("utf-8");
+    };
+    let mut bytes = quoted.bytes();
+    b"utf-8".iter().all(|expected| {
+        let actual = match bytes.next() {
+            Some(b'\\') => bytes.next(),
+            other => other,
+        };
+        actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+    }) && bytes.next().is_none()
+}
+
+pub(crate) fn error_representation(headers: &HeaderMap) -> ErrorRepresentation {
+    use ErrorRepresentation::*;
+    if !headers.contains_key(header::ACCEPT) {
+        return DefaultHtml;
+    }
+
+    let mut html = (0, false, 0.0_f32);
+    let mut json = (0, false, 0.0_f32);
+    'media_range: for item in headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| split_media_header(value, ','))
+    {
+        let mut parts = split_media_header(item, ';').map(str::trim);
+        let range = parts.next().unwrap_or_default();
+        let mut quality = 1.0;
+        let mut requires_utf8 = false;
+        for parameter in parts.filter(|part| !part.is_empty()) {
+            let Some((name, value)) = parameter.split_once('=') else {
+                continue 'media_range;
+            };
+            let (name, value) = (name.trim(), value.trim());
+            if name.eq_ignore_ascii_case("q") {
+                quality = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|q| (0.0..=1.0).contains(q))
+                    .unwrap_or(0.0);
+            } else if name.eq_ignore_ascii_case("charset") && accepts_utf8(value) {
+                requires_utf8 = true;
+            } else {
+                continue 'media_range;
+            }
+        }
+
+        // HTML emits charset=utf-8. JSON has no media-type parameters.
+        // Apply the most specific matching range, including a q=0 exclusion.
+        for (exact, range_type, score) in [
+            ("text/html", "text/*", &mut html),
+            ("application/json", "application/*", &mut json),
+        ] {
+            if requires_utf8 && exact != "text/html" {
+                continue;
+            }
+            let specificity = if range.eq_ignore_ascii_case(exact) {
+                3
+            } else if range.eq_ignore_ascii_case(range_type) {
+                2
+            } else if range == "*/*" {
+                1
+            } else {
+                continue;
+            };
+            if (specificity, requires_utf8, quality) > *score {
+                *score = (specificity, requires_utf8, quality);
+            }
+        }
+    }
+
+    match (html, json) {
+        ((_, _, 0.0), (_, _, 0.0)) => Unacceptable,
+        ((1, false, h), (1, false, j)) if h == j => DefaultHtml,
+        ((hs, hp, h), (js, jp, j)) if (h, hs, hp) > (j, js, jp) => Html,
+        _ => Json,
+    }
+}
+
+pub(crate) fn oauth_protocol_path(path: &str) -> bool {
+    matches!(path, "/oauth/authorize" | "/oauth/token")
+}
+
+/// Whether the browser shell owns the response for this path.
+pub(crate) fn browser_path(path: &str) -> bool {
+    !matches!(path, "/api" | "/internal" | "/oauth/token")
+        && !path.starts_with("/api/")
+        && !path.starts_with("/internal/")
 }
 
 async fn policy(mut request: Request, next: Next) -> Response {
     let lang = request_language(&request);
     let chrome = request_chrome(&request, lang);
-    let json = wants_json(request.headers());
+    let representation = error_representation(request.headers());
+    let json = matches!(representation, ErrorRepresentation::Json);
     let path = request.uri().path().to_owned();
     let mut random = [0_u8; 32];
     let nonce = if getrandom::fill(&mut random).is_ok() {
@@ -253,6 +371,11 @@ async fn policy(mut request: Request, next: Next) -> Response {
         response = StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let status = response.status();
+    let form_refusal = !json
+        && response
+            .extensions()
+            .get::<crate::RenderedFormRefusal>()
+            .is_some();
     let registration_paused = !json
         && status == StatusCode::SERVICE_UNAVAILABLE
         && response
@@ -280,17 +403,19 @@ async fn policy(mut request: Request, next: Next) -> Response {
                 .get::<crate::search::SourceUnavailable>()
                 .is_some())
     {
-        let mut replacement = if json {
-            let error = serde_json::json!({"status": status.as_u16(), "error": message(lang, &format!("error-{}-title", status.as_u16()))});
-            (status, axum::Json(error)).into_response()
-        } else {
-            response
+        let mut replacement = match representation {
+            ErrorRepresentation::Json => {
+                let error = serde_json::json!({"status": status.as_u16(), "error": message(lang, &format!("error-{}-title", status.as_u16()))});
+                (status, axum::Json(error)).into_response()
+            }
+            ErrorRepresentation::Html | ErrorRepresentation::DefaultHtml => response
                 .extensions()
                 .get::<oteryn_ui::RefusalMessage>()
                 .map_or_else(
                     || oteryn_ui::error(&chrome, status),
                     |message| oteryn_ui::error_with_message(&chrome, status, &message.0),
-                )
+                ),
+            ErrorRepresentation::Unacceptable => status.into_response(),
         };
         // Preserve protocol metadata, but discard internal content and entity headers.
         for name in [
@@ -352,7 +477,7 @@ async fn policy(mut request: Request, next: Next) -> Response {
         .get(header::CONTENT_TYPE)
         .is_some_and(|value| value.as_bytes().starts_with(b"text/html"));
     if path.starts_with("/static/") && status.is_success() && !html {
-        if hashed_name(&path) {
+        let cache = if hashed_name(&path) {
             "public, max-age=31536000, immutable"
         } else {
             "public, max-age=300, must-revalidate"

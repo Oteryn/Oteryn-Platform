@@ -488,7 +488,6 @@ async fn admission_reuses_reconciled_dossier(
                                 target,
                                 params: json!({}),
                                 risk: control::RiskClass::R1,
-                                retry: None,
                             },
                         )
                         .await

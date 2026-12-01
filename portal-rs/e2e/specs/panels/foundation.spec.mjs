@@ -1,8 +1,9 @@
 import { escapeRegex } from '../../regex.mjs';
 import {expect, test} from '../../fixtures.mjs';
 import {createHash, randomBytes} from 'node:crypto';
-import {pool} from '../../helpers.mjs';
-import {query, rolePage, unique} from '../../staff-rbac-helpers.mjs';
+import {csrfRejected, exportOptions, pool} from '../../helpers.mjs';
+import {confirmStaffPassword, isolatedAdmin, membership, player, query, role, rolePage, unique} from '../../staff-rbac-helpers.mjs';
+import {assertShell} from '../../shell.mjs';
 
 const origin = process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443';
 const visit = (page, url) => page.goto(url, {waitUntil: 'domcontentloaded'});
@@ -140,11 +141,24 @@ test('panel navigation enforces scope and role grants require a reason', async (
     }
     await staffContext.addCookies([{name: 'portal_language', value: lang, url: origin}]);
     expect((await visit(admin, '/console/worlds')).status()).toBe(403);
+    for (const section of ['dashboard', 'worlds', 'nodes', 'database']) {
+      expect((await visit(admin, `/console/${section}?lang=${lang}`)).status(), section).toBe(403);
+      if (section === 'dashboard') {
+        expect(new URL(admin.url()).pathname).toBe('/console/dashboard');
+        await expect(admin.locator('html')).toHaveAttribute('lang',lang);
+        await assertShell(admin,{status:403});
+      }
+    }
+    // Shell probes include the other language and may update the locale cookie.
+    await staffContext.addCookies([{name: 'portal_language', value: lang, url: origin}]);
     await query(
       "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_viewer'",
       [staff],
     );
 
+    for (const section of ['dashboard', 'worlds', 'nodes', 'database']) {
+      expect((await visit(admin, `/console/${section}?lang=${lang}`)).status(), section).toBe(200);
+    }
     await visit(admin, dashboardUrl);
     await adminNav.getByRole('link', {name: label.gm}).click();
     const gmNav = admin.getByRole('navigation', {name: label.gm, exact: true});
@@ -161,6 +175,12 @@ test('panel navigation enforces scope and role grants require a reason', async (
       'aria-label', preferred === 'pl' ? 'Nawigacja główna' : 'Main navigation',
     );
     await staffContext.addCookies([{name: 'portal_language', value: lang, url: origin}]);
+    const saved = lang === 'pl' ? 'en' : 'pl';
+    expect((await visit(admin, `/language/${saved}`)).status()).toBe(200);
+    expect((await visit(admin, '/console')).status()).toBe(200);
+    await expect(admin).toHaveURL(new RegExp(`/console/dashboard\\?lang=${saved}$`));
+    await expect(admin.getByRole('navigation', {name: labels[saved].gm, exact: true})).toBeVisible();
+    expect((await visit(admin, `/language/${lang}`)).status()).toBe(200);
 
     const [{id: roleId}] = await query('INSERT INTO roles(key) VALUES($1) RETURNING id', [unique()]);
     await rolePage(admin, roleId);
@@ -179,6 +199,7 @@ test('panel navigation enforces scope and role grants require a reason', async (
     expect(await audit()).toEqual([]);
 
     const reason = 'role_assignment';
+    await query("UPDATE web_sessions SET sudo_until=clock_timestamp()-interval '1 second' WHERE account_id=$1", [staff]);
     const unconfirmed = await admin.request.post('/admin/roles', {
       form: {_csrf: csrf, action: 'grant', account: recipient, role: roleId, reason},
       maxRedirects: 0,
@@ -207,4 +228,85 @@ test('panel navigation enforces scope and role grants require a reason', async (
   } finally {
     await staffContext.close();
   }
+});
+
+test('staff confirmation and role creation keep their own credentials boundary', async ({page, browser}, info) => {
+  test.setTimeout(240_000);
+  const lang = info.project.metadata.locale;
+  const staff = await isolatedAdmin(browser, info);
+  try {
+    const owner = await player(page, lang);
+    expect((await visit(page, `/${lang}/admin/roles/confirm`)).status()).toBe(403);
+    const playerCredentials = process.env.OTERYN_ACCOUNT_CREDENTIALS === 'true';
+    expect((await visit(staff.page, `/${lang}/password/change`)).status()).toBe(playerCredentials ? 200 : 404);
+    await confirmStaffPassword(staff.page, lang, staff.account.password);
+
+    const ordinary = staff.page.locator('form:has(button[value=create])');
+    const privileged = staff.page.locator('form:has(button[value=create-grant-role])');
+    await expect(ordinary.locator('[name=reason]')).toHaveCount(0);
+    await expect(privileged.getByLabel(labels[lang].reason)).toBeVisible();
+    const key = unique();
+    const token = await privileged.locator('[name=_csrf]').inputValue();
+    const fields = {action: 'create-grant-role', key, permissions: 'admin.roles.grant'};
+    await csrfRejected(staff.page, '/admin/roles', {...fields, reason: 'role_assignment'});
+    const post = (form) => staff.page.request.post('/admin/roles', {
+      form: {...form, _csrf: token}, headers: {origin}, maxRedirects: 0,
+    });
+    expect((await post(fields)).status()).toBe(422);
+    expect(await query('SELECT id FROM roles WHERE key=$1', [key])).toEqual([]);
+    expect((await post({...fields, reason: 'role_assignment'})).status()).toBe(303);
+    expect(await query(`SELECT staff_reason FROM audit_log JOIN roles ON target=roles.id::text
+      WHERE action='rbac.role.created' AND roles.key=$1`, [key]))
+      .toEqual([{staff_reason: 'role_assignment'}]);
+
+    const ordinaryRole = await role(staff.page);
+    await membership(staff.page, owner.id, ordinaryRole, 'grant');
+  } finally {
+    await staff.context.close();
+  }
+});
+
+test('owner panel links follow export and cancellation eligibility', async ({page}, info) => {
+  const lang = info.project.metadata.locale;
+  const owner = await panelActor(page.context(), lang);
+  const credentials = process.env.OTERYN_ACCOUNT_CREDENTIALS === 'true';
+  const intake = process.env.PORTAL_ACCOUNT_TERMINATION_ENABLED === 'true';
+  const exportPath = `/${lang}/account/privacy/export`;
+  const deletePath = `/${lang}/account/privacy/delete`;
+  const nav = page.getByRole('navigation', {name: labels[lang].player, exact: true});
+  const exportLink = nav.getByRole('link', {name: labels[lang].export, exact: true});
+  const deleteLink = nav.getByRole('link', {name: labels[lang].deletion, exact: true});
+  expect((await visit(page, '/account')).status()).toBe(200);
+  await expect(exportLink).toHaveCount(credentials ? 1 : 0);
+  await expect(deleteLink).toHaveCount(intake ? 1 : 0);
+  expect((await page.request.get(exportPath, {maxRedirects: 0})).status()).toBe(credentials ? 303 : 403);
+  expect((await page.request.get(deletePath, {maxRedirects: 0})).status()).toBe(intake ? 200 : 404);
+  const logoutCsrf = await page.locator(`header form[action="/${lang}/logout"] [name=_csrf]`).first().inputValue();
+  const unconfirmed = await page.request.post(exportPath, {
+    form: {_csrf: logoutCsrf}, headers: {origin}, maxRedirects: 0,
+  });
+  expect(unconfirmed.status()).toBe(403);
+  expect(unconfirmed.headers()['content-disposition']).toBeUndefined();
+
+  await query("UPDATE web_sessions SET sudo_until=clock_timestamp()+interval '15 minutes' WHERE account_id=$1", [owner]);
+  await query("INSERT INTO account_terminations(account_id,scheduled_for) VALUES($1,now()+interval '7 days')", [owner]);
+  expect((await visit(page, '/account')).status()).toBe(200);
+  await expect(exportLink).toHaveAttribute('href', exportPath);
+  await expect(deleteLink).toHaveAttribute('href', deletePath);
+  const exported = await page.request.post(exportPath, await exportOptions(page, lang));
+  expect(exported.status()).toBe(200);
+  expect((await exported.json()).account.id).toBe(owner);
+  await deleteLink.click();
+  await expect(page).toHaveURL(new URL(deletePath, origin).href);
+  const cancel = page.locator(`main form[action="${deletePath}/cancel"]`);
+  await expect(cancel).toBeVisible();
+  const csrf = await cancel.locator('[name=_csrf]').inputValue();
+  const refusal = await page.request.post(`${deletePath}/cancel`, {
+    form: {_csrf: csrf, current_password: ''},
+    headers: {origin, accept: 'text/html'}, maxRedirects: 0,
+  });
+  expect(refusal.status()).toBe(422);
+  expect(await refusal.text()).toContain(`<html lang="${lang}"`);
+  expect(await query('SELECT cancelled_at FROM account_terminations WHERE account_id=$1', [owner]))
+    .toEqual([{cancelled_at: null}]);
 });

@@ -698,3 +698,22 @@ async fn display_round_trip(
         .await?;
     Ok(())
 }
+
+async fn seed_creation(
+    pool: &PgPool,
+    id: Uuid,
+    character: Uuid,
+    world: Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let create = Uuid::now_v7();
+    let mut created: serde_json::Value =
+        serde_json::from_str(include_str!("../commands/fixtures/create-receipt.json"))?;
+    created["operation_id"] = serde_json::json!(create);
+    created["account_id"] = serde_json::json!(id);
+    created["character_id"] = serde_json::json!(character);
+    created["world_id"] = serde_json::json!(world);
+    created["projection_revision"] = serde_json::json!("1");
+    sqlx::query("INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json,receipt_json,state) VALUES($1,$1,$2,'CreateCharacter',$3,'{}','',$4,'TERMINAL')")
+        .bind(create).bind(create.to_string()).bind(id).bind(created.to_string()).execute(pool).await?;
+    Ok(())
+}

@@ -1,7 +1,9 @@
 use super::*;
-use oteryn_identity::accounts::Accounts;
+use oteryn_identity::accounts::{Account, Accounts};
 use oteryn_world::{VersionStatus, WorldStore};
+use sqlx::{PgConnection, postgres::PgRow};
 use sqlx::{PgPool, Postgres, Row, Transaction};
+use tokio::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct Puzzles {
@@ -111,12 +113,65 @@ impl Puzzles {
         Ok(report.source_commit)
     }
 
+    pub(super) async fn lock_publication_day(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        day: Date,
+    ) -> Result<(), Error> {
+        // Match the operator path's lock order: active catalogue before day.
+        sqlx::query("SELECT version_id FROM world_active_version WHERE singleton FOR SHARE")
+            .execute(&mut **tx)
+            .await?;
+        // Lock the date even when it has no slots. The subsequent INSERT sees
+        // slots committed by the previous publisher before it released the lock.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock('puzzles_daily'::regclass::oid::int, $1::date - DATE '2000-01-01')",
+        )
+        .bind(day)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    // At midnight, wait for any in-flight replacement before reading this day.
+    // Release the date lock before taking world or account locks.
+    async fn read_day(&self) -> Result<(sqlx::Transaction<'_, sqlx::Postgres>, Date), Error> {
+        let mut tx = crate::browser::begin(&self.pool).await?;
+        let day = Self::lock_read_day(&mut tx).await?;
+        Ok((tx, day))
+    }
+
+    async fn lock_read_day(connection: &mut PgConnection) -> Result<Date, Error> {
+        let day = sqlx::query_scalar("SELECT (clock_timestamp() AT TIME ZONE 'UTC')::date")
+            .fetch_one(&mut *connection)
+            .await?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock_shared('puzzles_daily'::regclass::oid::int, $1::date - DATE '2000-01-01')",
+        )
+        .bind(day)
+        .execute(connection)
+        .await?;
+        Ok(day)
+    }
+
     pub(super) async fn insert_publication(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         day: Date,
         definition: &Definition,
         media: Option<Media>,
+    ) -> Result<Uuid, Error> {
+        self.lock_publication_day(tx, day).await?;
+        self.insert_daily(tx, day, definition, media, None).await
+    }
+
+    pub(super) async fn insert_daily(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        day: Date,
+        definition: &Definition,
+        media: Option<Media>,
+        publication_id: Option<Uuid>,
     ) -> Result<Uuid, Error> {
         self.visible_locked(tx, definition).await?;
         match (&media, definition.kind) {
@@ -140,9 +195,9 @@ impl Puzzles {
             _ => return Err(Error::Invalid),
         }
         let id = Uuid::now_v7();
-        let result = sqlx::query("INSERT INTO puzzles_daily (id,day,kind,world_version,definition,image) SELECT $1,$2,$3,$4,$5,$6 WHERE $2 >= (clock_timestamp() AT TIME ZONE 'UTC')::date ON CONFLICT (day,kind) DO NOTHING")
+        let result = sqlx::query("INSERT INTO puzzles_daily (id,day,kind,world_version,definition,image,publication_id) SELECT $1,$2,$3,$4,$5,$6,$7 WHERE $2 >= (clock_timestamp() AT TIME ZONE 'UTC')::date AND NOT EXISTS (SELECT 1 FROM puzzles_daily WHERE day=$2 AND world_version<>$4) ON CONFLICT (day,kind) DO NOTHING")
             .bind(id).bind(day).bind(definition.kind.key()).bind(definition.world_version)
-            .bind(sqlx::types::Json(definition)).bind(media.map(|media| media.bytes))
+            .bind(sqlx::types::Json(definition)).bind(media.map(|media| media.bytes)).bind(publication_id)
             .execute(&mut **tx).await?;
         if result.rows_affected() == 0 {
             return Err(Error::Conflict);

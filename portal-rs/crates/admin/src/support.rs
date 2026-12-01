@@ -7,6 +7,7 @@ use crate::{
     audit::{self, AuditContext, Entry},
     rbac::{AccountStateReader, Authorizer, CheckContext, Permission},
 };
+use oteryn_web::session::SessionMutationDeadline;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -190,13 +191,23 @@ pub enum Error {
     Invalid,
     #[error("conflict")]
     Conflict,
+    #[error("ticket version mismatch")]
+    StaleTicketVersion,
+    #[error("ticket state blocks the action")]
+    TicketStateConflict,
 }
 impl Command {
     pub fn area(&self) -> Area {
         match self {
-            Self::Reply { .. } | Self::TicketStatus { .. } => Area::Tickets,
-            Self::Moderate { .. } => Area::Reports,
+            Self::Reply { .. } | Self::TicketStatus { .. } | Self::AssignTicket { .. } => {
+                Area::Tickets
+            }
+            Self::Moderate { .. } | Self::VerifyReportTarget { .. } | Self::LinkSanction { .. } => {
+                Area::Reports
+            }
             Self::Sanction { .. }
+            | Self::ApplySanction { .. }
+            | Self::RevokeSanction { .. }
             | Self::ApproveSanction
             | Self::IssueGameSanction(_)
             | Self::CharacterSanction { .. }
@@ -324,7 +335,11 @@ impl Command {
                 matches!(
                     appeal_status.as_str(),
                     "reviewing" | "accepted" | "rejected"
-                ) && text(appeal_outcome, 4000, appeal_status != "reviewing")
+                ) && text(
+                    appeal_outcome,
+                    MAX_APPEAL_OUTCOME_LENGTH,
+                    appeal_status != "reviewing",
+                )
             }
         };
         if valid { Ok(()) } else { Err(Error::Invalid) }
@@ -333,6 +348,11 @@ impl Command {
     pub fn transition(&self, current: &str) -> Result<(), Error> {
         self.validate()?;
         let valid = match self {
+            Self::VerifyReportTarget { .. } | Self::LinkSanction { .. } => {
+                matches!(current, "submitted" | "under_review")
+            }
+            Self::ApplySanction { .. } => current == "active",
+            Self::RevokeSanction { .. } => current == "active",
             Self::Reply { .. } | Self::AssignTicket { .. } => {
                 matches!(current, "open" | "waiting_staff" | "waiting_user")
             }
@@ -354,6 +374,11 @@ impl Command {
     }
     fn audit_action(&self) -> Option<&'static str> {
         Some(match self {
+            Self::AssignTicket { .. } => "support.ticket_assigned",
+            Self::VerifyReportTarget { .. } => "support.report_target_verified",
+            Self::LinkSanction { .. } => "support.report_sanction_linked",
+            Self::ApplySanction { .. } => "support.enforcement_sanction_applied",
+            Self::RevokeSanction { .. } => "support.enforcement_sanction_revoked",
             Self::Reply { internal: true, .. } => "support.ticket_internal_note_added",
             Self::Reply { .. } => "support.ticket_replied",
             Self::TicketStatus { .. } => "support.ticket_status_changed",
@@ -623,6 +648,28 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
     version: i64,
     command: &Command,
 ) -> Result<(), Error> {
+    execute_with_deadline(
+        pool,
+        auth,
+        backend,
+        context,
+        (id, version),
+        command,
+        (None, None),
+    )
+    .await
+}
+
+async fn execute_with_deadline<A: AccountStateReader, B: Backend>(
+    pool: &PgPool,
+    auth: &Authorizer<A>,
+    backend: &B,
+    context: CheckContext,
+    target: (Uuid, i64),
+    command: &Command,
+    (deadline, reason): (Option<&SessionMutationDeadline>, Option<&str>),
+) -> Result<(), Error> {
+    let (id, version) = target;
     if id.is_nil()
         || version < 1
         || (matches!(
@@ -659,8 +706,12 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
     } else {
         None
     };
-    let mut tx = pool.begin().await.map_err(|_| Error::Unavailable)?;
     // Preparation precedes the RBAC fence, but retains its bounded lock waits.
+    let mut tx = match deadline {
+        Some(deadline) => deadline.begin(pool).await,
+        None => pool.begin().await,
+    }
+    .map_err(|_| Error::Unavailable)?;
     crate::rbac::mutation_budget(&mut tx)
         .await
         .map_err(|_| Error::Unavailable)?;
@@ -688,7 +739,7 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
         let (before, after) = backend
             .apply(&mut tx, context, id, version, command)
             .await?;
-        audit::append(
+        audit::append_with_reason(
             &mut tx,
             Entry {
                 context: AuditContext {
@@ -700,23 +751,26 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
                 before,
                 after,
             },
+            reason,
         )
         .await
         .map_err(|_| Error::Unavailable)?;
     }
-    crate::rbac::authorize_mutation(
-        &mut tx,
-        &[context.account],
-        auth,
-        context,
-        &[Permission::Access, command.area().permission()],
-    )
-    .await
-    .map_err(|error| match error {
+    let expiry = crate::rbac::SessionExpiry::capture(&mut tx, context)
+        .await
+        .map_err(commit_authorization_error)?;
+    expiry
+        .arm_commit(&mut tx, deadline.is_some())
+        .await
+        .map_err(commit_authorization_error)?;
+    tx.commit().await.map_err(|_| Error::Unavailable)
+}
+
+fn commit_authorization_error(error: crate::rbac::Error) -> Error {
+    match error {
         crate::rbac::Error::Storage(_) => Error::Unavailable,
         _ => Error::Denied,
-    })?;
-    tx.commit().await.map_err(|_| Error::Unavailable)
+    }
 }
 
 #[cfg(test)]
@@ -784,3 +838,5 @@ fn form_optional_uuid<'de, D: serde::Deserializer<'de>>(
         .map(|value| value.parse().map_err(serde::de::Error::custom))
         .transpose()
 }
+
+const MAX_APPEAL_OUTCOME_LENGTH: usize = 4000;

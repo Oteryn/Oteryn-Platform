@@ -15,6 +15,12 @@ test('staff bootstrap and mandatory MFA',async({page},info)=>{
  }finally{await db.end();}
  await login(page,lang,staff);
  expect((await page.goto(`/admin?lang=${lang}`)).status()).toBe(403);
+ const saved=lang==='pl'?'en':'pl';
+ expect((await page.goto(`/language/${saved}`)).status()).toBe(200);
+ expect((await page.goto('/admin')).status()).toBe(403);
+ await expect(page.locator('html')).toHaveAttribute('lang',saved);
+ await expect(page.locator('main h1')).toHaveText(saved==='pl'?'Wymagane uwierzytelnianie wieloskładnikowe':'Multi-factor authentication required');
+ expect((await page.goto(`/language/${lang}`)).status()).toBe(200);
  await page.goto(`/${lang}/mfa`);
  await submit(page,'main form[action$="/mfa/enroll"]',{password:staff.password});
  const secret=await page.locator('main .op-prose').innerText();
@@ -81,7 +87,7 @@ async function sweep(page,info,lang,part){
                await expect(screen.getByRole('heading', {level: 1})).toHaveText('Announcements / Ogłoszenia');
              }
              // assertShell also checks CSRF on every POST form.
-             await assertShell(screen);
+             await assertShell(screen,{status:expected,isolateLanguageProbes:true});
            } else {
              failures.push(`${path}: HTTP ${status}`);
              const forms=await screen.locator('form[method=post i]').evaluateAll(forms=>forms.map(f=>({action:f.getAttribute('action')||location.pathname,fields:Object.fromEntries(new FormData(f))})));
@@ -147,9 +153,12 @@ test('privileged role grants and non-staff admin access are refused',async({brow
      const token=await page.locator('input[name=_csrf]').first().inputValue();
      const fields={account:target,role,action:'grant',reason:'role_assignment'};
      await csrfRejected(page,'/admin/roles',fields);
+     const denials=async()=>Number((await db.query("SELECT count(*) AS n FROM audit_log WHERE actor=(SELECT id FROM accounts WHERE email=$1) AND action='admin.access.denied' AND target='/admin/roles'",[staff.email])).rows[0].n);
+     const before=await denials();
      const refused=await page.request.post('/admin/roles',{form:{...fields,_csrf:token},headers:{origin:new URL(page.url()).origin},maxRedirects:0});
      expect(refused.status()).toBe(403);
      expect(Number((await db.query('SELECT count(*) AS n FROM account_roles WHERE account_id=$1 AND role_id=$2',[target,role])).rows[0].n)).toBe(0);
+     expect(await denials()).toBe(before+1);
    }finally{await db.end();}
  });
  expect((await ordinary.goto('/admin')).status()).toBe(403);

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {execFileSync} from 'node:child_process';
+import {routeCaseTitle, routesPassed} from './route-cases.mjs';
 const root=path.resolve(import.meta.dirname,'..');
 const raw=JSON.parse(fs.readFileSync(process.argv[2]||new URL('./test-results/results.json',import.meta.url),'utf8'));
 const inventory=JSON.parse(fs.readFileSync(new URL('./inventory.json',import.meta.url),'utf8'));

@@ -11,6 +11,13 @@ use subtle::ConstantTimeEq;
 use totp_rs::{Algorithm, TOTP};
 use uuid::Uuid;
 
+/// Whether browser login mounts the MFA challenge used by staff.
+pub fn challenge_enabled(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    ["OTERYN_ACCOUNT_MFA", "OTERYN_ACCOUNT_LOGIN"]
+        .into_iter()
+        .all(|key| lookup(key).as_deref() == Some("true"))
+}
+
 type Tx<'a> = Transaction<'a, Postgres>;
 const DUMMY_PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$M0Iyek83amFsS1J0cWNnLg$5wDTmQ1PJJorXDWlZfJnbjZkEATuPz4DMxaPpZ9azV0";
 static RECOVERY_HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -966,7 +973,7 @@ impl Mfa {
         }
 
         let removed = if active && valid_token(identifier) {
-            sqlx::query("DELETE FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted' AND COALESCE(parent_hash,token_hash)=decode($2,'hex')").bind(id).bind(identifier).execute(&mut *tx).await?.rows_affected()==1
+            sqlx::query("DELETE FROM account_mfa_tokens WHERE account_id=$1 AND purpose='trusted' AND COALESCE(parent_hash,token_hash)=decode($2,'hex')").bind(id).bind(identifier).execute(&mut **tx).await?.rows_affected()==1
         } else {
             false
         };

@@ -59,7 +59,7 @@ test('player denies OAuth consent without granting an authorization code', async
   const lang = info.project.metadata.locale;
   await login(page, lang, await register(page, lang));
   const state = randomUUID();
-  const redirect = 'https://localhost:18443/__oauth/callback';
+  const redirect = new URL('/__oauth/callback', page.url()).href;
   const challenge = createHash('sha256').update(randomBytes(32)).digest('base64url');
   const params = new URLSearchParams({
     response_type: 'code', client_id: 'e2e-local', redirect_uri: redirect,
@@ -173,7 +173,9 @@ test('mail reset token works through the unprefixed reset endpoint', async ({pag
   await logout(page, lang);
   expect((await page.goto(`/${lang}/forgot-password`)).status()).toBe(200);
   await submit(page, 'main form', {email: account.email});
-  const link = await mailLink(page, account.email, /https:\/\/localhost:18443\/(?:pl|en)\/reset-password\/[a-f0-9]+/);
+  const resetUrl = new URL(`/${lang}/reset-password/`, page.url());
+  const resetPath = resetUrl.href.replace(/[\^$.*+?()[\]{}|\\]/g, '\\$&');
+  const link = await mailLink(page, account.email, new RegExp(resetPath + '[a-f0-9]+'));
   expect((await page.goto(link)).status()).toBe(200);
   const form = await page.locator('main form').evaluate(f => Object.fromEntries(new FormData(f)));
   const next = await seedPasswordRange();
@@ -240,7 +242,8 @@ for (const localized of [false, true]) {
     const revoked = await page.request.delete(`${prefix}${manage}`, {
       form, headers, maxRedirects: 0,
     });
-    expect(revoked.status()).toBe(302);
+    expect(revoked.status()).toBe(303);
+    expect(revoked.headers().location).toBe(`/${lang}${manage}`);
     expect(await readState()).toEqual([{confirmed: true, revoked: true}]);
 
     if (!localized) {
@@ -253,7 +256,7 @@ for (const localized of [false, true]) {
         headers, maxRedirects: 0,
       });
       expect(denied.status()).toBe(302);
-      expect(denied.headers().location).toMatch(/^\/(pl|en)\/recovery-key$/);
+      expect(denied.headers().location).toBe(`/${lang}/recovery-key`);
       await login(page, lang, account);
       expect((await page.request.get(`/${lang}/account/privacy`, {maxRedirects: 0})).status()).toBe(200);
     }
@@ -265,7 +268,9 @@ test('player changes the password through both PUT routes after sudo', async ({p
   const lang = info.project.metadata.locale;
   const account = await register(page, lang);
   await login(page, lang, account);
-  for (const path of ['/password/change', `/${lang}/password/change`]) {
+  for (const [path, fixture] of [
+    ['/password/change', 'replacement'], [`/${lang}/password/change`, 'alternate'],
+  ]) {
     expect((await page.goto(`/${lang}/account/sudo`)).status()).toBe(200);
     await submit(page, 'main form', {current_password: account.password});
     expect((await page.goto(`/${lang}/password/change`)).status()).toBe(200);
@@ -275,7 +280,7 @@ test('player changes the password through both PUT routes after sudo', async ({p
       form: {_csrf: csrf, current_password: account.password, password: next, password_confirmation: next},
       headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
     });
-    expect(response.status()).toBe(302);
+    expect(response.status()).toBe(303);
     expect(response.headers().location).toBe('/login');
     const denied = await page.request.get(`/${lang}/account/privacy`, {maxRedirects: 0});
     expect(denied.status()).toBe(303);
