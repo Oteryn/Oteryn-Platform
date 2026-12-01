@@ -435,19 +435,22 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     }
 }
 
-/// Resolve the reserved checkout with the original intent lock retained.
+/// Resolve a reservation or an older linked checkout under the intent lock.
 async fn reserved_browser_top_up(
     db: &mut sqlx::PgConnection,
     delivery: &TopUpJob,
 ) -> Result<Option<(Uuid, bool)>, Error> {
     Ok(sqlx::query_as(
         "SELECT t.operation_id, t.payment_intent_id IS NOT NULL FROM store_web_topups t
-         WHERE t.intended_payment_intent_id=$1 AND t.account_id=$2
+         WHERE (t.intended_payment_intent_id=$1 OR
+                (t.intended_payment_intent_id IS NULL AND t.payment_intent_id=$1))
+           AND t.account_id=$2
            AND t.minor_units=$3 AND t.currency=$4
            AND (t.payment_intent_id IS NULL OR t.payment_intent_id=$1)
            AND NOT EXISTS (
                SELECT 1 FROM store_web_topups other
-               WHERE other.payment_intent_id=$1 AND other.operation_id<>t.operation_id
+               WHERE (other.payment_intent_id=$1 OR other.intended_payment_intent_id=$1)
+                 AND other.operation_id<>t.operation_id
            )
          FOR UPDATE OF t",
     )
@@ -487,14 +490,14 @@ async fn redrive_browser_top_up(
     }
     let key = delivery.intent_id.to_string();
     let payload = serde_json::to_string(delivery).map_err(|_| Error::InvalidInput)?;
-    // Extend the original budget once. Keeping attempts monotonic fences a
-    // worker whose lease expired before the replay.
+    // The verified checkout, invoice and job payload establish the binding.
+    // A worker's last error can reflect a temporary storage or audit failure.
+    // Extend the original budget once, keeping attempts monotonic to fence stale claims.
     let job: Option<Uuid> = sqlx::query_scalar(
-        "UPDATE outbox SET state='pending', max_attempts=max_attempts+$7,
+        "UPDATE outbox SET state='pending', max_attempts=max_attempts+$6,
                            run_after=now(), last_error=NULL, updated_at=now()
          WHERE kind='wallet.top_up' AND idempotency_key=$1::uuid::text AND state='dead'
-           AND attempts=max_attempts AND max_attempts=$7 AND payload=$5::text::jsonb
-           AND (NOT $6 OR last_error='top-up checkout missing')
+           AND attempts=max_attempts AND max_attempts=$6 AND payload=$5::text::jsonb
            AND NOT EXISTS (SELECT 1 FROM wallet_operations WHERE id=$1)
            AND EXISTS (
                SELECT 1 FROM invoices
@@ -507,7 +510,6 @@ async fn redrive_browser_top_up(
     .bind(delivery.amount)
     .bind(&delivery.currency)
     .bind(payload)
-    .bind(linked)
     .bind(TOP_UP_ATTEMPTS)
     .fetch_optional(&mut *db)
     .await?;
@@ -1223,6 +1225,38 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
                 assert_eq!(audits, 1);
+            } else {
+                // This checkout was linked before delivery failed. A worker
+                // failure need not report that the checkout was missing.
+                sqlx::query("UPDATE outbox SET attempts=max_attempts-1 WHERE id=$1")
+                    .bind(original_job)
+                    .execute(&pool)
+                    .await?;
+                let final_attempt = outbox::claim(&pool, 1, 60)
+                    .await?
+                    .pop()
+                    .ok_or("last original attempt was not claimed")?;
+                assert!(
+                    outbox::finish(
+                        &pool,
+                        &final_attempt,
+                        Some("top-up storage unavailable"),
+                        false
+                    )
+                    .await?
+                );
+                assert_eq!(
+                    payments.webhook(&body, &signature).await?,
+                    WebhookOutcome::Replay
+                );
+                let retried = outbox::claim(&pool, 1, 60)
+                    .await?
+                    .pop()
+                    .ok_or("signed replay left the linked job dead")?;
+                assert_eq!(retried.id, original_job);
+                assert_eq!(retried.attempts, final_attempt.attempts + 1);
+                assert!(!outbox::finish(&pool, &final_attempt, None, false).await?);
+                assert!(outbox::finish(&pool, &retried, None, false).await?);
             }
 
             let linked: Option<Uuid> = sqlx::query_scalar(

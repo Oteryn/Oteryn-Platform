@@ -367,6 +367,335 @@ async fn checkout_and_webhook_routes_absent_outside_testing_gate() -> TestResult
     Ok(())
 }
 
+#[tokio::test]
+async fn postgres_signed_checkout_replay_recovers_exhausted_worker_credit() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use oteryn_db::outbox;
+    use oteryn_payments::{IntentState, PaymentEvent};
+    use tower::ServiceExt;
+
+    // The real router reads process-wide flags. Isolate those flags from the
+    // other portal tests and use a fresh router after the worker fails.
+    const CHILD: &str = "PORTAL_TEST_BROWSER_TOPUP_REDRIVE_CHILD";
+    const KEY: &str = "disposable-browser-topup-test-key";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "postgres_signed_checkout_replay_recovers_exhausted_worker_credit",
+                "--nocapture",
+            ])
+            .env(CHILD, "true")
+            .env("OTERYN_ENV", "testing")
+            .env("OTERYN_SHOP_ENABLED", "true")
+            .env("OTERYN_SHOP_TOP_UPS_ENABLED", "true")
+            .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
+            .env("OTERYN_PAYMENTS_ENABLED", "true")
+            .env("OTERYN_WALLET_ENABLED", "true")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_COMMERCE", "true")
+            .env("OTERYN_ADMIN_CHARTS_EXTENDED_ENABLED", "true")
+            .env("OTERYN_ADMIN_HOST", "staff.localhost")
+            .env("OTERYN_MFA_KEY", "19".repeat(32))
+            .env("OTERYN_SHOP_TEST_PAYMENT_KEY", KEY)
+            .env(
+                "OTERYN_SHOP_TOP_UP_PACKAGES",
+                serde_json::to_string(&[serde_json::json!({
+                    "key":"fixture", "coins":100, "minor_units":250, "currency":"PLN"
+                })])?,
+            )
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    let (pool, admin, schema) = database().await?.ok_or("PostgreSQL is required")?;
+    let payer: Uuid = sqlx::query_scalar("INSERT INTO accounts(email,email_verified_at,password_hash,status,locale) VALUES('redrive@example.invalid',now(),'unused','active','en') RETURNING id")
+        .fetch_one(&pool).await?;
+    let (cookie, csrf) = browser_session(&pool, payer).await?;
+    let browser_get = |path: String| {
+        Request::get(path)
+            .header("cookie", &cookie)
+            .body(Body::empty())
+    };
+    let app = router(pool.clone(), Default::default());
+    let start = app
+        .clone()
+        .oneshot(browser_post(
+            "/en/shop/coins",
+            &cookie,
+            format!("_csrf={csrf}&operation={}&package=fixture", Uuid::now_v7()),
+        )?)
+        .await?;
+    assert_eq!(start.status(), StatusCode::SEE_OTHER);
+    let checkout = start.headers()["location"].to_str()?;
+    let intent = Uuid::parse_str(checkout.rsplit('/').next().ok_or("missing intent")?)?;
+    let paid = app
+        .clone()
+        .oneshot(browser_post(
+            checkout,
+            &cookie,
+            format!("_csrf={csrf}&action=pay"),
+        )?)
+        .await?;
+    assert_eq!(paid.status(), StatusCode::SEE_OTHER);
+    drop(app);
+
+    let staff: Uuid = sqlx::query_scalar("INSERT INTO accounts(email,email_verified_at,password_hash,status,locale) VALUES('reconcile@example.invalid',now(),'unused','active','en') RETURNING id")
+        .fetch_one(&pool).await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(staff).execute(&pool).await?;
+    let (staff_cookie, _) = browser_session(&pool, staff).await?;
+    crate::test_staff::browser(&pool, staff, &staff_cookie).await?;
+    let commerce = oteryn_admin::commerce::configured_router(pool.clone())?;
+    let staff_get = |path: &str, lang: &str| {
+        Request::get(path)
+            .header("host", "staff.localhost")
+            .header("cookie", format!("{staff_cookie}; portal_language={lang}"))
+            .body(Body::empty())
+    };
+    let payment_panel = format!("/admin/commerce?intent={intent}");
+
+    // Model a linked row written by an older checkout, with no reserved key.
+    sqlx::query(
+        "UPDATE store_web_topups SET intended_payment_intent_id=NULL WHERE payment_intent_id=$1",
+    )
+    .bind(intent)
+    .execute(&pool)
+    .await?;
+    let (job, attempts): (Uuid, i32) = sqlx::query_as("UPDATE outbox SET attempts=max_attempts-1 WHERE kind='wallet.top_up' AND idempotency_key=$1 RETURNING id,max_attempts")
+        .bind(intent.to_string()).fetch_one(&pool).await?;
+    sqlx::raw_sql(
+        "CREATE FUNCTION block_credit_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'temporary audit failure'; END; $$;
+        CREATE TRIGGER block_credit_audit BEFORE INSERT ON audit_log FOR EACH ROW
+        WHEN (NEW.action='wallet.top_up.credited') EXECUTE FUNCTION block_credit_audit();",
+    )
+    .execute(&pool)
+    .await?;
+    let worker_pool = pool
+        .options()
+        .clone()
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let mut worker = crate::worker::Registry::default();
+    crate::wallet_topup::register(&mut worker, worker_pool.clone())?;
+    assert_eq!(worker.batch(&worker_pool).await?, 1);
+    let settled_job = || {
+        sqlx::query_as::<_, (String, i32, i32, Option<String>)>(
+            "SELECT state,attempts,max_attempts,last_error FROM outbox WHERE id=$1",
+        )
+        .bind(job)
+        .fetch_one(&pool)
+    };
+    assert_eq!(
+        settled_job().await?,
+        (
+            "dead".into(),
+            attempts,
+            attempts,
+            Some("top-up wallet refused".into())
+        )
+    );
+    worker_pool.close().await;
+    sqlx::query("DROP TRIGGER block_credit_audit ON audit_log")
+        .execute(&pool)
+        .await?;
+    let before = commerce
+        .clone()
+        .oneshot(staff_get(&payment_panel, "en")?)
+        .await?;
+    assert_eq!(before.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(before.into_body(), 200_000).await?;
+    assert!(std::str::from_utf8(&html)?.contains("<dd>Stopped after retries</dd>"));
+
+    let provider = TestProvider::new(KEY.as_bytes())?;
+    let (provider_reference,): (String,) =
+        sqlx::query_as("SELECT provider_reference FROM payment_intents WHERE id=$1")
+            .bind(intent)
+            .fetch_one(&pool)
+            .await?;
+    let mut event = PaymentEvent {
+        event_id: format!("checkout:{intent}:paid"),
+        intent_id: intent,
+        provider_reference,
+        amount: Amount {
+            minor_units: 250,
+            currency: "PLN".into(),
+        },
+        state: IntentState::Succeeded,
+    };
+    let body = serde_json::to_vec(&event)?;
+    let webhook = |body: Vec<u8>, signature: &[u8]| {
+        Request::post("/__test/payments/webhook")
+            .header("x-test-payment-signature", STANDARD.encode(signature))
+            .body(Body::from(body))
+    };
+    let signature = provider.sign(&body)?;
+    let off = router_for(pool.clone(), true, false, Default::default());
+    assert_eq!(
+        off.clone()
+            .oneshot(webhook(body.clone(), &signature)?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for lang in ["en", "pl"] {
+        assert_eq!(
+            off.clone()
+                .oneshot(browser_get(format!("/{lang}/shop/test-checkout/{intent}"))?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let coins = off
+            .clone()
+            .oneshot(browser_get(format!(
+                "/{lang}/shop/coins?checkout={intent}"
+            ))?)
+            .await?;
+        assert_eq!(coins.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(coins.into_body(), 65536).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert!(!html.contains("test-checkout") && !html.contains("name=\"package\""));
+    }
+
+    let app = router(pool.clone(), Default::default());
+    assert_eq!(
+        app.clone()
+            .oneshot(webhook(body.clone(), &[0; 32])?)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    event.amount.minor_units += 1;
+    let wrong = serde_json::to_vec(&event)?;
+    let wrong_signature = provider.sign(&wrong)?;
+    assert_eq!(
+        app.clone()
+            .oneshot(webhook(wrong, &wrong_signature)?)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(settled_job().await?.0, "dead");
+    assert_eq!(
+        app.clone()
+            .oneshot(webhook(body.clone(), &signature)?)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        settled_job().await?,
+        ("pending".into(), attempts, 2 * attempts, None)
+    );
+    let worker_pool = pool
+        .options()
+        .clone()
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let mut worker = crate::worker::Registry::default();
+    crate::wallet_topup::register(&mut worker, worker_pool.clone())?;
+    assert_eq!(worker.batch(&worker_pool).await?, 1);
+    assert_eq!(
+        app.clone()
+            .oneshot(webhook(body, &signature)?)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        settled_job().await?,
+        ("done".into(), attempts + 1, 2 * attempts, None)
+    );
+    assert!(outbox::claim(&worker_pool, 1, 60).await?.is_empty());
+    let (operations, credited, audits): (i64, i64, i64) = sqlx::query_as("SELECT
+        (SELECT count(*) FROM wallet_operations WHERE id=$1 AND account_id=$2 AND kind='top_up'),
+        (SELECT COALESCE(sum(available_delta),0)::bigint FROM wallet_entries WHERE operation_id=$1 AND account_id=$2),
+        (SELECT count(*) FROM audit_log WHERE action='wallet.top_up.redriven' AND request_id=$3)")
+        .bind(intent).bind(payer).bind(job).fetch_one(&pool).await?;
+    assert_eq!((operations, credited, audits), (1, 100, 1));
+    let entry_time: outbox::OffsetDateTime = sqlx::query_scalar(
+        "SELECT created_at FROM wallet_entries WHERE operation_id=$1 AND account_id=$2",
+    )
+    .bind(intent)
+    .bind(payer)
+    .fetch_one(&pool)
+    .await?;
+    let day = u64::try_from(entry_time.unix_timestamp())? / 86400 * 86400;
+    let mut tx = pool.begin().await?;
+    let purchased = oteryn_admin::analytics::purchased::read_in(&mut tx, day, day + 86400).await?;
+    assert_eq!(
+        (purchased.count.as_str(), purchased.coins.as_str()),
+        ("1", "100")
+    );
+    tx.rollback().await?;
+    let staff_panel = oteryn_admin::web::configured_router(pool.clone())?;
+    let date = entry_time.date();
+    for (lang, message, job_state) in [
+        ("en", "coins have been credited", "<dd>Completed</dd>"),
+        ("pl", "coiny zostały zaksięgowane", "<dd>Zakończono</dd>"),
+    ] {
+        for path in [
+            format!("/{lang}/shop/test-checkout/{intent}"),
+            format!("/{lang}/shop/coins?checkout={intent}"),
+        ] {
+            let page = app.clone().oneshot(browser_get(path)?).await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = axum::body::to_bytes(page.into_body(), 65536).await?;
+            assert!(std::str::from_utf8(&html)?.contains(message));
+        }
+        let history = app
+            .clone()
+            .oneshot(browser_get(format!("/{lang}/shop/history"))?)
+            .await?;
+        assert_eq!(history.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(history.into_body(), 65536).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert!(html.contains(&format!("data-wallet-operation=\"{intent}\"")));
+        assert!(html.contains("<dd>100</dd>"));
+        let evidence = commerce
+            .clone()
+            .oneshot(staff_get(&payment_panel, lang)?)
+            .await?;
+        assert_eq!(evidence.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(evidence.into_body(), 200_000).await?;
+        assert!(std::str::from_utf8(&html)?.contains(job_state));
+        let chart_query = format!("range=custom&from={date}&to={date}&lang={lang}");
+        let charts = format!("/admin/charts?{chart_query}");
+        let export = format!("/admin/charts/wallet.csv?{chart_query}");
+        let chart = staff_panel
+            .clone()
+            .oneshot(staff_get(&charts, lang)?)
+            .await?;
+        assert_eq!(chart.status(), StatusCode::OK);
+        let html = axum::body::to_bytes(chart.into_body(), 200_000).await?;
+        assert!(std::str::from_utf8(&html)?.contains("/admin/charts/wallet.csv?"));
+        let csv = staff_panel
+            .clone()
+            .oneshot(staff_get(&export, lang)?)
+            .await?;
+        assert_eq!(csv.status(), StatusCode::OK);
+        let csv = axum::body::to_bytes(csv.into_body(), 200_000).await?;
+        assert!(std::str::from_utf8(&csv)?.contains(&format!("{date},top_up_sandbox,100\r\n")));
+    }
+    worker_pool.close().await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}
+
 /// The test-payment webhook answers 503 when storage fails after a valid
 /// signed event, so the sender redelivers, and 400 for signature or input
 /// refusals, which no redelivery can fix.
