@@ -201,8 +201,19 @@ impl Input {
                 || (!self.title_pl.trim().is_empty() && !self.body_pl.trim().is_empty()))
     }
 }
+const DEFAULT_PUBLIC_ORIGIN: &str = "http://localhost:3000";
+
+#[derive(Clone)]
+struct PublicOrigin(String);
+
+impl PublicOrigin {
+    fn new(origin: &str) -> Self {
+        Self(origin.trim_end_matches('/').to_owned())
+    }
+}
+
 pub fn public_router(pool: PgPool) -> Router {
-    public_router_at(pool, "http://localhost:3000")
+    public_router_at(pool, DEFAULT_PUBLIC_ORIGIN)
 }
 
 fn public_router_at(pool: PgPool, origin: &str) -> Router {
@@ -225,15 +236,18 @@ fn public_router_at(pool: PgPool, origin: &str) -> Router {
             ratelimit::supply,
         ))
         .with_state(pool)
-        .layer(Extension(public::FeedOrigin(
-            origin.trim_end_matches('/').to_owned(),
-        )))
+        .layer(Extension(PublicOrigin::new(origin)))
         .merge(discussion)
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::from_fn(headers))
 }
 pub fn admin_router(pool: PgPool) -> Router {
-    let discussions = discussion::staff_routes(pool.clone());
+    admin_router_at(pool, DEFAULT_PUBLIC_ORIGIN)
+}
+
+fn admin_router_at(pool: PgPool, origin: &str) -> Router {
+    let discussions =
+        discussion::staff_routes(pool.clone()).layer(Extension(PublicOrigin::new(origin)));
     Router::new()
         .route("/admin/news", get(admin_index).post(create))
         .route("/admin/news/create", get(new))
@@ -249,14 +263,21 @@ pub fn admin_router(pool: PgPool) -> Router {
         .layer(axum::middleware::from_fn(headers))
 }
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    let origin =
-        std::env::var("OTERYN_PUBLIC_ORIGIN").unwrap_or_else(|_| "http://localhost:3000".into());
+    configured_router_from(pool, &|key| std::env::var(key).ok())
+}
+
+fn configured_router_from(
+    pool: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let origin = lookup("OTERYN_PUBLIC_ORIGIN").unwrap_or_else(|| DEFAULT_PUBLIC_ORIGIN.into());
     oteryn_web::seo::Seo::new(&origin, false)?;
     Ok(
-        public_router_at(pool.clone(), &origin).merge(oteryn_admin::web::configured_guard(
-            admin_router(pool.clone()),
+        public_router_at(pool.clone(), &origin).merge(oteryn_admin::web::configured_guard_from(
+            admin_router_at(pool.clone(), &origin),
             pool,
             Permission::ManageNews,
+            lookup,
         )?),
     )
 }
