@@ -177,7 +177,7 @@ impl GameBoundary {
         let current = self.recovery(tx).await?;
         let retained: RetainedReceipt = sqlx::query_as(
             "SELECT c.intent,c.intent_sha256,r.receipt,r.signature,r.receipt_sha256
-             FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id)
+             FROM plat3_closure_commands c JOIN plat3_closure_current_receipts r USING(operation_id)
              WHERE c.operation_id=$1 AND c.termination_id=$2",
         )
         .bind(operation)
@@ -351,7 +351,7 @@ async fn quarantined_work(
               ELSE (SELECT operation_id FROM plat3_closure_commands
                     WHERE termination_id=w.termination_id AND command='ResolveAccountClosure'
                     ORDER BY source_revision DESC LIMIT 1) END
-         LEFT JOIN plat3_closure_receipts r ON r.operation_id=c.operation_id
+         LEFT JOIN plat3_closure_current_receipts r ON r.operation_id=c.operation_id
          WHERE w.termination_id=$1 AND (w.invalid OR s.invalid)",
     ).bind(termination).fetch_optional(&mut **tx).await?)
 }

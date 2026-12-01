@@ -92,12 +92,25 @@ impl Restore {
                 return Err(Error::Unavailable);
             }
             // Game can have lost either closure operation at the restored generation.
-            let closure_installed: bool =
-                sqlx::query_scalar("SELECT to_regclass('plat3_closure_receipts') IS NOT NULL")
+            let (has_view, has_table): (bool, bool) = sqlx::query_as(
+                "SELECT to_regclass('plat3_closure_current_receipts') IS NOT NULL,
+                        to_regclass('plat3_closure_receipts') IS NOT NULL",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            let closure_check = if has_view {
+                Some("SELECT EXISTS(SELECT 1 FROM plat3_closure_current_receipts WHERE recovery_generation::numeric >= $1::text::numeric)")
+            } else if has_table {
+                Some("SELECT EXISTS(SELECT 1 FROM plat3_closure_receipts WHERE recovery_generation::numeric >= $1::text::numeric)")
+            } else {
+                None
+            };
+            if let Some(check) = closure_check
+                && sqlx::query_scalar::<_, bool>(check)
+                    .bind(&notice.restored)
                     .fetch_one(&mut *tx)
-                    .await?;
-            if closure_installed && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM plat3_closure_receipts WHERE recovery_generation::numeric >= $1::text::numeric)")
-                .bind(&notice.restored).fetch_one(&mut *tx).await? {
+                    .await?
+            {
                 return Err(Error::Unavailable);
             }
             let stale:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM character_restore_notices WHERE new_recovery_generation >= $1)").bind(&notice.new_generation).fetch_one(&mut *tx).await?;

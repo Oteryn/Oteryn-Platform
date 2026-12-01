@@ -3165,6 +3165,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "oteryn-characters",
  "oteryn-db",
  "oteryn-internal-api",
  "oteryn-notify",

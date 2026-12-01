@@ -167,13 +167,17 @@ impl GameBoundary {
             .bind(operation).fetch_optional(&mut *tx).await?;
         let (intent_raw, intent_hash, account) = command.ok_or(Error::NoPending)?;
         lock(&mut tx, account).await?.ok_or(Error::UnknownState)?;
-        let existing: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT receipt FROM plat3_closure_receipts WHERE operation_id=$1")
-                .bind(operation)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if existing.as_deref() == Some(raw) {
-            // These immutable bytes were validated in the original generation.
+        let replay: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM plat3_closure_receipts WHERE operation_id=$1 AND receipt=$2)
+                 OR EXISTS(SELECT 1 FROM plat3_closure_restore_receipts
+                           WHERE operation_id=$1 AND receipt=$2 AND NOT conflicting)",
+        )
+        .bind(operation)
+        .bind(raw)
+        .fetch_one(&mut *tx)
+        .await?;
+        if replay {
+            // These immutable bytes were validated on the first delivery.
             tx.commit().await?;
             return Ok(());
         }
@@ -189,7 +193,18 @@ impl GameBoundary {
         if digest(&intent_raw) != intent_hash {
             return Err(Error::UnknownState);
         }
-        if existing.is_some() {
+        // The recovery fence holds the shared restore lock until commit.
+        // Decisions inside a lost interval cannot settle or dispute live work.
+        let (lost, primary_exists, current_exists): (bool, bool, bool) = sqlx::query_as(
+            "SELECT plat3_closure_receipt_lost($2::text::numeric),
+                    EXISTS(SELECT 1 FROM plat3_closure_receipts WHERE operation_id=$1),
+                    EXISTS(SELECT 1 FROM plat3_closure_current_receipts WHERE operation_id=$1)",
+        )
+        .bind(operation)
+        .bind(&receipt.recovery_generation)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !lost && current_exists {
             let recorded = sqlx::query(
                 "INSERT INTO plat3_closure_receipt_conflicts(operation_id,receipt_sha256,receipt)
                  VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
@@ -219,23 +234,55 @@ impl GameBoundary {
             return Err(Error::Conflict);
         }
         let hash = digest(raw);
-        sqlx::query("INSERT INTO plat3_closure_receipts(operation_id,receipt,signature,receipt_sha256,recovery_generation) VALUES($1,$2,$3,$4,$5)")
-            .bind(operation).bind(raw).bind(publication_digest(raw)).bind(&hash).bind(&receipt.recovery_generation).execute(&mut *tx).await?;
+        let supplemental = lost || primary_exists;
+        if supplemental {
+            let conflicting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM plat3_closure_receipts
+                               WHERE operation_id=$1 AND recovery_generation=$2)
+                     OR EXISTS(SELECT 1 FROM plat3_closure_restore_receipts
+                               WHERE operation_id=$1 AND recovery_generation=$2 AND NOT conflicting)",
+            )
+            .bind(operation)
+            .bind(&receipt.recovery_generation)
+            .fetch_one(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO plat3_closure_restore_receipts
+                     (operation_id,receipt,signature,receipt_sha256,recovery_generation,conflicting)
+                 VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (operation_id,receipt_sha256) DO NOTHING",
+            )
+            .bind(operation)
+            .bind(raw)
+            .bind(publication_digest(raw))
+            .bind(&hash)
+            .bind(&receipt.recovery_generation)
+            .bind(conflicting)
+            .execute(&mut *tx)
+            .await?;
+            if conflicting {
+                tx.commit().await?;
+                return Err(Error::Conflict);
+            }
+        } else {
+            sqlx::query("INSERT INTO plat3_closure_receipts(operation_id,receipt,signature,receipt_sha256,recovery_generation) VALUES($1,$2,$3,$4,$5)")
+                .bind(operation).bind(raw).bind(publication_digest(raw)).bind(&hash).bind(&receipt.recovery_generation).execute(&mut *tx).await?;
+        }
         let payload = AccountClosureDecisionV1 {
             intent_sha256: intent_hash,
             receipt: raw.to_vec(),
-            receipt_sha256: hash,
+            receipt_sha256: hash.clone(),
             recovery_generation: decided_generation,
         }
         .encode_to_vec();
         let decided_at = OffsetDateTime::from_unix_timestamp(wire::time(&receipt.decided_at)?)
             .map_err(|_| Error::InvalidInput)?;
-        sqlx::query("INSERT INTO plat3_closure_audit_outbox(operation_id,payload,expires_at) VALUES($1,$2,$3::timestamptz+interval '90 days')")
-            .bind(operation)
-            .bind(payload)
-            .bind(decided_at)
-            .execute(&mut *tx)
-            .await?;
+        if supplemental {
+            sqlx::query("INSERT INTO plat3_closure_restore_audit_outbox(operation_id,payload,expires_at,receipt_sha256) VALUES($1,$2,$3::timestamptz+interval '90 days',$4)")
+                .bind(operation).bind(payload).bind(decided_at).bind(hash).execute(&mut *tx).await?;
+        } else {
+            sqlx::query("INSERT INTO plat3_closure_audit_outbox(operation_id,payload,expires_at) VALUES($1,$2,$3::timestamptz+interval '90 days')")
+                .bind(operation).bind(payload).bind(decided_at).execute(&mut *tx).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -307,7 +354,7 @@ impl GameBoundary {
                         OR (w.resolution IS NOT NULL AND w.close_operation_id IS NOT NULL
                             AND NOT EXISTS (
                                SELECT 1 FROM plat3_closure_commands c
-                               JOIN plat3_closure_receipts r USING(operation_id)
+                               JOIN plat3_closure_current_receipts r USING(operation_id)
                                JOIN plat3_closure_snapshots s ON s.account_id=w.account_id
                                CROSS JOIN LATERAL (
                                    SELECT convert_from(s.snapshot,'UTF8')::jsonb->'closures' AS closures,
@@ -470,7 +517,7 @@ impl GameBoundary {
             return Err(Error::InvalidInput);
         }
         self.reconcile_resolutions(pool, limit).await?;
-        Ok(sqlx::query_scalar("SELECT c.intent FROM plat3_closure_commands c WHERE c.source_revision>$1 AND NOT EXISTS(SELECT 1 FROM plat3_closure_receipts r WHERE r.operation_id=c.operation_id) ORDER BY c.source_revision LIMIT $2")
+        Ok(sqlx::query_scalar("SELECT c.intent FROM plat3_closure_commands c WHERE c.source_revision>$1 AND NOT EXISTS(SELECT 1 FROM plat3_closure_current_receipts r WHERE r.operation_id=c.operation_id) ORDER BY c.source_revision LIMIT $2")
             .bind(after_revision).bind(limit).fetch_all(pool).await?)
     }
     pub async fn read_intent(&self, pool: &PgPool, operation: Uuid) -> Result<Option<Vec<u8>>> {
@@ -497,7 +544,7 @@ impl GameBoundary {
             if Some(resolution.as_str()) != decision {
                 return Err(Error::UnknownState);
             }
-            let previous: Option<(Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as("SELECT c.intent,r.receipt FROM plat3_closure_commands c LEFT JOIN plat3_closure_receipts r USING(operation_id) WHERE c.termination_id=$1 AND c.command='ResolveAccountClosure' ORDER BY c.source_revision DESC LIMIT 1").bind(termination.id).fetch_optional(&mut **tx).await?;
+            let previous: Option<(Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as("SELECT c.intent,r.receipt FROM plat3_closure_commands c LEFT JOIN plat3_closure_current_receipts r USING(operation_id) WHERE c.termination_id=$1 AND c.command='ResolveAccountClosure' ORDER BY c.source_revision DESC LIMIT 1").bind(termination.id).fetch_optional(&mut **tx).await?;
             let Some((intent, Some(receipt))) = previous else {
                 return Ok(());
             };
@@ -534,7 +581,7 @@ impl GameBoundary {
             && let Some(operation) = close
         {
             let previous: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT receipt FROM plat3_closure_receipts WHERE operation_id=$1",
+                "SELECT receipt FROM plat3_closure_current_receipts WHERE operation_id=$1",
             )
             .bind(operation)
             .fetch_optional(&mut **tx)
@@ -583,7 +630,7 @@ impl GameBoundary {
         sqlx::query("SELECT id FROM plat3_closure_feed WHERE id=1 FOR UPDATE")
             .execute(&mut **tx)
             .await?;
-        let pending:i64=sqlx::query_scalar("SELECT count(*) FROM plat3_closure_commands c WHERE NOT EXISTS(SELECT 1 FROM plat3_closure_receipts r WHERE r.operation_id=c.operation_id)").fetch_one(&mut **tx).await?;
+        let pending:i64=sqlx::query_scalar("SELECT count(*) FROM plat3_closure_commands c WHERE NOT EXISTS(SELECT 1 FROM plat3_closure_current_receipts r WHERE r.operation_id=c.operation_id)").fetch_one(&mut **tx).await?;
         if decision != Some("CANCEL") && pending >= self.limits.max_pending {
             return Err(Error::UnknownState);
         }
@@ -629,7 +676,7 @@ impl GameBoundary {
     /// Bounded independent reconciliation of terminal semantic decisions.
     pub async fn reconcile_resolutions(&self, pool: &PgPool, limit: i64) -> Result<()> {
         self.settings.ready()?;
-        let rows: Vec<Termination> = sqlx::query_as("SELECT t.* FROM account_terminations t JOIN plat3_closure_work w ON w.termination_id=t.id WHERE w.resolution IS NOT NULL AND NOT w.invalid AND EXISTS(SELECT 1 FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id) WHERE c.termination_id=t.id AND c.command='ResolveAccountClosure') ORDER BY w.next_resolution_attempt,t.id LIMIT $1").bind(limit.clamp(1,1000)).fetch_all(pool).await?;
+        let rows: Vec<Termination> = sqlx::query_as("SELECT t.* FROM account_terminations t JOIN plat3_closure_work w ON w.termination_id=t.id WHERE w.resolution IS NOT NULL AND NOT w.invalid AND EXISTS(SELECT 1 FROM plat3_closure_commands c JOIN plat3_closure_current_receipts r USING(operation_id) WHERE c.termination_id=t.id AND c.command='ResolveAccountClosure') ORDER BY w.next_resolution_attempt,t.id LIMIT $1").bind(limit.clamp(1,1000)).fetch_all(pool).await?;
         for termination in rows {
             let mut tx = pool.begin().await?;
             lock(&mut tx, termination.account_id)
@@ -656,7 +703,7 @@ impl GameBoundary {
         let current = self.recovery(tx).await?;
         let (generation,operation):(i64,Uuid)=sqlx::query_as("SELECT w.generation,w.close_operation_id FROM plat3_closure_work w JOIN plat3_closure_lifecycle l ON l.account_id=w.account_id AND l.generation=w.generation WHERE w.termination_id=$1 AND w.account_id=$2 AND w.resolution IS NULL AND NOT w.invalid AND w.close_operation_id IS NOT NULL FOR UPDATE OF w,l")
             .bind(termination.id).bind(termination.account_id).fetch_optional(&mut **tx).await?.ok_or(Error::UnknownState)?;
-        let (intent_raw,receipt_raw,signature,hash):(Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>)=sqlx::query_as("SELECT c.intent,r.receipt,r.signature,r.receipt_sha256 FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id) WHERE c.operation_id=$1")
+        let (intent_raw,receipt_raw,signature,hash):(Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>)=sqlx::query_as("SELECT c.intent,r.receipt,r.signature,r.receipt_sha256 FROM plat3_closure_commands c JOIN plat3_closure_current_receipts r USING(operation_id) WHERE c.operation_id=$1")
             .bind(operation).fetch_optional(&mut **tx).await?.ok_or(Error::UnknownState)?;
         if publication_digest(&receipt_raw) != signature.as_slice() {
             return Err(Error::UnknownState);
@@ -791,7 +838,7 @@ impl Boundary for GameBoundary {
                       AND NOT w.invalid
                       AND NOT EXISTS(
                         SELECT 1 FROM plat3_closure_commands c
-                        JOIN plat3_closure_receipts r USING(operation_id)
+                        JOIN plat3_closure_current_receipts r USING(operation_id)
                         WHERE c.termination_id=w.termination_id
                           AND c.command='ResolveAccountClosure'
                           AND (convert_from(r.receipt,'UTF8')::jsonb->>'outcome'<>'REJECTED'
@@ -911,11 +958,21 @@ impl oteryn_db::outbox::Cleanup for AuditRetention {
                         to_timestamp((convert_from(r.receipt,'UTF8')::jsonb->>'decided_at')::double precision)
                             <= now() - interval '90 days'
                     ORDER BY a.operation_id LIMIT 100 FOR UPDATE OF a SKIP LOCKED
+                ), pruned AS (
+                    DELETE FROM plat3_closure_audit_outbox a USING expired
+                    WHERE a.operation_id = expired.operation_id
+                ), expired_restore AS MATERIALIZED (
+                    SELECT operation_id, receipt_sha256 FROM plat3_closure_restore_audit_outbox
+                    WHERE expires_at <= now()
+                    ORDER BY operation_id, receipt_sha256 LIMIT 100 FOR UPDATE SKIP LOCKED
                 )
-                DELETE FROM plat3_closure_audit_outbox a USING expired
-                WHERE a.operation_id = expired.operation_id",
+                DELETE FROM plat3_closure_restore_audit_outbox a USING expired_restore
+                WHERE (a.operation_id,a.receipt_sha256) = (expired_restore.operation_id,expired_restore.receipt_sha256)",
             )
-                .execute(&self.0).await.map(|_|()).map_err(|_|"account closure audit retention failed".into())
+            .execute(&self.0)
+            .await
+            .map(|_| ())
+            .map_err(|_| "account closure audit retention failed".into())
         })
     }
 }

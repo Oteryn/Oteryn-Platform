@@ -162,7 +162,7 @@ async fn read(
          LEFT JOIN LATERAL (
              SELECT c.operation_id, convert_from(r.receipt,'UTF8')::jsonb AS receipt, r.receipt_sha256
              FROM plat3_closure_commands c
-             LEFT JOIN plat3_closure_receipts r USING (operation_id)
+             LEFT JOIN plat3_closure_current_receipts r USING (operation_id)
              WHERE c.termination_id=w.termination_id
                AND ((w.resolution IS NULL AND c.operation_id=w.close_operation_id)
                     OR (w.resolution IS NOT NULL AND c.command='ResolveAccountClosure'))
