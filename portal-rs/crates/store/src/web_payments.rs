@@ -345,54 +345,36 @@ fn packages_for_creation(raw: Option<&str>) -> Vec<Package> {
 pub(super) fn router(pool: PgPool) -> axum::Router {
     // T31 currently supplies a local test provider only. It is never selected in
     // production, and no payment or wallet effect is inferred from a return URL.
-    let testing = std::env::var("OTERYN_ENV").as_deref() == Ok("testing");
-    let enabled = std::env::var("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Ok("true");
-    router_for(pool, testing, enabled)
+    router_from_lookup(pool, |name| std::env::var(name).ok())
 }
-fn router_for(pool: PgPool, testing: bool, enabled: bool) -> axum::Router {
-    let topups = if testing && enabled {
+
+fn router_from_lookup(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> axum::Router {
+    let provider = (get("OTERYN_ENV").as_deref() == Some("testing")
+        && get("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Some("true"))
+    .then(|| TestProvider::new(get("OTERYN_SHOP_TEST_PAYMENT_KEY")?.as_bytes()).ok())
+    .flatten();
+    let flags = PaymentFlags {
+        enabled: get("OTERYN_PAYMENTS_ENABLED").as_deref() == Some("true"),
+    };
+    let payments = |provider| Payments::new(pool.clone(), provider, Accounts(pool.clone()), flags);
+    let topups = provider.as_ref().map(|provider| {
         // Missing/removed/invalid packages disable new creation, while durable
         // operations can still resume using their persisted commercial terms.
-        let raw = std::env::var("OTERYN_SHOP_TOP_UP_PACKAGES").ok();
-        let packages = packages_for_creation(raw.as_deref());
-        std::env::var("OTERYN_SHOP_TEST_PAYMENT_KEY")
-            .ok()
-            .and_then(|key| {
-                let provider = TestProvider::new(key.as_bytes()).ok()?;
-                Some(Arc::new(PaymentTopUps {
-                    signer: provider.clone(),
-                    payments: Payments::new(
-                        pool.clone(),
-                        provider,
-                        Accounts(pool.clone()),
-                        PaymentFlags {
-                            enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref()
-                                == Ok("true"),
-                        },
-                    ),
-                    pool: pool.clone(),
-                    packages,
-                }) as Arc<dyn TopUps>)
-            })
-    } else {
-        None
-    };
-    let mut router = oteryn_store::web::configured_router_with_topups(pool.clone(), topups);
-    // An explicit ephemeral test key enables signed local-provider ingress only
-    // in testing. Production has no route, key or real-provider integration.
-    if testing
-        && enabled
-        && let Ok(key) = std::env::var("OTERYN_SHOP_TEST_PAYMENT_KEY")
-        && let Ok(provider) = TestProvider::new(key.as_bytes())
+        let raw = get("OTERYN_SHOP_TOP_UP_PACKAGES");
+        Arc::new(PaymentTopUps {
+            signer: provider.clone(),
+            payments: payments(provider.clone()),
+            pool: pool.clone(),
+            packages: packages_for_creation(raw.as_deref()),
+        }) as Arc<dyn TopUps>
+    });
+    let mut router = oteryn_store::web::configured_router_from_lookup(pool.clone(), topups, &get);
+    // Gate new provider effects alongside browser checkout. The worker owns
+    // delivery of credits that were queued before top-up intake was paused.
+    if let Some(provider) = provider
+        && oteryn_store::web::top_ups_enabled(&get)
     {
-        let payments = Arc::new(Payments::new(
-            pool.clone(),
-            provider,
-            Accounts(pool),
-            PaymentFlags {
-                enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true"),
-            },
-        ));
+        let payments = Arc::new(payments(provider));
         router = router.merge(
             axum::Router::new()
                 .route(

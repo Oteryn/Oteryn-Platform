@@ -471,29 +471,340 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
         .wallet
         .adjust(Uuid::now_v7(), buyer, 50, Uuid::now_v7(), "fixture")
         .await?;
-    let (cookie, _) = session(&db.pool, buyer).await?;
+    let (cookie, csrf) = session(&db.pool, buyer).await?;
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    sqlx::query(
+        "UPDATE account_character_feed SET highest_epoch='1', watermark_epoch='1', source_authority='shop-roster',
+            complete_through=floor(extract(epoch FROM now())), observed_at=floor(extract(epoch FROM now())) WHERE id=1",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest)
+         VALUES($1,'shop-roster','1','1',0,decode(repeat('00',32),'hex'))",
+    )
+    .bind(buyer)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+         VALUES($1,$2,$3,'Aldric','AVAILABLE')",
+    )
+    .bind(buyer)
+    .bind(character)
+    .bind(world)
+    .execute(&db.pool)
+    .await?;
 
-    for purchase_flag in [None, Some("false"), Some("true")] {
-        let app = configured_router_from_lookup(db.pool.clone(), None, |key| match key {
-            "OTERYN_SHOP_ENABLED" => Some("true".into()),
-            "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED" => purchase_flag.map(str::to_owned),
-            _ => None,
-        });
+    let config = [
+        ("OTERYN_SHOP_ENABLED", "true"),
+        ("OTERYN_ENV", "testing"),
+        ("OTERYN_PUBLIC_ORIGIN", "https://portal.test"),
+        ("PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED", "true"),
+        ("PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED", "true"),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS",
+            r#"["PREMIUM_TIME"]"#,
+        ),
+        ("PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY", "shop-test"),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY",
+            "shop-test-peer",
+        ),
+        ("OTERYN_PREMIUM_ENABLED", "true"),
+        ("OTERYN_LCFA_ENABLED", "true"),
+        ("OTERYN_LCFA_SOURCE_AUTHORITY", "shop-roster"),
+    ];
+    let make_app = |override_value: Option<(&str, Option<&str>)>| {
+        configured_router_from_lookup(db.pool.clone(), None, |key| {
+            if let Some((name, value)) = override_value
+                && key == name
+            {
+                return value.map(str::to_owned);
+            }
+            config
+                .iter()
+                .find_map(|(name, value)| (*name == key).then(|| (*value).to_owned()))
+        })
+    };
+    let counts = || {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM store_orders),
+                    (SELECT count(*) FROM store_operations),
+                    (SELECT count(*) FROM premium_ledger)",
+        )
+        .fetch_one(&db.pool)
+    };
+    for (setting, value, refusal) in [
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED",
+            None,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED",
+            Some("false"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED",
+            Some("false"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        ("OTERYN_LCFA_ENABLED", Some("false"), StatusCode::FORBIDDEN),
+        ("OTERYN_LCFA_SOURCE_AUTHORITY", None, StatusCode::FORBIDDEN),
+        (
+            "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS",
+            Some("[]"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "OTERYN_PREMIUM_ENABLED",
+            Some("false"),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let app = make_app(Some((setting, value)));
+        for lang in ["en", "pl"] {
+            let route = format!("/{lang}/shop");
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::get(&route)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = body(response).await?;
+            assert!(html.contains("<h2>premium-time</h2>"));
+            assert!(
+                !html.contains("name=\"offer\" value=\"premium-time\""),
+                "{lang}: {setting}"
+            );
+        }
+        let operation = Uuid::now_v7();
+        let form = format!(
+            "_csrf={csrf}&operation={operation}&character={character}&world={world}&revision={revision}&offer=premium-time&price=25&quantity=1"
+        );
+        assert_eq!(
+            app.oneshot(post_request("/en/shop", &cookie, form)?)
+                .await?
+                .status(),
+            refusal,
+            "{setting}",
+        );
+        assert_eq!(counts().await?, (0, 0, 0));
+        assert_eq!(domain.wallet.balance(buyer).await?.available, 50);
+    }
+
+    sqlx::query("DELETE FROM store_wire_limits")
+        .execute(&db.pool)
+        .await?;
+    let app = make_app(None);
+    let mut forms = Vec::new();
+    for lang in ["en", "pl"] {
+        let route = format!("/{lang}/shop");
         let response = app
+            .clone()
             .oneshot(
-                HttpRequest::get("/en/shop")
+                HttpRequest::get(&route)
                     .header(header::COOKIE, &cookie)
                     .body(Body::empty())?,
             )
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         let html = body(response).await?;
-        assert!(html.contains("<h2>premium-time</h2>"));
+        assert!(html.contains("name=\"offer\" value=\"premium-time\""));
+        let operation = html
+            .split_once("name=\"operation\" value=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .ok_or("missing operation")?
+            .0;
+        let form = format!(
+            "_csrf={csrf}&operation={operation}&character={character}&world={world}&revision={revision}&offer=premium-time&price=25&quantity=1"
+        );
+        for (bad_form, status) in [
+            (form.replace(&csrf, "bad"), StatusCode::FORBIDDEN),
+            (
+                form.replace(&character.to_string(), "bad"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                form.replace(&character.to_string(), &Uuid::now_v7().to_string()),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(post_request(&route, &cookie, bad_form)?)
+                    .await?
+                    .status(),
+                status,
+            );
+        }
+        let response = app
+            .clone()
+            .oneshot(post_request(&route, &cookie, form.clone())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let history = response.headers()[header::LOCATION].to_str()?;
+        assert_eq!(history, format!("/{lang}/shop/history"));
+        let history = app
+            .clone()
+            .oneshot(
+                HttpRequest::get(history)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(history.status(), StatusCode::OK);
+        assert!(body(history).await?.contains(operation));
+        forms.push((route, form));
+    }
+    assert_eq!(counts().await?, (2, 2, 2));
+    assert_eq!(domain.wallet.balance(buyer).await?.available, 0);
+
+    // Existing accepted operations return their recorded decisions across a restart,
+    // even when this unit kind is unavailable for new purchases.
+    let app = make_app(Some((
+        "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS",
+        Some("[]"),
+    )));
+    for (route, form) in forms {
         assert_eq!(
-            html.contains("name=\"offer\" value=\"premium-time\""),
-            purchase_flag == Some("true")
+            app.clone()
+                .oneshot(post_request(&route, &cookie, form)?)
+                .await?
+                .status(),
+            StatusCode::SEE_OTHER,
         );
     }
+    assert_eq!(counts().await?, (2, 2, 2));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_disabled_offer_cannot_issue_purchase_confirmation() -> TestResult {
+    if !op_auth::enabled() || std::env::var("OTERYN_COIN_OP_AUTH_THRESHOLD").as_deref() != Ok("1") {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "web::tests::postgres_disabled_offer_cannot_issue_purchase_confirmation",
+            ])
+            .env("OTERYN_COIN_OP_AUTH_ENABLED", "true")
+            .env("OTERYN_COIN_OP_AUTH_THRESHOLD", "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("running 1 test"),
+            "{stdout}"
+        );
+        return Ok(());
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let (buyer, character, world) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+         VALUES($1,'confirm@example.invalid',now(),'unused-test-hash','active','en')",
+    )
+    .bind(buyer)
+    .execute(&db.pool)
+    .await?;
+    let d = domain(db.pool.clone());
+    let premium = br#"{"contract_version":1,"offers":[{"offer_key":"premium-time-v2","currency":"COINS","unit_price":"25","max_quantity":1,"purchasable":true,"units":[{"product_id":"oteryn.premium_time","product_version":"2","unit_kind":"PREMIUM_TIME","grant_key":"premium_time","grant_revision":"1","quantity":5}]}]}"#;
+    let revision = d.catalog.import(premium, buyer, &Policy).await?;
+    d.catalog.activate(&revision, buyer, &Policy).await?;
+    d.wallet
+        .adjust(Uuid::now_v7(), buyer, 50, buyer, "fixture")
+        .await?;
+    let (cookie, csrf) = session(&db.pool, buyer).await?;
+
+    for (lang, enabled) in [("en", false), ("pl", true)] {
+        let mut d = domain(db.pool.clone());
+        d.access = Arc::new(Target { character, world });
+        d.purchases = Some(Arc::new(crate::purchase::database(
+            db.pool.clone(),
+            crate::purchase::Settings {
+                purchase_enabled: true,
+                delivery_enabled: true,
+                environment: "testing".into(),
+                source_authority: "shop-test".into(),
+                peer_identity: "shop-test-peer".into(),
+                enabled_unit_kinds: if enabled {
+                    vec!["PREMIUM_TIME".into()]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            },
+            true,
+        )));
+        let app = app(db.pool.clone(), Arc::new(d));
+        let route = format!("/{lang}/shop");
+        let operation = Uuid::now_v7();
+        let form = format!(
+            "_csrf={csrf}&operation={operation}&character={character}&world={world}&revision={revision}&offer=premium-time-v2&price=25&quantity=1"
+        );
+        let response = app
+            .clone()
+            .oneshot(post_request(
+                &route,
+                &cookie,
+                format!("{form}&authorize=yes"),
+            )?)
+            .await?;
+        let proof: Option<bool> = sqlx::query_scalar(
+            "SELECT consumed_at IS NOT NULL FROM wallet_op_authorizations WHERE operation_id=$1",
+        )
+        .bind(operation)
+        .fetch_optional(&db.pool)
+        .await?;
+        if !enabled {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(proof, None);
+            continue;
+        }
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(proof, Some(false));
+        assert!(body(response).await?.contains("name=\"proof\""));
+        let code: String = sqlx::query_scalar(
+            "SELECT split_part(text_body,'Code: ',2) FROM email_outbox
+             WHERE account_id=$1 AND text_body LIKE '%'||$2::uuid::text||'%'",
+        )
+        .bind(buyer)
+        .bind(operation)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(
+            app.clone()
+                .oneshot(post_request(&route, &cookie, format!("{form}&proof=bad"))?)
+                .await?
+                .status(),
+            StatusCode::OK,
+        );
+        assert_eq!(
+            app.oneshot(post_request(
+                &route,
+                &cookie,
+                format!("{form}&proof={}", code.trim())
+            )?)
+            .await?
+            .status(),
+            StatusCode::SEE_OTHER,
+        );
+        let consumed: bool = sqlx::query_scalar(
+            "SELECT consumed_at IS NOT NULL FROM wallet_op_authorizations WHERE operation_id=$1",
+        )
+        .bind(operation)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(consumed);
+    }
+    assert_eq!(d.wallet.balance(buyer).await?.available, 25);
     db.close().await
 }
 
@@ -1468,11 +1779,13 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
             )
             .await?;
         assert_eq!(status_page.status(), StatusCode::OK);
-        assert!(
-            body(status_page)
-                .await?
-                .contains("Choose a test payment result.")
-        );
+        let html = body(status_page).await?;
+        assert!(html.contains(if enabled {
+            "Choose a test payment result."
+        } else {
+            "Payment pending. Test checkout is unavailable."
+        }));
+        assert_eq!(html.contains("href=\"/en/shop/coins\""), enabled);
     }
     db.close().await
 }

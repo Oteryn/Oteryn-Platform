@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::{Error, FutureResult, Package, PurchaseForm};
 use crate::{
-    catalog::{Catalog, CatalogFlags, CatalogStore},
+    catalog::{Catalog, CatalogFlags, CatalogStore, Offer},
     purchase,
 };
 
@@ -39,6 +39,7 @@ pub trait TopUps: Send + Sync {
 pub trait Buy: Send + Sync {
     fn buy(&self, bytes: Vec<u8>) -> FutureResult<'_, Vec<u8>>;
     fn authority(&self) -> &str;
+    fn supports_offer(&self, offer: &Offer) -> bool;
 }
 impl<A, B, H, C> Buy for purchase::Purchases<A, B, H, C>
 where
@@ -53,12 +54,16 @@ where
     fn authority(&self) -> &str {
         &self.settings().source_authority
     }
+    fn supports_offer(&self, offer: &Offer) -> bool {
+        self.settings().valid() && self.offer_units_enabled(offer)
+    }
 }
 
 /// Object-safe boundary for HTTP tests and composition without cyclic crate dependencies.
 pub trait Backend: Send + Sync {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool>;
     fn catalog(&self) -> FutureResult<'_, Option<Catalog>>;
+    fn supports_purchase(&self, offer: &Offer) -> bool;
     fn balance(&self, account: Uuid) -> FutureResult<'_, oteryn_wallet::Balance>;
     fn maturity_balance(
         &self,
@@ -129,6 +134,11 @@ where
     }
     fn catalog(&self) -> FutureResult<'_, Option<Catalog>> {
         Box::pin(async { self.catalog.active().await.map_err(|_| Error::Unavailable) })
+    }
+    fn supports_purchase(&self, offer: &Offer) -> bool {
+        self.purchases
+            .as_ref()
+            .is_some_and(|purchases| purchases.supports_offer(offer))
     }
     fn balance(&self, account: Uuid) -> FutureResult<'_, oteryn_wallet::Balance> {
         Box::pin(async move { self.wallet.balance(account).await.map_err(Error::from) })
@@ -214,15 +224,15 @@ where
             {
                 return Err(Error::Denied);
             }
-            let authority = self
-                .purchases
-                .as_ref()
-                .ok_or(Error::Unavailable)?
-                .authority();
+            let purchases = self.purchases.as_ref().ok_or(Error::Unavailable)?;
+            // Let the purchase transaction record the refusal without issuing a challenge.
+            if !purchases.supports_offer(offer) {
+                return Ok(None);
+            }
             let total = super::amount(&form.price)?
                 .checked_mul(i64::from(form.quantity))
                 .ok_or(Error::Invalid)?;
-            let bytes = purchase_body(authority, account, form)?;
+            let bytes = purchase_body(purchases.authority(), account, form)?;
             use sha2::{Digest, Sha256};
             Ok(Some((total, format!("{:x}", Sha256::digest(bytes)))))
         })

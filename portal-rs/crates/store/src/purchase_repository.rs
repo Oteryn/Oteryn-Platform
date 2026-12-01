@@ -111,6 +111,13 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
+    pub(crate) fn offer_units_enabled(&self, offer: &Offer) -> bool {
+        offer.units.iter().all(|unit| {
+            self.settings.enabled_unit_kinds.contains(&unit.unit_kind)
+                && (unit.unit_kind != "PREMIUM_TIME" || self.premium.enabled())
+        })
+    }
+
     fn enabled(&self) -> Result<(), Error> {
         if self.settings.valid() {
             Ok(())
@@ -447,10 +454,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
         }
         // Only explicit unit-kind flags authorize a purchase; an import alone does not.
-        if offer.units.iter().any(|u| {
-            !self.settings.enabled_unit_kinds.contains(&u.unit_kind)
-                || (u.unit_kind == "PREMIUM_TIME" && !self.premium.enabled())
-        }) {
+        if !self.offer_units_enabled(&offer) {
             return finish(tx, request, raw, "PURCHASE_DISABLED", vec![]).await;
         }
         if offer.currency != request.currency || offer.unit_price != request.unit_price {
