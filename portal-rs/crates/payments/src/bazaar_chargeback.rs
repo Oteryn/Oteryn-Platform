@@ -149,16 +149,47 @@ impl CoinPurchases {
         provider: TestProvider,
         host: Arc<dyn CoinHost>,
     ) -> Self {
-        Self::with_provider(pool, settings, CoinProvider::Sandbox(provider), host)
+        let refunds_enabled = std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true");
+        Self::with_provider(
+            pool,
+            settings,
+            CoinProvider::Sandbox(provider),
+            host,
+            refunds_enabled,
+        )
     }
 
-    pub fn with_stripe(
+    /// Keep existing Stripe orders and verified settlement available during a
+    /// payments pause. New player refunds also require active payments.
+    pub fn configured_stripe(
+        pool: PgPool,
+        lookup: impl Fn(&str) -> Option<String>,
+        host: Arc<dyn CoinHost>,
+    ) -> Option<(Self, crate::stripe::StripeProvider)> {
+        use crate::stripe::StripeProvider;
+
+        let checkout = StripeProvider::configured_coin_purchases(pool.clone(), &lookup);
+        let refunds_enabled =
+            checkout.is_some() && lookup("OTERYN_REFUNDS_ENABLED").as_deref() == Some("true");
+        let (settings, provider) =
+            checkout.or_else(|| StripeProvider::configured_settlement(pool.clone(), &lookup))?;
+        let coins = Self::with_provider(
+            pool,
+            settings,
+            CoinProvider::Stripe(provider.clone()),
+            host,
+            refunds_enabled,
+        );
+        Some((coins, provider))
+    }
+
+    pub(crate) fn with_stripe(
         pool: PgPool,
         settings: CoinSettings,
         provider: crate::stripe::StripeProvider,
         host: Arc<dyn CoinHost>,
     ) -> Self {
-        Self::with_provider(pool, settings, CoinProvider::Stripe(provider), host)
+        Self::with_provider(pool, settings, CoinProvider::Stripe(provider), host, false)
     }
 
     fn with_provider(
@@ -166,13 +197,14 @@ impl CoinPurchases {
         settings: CoinSettings,
         provider: CoinProvider,
         host: Arc<dyn CoinHost>,
+        refunds_enabled: bool,
     ) -> Self {
         Self {
             pool: pool.clone(),
             provider: provider.clone(),
-            refunds: (settings.enabled
-                && std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true"))
-            .then(|| Self::refund_dispatch(pool.clone(), settings.environment.clone(), &provider)),
+            refunds: (settings.enabled && refunds_enabled).then(|| {
+                Self::refund_dispatch(pool.clone(), settings.environment.clone(), &provider)
+            }),
             enabled: settings.enabled,
             bazaar_reversals: oteryn_wallet::coin_maturity_enabled()
                 && std::env::var("OTERYN_BAZAAR_TIBIA_FUNDING").as_deref() == Ok("true"),

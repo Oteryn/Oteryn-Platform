@@ -17,7 +17,6 @@ use oteryn_payments::{
         CoinError, CoinHost, CoinPurchases, Debit, HostFuture, Ownership, WalletSnapshot,
     },
     provider_webhook,
-    stripe::StripeProvider,
 };
 use oteryn_wallet::{self as wallet, AdjustmentKind, Ledger, Refusal, WalletFlags};
 use serde_json::json;
@@ -52,16 +51,10 @@ fn configured_router_with(
             ));
             (coins, provider)
         })
-    } else if let Some((settings, provider)) =
-        StripeProvider::configured_coin_purchases(pool.clone(), &lookup)
-            .or_else(|| StripeProvider::configured_settlement(pool.clone(), &lookup))
+    } else if let Some((coins, provider)) =
+        CoinPurchases::configured_stripe(pool.clone(), &lookup, host)
     {
-        let coins = Arc::new(CoinPurchases::with_stripe(
-            pool.clone(),
-            settings,
-            provider.clone(),
-            host,
-        ));
+        let coins = Arc::new(coins);
         let webhook = provider_webhook::stripe_router(coins.clone(), provider);
         return coin_http::router(pool, Some(coins)).merge(webhook);
     } else {

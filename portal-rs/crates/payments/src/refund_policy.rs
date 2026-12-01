@@ -136,6 +136,7 @@ impl Dispatch {
         }
     }
 
+    /// Configure staff refund booking. Workers configure delivery separately.
     pub fn configured(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
         if lookup("OTERYN_REFUNDS_ENABLED").as_deref() != Some("true") {
             return None;
@@ -147,6 +148,9 @@ impl Dispatch {
                 environment: sandbox.environment,
                 stripe: None,
             });
+        }
+        if lookup("OTERYN_PAYMENTS_ENABLED").as_deref() != Some("true") {
+            return None;
         }
         Self::configured_stripe(pool, lookup)
     }

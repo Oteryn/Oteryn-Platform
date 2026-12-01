@@ -685,7 +685,34 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
                 q.environment,i.intent_id,'paid','COIN_ORDER_PAID',i.id FROM q,i RETURNING id",
     ).bind(account).fetch_one(&*pool).await?;
     // The paid order remains visible before its exact-lot inventory is available.
-    let surface = Some(("stripe:testing".into(), "stripe"));
+    let dir = std::env::temp_dir().join(format!("stripe-history-refund-{}", Uuid::now_v7()));
+    std::fs::create_dir(&dir)?;
+    let key = dir.join("key");
+    let webhook = dir.join("webhook");
+    std::fs::write(&key, "sk_test_history_refund_fixture")?;
+    std::fs::write(&webhook, "whsec_history_refund_fixture")?;
+    let catalogue = r#"[{
+        "id":"01934f10-7c02-7001-805b-3b1122334402", "title":"100 coins", "coins":100,
+        "price":{"minor_units":499,"currency":"PLN","exponent":2}, "valid_for_seconds":120
+    }]"#;
+    let configured_surface = |payments: &str| {
+        refund_surface(&pool, |name| match name {
+            "OTERYN_ENV" => Some("testing".into()),
+            "OTERYN_PAYMENTS_ENABLED" => Some(payments.into()),
+            "OTERYN_REFUNDS_ENABLED" | "OTERYN_STRIPE_ENABLED" => Some("true".into()),
+            "OTERYN_PUBLIC_ORIGIN" => Some("https://example.test".into()),
+            "OTERYN_STRIPE_MERCHANT_ACCOUNT" => Some("acct_history_fixture".into()),
+            "OTERYN_STRIPE_SECRET_KEY_FILE" => Some(key.display().to_string()),
+            "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => Some(webhook.display().to_string()),
+            "PORTAL_COIN_PACKAGES" => Some(catalogue.into()),
+            _ => None,
+        })
+    };
+    let surface = configured_surface("true");
+    let paused = configured_surface("false");
+    std::fs::remove_dir_all(dir)?;
+    assert_eq!(surface, Some(("stripe:testing".into(), "stripe")));
+    assert!(paused.is_none());
     let request = || {
         Request::get("/pl/panel/payments")
             .header(header::COOKIE, &own_cookie)
@@ -724,33 +751,34 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
          FROM credit",
     ).bind(order).execute(&*pool).await?;
     for (surface, cookie, visible) in [
-        (Some(("stripe:testing".into(), "stripe")), &own_cookie, true),
-        (None, &own_cookie, false),
+        (surface.clone(), &own_cookie, true),
+        (paused, &own_cookie, false),
         (Some(("testing".into(), "test")), &own_cookie, false),
         (
             Some(("stripe:preprod".into(), "stripe")),
             &own_cookie,
             false,
         ),
-        (
-            Some(("stripe:testing".into(), "stripe")),
-            &foreign_cookie,
-            false,
-        ),
+        (surface.clone(), &foreign_cookie, false),
     ] {
-        let response = router_with_refunds(pool.pool.clone(), flags, surface)
-            .oneshot(
-                Request::get("/pl/panel/payments")
-                    .header(header::COOKIE, cookie)
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-        assert_eq!(
-            html.contains(&format!("{}?lang=pl", crate::coin::checkout_path(order))),
-            visible
-        );
+        for lang in ["pl", "en"] {
+            let response = router_with_refunds(pool.pool.clone(), flags, surface.clone())
+                .oneshot(
+                    Request::get(format!("/{lang}/panel/payments"))
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert_eq!(
+                html.contains(&format!(
+                    "{}?lang={lang}",
+                    crate::coin::checkout_path(order)
+                )),
+                visible
+            );
+        }
     }
     sqlx::query("UPDATE wallet_purchase_lots SET remaining=0 WHERE purchase_id=$1")
         .bind(order)
