@@ -4341,6 +4341,174 @@ async fn postgres_round_three_checkout_limits_the_refund_to_its_exact_lot() -> T
 }
 
 #[tokio::test]
+async fn postgres_checkout_refund_offer_requires_the_active_stripe_merchant() -> TestResult {
+    use crate::refund_policy::{Dispatch, JOB_KIND};
+    use axum::Extension;
+    use oteryn_db::outbox;
+
+    let remote = Arc::new(QualifiedRemote::default());
+    let (h, provider) = Harness::qualified_at(remote.clone(), Some(20261206103040)).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "merchant_offer_capture",
+            webhook::now()?,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    oteryn_db::migrate(&h.pool).await?;
+
+    let mut rotated_provider = provider.clone();
+    rotated_provider.merchant = Some("acct_rotated".into());
+    let disabled = Arc::new(CoinPurchases::with_stripe(
+        h.pool.clone(),
+        settings(&provider)?,
+        provider.clone(),
+        Arc::new(settlement::Host(h.pool.clone())),
+    ));
+    let browser = |service| {
+        crate::coin_http::router(h.pool.clone(), Some(service)).layer(Extension(
+            oteryn_web::csrf::CsrfConfig {
+                trusted_origins: vec![ORIGIN.into()],
+                ..Default::default()
+            },
+        ))
+    };
+    let matching = browser(h.service(&provider)?);
+    let rotated = browser(h.service(&rotated_provider)?);
+    let disabled = browser(disabled);
+    let cookie = crate::account::test_session_cookie(&h.pool, h.payer).await?;
+    let path = checkout_path(order.order_id);
+    for lang in ["en", "pl"] {
+        let path = format!("{path}?lang={lang}");
+        let mut form = None;
+        for (app, offers_refund) in [(&matching, true), (&rotated, false), (&disabled, false)] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(&path)
+                        .header("cookie", &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            assert!(html.contains(&format!("lang=\"{lang}\"")));
+            assert_eq!(html.contains("name=\"refund_request\""), offers_refund);
+            if offers_refund {
+                let hidden = |name| -> TestResult<String> {
+                    Ok(html
+                        .split(&format!("name=\"{name}\" value=\""))
+                        .nth(1)
+                        .and_then(|text| text.split('"').next())
+                        .ok_or("missing checkout form field")?
+                        .to_owned())
+                };
+                form = Some((hidden("_csrf")?, hidden("refund_request")?));
+            }
+        }
+        let (csrf, request_id) = form.ok_or("matching merchant refund form")?;
+        let post = || {
+            Request::post(&path)
+                .header("host", "oteryn.example")
+                .header("origin", ORIGIN)
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&action=refund&coins=100&refund_request={request_id}"
+                )))
+        };
+        for app in [&rotated, &disabled] {
+            let response = app.clone().oneshot(post()?).await?;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let body = String::from_utf8(to_bytes(response.into_body(), 4096).await?.to_vec())?;
+            assert!(
+                body.contains(
+                    &crate::account::Locale::parse(lang)
+                        .map_err(|_| "test locale")?
+                        .text("coin-refund-unavailable")
+                )
+            );
+        }
+        h.assert_state(&order, OrderState::Paid, 100).await?;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE kind=$1")
+                .bind(JOB_KIND)
+                .fetch_one(&h.pool)
+                .await?,
+            0
+        );
+        if lang == "pl" {
+            for _ in 0..2 {
+                assert_eq!(
+                    matching.clone().oneshot(post()?).await?.status(),
+                    StatusCode::SEE_OTHER
+                );
+            }
+        }
+    }
+    let worker_pool = PgPoolOptions::new()
+        .connect_with(
+            h.pool
+                .connect_options()
+                .as_ref()
+                .clone()
+                .options([("search_path", h.schema.as_str())]),
+        )
+        .await?;
+    let mut worker_provider = provider.clone();
+    worker_provider.pool = worker_pool.clone();
+    let dispatch = Dispatch::for_checkout(
+        worker_pool.clone(),
+        provider.environment.clone(),
+        Some(worker_provider),
+    );
+    let jobs = outbox::claim_with_coin_refund_scope(
+        &worker_pool,
+        5,
+        60,
+        std::time::Duration::from_secs(5),
+        &[],
+        Some(&dispatch.claim_scope()),
+    )
+    .await?;
+    let [job] = jobs.as_slice() else {
+        return Err("expected a single persisted refund job".into());
+    };
+    dispatch.deliver(job).await?;
+    dispatch.deliver(job).await?;
+    assert!(outbox::finish(&worker_pool, job, None, false).await?);
+    worker_pool.close().await;
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .len(),
+        1
+    );
+    let response = browser(h.service(&provider)?)
+        .oneshot(
+            Request::get(path)
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    assert!(!html.contains("name=\"refund_request\""));
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_round_two_refund_job_waits_for_its_provider_environment() -> TestResult {
     use oteryn_db::outbox::{CoinRefundScope, claim_with_coin_refund_scope};
 

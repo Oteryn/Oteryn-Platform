@@ -216,15 +216,17 @@ impl CoinPurchases {
         let Some(refunds) = &self.refunds else {
             return Ok(0);
         };
-        let environment = refunds.claim_scope().environment;
+        let scope = refunds.claim_scope();
         let coins = sqlx::query_scalar(
             "SELECT remaining FROM refundable_coin_purchase_lots
-             WHERE order_id=$1 AND payer_account_id=$2 AND environment=$3 AND provider=$4",
+             WHERE order_id=$1 AND payer_account_id=$2 AND environment=$3 AND provider=$4
+               AND merchant IS NOT DISTINCT FROM $5",
         )
         .bind(order)
         .bind(payer)
-        .bind(environment)
+        .bind(scope.environment)
         .bind(self.provider.name())
+        .bind(scope.merchant)
         .fetch_optional(&self.pool)
         .await
         .map_err(|_| CoinError::Unavailable)?;

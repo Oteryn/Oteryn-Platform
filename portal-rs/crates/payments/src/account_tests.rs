@@ -134,6 +134,7 @@ async fn database() -> Result<Option<Database>, Box<dyn std::error::Error>> {
         include_str!("../../../migrations/20261130080000_stripe_events.sql"),
         include_str!("../../../migrations/20261130170000_money_stripe_recovery.sql"),
         include_str!("../../../migrations/20261205043001_payments_refund_surface.sql"),
+        include_str!("../../../migrations/20261215000470_payments_refund_merchant.sql"),
     ] {
         sqlx::raw_sql(migration).execute(&pool).await?;
     }
@@ -684,8 +685,15 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
          SELECT uuidv7(),$1,uuidv7(),q.id,q.package_id,q.coins,q.minor_units,q.currency,q.exponent,
                 q.environment,i.intent_id,'paid','COIN_ORDER_PAID',i.id FROM q,i RETURNING id",
     ).bind(account).fetch_one(&*pool).await?;
+    let stripe = |environment: &str, merchant: &str| {
+        Some(RefundSurface {
+            environment: environment.into(),
+            provider: "stripe",
+            merchant: Some(merchant.into()),
+        })
+    };
     // The paid order remains visible before its exact-lot inventory is available.
-    let surface = Some(("stripe:testing".into(), "stripe"));
+    let surface = stripe("stripe:testing", "acct_history");
     let request = || {
         Request::get("/pl/panel/payments")
             .header(header::COOKIE, &own_cookie)
@@ -723,34 +731,69 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
          SELECT $1,account_id,id,'stripe','ch_fixture','card',true,now(),now(),0,'fixture',amount,20
          FROM credit",
     ).bind(order).execute(&*pool).await?;
-    for (surface, cookie, visible) in [
-        (Some(("stripe:testing".into(), "stripe")), &own_cookie, true),
-        (None, &own_cookie, false),
-        (Some(("testing".into(), "test")), &own_cookie, false),
-        (
-            Some(("stripe:preprod".into(), "stripe")),
-            &own_cookie,
-            false,
-        ),
-        (
-            Some(("stripe:testing".into(), "stripe")),
-            &foreign_cookie,
-            false,
-        ),
-    ] {
-        let response = router_with_refunds(pool.pool.clone(), flags, surface)
-            .oneshot(
-                Request::get("/pl/panel/payments")
-                    .header(header::COOKIE, cookie)
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-        assert_eq!(
-            html.contains(&format!("{}?lang=pl", crate::coin::checkout_path(order))),
-            visible
-        );
+    let response = router_with_refunds(pool.pool.clone(), flags, surface.clone())
+        .oneshot(request()?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_link(
+        &String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
+        false,
+    );
+    sqlx::query(
+        "WITH checkout AS (
+             INSERT INTO stripe_checkouts(order_id,session_id,payment_intent,captured_at)
+             VALUES($1,'cs_history_fixture','pi_history_fixture',now()) RETURNING *
+         ), request AS (
+             INSERT INTO stripe_checkout_requests
+                 (order_id,environment,merchant,request_key,minor_units,currency,request_body,status)
+             SELECT order_id,'stripe:testing','acct_history',uuidv7(),499,'PLN','{}','bound'
+             FROM checkout RETURNING *
+         )
+         INSERT INTO stripe_capture_evidence
+             (order_id,environment,merchant,capture_id,payment_intent,captured_at,method,market,
+              authentication,minor_units,currency)
+         SELECT order_id,environment,merchant,'ch_fixture',payment_intent,captured_at,'card','PL',
+                'authenticated',minor_units,currency FROM request JOIN checkout USING(order_id)",
+    ).bind(order).execute(&*pool).await?;
+    for lang in ["pl", "en"] {
+        for (scope, cookie, visible) in [
+            (surface.clone(), &own_cookie, true),
+            (stripe("stripe:testing", "acct_rotated"), &own_cookie, false),
+            (None, &own_cookie, false),
+            (
+                Some(RefundSurface {
+                    environment: "testing".into(),
+                    provider: "test",
+                    merchant: None,
+                }),
+                &own_cookie,
+                false,
+            ),
+            (stripe("stripe:preprod", "acct_history"), &own_cookie, false),
+            (surface.clone(), &foreign_cookie, false),
+        ] {
+            let response = router_with_refunds(pool.pool.clone(), flags, scope)
+                .oneshot(
+                    Request::get(format!("/{lang}/panel/payments"))
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            let locale = Locale::parse(lang).map_err(|_| "test locale")?;
+            assert_eq!(
+                html.contains(&locale.text("succeeded")),
+                cookie == &own_cookie
+            );
+            assert_eq!(
+                html.contains(&format!(
+                    "{}?lang={lang}",
+                    crate::coin::checkout_path(order)
+                )),
+                visible
+            );
+        }
     }
     sqlx::query("UPDATE wallet_purchase_lots SET remaining=0 WHERE purchase_id=$1")
         .bind(order)
