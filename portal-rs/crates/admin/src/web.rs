@@ -142,7 +142,22 @@ pub struct PanelConfig {
     pub host: String,
 }
 impl PanelConfig {
-    pub(crate) fn csrf_origin(&self) -> String {
+    pub fn configured() -> Result<Self, Box<dyn std::error::Error>> {
+        config_from_env()
+    }
+
+    pub fn matches_host(&self, headers: &axum::http::HeaderMap) -> bool {
+        let mut hosts = headers.get_all(header::HOST).iter();
+        self.admin_panel
+            && !self.host.is_empty()
+            && hosts
+                .next()
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.eq_ignore_ascii_case(&self.host))
+            && hosts.next().is_none()
+    }
+
+    pub fn csrf_origin(&self) -> String {
         format!("https://{}", self.host.to_ascii_lowercase())
     }
 }
@@ -456,16 +471,7 @@ pub(crate) async fn host_guard(
     request: Request,
     next: Next,
 ) -> Response {
-    let hosts = request.headers().get_all(header::HOST);
-    if !config.admin_panel
-        || config.host.is_empty()
-        || hosts.iter().count() != 1
-        || !hosts
-            .iter()
-            .next()
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case(&config.host))
-    {
+    if !config.matches_host(request.headers()) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let mut response = next.run(request).await;
@@ -505,6 +511,31 @@ pub(crate) async fn host_guard(
     }
     response
 }
+/// Accept only origin-relative admin paths that stay under /admin after URL normalization.
+pub fn admin_return_path(target: &str) -> Option<&str> {
+    // Keep the session value within its storage budget even after JSON escaping.
+    if target.len() > 4096
+        || !target.bytes().all(|byte| byte.is_ascii_graphic())
+        || target.contains('#')
+    {
+        return None;
+    }
+    let uri: axum::http::Uri = target.parse().ok()?;
+    let path = uri.path();
+    if uri.scheme().is_some()
+        || uri.authority().is_some()
+        || !(path == "/admin" || path.starts_with("/admin/"))
+    {
+        return None;
+    }
+    let path = path.to_ascii_lowercase();
+    if path.contains('\\') || ["%2f", "%5c", "%25"].iter().any(|esc| path.contains(esc)) {
+        return None;
+    }
+    let path = path.replace("%2e", ".");
+    (!path.split('/').any(|segment| matches!(segment, "." | ".."))).then_some(target)
+}
+
 async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<I, A>>>,
     mut request: Request,
@@ -514,7 +545,14 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let Some(identity) = s.identity.resolve(session).await else {
-        return Redirect::to("/login").into_response();
+        let target = request.uri().path_and_query().map(|value| value.as_str());
+        if matches!(*request.method(), Method::GET | Method::HEAD)
+            && let Some(target) = target.and_then(admin_return_path)
+            && let Ok(query) = serde_urlencoded::to_string([("next", target)])
+        {
+            return Redirect::to(&format!("/login?{query}")).into_response();
+        }
+        return Redirect::to("/login?next=%2Fadmin").into_response();
     };
     if !identity.mfa_satisfied {
         let lang = language(request.headers());

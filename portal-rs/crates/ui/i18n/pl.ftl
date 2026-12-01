@@ -146,6 +146,7 @@ shell-forum = Forum społeczności
 shell-world = Świat
 shell-account = Konto
 shell-login = Zaloguj się
+shell-staff-login = Logowanie do panelu administracyjnego
 shell-logout = Wyloguj
 shell-register = Zarejestruj
 shell-welcome = Twoja przygoda zaczyna się tutaj. Poznaj Oteryn, dołącz do społeczności i odkrywaj świat.

@@ -30,7 +30,7 @@ test('staff publishes and resolves a public world notice', async ({ page, contex
 
   const anonymous = await page.request.get(operatorPath, { maxRedirects: 0 });
   expect(anonymous.status()).toBe(303);
-  expect(anonymous.headers().location).toBe('/login');
+  expect(anonymous.headers().location).toBe(`/login?next=${encodeURIComponent(operatorPath)}`);
   const actor = await seededStaff(page, lang, 'platform_admin');
   expect((await page.goto(publicPath)).status()).toBe(200);
 

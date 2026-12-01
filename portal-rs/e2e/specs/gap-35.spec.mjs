@@ -49,7 +49,7 @@ test('a World operator reaches the projection status through Administration', as
   const t = messages('templates/today', lang);
   const anonymous = await page.request.get('/admin/today', { maxRedirects: 0 });
   expect(anonymous.status()).toBe(303);
-  expect(anonymous.headers().location).toBe('/login');
+  expect(anonymous.headers().location).toBe(`/login?next=${encodeURIComponent('/admin/today')}`);
 
   const operator = await seededMfaAccount(lang);
   await query(

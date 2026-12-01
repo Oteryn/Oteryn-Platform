@@ -558,7 +558,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                     registry: navigation,
                     sessions: oteryn_web::session::SessionLayer::new(db.clone()),
                 },
-                oteryn_content::discovery::shell,
+                staff_host::shell,
             ));
             // Internal-only exports stay off the public and native listeners.
             // Apply browser configuration after all public modules are merged.
@@ -599,6 +599,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(test)]
             record_route_registrations("internal", &app)?;
             let public_app = public_app.merge(readiness::worker_route(db.clone()));
+            let public_app = staff_host::configured(public_app)?;
             #[cfg(test)]
             record_route_registrations("public", &public_app)?;
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
@@ -920,6 +921,7 @@ mod shop_web;
 
 #[path = "../../../crates/identity/src/mfa_http.rs"]
 mod mfa_http;
+mod staff_host;
 
 mod registration_delivery;
 

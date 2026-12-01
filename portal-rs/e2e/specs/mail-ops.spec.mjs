@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected } from '../helpers.mjs';
-import { query, seededMfaAccount, seededLogin, seededStaff } from '../staff-rbac-helpers.mjs';
+import { query, seededAccount, seededMfaAccount, seededLogin, seededStaff } from '../staff-rbac-helpers.mjs';
 
 test('staff panel links to the outbox', async ({ page }, info) => {
   await seededStaff(page, info.project.metadata.locale, 'platform_admin');
@@ -39,14 +39,15 @@ test('staff find and manage mail jobs from the panel', async ({ page }, info) =>
   ]);
   await seededLogin(page, lang, account);
 
-  const recipient = account.email;
+  // The staff sign-in queues a new-device alert that can arrive during the retry.
+  const { id: recipientId, email: recipient } = await seededAccount(lang);
   const body = 'mail-body-fixture';
   const addJob = async (kind, state, error, age = '0 hours', address = recipient) => {
     const [{ id }] = await query(
       `INSERT INTO outbox(kind,payload,idempotency_key,state,attempts,last_error,run_after,created_at)
        VALUES($1,jsonb_build_object('email',$2::text,'fixture',$3::text,'account_id',$9::uuid,'locale',$10::text),$4,$5,$6,$7,now()+interval '1 day',now()-$8::interval)
        RETURNING id`,
-      [kind, address, body, randomUUID(), state, error ? 1 : 0, error, age, account.id, lang],
+      [kind, address, body, randomUUID(), state, error ? 1 : 0, error, age, recipientId, lang],
     );
     return id;
   };
