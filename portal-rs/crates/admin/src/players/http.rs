@@ -19,13 +19,19 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    configured_router_from(pool, &|key| std::env::var(key).ok())
+    configured_router_from(pool, &|key| std::env::var(key).ok(), |pool| {
+        let worker = oteryn_identity::email_change::Worker::configured(pool)
+            .ok()
+            .flatten()?;
+        worker.service.ready().then_some(worker.service.origin)
+    })
 }
 
-/// [`configured_router`] reading its configuration through `lookup`.
+/// [`configured_router`] with injectable settings and mail delivery configuration.
 pub(crate) fn configured_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
+    delivery_origin: impl FnOnce(PgPool) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let flags = Flags {
         players: lookup("OTERYN_ADMIN_PLAYERS").is_some_and(|v| v == "true"),
@@ -50,7 +56,7 @@ pub(crate) fn configured_router_from(
             )),
         },
     );
-    players.edits = edits::Settings::configured(pool.clone(), lookup);
+    players.edits = edits::Settings::configured(lookup, || delivery_origin(pool.clone()));
     let routes = routes(players);
     // Every handler checks its own permission; the guard admits any staff member
     // so a kick-only moderator reaches the kick view.

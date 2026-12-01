@@ -3,8 +3,8 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-const EN: &str = "title = Email security\nrecover-title = Recover your email address\nrecover = Use your recovery key to request a new primary email address. You will need to confirm the new address.\ncurrent-email = Current email\nrecovery-key = Recovery key\nconfirm = Confirm your new email address. Without a recovery key the change takes seven days.\nrevert = This was not me: cancel or revert this email change. This link expires after 30 days.\nemail = New email\nrepeat = Repeat email\npassword = Current password\nproof = MFA code or recovery key\nrecovery = Use recovery key\nbackup = Set backup email\nbackup-confirmed = Backup email confirmed.\nbackup-removed = Backup email removed.\nsubmit = Continue\nfailed = Request refused or invalid input.\nrequested = Check your new email address for the confirmation link. We will send a cancellation link to the current address.\nconfirmed = Address confirmed. The change will take effect after the waiting period.\nchanged = Email updated. Sign in again. Trading and email changes are blocked for 72 hours. To change your primary address again, wait until the revert link expires.\ncancelled = Email change cancelled.\nreverted = Email change reverted. Sign in again.\n";
-const PL: &str = "title = Bezpieczeństwo adresu e-mail\nrecover-title = Odzyskaj adres e-mail\nrecover = Użyj klucza odzyskiwania, aby zmienić główny adres e-mail. Potwierdź nowy adres, aby dokończyć zmianę.\ncurrent-email = Obecny adres e-mail\nrecovery-key = Klucz odzyskiwania\nconfirm = Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.\nrevert = To nie ja: anuluj lub cofnij zmianę adresu e-mail. Link wygasa po 30 dniach.\nemail = Nowy adres e-mail\nrepeat = Powtórz adres e-mail\npassword = Obecne hasło\nproof = Kod 2FA lub klucz odzyskiwania\nrecovery = Użyj klucza odzyskiwania\nbackup = Ustaw zapasowy e-mail\nbackup-confirmed = Zapasowy adres e-mail został potwierdzony.\nbackup-removed = Zapasowy adres e-mail został usunięty.\nsubmit = Kontynuuj\nfailed = Odmowa lub nieprawidłowe dane.\nrequested = Sprawdź nowy adres e-mail, aby potwierdzić zmianę. Link do anulowania wyślemy na obecny adres.\nconfirmed = Adres potwierdzony. Zmiana nastąpi po okresie oczekiwania.\nchanged = E-mail zmieniony. Zaloguj się ponownie. Handel i zmiany adresu są zablokowane przez 72 godziny. Aby ponownie zmienić główny adres, poczekaj, aż link do cofnięcia zmiany wygaśnie.\ncancelled = Zmiana adresu anulowana.\nreverted = Zmiana adresu cofnięta. Zaloguj się ponownie.\n";
+const EN: &str = "title = Email security\nassisted = Staff requested a change to your email address. Review the request in your account security settings.\nrecover-title = Recover your email address\nrecover = Use your recovery key to request a new primary email address. You will need to confirm the new address.\ncurrent-email = Current email\nrecovery-key = Recovery key\nconfirm = Confirm your new email address. Without a recovery key the change takes seven days.\nrevert = This was not me: cancel or revert this email change. This link expires after 30 days.\nemail = New email\nrepeat = Repeat email\npassword = Current password\nproof = MFA code or recovery key\nrecovery = Use recovery key\nbackup = Set backup email\nbackup-confirmed = Backup email confirmed.\nbackup-removed = Backup email removed.\nsubmit = Continue\nfailed = Request refused or invalid input.\nrequested = Check your new email address for the confirmation link. We will send a cancellation link to the current address.\nconfirmed = Address confirmed. The change will take effect after the waiting period.\nchanged = Email updated. Sign in again. Trading and email changes are blocked for 72 hours. To change your primary address again, wait until the revert link expires.\ncancelled = Email change cancelled.\nreverted = Email change reverted. Sign in again.\n";
+const PL: &str = "title = Bezpieczeństwo adresu e-mail\nassisted = Zespół pomocy zlecił zmianę Twojego adresu e-mail. Sprawdź wniosek w ustawieniach bezpieczeństwa konta.\nrecover-title = Odzyskaj adres e-mail\nrecover = Użyj klucza odzyskiwania, aby zmienić główny adres e-mail. Potwierdź nowy adres, aby dokończyć zmianę.\ncurrent-email = Obecny adres e-mail\nrecovery-key = Klucz odzyskiwania\nconfirm = Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.\nrevert = To nie ja: anuluj lub cofnij zmianę adresu e-mail. Link wygasa po 30 dniach.\nemail = Nowy adres e-mail\nrepeat = Powtórz adres e-mail\npassword = Obecne hasło\nproof = Kod 2FA lub klucz odzyskiwania\nrecovery = Użyj klucza odzyskiwania\nbackup = Ustaw zapasowy e-mail\nbackup-confirmed = Zapasowy adres e-mail został potwierdzony.\nbackup-removed = Zapasowy adres e-mail został usunięty.\nsubmit = Kontynuuj\nfailed = Odmowa lub nieprawidłowe dane.\nrequested = Sprawdź nowy adres e-mail, aby potwierdzić zmianę. Link do anulowania wyślemy na obecny adres.\nconfirmed = Adres potwierdzony. Zmiana nastąpi po okresie oczekiwania.\nchanged = E-mail zmieniony. Zaloguj się ponownie. Handel i zmiany adresu są zablokowane przez 72 godziny. Aby ponownie zmienić główny adres, poczekaj, aż link do cofnięcia zmiany wygaśnie.\ncancelled = Zmiana adresu anulowana.\nreverted = Zmiana adresu cofnięta. Zaloguj się ponownie.\n";
 pub fn text(locale: &str, key: &str) -> Result<String, sqlx::Error> {
     let invalid = || sqlx::Error::Protocol("email translation unavailable".into());
     let source = match locale {
@@ -47,10 +47,6 @@ pub(super) async fn enqueue(
 fn link_origin(link: &str) -> Option<&str> {
     const HTTPS: &str = "https://";
     let (authority, route) = link.strip_prefix(HTTPS)?.split_once('/')?;
-    if authority.contains('@') {
-        return None;
-    }
-    authority.parse::<axum::http::uri::Authority>().ok()?;
     let token = route
         .strip_prefix("email-change/confirm/")
         .or_else(|| route.strip_prefix("email-change/revert/"))?;
@@ -58,8 +54,7 @@ fn link_origin(link: &str) -> Option<&str> {
         return None;
     }
     let origin = &link[..HTTPS.len() + authority.len()];
-    url::Url::parse(origin).ok()?;
-    Some(origin)
+    valid_origin(origin).then_some(origin)
 }
 
 /// T36's sender is reused; its current account-only recipient policy cannot
@@ -218,10 +213,7 @@ impl Worker {
 fn owner_notice_origin(link: &str) -> Option<&str> {
     for suffix in ["/pl/account/security/email", "/en/account/security/email"] {
         if let Some(origin) = link.strip_suffix(suffix) {
-            let authority = origin.strip_prefix("https://")?;
-            if !authority.contains('@') && authority.parse::<axum::http::uri::Authority>().is_ok() {
-                return Some(origin);
-            }
+            return valid_origin(origin).then_some(origin);
         }
     }
     None
@@ -235,7 +227,38 @@ impl oteryn_db::outbox::Cleanup for Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::{link_origin, owner_notice_origin};
+    use super::{link_origin, owner_notice_origin, text, valid_origin};
+
+    #[test]
+    fn staff_owner_notice_is_localized() -> Result<(), sqlx::Error> {
+        let english = text("en", "assisted")?;
+        let polish = text("pl", "assisted")?;
+        assert!(!english.is_empty());
+        assert!(!polish.is_empty());
+        assert_ne!(english, polish);
+        Ok(())
+    }
+
+    #[test]
+    fn email_change_readiness_rejects_unusable_link_origins() {
+        let origin = "https://portal.example.invalid:8443";
+        assert!(valid_origin(origin));
+        assert_eq!(
+            owner_notice_origin(&format!("{origin}/en/account/security/email")),
+            Some(origin)
+        );
+        for origin in [
+            "https://user@portal.example.invalid",
+            "https://portal.example.invalid:99999",
+            "https://portal.example.invalid/path",
+        ] {
+            assert!(!valid_origin(origin), "{origin}");
+            assert_eq!(
+                owner_notice_origin(&format!("{origin}/en/account/security/email")),
+                None
+            );
+        }
+    }
 
     #[test]
     fn owner_notice_links_are_localized_settings_routes_without_tokens() {

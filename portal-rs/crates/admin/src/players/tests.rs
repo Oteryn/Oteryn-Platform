@@ -1690,7 +1690,7 @@ async fn postgres_identity_adapter_sessions_logout_and_two_person_reset() {
         "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
         _ => None,
     };
-    let app = http::configured_router_from(db.pool.clone(), &lookup).unwrap();
+    let app = http::configured_router_from(db.pool.clone(), &lookup, |_| None).unwrap();
     let staff_cookie = staff_security_cookie(&db.pool, db.support, 'b').await;
     let approver_cookie = staff_security_cookie(&db.pool, db.approver, 'c').await;
     let path = format!("/admin/players/{}", db.target);
@@ -2036,6 +2036,173 @@ async fn staff_security_post(
         .await
         .unwrap()
         .status()
+}
+
+#[tokio::test]
+async fn postgres_staff_email_requires_worker_delivery() {
+    const CASE: &str = "OTERYN_TEST_STAFF_EMAIL_CASE";
+    const HOST: &str = "staff.test";
+    const ORIGIN: &str = "https://portal.example.invalid";
+    let Ok(case) = std::env::var(CASE) else {
+        for case in [
+            "missing-smtp",
+            "invalid-tls",
+            "invalid-origin",
+            "disabled",
+            "ready",
+        ] {
+            let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+            test.args([
+                "--exact",
+                "players::tests::postgres_staff_email_requires_worker_delivery",
+                "--nocapture",
+            ])
+            .env(CASE, case)
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_PLAYERS", "true")
+            .env("OTERYN_ADMIN_HOST", HOST)
+            .env("OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED", "true")
+            .env(
+                "OTERYN_ACCOUNT_EMAIL_CHANGE",
+                if case == "disabled" { "false" } else { "true" },
+            )
+            .env("OTERYN_MFA_KEY", "ab".repeat(32))
+            .env(
+                "OTERYN_PUBLIC_ORIGIN",
+                if case == "invalid-origin" {
+                    "https://other@portal.example.invalid"
+                } else {
+                    ORIGIN
+                },
+            )
+            .env("OTERYN_SMTP_HOST", "localhost")
+            .env("OTERYN_SMTP_USERNAME", "fixture")
+            .env("OTERYN_SMTP_PASSWORD", "fixture")
+            .env("OTERYN_SMTP_FROM", "sender@example.invalid")
+            .env(
+                "OTERYN_SMTP_TLS_MODE",
+                if case == "invalid-tls" {
+                    "plain"
+                } else {
+                    "starttls"
+                },
+            )
+            .env_remove("OTERYN_SMTP_PORT");
+            if case == "missing-smtp" {
+                test.env_remove("OTERYN_SMTP_HOST");
+            }
+            assert!(test.status().unwrap().success(), "delivery case {case}");
+        }
+        return;
+    };
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    for (id, email, locale) in [
+        (db.approver, "admin@example.invalid", "en"),
+        (db.target, "player@example.invalid", "pl"),
+    ] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic-hash','active',$3,now())")
+            .bind(id).bind(email).bind(locale).execute(&db.pool).await.unwrap();
+    }
+    let cookie = staff_security_cookie(&db.pool, db.approver, 'c').await;
+    let app = http::configured_router(db.pool.clone()).unwrap();
+    let path = format!("/admin/players/{}", db.target);
+    let page = app
+        .clone()
+        .oneshot(
+            Request::get(&path)
+                .header("host", HOST)
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = to_bytes(page.into_body(), 100_000).await.unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    let ready = case == "ready";
+    assert_eq!(html.contains("value=\"account-email\""), ready, "{case}");
+    assert!(html.contains("value=\"account-status\""), "{case}");
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let action = "action=account-email&reason=support_case&body=NEXT%40example.invalid";
+    let status = staff_security_post(&app, &path, HOST, &cookie, csrf, action).await;
+    assert_eq!(
+        status,
+        if ready {
+            StatusCode::SEE_OTHER
+        } else {
+            StatusCode::FORBIDDEN
+        },
+        "{case}"
+    );
+
+    if ready {
+        let bad = "action=account-email&reason=support_case&body=invalid";
+        assert_eq!(
+            staff_security_post(&app, &path, HOST, &cookie, csrf, bad).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            staff_security_post(&app, &path, HOST, &cookie, "invalid-csrf", action).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM account_email_changes),
+                (SELECT count(*) FROM account_email_change_mail),
+                (SELECT count(*) FROM audit_log WHERE action='players.email.change_requested')",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    if ready {
+        assert_eq!(counts, (1, 1, 1));
+        let state: (String, bool, bool) = sqlx::query_as(
+            "SELECT new_email, initiated_by_staff, owner_approved_at IS NULL
+             FROM account_email_changes WHERE account_id=$1",
+        )
+        .bind(db.target)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(state, ("next@example.invalid".into(), true, true));
+
+        let mut worker = oteryn_identity::email_change::Worker::configured(db.pool.clone())
+            .unwrap()
+            .unwrap();
+        let sender = std::sync::Arc::new(oteryn_notify::CaptureSender::default());
+        worker.sender = sender.clone();
+        worker.tick().await.unwrap();
+        {
+            let emails = sender.emails.lock().unwrap();
+            assert_eq!(emails.len(), 1);
+            assert_eq!(emails[0].recipient, "player@example.invalid");
+            assert!(
+                emails[0]
+                    .text
+                    .ends_with(&format!("{ORIGIN}/pl/account/security/email"))
+            );
+        }
+        let delivered: bool = sqlx::query_scalar(
+            "SELECT delivered_at IS NOT NULL AND body = '' FROM account_email_change_mail",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert!(delivered);
+    } else {
+        assert_eq!(counts, (0, 0, 0));
+    }
+    db.close().await;
 }
 
 #[tokio::test]

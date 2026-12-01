@@ -209,10 +209,13 @@ struct Change {
     revert_until: OffsetDateTime,
 }
 pub(crate) fn valid_origin(origin: &str) -> bool {
-    origin.starts_with("https://")
-        && origin.len() <= 2048
-        && !origin[8..].is_empty()
-        && !origin[8..].contains(['/', '?', '#', '<', '>', '"', '\'', ' ', '\r', '\n'])
+    let Some(authority) = origin.strip_prefix("https://") else {
+        return false;
+    };
+    origin.len() <= 2048
+        && !authority.contains(['@', '/', '?', '#', '<', '>', '"', '\'', ' ', '\r', '\n'])
+        && authority.parse::<axum::http::uri::Authority>().is_ok()
+        && url::Url::parse(origin).is_ok()
 }
 
 impl Service {
