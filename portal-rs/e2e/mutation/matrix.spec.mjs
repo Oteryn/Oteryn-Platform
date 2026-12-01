@@ -4963,13 +4963,13 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
     const verification = lang === 'pl'
       ? 'Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.'
       : 'Some information could not be accepted. Check your input and try again.';
-    const check = async (input, snapshot, baseline, samples, message = verification) => {
+    const check = async (input, snapshot, baseline, samples) => {
       await rejected({ page, ...input, snapshot, baseline });
       for (const { screen, token } of wrong) {
         expect((await sendForm(screen, input.url, { ...input.fields, _csrf: token })).status()).toBe(403);
         expect(await snapshot()).toEqual(baseline);
       }
-      await invalid({ page, ...input, message, snapshot, baseline, samples });
+      await invalid({ page, ...input, message: verification, snapshot, baseline, samples });
     };
     const form = 'main form:has([name=action][value=sanction])';
     const now = Math.floor(Date.now() / 1000);
@@ -5048,29 +5048,28 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
       await expect(page.locator('main')).toContainText(message);
       let row = { ...created.record, appeal: 'requested', appeal_version: 2 };
       expect(await created.snapshot()).toEqual([row]);
-      const appealValidation = lang === 'pl'
-        ? 'Wybierz, czy utrzymać, czy uchylić sankcję, i wpisz uzasadnienie decyzji.'
-        : 'Choose whether to uphold or overturn the sanction and enter a non-blank decision reason';
+      const status = page.locator(`${appealForm} select[name=appeal_status]`);
+      await expect(status.locator('option[value=reviewing]')).toHaveCount(1);
       for (const appeal_status of ['reviewing', decision]) {
         const appeal_outcome = `Local appeal decision ${appeal_status}.`;
-        const offer = await prepare(page, appealForm, { appeal_status, appeal_outcome });
+        await status.selectOption(appeal_status);
+        await page.locator(`${appealForm} [name=appeal_outcome]`).fill(appeal_outcome);
+        const offer = await prepare(page, appealForm);
         await check(offer, created.snapshot, [row], [
           { name: 'empty appealed state', patch: { appeal_status: '' } },
           { name: 'overlong appeal outcome', patch: { appeal_outcome: 'x'.repeat(4001) } },
           { name: 'wrong appealed state type', patch: { appeal_status: '1' } },
           { name: 'state outside the supported values', patch: { appeal_status: 'accepted ' } },
-        ], appealValidation);
-        if (appeal_status === 'reviewing') {
-          // The legacy POST still supports a review transition. The form exposes final decisions.
-          await expect(page.locator(`${appealForm} option[value=reviewing]`)).toHaveCount(0);
-          const reviewing = await sendForm(page, offer.url, offer.fields);
-          expect(reviewing.status()).toBe(303);
-          expect(reviewing.headers().location).toBe(`${base}/${created.id}`);
-          expect((await page.reload()).status()).toBe(200);
-        } else {
-          await page.locator(`${appealForm} [name=appeal_status]`).selectOption(appeal_status);
-          await submit(page, appealForm, { appeal_outcome });
-        }
+        ]);
+        const [response] = await Promise.all([
+          page.waitForResponse(candidate => candidate.url() === offer.url
+            && candidate.request().method() === 'POST' && candidate.request().isNavigationRequest()),
+          submit(page, appealForm),
+        ]);
+        expect(response.status()).toBe(303);
+        expect(response.headers().location).toBe(`${base}/${created.id}`);
+        const detail = await response.request().redirectedTo()?.response();
+        expect(detail?.status()).toBe(200);
         await expect(page.getByText(appeal_outcome, { exact: false })).toBeVisible();
         row = { ...row, appeal: appeal_status, outcome: appeal_outcome, version: row.version + 1,
           appeal_version: row.appeal_version + 1, status: appeal_status === 'accepted' ? 'revoked' : 'active' };
