@@ -44,6 +44,10 @@ impl WeeklyEmail {
         {
             return Err(Error::Invalid);
         }
+        // Weekly and operational mail use the same localized unsubscribe routes.
+        if !unsubscribe.operational_ready() {
+            return Err(Error::Invalid);
+        }
         Ok(Self {
             reports,
             sender,
@@ -187,10 +191,12 @@ impl WeeklyEmail {
             ),
         };
         let rendered = template.render(notify_locale).map_err(|_| Error::Invalid)?;
-        let unsubscribe = self
+        let link = self
             .unsubscribe
             .link(reference.account_id, Category::News, now)
             .map_err(|_| Error::Unavailable)?;
+        let mut unsubscribe = url::Url::parse(&link).map_err(|_| Error::Unavailable)?;
+        unsubscribe.set_path(&format!("/{}/unsubscribe", locale.code()));
         // The job ID is the SMTP Message-ID on every retry.
         self.sender
             .send(&Email {
@@ -199,7 +205,7 @@ impl WeeklyEmail {
                 subject: rendered.subject,
                 text: rendered.text,
                 html: rendered.html,
-                unsubscribe: Some(unsubscribe),
+                unsubscribe: Some(unsubscribe.into()),
             })
             .await
             .map_err(|_| Error::Unavailable)
