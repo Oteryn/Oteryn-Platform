@@ -214,7 +214,8 @@ async fn exercise_corrections(pool: &PgPool) -> TestResult {
     ));
     tx.rollback().await?;
 
-    // A local correction while the profile is off advances only the Platform revision.
+    // A local correction while the profile is off advances only the Platform revision
+    // and cannot change the revision of the moderation policy Game accepted.
     let local = service
         .with_enforcement_profiles(Profiles::default())
         .decide_enforcement(
@@ -225,7 +226,10 @@ async fn exercise_corrections(pool: &PgPool) -> TestResult {
                     sanction_stream_id: stream,
                     revision: 2,
                 },
-                terms,
+                terms: EnforcementTerms {
+                    policy_revision: 11,
+                    ..terms
+                },
             },
         )
         .await?;
@@ -284,7 +288,7 @@ async fn submit(
     Ok(())
 }
 
-async fn store_active_receipt(
+pub(super) async fn store_active_receipt(
     pool: &PgPool,
     stream: Uuid,
     revision: i64,

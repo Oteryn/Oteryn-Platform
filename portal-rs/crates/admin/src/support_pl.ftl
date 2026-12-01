@@ -117,3 +117,7 @@ moderator_reason = Prywatne uzasadnienie
 
 enforcement-profile = Sankcja postaci
 game-request = Ostatnie żądanie do gry
+
+appeal-totp-code = Kod z aplikacji uwierzytelniającej
+appeal-totp-confirm = Potwierdź tożsamość, aby uwzględnić odwołanie od sankcji w grze
+appeal-totp-limited = Zbyt wiele prób. Spróbuj ponownie za minutę.

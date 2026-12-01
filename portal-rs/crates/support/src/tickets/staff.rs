@@ -1,8 +1,8 @@
 //! Production staff queue adapter. Domain writes share the admin authorization/audit transaction.
 use super::*;
 use oteryn_admin::support::{
-    Area, Backend, CharacterEnforcement, Command, Details, EnforcementDetails, Error as StaffError,
-    GameSanctionIssuer, Message as StaffMessage, Record, TicketFilter,
+    Area, Backend, CharacterEnforcement, Command, Details, EnforcementDetails, EnforcementProfile,
+    Error as StaffError, GameSanctionIssuer, Message as StaffMessage, Record, TicketFilter,
 };
 use sqlx::Row;
 
@@ -182,6 +182,15 @@ impl Backend for StaffSupport {
         self.issuer
             .as_ref()
             .map(|issuer| issuer as &dyn GameSanctionIssuer)
+    }
+
+    fn game_appeal_available(&self, profile: EnforcementProfile) -> bool {
+        use crate::sanctions::enforcement::Profile;
+        self.sanctions_enabled
+            && self.sanctions.game_appeal_available(match profile {
+                EnforcementProfile::Mute => Profile::Mute,
+                EnforcementProfile::Jail => Profile::Jail,
+            })
     }
 
     async fn prepare(

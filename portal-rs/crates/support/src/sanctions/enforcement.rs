@@ -867,7 +867,7 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
 }
 
 #[cfg(test)]
-pub(super) async fn ingest_test_receipt(pool: &PgPool, body: &[u8]) -> Result<(), Error> {
+pub(crate) async fn ingest_test_receipt(pool: &PgPool, body: &[u8]) -> Result<(), Error> {
     let value = canonical::decode_canonical(body, MAX_RESULT, 4, &RESULT_SHAPE)
         .map_err(|_| Error::Invalid)?;
     let receipt = Receipt::decode(&value)?;
@@ -1889,6 +1889,11 @@ impl Backend for BrowserJournal {
             let expires = input
                 .minutes
                 .map(|minutes| now_ms + i64::from(minutes) * 60_000);
+            let policy_revision = match prior {
+                Some(revision) => decision_policy(tx, stream, revision).await?,
+                None if intent == Intent::Apply => 1,
+                None => return Err(BrowserError::Conflict),
+            };
             let mut command = Command {
                 operation_id: input.operation,
                 sanction_stream_id: stream,
@@ -1896,7 +1901,7 @@ impl Backend for BrowserJournal {
                 profile,
                 decision_revision: 1,
                 prior_decision_revision: prior,
-                policy_revision: 1,
+                policy_revision,
                 account_id: target.account,
                 character_id: target.character,
                 effective_at_ms: expires.map(|_| now_ms),
@@ -1948,6 +1953,24 @@ impl Backend for BrowserJournal {
             _ => Err(BrowserError::Unavailable),
         }
     }
+}
+
+/// Read the policy of the decision Game accepted, even if a newer
+/// operation was refused or the stream head is an expiry attempt.
+pub(super) async fn decision_policy(
+    tx: &mut Transaction<'_, Postgres>,
+    stream: Uuid,
+    revision: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT (convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint
+         FROM support_enforcement_commands
+         WHERE sanction_stream_id=$1 AND decision_revision=$2 AND intent IN ('APPLY','REPLACE')",
+    )
+    .bind(stream)
+    .bind(revision)
+    .fetch_one(&mut **tx)
+    .await
 }
 
 pub(super) async fn lock_publication(
@@ -2087,6 +2110,7 @@ struct DueExpiry {
     account_id: Uuid,
     character_id: Uuid,
     operation_id: Uuid,
+    policy_revision: i64,
     head_operation: Uuid,
     head_revision: i64,
     head_state: Option<String>,
@@ -2159,7 +2183,8 @@ impl Expiry {
             .unzip();
         let due = sqlx::query_as::<_, DueExpiry>(
             "SELECT d.sanction_id,d.decision_revision,d.profile,c.account_id,d.character_id,
-                    c.operation_id,head.operation_id AS head_operation,head.decision_revision AS head_revision,
+                    c.operation_id,(convert_from(c.command,'UTF8')::jsonb->>'policy_revision')::bigint AS policy_revision,
+                    head.operation_id AS head_operation,head.decision_revision AS head_revision,
                     terminal.state AS head_state
              FROM unnest($1::uuid[], $2::bigint[]) AS page(sanction_id,decision_revision)
              JOIN support_character_enforcement_decisions d USING(sanction_id,decision_revision)
@@ -2228,7 +2253,7 @@ impl Expiry {
                 profile,
                 decision_revision: revision,
                 prior_decision_revision: None,
-                policy_revision: 1,
+                policy_revision: item.policy_revision,
                 account_id: item.account_id,
                 character_id: item.character_id,
                 effective_at_ms: None,

@@ -22,15 +22,20 @@ const APPEAL_DETAIL: &str = "/{lang}/support/appeals/{id}";
 /// Apply outside shared chrome so appeal POSTs use one budget from their first lookup.
 pub fn with_browser_deadline(app: Router) -> Router {
     with_post_deadline(app, |path| {
-        if path == APPEAL_DETAIL {
-            return true;
-        }
         let mut segments = path.trim_start_matches('/').split('/');
-        matches!(segments.next(), Some("en" | "pl"))
-            && segments.next() == Some("support")
-            && segments.next() == Some("appeals")
-            && segments.next().is_some_and(|id| !id.is_empty())
-            && segments.next().is_none()
+        if !matches!(segments.next(), Some("en" | "pl" | "{lang}")) {
+            return false;
+        }
+        match (segments.next(), segments.next(), segments.next()) {
+            (Some("support"), Some("appeals"), Some(id)) if !id.is_empty() => {
+                segments.next().is_none()
+            }
+            (Some("account"), Some("sanctions"), Some(id)) if !id.is_empty() => {
+                matches!(segments.next(), None | Some("acknowledge" | "appeal"))
+                    && segments.next().is_none()
+            }
+            _ => false,
+        }
     })
 }
 

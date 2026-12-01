@@ -347,6 +347,7 @@ impl Service {
         }
 
         let before = state.audit();
+        state.policy_revision = enforcement::decision_policy(tx, state.id, game_revision).await?;
         let decided_at_ms = decision_time(tx).await?;
         let code = input.reason.code();
         let locale: String = sqlx::query_scalar("SELECT locale FROM accounts WHERE id=$1")

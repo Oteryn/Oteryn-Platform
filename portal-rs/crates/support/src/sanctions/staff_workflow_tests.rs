@@ -957,6 +957,18 @@ async fn restored_replacement_refusal(pool: PgPool, upgrade_after_refusal: bool)
     assert_eq!(timers().await?, [(Some(ends), None), (None, None)]);
     let due = enforcement::Expiry::new(pool.clone(), profiles);
     due.clean().await.map_err(std::io::Error::other)?;
+    assert_eq!(timers().await?, [(Some(ends), None), (None, None)]);
+
+    // The character restore participant acknowledges the notice independently of
+    // Game command reconciliation. An unacknowledged notice still fences expiry.
+    sqlx::query(
+        "UPDATE character_restore_notices SET acknowledged_at=clock_timestamp()
+         WHERE restore_event_id=$1",
+    )
+    .bind(event)
+    .execute(&pool)
+    .await?;
+    due.clean().await.map_err(std::io::Error::other)?;
     assert_eq!(timers().await?, [(None, Some(*replacement)), (None, None)]);
     // A repair also preserves the block recorded by the due scan.
     sqlx::query("SELECT support_rearm_enforcement_timer($1)")

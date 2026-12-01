@@ -548,6 +548,10 @@ fn text_digest(text: &str) -> String {
 }
 
 impl Service {
+    pub(crate) fn game_appeal_available(&self, profile: enforcement::Profile) -> bool {
+        self.staff_enforcement.reader_enabled && self.staff_enforcement.profiles.enabled(profile)
+    }
+
     /// Caller commits the decision, returned audit diff, notifications and any
     /// eligible game command together.
     pub async fn staff_apply(
@@ -796,8 +800,14 @@ impl Service {
                     return Err(StaffError::Conflict);
                 }
                 let workflow = workflow.as_ref().ok_or(StaffError::NotFound)?;
-                let gm_accept = row.enforcement_profile.is_some() && appeal_status == "accepted";
-                if gm_accept {
+                if let Some(profile) = row.enforcement_profile.as_deref()
+                    && appeal_status == "accepted"
+                {
+                    let profile =
+                        enforcement::Profile::parse(profile).ok_or(StaffError::Conflict)?;
+                    if !self.game_appeal_available(profile) {
+                        return Err(StaffError::Unavailable);
+                    }
                     let game_authorizer = authorizer.with_game_flags(rbac::GamePermissionFlags {
                         enabled: true,
                         deploy: false,
@@ -1017,9 +1027,8 @@ impl Service {
             .await
             .map_err(|_| StaffError::Unavailable)?;
         let before = StaffCharacterSanction::latest(tx, id, owner).await?;
-        let head: (i64, Option<String>, Option<i64>) = sqlx::query_as(
-            "SELECT (convert_from(c.command,'UTF8')::jsonb->>'policy_revision')::bigint,
-                    convert_from(r.result,'UTF8')::jsonb->>'stream_state',
+        let head: (Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT convert_from(r.result,'UTF8')::jsonb->>'stream_state',
                     (convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint
              FROM support_enforcement_commands c
              LEFT JOIN support_enforcement_current_results r ON r.operation_id=c.operation_id AND r.terminal
@@ -1030,7 +1039,7 @@ impl Service {
         .await
         .map_err(|_| StaffError::Unavailable)?
         .ok_or(StaffError::Conflict)?;
-        let prior = match (head.1.as_deref(), head.2) {
+        let prior = match (head.0.as_deref(), head.1) {
             (Some("ACTIVE"), Some(prior)) => Some(prior),
             (Some("REVOKED" | "EXPIRED" | "NONE"), _) => None,
             _ => return Err(StaffError::Conflict),
@@ -1041,7 +1050,10 @@ impl Service {
             return Err(StaffError::Unavailable);
         }
         if let Some(prior) = prior {
-            self.publish_staff_revocation(tx, context, (id, owner), &before, (prior, head.0), true)
+            let policy = enforcement::decision_policy(tx, id, prior)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            self.publish_staff_revocation(tx, context, (id, owner), &before, (prior, policy), true)
                 .await?;
         }
         Ok(())

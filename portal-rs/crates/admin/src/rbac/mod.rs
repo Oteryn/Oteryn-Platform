@@ -398,7 +398,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         .await
     }
 
-    async fn check_with_game_flags(
+    pub(crate) async fn check_with_game_flags(
         &self,
         context: CheckContext,
         permission: Permission,

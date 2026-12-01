@@ -93,6 +93,26 @@ async fn postgres_staff_game_sanction_notifies_once() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_support_game_appeal_steps_up_without_console_or_adm_control() -> TestResult {
+    configured_staff_fixture(
+        "postgres_support_game_appeal_steps_up_without_console_or_adm_control",
+        Some("game_sanction_notice"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_console_replace_and_revoke_keep_support_policy() -> TestResult {
+    configured_staff_fixture(
+        "postgres_console_replace_and_revoke_keep_support_policy",
+        Some("game_sanction_notice"),
+    )
+    .await
+}
+
+const GAME_REVIEW_SECRET: [u8; 20] = [42; 20];
+
+#[tokio::test]
 async fn postgres_staff_game_sanction_requires_configured_policy_revision() -> TestResult {
     configured_staff_fixture(
         "postgres_staff_game_sanction_requires_configured_policy_revision",
@@ -109,7 +129,19 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         if scenario == Some("game_sanction_notice") {
             child
                 .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
-                .env("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION", "9");
+                .env("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION", "9")
+                .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
+                .env(
+                    "OTERYN_ADMIN_CONSOLE",
+                    if test_name == "postgres_console_replace_and_revoke_keep_support_policy" {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )
+                .env("PORTAL_ADMIN_CONTROL_ENABLED", "false")
+                .env("OTERYN_LCFA_ENABLED", "true")
+                .env("OTERYN_LCFA_SOURCE_AUTHORITY", "fixture");
         }
         child
             .args([
@@ -178,17 +210,42 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
             .bind(staff).execute(&pool).await?;
     }
+    let (credential, generation): (_, Uuid) = if scenario == Some("game_sanction_notice")
+        && test_name != "postgres_staff_game_sanction_notifies_once"
+    {
+        let password = "synthetic-test-staff-password";
+        let hash = oteryn_identity::password::hash(password)?;
+        sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+            .bind(staff)
+            .bind(&hash)
+            .execute(&pool)
+            .await?;
+        oteryn_identity::mfa::Mfa::configured(pool.clone())?
+            .enroll_with_secret(staff, password, GAME_REVIEW_SECRET)
+            .await?
+            .ok_or("fixture TOTP enrollment failed")?;
+        let generation = sqlx::query_scalar(
+            "UPDATE account_mfa_totp SET confirmed=true WHERE account_id=$1 RETURNING generation",
+        )
+        .bind(staff)
+        .fetch_one(&pool)
+        .await?;
+        (hash, generation)
+    } else {
+        let generation = sqlx::query_scalar("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,decode('01','hex'),true) RETURNING generation")
+            .bind(staff).fetch_one(&pool).await?;
+        ("synthetic-hash".to_owned(), generation)
+    };
     let grant = oteryn_identity::mfa::random_token()?;
-    let generation: Uuid = sqlx::query_scalar("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,decode('01','hex'),true) RETURNING generation").bind(staff).fetch_one(&pool).await?;
     sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at) VALUES($1,$2,$3,$4,'grant',now()+interval '1 hour')")
-        .bind(oteryn_identity::mfa::digest(&grant)).bind(staff).bind(generation).bind(oteryn_identity::mfa::digest("synthetic-hash")).execute(&pool).await?;
+        .bind(oteryn_identity::mfa::digest(&grant)).bind(staff).bind(generation).bind(oteryn_identity::mfa::digest(&credential)).execute(&pool).await?;
     let bearer = oteryn_identity::mfa::random_token()?;
     let csrf = "a".repeat(64);
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,data,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3,$4,(SELECT native_security_generation FROM accounts WHERE id=$2))")
         .bind(oteryn_identity::mfa::digest(&bearer)).bind(staff).bind(&csrf).bind(serde_json::json!({"mfa_grant":grant})).execute(&pool).await?;
     let cookie = format!("__Host-oteryn_session={bearer}");
     if scenario == Some("game_sanction_notice") {
-        let result = game_sanction_notice(&pool, staff, owner, &cookie, &csrf).await;
+        let result = game_sanction_notice(&pool, staff, owner, &cookie, &csrf, test_name).await;
         pool.close().await;
         oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
         return result;
@@ -1337,6 +1394,7 @@ async fn game_sanction_notice(
     owner: Uuid,
     cookie: &str,
     csrf: &str,
+    test_name: &str,
 ) -> TestResult {
     let character = Uuid::now_v7();
     let world = Uuid::now_v7();
@@ -1470,6 +1528,505 @@ async fn game_sanction_notice(
     assert_eq!(emails[0].0, owner);
     assert!(emails[0].1.contains("Chat conduct"));
     assert!(!emails[0].1.contains("Private staff note"));
+    if test_name != "postgres_staff_game_sanction_notifies_once" {
+        let stream = sqlx::query_scalar(
+            "SELECT sanction_stream_id FROM support_enforcement_commands WHERE operation_id=$1",
+        )
+        .bind(key)
+        .fetch_one(pool)
+        .await?;
+        confirm_browser_command(pool, key, 1, "APPLIED").await?;
+        let owner_cookie = game_owner_cookie(pool, owner, csrf).await?;
+        let owner_path = format!("/en/account/sanctions/{stream}");
+        let owner_app = crate::appeals::router(pool.clone(), "https://staff.test");
+        let filed = enforcement_browser_request(
+            &owner_app,
+            &owner_path,
+            &owner_cookie,
+            "en",
+            Some(format!(
+                "_csrf={csrf}&version=1&action=submit&message=Please+review"
+            )),
+        )
+        .await?;
+        assert_eq!(filed.status(), StatusCode::SEE_OTHER);
+        let review = GameReview {
+            pool,
+            app,
+            staff,
+            stream,
+            cookie,
+            csrf,
+        };
+        if test_name == "postgres_console_replace_and_revoke_keep_support_policy" {
+            review.correct_in_console(profiles, character).await?;
+        } else {
+            record_legacy_expiry_refusal(pool, profiles, key).await?;
+            review.approve_without_console().await?;
+        }
+    }
+    Ok(())
+}
+
+struct GameReview<'a> {
+    pool: &'a PgPool,
+    app: Router,
+    staff: Uuid,
+    stream: Uuid,
+    cookie: &'a str,
+    csrf: &'a str,
+}
+
+impl GameReview<'_> {
+    fn path(&self) -> String {
+        format!("/admin/moderation/enforcement/{}", self.stream)
+    }
+
+    async fn step_up(
+        &self,
+    ) -> std::result::Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
+        let path = format!("{}/step-up", self.path());
+        let page =
+            enforcement_browser_request(&self.app, &self.path(), self.cookie, "en", None).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = browser_html(page).await?;
+        assert!(html.contains(&path));
+        assert!(html.contains("Confirm identity to approve a Game appeal"));
+
+        let code = totp_rs::TOTP::new(
+            totp_rs::Algorithm::SHA1,
+            6,
+            1,
+            30,
+            GAME_REVIEW_SECRET.to_vec(),
+        )?
+        .generate_current()?;
+        let form = format!("_csrf={}&code={code}", self.csrf);
+        let response =
+            enforcement_browser_request(&self.app, &path, self.cookie, "en", Some(form)).await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()["location"], self.path());
+        let rotated = response
+            .headers()
+            .get_all("set-cookie")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .filter_map(|value| value.split(';').next())
+            .find(|value| value.starts_with("__Host-oteryn_session=") && *value != self.cookie)
+            .ok_or("missing rotated session cookie")?
+            .to_owned();
+        let page =
+            enforcement_browser_request(&self.app, &self.path(), &rotated, "pl", None).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = browser_html(page).await?;
+        assert!(html.contains("Potwierdź tożsamość"));
+        let csrf = browser_field(&html, "_csrf")?.to_owned();
+        let replay = format!("_csrf={csrf}&code={code}");
+        assert_eq!(
+            enforcement_browser_request(&self.app, &path, &rotated, "en", Some(replay))
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN,
+        );
+        Ok((rotated, csrf))
+    }
+
+    async fn approve_without_console(self) -> TestResult {
+        use crate::sanctions::enforcement::{Profiles, configured_browser};
+
+        let path = self.path();
+        let step = format!("{path}/step-up");
+        let app_off = staff::compose_support_router(
+            self.pool.clone(),
+            "https://staff.test",
+            &|key| match key {
+                "PORTAL_GAME_ENFORCEMENT_ENABLED" => None,
+                _ => std::env::var(key).ok(),
+            },
+            Some(Profiles::parse(Some(r#"["MUTE"]"#))?),
+        )
+        .map_err(|error| error.to_string())?;
+        let forbidden = format!("_csrf={}&code=bad", self.csrf);
+        let page = enforcement_browser_request(&app_off, &path, self.cookie, "en", None).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = browser_html(page).await?;
+        assert!(!html.contains(&step) && !html.contains("value=\"accepted\""));
+        assert_eq!(
+            enforcement_browser_request(
+                &app_off,
+                &step,
+                self.cookie,
+                "en",
+                Some(forbidden.clone())
+            )
+            .await?
+            .status(),
+            StatusCode::NOT_FOUND,
+        );
+        let console = configured_browser(self.pool.clone(), Profiles::parse(Some(r#"["MUTE"]"#))?)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            enforcement_browser_request(
+                &console,
+                "/admin/console/enforcement",
+                self.cookie,
+                "en",
+                None
+            )
+            .await?
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        let accept =
+            "lock_version=2&action=appeal&appeal_status=accepted&appeal_outcome=Review+confirmed";
+        let approve = async |app, cookie: &str, csrf: &str| {
+            staff_post(
+                app,
+                "staff.test",
+                cookie,
+                csrf,
+                "moderation/enforcement",
+                self.stream,
+                accept,
+            )
+            .await
+        };
+        assert_eq!(
+            approve(self.app.clone(), self.cookie, self.csrf).await?,
+            StatusCode::FORBIDDEN
+        );
+        sqlx::query(
+            "UPDATE web_sessions SET data=jsonb_set(data, '{admin_control_step_up}',
+                    jsonb_build_object('account', account_id, 'step_up_at',
+                        floor(extract(epoch FROM clock_timestamp()))::bigint - 301))
+             WHERE account_id=$1",
+        )
+        .bind(self.staff)
+        .execute(self.pool)
+        .await?;
+        assert_eq!(
+            approve(self.app.clone(), self.cookie, self.csrf).await?,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            enforcement_browser_request(
+                &self.app,
+                &step,
+                self.cookie,
+                "pl",
+                Some("code=bad".into())
+            )
+            .await?
+            .status(),
+            StatusCode::FORBIDDEN,
+        );
+        let role = |add| async move {
+            let sql = if add {
+                "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'"
+            } else {
+                "DELETE FROM account_roles WHERE account_id=$1 AND role_id=(SELECT id FROM roles WHERE key='game_master_senior')"
+            };
+            sqlx::query(sql).bind(self.staff).execute(self.pool).await
+        };
+        role(false).await?;
+        let page = enforcement_browser_request(&self.app, &path, self.cookie, "pl", None).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert!(!browser_html(page).await?.contains(&step));
+        assert_eq!(
+            enforcement_browser_request(
+                &self.app,
+                &step,
+                self.cookie,
+                "en",
+                Some(forbidden.clone())
+            )
+            .await?
+            .status(),
+            StatusCode::FORBIDDEN,
+        );
+        role(true).await?;
+        assert_eq!(
+            enforcement_browser_request(&self.app, &step, self.cookie, "en", Some(forbidden))
+                .await?
+                .status(),
+            StatusCode::BAD_REQUEST,
+        );
+        let (cookie, csrf) = self.step_up().await?;
+        assert_eq!(
+            approve(app_off, &cookie, &csrf).await?,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        sqlx::query(
+            "ALTER TABLE support_enforcement_commands ADD CONSTRAINT fixture_refuses_revoke
+             CHECK (intent <> 'REVOKE')",
+        )
+        .execute(self.pool)
+        .await?;
+        assert_eq!(
+            approve(self.app.clone(), &cookie, &csrf).await?,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let pending: (String, bool) = sqlx::query_as(
+            "SELECT a.status,d.revoked
+             FROM support_appeal_workflows a JOIN support_sanction_export_revisions d
+                 ON d.sanction_stream_id=a.sanction_id
+             WHERE a.sanction_id=$1 ORDER BY d.decision_revision DESC LIMIT 1",
+        )
+        .bind(self.stream)
+        .fetch_one(self.pool)
+        .await?;
+        assert_eq!(pending, ("requested".into(), false));
+        sqlx::query(
+            "ALTER TABLE support_enforcement_commands DROP CONSTRAINT fixture_refuses_revoke",
+        )
+        .execute(self.pool)
+        .await?;
+
+        assert_eq!(
+            approve(self.app.clone(), &cookie, &csrf).await?,
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            approve(self.app.clone(), &cookie, &csrf).await?,
+            StatusCode::CONFLICT
+        );
+        let (appeal, status, exported, wire): (String, String, bool, serde_json::Value) =
+            sqlx::query_as(
+                "SELECT a.status,s.status,d.revoked,convert_from(c.command,'UTF8')::jsonb
+             FROM sanctions s JOIN support_appeal_workflows a ON a.sanction_id=s.id
+             JOIN support_sanction_export_revisions d ON d.sanction_stream_id=s.id
+             JOIN support_enforcement_commands c ON c.sanction_stream_id=s.id
+                AND c.decision_revision=d.decision_revision
+             WHERE s.id=$1 AND c.intent='REVOKE'",
+            )
+            .bind(self.stream)
+            .fetch_one(self.pool)
+            .await?;
+        assert_eq!(
+            (appeal.as_str(), status.as_str(), exported),
+            ("accepted", "revoked", true)
+        );
+        assert_eq!(wire["policy_revision"], 9);
+        let verified: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='admin.control.totp.verified'",
+        ).bind(self.staff).fetch_one(self.pool).await?;
+        assert_eq!(verified, 1);
+        let html =
+            browser_html(enforcement_browser_request(&self.app, &path, &cookie, "en", None).await?)
+                .await?;
+        assert!(!html.contains(&step));
+        Ok(())
+    }
+
+    async fn correct_in_console(
+        self,
+        profiles: crate::sanctions::enforcement::Profiles,
+        character: Uuid,
+    ) -> TestResult {
+        use crate::sanctions::enforcement::{configured_browser, read_command};
+
+        let console =
+            configured_browser(self.pool.clone(), profiles).map_err(|error| error.to_string())?;
+        let (cookie, _) = self.step_up().await?;
+        for (action, lang, revision) in [("replace", "pl", 2), ("revoke", "en", 3)] {
+            let path = format!("/admin/console/enforcement?lang={lang}&character={character}");
+            let page = enforcement_browser_request(&console, &path, &cookie, lang, None).await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = browser_html(page).await?;
+            let (_, form) = html
+                .split_once(&format!("data-action=\"{action}\">"))
+                .ok_or("missing correction form")?;
+            let operation: Uuid = browser_field(form, "operation")?.parse()?;
+            let proof = browser_field(form, "proof")?;
+            let csrf = browser_field(form, "_csrf")?;
+            let version = browser_field(form, "version")?;
+            let form = format!(
+                "_csrf={csrf}&profile=MUTE&intent={action}&operation={operation}&proof={proof}&version={version}&reason=rule_violation{}",
+                if action == "replace" {
+                    "&minutes=20"
+                } else {
+                    ""
+                },
+            );
+            let forged = form.replace(proof, &"A".repeat(86));
+            assert_eq!(
+                enforcement_browser_request(&console, &path, &cookie, lang, Some(forged))
+                    .await?
+                    .status(),
+                StatusCode::CONFLICT,
+            );
+            assert!(read_command(self.pool, operation).await?.is_none());
+            for _ in 0..2 {
+                assert_eq!(
+                    enforcement_browser_request(&console, &path, &cookie, lang, Some(form.clone()))
+                        .await?
+                        .status(),
+                    StatusCode::SEE_OTHER,
+                );
+            }
+            let bytes = read_command(self.pool, operation)
+                .await?
+                .ok_or("correction command not published")?;
+            let wire: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(wire["policy_revision"], 9);
+            assert_eq!(wire["decision_revision"], revision);
+            assert_eq!(wire["prior_decision_revision"], revision - 1);
+            assert_eq!(wire["sanction_stream_id"], self.stream.to_string());
+            if action == "replace" {
+                confirm_browser_command(self.pool, operation, revision, "REPLACED").await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn enforcement_browser_request(
+    app: &Router,
+    path: &str,
+    cookie: &str,
+    lang: &str,
+    form: Option<String>,
+) -> std::result::Result<axum::response::Response, Box<dyn std::error::Error + Send + Sync>> {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let request = Request::builder()
+        .method(if form.is_some() { "POST" } else { "GET" })
+        .uri(path)
+        .header("host", "staff.test")
+        .header("origin", "https://staff.test")
+        .header("cookie", cookie)
+        .header("accept-language", lang)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))))
+        .body(form.map_or_else(Body::empty, Body::from))?;
+    Ok(app.clone().oneshot(request).await?)
+}
+
+async fn browser_html(
+    response: axum::response::Response,
+) -> std::result::Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(String::from_utf8(
+        to_bytes(response.into_body(), 128 * 1024).await?.to_vec(),
+    )?)
+}
+
+fn browser_field<'a>(
+    html: &'a str,
+    name: &str,
+) -> std::result::Result<&'a str, Box<dyn std::error::Error + Send + Sync>> {
+    let (_, value) = html
+        .split_once(&format!("name=\"{name}\" value=\""))
+        .ok_or("missing form field")?;
+    let (value, _) = value.split_once('"').ok_or("unterminated form field")?;
+    Ok(value)
+}
+
+async fn game_owner_cookie(
+    pool: &PgPool,
+    owner: Uuid,
+    csrf: &str,
+) -> std::result::Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let bearer = oteryn_identity::mfa::random_token()?;
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                      user_agent_summary,csrf_token,authorization_generation)
+                     SELECT $1,id,now()+interval '1 hour',now()+interval '1 hour','test',$3,
+                            native_security_generation FROM accounts WHERE id=$2",
+    )
+    .bind(oteryn_identity::mfa::digest(&bearer))
+    .bind(owner)
+    .bind(csrf)
+    .execute(pool)
+    .await?;
+    Ok(format!("__Host-oteryn_session={bearer}"))
+}
+
+// Retained stream with an incompatible historical EXPIRE policy. The refusal
+// keeps the initial Apply active and binds the appeal to that decision's policy.
+async fn record_legacy_expiry_refusal(
+    pool: &PgPool,
+    profiles: crate::sanctions::enforcement::Profiles,
+    apply: Uuid,
+) -> TestResult {
+    use crate::sanctions::enforcement::{Command, Intent, Profile, ingest_test_receipt, record};
+
+    let (stream, account, character, audit, start, end): (Uuid, Uuid, Uuid, Uuid, i64, i64) =
+        sqlx::query_as(
+            "SELECT sanction_stream_id,account_id,character_id,(body->>'audit_ref')::uuid,
+                    (body->>'decided_at_ms')::bigint,(body->>'expires_at_ms')::bigint
+             FROM support_enforcement_commands
+             CROSS JOIN LATERAL (SELECT convert_from(command,'UTF8')::jsonb AS body) bytes
+             WHERE operation_id=$1",
+        )
+        .bind(apply)
+        .fetch_one(pool)
+        .await?;
+    let operation = Uuid::now_v7();
+    let command = Command {
+        operation_id: operation,
+        sanction_stream_id: stream,
+        intent: Intent::Expire,
+        profile: Profile::Mute,
+        decision_revision: 1,
+        prior_decision_revision: None,
+        policy_revision: 1,
+        account_id: account,
+        character_id: character,
+        effective_at_ms: None,
+        expires_at_ms: None,
+        reason_code: None,
+        decided_at_ms: start,
+        audit_ref: audit,
+        correlation_id: operation,
+    };
+    let mut tx = pool.begin().await?;
+    let stored = record(&mut tx, &profiles, &command)
+        .await?
+        .ok_or("missing expiry")?;
+    tx.commit().await?;
+    let receipt = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+            r#""command_digest":"{}","receipt_revision":1,"state":"REJECTED","result_code":"CAPABILITY_CONFLICT","#,
+            r#""accepted_decision_revision":1,"stream_state":"ACTIVE","effective_until_ms":{},"#,
+            r#""runtime_effect":"NONE","capability_revision":"enforcement.1","recovery_generation":1,"decided_at_ms":{}}}"#,
+        ),
+        operation, stream, stored.command_digest, end, start,
+    );
+    ingest_test_receipt(pool, receipt.as_bytes()).await?;
+    Ok(())
+}
+
+async fn confirm_browser_command(
+    pool: &PgPool,
+    operation: Uuid,
+    revision: i64,
+    state: &str,
+) -> TestResult {
+    use crate::sanctions::enforcement::{ingest_test_receipt, read_command};
+
+    let bytes = read_command(pool, operation)
+        .await?
+        .ok_or("missing command")?;
+    let command: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let receipt = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{operation}","sanction_stream_id":{},"#,
+            r#""command_digest":"{}","receipt_revision":1,"state":"{}","result_code":"OK","#,
+            r#""accepted_decision_revision":{},"stream_state":"ACTIVE","effective_until_ms":{},"#,
+            r#""runtime_effect":"ONLINE_APPLIED","capability_revision":"enforcement.1","#,
+            r#""recovery_generation":1,"decided_at_ms":{}}}"#,
+        ),
+        command["sanction_stream_id"],
+        crate::sanctions::enforcement::digest(&bytes),
+        state,
+        revision,
+        command["expires_at_ms"],
+        command["decided_at_ms"],
+        operation = operation,
+    );
+    ingest_test_receipt(pool, receipt.as_bytes()).await?;
     Ok(())
 }
 

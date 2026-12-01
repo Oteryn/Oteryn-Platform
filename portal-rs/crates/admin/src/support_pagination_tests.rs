@@ -140,6 +140,7 @@ async fn ticket_queue_renders_filters_and_preserves_them_on_every_page()
         auth: Authorizer::new(pool, Active),
         backend: Queue(None),
         game_enforcement: false,
+        appeal_mfa: None,
     });
     let app = area_routes(Area::Tickets, state, false);
     let mut html_pages = Vec::new();
@@ -195,6 +196,7 @@ async fn pagination_admin_queue_caps_and_empty() -> Result<(), Box<dyn std::erro
         auth: Authorizer::new(pool, Active),
         backend: Queue(None),
         game_enforcement: false,
+        appeal_mfa: None,
     });
     for area in [Area::Tickets, Area::Reports, Area::Enforcement] {
         for page in [1, 10000] {

@@ -117,3 +117,7 @@ moderator_reason = Private reason
 
 enforcement-profile = Character restriction
 game-request = Latest Game request
+
+appeal-totp-code = Authenticator code
+appeal-totp-confirm = Confirm identity to approve a Game appeal
+appeal-totp-limited = Too many attempts. Try again in a minute.

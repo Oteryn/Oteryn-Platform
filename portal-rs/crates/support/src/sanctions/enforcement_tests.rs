@@ -813,8 +813,14 @@ async fn postgres_first_apply_expires_without_terminal_receipt() -> TestResult {
 }
 
 async fn first_apply_expiry(db: &Database) -> TestResult {
+    use oteryn_db::outbox::Cleanup;
     oteryn_db::MIGRATOR.run_to(20261202103000, &db.pool).await?;
-    let apply = apply();
+    let apply = Command {
+        policy_revision: 9,
+        ..apply()
+    };
+    let fixture_digest = digest(&self::apply().encode()?);
+    let stored_digest = digest(&apply.encode()?);
     sqlx::query(
         "INSERT INTO accounts(id,email,password_hash,status,locale)
          VALUES ($1,'owner@example.invalid','fixture','active','en'),
@@ -865,7 +871,8 @@ async fn first_apply_expiry(db: &Database) -> TestResult {
     let pending = result_with(
         r#""state":"APPLIED","result_code":"OK""#,
         r#""state":"ACCEPTED_PENDING","result_code":"PENDING_RUNTIME""#,
-    );
+    )
+    .replace(&fixture_digest, &stored_digest);
     ingest_test_receipt(&db.pool, pending.as_bytes()).await?;
     let refused = Command {
         operation_id: id(0x103),
@@ -887,21 +894,23 @@ async fn first_apply_expiry(db: &Database) -> TestResult {
     ingest_test_receipt(&db.pool, receipt.as_bytes()).await?;
 
     let expired = || async {
-        sqlx::query_as::<_, (Uuid, i64)>(
-            "SELECT sanction_stream_id,decision_revision FROM support_enforcement_commands
+        sqlx::query_as::<_, (Uuid, i64, i64)>(
+            "SELECT sanction_stream_id,decision_revision,
+                    (convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint
+             FROM support_enforcement_commands
              WHERE intent='EXPIRE' ORDER BY sanction_stream_id",
         )
         .fetch_all(&db.pool)
         .await
     };
     Expiry::new(db.pool.clone(), Profiles::default())
-        .reconcile()
+        .clean()
         .await?;
     assert!(expired().await?.is_empty());
 
     let worker = Expiry::new(db.pool.clone(), mute());
-    worker.reconcile().await?;
-    assert_eq!(expired().await?, [(id(0x201), 1)]);
+    worker.clean().await?;
+    assert_eq!(expired().await?, [(id(0x201), 1, 9)]);
 
     oteryn_db::migrate(&db.pool).await?;
     let scheduled: Vec<Uuid> = sqlx::query_scalar(
@@ -911,14 +920,91 @@ async fn first_apply_expiry(db: &Database) -> TestResult {
     .fetch_all(&db.pool)
     .await?;
     assert_eq!(scheduled, [id(0x102), id(0x104)]);
-    worker.reconcile().await?;
-    assert_eq!(expired().await?, [(id(0x201), 1), (id(0x202), 1)]);
+    let worker = Expiry::new(db.pool.clone(), mute());
+    worker.clean().await?;
+    assert_eq!(expired().await?, [(id(0x201), 1, 9), (id(0x202), 1, 9)]);
 
-    let late_confirmation = result_with(r#""receipt_revision":1"#, r#""receipt_revision":2"#);
+    let late_confirmation = result_with(r#""receipt_revision":1"#, r#""receipt_revision":2"#)
+        .replace(&fixture_digest, &stored_digest);
     ingest_test_receipt(&db.pool, late_confirmation.as_bytes()).await?;
-    worker.reconcile().await?;
-    assert_eq!(expired().await?, [(id(0x201), 1), (id(0x202), 1)]);
+    worker.clean().await?;
+    assert_eq!(expired().await?, [(id(0x201), 1, 9), (id(0x202), 1, 9)]);
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_worker_expires_the_confirmed_replacement_policy() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+    const CHILD_SCHEMA: &str = "PORTAL_TEST_EXPIRY_WORKER_SCHEMA";
+    if let Ok(schema) = std::env::var(CHILD_SCHEMA) {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let pool = PgPoolOptions::new()
+            .after_connect(move |db, _| {
+                let schema = schema.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path',$1,false)")
+                        .bind(schema)
+                        .execute(db)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await?;
+        Expiry::new(pool, mute()).clean().await?;
+        return Ok(());
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::empty()
+        .await?
+        .ok_or("PostgreSQL test database required")?;
+    let result = async {
+        oteryn_db::migrate(&db.pool).await?;
+        let first = Command { policy_revision: 9, ..apply() };
+        let replacement = Command {
+            operation_id: id(0x104),
+            intent: Intent::Replace,
+            decision_revision: 2,
+            prior_decision_revision: Some(1),
+            policy_revision: 11,
+            ..first.clone()
+        };
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale)
+             VALUES($1,'owner@example.invalid','fixture','active','en')",
+        ).bind(first.account_id).execute(&db.pool).await?;
+        for (command, state) in [(&first, "APPLIED"), (&replacement, "REPLACED")] {
+            let mut tx = db.pool.begin().await?;
+            let revision = persist_platform_sanction(&mut tx, command, first.account_id, None)
+                .await.map_err(|error| format!("{error:?}"))?;
+            assert_eq!(revision, command.decision_revision);
+            persist_typed_decision(&mut tx, command).await?;
+            record(&mut tx, &mute(), command).await?.ok_or("missing command")?;
+            tx.commit().await?;
+            super::correction_tests::store_active_receipt(
+                &db.pool, command.sanction_stream_id, revision, revision, state, "OK",
+            ).await?;
+        }
+        let worker = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact",
+                "sanctions::enforcement::enforcement_tests::postgres_worker_expires_the_confirmed_replacement_policy",
+                "--nocapture"])
+            .env(CHILD_SCHEMA, &db.schema)
+            .env("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION", "23")
+            .status()?;
+        assert!(worker.success());
+        let restarted = Expiry::new(db.pool.clone(), mute());
+        restarted.clean().await?;
+        let results: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT decision_revision, (convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint
+             FROM support_enforcement_commands WHERE intent='EXPIRE'",
+        ).fetch_all(&db.pool).await?;
+        assert_eq!(results, [(2, 11)]);
+        Ok(())
+    }.await;
+    db.cleanup().await?;
+    result
 }
 
 #[tokio::test]

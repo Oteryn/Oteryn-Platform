@@ -16,7 +16,7 @@ use axum::{
 };
 use fluent_bundle::{FluentResource, concurrent::FluentBundle};
 use oteryn_web::ratelimit::{self, ClientSource, Denial, Keys, NamedPolicy, RateLimiter};
-use oteryn_web::session::{BrowserSession, SessionLayer};
+use oteryn_web::session::{BrowserSession, SessionLayer, SessionMutationDeadline};
 use serde::Deserialize;
 use sqlx::PgPool;
 use std::sync::LazyLock;
@@ -24,7 +24,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 pub fn router(pool: PgPool, origin: &str) -> Router {
-    let mut session = SessionLayer::new(pool.clone());
+    let mut session = SessionLayer::new(pool.clone()).with_bounded_refresh();
     session.csrf.trusted_origins = vec![origin.to_owned()];
     Router::new()
         .route("/{lang}/account/sanctions", get(history))
@@ -324,6 +324,7 @@ async fn submit(
     Path((lang, id)): Path<(String, String)>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
+    deadline: Option<Extension<SessionMutationDeadline>>,
     source: ClientSource,
     form: Result<Form<SanctionAction>, FormRejection>,
 ) -> Result<Redirect, Failure> {
@@ -333,7 +334,15 @@ async fn submit(
         SubmittedAction::Acknowledge => PlayerAction::Acknowledge,
         SubmittedAction::Submit { message } => PlayerAction::Appeal(message),
     };
-    change(&pool, &limiter, source, target, form.version, action).await
+    change(
+        &pool,
+        &limiter,
+        source,
+        (target, &session, deadline.as_deref()),
+        form.version,
+        action,
+    )
+    .await
 }
 
 async fn acknowledge(
@@ -341,6 +350,7 @@ async fn acknowledge(
     Path((lang, id)): Path<(String, String)>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
+    deadline: Option<Extension<SessionMutationDeadline>>,
     source: ClientSource,
     form: Result<Form<Acknowledgment>, FormRejection>,
 ) -> Result<Redirect, Failure> {
@@ -350,7 +360,7 @@ async fn acknowledge(
         &pool,
         &limiter,
         source,
-        target,
+        (target, &session, deadline.as_deref()),
         form.version,
         PlayerAction::Acknowledge,
     )
@@ -362,6 +372,7 @@ async fn appeal(
     Path((lang, id)): Path<(String, String)>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
+    deadline: Option<Extension<SessionMutationDeadline>>,
     source: ClientSource,
     form: Result<Form<Appeal>, FormRejection>,
 ) -> Result<Redirect, Failure> {
@@ -371,7 +382,7 @@ async fn appeal(
         &pool,
         &limiter,
         source,
-        target,
+        (target, &session, deadline.as_deref()),
         form.version,
         PlayerAction::Appeal(&form.message),
     )
@@ -382,21 +393,31 @@ async fn change(
     pool: &PgPool,
     limiter: &RateLimiter,
     source: ClientSource,
-    (locale, owner, id): (Locale, Uuid, Uuid),
+    ((locale, owner, id), session, deadline): (
+        (Locale, Uuid, Uuid),
+        &BrowserSession,
+        Option<&SessionMutationDeadline>,
+    ),
     version: i64,
     action: PlayerAction<'_>,
 ) -> Result<Redirect, Failure> {
-    let policy = match action {
-        PlayerAction::Acknowledge => NamedPolicy::SupportEnforcementAcknowledge,
-        PlayerAction::Appeal(_) => NamedPolicy::SupportEnforcementAppeal,
-    };
+    let deadline = deadline.ok_or(Failure::Sanction(locale, Error::Deadline))?;
     let mut key = Keys::source(source.0);
     key.account = Some(owner.to_string());
-    limiter
-        .check(policy, &[key])
+    match action {
+        PlayerAction::Acknowledge => {
+            limiter
+                .check(NamedPolicy::SupportEnforcementAcknowledge, &[key])
+                .await
+        }
+        PlayerAction::Appeal(_) => limiter.check_appeal(&key, deadline).await,
+    }
+    .map_err(|error| Failure::Limits(locale, error))?;
+    let hash = session
+        .identity_hash()
         .await
-        .map_err(|error| Failure::Limits(locale, error))?;
-    player::change(pool, owner, id, version, action)
+        .ok_or(Failure::Sanction(locale, Error::SessionRevoked))?;
+    player::change(pool, owner, id, version, action, Some((&hash, deadline)))
         .await
         .map_err(|e| match e {
             Error::Conflict => Failure::Stale(locale, id),
