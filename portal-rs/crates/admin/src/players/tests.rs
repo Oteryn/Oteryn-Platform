@@ -787,6 +787,226 @@ async fn postgres_real_identity_lookup_safe_projection_and_missing_character_wat
     assert!(adapter.characters(db.target).await.is_err());
     db.close().await;
 }
+
+// Use the authority and row shape published by staging-sample-data.sql.
+async fn staging_character_fixture(db: &Db) -> (String, String, String) {
+    for id in [db.target, db.support, db.approver] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic-hash','active','en',now())")
+            .bind(id).bind(format!("{id}@staging.invalid")).execute(&db.pool).await.unwrap();
+    }
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='content_editor'")
+        .bind(db.target).execute(&db.pool).await.unwrap();
+    for (owner, name) in [
+        (db.target, "Aster Ashbrook"),
+        (db.approver, "Corin Mossvale"),
+    ] {
+        sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'staging-sample','1','1',1,decode(repeat('00',32),'hex'))")
+            .bind(owner).execute(&db.pool).await.unwrap();
+        sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,uuidv7(),uuidv7(),$2,'AVAILABLE')")
+            .bind(owner).bind(name).execute(&db.pool).await.unwrap();
+    }
+    refresh_staging_character_feed(&db.pool).await;
+    (
+        staff_security_cookie(&db.pool, db.support, 'b').await,
+        staff_security_cookie(&db.pool, db.approver, 'c').await,
+        staff_security_cookie(&db.pool, db.target, 'd').await,
+    )
+}
+
+async fn refresh_staging_character_feed(pool: &PgPool) {
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='staging-sample',complete_through=floor(extract(epoch FROM now())),observed_at=floor(extract(epoch FROM now())) WHERE id=1")
+        .execute(pool).await.unwrap();
+}
+
+fn staging_players(
+    db: &Db,
+    environment: &str,
+    sample_data: bool,
+    characters: bool,
+    authority: Option<&str>,
+) -> axum::Router {
+    http::configured_router_from(db.pool.clone(), &|key| {
+        let value = match key {
+            "OTERYN_ENV" => environment,
+            "PORTAL_STAGING_SAMPLE_DATA" if sample_data => "true",
+            "PORTAL_PUBLIC_PROJECTIONS_AUTHORITY" => "staging-sample",
+            "OTERYN_LCFA_SOURCE_AUTHORITY" => "staging-sample",
+            "OTERYN_ACCOUNT_CHARACTERS_AUTHORITY" => authority?,
+            "OTERYN_ADMIN_PANEL" | "OTERYN_ADMIN_PLAYERS" => "true",
+            "OTERYN_ADMIN_PLAYER_CHARACTERS" if characters => "true",
+            "OTERYN_ADMIN_HOST" => "staff.test",
+            "OTERYN_MFA_KEY" => return Some("ab".repeat(32)),
+            _ => return None,
+        };
+        Some(value.to_owned())
+    })
+    .unwrap()
+}
+
+async fn staging_players_get(
+    app: &axum::Router,
+    path: &str,
+    host: &str,
+    lang: &str,
+    cookie: &str,
+) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header("host", host)
+                .header("accept-language", lang)
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 100_000).await.unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn postgres_staging_character_search_with_previous_helper() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    let (support, admin, editor) = staging_character_fixture(&db).await;
+    let app = staging_players(&db, "testing", true, true, None);
+    let exact = "/admin/players?field=character&match=exact&q=Aster+Ashbrook";
+    let prefix = "/admin/players?field=character&match=prefix&q=Ast";
+    let link = format!("href=\"/admin/players/{}\"", db.target);
+    for (lang, cookie) in [("pl", &support), ("en", &admin)] {
+        for path in [exact, prefix] {
+            let (status, html) = staging_players_get(&app, path, "staff.test", lang, cookie).await;
+            assert_eq!(status, StatusCode::OK, "{lang} {path}");
+            assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+            assert!(html.contains(&link));
+        }
+        let (status, html) = staging_players_get(
+            &app,
+            "/admin/players?field=character&match=prefix&q=As",
+            "staff.test",
+            lang,
+            cookie,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!html.contains(&link));
+        assert_eq!(
+            staging_players_get(&app, exact, "staff.test", lang, &editor)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            staging_players_get(&app, exact, "public.test", lang, cookie)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+
+        let off = staging_players(&db, "testing", true, false, None);
+        let (status, html) =
+            staging_players_get(&off, "/admin/players", "staff.test", lang, cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains("value=\"character\""));
+        assert_eq!(
+            staging_players_get(&off, exact, "staff.test", lang, cookie)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let email = format!(
+            "/admin/players?field=email&q={}%40staging.invalid",
+            db.target
+        );
+        let (status, html) = staging_players_get(&off, &email, "staff.test", lang, cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&link));
+    }
+    let audits: (i64, bool) = sqlx::query_as(
+        "SELECT count(*),coalesce(bool_and(before='null' AND after='{}'),false) FROM audit_log WHERE action='players.search'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, (6, true));
+
+    for (environment, samples, authority) in [
+        ("preprod", true, None),
+        ("production", true, None),
+        ("testing", false, None),
+        ("testing", true, Some("other-authority")),
+        ("testing", true, Some("")),
+    ] {
+        let refused = staging_players(&db, environment, samples, true, authority);
+        let (status, html) = staging_players_get(&refused, exact, "staff.test", "en", &admin).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{environment} {samples} {authority:?}"
+        );
+        assert!(!html.contains(&link));
+    }
+    let explicit = staging_players(&db, "testing", true, true, Some("staging-sample"));
+    assert_eq!(
+        staging_players_get(&explicit, exact, "staff.test", "en", &admin)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_staging_character_detail_with_previous_helper() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    let (support, admin, _) = staging_character_fixture(&db).await;
+    let app = staging_players(&db, "testing", true, true, None);
+    let detail = format!("/admin/players/{}", db.approver);
+    let search = "/admin/players?field=character&q=Corin+Mossvale";
+    for lang in ["pl", "en"] {
+        let (status, html) = staging_players_get(&app, &detail, "staff.test", lang, &admin).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Corin Mossvale"), "{lang} owner detail");
+        let (status, html) = staging_players_get(&app, &detail, "staff.test", lang, &support).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains("Corin Mossvale"));
+        let off = staging_players(&db, "testing", true, false, None);
+        let (status, html) = staging_players_get(&off, &detail, "staff.test", lang, &admin).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains("Corin Mossvale"));
+        assert!(!html.contains("value=\"character\""));
+    }
+
+    sqlx::query("UPDATE account_character_feed SET complete_through=1,observed_at=1 WHERE id=1")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let (status, html) = staging_players_get(&app, &detail, "staff.test", "en", &admin).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains("Corin Mossvale"));
+    assert_eq!(
+        staging_players_get(&app, search, "staff.test", "en", &admin)
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // A publisher refresh and a new serving router recover without rewriting the old snapshot.
+    refresh_staging_character_feed(&db.pool).await;
+    let restarted = staging_players(&db, "testing", true, true, None);
+    let (status, html) = staging_players_get(&restarted, &detail, "staff.test", "en", &admin).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Corin Mossvale"));
+    let (status, html) = staging_players_get(&restarted, search, "staff.test", "en", &admin).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(&format!("href=\"{detail}\"")));
+    db.close().await;
+}
+
 async fn kick_fixture(db: &Db) -> Uuid {
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'kick-target@example.invalid','synthetic-hash','active','en',now())").bind(db.target).execute(&db.pool).await.unwrap();
     let kicker = Uuid::now_v7();

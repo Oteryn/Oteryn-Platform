@@ -38,12 +38,24 @@ pub(super) fn configured(
         Some("preprod") => oteryn_core::Environment::Preprod,
         _ => oteryn_core::Environment::Local,
     };
+    // Older Oracle helpers set the LCFA reader's authority for the sample feed.
+    let source_authority = lookup("OTERYN_ACCOUNT_CHARACTERS_AUTHORITY")
+        .or_else(|| {
+            if environment == oteryn_core::Environment::Testing
+                && lookup("PORTAL_STAGING_SAMPLE_DATA").as_deref() == Some("true")
+            {
+                lookup("OTERYN_LCFA_SOURCE_AUTHORITY").filter(|source| source == "staging-sample")
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
     Projection::new(
         pool.clone(),
         lcfa::Settings {
             enabled,
             environment,
-            source_authority: lookup("OTERYN_ACCOUNT_CHARACTERS_AUTHORITY").unwrap_or_default(),
+            source_authority,
             ..lcfa::Settings::default()
         },
         Arc::new(Identity(oteryn_identity::accounts::Accounts { pool })),

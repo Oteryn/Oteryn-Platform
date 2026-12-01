@@ -44,6 +44,9 @@ Character reads use the public `characters::lcfa::Projection` API, preserving
 its identity, watermark, epoch and freshness checks. The configured adapter
 requires `OTERYN_ENV=testing|preprod` and
 `OTERYN_ACCOUNT_CHARACTERS_AUTHORITY` matching the publishing authority.
+With the authority variable absent, disposable Oracle staging can use
+`OTERYN_LCFA_SOURCE_AUTHORITY=staging-sample` when `OTERYN_ENV=testing` and
+`PORTAL_STAGING_SAMPLE_DATA=true`.
 Missing/stale/invalid projections are unavailable, never an empty success.
 
 ## Dependency seams

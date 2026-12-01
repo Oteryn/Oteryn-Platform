@@ -898,13 +898,21 @@ Privacy for disposition.
 Oracle staging runs from a root shell on the host. It accepts the current
 full SHA of a `codex/*` or `staging/*` branch in
 `Oteryn/Oteryn-Platform`. Install all three files from the same reviewed
-revision once, then use the installed copies for every branch build.
+revision. Branch builds use the installed copies.
 
 ```sh
 install -d -m 0700 /opt/oteryn-staging
 install -m 0755 deploy/oracle/staging-deploy.py /opt/oteryn-staging/
 install -m 0644 deploy/oracle/staging.Dockerfile deploy/oracle/staging.compose.yml /opt/oteryn-staging/
 ```
+
+Update the installed host files from a reviewed revision before deploying a
+change that depends on them. An exact-SHA deploy builds the candidate portal
+image and loads its sample SQL. The restricted SSH command continues to call
+the installed helper, which owns the staging environment files.
+For staff character search, the candidate also recognizes the older helper's
+testing-only sample data configuration when the staff projection authority
+variable is absent.
 
 The host needs Python 3.11+, Git, OpenSSL, Docker Engine 28+ with BuildKit and
 Compose v2, at least four CPUs and 10 GiB RAM. The largest running staging
@@ -956,6 +964,15 @@ Cookies are host-only, so staff sign in there separately from the player
 portal; without the file the staff panel stays off. Passkeys are bound to the
 public host, so staff use TOTP on the staff host. Mail goes to the stack's authenticated
 STARTTLS catcher. No Game server or payment provider is connected.
+
+After updating the reviewed host helper and deploying an exact SHA with a staff
+host, check that `status <full-sha>` reports that SHA as current and ready.
+Sign in on the serving staff host as `staff-support@staging.invalid` with MFA.
+In `/admin/players`, select Character name and search for `Aster Ashbrook` using
+Exact and `Ast` using Starts with. Both searches should return the account
+link for the seeded `player-basic` account in Polish and English. Use the
+browser's preferred language to switch between them. Run this check on the
+serving staff host, since browser qualification uses a separate stack.
 
 ### Optional staging Cloudflare Tunnel
 
