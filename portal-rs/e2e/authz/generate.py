@@ -7,6 +7,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import staff_confirmation
+
 PORTAL = Path(__file__).resolve().parents[2]
 OUTPUT = Path(__file__).with_name("routes.json")
 METHODS = ("get", "head", "post", "put", "patch", "delete", "options", "trace", "connect")
@@ -105,17 +108,9 @@ def strings(expression):
 
 
 def role_catalog():
-    source = (PORTAL / "crates/admin/src/rbac/catalog.rs").read_text()
+    source = (PORTAL / staff_confirmation.RBAC).read_text()
     permission_source, role_source = source.split("impl BuiltInRole {")
-    permissions = {
-        name: direct or block
-        for name, direct, block in re.findall(
-            r'Self::(\w+)\s*=>\s*(?:"([^"]+)"|\{\s*"([^"]+)"\s*\})', permission_source
-        )
-    }
-    required = section(permission_source, r"pub const ALL:.*?= &\[([^\]]*)\];")
-    if set(re.findall(r"Self::(\w+)", required)) != permissions.keys():
-        raise ValueError("Permission::ALL and as_str disagree")
+    permissions = staff_confirmation.permission_catalog(permission_source)
     roles = dict(re.findall(r'Self::(\w+)\s*=>\s*"([^"]+)"', role_source))
     defaults = {
         name: [permissions[p] for p in re.findall(r'Permission::(\w+)', body)]
@@ -237,6 +232,8 @@ def path_variants(files, file, source, position, path, handler):
     if handler == "loyalty_ranking::route(&state.db)":
         module = str(Path(file).with_name("loyalty_ranking.rs"))
         handler = section(files[module], r'pub\(super\) fn route\([^\n]*\{\s*(get\(\w+\))')
+    if file == staff_confirmation.CONFIRMATION:
+        return [(url, handler, grants) for url, grants in staff_confirmation.variants(files, path)]
     direct = literal(path)
     if direct is not None:
         if group == "admin/src/control/http.rs" and not direct.startswith("/internal/"):
@@ -452,6 +449,8 @@ def panel_permissions(files, file, path, method):
 
 def guard_for(files, file, url, method, permission, permissions):
     """Resolve listener credentials and explicit staff router boundaries."""
+    if file == staff_confirmation.CONFIRMATION:
+        return "public", staff_confirmation.staff_guard(permission, permissions)
     group = file.removeprefix("crates/")
     public = ("public", {"kind": "anonymous"})
     if file == "bin/oteryn-portal/src/readiness.rs" and url != "/release/worker":
@@ -530,9 +529,6 @@ def guard_for(files, file, url, method, permission, permissions):
                 permission = section(composition, rf'Permission::(\w+),\s*{name}\(')
             if group == "admin/src/commerce/http.rs" and path == "/admin/commerce/reconcile":
                 permission = "ReconcilePayments"
-            if group == "identity/src/staff_confirmation_http.rs":
-                composition = files["bin/oteryn-portal/src/main.rs"]
-                permission = section(composition, r'configured_guard\(\s*staff_confirmation,.*?Permission::(\w+)')
             if group == "forum/src/staff.rs":
                 permission = section(files[file], r'configured_guard\(.*?Permission::(\w+)')
             if not permission:

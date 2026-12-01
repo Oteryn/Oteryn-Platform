@@ -65,6 +65,29 @@ class AuthorizationInventory(unittest.TestCase):
         self.assertIn(("public", "GET", "/en/download/windows"), routes)
         self.assertNotIn(("public", "GET", "/en/download/{platform}"), routes)
 
+    def assert_staff_confirmation(self, suffix, grants):
+        _, permissions = role_catalog()
+        rows = [
+            (row["listener"], row["method"], row["path"], registration["guard"],
+             registration.get("implicitFrom"))
+            for row in inventory(dict(sources()), permissions)
+            for registration in row["registrations"]
+            if row["path"].endswith(suffix)
+        ]
+        self.assertCountEqual(rows, [
+            ("public", method, f"/{lang}{suffix}", {"kind": "staff", "all": grants}, implicit)
+            for lang in ("pl", "en")
+            for method, implicit in (("GET", None), ("HEAD", "GET"), ("POST", None))
+        ])
+
+    def test_staff_roles_confirmation_uses_role_grant_in_both_locales(self):
+        self.assert_staff_confirmation("/admin/roles/confirm", ["admin.access", "admin.roles.grant"])
+
+    def test_game_sanction_confirmation_uses_all_issuance_grants_in_both_locales(self):
+        self.assert_staff_confirmation("/admin/moderation/enforcement/confirm", [
+            "admin.access", "support.enforcement.manage", "game.sanction.read", "game.sanction.enforce",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -521,6 +521,34 @@
   },
   {
     "listener": "public",
+    "method": "GET",
+    "path": "/en/admin/moderation/enforcement/confirm",
+    "source": "bin/oteryn-portal/src/staff_host.rs:42",
+    "reason": "The stock authorization browser matrix does not enable qualified Game enforcement profiles. The PostgreSQL staff-host test postgres_staff_host_confirms_password_and_issues_game_sanctions exercises both locales with enforcement enabled and disabled."
+  },
+  {
+    "listener": "public",
+    "method": "GET",
+    "path": "/pl/admin/moderation/enforcement/confirm",
+    "source": "bin/oteryn-portal/src/staff_host.rs:42",
+    "reason": "The stock authorization browser matrix does not enable qualified Game enforcement profiles. The PostgreSQL staff-host test postgres_staff_host_confirms_password_and_issues_game_sanctions exercises both locales with enforcement enabled and disabled."
+  },
+  {
+    "listener": "public",
+    "method": "POST",
+    "path": "/en/admin/moderation/enforcement/confirm",
+    "source": "bin/oteryn-portal/src/staff_host.rs:42",
+    "reason": "The stock authorization browser matrix does not enable qualified Game enforcement profiles. The PostgreSQL staff-host test postgres_staff_host_confirms_password_and_issues_game_sanctions exercises CSRF refusal, password refusal, session rotation and replay in both locales."
+  },
+  {
+    "listener": "public",
+    "method": "POST",
+    "path": "/pl/admin/moderation/enforcement/confirm",
+    "source": "bin/oteryn-portal/src/staff_host.rs:42",
+    "reason": "The stock authorization browser matrix does not enable qualified Game enforcement profiles. The PostgreSQL staff-host test postgres_staff_host_confirms_password_and_issues_game_sanctions exercises CSRF refusal, password refusal, session rotation and replay in both locales."
+  },
+  {
+    "listener": "public",
     "method": "POST",
     "path": "/admin/collection/fixed-sets",
     "source": "crates/minigames/src/collection_pvp/fixed_sets.rs:174",

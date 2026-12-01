@@ -3,6 +3,10 @@ import argparse
 import json
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import staff_confirmation
 
 PORTAL = Path(__file__).resolve().parents[2]
 OUTPUT = Path(__file__).with_name("forms.json")
@@ -513,11 +517,19 @@ def inventory():
             if not methods:
                 continue
             binding = expression.strip()
-            endpoints = route_paths(path, binding, constants, source, sources)
+            site = location(path, source, offset)
+            if path == staff_confirmation.CONFIRMATION:
+                try:
+                    permissions = staff_confirmation.permission_catalog(sources[staff_confirmation.RBAC])
+                    endpoints = [(url, staff_confirmation.staff_guard(grants, permissions))
+                                 for url, grants in staff_confirmation.variants(sources, binding)]
+                except (KeyError, ValueError) as error:
+                    raise ValueError(f"{site}: {binding}: {error}") from error
+            else:
+                endpoints = [(url, None) for url in route_paths(path, binding, constants, source, sources)]
             if not endpoints and (path, binding) not in PRIVATE_BINDINGS:
-                site = location(path, source, offset)
                 raise ValueError(f"{site} has an unresolved write-route binding: {binding}")
-            for endpoint in endpoints:
+            for endpoint, guard in endpoints:
                 if (not endpoint.startswith("/") or endpoint.startswith("/internal/")
                         or endpoint in NON_BROWSER or endpoint.startswith("/api/v1/game-auth/")
                         or path == "crates/admin/src/control/http.rs"
@@ -526,7 +538,9 @@ def inventory():
                 for method, handler in methods:
                     key = method.upper(), canonical(endpoint)
                     route_row = routes.setdefault(key, dict(method=key[0], route=key[1], sources=[]))
-                    registration = dict(source=location(path, source, offset), handler=handler if handler != "|" else "inline closure")
+                    registration = dict(source=site, handler=handler if handler != "|" else "inline closure")
+                    if guard is not None:
+                        registration["guard"] = guard
                     if registration not in route_row["sources"]:
                         route_row["sources"].append(registration)
     return dict(forms=form_rows, routes=[routes[key] for key in sorted(routes)])
