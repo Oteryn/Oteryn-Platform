@@ -1176,3 +1176,82 @@ async fn pg_recovery_binding_without_devices_keeps_logins_and_refuses_recovery()
     assert_eq!(handles_of().await?, before);
     r.close().await
 }
+
+#[tokio::test]
+async fn pg_release_protocol3_demands_current_recovery_trust_only_when_required() -> TestResult {
+    let db = Database::open()
+        .await?
+        .ok_or("PostgreSQL required for recovery signing readiness test")?;
+    let grants = db.grants().await?;
+    let mut protocol3 = admission::Protocol3 {
+        runtime: grants.issuance.runtime.clone(),
+        handles: admission::Handles::On {
+            lifetime_seconds: 43200,
+            require_device_binding: false,
+            devices_enabled: true,
+        },
+    };
+    let (dir, recovery) = db.recovery_custody(&grants, &protocol3).await?;
+    let mut config = release_config(&grants)?;
+    config.protocol3 = Some(protocol3.clone());
+    config.recovery = Some(recovery);
+    let app = |config| {
+        private_admission_router(
+            db.pool.clone(),
+            grants.issuance.clone(),
+            &Database::projection_settings(),
+            config,
+        )
+    };
+    let path = "/release-protocol3/health";
+    let custody = dir.path().join("custody");
+    let before = std::fs::read(&custody)?;
+    let running = app(config.clone());
+    assert_eq!(release_status(running.clone(), path).await?, StatusCode::OK);
+    assert_eq!(std::fs::read(&custody)?, before);
+
+    let registry = keys::PublicTrustRegistry::new_scoped(
+        db.pool.clone(),
+        keys::Settings {
+            enabled: true,
+            key_purpose: keys::RECOVERY_KEY_PURPOSE.into(),
+            clock_uncertainty_seconds: 1,
+        },
+        keys::Scope::Recovery,
+        grants.lookup(&[])(admission::WITNESS_DIRECTORY)
+            .ok_or("witness")?
+            .into(),
+    )?;
+    registry.revoke(RECOVERY_KID).await?;
+    registry.snapshot().await?;
+    assert_eq!(
+        release_status(running.clone(), path).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        release_status(running, "/release/health").await?,
+        StatusCode::OK
+    );
+
+    for handles in [
+        admission::Handles::Off,
+        admission::Handles::On {
+            lifetime_seconds: 43200,
+            require_device_binding: true,
+            devices_enabled: false,
+        },
+    ] {
+        protocol3.handles = handles;
+        config.protocol3 = Some(protocol3.clone());
+        assert_eq!(
+            release_status(app(config.clone()), path).await?,
+            StatusCode::OK
+        );
+    }
+    config.protocol3 = None;
+    assert_eq!(
+        release_status(app(config), path).await?,
+        StatusCode::NOT_FOUND
+    );
+    db.close().await
+}

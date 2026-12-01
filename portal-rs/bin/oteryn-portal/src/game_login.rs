@@ -231,7 +231,6 @@ pub async fn start_admission_listener(
     pool: PgPool,
 ) -> Result<tokio::task::JoinHandle<std::io::Result<()>>, Box<dyn std::error::Error>> {
     let issuance = issuance(pool.clone(), |key| std::env::var(key).ok())?;
-    let signer = issuance.signer.clone();
     let protocol3 = protocol3(&issuance, |key| std::env::var(key).ok());
     let projection = overview::configured_projection();
     let recovery = recovery_issuer(
@@ -241,26 +240,33 @@ pub async fn start_admission_listener(
         &projection,
         |key| std::env::var(key).ok(),
     )?;
-    let readiness = crate::readiness::issuer_routes(
-        pool.clone(),
-        &issuance,
-        &projection,
-        protocol3.as_ref(),
-        recovery.as_ref(),
-        |key| std::env::var(key).ok(),
-    );
-    let app = admission::configured_router(
-        pool,
-        Arc::new(admission_accounts()),
-        Arc::new(admission_authority(&projection, issuance)),
-        signer,
+    let config = admission::AdmissionConfig {
+        signer: issuance.signer.clone(),
         protocol3,
         recovery,
-    )?
-    .merge(readiness);
+        ..admission::AdmissionConfig::from_env()?
+    };
+    let app = private_admission_router(pool, issuance, &projection, config);
     #[cfg(test)]
     crate::record_route_registrations("admission", &app)?;
     admission::start_private_listener(app).await
+}
+
+fn private_admission_router(
+    pool: PgPool,
+    issuance: admission::Issuance,
+    projection: &lcfa::Settings,
+    config: admission::AdmissionConfig,
+) -> Router {
+    let readiness = crate::readiness::issuer_routes(pool.clone(), &issuance, projection, &config);
+    admission::router(
+        pool,
+        config,
+        Arc::new(admission_accounts()),
+        Arc::new(admission_authority(projection, issuance)),
+    )
+    .route("/health", axum::routing::get(|| async { "ok" }))
+    .merge(readiness)
 }
 
 /// LCFA snapshot and watermark ingestion for the internal mTLS listener, keyed

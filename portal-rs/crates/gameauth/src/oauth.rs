@@ -438,8 +438,9 @@ async fn pending_code(
             .await?
             .ok_or(Error::InvalidGrant)?;
     let current = stamp(tx, account).await?;
+    // Retention can remove an expired code while we wait for the account lock.
     let row = sqlx::query("SELECT *, expires_at>clock_timestamp() AND used_at IS NULL AND revoked_at IS NULL AS valid FROM oauth_authorization_codes WHERE code_hash=$1 FOR UPDATE")
-        .bind(hash(&input.code)).fetch_one(&mut **tx).await?;
+        .bind(hash(&input.code)).fetch_optional(&mut **tx).await?.ok_or(Error::InvalidGrant)?;
     let bound_redirect: String = row.get("redirect_uri");
     if bound_redirect != input.redirect_uri
         && !config.redirect(&input.client_id, &input.redirect_uri, str::eq)
@@ -511,15 +512,17 @@ async fn refresh(pool: &PgPool, input: &TokenRequest) -> Result<Tokens, Error> {
     let account: Uuid = row.get("account_id");
     let family: Uuid = row.get("id");
     let (current, _, generation) = credentials(&mut tx, account).await?;
-    let row = sqlx::query("SELECT *, expires_at>clock_timestamp() AND revoked_at IS NULL AS valid FROM oauth_token_families WHERE id=$1 FOR UPDATE").bind(family).fetch_one(&mut *tx).await?;
+    // Retention can remove the expired family or just this token before the family lock.
+    let row = sqlx::query("SELECT *, expires_at>clock_timestamp() AND revoked_at IS NULL AS valid FROM oauth_token_families WHERE id=$1 FOR UPDATE").bind(family).fetch_optional(&mut *tx).await?.ok_or(Error::InvalidGrant)?;
     if row.get::<String, _>("client_id") != input.client_id {
         return Err(Error::InvalidGrant);
     }
     let used: bool =
         sqlx::query_scalar("SELECT used_at IS NOT NULL FROM oauth_tokens WHERE refresh_hash=$1")
             .bind(hash(&input.refresh_token))
-            .fetch_one(&mut *tx)
-            .await?;
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::InvalidGrant)?;
     if used || !same(&current, &row.get::<Vec<u8>, _>("credential_hash")) {
         return revoke_family(tx, account, family, "refresh_reuse_or_credentials_changed").await;
     }

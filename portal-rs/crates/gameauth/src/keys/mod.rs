@@ -476,13 +476,7 @@ impl<S: KeyStorage> Keyring<S> {
         {
             return Err(KeyError::BadInput);
         }
-        let record = self
-            .state
-            .records
-            .iter()
-            .find(|r| r.state == KeyState::Active)
-            .ok_or(KeyError::InvalidState)?;
-        self.check_trust(record, now, trust)?;
+        let record = self.trusted_active(now, trust)?;
         let signature = sign(record, input)?;
         let result = SignedInput {
             key_id: record.kid.clone(),
@@ -601,6 +595,24 @@ impl<S: KeyStorage> Keyring<S> {
             .find(|r| r.kid == kid)
             .ok_or(KeyError::InvalidState)
     }
+    /// Check the same custody and trust conditions as fresh signing, without
+    /// signing or extending the durable expiry fence.
+    pub(crate) fn check_active_key(&self, trust: &TrustSnapshot) -> Result<(), KeyError> {
+        self.enabled()?;
+        self.trusted_active(trust.observed_at(), trust).map(|_| ())
+    }
+
+    fn trusted_active(&self, now: u64, trust: &dyn SigningTrust) -> Result<&Record, KeyError> {
+        let record = self
+            .state
+            .records
+            .iter()
+            .find(|r| r.state == KeyState::Active && r.seed.is_some())
+            .ok_or(KeyError::InvalidState)?;
+        self.check_trust(record, now, trust)?;
+        Ok(record)
+    }
+
     fn check_trust(
         &self,
         record: &Record,

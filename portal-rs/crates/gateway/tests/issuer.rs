@@ -270,6 +270,42 @@ async fn readiness_follows_valid_same_origin_redirects_without_authorization() {
 }
 
 #[tokio::test]
+async fn release_readiness_authenticates_without_following_redirects() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let redirected = calls.clone();
+    let upstream = serve(
+        Router::new()
+            .route(
+                "/prefix/release/health",
+                get(|| async { (StatusCode::FOUND, [("location", "/prefix/other")]) }),
+            )
+            .route(
+                "/prefix/other",
+                get(move || async move {
+                    redirected.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }),
+            )
+            .route(
+                "/prefix/release-protocol3/health",
+                get(|headers: axum::http::HeaderMap| async move {
+                    assert_eq!(
+                        headers["authorization"],
+                        "Bearer synthetic-gateway-service-token"
+                    );
+                    StatusCode::OK
+                }),
+            ),
+    )
+    .await;
+    let client = client(&format!("{}/prefix", upstream.url));
+    let budget = Duration::from_secs(1);
+    assert!(client.release_ready(true, budget).await);
+    assert!(!client.release_ready(false, budget).await);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn readiness_refuses_cross_origin_redirects_before_sending() {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();

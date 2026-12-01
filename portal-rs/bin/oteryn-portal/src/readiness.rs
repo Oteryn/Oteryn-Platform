@@ -1,6 +1,13 @@
 //! Read-only rollout checks. Public liveness and the Game API keep their contracts.
-use axum::{Router, http::StatusCode, routing::get};
-use oteryn_gameauth::admission::{GrantSigner, Handles, Issuance, Protocol3, RecoveryIssuer};
+use axum::{
+    Router,
+    extract::Request,
+    http::{HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::IntoResponse,
+    routing::get,
+};
+use oteryn_gameauth::admission::{AdmissionConfig, GrantSigner, Handles, Issuance};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{sync::Arc, time::Duration};
 
@@ -110,23 +117,14 @@ pub fn worker_route(db: PgPool) -> Router {
     )
 }
 
-async fn gateway(
+pub(crate) async fn gateway(
     config: &oteryn_gateway::config::Config,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if !config.enabled {
         return Ok(true);
     }
-    let mut config = config.clone();
-    // Reuse the configured upstream URL, CA, and transport. This path is
-    // served by the private issuer, separate from its unconditional /health.
-    config.base_url.push_str(if config.protocol3 {
-        "/release-protocol3"
-    } else {
-        "/release"
-    });
-    config.ready_timeout = config.ready_timeout.min(BUDGET);
-    Ok(oteryn_gateway::issuer::IssuerClient::from_config(&config)?
-        .ready()
+    Ok(oteryn_gateway::issuer::IssuerClient::from_config(config)?
+        .release_ready(config.protocol3, BUDGET)
         .await)
 }
 
@@ -134,31 +132,26 @@ pub fn issuer_routes(
     db: PgPool,
     issuance: &Issuance,
     projection: &oteryn_characters::lcfa::Settings,
-    protocol3: Option<&Protocol3>,
-    recovery: Option<&RecoveryIssuer>,
-    lookup: impl Fn(&str) -> Option<String>,
+    config: &AdmissionConfig,
 ) -> Router {
     let mut router = Router::new();
-    if lookup("PORTAL_NATIVE_ADMISSIONS_ENABLED").as_deref() != Some("true") {
+    if !config.enabled {
         return router;
     }
-    let budget = lookup("PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE")
-        .map_or(Ok(120), |raw| raw.parse::<u32>());
-    let configured = lookup("PORTAL_GATEWAY_TOKEN_SHA256_FILE").is_some()
-        && budget.is_ok_and(|budget| (1..=600).contains(&budget))
+    let configured = (1..=600).contains(&config.requests_per_minute)
         && issuance.permitted()
         && issuance.runtime.enabled
         && !issuance.runtime.peers.is_empty()
         && projection.enabled
         && !projection.source_authority.is_empty();
-    let signer = issuance.signer.clone().filter(|_| configured);
+    let signer = config.signer.clone().filter(|_| configured);
     let protocol2_db = db.clone();
     let protocol2_signer = signer.clone();
     router = router.route(
         "/release/health",
         get(move || async move { issuer(protocol2_db, protocol2_signer, None).await }),
     );
-    if let Some(protocol3) = protocol3 {
+    if let Some(protocol3) = &config.protocol3 {
         let recovery_signer = match protocol3.handles {
             Handles::Off
             | Handles::On {
@@ -166,7 +159,12 @@ pub fn issuer_routes(
                 devices_enabled: false,
                 ..
             } => None,
-            Handles::On { .. } => Some(recovery.and_then(|issuer| issuer.signer.clone())),
+            Handles::On { .. } => Some(
+                config
+                    .recovery
+                    .as_ref()
+                    .and_then(|issuer| issuer.signer.clone()),
+            ),
             Handles::Invalid => Some(None),
         };
         router = router.route(
@@ -174,7 +172,22 @@ pub fn issuer_routes(
             get(move || async move { issuer(db, signer, recovery_signer).await }),
         );
     }
-    router
+    let tokens = config.tokens.clone();
+    router.route_layer(middleware::from_fn(move |request: Request, next: Next| {
+        let tokens = tokens.clone();
+        async move {
+            let mut response = match tokens {
+                Some(tokens) if tokens.authenticates(request.headers()) => next.run(request).await,
+                Some(_) => StatusCode::UNAUTHORIZED.into_response(),
+                None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            };
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, private"),
+            );
+            response
+        }
+    }))
 }
 
 async fn issuer(
@@ -187,12 +200,12 @@ async fn issuer(
             let Some(signer) = signer else {
                 return false;
             };
-            if issuer_schema(&db).await.is_err() || signer.prepare().await.is_err() {
+            if issuer_schema(&db).await.is_err() || signer.check_signing_ready().await.is_err() {
                 return false;
             }
             match recovery {
                 None => true,
-                Some(Some(signer)) => signer.prepare().await.is_ok(),
+                Some(Some(signer)) => signer.check_signing_ready().await.is_ok(),
                 Some(None) => false,
             }
         })

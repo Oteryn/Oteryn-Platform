@@ -2855,3 +2855,194 @@ async fn configured_worker_schedules_and_cancels_unpaid_coin_orders() -> TestRes
     assert_eq!((code.as_str(), checkout_url, audits), ("COIN_ORDER_CANCELLED", None, 1));
     db.close().await
 }
+
+#[derive(Clone, Copy)]
+enum PrunedGrant {
+    Code { challenge: bool },
+    Family,
+    Token,
+}
+
+#[tokio::test]
+async fn token_retention_refuses_pruned_code_after_account_lock() -> TestResult {
+    check_pruned_grant(PrunedGrant::Code { challenge: false }, "en").await
+}
+
+#[tokio::test]
+async fn token_retention_refuses_pruned_code_in_challenge_flow() -> TestResult {
+    check_pruned_grant(PrunedGrant::Code { challenge: true }, "pl").await
+}
+
+#[tokio::test]
+async fn token_retention_refuses_pruned_refresh_family_after_account_lock() -> TestResult {
+    check_pruned_grant(PrunedGrant::Family, "en").await
+}
+
+#[tokio::test]
+async fn token_retention_refuses_pruned_refresh_token_in_partially_drained_family() -> TestResult {
+    check_pruned_grant(PrunedGrant::Token, "pl").await
+}
+
+async fn check_pruned_grant(grant: PrunedGrant, locale: &str) -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required for OAuth retention test")?;
+    let result = exercise_pruned_grant(&db, grant, locale).await;
+    db.close().await?;
+    result
+}
+
+async fn exercise_pruned_grant(db: &Database, grant: PrunedGrant, locale: &str) -> TestResult {
+    use axum::{Extension, Router, body::{Body, to_bytes}, extract::ConnectInfo, http::{Request, StatusCode}};
+    use oteryn_gameauth::oauth::{self, challenge::ChallengeConfig};
+    use tower::ServiceExt;
+
+    async fn send(app: Router, form: String) -> Result<(StatusCode, serde_json::Value), Box<dyn std::error::Error>> {
+        let reply = app.oneshot(Request::post("/oauth/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form))?).await?;
+        let status = reply.status();
+        let bytes = to_bytes(reply.into_body(), 4096).await?;
+        Ok((status, serde_json::from_slice(&bytes)?))
+    }
+
+    let account: Uuid = query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+         VALUES('oauth-retention@example.test','test-only',$1,'active',now()) RETURNING id",
+    ).bind(locale).fetch_one(&db.pool).await?;
+    let oauth = oauth::Config {
+        enabled: true,
+        clients: vec![oauth::Client {
+            client_id: "retention-test".into(),
+            redirect_uris: vec!["http://127.0.0.1/callback".into()],
+        }],
+    };
+    let mut challenge = ChallengeConfig::default();
+    challenge.enabled = matches!(grant, PrunedGrant::Code { challenge: true });
+    if challenge.enabled {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        assert!(challenge.set_keys(&format!("test={}", URL_SAFE_NO_PAD.encode([1; 32]))));
+    }
+    let peer = "127.0.0.1:40000".parse::<std::net::SocketAddr>()?;
+    let token_app = || {
+        oauth::token_routes_with(db.pool.clone(), oauth.clone(), challenge.clone())
+            .layer(Extension(ConnectInfo(peer)))
+    };
+    let app = token_app();
+    let csrf = "a".repeat(64);
+    let session_hash = vec![1_u8; 32];
+    query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+           VALUES($1,$2,$3,'OAuth retention test',now()+interval '1 hour',now()+interval '2 hours')")
+        .bind(&session_hash).bind(account).bind(&csrf).execute(&db.pool).await?;
+    let browser = oauth::browser_routes_with(db.pool.clone(), oauth.clone(), ChallengeConfig::default())
+        .layer(Extension(oauth::Browser {
+            account: Some(account),
+            csrf: csrf.clone(),
+            language: locale.into(),
+        }))
+        .layer(Extension(oauth::BrowserProof {
+            session_hash,
+            mfa_grant_hash: None,
+        }));
+    let approve = || async {
+        // RFC 7636 Appendix B test vector.
+        let form = format!("response_type=code&client_id=retention-test&redirect_uri=http%3A%2F%2F127.0.0.1%2Fcallback&scope=game%3Aticket&state=oauth-retention-test-state&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&decision=approve&_csrf={csrf}");
+        let reply = browser.clone().oneshot(Request::post("/oauth/authorize")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(form))?).await?;
+        assert_eq!(reply.status(), StatusCode::FOUND);
+        let (_, query) = reply.headers()["location"].to_str()?.split_once('?')
+            .ok_or("missing authorization redirect query")?;
+        let fields: std::collections::BTreeMap<String, String> = serde_urlencoded::from_str(query)?;
+        let code = fields.get("code").ok_or("missing authorization code")?.clone();
+        Ok::<_, Box<dyn std::error::Error>>(code)
+    };
+    let code_form = |code| format!(
+        "grant_type=authorization_code&client_id=retention-test&redirect_uri=http%3A%2F%2F127.0.0.1%2Fcallback&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk&code={code}"
+    );
+    let refresh_form = |token: &str| format!(
+        "grant_type=refresh_token&client_id=retention-test&refresh_token={token}"
+    );
+    let code = approve().await?;
+    let form = match grant {
+        PrunedGrant::Code { .. } => {
+            // A separate live code succeeds through the same endpoint and policy.
+            let live = approve().await?;
+            assert_eq!(send(app.clone(), code_form(live)).await?.0, StatusCode::OK);
+            code_form(code)
+        }
+        PrunedGrant::Family | PrunedGrant::Token => {
+            let (status, issued) = send(app.clone(), code_form(code)).await?;
+            assert_eq!(status, StatusCode::OK, "{issued}");
+            let refresh = issued["refresh_token"].as_str().ok_or("missing refresh token")?;
+            let (status, rotated) = send(app.clone(), refresh_form(refresh)).await?;
+            assert_eq!(status, StatusCode::OK, "{rotated}");
+            refresh_form(rotated["refresh_token"].as_str().ok_or("missing rotated token")?)
+        }
+    };
+    let mut sibling = db.pool.begin().await?;
+    if matches!(grant, PrunedGrant::Token) {
+        // The worker's SKIP LOCKED retains the used sibling and its family.
+        query("SELECT id FROM oauth_tokens WHERE used_at IS NOT NULL FOR UPDATE")
+            .fetch_one(&mut *sibling).await?;
+    }
+    let mut account_lock = db.pool.begin().await?;
+    query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(account).fetch_one(&mut *account_lock).await?;
+    let pending_app = app.clone();
+    let pending_form = form.clone();
+    let request = tokio::spawn(async move {
+        send(pending_app, pending_form).await.map_err(|error| error.to_string())
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                   WHERE application_name=$1 AND wait_event_type='Lock'
+                     AND query LIKE 'SELECT password_hash, email,%FOR UPDATE')",
+            ).bind(&db.schema).fetch_one(&db.pool).await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await??;
+    // Backdate expiry only once the endpoint has looked up the credential.
+    let expiry = match grant {
+        PrunedGrant::Code { .. } => "UPDATE oauth_authorization_codes SET expires_at=now()-interval '1 second' WHERE used_at IS NULL",
+        PrunedGrant::Family | PrunedGrant::Token => "UPDATE oauth_token_families SET expires_at=now()-interval '1 second'",
+    };
+    query(expiry).execute(&db.pool).await?;
+    let job = db.enqueue("cleanup.tokens", "prune-during-grant", 1).await?;
+    configured(db.pool.clone()).await?.batch(&db.pool).await?;
+    let job_state: String = query_scalar("SELECT state FROM outbox WHERE id=$1")
+        .bind(job).fetch_one(&db.pool).await?;
+    assert_eq!(job_state, "done");
+    account_lock.commit().await?;
+    for (status, body) in [request.await??, send(token_app(), form).await?] {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_grant");
+    }
+    sibling.rollback().await?;
+
+    let counts: (i64, i64, i64, i64) = outbox::query_as(
+        "SELECT (SELECT count(*) FROM oauth_authorization_codes),
+                (SELECT count(*) FROM oauth_token_families),
+                (SELECT count(*) FROM oauth_tokens),
+                (SELECT count(*) FROM oauth_security_events WHERE event IN ('code_exchanged', 'refresh_rotated'))",
+    ).fetch_one(&db.pool).await?;
+    assert_eq!(counts, match grant {
+        PrunedGrant::Code { .. } => (1, 1, 1, 1),
+        PrunedGrant::Family => (1, 0, 0, 2),
+        PrunedGrant::Token => (1, 1, 1, 2),
+    });
+    if matches!(grant, PrunedGrant::Token) {
+        db.enqueue("cleanup.tokens", "prune-remaining-sibling", 1).await?;
+        configured(db.pool.clone()).await?.batch(&db.pool).await?;
+        let remaining: i64 = query_scalar(
+            "SELECT (SELECT count(*) FROM oauth_token_families) + (SELECT count(*) FROM oauth_tokens)",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(remaining, 0);
+    }
+    Ok(())
+}

@@ -8,9 +8,9 @@ use axum::{
     Router,
     body::to_bytes,
     extract::{Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::post,
 };
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
@@ -64,7 +64,22 @@ impl ServiceTokens {
                 .transpose()?,
         })
     }
-    fn authenticates(&self, hash: &[u8; 32]) -> bool {
+    /// Authenticate a single Gateway bearer using either loaded digest.
+    pub fn authenticates(&self, headers: &HeaderMap) -> bool {
+        let mut headers = headers.get_all(header::AUTHORIZATION).iter();
+        let credential = headers
+            .next()
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| {
+                h.get(..7)
+                    .filter(|prefix| prefix.eq_ignore_ascii_case("Bearer "))
+                    .map(|_| &h[7..])
+            })
+            .filter(|v| !v.is_empty());
+        let hash: [u8; 32] = Sha256::digest(credential.unwrap_or("").as_bytes()).into();
+        headers.next().is_none() && credential.is_some() && self.matches_hash(&hash)
+    }
+    fn matches_hash(&self, hash: &[u8; 32]) -> bool {
         let current = self.current.ct_eq(hash);
         let previous = self.previous.unwrap_or([0; 32]).ct_eq(hash)
             & Choice::from(u8::from(self.previous.is_some()));
@@ -165,18 +180,7 @@ fn authenticate(app: &App, request: &Request) -> Result<(), Box<Response>> {
             br#"{"error":"service_unavailable"}"#.to_vec(),
         )));
     };
-    let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
-    let credential = headers
-        .next()
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| {
-            h.get(..7)
-                .filter(|prefix| prefix.eq_ignore_ascii_case("Bearer "))
-                .map(|_| &h[7..])
-        })
-        .filter(|v| !v.is_empty());
-    let hash: [u8; 32] = Sha256::digest(credential.unwrap_or("").as_bytes()).into();
-    if headers.next().is_some() || credential.is_none() || !tokens.authenticates(&hash) {
+    if !tokens.authenticates(request.headers()) {
         return Err(Box::new(response(
             StatusCode::UNAUTHORIZED,
             br#"{"error":"unauthorized_service"}"#.to_vec(),
@@ -372,47 +376,33 @@ async fn revoke(State(app): State<App>, request: Request) -> Response {
         Err(error) => recovery_refusal(error, None, 3, None),
     }
 }
-/// Separate loopback listener; never merges service-only routes into the public
-/// web router. The caller supplies the account-state lookup and the admission
-/// authority (the binary composes the suspension-aware ones) and the grant
-/// signer that authority signs with. The feature defaults off even when hashes
-/// are configured.
-pub fn configured_router(
-    db: PgPool,
-    accounts: Arc<dyn AccountStateLookup>,
-    authority: Arc<dyn AdmissionAuthority>,
-    signer: Option<Arc<dyn GrantSigner>>,
-    protocol3: Option<Protocol3>,
-    recovery: Option<RecoveryIssuer>,
-) -> io::Result<Router> {
-    let enabled = std::env::var("PORTAL_NATIVE_ADMISSIONS_ENABLED").is_ok_and(|v| v == "true");
-    let current = std::env::var_os(CURRENT_HASH_FILE);
-    let previous = std::env::var_os(PREVIOUS_HASH_FILE);
-    let tokens = match (
-        current.as_deref().map(Path::new),
-        previous.as_deref().map(Path::new),
-    ) {
-        (Some(current), previous) => Some(ServiceTokens::from_files(current, previous)?),
-        (None, Some(_)) => return Err(io::Error::new(io::ErrorKind::NotFound, CURRENT_HASH_FILE)),
-        (None, None) => None,
-    };
-    Ok(router(
-        db,
-        AdmissionConfig {
-            enabled,
+impl AdmissionConfig {
+    /// Load the private issuer’s service authentication and request policy once.
+    /// The feature defaults off even when hashes are configured.
+    pub fn from_env() -> io::Result<Self> {
+        let current = std::env::var_os(CURRENT_HASH_FILE);
+        let previous = std::env::var_os(PREVIOUS_HASH_FILE);
+        let tokens = match (
+            current.as_deref().map(Path::new),
+            previous.as_deref().map(Path::new),
+        ) {
+            (Some(current), previous) => Some(ServiceTokens::from_files(current, previous)?),
+            (None, Some(_)) => {
+                return Err(io::Error::new(io::ErrorKind::NotFound, CURRENT_HASH_FILE));
+            }
+            (None, None) => None,
+        };
+        Ok(Self {
+            enabled: std::env::var("PORTAL_NATIVE_ADMISSIONS_ENABLED").is_ok_and(|v| v == "true"),
             tokens,
             requests_per_minute: std::env::var("PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE")
                 .map_or(120, |v| v.parse().unwrap_or(0)),
-            signer,
-            protocol3,
-            recovery,
-        },
-        accounts,
-        authority,
-    )
-    .route("/health", get(|| async { "ok" })))
+            ..Self::default()
+        })
+    }
 }
 
+/// Bind service-only routes separately from the public web router.
 pub async fn start_private_listener(
     app: Router,
 ) -> Result<tokio::task::JoinHandle<std::io::Result<()>>, Box<dyn std::error::Error>> {

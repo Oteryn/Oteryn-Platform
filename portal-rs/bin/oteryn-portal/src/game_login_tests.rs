@@ -1504,43 +1504,26 @@ async fn check_release_issuer(db: &Database) -> TestResult {
     let grants = db.grants().await?;
     let projection = Database::projection_settings();
     let pool = db.pool.clone();
-    let route = |pool, flags: fn(&str) -> Option<String>| {
-        crate::readiness::issuer_routes(pool, &grants.issuance, &projection, None, None, flags)
+    let config = release_config(&grants)?;
+    let route = |pool, config: &admission::AdmissionConfig| {
+        crate::readiness::issuer_routes(pool, &grants.issuance, &projection, config)
     };
-    fn good_flags(key: &str) -> Option<String> {
-        match key {
-            "PORTAL_NATIVE_ADMISSIONS_ENABLED" => Some("true".into()),
-            "PORTAL_GATEWAY_TOKEN_SHA256_FILE" => Some("already-validated-by-issuer".into()),
-            _ => None,
-        }
-    }
-    let status = |app: Router| async move {
-        let response = app
-            .oneshot(Request::get("/release/health").body(Body::empty())?)
-            .await?;
-        Ok::<_, Box<dyn std::error::Error>>(response.status())
+    let status = |app| release_status(app, "/release/health");
+    assert_eq!(status(route(pool.clone(), &config)).await?, StatusCode::OK);
+    let disabled = admission::AdmissionConfig {
+        enabled: false,
+        ..config.clone()
     };
     assert_eq!(
-        status(route(pool.clone(), good_flags)).await?,
-        StatusCode::OK
-    );
-    assert_eq!(
-        status(route(pool.clone(), |_| None)).await?,
+        status(route(pool.clone(), &disabled)).await?,
         StatusCode::NOT_FOUND
     );
-    let invalid_budget = crate::readiness::issuer_routes(
-        pool.clone(),
-        &grants.issuance,
-        &projection,
-        None,
-        None,
-        |key| match key {
-            "PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE" => Some("0".into()),
-            _ => good_flags(key),
-        },
-    );
+    let invalid_budget = admission::AdmissionConfig {
+        requests_per_minute: 0,
+        ..config.clone()
+    };
     assert_eq!(
-        status(invalid_budget).await?,
+        status(route(pool.clone(), &invalid_budget)).await?,
         StatusCode::SERVICE_UNAVAILABLE
     );
 
@@ -1550,26 +1533,189 @@ async fn check_release_issuer(db: &Database) -> TestResult {
         .await?;
     let before = std::time::Instant::now();
     assert_eq!(
-        status(route(pool.clone(), good_flags)).await?,
+        status(route(pool.clone(), &config)).await?,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert!(before.elapsed() < std::time::Duration::from_secs(4));
     lock.rollback().await?;
 
-    // The running signer caches its last successful self-check briefly.
+    // The revision must agree with the retained witness on each release probe.
     db.execute("UPDATE native_game_signing_trust_profiles SET issuer_revision=issuer_revision+1")
         .await?;
-    let start = std::time::Instant::now();
-    loop {
-        let observed = status(route(pool.clone(), good_flags)).await?;
-        if observed == StatusCode::SERVICE_UNAVAILABLE {
-            break;
-        }
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    assert_eq!(
+        status(route(pool.clone(), &config)).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     db.execute("UPDATE native_game_signing_trust_profiles SET issuer_revision=issuer_revision-1")
         .await?;
-    assert_eq!(status(route(pool, good_flags)).await?, StatusCode::OK);
+    assert_eq!(status(route(pool, &config)).await?, StatusCode::OK);
     Ok(())
+}
+
+const PREVIOUS_SERVICE: &str = "synthetic-previous-service-credential";
+
+fn release_config(
+    grants: &Grants,
+) -> Result<admission::AdmissionConfig, Box<dyn std::error::Error>> {
+    let current = grants._dir.path().join("current-token-digest");
+    let previous = grants._dir.path().join("previous-token-digest");
+    for (file, token) in [(&current, SERVICE), (&previous, PREVIOUS_SERVICE)] {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(file)?;
+        writeln!(file, "{:x}", Sha256::digest(token))?;
+    }
+    Ok(admission::AdmissionConfig {
+        enabled: true,
+        tokens: Some(admission::ServiceTokens::from_files(
+            &current,
+            Some(&previous),
+        )?),
+        signer: grants.issuance.signer.clone(),
+        ..Default::default()
+    })
+}
+
+async fn release_status(app: Router, path: &str) -> Result<StatusCode, Box<dyn std::error::Error>> {
+    Ok(app
+        .oneshot(bearer("GET", path, SERVICE, ""))
+        .await?
+        .status())
+}
+
+#[tokio::test]
+async fn pg_release_issuer_demands_a_trusted_active_fresh_key() -> TestResult {
+    use oteryn_gameauth::keys;
+    let db = Database::open()
+        .await?
+        .ok_or("PostgreSQL required for fresh signing readiness test")?;
+    let grants = db.grants().await?;
+    let lookup = grants.lookup(&[]);
+    let settings = keys::Settings {
+        enabled: true,
+        key_purpose: PURPOSE.into(),
+        clock_uncertainty_seconds: 1,
+    };
+    let registry = keys::PublicTrustRegistry::new(
+        db.pool.clone(),
+        settings.clone(),
+        lookup(admission::WITNESS_DIRECTORY)
+            .ok_or("witness")?
+            .into(),
+    )?;
+    let empty = grants._dir.path().join("empty-custody");
+    let wrapping = lookup(admission::KEY_WRAPPING_FILE).ok_or("wrapping")?;
+    keys::Keyring::create(
+        settings,
+        keys::EncryptedFileStorage::from_key_file(&empty, std::path::Path::new(&wrapping))?,
+    )?;
+    let mut config = release_config(&grants)?;
+    let app = |config| {
+        private_admission_router(
+            db.pool.clone(),
+            grants.issuance.clone(),
+            &Database::projection_settings(),
+            config,
+        )
+    };
+    let path = "/release/health";
+    let empty_lookup =
+        grants.lookup(&[(admission::KEY_CUSTODY_FILE, empty.to_str().ok_or("path")?)]);
+    config.signer = admission::configured_signer(db.pool.clone(), &grants.issuance, empty_lookup)?;
+    assert!(config.signer.is_some());
+    assert_eq!(
+        release_status(app(config.clone()), path).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    // A restart with working custody can qualify. Readiness leaves custody
+    // byte-for-byte intact, including the last issued expiry for the key.
+    config.signer = grants.issuance.signer.clone();
+    let custody = lookup(admission::KEY_CUSTODY_FILE).ok_or("custody")?;
+    let before = std::fs::read(&custody)?;
+    let running = app(config);
+    assert_eq!(release_status(running.clone(), path).await?, StatusCode::OK);
+    assert_eq!(std::fs::read(&custody)?, before);
+
+    // The registry and witness still agree after revocation.
+    registry.revoke(KID).await?;
+    registry.snapshot().await?;
+    assert_eq!(
+        release_status(running, path).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn pg_release_gateway_requires_current_or_previous_issuer_bearer() -> TestResult {
+    let db = Database::open()
+        .await?
+        .ok_or("PostgreSQL required for Gateway credential readiness test")?;
+    let grants = db.grants().await?;
+    let mut config = release_config(&grants)?;
+    config.protocol3 = Some(admission::Protocol3 {
+        runtime: grants.issuance.runtime.clone(),
+        handles: admission::Handles::Off,
+    });
+    let app = private_admission_router(
+        db.pool.clone(),
+        grants.issuance.clone(),
+        &Database::projection_settings(),
+        config,
+    );
+    for path in ["/release/health", "/release-protocol3/health"] {
+        let missing = Request::get(path).body(Body::empty())?;
+        let duplicate = Request::get(path)
+            .header(header::AUTHORIZATION, format!("Bearer {SERVICE}"))
+            .header(header::AUTHORIZATION, format!("Bearer {SERVICE}"))
+            .body(Body::empty())?;
+        for request in [missing, duplicate] {
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, private"
+            );
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let token_file = tempfile::NamedTempFile::new()?;
+    for protocol3 in [false, true] {
+        for (token, expected) in [
+            (SERVICE, true),
+            (PREVIOUS_SERVICE, true),
+            ("mismatched-token", false),
+        ] {
+            std::fs::write(token_file.path(), token)?;
+            let mut config = oteryn_gateway::config::Config::from_lookup(|key| match key {
+                "OTERYN_ENV" => Some("testing".into()),
+                "GATEWAY_NATIVE_LOGIN_ENABLED" => Some("true".into()),
+                "GATEWAY_NATIVE_PROTOCOL3_ENABLED" if protocol3 => Some("true".into()),
+                "OTERYN_PLATFORM_BASE_URL" => Some(base.clone()),
+                "OTERYN_PLATFORM_SERVICE_TOKEN_FILE" => {
+                    Some(token_file.path().display().to_string())
+                }
+                _ => None,
+            })?;
+            assert_eq!(crate::readiness::gateway(&config).await?, expected);
+            config.enabled = false;
+            assert!(crate::readiness::gateway(&config).await?);
+        }
+    }
+    server.abort();
+    let effects: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM native_admissions) + (SELECT count(*) FROM native_admission_budgets)",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(effects, 0);
+    db.close().await
 }

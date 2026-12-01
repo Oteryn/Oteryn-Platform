@@ -187,6 +187,12 @@ async fn check_monitoring_routes(
     })
     .await??;
 
+    assert!(get(issuer_address, "/health", "")?.starts_with("HTTP/1.1 200"));
+    for path in ["/release/health", "/release-protocol3/health"] {
+        for listener in [address, issuer_address] {
+            assert!(get(listener, path, "")?.starts_with("HTTP/1.1 404"));
+        }
+    }
     assert!(get(address, "/release/worker", "")?.starts_with("HTTP/1.1 200"));
     assert!(get(address, "/metrics", "")?.starts_with("HTTP/1.1 404"));
     assert!(
@@ -224,7 +230,14 @@ async fn release_gateway_uses_the_flagged_issuer_readiness_and_times_out()
             "/release/health",
             get({
                 let state = state.clone();
-                move || async move {
+                move |headers: axum::http::HeaderMap| async move {
+                    if headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer synthetic-test-token")
+                    {
+                        return StatusCode::UNAUTHORIZED;
+                    }
                     let status = state.load(Ordering::Relaxed);
                     if status == 0 {
                         std::future::pending::<()>().await;
