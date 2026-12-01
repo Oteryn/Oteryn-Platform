@@ -208,6 +208,12 @@ impl CoinPurchases {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn without_test_refunds(mut self) -> Self {
+        self.refunds = None;
+        self
+    }
+
     pub(crate) async fn refundable_coins(
         &self,
         payer: Uuid,

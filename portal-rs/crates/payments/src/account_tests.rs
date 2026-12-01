@@ -661,6 +661,11 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
     let pool = database()
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/20261128124000_gap_store_5_coin_order_review.sql"
+    ))
+    .execute(&*pool)
+    .await?;
     let account = Uuid::now_v7();
     let own_cookie = cookie(&pool, account).await?;
     let foreign_cookie = cookie(&pool, Uuid::now_v7()).await?;
@@ -671,8 +676,8 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
             VALUES (uuidv7(),$1,uuidv7(),100,499,'PLN',2,'stripe:testing',now()+'1 minute'::interval)
             RETURNING *
          ), p AS (
-            INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
-            VALUES(uuidv7(),$1,'stripe','cs_history_fixture',499,'PLN','succeeded')
+            INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state,created_at)
+            VALUES(uuidv7(),$1,'stripe','cs_history_fixture',499,'PLN','succeeded',now()-interval '30 days')
             RETURNING *
          ), i AS (
             INSERT INTO invoices(id,intent_id,account_id,amount,currency)
@@ -691,11 +696,12 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
             .header(header::COOKIE, &own_cookie)
             .body(Body::empty())
     };
-    let assert_link = |html: &str, visible| {
-        assert_eq!(
-            html.contains(&format!("{}?lang=pl", crate::coin::checkout_path(order))),
-            visible
-        );
+    let checkout_path = crate::coin::checkout_path(order);
+    let checkout_href_prefix = format!("href=\"{checkout_path}");
+    let checkout_href_suffix = |html: &str| {
+        html.split_once(&checkout_href_prefix)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(suffix, _)| suffix.to_owned())
     };
     let flags = Flags {
         panel_premium_payments: true,
@@ -704,10 +710,8 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
         .oneshot(request()?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_link(
-        &String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
-        false,
-    );
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    assert_eq!(checkout_href_suffix(&html), None);
     sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
         .bind(account)
         .execute(&*pool)
@@ -723,34 +727,85 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
          SELECT $1,account_id,id,'stripe','ch_fixture','card',true,now(),now(),0,'fixture',amount,20
          FROM credit",
     ).bind(order).execute(&*pool).await?;
-    for (surface, cookie, visible) in [
-        (Some(("stripe:testing".into(), "stripe")), &own_cookie, true),
-        (None, &own_cookie, false),
-        (Some(("testing".into(), "test")), &own_cookie, false),
-        (
-            Some(("stripe:preprod".into(), "stripe")),
-            &own_cookie,
-            false,
-        ),
-        (
-            Some(("stripe:testing".into(), "stripe")),
-            &foreign_cookie,
-            false,
-        ),
-    ] {
-        let response = router_with_refunds(pool.pool.clone(), flags, surface)
-            .oneshot(
-                Request::get("/pl/panel/payments")
-                    .header(header::COOKIE, cookie)
-                    .body(Body::empty())?,
+    let coins = || {
+        crate::coin_store::CoinPurchases::with_stripe(
+            pool.pool.clone(),
+            crate::coin::CoinSettings {
+                enabled: true,
+                origin: "https://portal.example.invalid".into(),
+                environment: "stripe:testing".into(),
+                packages: vec![],
+            },
+            crate::stripe::tests::provider_for_offer_fixture(pool.pool.clone()),
+            std::sync::Arc::new(crate::property_tests::Host(pool.pool.clone())),
+        )
+    };
+    let checkout =
+        |coins| crate::coin_http::router(pool.pool.clone(), Some(std::sync::Arc::new(coins)));
+    let checkout_off = checkout(coins().without_test_refunds());
+    let checkout_on = checkout(coins().with_test_refunds("stripe:testing"));
+    let get = async |app: Router, path: &str, cookie: &str| {
+        let request = Request::get(path)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())?;
+        Ok::<_, axum::http::Error>(app.oneshot(request).await?)
+    };
+    for (lang, label) in [("pl", "Szczegóły zwrotu"), ("en", "Refund details")] {
+        let mut href = None;
+        for (surface, cookie, visible) in [
+            (surface.clone(), &own_cookie, true),
+            (None, &own_cookie, false),
+            (Some(("testing".into(), "test")), &own_cookie, false),
+            (
+                Some(("stripe:preprod".into(), "stripe")),
+                &own_cookie,
+                false,
+            ),
+            (surface.clone(), &foreign_cookie, false),
+        ] {
+            let response = get(
+                router_with_refunds(pool.pool.clone(), flags, surface),
+                &format!("/{lang}/panel/payments"),
+                cookie,
             )
             .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+            let suffix = checkout_href_suffix(&html);
+            assert_eq!(suffix.is_some(), visible);
+            assert_eq!(html.contains(label), visible);
+            if cookie == &own_cookie {
+                assert!(html.contains(&format!("href=\"/{lang}/panel/payments/receipts/")));
+            }
+            if let Some(suffix) = suffix {
+                href = Some(format!("{checkout_path}{suffix}"));
+            }
+        }
+
+        let href = href.ok_or("missing refund details href")?;
+        let response = get(checkout_on.clone(), &href, &own_cookie).await?;
+        assert_eq!(response.status(), StatusCode::OK, "{href}");
+        assert_eq!(href, format!("{checkout_path}?lang={lang}"));
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains("name=\"refund_request\""));
+        assert!(html.contains("max=\"20\""));
+
+        let response = get(checkout_off.clone(), &href, &own_cookie).await?;
         assert_eq!(response.status(), StatusCode::OK);
         let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
-        assert_eq!(
-            html.contains(&format!("{}?lang=pl", crate::coin::checkout_path(order))),
-            visible
-        );
+        assert!(html.contains(&order.to_string()));
+        assert!(!html.contains("name=\"refund_request\""));
+
+        let response = get(checkout_on.clone(), &href, &foreign_cookie).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = get(
+            checkout_on.clone(),
+            &format!("{href}?lang={lang}"),
+            &own_cookie,
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
     sqlx::query("UPDATE wallet_purchase_lots SET remaining=0 WHERE purchase_id=$1")
         .bind(order)
@@ -760,9 +815,7 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
         .oneshot(request()?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_link(
-        &String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
-        false,
-    );
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    assert_eq!(checkout_href_suffix(&html), None);
     pool.finish().await
 }
