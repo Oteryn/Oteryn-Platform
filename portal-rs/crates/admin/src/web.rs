@@ -1263,7 +1263,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         invitations::allowed(&s, context, Permission::ListStaffInvites).await,
         invitations::allowed(&s, context, Permission::CreateStaffInvite).await,
     ) {
-        (Ok(true), _) | (_, Ok(true)) => Some(text(lang, "invite-title")),
+        (Ok(true), _) | (_, Ok(true)) => Some(text(lang, "invite-legacy-link")),
         (Ok(false), Ok(false)) => None,
         _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };

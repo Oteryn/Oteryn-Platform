@@ -647,6 +647,7 @@ pub(crate) struct Page {
     pub players: String,
     pub audit: String,
     pub access: String,
+    pub staff_invites: Option<String>,
     pub invitations: Option<String>,
     pub is_access: bool,
     pub approvals: String,
@@ -694,6 +695,7 @@ impl Page {
             players: tr(lang, "players"),
             audit: tr(lang, "audit"),
             access: tr(lang, "access"),
+            staff_invites: None,
             invitations: None,
             is_access: title == "access",
             approvals: tr(lang, "approvals"),
@@ -776,11 +778,12 @@ pub(crate) async fn page<B: Backend>(
     headers: axum::http::HeaderMap,
     Query(input): Query<Locale>,
 ) -> Result<Response, Error> {
-    state.check(actor, "admin.roles.manage").await?;
+    state.check(actor, Permission::ManageRoles.as_str()).await?;
     let lang = super::locale::select(input.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
     let roles: Vec<(String,String)> = sqlx::query_as("SELECT r.key, COALESCE(rp.permission,'') FROM roles r LEFT JOIN role_permissions rp ON rp.role_id = r.id ORDER BY r.key, rp.permission LIMIT 1000").fetch_all(&state.pool).await?;
     let metadata = state.backend.access().await?;
     let mut page = Page::new(lang, "access");
+    page.staff_invites = Some(crate::web::text(lang, "staff-invite-title"));
     if state
         .backend
         .permitted(actor, Permission::ListStaffInvites.as_str())
@@ -790,7 +793,7 @@ pub(crate) async fn page<B: Backend>(
             .permitted(actor, Permission::CreateStaffInvite.as_str())
             .await
     {
-        page.invitations = Some(crate::web::text(lang, "invite-title"));
+        page.invitations = Some(crate::web::text(lang, "invite-legacy-link"));
     }
     page.section(
         "roles",

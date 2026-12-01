@@ -72,6 +72,7 @@ mail-forum = Forum notification
 mail-journal-reminder = Journal reminder
 mail-error-recorded = The worker recorded a delivery error.
 invite-title = Staff invitations
+invite-legacy-link = Staff invitations (legacy)
 invite-new = New invitation
 invite-email = Email address
 invite-days = Valid for (days)

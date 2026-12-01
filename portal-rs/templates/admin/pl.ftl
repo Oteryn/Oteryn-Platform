@@ -72,6 +72,7 @@ mail-journal-reminder = Przypomnienie z dziennika
 mail-error-recorded = Zarejestrowano błąd wysyłki.
 mail-limited = Zbyt wiele żądań do kolejki. Spróbuj ponownie za chwilę.
 invite-title = Zaproszenia do zespołu
+invite-legacy-link = Zaproszenia do zespołu (starsza wersja)
 invite-new = Nowe zaproszenie
 invite-email = Adres e-mail
 invite-days = Ważność (dni)

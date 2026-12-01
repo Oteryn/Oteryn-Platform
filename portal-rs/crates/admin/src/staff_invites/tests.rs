@@ -190,6 +190,166 @@ async fn manage_request(
     Ok(app.clone().oneshot(request).await?)
 }
 
+async fn navigation_request(
+    app: &Router,
+    path: &str,
+    cookie: &str,
+    browser_lang: &str,
+) -> TestResult<(StatusCode, String)> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .header("host", STAFF_HOST)
+                .header("cookie", cookie)
+                .header("accept-language", browser_lang)
+                .body(Body::empty())?,
+        )
+        .await?;
+    let status = response.status();
+    let html = String::from_utf8(to_bytes(response.into_body(), 256 * 1024).await?.to_vec())?;
+    Ok((status, html))
+}
+
+async fn check_invite_navigation(source: &str) -> TestResult {
+    use crate::console::access;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let f = Fixture::open().await?;
+    let pool = &f.invites.pool;
+    let (invite, _) = f.create().await?;
+    let (manager, _) = browser_session(pool, f.inviter.account).await?;
+    let (reader, _) = browser_session(pool, f.recipient.account).await?;
+    sqlx::query(
+        "WITH fixtures AS (
+            INSERT INTO roles(key) VALUES ('legacy_invite_reader'), ('role_manager') RETURNING id,key
+        )
+        INSERT INTO role_permissions(role_id,permission)
+        SELECT id,'admin.access' FROM fixtures
+        UNION ALL
+        SELECT id,CASE key WHEN 'legacy_invite_reader' THEN 'admin.staff_invites.list'
+                           ELSE 'admin.roles.manage' END FROM fixtures",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='legacy_invite_reader'")
+        .bind(f.recipient.account)
+        .execute(pool)
+        .await?;
+
+    let app = |enabled| -> TestResult<Router> {
+        let lookup = |name: &str| match name {
+            "OTERYN_ADMIN_PANEL" => Some(if enabled { "true" } else { "false" }.into()),
+            "OTERYN_ADMIN_HOST" => Some(STAFF_HOST.into()),
+            "OTERYN_MFA_KEY" => Some("31".repeat(32)),
+            _ => None,
+        };
+        let panel = crate::web::config_from(&lookup).map_err(|error| error.to_string())?;
+        let identity = PortalIdentity::configured_from(pool.clone(), &lookup);
+        let flags = access::Flags { console: true };
+        Ok(crate::web::router(
+            pool.clone(),
+            panel.clone(),
+            identity.clone(),
+            identity.clone(),
+        )
+        .merge(access::router(
+            pool.clone(),
+            flags,
+            panel,
+            identity.clone(),
+            identity.clone(),
+            access::StoredMetadata::new(pool.clone(), flags, identity, Default::default()),
+        ))
+        .merge(web::router_from(pool.clone(), None, &lookup).map_err(|error| error.to_string())?))
+    };
+    let enabled = app(true)?;
+    let disabled = app(false)?;
+    let legacy = r#"href="/admin/roles/invitations""#;
+
+    for (lang, browser_lang, heading) in [
+        ("pl", "en", "Zaproszenia do zespołu"),
+        ("en", "pl", "Staff invitations"),
+    ] {
+        let path = format!("{source}?lang={lang}");
+        let destination = format!("/admin/staff-invites?lang={lang}");
+        let link = format!(r#"href="{destination}""#);
+        let (status, html) = navigation_request(&enabled, &path, &manager, browser_lang).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(legacy), "{source} dropped the legacy link");
+        assert!(html.contains(&link), "{source} is missing {link}");
+
+        let (status, html) = navigation_request(&enabled, &path, &reader, browser_lang).await?;
+        if source == "/admin" {
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains(legacy));
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        assert!(!html.contains("/admin/staff-invites"));
+        let (status, _) = navigation_request(&enabled, &destination, &reader, browser_lang).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        for path in [&path, &destination] {
+            let (status, html) =
+                navigation_request(&disabled, path, &manager, browser_lang).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(!html.contains("/admin/staff-invites"));
+        }
+
+        let (status, html) =
+            navigation_request(&enabled, &destination, &manager, browser_lang).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&format!(r#"<html lang="{lang}">"#)));
+        assert!(html.contains(&format!("<h1>{heading}</h1>")));
+        assert!(html.contains("recipient@example.invalid"));
+        assert!(html.contains(&format!("/admin/staff-invites/{invite}/revoke")));
+        let invalid = format!("{destination}&approval=invalid");
+        let (status, _) = navigation_request(&enabled, &invalid, &manager, browser_lang).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    // Viewing invitations needs ManageRoles without legacy permissions or GrantRoles.
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=(SELECT id FROM roles WHERE key='platform_admin')")
+        .bind(f.inviter.account)
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='role_manager'")
+        .bind(f.inviter.account)
+        .execute(pool)
+        .await?;
+    let (status, html) =
+        navigation_request(&enabled, &format!("{source}?lang=en"), &manager, "pl").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"href="/admin/staff-invites?lang=en""#));
+    assert!(!html.contains(legacy));
+    let (status, html) =
+        navigation_request(&enabled, "/admin/staff-invites?lang=en", &manager, "pl").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("recipient@example.invalid"));
+    assert_eq!(
+        f.actions(invite).await?,
+        vec![("staff.invite.created".into(), f.inviter.account)],
+    );
+    f.close().await
+}
+
+#[tokio::test]
+async fn roles_links_to_localized_staff_invites() -> TestResult {
+    check_invite_navigation("/admin/roles").await
+}
+
+#[tokio::test]
+async fn access_console_links_to_localized_staff_invites() -> TestResult {
+    check_invite_navigation("/admin/console/access").await
+}
+
+#[tokio::test]
+async fn admin_home_links_to_localized_staff_invites() -> TestResult {
+    check_invite_navigation("/admin").await
+}
+
 fn retry_form(attempts: i32, csrf: &str) -> String {
     format!("_csrf={csrf}&attempts={attempts}&reason=Mail+service+restored")
 }
