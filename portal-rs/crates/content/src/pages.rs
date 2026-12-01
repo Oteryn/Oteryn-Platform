@@ -173,11 +173,13 @@ fn router_with_actions(pool: PgPool, actions: PublicActions) -> Router {
             .route(
                 &format!("/{lang}/faq/{{slug}}"),
                 get(
-                    move |State(state): State<PublicPages>, Path(slug): Path<String>| async move {
+                    move |State(state): State<PublicPages>,
+                          Path(slug): Path<String>,
+                          chrome: Option<Extension<oteryn_ui::Chrome>>| async move {
                         let Some(page_slug) = faq_page_slug(&slug) else {
                             return StatusCode::NOT_FOUND.into_response();
                         };
-                        show(&state, lang, &page_slug).await
+                        show_page(&state, lang, &page_slug, chrome).await
                     },
                 ),
             );
@@ -186,13 +188,7 @@ fn router_with_actions(pool: PgPool, actions: PublicActions) -> Router {
             get(
                 move |State(state): State<PublicPages>,
                       chrome: Option<Extension<oteryn_ui::Chrome>>| async move {
-                    show_page(
-                        &state,
-                        lang,
-                        "getting-started",
-                        chrome.map(|Extension(chrome)| chrome),
-                    )
-                    .await
+                    show_page(&state, lang, "getting-started", chrome).await
                 },
             ),
         );
@@ -208,9 +204,12 @@ fn router_with_actions(pool: PgPool, actions: PublicActions) -> Router {
         ] {
             app = app.route(
                 &format!("/{lang}/{route}"),
-                get(move |State(state): State<PublicPages>| async move {
-                    show(&state, lang, slug).await
-                }),
+                get(
+                    move |State(state): State<PublicPages>,
+                          chrome: Option<Extension<oteryn_ui::Chrome>>| async move {
+                        show_page(&state, lang, slug, chrome).await
+                    },
+                ),
             );
         }
     }
@@ -283,6 +282,7 @@ async fn faq_index(pool: &PgPool, lang: &str, query: FaqQuery) -> Response {
 async fn custom(
     State(state): State<PublicPages>,
     Path(slug): Path<String>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
     uri: axum::http::Uri,
 ) -> Response {
     if !valid_slug(&slug) || reserved(&slug) {
@@ -293,7 +293,7 @@ async fn custom(
     } else {
         "pl"
     };
-    show(&state, lang, &slug).await
+    show_page(&state, lang, &slug, chrome).await
 }
 #[derive(Template)]
 #[template(path = "pages/start.html", config = "src/pages/askama.toml")]
@@ -303,16 +303,20 @@ struct StartPage {
     body: String,
 }
 
-async fn show(state: &PublicPages, lang: &str, slug: &str) -> Response {
-    show_page(state, lang, slug, None).await
-}
-
 async fn show_page(
     state: &PublicPages,
     lang: &str,
     slug: &str,
-    chrome: Option<oteryn_ui::Chrome>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Response {
+    let signed_in = chrome
+        .as_ref()
+        .is_some_and(|chrome| matches!(chrome.account, oteryn_ui::Account::SignedIn { .. }));
+    let tickets_need_session = state.actions.tickets && !state.actions.login && !signed_in;
+    let actions = PublicActions {
+        tickets: state.actions.tickets && !tickets_need_session,
+        ..state.actions
+    };
     let result = sqlx::query("SELECT e.title,e.body,COALESCE(e.legal_version,'') AS version,COALESCE(e.legal_effective_date::text,'') AS effective FROM pages p JOIN editorial_pages e ON e.page_id=p.id JOIN editorial_pages source ON source.page_id=p.id AND source.locale='en' WHERE p.slug=$1 AND e.locale=$2 AND e.published_at<=now() AND source.published_at<=now() AND (e.expires_at IS NULL OR now()<e.expires_at) AND (source.expires_at IS NULL OR now()<source.expires_at) AND (e.locale='en' OR e.source_revision=source.revision) AND (p.slug NOT IN ('terms-of-service','privacy-policy','cookie-policy') OR (e.legal_version IS NOT NULL AND e.legal_effective_date IS NOT NULL))").bind(slug).bind(lang).fetch_optional(&state.pool).await;
     let nav_title = match slug {
         "rules" => Some("shell-rules"),
@@ -335,10 +339,15 @@ async fn show_page(
                         "getting-started" if !state.actions.login => "start-without-login",
                         "server-information" if !state.actions.worlds => "server-without-worlds",
                         "faq-account-access" if !state.actions.password_reset => "faq-mfa-recovery",
-                        "faq-ticket-replies" if !state.actions.tickets => "faq-tickets-unavailable",
+                        "support" | "report-a-bug" | "faq-ticket-replies"
+                            if tickets_need_session =>
+                        {
+                            "help-tickets-sign-in-unavailable"
+                        }
+                        "faq-ticket-replies" if !actions.tickets => "faq-tickets-unavailable",
                         _ => "",
                     };
-                    render_public_markdown(&body, state.actions, &text(lang, fallback))
+                    render_public_markdown(&body, actions, &text(lang, fallback))
                 }
                 _ => render_markdown(&body),
             };
@@ -366,14 +375,18 @@ async fn show_page(
                     "unavailable"
                 },
             ),
-            String::new(),
+            if help_links && tickets_need_session {
+                render_markdown(&text(lang, "help-tickets-sign-in-unavailable"))
+            } else {
+                String::new()
+            },
             String::new(),
             String::new(),
         ),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     if slug == "getting-started" && status == StatusCode::OK {
-        let chrome = chrome.unwrap_or_else(|| {
+        let chrome = chrome.map(|Extension(chrome)| chrome).unwrap_or_else(|| {
             oteryn_ui::Registry::default().chrome(
                 lang,
                 &format!("/{lang}/start"),
@@ -406,9 +419,9 @@ async fn show_page(
             String::new()
         },
         preview_notice: String::new(),
-        help_links: help_links && (state.actions.tickets || state.actions.password_reset),
+        help_links: help_links && (actions.tickets || actions.password_reset),
         password_reset_enabled: state.actions.password_reset,
-        tickets_enabled: state.actions.tickets,
+        tickets_enabled: actions.tickets,
         tickets_label: text(lang, "help-tickets"),
         password_label: text(lang, "help-password"),
         faq_label: if slug.starts_with(FAQ_PREFIX) {

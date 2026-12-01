@@ -1944,35 +1944,124 @@ async fn unpublished_support_lists_only_mounted_actions() -> Result<(), Box<dyn 
     let (root, pool, schema) = pages_database().await?.ok_or("PostgreSQL required")?;
     sqlx::query("UPDATE editorial_pages SET published_at=NULL WHERE page_id IN (SELECT id FROM pages WHERE slug IN ('support','report-a-bug'))")
         .execute(&pool).await?;
-    for lang in ["en", "pl"] {
+    for login in [false, true] {
         for (tickets, password_reset) in
             [(true, true), (true, false), (false, true), (false, false)]
         {
             let app = router_with_actions(
                 pool.clone(),
                 PublicActions {
+                    login,
                     tickets,
                     password_reset,
                     ..PublicActions::default()
                 },
             );
-            for path in ["help", "support", "support/report-a-bug"] {
-                let response = app
-                    .clone()
-                    .oneshot(Request::get(format!("/{lang}/{path}")).body(Body::empty())?)
-                    .await?;
-                assert_eq!(response.status(), StatusCode::OK);
-                let html =
-                    String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
-                assert_eq!(
-                    html.contains(&format!("href=\"/{lang}/support/tickets/create\"")),
-                    tickets
-                );
-                assert_eq!(
-                    html.contains(&format!("href=\"/{lang}/forgot-password\"")),
-                    password_reset
-                );
+            for lang in ["en", "pl"] {
+                for path in ["help", "support", "support/report-a-bug"] {
+                    let response = app
+                        .clone()
+                        .oneshot(Request::get(format!("/{lang}/{path}")).body(Body::empty())?)
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let html =
+                        String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+                    assert_eq!(
+                        html.contains(&format!("href=\"/{lang}/support/tickets/create\"")),
+                        tickets && login
+                    );
+                    assert_eq!(
+                        html.contains(&format!("href=\"/{lang}/forgot-password\"")),
+                        password_reset
+                    );
+                    assert_eq!(
+                        html.contains(&text(lang, "help-tickets-sign-in-unavailable")),
+                        tickets && !login
+                    );
+                }
             }
+        }
+    }
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn support_ticket_actions_require_a_session_when_password_login_is_off()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = pages_database().await?.ok_or("PostgreSQL required")?;
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES ('support-reader@example.invalid','test-hash','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                idle_expires_at,absolute_expires_at,authorization_generation)
+         SELECT sha256(convert_to($1,'UTF8')),id,$1,'test',now()+interval '1 hour',
+                now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2",
+    )
+    .bind(&token)
+    .bind(account)
+    .execute(&pool)
+    .await?;
+    let cookie = format!("{}={token}", oteryn_web::session::COOKIE_NAME);
+    let app = router_with_actions(
+        pool.clone(),
+        PublicActions {
+            tickets: true,
+            password_reset: true,
+            ..PublicActions::default()
+        },
+    )
+    .layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    let check = async |lang: &str, path: &str, ticket_path: &str| {
+        for signed_in in [false, true] {
+            let mut request = Request::get(format!("/{lang}/{path}"));
+            if signed_in {
+                request = request.header(header::COOKIE, &cookie);
+            }
+            let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            assert_eq!(
+                html.contains(&format!("href=\"/{lang}/{ticket_path}\"")),
+                signed_in,
+                "{lang}/{path}"
+            );
+            assert_eq!(
+                html.contains(&text(lang, "help-tickets-sign-in-unavailable")),
+                !signed_in,
+                "{lang}/{path}"
+            );
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    for lang in ["en", "pl"] {
+        for path in ["help", "support", "support/report-a-bug"] {
+            check(lang, path, "support/tickets/create").await?;
+        }
+        check(lang, "faq/ticket-replies", "support/tickets").await?;
+    }
+    sqlx::query(
+        "UPDATE editorial_pages SET published_at=NULL
+         WHERE page_id IN (SELECT id FROM pages WHERE slug IN ('support','report-a-bug'))",
+    )
+    .execute(&pool)
+    .await?;
+    for lang in ["en", "pl"] {
+        for path in ["help", "support", "support/report-a-bug"] {
+            check(lang, path, "support/tickets/create").await?;
         }
     }
     drop_pages_schema(root, pool, &schema).await?;

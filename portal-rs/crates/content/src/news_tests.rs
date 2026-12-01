@@ -677,6 +677,119 @@ async fn postgres_news_lifecycle() {
             .unwrap(),
         "First editor"
     );
+
+    let image_a = Uuid::now_v7();
+    let image_b = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO media(id,alt_text,mime_type,width,height,content,sha256)
+         SELECT id,'Cover image','image/png',1,1,'test'::bytea,sha256('test'::bytea)
+         FROM unnest($1::uuid[]) AS id",
+    )
+    .bind([image_a, image_b].as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let media_permission = async |grant| {
+        let sql = if grant {
+            "INSERT INTO role_permissions(role_id,permission) VALUES ($1,'media.manage')"
+        } else {
+            "DELETE FROM role_permissions WHERE role_id=$1 AND permission='media.manage'"
+        };
+        sqlx::query(sql).bind(role).execute(&pool).await.unwrap();
+    };
+    media_permission(true).await;
+    let empty_source: i64 = sqlx::query_scalar(
+        "SELECT id FROM editorial_revisions WHERE kind='news' AND object_key=$1 ORDER BY id LIMIT 1",
+    )
+    .bind(browser_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for (image, title) in [(image_a, "Earlier cover"), (image_b, "Newer cover")] {
+        let input = Input {
+            slug: "browser-news".into(),
+            title: title.into(),
+            body: title.into(),
+            media_id: Some(image.to_string()),
+            ..Input::default()
+        };
+        save_current(&pool, &auth, context, Some(browser_id), input)
+            .await
+            .unwrap();
+    }
+    let image_source: i64 = sqlx::query_scalar(
+        "SELECT id FROM editorial_revisions
+         WHERE kind='news' AND object_key=$1 AND snapshot->>'media_id'=$2",
+    )
+    .bind(browser_id.to_string())
+    .bind(image_a.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let restore = async |source| {
+        let version = browser_news_revision(guarded(), &cookie, &edit_path).await;
+        let version = version.replace('+', "%2B").replace(' ', "%20");
+        guarded()
+            .oneshot(
+                Request::post(format!("{update_path}/revisions/{source}/restore"))
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", &cookie)
+                    .header("accept-language", "en")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={token}&expected_revision={version}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    let article_state = async || {
+        sqlx::query_as::<_, (String, Option<Uuid>, bool, i64, i64)>(
+            "SELECT title,media_id,published_at IS NULL,
+                (SELECT count(*) FROM editorial_revisions WHERE kind='news' AND object_key=$1::uuid::text),
+                (SELECT count(*) FROM audit_log WHERE action='cms.news_restored' AND target=$1::uuid::text)
+             FROM news WHERE id=$1",
+        )
+        .bind(browser_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let (_, _, _, revisions_before, audits_before) = article_state().await;
+    assert_eq!(restore(image_source).await.status(), StatusCode::FOUND);
+    let restored = article_state().await;
+    assert_eq!(
+        restored,
+        (
+            "Earlier cover".into(),
+            Some(image_a),
+            true,
+            revisions_before + 1,
+            audits_before + 1
+        )
+    );
+    media_permission(false).await;
+    assert_eq!(restore(empty_source).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(article_state().await, restored);
+    media_permission(true).await;
+    assert_eq!(restore(empty_source).await.status(), StatusCode::FOUND);
+    let cleared = article_state().await;
+    assert_eq!(cleared.1, None);
+    sqlx::query("DELETE FROM media WHERE id=$1")
+        .bind(image_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = restore(image_source).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let html = to_bytes(refused.into_body(), 100_000).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&html).contains("This revision’s image is no longer available.")
+    );
+    assert_eq!(article_state().await, cleared);
+
     let current = browser_news_revision(guarded(), &cookie, &edit_path).await;
     assert_eq!(
         browser_news_submit(

@@ -876,9 +876,10 @@ async fn restore(
     Extension(context): Extension<CheckContext>,
     Extension(auth): Extension<MutationAuthorization>,
     Path((id, source)): Path<(Uuid, i64)>,
+    (headers, chrome): (HeaderMap, Option<Extension<oteryn_ui::Chrome>>),
     Form(form): Form<revisions::Restore<String>>,
 ) -> Result<Response, StatusCode> {
-    save_change(
+    match save_change(
         &pool,
         &auth,
         context,
@@ -886,6 +887,18 @@ async fn restore(
         Edit::Restore { source, form },
     )
     .await
+    {
+        Err(StatusCode::GONE) => {
+            let lang = editorial::staff_language(chrome.as_deref(), &headers);
+            Ok(editorial::form_error(
+                lang,
+                StatusCode::CONFLICT,
+                "news-restore-media-unavailable",
+                &format!("/admin/news/{id}/edit?lang={lang}"),
+            ))
+        }
+        result => result,
+    }
 }
 
 async fn create(
@@ -975,22 +988,57 @@ async fn save_change(
     id: Option<Uuid>,
     change: Edit<Input, String>,
 ) -> Result<Response, StatusCode> {
-    let media_id = match &change {
+    let submitted_media = match &change {
         Edit::Save(input) => input.media_id.as_deref(),
         Edit::Restore { .. } => None,
     }
-    .filter(|field| !field.is_empty())
-    .map(str::parse::<Uuid>)
+    .map(|field| {
+        if field.is_empty() {
+            Ok(None)
+        } else {
+            field.parse::<Uuid>().map(Some)
+        }
+    })
     .transpose()
     .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     let mut tx = pool.begin().await.map_err(unavailable)?;
+    // Revisions are immutable. Resolve the attachment before locking the news
+    // row so restore follows the same media-before-news order as media deletion.
+    let snapshot = if let (Edit::Restore { source, .. }, Some(id)) = (&change, id) {
+        oteryn_admin::rbac::mutation_budget(&mut tx)
+            .await
+            .map_err(unavailable)?;
+        Some(Target::News(id).snapshot(&mut tx, *source).await)
+    } else {
+        None
+    };
+    let restored_media = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.as_ref().ok())
+        .map(|snapshot| {
+            let field = &snapshot["media_id"];
+            if field.is_null() {
+                // Baselines captured before the media column also had no attachment.
+                Ok(None)
+            } else {
+                field
+                    .as_str()
+                    .and_then(|id| id.parse::<Uuid>().ok())
+                    .map(Some)
+                    .ok_or(StatusCode::UNPROCESSABLE_ENTITY)
+            }
+        })
+        .transpose();
+    let locked_media = submitted_media
+        .or(restored_media.as_ref().ok().copied().flatten())
+        .flatten();
     oteryn_admin::rbac::authorize_mutation_with_resources(
         &mut tx,
         &[context.account],
         move |connection| {
             Box::pin(async move {
                 sqlx::query("SELECT id FROM media WHERE id=$1 FOR KEY SHARE")
-                    .bind(media_id)
+                    .bind(locked_media)
                     .execute(&mut *connection)
                     .await?;
                 sqlx::query("SELECT id FROM news WHERE id=$1 FOR UPDATE")
@@ -1041,9 +1089,8 @@ async fn save_change(
             }
             let id = id.ok_or(StatusCode::BAD_REQUEST)?;
             verify_revision(&mut tx, id, &form.expected_revision).await?;
-            let snapshot = Target::News(id)
-                .snapshot(&mut tx, source)
-                .await
+            let snapshot = snapshot
+                .ok_or(StatusCode::BAD_REQUEST)?
                 .map_err(revisions::Error::status)?;
             let value = |field| revisions::value(&snapshot, field);
             (
@@ -1088,8 +1135,11 @@ async fn save_change(
     if !input.valid() {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
+    let media = submitted_media.or(restored_media?);
     let mut permissions = vec![Permission::Access, Permission::ManageNews];
-    if input.media_id.is_some() && before["media_id"] != json!(media_id) {
+    if let Some(media_id) = media
+        && before["media_id"] != json!(media_id)
+    {
         auth.check(&mut tx, context, Permission::ManageMedia)
             .await
             .map_err(crate::media::authorization_status)?;
@@ -1177,13 +1227,24 @@ async fn save_change(
         .await
         .map_err(storage)?
     };
-    let media_id: Option<Uuid> = if input.media_id.is_some() {
+    let media_id: Option<Uuid> = if let Some(media_id) = media {
         sqlx::query_scalar("UPDATE news SET media_id=$2 WHERE id=$1 RETURNING media_id")
             .bind(id)
             .bind(media_id)
             .fetch_one(&mut *tx)
             .await
-            .map_err(storage)?
+            .map_err(|error| {
+                if restored_from.is_some()
+                    && error.as_database_error().is_some_and(|db| {
+                        db.is_foreign_key_violation()
+                            && db.constraint() == Some("news_media_id_fkey")
+                    })
+                {
+                    StatusCode::GONE
+                } else {
+                    storage(error)
+                }
+            })?
     } else {
         sqlx::query_scalar("SELECT media_id FROM news WHERE id=$1")
             .bind(id)
