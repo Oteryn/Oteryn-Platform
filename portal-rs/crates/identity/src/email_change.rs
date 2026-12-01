@@ -205,6 +205,16 @@ struct Change {
     apply_after: OffsetDateTime,
     expires_at: OffsetDateTime,
     revert_until: OffsetDateTime,
+    // Rollback can run against schemas from before either column was added.
+    #[sqlx(default)]
+    initiated_by_staff: bool,
+    #[sqlx(default)]
+    owner_approved_at: Option<OffsetDateTime>,
+}
+impl Change {
+    fn awaiting_owner_approval(&self) -> bool {
+        self.initiated_by_staff && self.owner_approved_at.is_none()
+    }
 }
 pub(crate) fn valid_origin(origin: &str) -> bool {
     origin.starts_with("https://")
@@ -457,7 +467,8 @@ impl Service {
                 Outcome::Reverted
             }
         } else {
-            if change.confirmed_at.is_some()
+            if change.awaiting_owner_approval()
+                || change.confirmed_at.is_some()
                 || change.applied_at.is_some()
                 || change.expires_at <= now
                 || current != change.old_email
@@ -579,12 +590,27 @@ impl Service {
         Ok(true)
     }
 
-    /// Worker applies only confirmed requests, with authoritative revocation available.
+    /// Worker applies confirmed requests with authoritative revocation and any required owner approval.
     pub async fn apply_due(&self) -> Result<usize, sqlx::Error> {
         if !self.ready() {
             return Ok(0);
         }
-        let ids: Vec<(Uuid,Uuid,String)> = sqlx::query_as("SELECT c.id,c.account_id,c.new_email FROM account_email_changes c JOIN accounts a ON a.id=c.account_id WHERE a.status='active' AND a.email_verified_at IS NOT NULL AND a.email_change_blocked_until<=clock_timestamp() AND a.email=c.old_email AND kind='primary' AND confirmed_at IS NOT NULL AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL AND apply_after<=clock_timestamp() AND expires_at>clock_timestamp() ORDER BY next_attempt_at,apply_after,c.id LIMIT 100").fetch_all(&self.pool).await?;
+        // Exclude unapproved staff changes before the batch limit. Row JSON
+        // supports both older schemas and a missing (or null) approval stamp.
+        let ids: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            r#"SELECT c.id,c.account_id,c.new_email
+               FROM account_email_changes c JOIN accounts a ON a.id=c.account_id
+               WHERE a.status='active' AND a.email_verified_at IS NOT NULL
+                 AND a.email_change_blocked_until<=clock_timestamp() AND a.email=c.old_email
+                 AND c.kind='primary' AND c.confirmed_at IS NOT NULL AND c.applied_at IS NULL
+                 AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+                 AND c.apply_after<=clock_timestamp() AND c.expires_at>clock_timestamp()
+                 AND NOT (to_jsonb(c) @> '{"initiated_by_staff":true}'
+                          AND to_jsonb(c)->>'owner_approved_at' IS NULL)
+               ORDER BY c.next_attempt_at,c.apply_after,c.id LIMIT 100"#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
         let mut count = 0;
         for (id, account, address) in ids {
             let mut tx = self.pool.begin().await?;
@@ -606,6 +632,7 @@ impl Service {
                 .fetch_one(&mut *tx)
                 .await?;
             if current.as_deref() != Some(&c.old_email)
+                || c.awaiting_owner_approval()
                 || c.confirmed_at.is_none()
                 || c.applied_at.is_some()
                 || c.cancelled_at.is_some()

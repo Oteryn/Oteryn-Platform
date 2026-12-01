@@ -140,6 +140,185 @@ async fn delayed_change_requires_confirmation_and_worker() -> TestResult {
     db.close().await?;
     Ok(())
 }
+
+struct UnexpectedRevocation;
+
+impl Security for UnexpectedRevocation {
+    fn proof<'a>(
+        &'a self,
+        db: &'a mut PgConnection,
+        account: AccountId,
+        recovery: bool,
+        proof: &'a str,
+    ) -> FutureResult<'a, bool> {
+        DenySecurity.proof(db, account, recovery, proof)
+    }
+
+    fn revoke<'a>(&'a self, _: &'a mut PgConnection, _: AccountId) -> FutureResult<'a, bool> {
+        Box::pin(async {
+            Err(sqlx::Error::Protocol(
+                "revocation must not be attempted".into(),
+            ))
+        })
+    }
+}
+
+async fn retain_staff_change(pool: &PgPool, confirmed: bool) -> TestResult {
+    sqlx::raw_sql(
+        "ALTER TABLE account_email_changes
+         ADD COLUMN initiated_by_staff boolean NOT NULL DEFAULT false;
+         UPDATE account_email_change_mail SET delivered_at=now(), body='';",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE account_email_changes SET initiated_by_staff=true,
+             apply_after=now()-interval '1 minute',
+             confirmed_at=CASE WHEN $1 THEN now()-interval '2 minutes' END",
+    )
+    .bind(confirmed)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn add_owner_approval_column(pool: &PgPool) -> TestResult {
+    sqlx::query(
+        "ALTER TABLE account_email_changes ADD COLUMN owner_approved_at timestamptz
+         CHECK (owner_approved_at IS NULL OR initiated_by_staff)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn approve_retained_staff_change(pool: &PgPool) -> TestResult {
+    sqlx::query("UPDATE account_email_changes SET owner_approved_at=now()")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn fresh_pool(pool: &PgPool) -> Result<PgPool, sqlx::Error> {
+    pool.options()
+        .clone()
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+}
+
+async fn rollback_change_state(
+    pool: &PgPool,
+    account: AccountId,
+) -> Result<(String, bool, bool, i64), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.email,c.confirmed_at IS NOT NULL,c.applied_at IS NOT NULL,
+                a.native_security_generation
+         FROM accounts a JOIN account_email_changes c ON c.account_id=a.id WHERE a.id=$1",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await
+}
+
+#[tokio::test]
+async fn rollback_confirmation_requires_staff_owner_approval() -> TestResult {
+    let (db, mut service, account) = setup().await?.ok_or("PostgreSQL is required")?;
+    sqlx::query("UPDATE accounts SET locale='pl' WHERE id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        service.request(account, input(false, false)).await?,
+        Outcome::Requested
+    );
+    let (confirm, _) = tokens(&db.pool).await?;
+    retain_staff_change(&db.pool, false).await?;
+    let initial = rollback_change_state(&db.pool, account).await?;
+    let mut pending = Service {
+        security: Arc::new(UnexpectedRevocation),
+        ..service.clone()
+    };
+    assert_eq!(pending.confirm(&confirm).await?, Outcome::Refused);
+    assert_eq!(rollback_change_state(&db.pool, account).await?, initial);
+    add_owner_approval_column(&db.pool).await?;
+    // A rollback process connects afresh to the retained schema, without cached row types.
+    service.pool = fresh_pool(&db.pool).await?;
+    pending.pool = service.pool.clone();
+    assert_eq!(pending.confirm(&confirm).await?, Outcome::Refused);
+    assert_eq!(rollback_change_state(&db.pool, account).await?, initial);
+
+    approve_retained_staff_change(&db.pool).await?;
+    let disabled = Service {
+        enabled: false,
+        ..service.clone()
+    };
+    assert_eq!(disabled.confirm(&confirm).await?, Outcome::Refused);
+    assert_eq!(service.confirm("malformed").await?, Outcome::Refused);
+    assert_eq!(rollback_change_state(&db.pool, account).await?, initial);
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Changed);
+    let applied = ("new@example.invalid".into(), true, true, initial.3 + 1);
+    assert_eq!(rollback_change_state(&db.pool, account).await?, applied);
+    assert_eq!(service.confirm(&confirm).await?, Outcome::Refused);
+    assert_eq!(rollback_change_state(&db.pool, account).await?, applied);
+    service.pool.close().await;
+    db.close().await
+}
+
+#[tokio::test]
+async fn rollback_worker_requires_staff_owner_approval() -> TestResult {
+    let (db, service, account) = setup().await?.ok_or("PostgreSQL is required")?;
+    assert_eq!(
+        service.request(account, input(false, false)).await?,
+        Outcome::Requested
+    );
+    retain_staff_change(&db.pool, true).await?;
+    let initial = rollback_change_state(&db.pool, account).await?;
+    let worker = Worker {
+        service: Service {
+            security: Arc::new(UnexpectedRevocation),
+            ..service.clone()
+        },
+        sender: Arc::new(oteryn_notify::CaptureSender::default()),
+    };
+    worker.tick().await.map_err(std::io::Error::other)?;
+    assert_eq!(rollback_change_state(&db.pool, account).await?, initial);
+    add_owner_approval_column(&db.pool).await?;
+    worker.tick().await.map_err(std::io::Error::other)?;
+    assert_eq!(rollback_change_state(&db.pool, account).await?, initial);
+    drop(worker);
+
+    approve_retained_staff_change(&db.pool).await?;
+    let mut worker = Worker {
+        service: Service {
+            enabled: false,
+            ..service.clone()
+        },
+        sender: Arc::new(oteryn_notify::CaptureSender::default()),
+    };
+    assert!(worker.tick().await.is_err());
+    assert_eq!(rollback_change_state(&db.pool, account).await?, initial);
+    worker.service.enabled = true;
+    worker.service.security = Arc::new(DenySecurity);
+    worker.tick().await.map_err(std::io::Error::other)?;
+    assert_eq!(rollback_change_state(&db.pool, account).await?, initial);
+    drop(worker);
+
+    let restarted = Worker {
+        service: Service {
+            pool: fresh_pool(&db.pool).await?,
+            ..service
+        },
+        sender: Arc::new(oteryn_notify::CaptureSender::default()),
+    };
+    restarted.tick().await.map_err(std::io::Error::other)?;
+    let applied = ("new@example.invalid".into(), true, true, initial.3 + 1);
+    assert_eq!(rollback_change_state(&db.pool, account).await?, applied);
+    restarted.tick().await.map_err(std::io::Error::other)?;
+    assert_eq!(rollback_change_state(&db.pool, account).await?, applied);
+    restarted.service.pool.close().await;
+    db.close().await
+}
+
 #[tokio::test]
 async fn old_address_cancels_and_expired_tokens_deny() -> TestResult {
     let Some((db, s, id)) = setup().await? else {
