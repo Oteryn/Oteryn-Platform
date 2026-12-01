@@ -23,6 +23,15 @@ fn input_boundaries() {
     assert!(!text("en", "unavailable").is_empty());
 }
 async fn pages_database() -> Result<Option<(PgPool, PgPool, String)>, Box<dyn std::error::Error>> {
+    let Some((root, pool, schema)) = unmigrated_pages_database().await? else {
+        return Ok(None);
+    };
+    oteryn_db::migrate(&pool).await?;
+    Ok(Some((root, pool, schema)))
+}
+
+async fn unmigrated_pages_database()
+-> Result<Option<(PgPool, PgPool, String)>, Box<dyn std::error::Error>> {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         eprintln!("skipping PostgreSQL pages test: PORTAL_TEST_DATABASE_URL unset");
         return Ok(None);
@@ -43,7 +52,6 @@ async fn pages_database() -> Result<Option<(PgPool, PgPool, String)>, Box<dyn st
         })
         .connect(&url)
         .await?;
-    oteryn_db::migrate(&pool).await?;
     Ok(Some((root, pool, schema)))
 }
 async fn drop_pages_schema(root: PgPool, pool: PgPool, schema: &str) -> Result<(), sqlx::Error> {
