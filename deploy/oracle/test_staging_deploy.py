@@ -476,6 +476,26 @@ class StagingDeploy(unittest.TestCase):
                 with self.assertRaises(staging.Refusal):
                     staging.configure(self.root, SHA)
 
+    def test_staff_email_guard_uses_the_deployed_worker_origin(self):
+        staging = self.staging
+        (self.root / 'staging.compose.yml').write_bytes((HERE / 'staging.compose.yml').read_bytes())
+        guard = 'OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN'
+        origin = 'OTERYN_PUBLIC_ORIGIN'
+        for public in (staging.ORIGIN, 'https://staging.example.com'):
+            with self.subTest(public=public):
+                if public != staging.ORIGIN:
+                    (self.root / 'public-origin').write_text(public + '\n')
+                    (self.root / 'admin-origin').write_text('https://staging-admin.example.com\n')
+                staging.configure(self.root, SHA)
+                services = json.loads(staging.compose(
+                    self.root, 'config', '--format', 'json', output=True))['services']
+                worker = services['worker']['environment'][origin]
+                self.assertEqual(worker, staging.ORIGIN)
+                self.assertEqual(services['portal']['environment'][origin], worker)
+                self.assertEqual(services['portal-public']['environment'][origin], public)
+                for name in ('portal', 'portal-public'):
+                    self.assertEqual(services[name]['environment'].get(guard), worker)
+
     def test_stack_replaces_only_exact_volumes_and_migrates_seeds_serves(self):
         staging = self.staging
         directory = self.root / 'run'

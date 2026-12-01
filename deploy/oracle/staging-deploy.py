@@ -487,6 +487,9 @@ def configure(directory, sha):
         'OTERYN_NOTIFY_UNSUBSCRIBE_URL': f'{ORIGIN}/en/unsubscribe', 'SSL_CERT_FILE': '/trust/ca.pem',
         'OTERYN_DATABASE_URL': f'postgres://portal:{db_password}@postgres:5432/{PORTAL_DB}',
     })
+    # The worker reads portal.env. Both serve processes need its link origin
+    # to gate staff email edits, including portal-public with its override.
+    portal['OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN'] = portal['OTERYN_PUBLIC_ORIGIN']
     env_file(directory, 'portal.env', portal)
     origin = public_origin()
     host = origin.split('://', 1)[1]

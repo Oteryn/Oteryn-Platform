@@ -24,9 +24,18 @@ impl Settings {
     ) -> Self {
         let security_edits =
             lookup("OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED").as_deref() == Some("true");
+        // Split-host deployments supply the actual worker's link origin. The
+        // worker compares it verbatim with the origin stored in the notice.
+        let email_origin = security_edits
+            .then(delivery_origin)
+            .flatten()
+            .filter(|origin| {
+                lookup("OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN")
+                    .is_none_or(|worker_origin| worker_origin == *origin)
+            });
         Self {
             status: security_edits,
-            email_origin: security_edits.then(delivery_origin).flatten(),
+            email_origin,
         }
     }
 }
@@ -323,6 +332,33 @@ async fn queue_email_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staff_email_requires_exact_worker_origin_when_configured() {
+        let origin = "https://portal.example.test";
+        for (worker_origin, available) in [
+            (None, true),
+            (Some(origin), true),
+            (Some("https://localhost:18443"), false),
+            (Some("https://portal.example.test:18443"), false),
+            (Some("http://portal.example.test"), false),
+            (Some(""), false),
+        ] {
+            let settings = Settings::configured(
+                &|key| match key {
+                    "OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED" => Some("true".into()),
+                    "OTERYN_ADMIN_ACCOUNT_EMAIL_WORKER_ORIGIN" => worker_origin.map(str::to_owned),
+                    _ => None,
+                },
+                || Some(origin.into()),
+            );
+            assert_eq!(
+                settings.email_origin.as_deref(),
+                available.then_some(origin)
+            );
+            assert!(settings.status);
+        }
+    }
 
     #[test]
     fn account_edit_validation_is_typed_and_fails_closed() {
