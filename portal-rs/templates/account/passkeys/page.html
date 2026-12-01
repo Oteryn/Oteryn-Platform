@@ -2,7 +2,7 @@
 {% block title %}{{ self.text("passkeys-title") }}{% endblock %}
 {% block content %}
 <h1>{{ self.text("passkeys-title") }}</h1>
-<div id="passkeys" data-base="/{{ lang }}/account/passkeys" data-csrf="{{ csrf }}">
+<div id="passkeys" data-base="/{{ lang }}/account/passkeys" data-csrf="{{ csrf }}" data-report-query="{{ report_query }}">
 <p id="passkey-status" role="status" aria-live="polite" data-error="{{ self.text("passkeys-error") }}" data-success="{{ self.text("passkeys-success") }}">{{ self.text("passkeys-help") }}</p>
 {% if account %}
 <p>{{ self.text("passkeys-revoke") }}</p>

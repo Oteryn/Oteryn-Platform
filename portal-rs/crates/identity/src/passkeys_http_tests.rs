@@ -314,7 +314,11 @@ async fn postgres_passkey_navigation_matches_route_eligibility() {
     db.close().await.unwrap();
 }
 
-async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Value) {
+async fn finish_browser_login(
+    db: &database::Database,
+    report_week: Option<i64>,
+) -> (Uuid, serde_json::Value) {
+    use crate::login_http::tests::{assert_report, attribute, body, cookie, location};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -347,6 +351,45 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
     .await
     .unwrap();
     let app = app(db, None).await;
+    let mut finish_path = "authenticate/finish".to_owned();
+    let mut target = None;
+    let app = if let Some(week) = report_week {
+        let app = crate::login_http::tests::with_report_routes(
+            app.merge(crate::login_http::configured_router(db.pool.clone())),
+            &db.pool,
+            account,
+            true,
+        );
+        let report = format!("/en/account/journal/reports?week={week}");
+        let guest = format!("{}={COOKIE}", session::COOKIE_NAME);
+        let get = |uri: &str| {
+            Request::get(uri)
+                .header(header::COOKIE, &guest)
+                .header(header::HOST, "example.test")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let sign_in = location(&app.clone().oneshot(get(&report)).await.unwrap()).unwrap();
+        let suffix = sign_in.strip_prefix("/en/login").unwrap();
+        let login = body(app.clone().oneshot(get(&sign_in)).await.unwrap())
+            .await
+            .unwrap();
+        let link = attribute(&login, "<a class=\"op-button\" href=\"/en/account/passkeys").unwrap();
+        assert_eq!(link, suffix);
+        let passkeys = app
+            .clone()
+            .oneshot(get(&format!("/en/account/passkeys{link}")))
+            .await
+            .unwrap();
+        let html = body(passkeys).await.unwrap();
+        assert!(!suffix.is_empty());
+        assert_eq!(attribute(&html, "data-report-query=\"").unwrap(), suffix);
+        finish_path.push_str(suffix);
+        target = Some((report, week));
+        app
+    } else {
+        app
+    };
     sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('oauth_return',$1::text,'mfa_pending','previous challenge','mfa_grant','previous grant')")
         .bind(RETURN_TARGET).execute(&db.pool).await.unwrap();
     let start = app
@@ -369,16 +412,31 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
         "response":{"userHandle":b64.encode(id),"authenticatorData":b64.encode(data),
         "clientDataJSON":b64.encode(client),"signature":b64.encode(signing.sign(&signed).unwrap())}
     }});
+    if target.is_some() {
+        let refused = app
+            .clone()
+            .oneshot(request(&finish_path, &finish.to_string(), "", true))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    }
     let response = app
-        .oneshot(request(
-            "authenticate/finish",
-            &finish.to_string(),
-            CSRF,
-            true,
-        ))
+        .clone()
+        .oneshot(request(&finish_path, &finish.to_string(), CSRF, true))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    if let Some((report, week)) = target {
+        let authenticated = cookie(&response).unwrap();
+        assert_report(&app, &report, &authenticated, week)
+            .await
+            .unwrap();
+        let replay = app
+            .oneshot(request(&finish_path, &finish.to_string(), CSRF, true))
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    }
     (
         account,
         serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap(),
@@ -393,7 +451,7 @@ async fn passkey_login_discards_pending_mfa_and_grant() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, _) = finish_browser_login(&db).await;
+    let (account, _) = finish_browser_login(&db, None).await;
     let data: serde_json::Value =
         sqlx::query_scalar("SELECT data FROM web_sessions WHERE account_id=$1")
             .bind(account)
@@ -415,7 +473,7 @@ async fn passkey_login_consumes_oauth_return() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, result) = finish_browser_login(&db).await;
+    let (account, result) = finish_browser_login(&db, None).await;
     assert_eq!(result["location"], RETURN_TARGET);
     let stored: Option<String> =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
@@ -424,6 +482,37 @@ async fn passkey_login_consumes_oauth_return() {
             .await
             .unwrap();
     assert_eq!(stored, None);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_passkey_login_returns_to_selected_report() {
+    const CHILD: &str = "OTERYN_REPORT_PASSKEY_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let outcome = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "postgres_passkey_login_returns_to_selected_report",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_PASSKEYS", "true")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://example.test")
+            .status()
+            .unwrap();
+        assert!(outcome.success());
+        return;
+    }
+    let db = database::Database::open()
+        .await
+        .unwrap()
+        .expect("PostgreSQL required");
+    let week = crate::login_http::tests::earlier_report_week();
+    let (_, result) = finish_browser_login(&db, Some(week)).await;
+    assert_eq!(
+        result["location"],
+        format!("/en/account/journal/reports?week={week}")
+    );
     db.close().await.unwrap();
 }
 

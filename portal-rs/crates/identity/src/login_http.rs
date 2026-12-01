@@ -16,7 +16,7 @@ use oteryn_identity::{
 };
 use oteryn_web::{
     CspNonce, Language,
-    chrome::TurnstileCsp,
+    chrome::{ReportReturn, TurnstileCsp},
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
 };
@@ -82,6 +82,7 @@ struct LoginPage {
     passkeys_enabled: bool,
     recovery_notice: String,
     turnstile: Widget,
+    report_query: String,
 }
 impl LoginPage {
     fn title(&self) -> String {
@@ -127,6 +128,7 @@ async fn page(
     passkeys_enabled: bool,
     staff: bool,
     turnstile: Widget,
+    report: Option<&ReportReturn>,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
         lang: language.code(),
@@ -144,6 +146,7 @@ async fn page(
             String::new()
         },
         turnstile,
+        report_query: report_query(report),
     };
     let mut response = oteryn_web::render(&page);
     TurnstileCsp::mark(&mut response, &page.turnstile);
@@ -180,7 +183,7 @@ async fn show(
     headers: HeaderMap,
     Extension(nonce): Extension<CspNonce>,
     verifier: Option<Extension<Verifier>>,
-    staff: Option<Extension<StaffHost>>,
+    (staff, report): LoginDestination,
 ) -> Result<Response, StatusCode> {
     if let Some(staff) = &staff {
         staff.remember_return(&session).await?;
@@ -189,7 +192,7 @@ async fn show(
         if staff.is_some() {
             return staff_host::return_after_login(&session).await;
         }
-        return Ok(redirect(&format!("/{}/", language.code())));
+        return Ok(public_redirect(language, report.as_deref()));
     }
     let failed = session
         .get(LOGIN_FAILED)
@@ -209,6 +212,7 @@ async fn show(
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
         staff.is_some(),
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
+        report.as_deref(),
     )
     .await
 }
@@ -216,6 +220,10 @@ pub(crate) type TurnstileForm = (
     Extension<CspNonce>,
     Option<Extension<Verifier>>,
     Option<Extension<Rejection>>,
+);
+pub(crate) type LoginDestination = (
+    Option<Extension<StaffHost>>,
+    Option<Extension<ReportReturn>>,
 );
 
 #[derive(Clone, Copy)]
@@ -235,7 +243,7 @@ async fn submit(
         TurnstileForm,
         Option<Extension<TurnstileAdmission>>,
     ),
-    staff: Option<Extension<StaffHost>>,
+    (staff, report): LoginDestination,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if rejection.is_some() {
@@ -246,6 +254,7 @@ async fn submit(
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
             staff.is_some(),
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
+            report.as_deref(),
         )
         .await;
     }
@@ -264,7 +273,7 @@ async fn submit(
     }
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
-        return refuse(language, &session).await;
+        return refuse(language, &session, report.as_deref()).await;
     };
     keys.email = Some(oteryn_identity::accounts::normalize_email(&input.email));
     if let Err(e) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
@@ -276,7 +285,7 @@ async fn submit(
         if staff.is_some() {
             return staff_host::return_after_login(&session).await;
         }
-        return Ok(redirect(&format!("/{}/", language.code())));
+        return Ok(public_redirect(language, report.as_deref()));
     }
     let email = input.email.clone();
     let account = login::authenticate_authorized(&pool, input).await;
@@ -288,10 +297,18 @@ async fn submit(
     .await?;
     let account = account.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if let Some(proof) = account {
-        establish(&pool, language, &session, proof, staff.is_some()).await
+        establish(
+            &pool,
+            language,
+            &session,
+            proof,
+            staff.is_some(),
+            report.as_deref(),
+        )
+        .await
     } else {
         record_failure(&pool).await;
-        refuse(language, &session).await
+        refuse(language, &session, report.as_deref()).await
     }
 }
 
@@ -414,6 +431,7 @@ async fn establish(
     session: &BrowserSession,
     proof: login::Authorization,
     staff: bool,
+    report: Option<&ReportReturn>,
 ) -> Result<Response, StatusCode> {
     let id = proof.account;
     session
@@ -434,18 +452,13 @@ async fn establish(
         if valid.is_err() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        return refuse(language, session).await;
+        return refuse(language, session, report).await;
     }
     crate::sessions_http::complete_login(pool, session, id).await?;
     if staff {
         return staff_host::return_after_login(session).await;
     }
-    let target = take_return(session)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(redirect(
-        &target.unwrap_or_else(|| format!("/{}/", language.code())),
-    ))
+    public_login_response(language, session, report).await
 }
 async fn logout(
     Extension(language): Extension<Language>,
@@ -466,7 +479,7 @@ async fn logout(
 
 #[cfg(test)]
 #[path = "login_http_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 const LOGIN_FAILED: SessionKey<bool> = SessionKey::new("login_failed");
 const RETURN: SessionKey<Option<String>> = SessionKey::new(login::RETURN_KEY);
@@ -506,10 +519,43 @@ fn redirect(path: &str) -> Response {
     *response.status_mut() = StatusCode::FOUND;
     response
 }
-async fn refuse(language: Language, session: &BrowserSession) -> Result<Response, StatusCode> {
+pub(crate) fn report_query(report: Option<&ReportReturn>) -> String {
+    report.map(ReportReturn::query).unwrap_or_default()
+}
+
+pub(crate) fn public_redirect(language: Language, report: Option<&ReportReturn>) -> Response {
+    match report {
+        Some(report) => redirect(report.path()),
+        None => redirect(&format!("/{}/", language.code())),
+    }
+}
+
+pub(crate) async fn public_login_response(
+    language: Language,
+    session: &BrowserSession,
+    report: Option<&ReportReturn>,
+) -> Result<Response, StatusCode> {
+    let stored = take_return(session)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(match report.map(ReportReturn::path).or(stored.as_deref()) {
+        Some(target) => redirect(target),
+        None => public_redirect(language, None),
+    })
+}
+
+async fn refuse(
+    language: Language,
+    session: &BrowserSession,
+    report: Option<&ReportReturn>,
+) -> Result<Response, StatusCode> {
     session
         .set(LOGIN_FAILED, &true)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(redirect(&format!("/{}/login", language.code())))
+    Ok(redirect(&format!(
+        "/{}/login{}",
+        language.code(),
+        report_query(report)
+    )))
 }

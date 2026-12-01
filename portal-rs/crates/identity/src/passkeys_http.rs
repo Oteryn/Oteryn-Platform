@@ -9,6 +9,7 @@ use axum::{
 use oteryn_identity::passkeys::{Completion, Error, Passkeys};
 use oteryn_web::{
     Language,
+    chrome::ReportReturn,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, PrivilegeChange, SessionLayer},
 };
@@ -108,6 +109,7 @@ struct Page {
     csrf: String,
     account: bool,
     ids: Vec<Uuid>,
+    report_query: String,
 }
 impl Page {
     fn overview_enabled(&self) -> bool {
@@ -151,9 +153,15 @@ async fn page(
     State(service): State<Passkeys>,
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
+    report: Option<Extension<ReportReturn>>,
 ) -> Result<Response, StatusCode> {
     let lang = language(&lang)?;
     let account = session.account_id().await;
+    if account.is_some()
+        && let Some(report) = report.as_deref()
+    {
+        return Ok(crate::login_http::public_redirect(lang, Some(report)));
+    }
     let ids = if let Some(id) = account {
         service.list(id).await.map_err(|error| match error {
             Error::Refused => StatusCode::FORBIDDEN,
@@ -170,6 +178,7 @@ async fn page(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         account: account.is_some(),
         ids,
+        report_query: crate::login_http::report_query(report.as_deref()),
     };
     let mut response = oteryn_web::render(&page);
     response.headers_mut().insert(
@@ -262,14 +271,14 @@ async fn confirm(
 }
 // Each endpoint charges the shared limiter before credential verification.
 macro_rules! endpoint {
-    ($name:ident, $body:ident, $payload:ty) => {
+    ($name:ident, $body:ident, $payload:ty $(, $report:ident)?) => {
         async fn $name(
             State(service): State<Passkeys>,
             Path(path): Path<std::collections::HashMap<String, String>>,
             Extension(session): Extension<BrowserSession>,
             Extension(limiter): Extension<RateLimiter>,
-            peer: Option<Extension<ConnectInfo<SocketAddr>>>,
-            headers: HeaderMap,
+            (peer, headers): (Option<Extension<ConnectInfo<SocketAddr>>>, HeaderMap),
+            $($report: Option<Extension<ReportReturn>>,)?
             payload: Result<Json<$payload>, axum::extract::rejection::JsonRejection>,
         ) -> Response {
             let Ok(lang) = language(path.get("lang").map_or("", String::as_str)) else {
@@ -282,7 +291,7 @@ macro_rules! endpoint {
             let result = async {
                 let Json(input) = payload.map_err(|_| Error::Refused)?;
                 let binding = session.csrf_token().await?;
-                $body(&service, &session, &binding, input, &path).await
+                $body(&service, &session, &binding, input, &path $(, $report.as_deref())?).await
             }
             .await;
             refused(&service, &session, result).await
@@ -335,6 +344,7 @@ async fn end_authenticate(
     binding: &str,
     input: Completion,
     _: &std::collections::HashMap<String, String>,
+    report: Option<&ReportReturn>,
 ) -> Result<serde_json::Value, Error> {
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
@@ -366,7 +376,8 @@ async fn end_authenticate(
         .await
         .map_err(|_| Error::Refused)?;
     let mut result = serde_json::json!({"ok":true});
-    if let Some(target) = crate::login_http::take_return(session).await? {
+    let stored = crate::login_http::take_return(session).await?;
+    if let Some(target) = report.map(ReportReturn::path).or(stored.as_deref()) {
         result["location"] = target.into();
     }
     Ok(result)
@@ -428,7 +439,7 @@ async fn remove(
 endpoint!(register_start, begin_register, Password);
 endpoint!(register_finish, end_register, Completion);
 endpoint!(authenticate_start, begin_authenticate, Empty);
-endpoint!(authenticate_finish, end_authenticate, Completion);
+endpoint!(authenticate_finish, end_authenticate, Completion, report);
 
 async fn headers(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut response = next.run(request).await;

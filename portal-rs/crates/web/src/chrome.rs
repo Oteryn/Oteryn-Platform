@@ -3,11 +3,63 @@ use crate::session::SessionLayer;
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::header,
+    http::{Uri, header},
     middleware::Next,
     response::Response,
 };
 use oteryn_ui::Registry;
+
+/// A local, enabled report destination carried by the current sign-in request.
+#[derive(Clone, Debug)]
+pub struct ReportReturn(axum::http::uri::PathAndQuery);
+
+impl ReportReturn {
+    fn parse(value: &str, chrome: &oteryn_ui::Chrome) -> Option<Self> {
+        if value.len() > 2048 || value.contains(['#', '\\']) {
+            return None;
+        }
+        let target = value.parse::<axum::http::uri::PathAndQuery>().ok()?;
+        let section = report_section(target.path())?;
+        (chrome.login_mounted && chrome.entries.iter().any(|entry| entry.section == section))
+            .then_some(Self(target))
+    }
+
+    pub fn path(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn query(&self) -> String {
+        use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+        format!(
+            "?report_return={}",
+            utf8_percent_encode(self.path(), NON_ALPHANUMERIC)
+        )
+    }
+
+    fn from_login(uri: &Uri, chrome: &oteryn_ui::Chrome) -> Option<Self> {
+        #[derive(serde::Deserialize)]
+        struct LoginQuery {
+            report_return: String,
+        }
+        let query = serde_urlencoded::from_str::<LoginQuery>(uri.query()?).ok()?;
+        Self::parse(&query.report_return, chrome)
+    }
+}
+
+fn report_section(path: &str) -> Option<&'static str> {
+    match path
+        .strip_prefix("/en/")
+        .or_else(|| path.strip_prefix("/pl/"))?
+    {
+        "account/journal/reports"
+        | "account/journal/reports/notes"
+        | "account/journal/reports/notes/export" => Some("reports"),
+        "account/journal/reports/weekly-note" | "account/journal/reports/weekly-note/export" => {
+            Some("weekly-notes")
+        }
+        _ => None,
+    }
+}
 
 /// Startup state: enabled navigation and the existing browser-session configuration.
 #[derive(Clone, Debug)]
@@ -83,13 +135,15 @@ pub async fn with_chrome(
         .unwrap_or_else(|| crate::surface::negotiate(request.headers()))
         .code();
     let account = crate::session::chrome_account(&shell.sessions, &mut request).await;
+    let anonymous = matches!(account, oteryn_ui::Account::Anonymous);
     let path = request.uri().path().to_owned();
     let local = path
         .strip_prefix("/pl/")
         .or_else(|| path.strip_prefix("/en/"))
         .unwrap_or(path.trim_start_matches('/'));
+    let mut chrome = shell.registry.chrome(lang, &path, account);
     if request.method() == axum::http::Method::GET
-        && matches!(account, oteryn_ui::Account::Anonymous)
+        && anonymous
         // The passkey page doubles as the anonymous passkey sign-in ceremony.
         && local != "account/passkeys"
         && (local == "account"
@@ -100,10 +154,41 @@ pub async fn with_chrome(
             || matches!(local, "pass" | "atlas/places"))
     {
         use axum::response::IntoResponse;
-        return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
+        if report_section(&path).is_some() {
+            // Let the report router enforce availability when its section or
+            // sign-in is disabled. In particular, don't offer a disabled report.
+            if let Some(target) = request
+                .uri()
+                .path_and_query()
+                .and_then(|target| ReportReturn::parse(target.as_str(), &chrome))
+            {
+                let mut response =
+                    axum::response::Redirect::to(&format!("/{lang}/login{}", target.query()))
+                        .into_response();
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("private, no-store"),
+                );
+                return response;
+            }
+        } else {
+            return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
+        }
     }
-    let mut chrome = shell.registry.chrome(lang, &path, account);
     customize(&mut chrome);
+    if matches!(
+        local,
+        "login"
+            | "mfa/login"
+            | "mfa/challenge"
+            | "mfa/email"
+            | "account/passkeys"
+            | "account/passkeys/authenticate/finish"
+    ) && let Some(target) = ReportReturn::from_login(request.uri(), &chrome)
+    {
+        chrome.alternate_url = format!("/{}/{local}{}", chrome.alternate_lang, target.query());
+        request.extensions_mut().insert(target);
+    }
     request.extensions_mut().insert(chrome.clone());
     let browser = accepts_html(&request);
     let mut response = next.run(request).await;
@@ -577,6 +662,82 @@ mod response_tests {
         routing::get,
     };
     use tower::ServiceExt;
+    #[tokio::test]
+    async fn report_sign_in_carries_only_enabled_local_destinations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::response::IntoResponse;
+
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://localhost/unused")?;
+        let app = |enabled: bool| {
+            let mut registry = Registry::default();
+            registry.login = true;
+            registry.section(
+                enabled,
+                "reports",
+                "shell-reports",
+                "account/journal/reports",
+                oteryn_ui::Group::Account,
+                false,
+            );
+            Router::new()
+                .route(
+                    "/{lang}/account/journal/reports",
+                    get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+                )
+                .route(
+                    "/{lang}/login",
+                    get(|target: Option<axum::Extension<ReportReturn>>| async move {
+                        target.map_or_else(
+                            || StatusCode::NO_CONTENT.into_response(),
+                            |target| axum::response::Redirect::to(target.path()).into_response(),
+                        )
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    Shell {
+                        registry,
+                        sessions: SessionLayer::new(pool.clone()),
+                    },
+                    middleware,
+                ))
+        };
+        for lang in ["pl", "en"] {
+            let target = format!("/{lang}/account/journal/reports?week=1792972800&format=json");
+            let response = app(true)
+                .oneshot(Request::get(target.as_str()).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let login = response.headers()[header::LOCATION].to_str()?;
+            assert!(login.starts_with(&format!("/{lang}/login?report_return=")));
+            let finished = app(true)
+                .oneshot(Request::get(login).body(Body::empty())?)
+                .await?;
+            assert_eq!(finished.headers()[header::LOCATION], target);
+            let disabled = app(false)
+                .oneshot(Request::get(login).body(Body::empty())?)
+                .await?;
+            assert_eq!(disabled.status(), StatusCode::NO_CONTENT);
+            let disabled = app(false)
+                .oneshot(Request::get(target.as_str()).body(Body::empty())?)
+                .await?;
+            assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        for query in [
+            "report_return=https%3A%2F%2Fother.test%2Fen%2Faccount%2Fjournal%2Freports",
+            "report_return=%2F%2Fother.test%2Fen%2Faccount%2Fjournal%2Freports",
+            "report_return=%2Fen%2Faccount%2Fjournal%2Freports%2F..%2Fpasskeys",
+            "report_return=%2Fen%2Faccount%2Fjournal%2Freports%23fragment",
+            "report_return=%2Fen%2Faccount%2Fjournal%2Freports&report_return=%2Fpl%2Faccount%2Fjournal%2Freports",
+        ] {
+            let response = app(true)
+                .oneshot(Request::get(format!("/en/login?{query}")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{query}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn partial_html_preserves_payload_and_range() -> Result<(), Box<dyn std::error::Error>> {
         const PAGE: &str = "<html><body><main>Feature</main></body></html>";

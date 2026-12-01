@@ -21,6 +21,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             codes: vec![],
             devices: vec![],
             turnstile: Widget::default(),
+            report_query: String::new(),
         };
         let rendered = page.render()?;
         assert!(rendered.contains(&format!(
@@ -1350,4 +1351,218 @@ async fn mfa_login_displays_recovery_confirmation_once() -> Result<(), Box<dyn s
         assert!(html.contains("name=\"password\""));
     }
     db.close().await
+}
+
+#[tokio::test]
+async fn postgres_report_continuation_survives_mfa_retry_and_session_rotation()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::login_http::tests::{
+        assert_report, attribute, body, cookie, csrf, earlier_report_week, location, request,
+        with_report_routes,
+    };
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let (owner, codes) = enroll_browser_account(&db, &mfa).await?;
+    let app = || {
+        let app = compose(
+            Router::new(),
+            pool.clone(),
+            mfa.clone(),
+            SessionLayer::new(pool.clone()),
+        );
+        with_report_routes(app, pool, owner, true)
+    };
+    let app = app();
+    let week = earlier_report_week();
+    let target = format!("/pl/account/journal/reports?week={week}");
+    let sign_in = location(
+        &app.clone()
+            .oneshot(request("GET", &target, "", "")?)
+            .await?,
+    )?;
+    let response = app
+        .clone()
+        .oneshot(request("GET", &sign_in, "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let html = body(response).await?;
+    let password_post = attribute(&html, "action=\"")?;
+    assert_eq!(password_post, sign_in);
+    assert!(password_post.starts_with("/pl/login?report_return="));
+    let form = format!(
+        "_csrf={}&email=browser%40example.test&password=test+password",
+        csrf(&html)?
+    );
+    let response = app
+        .clone()
+        .oneshot(request("POST", password_post, &guest, &form)?)
+        .await?;
+    let challenge = location(&response)?;
+    let pending = cookie(&response)?;
+    assert_ne!(pending, guest);
+    assert_eq!(challenge, sign_in.replace("/pl/login", "/pl/mfa/challenge"));
+    assert_eq!(
+        app.clone()
+            .oneshot(request("GET", &target, &pending, "")?)
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", &challenge, &pending, "")?)
+        .await?;
+    let html = body(response).await?;
+    let challenge_post = attribute(&html, "action=\"")?;
+    assert_eq!(challenge_post, challenge);
+    let email_post = challenge.replace("/pl/mfa/challenge", "/pl/mfa/email");
+    assert!(html.contains(&format!("action=\"{email_post}\"")));
+    let token = csrf(&html)?;
+    let refused = app
+        .clone()
+        .oneshot(request("POST", challenge_post, &pending, "code=invalid")?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let refused = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            challenge_post,
+            &pending,
+            &format!("_csrf={token}&code=invalid"),
+        )?)
+        .await?;
+    assert_eq!(location(&refused)?, challenge);
+
+    // An expired pending credential returns to the same login URL and requires
+    // a new password attempt. It cannot be restored by replaying the form.
+    sqlx::query("UPDATE account_mfa_tokens SET expires_at=now()-interval '1 second' WHERE account_id=$1 AND purpose='challenge'")
+        .bind(owner).execute(pool).await?;
+    let answer = format!("_csrf={token}&code={}&remember=yes", codes[0]);
+    let expired = app
+        .clone()
+        .oneshot(request("POST", challenge_post, &pending, &answer)?)
+        .await?;
+    assert_eq!(location(&expired)?, sign_in);
+    let expired_email = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &email_post,
+            &pending,
+            &format!("_csrf={token}"),
+        )?)
+        .await?;
+    assert_eq!(location(&expired_email)?, sign_in);
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            password_post,
+            &pending,
+            &format!("_csrf={token}&email=browser%40example.test&password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(location(&response)?, challenge);
+    let current = cookie(&response)?;
+    let response = app
+        .clone()
+        .oneshot(request("GET", &challenge, &current, "")?)
+        .await?;
+    let html = body(response).await?;
+    let answer = format!("_csrf={}&code={}&remember=yes", csrf(&html)?, codes[0]);
+    let signed_in = app
+        .clone()
+        .oneshot(request("POST", &challenge, &current, &answer)?)
+        .await?;
+    assert_eq!(location(&signed_in)?, target);
+    let trusted = browser_cookie(&signed_in, TRUSTED)?;
+    let authenticated = browser_cookie(&signed_in, session::COOKIE_NAME)?;
+    assert_report(&app, &target, authenticated, week).await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(request("POST", &challenge, &current, &answer)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // A separate browser session can use the existing trusted-device branch.
+    let response = app
+        .clone()
+        .oneshot(request("GET", &sign_in, "", "")?)
+        .await?;
+    let guest = cookie(&response)?;
+    let html = body(response).await?;
+    let form = format!(
+        "_csrf={}&email=browser%40example.test&password=test+password",
+        csrf(&html)?
+    );
+    let signed_in = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            &sign_in,
+            &format!("{guest}; {trusted}"),
+            &form,
+        )?)
+        .await?;
+    assert_eq!(location(&signed_in)?, target);
+    let authenticated = browser_cookie(&signed_in, session::COOKIE_NAME)?;
+    assert_report(&app, &target, authenticated, week).await?;
+    db.close().await
+}
+
+fn browser_cookie<'a>(
+    response: &'a Response,
+    name: &str,
+) -> Result<&'a str, Box<dyn std::error::Error>> {
+    response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| {
+            value
+                .to_str()
+                .ok()?
+                .split_once(';')
+                .map(|(cookie, _)| cookie)
+        })
+        .find(|value| value.split_once('=').is_some_and(|(key, _)| key == name))
+        .ok_or_else(|| format!("missing {name} cookie").into())
+}
+
+#[tokio::test]
+async fn mfa_login_alias_keeps_report_query_with_turnstile()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::login_http::tests::{location, request};
+    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let verifier = Verifier::from_lookup(|key| {
+        match key {
+            "OTERYN_TURNSTILE_ENABLED" => Some("true"),
+            "OTERYN_TURNSTILE_SITE_KEY" | "OTERYN_TURNSTILE_SECRET_KEY" => Some("test"),
+            _ => None,
+        }
+        .map(str::to_owned)
+    })?
+    .ok_or("missing verifier")?;
+    let app = compose(Router::new(), pool.clone(), mfa, SessionLayer::new(pool))
+        .layer(Extension(verifier));
+    for locale in ["pl", "en"] {
+        let query = "?report_return=%2Fen%2Faccount%2Fjournal%2Freports%3Fweek%3D1792972800";
+        let source = format!("/{locale}/mfa/login{query}");
+        let expected = format!("/{locale}/login{query}");
+        let response = app
+            .clone()
+            .oneshot(request("POST", &source, "", "")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(location(&response)?, expected);
+    }
+    Ok(())
 }
