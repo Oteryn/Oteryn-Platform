@@ -20,7 +20,7 @@ Form rows group template locations by action pattern, method, and submitter name
 
 Form evidence requires Chromium to identify a renderer-initiated form navigation for the same document loader, method and destination. API calls and ordinary navigations supply route evidence. Redirect hops also supply route evidence. Only the initial form submission supplies form evidence. Dynamic ranking pagination buttons are identified by the submitted page relative to the referring page.
 
-The report joins requests to the same project, test, worker and retry in Playwright's `test-results/results.json`. A request receives credit only when that test attempt passed and was expected to pass. Playwright records the checkout revision, clean-tree status, inventory hash, and a unique run ID in the results and on each request. The report validates these values before using evidence and can regenerate reports from saved captures without Git.
+The report reads `PLAYWRIGHT_JSON_OUTPUT_FILE`, which the LLVM launcher points to `playwright.json` in the run directory. The default is `test-results/results.json`. A request receives credit only when its project, test, worker and retry match a Playwright attempt that passed and was expected to pass. Playwright records the checkout revision, clean-tree status, inventory hash, and a unique run ID in the results and on each request. The report validates these values before using evidence and can regenerate reports from saved captures without Git.
 
 ## Recorded full matrix
 

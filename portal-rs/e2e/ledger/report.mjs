@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { inventoryDigest, ledgerInventory, sameCapture, validateCapture } from './capture.mjs';
 
 const inventory = ledgerInventory();
 const forms = JSON.parse(readFileSync(new URL('./forms.json', import.meta.url)));
@@ -9,13 +10,14 @@ const hitDirectory = process.env.PORTAL_E2E_LEDGER_HITS ??
   fileURLToPath(new URL('../test-results/ledger/', import.meta.url));
 const reportDirectory = process.env.PORTAL_E2E_LEDGER_REPORT_DIR ??
   fileURLToPath(new URL('./', import.meta.url));
-const refusals = new Set([400, 401, 403, 404, 422]);
+const resultsFile = process.env.PLAYWRIGHT_JSON_OUTPUT_FILE || new URL('../test-results/results.json', import.meta.url);
+const selectedClientErrors = new Set([400, 401, 403, 404, 422]);
 const rows = new Map();
 const ids = new Set();
 const key = (...parts) => JSON.stringify(parts);
 
 const evidenceRules = 3;
-const results = JSON.parse(readFileSync(join(resultsDirectory, 'results.json')));
+const results = JSON.parse(readFileSync(resultsFile));
 const capture = validateCapture(results.config.metadata?.ledger);
 if (capture.inventory !== inventoryDigest()) {
   throw new Error('The route and form inventory does not match the Playwright capture.');
@@ -34,7 +36,9 @@ function collectPassing(suite, parents = []) {
       }
     }
   }
-  for (const child of suite.suites ?? []) collectPassing(child, [...parents, child.title]);
+  for (const child of suite.suites ?? []) {
+    collectPassing(child, child.title ? [...parents, child.title] : parents);
+  }
 }
 for (const suite of results.suites) collectPassing(suite);
 
@@ -87,11 +91,14 @@ if (!hitFiles.length) throw new Error(`No Playwright ledger evidence in ${hitDir
 for (const file of hitFiles) {
   for (const line of readFileSync(join(hitDirectory, file), 'utf8').split('\n').filter(Boolean)) {
     const hit = JSON.parse(line);
-    if (hit.status === null) continue;
+    if (!sameCapture(hit.capture, capture)) throw new Error('Ledger captures do not match the Playwright run.');
+    if (hit.recorder_errors) throw new Error('Ledger capture failed. See the Playwright test failure.');
+    if (!Object.hasOwn(hit, 'credential')) throw new Error('Ledger capture uses outdated evidence rules. Rerun Playwright.');
+    if (hit.status === null || !passing.has(key(hit.spec, hit.test, hit.project, hit.worker, hit.retry))) continue;
     observe(rows.get(key('R', hit.route_pattern, hit.method)), hit);
     if (hit.form_action) {
       for (const button of hit.form_action.buttons) {
-        observe(rows.get(key('F', hit.form_action.action, hit.method, button)), hit);
+        observe(rows.get(key('F', ...formIdentity({ ...hit.form_action, method: hit.method }, button))), hit);
       }
     }
   }
@@ -150,8 +157,46 @@ const markdown = [
   '',
 ];
 
-writeFileSync(join(reportDirectory, 'ledger.json'), JSON.stringify({ totals, rows: result }, null, 2) + '\n');
-writeFileSync(join(reportDirectory, 'LEDGER.md'), markdown.join('\n'));
+if (process.argv.includes('--delta')) {
+  const baseline = JSON.parse(readFileSync(new URL('./ledger.json', import.meta.url)));
+  if (baseline.evidence_rules !== evidenceRules) throw new Error('Regenerate the baseline with the current ledger rules before generating a delta.');
+  const baselineCapture = validateCapture(baseline.capture);
+  if (baselineCapture.revision !== capture.revision || baselineCapture.runId === capture.runId) {
+    throw new Error('The baseline must be a separate Playwright run of the same captured revision.');
+  }
+  const baselineRowIds = new Set(baseline.rows.map(row => row.id));
+  if (baselineCapture.inventory !== capture.inventory ||
+      baseline.rows.length !== result.length || baselineRowIds.size !== ids.size ||
+      [...baselineRowIds].some(id => !ids.has(id))) {
+    throw new Error('The baseline row inventory does not match the current ledger rules and inventory.');
+  }
+  const baselineIds = new Set(baseline.rows.filter(row => !row.hit).map(row => row.id));
+  const gained = result.filter(row => row.hit && baselineIds.has(row.id));
+  const stillUnhit = result.filter(row => !row.hit && baselineIds.has(row.id));
+  const lines = [
+    '# Portal ledger coverage delta',
+    '',
+    `Tested revision \`${capture.revision}\`, run \`${capture.runId}\`. Baseline run \`${baselineCapture.runId}\`.`,
+    '',
+    `${gained.length} of ${baselineIds.size} baseline gaps hit by passing tests, including ${gained.filter(row => row.action).length} form rows. ${stillUnhit.length} baseline gaps remain.`,
+    '',
+    '| Row | Method and path | Principal, credential, and status | Passing test and project |',
+    '| --- | --- | --- | --- |',
+  ];
+  for (const row of gained) {
+    for (const { actor, credential, status, cases } of row.evidence) {
+      for (const { spec, test, project } of cases) {
+        lines.push(`| ${row.id} | ${methodAndPath(row)} | ${code(actorLabel(actor))} [${credential}] ${status} | ${code(spec)} · ${code(test)} · ${code(project)} |`);
+      }
+    }
+  }
+  lines.push('', '## Baseline gaps still unhit', '');
+  for (const row of stillUnhit) lines.push(`- ${row.id} ${methodAndPath(row)}`);
+  writeFileSync(join(reportDirectory, 'DELTA.md'), lines.join('\n') + '\n');
+} else {
+  writeFileSync(join(reportDirectory, 'ledger.json'), JSON.stringify({ evidence_rules: evidenceRules, capture, totals, rows: result }, null, 2) + '\n');
+  writeFileSync(join(reportDirectory, 'LEDGER.md'), markdown.join('\n'));
+}
 
 if (process.argv.includes('--gate') && unhit.length) {
   for (const entry of unhit) {
