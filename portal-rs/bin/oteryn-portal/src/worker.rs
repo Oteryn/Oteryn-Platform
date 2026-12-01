@@ -520,7 +520,7 @@ fn register_playerdata_jobs(
     }
     let reports =
         reports::Reports::with_session_source(pool.clone(), flags, |key| std::env::var(key).ok());
-    let sender = oteryn_notify::SmtpSender::configured()
+    let sender = oteryn_notify::SmtpSender::configured_with_portal_sender()
         .map_err(|_| "weekly report email SMTP configuration invalid")?;
     let unsubscribe = oteryn_notify::Unsubscribe::configured()
         .map_err(|_| "weekly report email unsubscribe configuration invalid")?;

@@ -2409,6 +2409,103 @@ impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
 }
 
 #[tokio::test]
+async fn postgres_configured_weekly_email_worker_uses_portal_sender_fallback() -> TestResult {
+    const SCHEMA: &str = "PORTAL_TEST_WEEKLY_SENDER_SCHEMA";
+    const REPORTS: &str = "OTERYN_JOURNAL_REPORTS_ENABLED";
+    const EMAIL_CHANGE: &str = "identity.email-change";
+    if let Ok(schema) = std::env::var(SCHEMA) {
+        let options: sqlx::postgres::PgConnectOptions =
+            std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+        let pool = outbox::PgPoolOptions::new()
+            .connect_with(options.options([("search_path", schema)]))
+            .await?;
+        let registry = configured(pool.clone()).await?;
+        let weekly_enabled = std::env::var(REPORTS).as_deref() == Ok("true")
+            && std::env::var(weekly::DELIVERY_MODE_ENV).as_deref() == Ok("smtp");
+        assert_eq!(
+            registry.schedules.contains_key(weekly::SCHEDULE_JOB),
+            weekly_enabled
+        );
+        assert_eq!(
+            registry.handlers.contains_key(weekly::DELIVERY_JOB),
+            weekly_enabled
+        );
+        assert!(registry.handlers.contains_key(EMAIL_CHANGE));
+        assert!(registry.handlers.contains_key("email.verify"));
+        assert!(registry.handlers.contains_key(oteryn_notify::EMAIL_JOB));
+        registry.batch(&pool).await?;
+        return Ok(());
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let schedule = db
+        .enqueue(weekly::SCHEDULE_JOB, "queued-before-start", 2)
+        .await?;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let monday = now - (now - 4 * 86_400).rem_euclid(7 * 86_400);
+    let mut tx = db.pool.begin().await?;
+    // An older reference for a deleted account is acknowledged without sending.
+    let stale_delivery = outbox::enqueue(
+        &mut tx,
+        weekly::DELIVERY_JOB,
+        &serde_json::json!({"account_id": Uuid::nil(), "week_start": monday - 7 * 86_400})
+            .to_string(),
+        "deleted-account",
+        OffsetDateTime::now_utc(),
+        2,
+    )
+    .await?;
+    tx.commit().await?;
+    let change = db.enqueue(EMAIL_CHANGE, "queued-before-start", 2).await?;
+    for (reports, delivery, weekly_state) in [
+        ("false", "smtp", "pending"),
+        ("true", "off", "pending"),
+        ("true", "smtp", "done"),
+        ("true", "smtp", "done"),
+    ] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "worker::tests::postgres_configured_weekly_email_worker_uses_portal_sender_fallback",
+                "--nocapture",
+            ])
+            .env(SCHEMA, &db.schema)
+            .env(REPORTS, reports)
+            .env(weekly::DELIVERY_MODE_ENV, delivery)
+            .env("OTERYN_ACCOUNT_EMAIL_CHANGE", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+            .env("OTERYN_SMTP_HOST", "smtp.example.test")
+            .env("OTERYN_SMTP_USERNAME", "fixture")
+            .env("OTERYN_SMTP_PASSWORD", "fixture")
+            .env("OTERYN_MAIL_FROM", "portal@example.test")
+            .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "u".repeat(32))
+            .env("OTERYN_NOTIFY_UNSUBSCRIBE_URL", "https://portal.example.test/unsubscribe")
+            .env_remove("OTERYN_SMTP_FROM")
+            .env_remove("OTERYN_SMTP_TLS_MODE")
+            .env_remove("OTERYN_SMTP_PORT")
+            .status()?;
+        assert!(
+            status.success(),
+            "reports={reports}, delivery={delivery}: {status}"
+        );
+        for (job, state) in [
+            (schedule, weekly_state),
+            (stale_delivery, weekly_state),
+            (change, "done"),
+        ] {
+            let actual: (String, i32) =
+                outbox::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+                    .bind(job)
+                    .fetch_one(&db.pool)
+                    .await?;
+            assert_eq!(actual, (state.into(), i32::from(state == "done")));
+        }
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> TestResult {
     use oteryn_playerdata::reports::{Flags, Reports};
 

@@ -437,6 +437,41 @@ async fn backup_confirmation_and_removal_preserve_authenticated_settings_flow() 
 
 #[tokio::test]
 async fn postgres_email_change_without_delivery_preserves_recovery_key_and_session() -> TestResult {
+    assert_email_change_delivery_refusal(false).await
+}
+
+#[tokio::test]
+async fn postgres_configured_email_change_refuses_override_without_portal_sender() -> TestResult {
+    const CHILD: &str = "OTERYN_TEST_EMAIL_CHANGE_OVERRIDE_ONLY";
+    if std::env::var_os(CHILD).is_some() {
+        return assert_email_change_delivery_refusal(true).await;
+    }
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "email_change_http::tests::postgres_configured_email_change_refuses_override_without_portal_sender",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("OTERYN_ACCOUNT_EMAIL_CHANGE", "true")
+        .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.invalid")
+        .env("OTERYN_MFA_KEY", "07".repeat(32))
+        .env("OTERYN_SMTP_HOST", "smtp.example.invalid")
+        .env("OTERYN_SMTP_USERNAME", "fixture")
+        .env("OTERYN_SMTP_PASSWORD", "fixture")
+        .env("OTERYN_SMTP_FROM", "security@example.invalid")
+        .env_remove("OTERYN_MAIL_FROM")
+        .env_remove("OTERYN_SMTP_TLS_MODE")
+        .env_remove("OTERYN_SMTP_PORT")
+        .status()?;
+    assert!(
+        status.success(),
+        "override-only email change configuration: {status}"
+    );
+    Ok(())
+}
+
+async fn assert_email_change_delivery_refusal(configured: bool) -> TestResult {
     use oteryn_identity::{mfa::Mfa, password};
     use sha2::{Digest, Sha256};
 
@@ -466,7 +501,11 @@ async fn postgres_email_change_without_delivery_preserves_recovery_key_and_sessi
         origin: "https://portal.example.invalid".into(),
         security: Arc::new(TransactionalSecurity(Mfa::new(db.pool.clone(), [7; 32]))),
     };
-    let app = test_router(service, SessionLayer::new(db.pool.clone()), false);
+    let app = if configured {
+        configured_router(db.pool.clone())
+    } else {
+        test_router(service, SessionLayer::new(db.pool.clone()), false)
+    };
     let csrf = "c".repeat(64);
     let signed_in = "a".repeat(64);
     let guest = "b".repeat(64);
@@ -479,8 +518,10 @@ async fn postgres_email_change_without_delivery_preserves_recovery_key_and_sessi
         .bind(account).bind(&csrf).execute(&db.pool).await?;
     }
     for (path, cookie) in [
-        ("/en/account/security/email", signed_in),
-        ("/en/email-change/recover", guest),
+        ("/en/account/security/email", &signed_in),
+        ("/en/email-change/recover", &guest),
+        ("/pl/account/security/email", &signed_in),
+        ("/pl/email-change/recover", &guest),
     ] {
         let form = format!(
             "_csrf={csrf}&current_email=delivery%40example.invalid&email=new%40example.invalid&email_confirmation=new%40example.invalid&current_password=test-password&recovery=true&proof={proof}"
@@ -643,21 +684,18 @@ async fn postgres_configured_email_change_uses_shared_sender() -> TestResult {
         assert!(Worker::configured(pool.clone())?.is_none());
         let app = configured_router(pool);
         for language in ["en", "pl"] {
-            let path = format!("/{language}/account/security/email");
-            assert_eq!(
-                app.clone()
-                    .oneshot(req("GET", &path, "", "")?)
-                    .await?
-                    .status(),
-                StatusCode::NOT_FOUND
-            );
-            assert_eq!(
-                app.clone()
-                    .oneshot(req("POST", &path, "", "")?)
-                    .await?
-                    .status(),
-                StatusCode::NOT_FOUND
-            );
+            for route in ["account/security/email", "email-change/recover"] {
+                let path = format!("/{language}/{route}");
+                for method in ["GET", "POST"] {
+                    assert_eq!(
+                        app.clone()
+                            .oneshot(req(method, &path, "", "")?)
+                            .await?
+                            .status(),
+                        StatusCode::NOT_FOUND
+                    );
+                }
+            }
         }
         return Ok(());
     }

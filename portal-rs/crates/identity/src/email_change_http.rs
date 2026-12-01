@@ -29,10 +29,8 @@ pub fn configured_router(pool: PgPool) -> Router {
     let Ok(mfa) = oteryn_identity::mfa::Mfa::configured(pool.clone()) else {
         return Router::new();
     };
-    let mail_ready = matches!(
-        Worker::configured(pool.clone()),
-        Ok(Some(worker)) if worker.service.ready()
-    );
+    // Worker startup also requires the registration mail configuration.
+    let mail_ready = enabled && oteryn_notify::smtp::AccountMail::configured().is_ok();
     router(
         Service {
             pool,
