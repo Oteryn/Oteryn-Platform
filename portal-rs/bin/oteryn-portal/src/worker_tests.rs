@@ -2270,6 +2270,7 @@ struct WeeklyTestSource {
     unavailable: Vec<Uuid>,
     interrupted: Uuid,
     outage: AtomicBool,
+    stalled: AtomicBool,
 }
 
 impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
@@ -2280,6 +2281,9 @@ impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
     ) -> oteryn_playerdata::reports::SourceFuture<'_, oteryn_playerdata::reports::Snapshot> {
         use oteryn_playerdata::reports::{Error, Session, Snapshot};
         Box::pin(async move {
+            if account == self.interrupted && self.stalled.load(Ordering::Relaxed) {
+                return std::future::pending().await;
+            }
             if self.unavailable.contains(&account)
                 || (account == self.interrupted && self.outage.load(Ordering::Relaxed))
             {
@@ -2361,6 +2365,7 @@ async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> Tes
         unavailable: vec![accounts["unavailable"]],
         interrupted: accounts["send"],
         outage: AtomicBool::new(false),
+        stalled: AtomicBool::new(false),
     });
     let reports = Reports {
         pool: db.pool.clone(),
@@ -2396,14 +2401,17 @@ async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> Tes
     let monday = now.date()
         - Duration::from_secs(u64::from(now.weekday().number_days_from_monday()) * 86_400);
     let week = monday.midnight().assume_utc().unix_timestamp() - 7 * 86_400;
-    let mut registry = Registry::default();
+    let mut registry = Registry {
+        execution_budget: Duration::from_secs(10),
+        ..Registry::default()
+    };
     let mut reports = reports;
     reports.flags.weekly_email = true;
     register_weekly_reports(
         &mut registry,
-        reports,
+        reports.clone(),
         capture.clone(),
-        unsubscribe,
+        unsubscribe.clone(),
         origin.into(),
     )?;
     assert!(
@@ -2468,9 +2476,16 @@ async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> Tes
         .bind(weekly::DELIVERY_JOB)
         .bind(format!("{}:{week}", accounts["send"]))
         .fetch_one(&db.pool).await?;
-    source.outage.store(true, Ordering::Relaxed);
+    source.stalled.store(true, Ordering::Relaxed);
     assert_eq!(registry.batch(&db.pool).await?, 4);
     assert_eq!(outbox::counts(&db.pool).await?.done, 5);
+    source.stalled.store(false, Ordering::Relaxed);
+    source.outage.store(true, Ordering::Relaxed);
+
+    // A new worker must pick up the same durable deferral.
+    drop(registry);
+    let mut registry = Registry::default();
+    register_weekly_reports(&mut registry, reports, capture.clone(), unsubscribe, origin.into())?;
     // Advance the due time directly instead of sleeping through the retry window.
     for _ in 0..5 {
         let state: (String, i32, bool, bool) = outbox::query_as(
@@ -2511,6 +2526,7 @@ async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> Tes
         .await?;
     assert_eq!(registry.batch(&db.pool).await?, 1);
     assert_eq!(outbox::counts(&db.pool).await?.done, 6);
+    assert_eq!(registry.batch(&db.pool).await?, 0);
     {
         let emails = capture.emails.lock().map_err(|e| e.to_string())?;
         assert_eq!(emails.len(), 1);

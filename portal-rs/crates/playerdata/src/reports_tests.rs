@@ -732,6 +732,9 @@ async fn postgres_weekly_notes_follow_account_lifecycle() -> TestResult {
 
 #[tokio::test]
 async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+    use oteryn_notify::{CaptureSender, Unsubscribe};
+
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -809,6 +812,89 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         journal_request(&app, &format!("{report}&format=json"), "b", None).await?;
     assert_ne!(status, StatusCode::OK);
     assert!(!foreign.contains("item:ruby"));
+
+    let reports = Reports::with_session_source(
+        db.pool.clone(),
+        Flags {
+            enabled: true,
+            weekly_email: true,
+        },
+        |key| (key == "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY").then(|| "game.test".into()),
+    );
+    reports.email_preference(id(1), true).await?;
+    sqlx::query(
+        "INSERT INTO account_notification_prefs(account_id,category,email_enabled)
+         VALUES($1,'news',true)",
+    )
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("UPDATE accounts SET mail_locale='pl' WHERE id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    let sender = Arc::new(CaptureSender::default());
+    let mail = weekly::WeeklyEmail::new(
+        reports.clone(),
+        sender.clone(),
+        Unsubscribe::new(
+            vec![7; 32],
+            "https://portal.example.test/unsubscribe".into(),
+        )
+        .map_err(|error| error.to_string())?,
+        "https://portal.example.test".into(),
+    )?;
+    mail.clean().await?;
+    let [job]: [outbox::Job; 1] = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "expected one weekly delivery")?;
+
+    let lock_budget = std::time::Duration::from_secs(8);
+    let mut journal_lock = db.pool.begin().await?;
+    crate::store::lock_account(&mut journal_lock, &id(1).to_string()).await?;
+    let lock_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *journal_lock)
+        .await?;
+    assert_eq!(
+        tokio::time::timeout(lock_budget, mail.deliver(&job)).await?,
+        Ok(weekly::Delivery::SourceUnavailable)
+    );
+    let still_waiting: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+    )
+    .bind(lock_pid)
+    .fetch_one(&mut *journal_lock)
+    .await?;
+    assert!(!still_waiting);
+    // Revoke before releasing the journal lock and retry the same queued reference.
+    sqlx::query("UPDATE pd_report_preferences SET email_enabled=false WHERE account_id=$1")
+        .bind(id(1))
+        .execute(&mut *journal_lock)
+        .await?;
+    journal_lock.commit().await?;
+    assert_eq!(mail.deliver(&job).await?, weekly::Delivery::Complete);
+    assert!(
+        sender
+            .emails
+            .lock()
+            .map_err(|error| error.to_string())?
+            .is_empty()
+    );
+
+    reports.email_preference(id(1), true).await?;
+    assert_eq!(mail.deliver(&job).await?, weekly::Delivery::Complete);
+    {
+        let emails = sender.emails.lock().map_err(|error| error.to_string())?;
+        assert_eq!(emails.len(), 1);
+        assert_eq!(emails[0].id, job.id);
+        assert!(
+            emails[0]
+                .text
+                .contains(&format!("/pl/account/journal/reports?week={week}"))
+        );
+    }
+    assert!(outbox::finish(&db.pool, &job, None, false).await?);
 
     let form = format!("_csrf={}&body=journal-note", "c".repeat(64));
     for note in [&session_note, &character_note] {

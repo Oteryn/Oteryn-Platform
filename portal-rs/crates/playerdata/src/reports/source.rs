@@ -31,19 +31,17 @@ struct Projection {
 impl JournalSource for SessionSource {
     fn snapshot(&self, account: Uuid, week: Week) -> SourceFuture<'_, Snapshot> {
         Box::pin(async move {
-            let mut tx = self.pool.begin().await?;
-            let data = self.read(&mut tx, account, Selection::Week(week)).await?;
-            tx.commit().await?;
-            // The report is a view of the reconciled prefix at read time.
-            // A complete prefix with no visible sessions is still unproven for a week.
-            Ok(Snapshot {
-                account_id: account,
-                covered_start: week.start,
-                covered_end: week.end,
-                complete: true,
-                sessions: data.sessions,
-                drops: data.drops,
-            })
+            self.read_snapshot(self.pool.begin().await?, account, week)
+                .await
+        })
+    }
+
+    fn delivery_snapshot(&self, account: Uuid, week: Week) -> SourceFuture<'_, Snapshot> {
+        Box::pin(async move {
+            // Bound the PostgreSQL waits too. Dropping a SQLx future alone
+            // can leave a blocked statement occupying its pooled connection.
+            let tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
+            self.read_snapshot(tx, account, week).await
         })
     }
 
@@ -78,6 +76,26 @@ impl JournalSource for SessionSource {
 }
 
 impl SessionSource {
+    async fn read_snapshot(
+        &self,
+        mut tx: Transaction<'_, Postgres>,
+        account: Uuid,
+        week: Week,
+    ) -> Result<Snapshot> {
+        let data = self.read(&mut tx, account, Selection::Week(week)).await?;
+        tx.commit().await?;
+        // The report is a view of the reconciled prefix at read time.
+        // A complete prefix with no visible sessions is still unproven for a week.
+        Ok(Snapshot {
+            account_id: account,
+            covered_start: week.start,
+            covered_end: week.end,
+            complete: true,
+            sessions: data.sessions,
+            drops: data.drops,
+        })
+    }
+
     // This transaction-bound read is the integration point for the shared G-9
     // reader. Ingest and erasure take the same account lock; the stream row and
     // authority fences cover generation changes, transfer, closure and restore.

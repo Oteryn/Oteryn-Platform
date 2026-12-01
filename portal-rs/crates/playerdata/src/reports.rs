@@ -135,6 +135,11 @@ pub struct Snapshot {
 /// Drops belong to selected sessions and are already included in session loot.
 pub trait JournalSource: std::fmt::Debug + Send + Sync {
     fn snapshot(&self, account: Uuid, week: Week) -> SourceFuture<'_, Snapshot>;
+    /// Sources with server-side waits can bound them before the delivery deadline.
+    fn delivery_snapshot(&self, account: Uuid, week: Week) -> SourceFuture<'_, Snapshot> {
+        self.snapshot(account, week)
+    }
+
     /// Hold the authorization fences through the caller's transaction and
     /// return the earliest update time for a note in this ownership period.
     fn authorize<'a>(

@@ -3,12 +3,18 @@ use super::{Error, Locale, Reports, Result, Week, render};
 use oteryn_db::outbox::{self, Job, OffsetDateTime};
 use oteryn_notify::{Category, Email, EmailSender, EmailTemplate, Unsubscribe};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub const SCHEDULE_JOB: &str = "journal.weekly-email.schedule";
 pub const DELIVERY_JOB: &str = "journal.weekly-email.deliver";
 pub const DELIVERY_MODE_ENV: &str = "OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY";
+
+// Leave time in the worker's 30-second budget for the consent read and acknowledgement.
+const SOURCE_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Delivery {
@@ -157,14 +163,21 @@ impl WeeklyEmail {
         let reference: Reference =
             serde_json::from_str(&job.payload).map_err(|_| Error::Invalid)?;
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        let source_unavailable = match self
-            .reports
-            .weekly(reference.account_id, reference.week_start, now)
-            .await
-        {
-            Ok(_) => false,
-            Err(Error::Unavailable) => true,
-            Err(Error::Denied | Error::Invalid | Error::Disabled) => return Ok(Delivery::Complete),
+        let read = async {
+            let week = Week::new(reference.week_start, now)?;
+            let snapshot = self
+                .reports
+                .source
+                .delivery_snapshot(reference.account_id, week)
+                .await?;
+            super::build(reference.account_id, week, snapshot)
+        };
+        let source_unavailable = match tokio::time::timeout(SOURCE_BUDGET, read).await {
+            Ok(Ok(_)) => false,
+            Ok(Err(Error::Unavailable)) | Err(_) => true,
+            Ok(Err(Error::Denied | Error::Invalid | Error::Disabled)) => {
+                return Ok(Delivery::Complete);
+            }
         };
         // Resolve the current verified address and both consents after the source
         // check, immediately before rendering/sending. Queue payloads carry neither.
