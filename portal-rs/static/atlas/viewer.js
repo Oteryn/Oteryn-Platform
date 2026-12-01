@@ -353,12 +353,12 @@ async function atlasSpawns(publication, wikiEntities, redraw, install) {
   const atlas = document.getElementById('atlas');
   const lang = document.documentElement.lang;
   if (!atlas || !['pl', 'en'].includes(lang)) return;
-  fetch(`/${lang}/atlas/places`, { credentials: 'same-origin', cache: 'no-store' })
+  fetch(`/${lang}/atlas/places`, { credentials: 'same-origin', cache: 'no-store', redirect: 'error' })
     .then(response => response.ok ? response.text() : null)
     .then(markup => {
       if (!markup) return;
-      const page = new DOMParser().parseFromString(markup, 'text/html');
-      const heading = page.querySelector('h1');
+      const page = new DOMParser().parseFromString(markup, 'text/html').querySelector('main.journal-places');
+      const heading = page?.querySelector('h1');
       if (!heading) return;
       const link = document.createElement('a');
       link.href = `/${lang}/atlas/places`;
@@ -368,7 +368,7 @@ async function atlasSpawns(publication, wikiEntities, redraw, install) {
       const summary = document.createElement('summary');
       summary.textContent = heading.textContent;
       layer.append(summary, link);
-      const help = page.querySelector('main > p');
+      const help = page.querySelector(':scope > p');
       if (help) {
         const description = document.createElement('p');
         description.textContent = help.textContent;

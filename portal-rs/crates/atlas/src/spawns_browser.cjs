@@ -13,7 +13,7 @@ const assert = require('node:assert/strict');
     let placesFetches = 0;
     await page.route('**/en/atlas/places', async route => {
       placesFetches++;
-      await route.fulfill({contentType:'text/html', body:'<main><h1>Hunting places</h1></main>'});
+      await route.fulfill({contentType:'text/html', body:'<main class="journal-places"><h1>Hunting places</h1></main>'});
     });
     await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
     await page.locator('.hunting-places-layer').waitFor();
