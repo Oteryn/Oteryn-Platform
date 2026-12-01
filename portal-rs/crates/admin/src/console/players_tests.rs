@@ -122,7 +122,7 @@ impl Backend for Fake {
                 target: "test-world".into(),
                 expires_at: "2026-11-05T20:00:00Z".into(),
                 preview_digest: "test-digest".into(),
-                preview: vec!["safe preview".into()],
+                effects: Some(vec!["safe preview".into()]),
             }]
         }))
     }

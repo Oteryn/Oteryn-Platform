@@ -10,6 +10,7 @@ game-source = Game agent · observed at
 platform-source = Platform · audit log, latest 100 matches
 combined-source = Platform audit and Game ledger · correlate entries by request ID; each Game row shows its observation time.
 unavailable = Unavailable
+effects-unavailable = Effects unavailable
 submit = View
 query = Character name prefix
 character = Character ID

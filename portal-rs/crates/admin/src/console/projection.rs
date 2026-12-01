@@ -358,10 +358,10 @@ pub(super) fn target(v: &Value) -> Result<String, Error> {
         .find_map(|key| optional(v, key))
         .ok_or_else(bad)
 }
-pub(super) fn preview(v: &Value) -> Result<Vec<String>, Error> {
+pub(super) fn preview(v: &Value) -> Result<Option<Vec<String>>, Error> {
     let effects = array(v, "effects")?;
     if effects.len() > 100 {
-        return Err(Error::Unavailable);
+        return Ok(None);
     }
     effects
         .iter()
@@ -374,13 +374,36 @@ pub(super) fn preview(v: &Value) -> Result<Vec<String>, Error> {
                 optional(e, "after_revision").unwrap_or_default()
             ))
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn preview_bounds_effects_and_rejects_malformed_data() {
+        let effect = json!({
+            "aggregate":"sanction", "id":"sanction-1",
+            "before_revision":"1", "after_revision":"2"
+        });
+        assert!(matches!(
+            preview(&json!({"effects":vec![effect.clone(); 100]})),
+            Ok(Some(effects)) if effects == vec!["sanction · sanction-1 · 1 → 2"; 100]
+        ));
+        assert!(matches!(
+            preview(&json!({"effects":vec![effect; 101]})),
+            Ok(None)
+        ));
+        for invalid in [
+            json!({"effects":null}),
+            json!({"effects":[{"id":"missing-aggregate"}]}),
+        ] {
+            assert!(matches!(preview(&invalid), Err(Error::Unavailable)));
+        }
+    }
 
     #[test]
     fn account_scoped_sanctions_need_one_valid_account_reference() {

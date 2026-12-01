@@ -1337,6 +1337,60 @@ async fn game_staff_access_respects_console_and_platform_permissions()
 
     let flags = access::Flags { console: true };
     let control = control::Config { enabled: true };
+    control::Store::new(pool.clone(), control)
+        .register_agent(&control::AgentHello {
+            agent_id: "approval-agent".into(),
+            build: "test-build".into(),
+            catalog_digest: vec![1; 32],
+            advertised_operations: vec![control::AdvertisedOperation {
+                operation: "staff.ban".into(),
+                operation_version: 1,
+                kind: control::Kind::Command,
+            }],
+            served_worlds: vec![],
+            served_nodes: vec![],
+            owner_epoch: 1,
+        })
+        .await?;
+    let requester = Uuid::now_v7();
+    let normal = Uuid::now_v7();
+    let oversized = Uuid::now_v7();
+    let oversized_digest = "b".repeat(64);
+    // These rows represent successful dry runs whose preview evidence is already stored.
+    for (id, count, digest) in [
+        (normal, 1, "a".repeat(64)),
+        (oversized, 101, oversized_digest.clone()),
+    ] {
+        let effects: Vec<_> = (0..count)
+            .map(|index| json!({"aggregate":"sanction", "id":format!("{id}-{index}")}))
+            .collect();
+        sqlx::query(
+            "INSERT INTO admin_control_requests(request_id,admin_operation_id,operation,operation_version,kind,target,params,params_digest,dry_run,risk_class,actor,reason,approvals,issued_at,expires_at,nonce,signer_key_id,canonical_envelope,signature,status,agent_id,delivered_at)
+             VALUES($1,$2,'staff.ban',1,'command',$3,$4,$5,true,'R4',$6,'{}','[]',clock_timestamp(),clock_timestamp()+interval '1 minute',$7,'test',$8,$9,'succeeded','approval-agent',clock_timestamp())",
+        )
+        .bind(id)
+        .bind(Uuid::now_v7())
+        .bind(json!({"account_ref": Uuid::now_v7()}))
+        .bind(json!({"sanction_id":id, "sanction_revision":1, "evidence_refs":[], "expires_at":null}))
+        .bind(vec![1u8; 32])
+        .bind(requester)
+        .bind(vec![1u8; 16])
+        .bind(vec![1u8])
+        .bind(vec![1u8; 64])
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO admin_control_previews(id,requester,operation,permission,intent_digest,preview_digest,preview,reason)
+             VALUES($1,$2,'staff.ban','game.sanction.ban',$3,$4,$5,'{}')",
+        )
+        .bind(id)
+        .bind(requester)
+        .bind("c".repeat(64))
+        .bind(&digest)
+        .bind(json!({"digest":digest, "effects":effects}))
+        .execute(&pool)
+        .await?;
+    }
     for (role, expected_console, expected_platform) in [
         ("game_master_senior", StatusCode::OK, StatusCode::FORBIDDEN),
         ("platform_admin", StatusCode::OK, StatusCode::OK),
@@ -1412,6 +1466,17 @@ async fn game_staff_access_respects_console_and_platform_permissions()
                 .await?;
             assert_eq!(response.status(), expected, "{role} GET {path}");
         }
+
+        let approvals = || {
+            Request::get("/admin/console/approvals?lang=en")
+                .header("host", "staff.test")
+                .body(Body::empty())
+        };
+        let response = app.clone().oneshot(approvals()?).await?;
+        assert_eq!(response.status(), expected_platform, "{role} GET approvals");
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        assert!(!html.contains(&oversized.to_string()));
+        assert!(!html.contains(&oversized_digest));
 
         if role != "platform_admin" {
             continue;
@@ -1494,7 +1559,13 @@ async fn game_staff_access_respects_console_and_platform_permissions()
             .bind(actor)
             .execute(&pool)
             .await?;
-        let qualified = browser_get(&app, "", path).await?;
+        let response = app.clone().oneshot(approvals()?).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "authorized GET approvals"
+        );
+        let qualified = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
         assert!(
             qualified.contains(&request_label),
             "qualified preview row missing"
@@ -1503,6 +1574,11 @@ async fn game_staff_access_respects_console_and_platform_permissions()
             qualified.contains(&format!("{preview_digest} · {effect}")),
             "qualified preview lacks its stored digest and effect"
         );
+
+        assert!(qualified.contains(&format!("R4 · {normal} ·")));
+        assert!(qualified.contains(&format!("R4 · {oversized} ·")));
+        assert!(qualified.contains(&format!("{oversized_digest} · Effects unavailable")));
+        assert!(!qualified.contains(&format!("{oversized}-0")));
 
         let disabled = access::StoredMetadata::new(
             pool.clone(),

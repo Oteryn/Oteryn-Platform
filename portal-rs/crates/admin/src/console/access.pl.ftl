@@ -10,6 +10,7 @@ game-source = Agent gry · czas obserwacji
 platform-source = Platforma · audyt, ostatnie 100 dopasowań
 combined-source = Audyt platformy i rejestr gry · wpisy łączy identyfikator żądania; każdy wpis gry zawiera czas obserwacji.
 unavailable = Niedostępne
+effects-unavailable = Efekty niedostępne
 submit = Wyświetl
 query = Początek nazwy postaci
 character = Identyfikator postaci
