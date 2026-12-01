@@ -716,8 +716,10 @@ class LivePortalDeployment(unittest.TestCase):
                  patch.object(deploy, 'run', side_effect=command), patch.object(deploy.time, 'sleep'):
                 deploy.wait_platform('new-id', with_worker=False)
                 self.assertFalse(any(deploy.PORTAL_CONTAINERS['portal-worker'] in call for call in calls))
-                for role in ('serve', 'gateway'):
-                    self.assertEqual(sum(call[-1] == role for call in calls), 2)
+                self.assertEqual([call[5:] for call in calls if 'check-readiness' in call], [
+                    ('serve', '--require-signup'), ('gateway',),
+                    ('serve', '--require-signup'), ('gateway',),
+                ])
 
                 calls.clear()
                 (state / 'platform-pending.json').unlink()

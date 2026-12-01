@@ -21,7 +21,7 @@ class ReleaseReadiness(unittest.TestCase):
         }
         with patch.object(deploy, 'run', side_effect=lambda args, **kw: calls.append(args) or '200'):
             deploy.release_probes(infos, time.monotonic() + 10)
-        self.assertIn(['docker', 'exec', deploy.PORTAL_CONTAINERS['portal'], '/app/oteryn-portal', 'check-readiness', 'serve'], calls)
+        self.assertIn(['docker', 'exec', deploy.PORTAL_CONTAINERS['portal'], '/app/oteryn-portal', 'check-readiness', 'serve', '--require-signup'], calls)
         self.assertIn(['docker', 'exec', deploy.PORTAL_CONTAINERS['portal-worker'], '/app/oteryn-portal', 'check-readiness', 'worker', '2026-11-29T00:00:00Z'], calls)
         self.assertIn(['docker', 'exec', deploy.PORTAL_CONTAINERS['portal-gateway'], '/app/oteryn-portal', 'check-readiness', 'gateway'], calls)
         self.assertEqual([args[-1] for args in calls if args[0] == 'curl'], [

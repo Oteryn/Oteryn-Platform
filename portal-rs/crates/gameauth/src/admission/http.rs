@@ -8,7 +8,8 @@ use axum::{
     Router,
     body::to_bytes,
     extract::{Request, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -158,14 +159,14 @@ fn refusal_for(
     result
 }
 /// Authenticate the gateway using either configured credential.
-fn authenticate(app: &App, request: &Request) -> Result<(), Box<Response>> {
-    let Some(tokens) = &app.config.tokens else {
+fn authenticate(tokens: Option<&ServiceTokens>, headers: &HeaderMap) -> Result<(), Box<Response>> {
+    let Some(tokens) = tokens else {
         return Err(Box::new(response(
             StatusCode::SERVICE_UNAVAILABLE,
             br#"{"error":"service_unavailable"}"#.to_vec(),
         )));
     };
-    let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
+    let mut headers = headers.get_all(header::AUTHORIZATION).iter();
     let credential = headers
         .next()
         .and_then(|h| h.to_str().ok())
@@ -184,9 +185,27 @@ fn authenticate(app: &App, request: &Request) -> Result<(), Box<Response>> {
     }
     Ok(())
 }
+
+fn authenticated_release(routes: Router, tokens: Option<ServiceTokens>) -> Router {
+    routes.layer(middleware::from_fn(move |request: Request, next: Next| {
+        let authenticated = authenticate(tokens.as_ref(), request.headers());
+        async move {
+            if let Err(refused) = authenticated {
+                return *refused;
+            }
+            let mut response = next.run(request).await;
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store, private"),
+            );
+            response
+        }
+    }))
+}
+
 async fn handle(State(app): State<App>, request: Request) -> Response {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    if let Err(refused) = authenticate(&app, &request) {
+    if let Err(refused) = authenticate(app.config.tokens.as_ref(), request.headers()) {
         return *refused;
     }
     let raw = match tokio::time::timeout_at(deadline, to_bytes(request.into_body(), wire::MAX_BODY))
@@ -269,7 +288,7 @@ async fn recovery_front(
     attempt_of: fn(&[u8]) -> Option<String>,
     deadline: tokio::time::Instant,
 ) -> Result<(axum::body::Bytes, &Protocol3, Option<String>), Box<Response>> {
-    authenticate(app, &request)?;
+    authenticate(app.config.tokens.as_ref(), request.headers())?;
     let raw = tokio::time::timeout_at(deadline, to_bytes(request.into_body(), wire::MAX_BODY))
         .await
         .map_err(|_| Box::new(recovery_refusal(RecoveryError::Unavailable, None, 3, None)))?
@@ -384,6 +403,7 @@ pub fn configured_router(
     signer: Option<Arc<dyn GrantSigner>>,
     protocol3: Option<Protocol3>,
     recovery: Option<RecoveryIssuer>,
+    release_routes: Router,
 ) -> io::Result<Router> {
     let enabled = std::env::var("PORTAL_NATIVE_ADMISSIONS_ENABLED").is_ok_and(|v| v == "true");
     let current = std::env::var_os(CURRENT_HASH_FILE);
@@ -396,6 +416,7 @@ pub fn configured_router(
         (None, Some(_)) => return Err(io::Error::new(io::ErrorKind::NotFound, CURRENT_HASH_FILE)),
         (None, None) => None,
     };
+    let release_routes = authenticated_release(release_routes, tokens.clone());
     Ok(router(
         db,
         AdmissionConfig {
@@ -410,7 +431,8 @@ pub fn configured_router(
         accounts,
         authority,
     )
-    .route("/health", get(|| async { "ok" })))
+    .route("/health", get(|| async { "ok" }))
+    .merge(release_routes))
 }
 
 pub async fn start_private_listener(
@@ -426,4 +448,55 @@ pub async fn start_private_listener(
     Ok(tokio::spawn(
         async move { axum::serve(listener, app).await },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn release_routes_require_the_admission_credential() -> Result<(), axum::http::Error> {
+        let tokens = ServiceTokens {
+            current: Sha256::digest(b"current-test-token").into(),
+            previous: Some(Sha256::digest(b"previous-test-token").into()),
+        };
+        let app = authenticated_release(
+            Router::new()
+                .route("/release/health", get(|| async { StatusCode::OK }))
+                .route(
+                    "/release-protocol3/health",
+                    get(|| async { StatusCode::OK }),
+                ),
+            Some(tokens),
+        );
+        for path in ["/release/health", "/release-protocol3/health"] {
+            for (credentials, expected) in [
+                (&["Bearer current-test-token"][..], StatusCode::OK),
+                (&["Bearer previous-test-token"][..], StatusCode::OK),
+                (&["Bearer wrong-test-token"][..], StatusCode::UNAUTHORIZED),
+                (&["Basic current-test-token"][..], StatusCode::UNAUTHORIZED),
+                (&["Bearer "][..], StatusCode::UNAUTHORIZED),
+                (&[][..], StatusCode::UNAUTHORIZED),
+                (
+                    &["Bearer current-test-token", "Bearer previous-test-token"][..],
+                    StatusCode::UNAUTHORIZED,
+                ),
+            ] {
+                let mut request = axum::http::Request::builder().uri(path);
+                for credential in credentials {
+                    request = request.header(header::AUTHORIZATION, *credential);
+                }
+                let response = app.clone().oneshot(request.body(Body::empty())?).await;
+                let Ok(response) = response;
+                assert_eq!(response.status(), expected, "{path}");
+                assert_eq!(
+                    response.headers()[header::CACHE_CONTROL],
+                    "no-store, private"
+                );
+            }
+        }
+        Ok(())
+    }
 }
