@@ -1,6 +1,8 @@
 use super::authority::Authority;
 use super::*;
 
+mod disposition;
+
 struct ProfileFixture {
     admin: PgPool,
     schema: String,
@@ -13,6 +15,12 @@ struct ProfileFixture {
 }
 
 async fn profile_fixture() -> Result<Option<ProfileFixture>, Box<dyn std::error::Error>> {
+    profile_fixture_with_schema(false).await
+}
+
+async fn profile_fixture_with_schema(
+    full_schema: bool,
+) -> Result<Option<ProfileFixture>, Box<dyn std::error::Error>> {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
         eprintln!("Skipping PostgreSQL profile test: PORTAL_TEST_DATABASE_URL is unset");
         return Ok(None);
@@ -37,16 +45,20 @@ async fn profile_fixture() -> Result<Option<ProfileFixture>, Box<dyn std::error:
         })
         .connect(&url)
         .await?;
-    for sql in [
-        include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
-        include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
-        include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
-        include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
-        include_str!("../../../../migrations/20261105231104_t45_profile_preferences.sql"),
-        include_str!("../../../../migrations/20261105220226_t09c_privacy.sql"),
-        include_str!("../../../../migrations/20261107130001_t45_privacy.up.sql"),
-    ] {
-        sqlx::raw_sql(sql).execute(&pool).await?;
+    if full_schema {
+        oteryn_db::migrate(&pool).await?;
+    } else {
+        for sql in [
+            include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
+            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
+            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
+            include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
+            include_str!("../../../../migrations/20261105231104_t45_profile_preferences.sql"),
+            include_str!("../../../../migrations/20261105220226_t09c_privacy.sql"),
+            include_str!("../../../../migrations/20261107130001_t45_privacy.up.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&pool).await?;
+        }
     }
     let account = Uuid::now_v7();
     let other = Uuid::now_v7();

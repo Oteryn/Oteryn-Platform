@@ -60,10 +60,19 @@ fn uuid(s: &str) -> Result<Uuid> {
 
 /// Shared fences against transfer issuance and restore, in the issuer's order.
 pub async fn shared_fences(tx: &mut PgConnection) -> Result<()> {
+    shared_issuance_fence(tx).await?;
+    shared_restore_fence(tx).await
+}
+
+pub(crate) async fn shared_issuance_fence(tx: &mut PgConnection) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
         .bind(ISSUANCE_LOCK)
         .execute(&mut *tx)
         .await?;
+    Ok(())
+}
+
+pub(crate) async fn shared_restore_fence(tx: &mut PgConnection) -> Result<()> {
     sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
         .fetch_optional(&mut *tx)
         .await?
