@@ -47,9 +47,9 @@ def atomic(path, data, uid=0):
         os.close(parent)
 
 
-def invoke(args, *, check=True):
+def invoke(args, *, check=True, timeout=180):
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            timeout=180, text=True)
+                            timeout=timeout, text=True)
     if check and result.returncode:
         raise RuntimeError('command failed: ' + args[0])
     return result
@@ -243,15 +243,26 @@ def supervise():
     if node['scope']['world_id'] != baseline['world_id'] or node['scope']['channel_id'] != baseline['channel_id']:
         raise RuntimeError('node differs from root-owned migration scope')
     for _ in range(120):
-        db = invoke(['docker', 'inspect', 'oteryn-oracle-game-postgres-1'], check=False)
-        if db.returncode == 0 and json.loads(db.stdout)[0]['State'].get('Health', {}).get('Status') == 'healthy':
-            break
+        if STOP:
+            return
+        try:
+            # Leave time for stop_game() within the unit's 90-second stop budget.
+            db = invoke(['docker', 'inspect', 'oteryn-oracle-game-postgres-1'], check=False, timeout=3)
+        except subprocess.TimeoutExpired:
+            db = None
+        if STOP:
+            return
+        if db is not None and db.returncode == 0:
+            health = json.loads(db.stdout)[0]['State'].get('Health', {})
+            if health.get('Status') == 'healthy':
+                break
         time.sleep(1)
     else:
-        raise RuntimeError('Game database startup deadline exceeded')
+        if not STOP:
+            raise RuntimeError('Game database startup deadline exceeded')
+    if STOP:
+        return
     copy_certificate()
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
     state = json.loads((ROOT / 'current.json').read_text()) if (ROOT / 'current.json').exists() else None
     while not STOP:
         current = inspect()
@@ -277,6 +288,8 @@ def main():
         if copy_certificate():
             invoke(['systemctl', 'try-restart', 'oteryn-game.service'])
         return
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
     fd = os.open(ROOT / 'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

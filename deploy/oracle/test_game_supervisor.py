@@ -1,9 +1,11 @@
 """Focused custody/registration-gap tests; never contact a Docker daemon."""
 import fcntl
 import importlib.util
+import json
 import os
 import runpy
 import shutil
+import signal
 from pathlib import Path
 import subprocess
 import tempfile
@@ -158,6 +160,8 @@ class CustodyTests(unittest.TestCase):
         self.ownership = patch.object(SUP.os, 'fchown')
         self.ownership.start()
         self.addCleanup(self.ownership.stop)
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
 
     def state(self, phase='authorizing'):
         return dict(cycle='a' * 32, phase=phase, previous='01a13fcf-b7f0-793a-af1c-8b8061a587d4',
@@ -194,6 +198,58 @@ class CustodyTests(unittest.TestCase):
         self.assertEqual(docker.call_count, 2)
         self.assertEqual(docker.call_args_list[0].args[0], ['docker', 'stop', '-t', '60', SUP.CONTAINER])
         self.assertEqual(docker.call_args_list[1].args[0][-1], f'name=^/{SUP.CONTAINER}$')
+
+    def test_sigterm_during_database_probe_stops_game_under_controller_lock(self):
+        state = self.state('ready')
+        identity = state['previous']
+        state['node_id'] = identity
+        retained = self.root / 'current.json'
+        original = json.dumps(state)
+        retained.write_text(original)
+        (self.root / 'migration-baseline.json').write_text(json.dumps(
+            dict(previous=identity, world_id=identity, channel_id=identity),
+        ))
+        self.node.write_text(f'[scope]\nworld_id = "{identity}"\nchannel_id = "{identity}"\n')
+        lock = self.root / 'lock'
+        probe = ['docker', 'inspect', 'oteryn-oracle-game-postgres-1']
+        stop = ['docker', 'stop', '-t', '60', SUP.CONTAINER]
+        verify = ['docker', 'container', 'ls', '--quiet', '--filter', f'name=^/{SUP.CONTAINER}$']
+
+        for health in ('starting', 'healthy', 'timed out'):
+            with self.subTest(health=health):
+                commands = []
+                serving = True
+
+                def docker(args, **kwargs):
+                    nonlocal serving
+                    commands.append(args)
+                    with lock.open('r') as contender, self.assertRaises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if args == probe:
+                        # Verify the handler before raising the real signal in this process.
+                        self.assertIs(signal.getsignal(signal.SIGTERM), SUP.request_stop)
+                        signal.raise_signal(signal.SIGTERM)
+                        self.assertLess(kwargs['timeout'], 5)
+                        if health == 'timed out':
+                            raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+                        return self.result(json.dumps([{'State': {'Health': {'Status': health}}}]))
+                    if args == stop:
+                        serving = False
+                        return self.result()
+                    self.assertEqual(args, verify)
+                    return self.result(b'game-id\n' if serving else b'')
+
+                with patch.object(SUP, 'STOP', False), \
+                     patch.object(SUP.os, 'geteuid', return_value=0), \
+                     patch.object(SUP.sys, 'argv', ['game-supervisor.py']), \
+                     patch.object(SUP.subprocess, 'run', side_effect=docker), \
+                     patch.object(SUP, 'copy_certificate') as certificate, \
+                     patch.object(SUP.time, 'sleep') as sleep:
+                    SUP.main()
+                self.assertEqual(commands, [probe, stop, verify])
+                certificate.assert_not_called()
+                sleep.assert_not_called()
+                self.assertEqual(retained.read_text(), original)
 
     def test_shutdown_unconfirmed_is_retryable_under_the_controller_lock(self):
         lock = self.root / 'lock'
