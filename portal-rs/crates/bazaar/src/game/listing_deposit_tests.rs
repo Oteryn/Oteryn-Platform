@@ -772,6 +772,87 @@ async fn r3_legacy_coin_auction_closes_after_projection_rebuild() {
     db.end().await;
 }
 
+#[tokio::test]
+async fn legacy_coin_close_refuses_revoked_snapshot_after_projection_rebuild() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (mut db, listing, snapshot_hash) = tibia_fixture(false, false).await;
+    let buyer = uid("13");
+    fund(&db, buyer, 150).await;
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+    sqlx::query(
+        "UPDATE bazaar_listings SET ends_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+    )
+    .bind(listing)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let old_worker = db.runtime.clone();
+    let mut authority = old_worker.authority().clone();
+    let (kid, key) = authority.config.snapshot_keys.pop().unwrap();
+    authority.config.snapshot_keys.push((
+        "replacement".into(),
+        SigningKey::from_bytes(&[42; 32]).verifying_key(),
+    ));
+    sqlx::query(
+        "INSERT INTO bazaar_authority_snapshot_keys(kid,public_key,revoked) VALUES($1,$2,true)",
+    )
+    .bind(&kid)
+    .bind(key.as_bytes().as_slice())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    db.runtime.config = std::sync::Arc::new(runtime::Config::fixture(authority, &db.directory));
+    recovery_tests::recover_character(&mut db, listing).await;
+    assert!(matches!(old_worker.tick().await, Err(Error::Unavailable)));
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let a = db.runtime.authority();
+    assert!(a.fresh(&mut tx).await.unwrap());
+    let (_, _, signed) = runtime::characters::lock_record(a, &mut tx, listing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(text(&signed, "kid").unwrap(), kid);
+    assert_eq!(text(&signed, "snapshot_hash").unwrap(), snapshot_hash);
+    tx.commit().await.unwrap();
+
+    for _ in 0..2 {
+        db.runtime.tick().await.unwrap();
+        let sales: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM bazaar_settlements WHERE listing_id=$1")
+                .bind(listing)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            sales, 0,
+            "replayed Lock must not authorize a new settlement"
+        );
+    }
+    let transfers: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM bazaar_all_transfers WHERE listing_id=$1 AND purpose='BAZAAR_SETTLEMENT'",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(transfers, 0);
+    assert_eq!(listing_state(&db, listing).await, crate::State::Active);
+    assert_eq!(portfolio(&db, buyer).await, (29, 121));
+    authorize_buyer(&db).await;
+    for locale in ["en", "pl"] {
+        let (status, catalogue) = db.get(&format!("/{locale}/bazaar")).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert!(catalogue.contains("fixture-sword"));
+        assert!(!catalogue.contains(&listing.to_string()));
+        let (status, detail) = buyer_listing_response(&db, listing, locale).await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert!(!detail.contains(&format!(r#"data-listing="{listing}""#)));
+    }
+    db.end().await;
+}
+
 async fn assert_buyer_payment_page(
     db: &BrowserFixture,
     listing: Uuid,
@@ -787,14 +868,24 @@ async fn assert_buyer_payment_page(
 }
 
 async fn buyer_listing_html(db: &BrowserFixture, listing: Uuid) -> String {
+    let (status, body) = buyer_listing_response(db, listing, "en").await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    body
+}
+
+async fn buyer_listing_response(
+    db: &BrowserFixture,
+    listing: Uuid,
+    locale: &str,
+) -> (axum::http::StatusCode, String) {
     use axum::{
         body::{Body, to_bytes},
-        http::{Request, StatusCode, header},
+        http::{Request, header},
     };
     use tower::ServiceExt;
 
     let request = Request::builder()
-        .uri(format!("/en/bazaar/{listing}"))
+        .uri(format!("/{locale}/bazaar/{listing}"))
         .header(
             header::COOKIE,
             format!("{}={BUYER_SESSION_TOKEN}", oteryn_web::session::COOKIE_NAME),
@@ -802,9 +893,9 @@ async fn buyer_listing_html(db: &BrowserFixture, listing: Uuid) -> String {
         .body(Body::empty())
         .unwrap();
     let response = db.runtime.browser_router().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let status = response.status();
     let body = to_bytes(response.into_body(), 128 * 1024).await.unwrap();
-    String::from_utf8(body.to_vec()).unwrap()
+    (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
 #[tokio::test]

@@ -461,15 +461,19 @@ impl Runtime {
                 let tibia = crate::repository::tibia_funding(&mut tx, &l)
                     .await
                     .map_err(core_error)?;
-                if !tibia
-                    && !self
+                let escrow = if tibia {
+                    None
+                } else {
+                    let Some(escrow) = self
                         .authority()
-                        .settlement_escrow_ready(&mut tx, &l)
+                        .settlement_escrow(&mut tx, &l)
                         .await
                         .map_err(core_error)?
-                {
-                    return Ok(());
-                }
+                    else {
+                        return Ok(());
+                    };
+                    Some(escrow)
+                };
                 let buyer = l.leader.ok_or(Error::Invalid)?;
                 if !tibia && self.close_refused(&mut tx, &l, buyer).await? {
                     let reservation = l.reservation.ok_or(Error::Invalid)?;
@@ -482,6 +486,16 @@ impl Runtime {
                     clear_cancelled_leader(&mut tx, id).await?;
                     tx.commit().await?;
                     return Ok(());
+                }
+                if let Some(signed) = escrow.and_then(|proof| proof.signed_snapshot) {
+                    self.config.current()?;
+                    if !self
+                        .authority()
+                        .snapshot_signer_trusted(&mut tx, text(&signed, "kid")?)
+                        .await?
+                    {
+                        return Ok(());
+                    }
                 }
                 let mut settlement = tx.begin().await?;
                 let result = if tibia {
