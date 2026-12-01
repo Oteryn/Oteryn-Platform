@@ -246,7 +246,7 @@ impl Services {
 /// work. No mutation or paid command is used to negotiate capability.
 pub async fn router_with_restore(
     services: Services,
-    mut restore_settings: crate::restore::Settings,
+    restore_settings: crate::restore::Settings,
     store_reconciliation: Option<Arc<dyn crate::restore::StoreReconciliation>>,
     enforcement_exchange: Option<crate::restore::EnforcementExchange>,
     command_settings: commands::Settings,
@@ -264,15 +264,17 @@ pub async fn router_with_restore(
         },
         Err(_) => false,
     };
-    restore_settings.exchange_available &= ready
+    let services_exchange_available = restore_settings.exchange_available
+        && ready
         && services.settings.command_authority == command_settings.source_authority
         && services.settings.command_authority == restore_settings.source_authority;
-    crate::restore::router(
+    crate::restore::router_with_services(
         crate::restore::Restore::new(services.pool.clone(), restore_settings)
             .with_store_reconciliation(store_reconciliation)
             .with_enforcement_exchange(enforcement_exchange),
         command_settings,
         identities,
+        Some(services_exchange_available),
     )
     .merge(exchange)
 }

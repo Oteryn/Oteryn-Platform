@@ -13,6 +13,16 @@ pub mod http;
 mod wire;
 use wire::*;
 
+// Delivery accepts historical catalog revisions for the selected v2 world.
+// Both first delivery and replay must apply that same scope to restored work.
+const RESTORE_UNREACHABLE: &str = "o.issuer_authority<>$2 OR NOT (
+    o.wire_version=1 OR (o.wire_version=2 AND EXISTS (
+        SELECT FROM store_fulfilment_units u
+        JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
+        WHERE u.entitlement_id=o.entitlement_id AND s.world_id=$3
+    ))
+)";
+
 #[derive(Clone, Copy)]
 enum Profile<'a> {
     V1,
@@ -334,11 +344,7 @@ impl Delivery {
         if ambiguous {
             return Err(Error::Unavailable);
         }
-        let world = self
-            .settings
-            .selected_v2()
-            .map(|c| c.delivery_world())
-            .transpose()?;
+        let world = self.restore_world()?;
         let restored = restored.to_string();
         let generation = generation.to_string();
         let mut cursor = None;
@@ -362,18 +368,12 @@ impl Delivery {
             };
             cursor = Some(revision);
             let operations: Vec<_> = rows.iter().map(|row| row.1).collect();
-            let unreachable: bool = sqlx::query_scalar(
+            let unreachable: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT EXISTS (
                      SELECT FROM store_operations o WHERE o.operation_id=ANY($1)
-                     AND (o.issuer_authority<>$2 OR NOT (
-                         o.wire_version=1 OR (o.wire_version=2 AND EXISTS (
-                             SELECT FROM store_fulfilment_units u
-                             JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
-                             WHERE u.entitlement_id=o.entitlement_id AND s.world_id=$3
-                         ))
-                     ))
+                     AND ({RESTORE_UNREACHABLE})
                  )",
-            )
+            )))
             .bind(&operations)
             .bind(ISSUER)
             .bind(world)
@@ -414,6 +414,37 @@ impl Delivery {
         sqlx::query("UPDATE store_delivery_fence SET new_recovery_generation=$1::text::numeric,updated_at=clock_timestamp() WHERE id=1")
             .bind(generation).execute(&mut **tx).await?;
         Ok(reopened)
+    }
+
+    /// Count unfinished operations under the notice owner's exclusive restore
+    /// lock, using this deployment's delivery profile.
+    pub async fn restore_outstanding_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        event: Uuid,
+    ) -> Result<u64, Error> {
+        self.check()?;
+        let (count, unreachable): (i64, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT count(*), coalesce(bool_or({RESTORE_UNREACHABLE}), false)
+             FROM store_reconcile_state r JOIN store_operations o USING(operation_id)
+             WHERE r.restore_event_id=$1 AND r.resolved_receipt_id IS NULL",
+        )))
+        .bind(event)
+        .bind(ISSUER)
+        .bind(self.restore_world()?)
+        .fetch_one(&mut **tx)
+        .await?;
+        if unreachable {
+            return Err(Error::Unavailable);
+        }
+        u64::try_from(count).map_err(|_| Error::Unavailable)
+    }
+
+    fn restore_world(&self) -> Result<Option<Uuid>, Error> {
+        self.settings
+            .selected_v2()
+            .map(|capability| capability.delivery_world())
+            .transpose()
     }
 }
 const ACCEPTED: &[u8] = br#"{"contract_version":1,"result":"accepted"}"#;

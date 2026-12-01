@@ -2747,6 +2747,218 @@ async fn db_mounted_store_v2_drains_committed_work_after_catalog_rollover() {
 }
 
 #[tokio::test]
+async fn db_mounted_store_restore_retry_requires_the_original_delivery_world() {
+    use oteryn_store::delivery::http::PENDING_PATH;
+    const ISSUE: &str = "/internal/v2/products-entitlements/store/intents";
+    const BUY: &str = "/internal/v2/products-entitlements/store/purchases";
+    const PENDING_V2_PATH: &str = "/internal/v2/products-entitlements/store/operations/pending";
+    const RECEIPT_V2_PATH: &str = "/internal/v2/products-entitlements/store/operations/receipt";
+    const RESTORE: &str = "restore.oteryn.internal";
+    let db = Database::new().await.expect("PostgreSQL fixture required");
+    db.fund(100).await;
+    let token = native_token(&db, oteryn_gameauth::oauth::ACCOUNT_SERVICES_SCOPE).await;
+    let mut config = values();
+    config.insert("PORTAL_OAUTH_CONFIG".into(), NATIVE_OAUTH.into());
+    config.insert("PORTAL_GAME_RESTORE_NOTICE_ENABLED".into(), "true".into());
+    config.insert(RESTORE_IDENTITY.into(), RESTORE.into());
+    config.insert(
+        "PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY".into(),
+        "oteryn-game-eu1".into(),
+    );
+    let capability = configure_store_v2(&db, &mut config);
+    let app = db.app(&config).await;
+    let envelope = intent_envelope(store_quote_v2(&db, Uuid::now_v7()), []);
+    let payload = issued(
+        store_capability_call(
+            &app,
+            STORE,
+            ISSUE,
+            &envelope,
+            Some(&token),
+            Some(&capability),
+        )
+        .await,
+        BUY,
+    );
+    let (status, accepted) = store_capability_call(
+        &app,
+        STORE,
+        BUY,
+        &canonical::encode(&payload).unwrap(),
+        None,
+        Some(&capability),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_store_delivery_version(&db, &app, &capability, &accepted).await;
+    let saved: Vec<u8> = sqlx::query_scalar("SELECT receipt_bytes FROM store_receipts")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    let mut replacement = decode(&saved);
+    set(&mut replacement, "recovery_generation", text("8"));
+    let replacement = canonical::encode(&replacement).unwrap();
+    let notice = include_str!("../../../crates/characters/src/restore/fixtures/notice.json")
+        .replace(
+            "\"restored_generation\":\"3\"",
+            "\"restored_generation\":\"7\"",
+        )
+        .replace(
+            "\"new_recovery_generation\":\"4\"",
+            "\"new_recovery_generation\":\"8\"",
+        );
+    let progress = call(&app, RESTORE, restore::PATH, notice.as_bytes()).await;
+    assert_eq!(progress.0, StatusCode::OK);
+    assert!(
+        std::str::from_utf8(&progress.1)
+            .unwrap()
+            .contains("RECONCILING")
+    );
+
+    let mut pending = fixture("pending-request.valid.json");
+    set(&mut pending, "after_source_revision", text("0"));
+    set(&mut pending, "after_operation_id", text(Uuid::nil()));
+    let pending_v1 = canonical::encode(&pending).unwrap();
+    set(&mut pending, "contract_version", Value::Unsigned(2));
+    set(
+        &mut pending,
+        "operation",
+        text("ListPendingStoreOperationsV2"),
+    );
+    let pending_v2 = canonical::encode(&pending).unwrap();
+    let capability_key = "PRODUCTS_ENTITLEMENTS_STORE_V2_CAPABILITY";
+    let mut removed = config.clone();
+    removed.remove(capability_key);
+    let mut shifted = config.clone();
+    let world = Uuid::now_v7();
+    let mut selected: serde_json::Value = serde_json::from_str(&config[capability_key]).unwrap();
+    selected["world_id"] = serde_json::json!(world);
+    shifted.insert(capability_key.into(), selected.to_string());
+    let shifted_header = format!("oteryn.store.maturity.v2/{world}/{}", db.revision);
+    let mut retries = Vec::new();
+    for (config, shifted_header) in [(&removed, None), (&shifted, Some(shifted_header.as_str()))] {
+        let unavailable = db.app(config).await;
+        assert_eq!(
+            call(&unavailable, STORE, PENDING_PATH, &pending_v1).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            store_capability_call(
+                &unavailable,
+                STORE,
+                PENDING_V2_PATH,
+                &pending_v2,
+                None,
+                Some(&capability)
+            )
+            .await
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        if let Some(header) = shifted_header {
+            let page = store_capability_call(
+                &unavailable,
+                STORE,
+                PENDING_V2_PATH,
+                &pending_v2,
+                None,
+                Some(header),
+            )
+            .await;
+            assert_eq!(page.0, StatusCode::OK);
+            assert_eq!(decode(&page.1).get("pending"), Some(&Value::Array(vec![])));
+        }
+        assert_eq!(
+            call(&unavailable, STORE, restore::PATH, notice.as_bytes())
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        retries.push(call(&unavailable, RESTORE, restore::PATH, notice.as_bytes()).await);
+    }
+    assert_eq!(
+        retries,
+        [
+            (StatusCode::SERVICE_UNAVAILABLE, vec![]),
+            (StatusCode::SERVICE_UNAVAILABLE, vec![])
+        ]
+    );
+    assert_eq!(
+        db.count("SELECT count(*) FROM character_restore_notices WHERE acknowledged_at IS NULL")
+            .await,
+        1
+    );
+    assert_eq!(db.count("SELECT count(*) FROM character_restore_queue WHERE reason='character_authority.restore_notice_store_exchange_unavailable'").await, 1);
+    assert_eq!(
+        db.count("SELECT count(*) FROM store_reconcile_state WHERE resolved_receipt_id IS NULL")
+            .await,
+        1
+    );
+    assert_eq!(db.count("SELECT count(*) FROM store_receipts").await, 1);
+
+    // The same world can drain its old catalog after a capability rollover.
+    selected["world_id"] = serde_json::from_str::<serde_json::Value>(&config[capability_key])
+        .unwrap()["world_id"]
+        .clone();
+    selected["catalog_revision"] = serde_json::json!("0".repeat(64));
+    config.insert(capability_key.into(), selected.to_string());
+    let revived = db.app(&config).await;
+    assert_eq!(
+        call(&revived, RESTORE, restore::PATH, notice.as_bytes()).await,
+        progress
+    );
+    let page = store_capability_call(
+        &revived,
+        STORE,
+        PENDING_V2_PATH,
+        &pending_v2,
+        None,
+        Some(&capability),
+    )
+    .await;
+    assert_eq!(page.0, StatusCode::OK);
+    let expected: String =
+        sqlx::query_scalar("SELECT operation_id::text FROM store_reconcile_state")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(String::from_utf8(page.1).unwrap().contains(&expected));
+    let settle = store_capability_call(
+        &revived,
+        STORE,
+        RECEIPT_V2_PATH,
+        &replacement,
+        None,
+        Some(&capability),
+    )
+    .await;
+    assert_eq!(settle.0, StatusCode::OK);
+    let completed = call(
+        &db.app(&removed).await,
+        RESTORE,
+        restore::PATH,
+        notice.as_bytes(),
+    )
+    .await;
+    assert_eq!(completed.0, StatusCode::OK);
+    assert!(
+        String::from_utf8(completed.1)
+            .unwrap()
+            .contains("ACKNOWLEDGED")
+    );
+    assert_eq!(
+        db.count(
+            "SELECT count(*) FROM store_reconcile_state WHERE resolved_receipt_id IS NOT NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(db.count("SELECT count(*) FROM store_receipts").await, 2);
+    assert_eq!(db.available().await, 75);
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn db_native_coin_issuer_routes_and_binds_first_effect_and_settlement() {
     use oteryn_wallet::{native_intent::COIN_PATH, wire};
     const COINS: &str = "coins.oteryn.internal";

@@ -112,6 +112,98 @@ fn notice(h: u64, new: u64) -> String {
             &Uuid::now_v7().to_string(),
         )
 }
+
+#[tokio::test]
+async fn db_v1_restore_retry_requires_the_mounted_exchange() {
+    use crate::services;
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (pool, admin, schema) = database().await.expect("PostgreSQL fixture required");
+    seed(&pool).await;
+    let mount = |services_enabled, v1_enabled| {
+        services::router_with_restore(
+            services::Services::new(
+                pool.clone(),
+                services::Settings {
+                    exchange_enabled: services_enabled,
+                    command_authority: settings().source_authority,
+                    ..services::Settings::default()
+                },
+            ),
+            settings(),
+            None,
+            None,
+            commands::Settings {
+                enabled: v1_enabled,
+                ..command_settings()
+            },
+            identities(true),
+        )
+    };
+    let on = mount(true, false).await;
+    let event = wire::decode(NOTICE.as_bytes()).unwrap().id;
+    assert_eq!(
+        response(on.clone(), RECEIPT_PATH, &receipt(3), Some(2))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let reconciling = (StatusCode::OK, wire::status(event, 1, 1));
+    assert_eq!(response(on, PATH, NOTICE, Some(1)).await, reconciling);
+
+    let off = mount(false, false).await;
+    assert_eq!(
+        response(off.clone(), RECEIPT_PATH, &receipt(4), Some(2))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        response(off.clone(), PATH, NOTICE, Some(2)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        response(off, PATH, NOTICE, Some(1)).await,
+        (StatusCode::SERVICE_UNAVAILABLE, String::new())
+    );
+    let queue = Restore::new(pool.clone(), settings())
+        .queue()
+        .await
+        .unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].event_id, Some(event));
+    assert_eq!(
+        queue[0].reason,
+        "character_authority.restore_notice_exchange_unavailable"
+    );
+
+    let v1_only = mount(false, true).await;
+    assert_eq!(
+        response(v1_only.clone(), PATH, NOTICE, Some(1)).await,
+        reconciling
+    );
+    assert_eq!(
+        response(v1_only.clone(), RECEIPT_PATH, &receipt(4), Some(2))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let ack = (StatusCode::OK, wire::status(event, 1, 0));
+    assert_eq!(response(v1_only, PATH, NOTICE, Some(1)).await, ack);
+    assert_eq!(
+        response(mount(false, false).await, PATH, NOTICE, Some(1)).await,
+        ack
+    );
+    let saved: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM character_restore_receipts),
+                (SELECT count(*) FROM character_restore_reopens WHERE new_receipt_id IS NOT NULL)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, (2, 1));
+    cleanup(pool, admin, schema).await;
+}
+
 #[test]
 fn golden_vectors_match_game_and_schema_members() {
     let vectors =

@@ -248,6 +248,19 @@ impl restore::StoreReconciliation for StoreRestore {
                 })
         })
     }
+
+    fn outstanding<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: uuid::Uuid,
+    ) -> restore::CountFuture<'a> {
+        Box::pin(async move {
+            self.0
+                .restore_outstanding_in(tx, event)
+                .await
+                .map_err(|_| restore::Error::Unavailable)
+        })
+    }
 }
 
 #[derive(Debug)]

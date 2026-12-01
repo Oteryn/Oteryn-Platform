@@ -1139,6 +1139,157 @@ fn list(version: u8) -> String {
     )
 }
 #[tokio::test]
+async fn postgres_v2_restore_retry_requires_the_services_exchange() {
+    use crate::restore::{self, PATH};
+    const PENDING: &str = "/internal/v2/game-auth/character-commands/pending";
+    const READ: &str = "/internal/v2/game-auth/character-commands/read";
+    const RECEIPT: &str = "/internal/v2/game-auth/character-commands/receipt";
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL fixture required");
+    let service = Services::new(db.pool.clone(), settings());
+    let (account, character) = (Uuid::now_v7(), Uuid::now_v7());
+    seed(&service, account, character, 100).await;
+    let command = service.request(account, rename(character)).await.unwrap();
+    let notice = include_str!("../restore/fixtures/notice.json")
+        .replace("oteryn-game-eu1", COMMAND_AUTHORITY);
+    let restore_settings = restore::Settings {
+        enabled: true,
+        source_authority: COMMAND_AUTHORITY.into(),
+        exchange_available: true,
+        ..restore::Settings::default()
+    };
+    let commands = commands::Settings {
+        enabled: true,
+        source_authority: COMMAND_AUTHORITY.into(),
+        ..commands::Settings::default()
+    };
+    let peers = Arc::new(
+        IdentityMap::new(vec![
+            Binding {
+                identity: Identity::spki_sha256([1; 32]),
+                group: commands::GROUP.into(),
+            },
+            Binding {
+                identity: Identity::spki_sha256([2; 32]),
+                group: restore::GROUP.into(),
+            },
+        ])
+        .unwrap(),
+    );
+    let mount = |exchange_enabled, notices_enabled| {
+        router_with_restore(
+            Services::new(
+                db.pool.clone(),
+                Settings {
+                    exchange_enabled,
+                    ..settings()
+                },
+            ),
+            restore::Settings {
+                enabled: notices_enabled,
+                ..restore_settings.clone()
+            },
+            None,
+            None,
+            commands.clone(),
+            peers.clone(),
+        )
+    };
+    let on = mount(true, true).await;
+    assert_eq!(
+        http(on.clone(), RECEIPT, &receipt(&command, true, 3), 1)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let progress = http(on.clone(), PATH, &notice, 2).await;
+    assert_eq!(progress.0, StatusCode::OK);
+    assert!(progress.1.contains("RECONCILING"));
+    let read = format!(
+        "{{\"contract_version\":2,\"operation\":\"ReadCharacterCommandIntentV2\",\"source_authority\":\"{COMMAND_AUTHORITY}\",\"issuer_authority\":\"{}\",\"command\":\"RenameCharacter\",\"operation_id\":\"{}\"}}",
+        commands::ISSUER,
+        command.operation_id,
+    );
+    let replacement = receipt(&command, true, 4);
+    let off = mount(false, true).await;
+    for (path, body) in [
+        (PENDING, list(2).as_str()),
+        (READ, &read),
+        (RECEIPT, &replacement),
+    ] {
+        assert_eq!(
+            http(off.clone(), path, body, 1).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert_eq!(
+        http(off.clone(), PATH, &notice, 1).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http(off.clone(), PATH, "{}", 2).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        http(mount(true, false).await, PATH, &notice, 2).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let v1_only = restore::router(
+        restore::Restore::new(db.pool.clone(), restore_settings.clone()),
+        commands.clone(),
+        peers.clone(),
+    );
+    let (first, duplicate, bare) = tokio::join!(
+        http(off.clone(), PATH, &notice, 2),
+        http(off, PATH, &notice, 2),
+        http(v1_only, PATH, &notice, 2),
+    );
+    assert_eq!(
+        [first, duplicate, bare],
+        std::array::from_fn(|_| { (StatusCode::SERVICE_UNAVAILABLE, String::new()) })
+    );
+    let queue = restore::Restore::new(db.pool.clone(), restore_settings.clone())
+        .queue()
+        .await
+        .unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(
+        queue[0].reason,
+        "character_authority.restore_notice_exchange_unavailable"
+    );
+    assert_eq!(balance(&service, account).await, (30, 0));
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM character_restore_notices WHERE acknowledged_at IS NULL),
+                    (SELECT count(*) FROM character_restore_reopens WHERE new_receipt_id IS NULL),
+                    (SELECT count(*) FROM character_restore_receipts)",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        (1, 1, 1)
+    );
+    let revived = mount(true, true).await;
+    assert_eq!(http(revived.clone(), PATH, &notice, 2).await, progress);
+    let pending = http(revived.clone(), PENDING, &list(2), 1).await;
+    assert_eq!(pending.0, StatusCode::OK);
+    assert!(pending.1.contains(&command.operation_id.to_string()));
+    assert_eq!(
+        http(revived.clone(), READ, &read, 1).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        http(revived, RECEIPT, &replacement, 1).await.0,
+        StatusCode::OK
+    );
+    let completed = http(mount(false, true).await, PATH, &notice, 2).await;
+    assert_eq!(completed.0, StatusCode::OK);
+    assert!(completed.1.contains("ACKNOWLEDGED"));
+    assert_eq!(balance(&service, account).await, (30, 0));
+    db.close().await;
+}
+
+#[tokio::test]
 async fn postgres_v1_v2_isolation_identity_and_receipt_binding() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Database::open().await else {

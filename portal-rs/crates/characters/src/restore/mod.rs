@@ -6,6 +6,7 @@ pub mod operator;
 mod storage;
 mod wire;
 pub use http::router;
+pub(crate) use http::router_with_services;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -59,6 +60,7 @@ impl From<sqlx::Error> for Error {
 pub struct Restore {
     pool: PgPool,
     settings: Arc<Settings>,
+    services_exchange_available: bool,
     store: Option<Arc<dyn StoreReconciliation>>,
     enforcement: Option<EnforcementExchange>,
 }
@@ -76,6 +78,14 @@ pub trait StoreReconciliation: std::fmt::Debug + Send + Sync {
         restored: u64,
         generation: u64,
     ) -> ReopenFuture<'a>;
+
+    /// Count unresolved operations and verify that the active delivery profile
+    /// can serve each of them under the notice's restore lock.
+    fn outstanding<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        event: Uuid,
+    ) -> CountFuture<'a>;
 }
 
 /// Enforcement owns the result history, the generation fence and per-notice
@@ -113,6 +123,7 @@ impl Restore {
     pub fn new(pool: PgPool, settings: Settings) -> Self {
         Self {
             pool,
+            services_exchange_available: settings.exchange_available,
             settings: Arc::new(settings),
             store: None,
             enforcement: None,

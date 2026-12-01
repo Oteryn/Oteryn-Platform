@@ -61,8 +61,8 @@ impl Restore {
             sqlx::query_scalar("SELECT to_regclass('store_operations') IS NOT NULL")
                 .fetch_one(&mut *tx)
                 .await?;
-        if let Some(row) = sqlx::query(
-            "SELECT notice_json,reopened_count,acknowledged_at IS NOT NULL AS acknowledged FROM character_restore_notices WHERE restore_event_id=$1",
+        let previously_acknowledged = if let Some(row) = sqlx::query(
+            "SELECT notice_json,acknowledged_at IS NOT NULL AS acknowledged FROM character_restore_notices WHERE restore_event_id=$1",
         )
         .bind(notice.id)
         .fetch_optional(&mut *tx)
@@ -79,21 +79,7 @@ impl Restore {
                 .await?;
                 return Err(Error::Conflict);
             }
-            // Legacy receipt triggers could acknowledge before every participant
-            // finished. Check persisted evidence even with enforcement disabled.
-            if self.enforcement.is_none()
-                && row.try_get::<bool, _>("acknowledged")?
-                && (!store_installed || store_outstanding(&mut tx, notice.id).await? == 0)
-            {
-                if enforcement_restore_pending(&mut tx, notice.id).await? {
-                    return self
-                        .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
-                        .await;
-                }
-                let response = wire::status(notice.id, row.try_get("reopened_count")?, 0);
-                tx.commit().await?;
-                return Ok(response);
-            }
+            row.try_get::<bool, _>("acknowledged")?
         } else {
             // Game can have lost either closure operation at the restored generation.
             let closure_installed: bool =
@@ -151,6 +137,11 @@ impl Restore {
             } else {
                 0
             };
+            if enforcement_count > 0
+                && self.enforcement.as_ref().is_some_and(|exchange| !exchange.available)
+            {
+                return self.reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE).await;
+            }
             sqlx::query("INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id) SELECT DISTINCT ON (r.operation_id) $1,r.operation_id,r.superseded_receipt_id FROM character_restore_reopens r JOIN character_commands c ON c.id=r.operation_id WHERE r.new_receipt_id IS NULL AND c.state='PENDING' ORDER BY r.operation_id,r.created_at,r.restore_event_id ON CONFLICT DO NOTHING").bind(notice.id).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id) SELECT $1,c.id,r.id FROM character_commands c JOIN character_restore_receipts r ON r.operation_id=c.id AND r.superseded_at IS NULL WHERE c.state='TERMINAL' AND r.recovery_generation >= $2 ON CONFLICT DO NOTHING").bind(notice.id).bind(&notice.restored).execute(&mut *tx).await?;
             let count: i64 = sqlx::query_scalar(
@@ -159,12 +150,6 @@ impl Restore {
             .bind(notice.id)
             .fetch_one(&mut *tx)
             .await?;
-            if (count > 0 && !self.settings.exchange_available)
-                || (enforcement_count > 0
-                    && self.enforcement.as_ref().is_some_and(|exchange| !exchange.available))
-            {
-                return self.reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE).await;
-            }
             sqlx::query("UPDATE character_commands SET receipt_json=NULL,state='PENDING',updated_at=clock_timestamp() WHERE state='TERMINAL' AND id IN (SELECT operation_id FROM character_restore_reopens WHERE restore_event_id=$1)").bind(notice.id).execute(&mut *tx).await?;
             let reopened = add_count(add_count(count, store_count)?, enforcement_count)?;
             sqlx::query(
@@ -174,22 +159,49 @@ impl Restore {
             .bind(reopened)
             .execute(&mut *tx)
             .await?;
-        }
-        let row=sqlx::query("SELECT reopened_count,(SELECT count(*) FROM character_restore_reopens WHERE restore_event_id=$1 AND new_receipt_id IS NULL) AS outstanding FROM character_restore_notices WHERE restore_event_id=$1").bind(notice.id).fetch_one(&mut *tx).await?;
-        let mut outstanding: i64 = row.try_get("outstanding")?;
-        if outstanding > 0 && unservable_create(&mut tx, notice.id).await? {
+            false
+        };
+        let row = sqlx::query(
+            "SELECT n.reopened_count,
+                    count(*) FILTER (WHERE c.command IN ($2,$3)) AS v1,
+                    count(*) FILTER (WHERE c.command NOT IN ($2,$3)) AS v2
+             FROM character_restore_notices n
+             LEFT JOIN character_restore_reopens r ON r.restore_event_id=n.restore_event_id
+                 AND r.new_receipt_id IS NULL
+             LEFT JOIN character_commands c ON c.id=r.operation_id
+             WHERE n.restore_event_id=$1 GROUP BY n.reopened_count",
+        )
+        .bind(notice.id)
+        .bind(crate::commands::CREATE)
+        .bind(crate::commands::TRANSFER)
+        .fetch_one(&mut *tx)
+        .await?;
+        let v1: i64 = row.try_get("v1")?;
+        let v2: i64 = row.try_get("v2")?;
+        if (v1 > 0
+            && (!self.settings.exchange_available || unservable_create(&mut tx, notice.id).await?))
+            || (v2 > 0 && !self.services_exchange_available)
+        {
             return self
                 .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
                 .await;
         }
-        if store_installed {
-            let pending = store_outstanding(&mut tx, notice.id).await?;
-            if pending > 0 && self.store.is_none() {
-                return self
-                    .reject_unavailable_exchange(tx, notice.id, STORE_EXCHANGE_UNAVAILABLE)
-                    .await;
-            }
-            outstanding = outstanding.checked_add(pending).ok_or(Error::Unavailable)?;
+        let mut outstanding = v1.checked_add(v2).ok_or(Error::Unavailable)?;
+        if let Some(store) = &self.store {
+            let pending = match store.outstanding(&mut tx, notice.id).await {
+                Ok(pending) => pending,
+                Err(Error::Unavailable) => {
+                    return self
+                        .reject_unavailable_exchange(tx, notice.id, STORE_EXCHANGE_UNAVAILABLE)
+                        .await;
+                }
+                Err(error) => return Err(error),
+            };
+            outstanding = add_count(outstanding, pending)?;
+        } else if store_installed && store_restore_pending(&mut tx, notice.id).await? {
+            return self
+                .reject_unavailable_exchange(tx, notice.id, STORE_EXCHANGE_UNAVAILABLE)
+                .await;
         }
         if let Some(exchange) = &self.enforcement {
             let pending = exchange.participant.outstanding(&mut tx, notice.id).await?;
@@ -199,13 +211,21 @@ impl Restore {
                     .await;
             }
             outstanding = add_count(outstanding, pending)?;
-        } else if enforcement_results_exist(&mut tx).await? {
-            // Historical results cannot be qualified without the participant.
-            return self
-                .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
-                .await;
+        } else {
+            let unavailable = if previously_acknowledged && outstanding == 0 {
+                // Legacy receipt triggers could acknowledge before every participant
+                // finished. Check persisted evidence even with enforcement disabled.
+                enforcement_restore_pending(&mut tx, notice.id).await?
+            } else {
+                enforcement_results_exist(&mut tx).await?
+            };
+            if unavailable {
+                return self
+                    .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
+                    .await;
+            }
         }
-        if outstanding == 0 {
+        if outstanding == 0 && !previously_acknowledged {
             sqlx::query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp() WHERE restore_event_id=$1 AND acknowledged_at IS NULL").bind(notice.id).execute(&mut *tx).await?;
         }
         let response = wire::status(notice.id, row.try_get("reopened_count")?, outstanding);
@@ -261,10 +281,13 @@ async fn store_needs_exchange(
     .await?)
 }
 
-async fn store_outstanding(tx: &mut Transaction<'_, Postgres>, event: Uuid) -> Result<i64, Error> {
+async fn store_restore_pending(
+    tx: &mut Transaction<'_, Postgres>,
+    event: Uuid,
+) -> Result<bool, Error> {
     Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM store_reconcile_state
-         WHERE restore_event_id=$1 AND resolved_receipt_id IS NULL",
+        "SELECT EXISTS(SELECT 1 FROM store_reconcile_state
+         WHERE restore_event_id=$1 AND resolved_receipt_id IS NULL)",
     )
     .bind(event)
     .fetch_one(&mut **tx)
