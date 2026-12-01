@@ -201,14 +201,17 @@ def spools():
     }
 
 
-def wal_groups(cluster, root):
+def wal_groups(cluster, root, *, on_missing_checksum=None):
     for path in sorted((root / 'wal').iterdir()):
         if not re.fullmatch(WAL, path.name) or not path.is_file():
             continue
         checksum = path.with_name(path.name + '.sha256')
         # The archiver publishes the checksum first. A final gzip with no checksum is damaged.
         if not checksum.is_file():
-            raise BackupError(f'missing checksum for {cluster}/wal/{path.name}')
+            identity = f'{cluster}/wal/{path.name}'
+            if on_missing_checksum is None or path.is_symlink() or os.path.lexists(checksum):
+                raise BackupError(f'missing checksum for {identity}')
+            on_missing_checksum(identity)
         stamp = dt.datetime.fromtimestamp(path.stat().st_mtime, UTC).strftime(FORMAT)
         yield Group(cluster, 'wal', path.name, stamp, path.parent, (path.name, checksum.name))
 
@@ -395,9 +398,10 @@ def sync(scratch, receipts, result):
     inventory = remote.inventory()
     now = dt.datetime.now(UTC)
     groups = {}
+    missing_checksums = set()
     for cluster, root in spools().items():
         for kind, candidates in (
-            ('wal', wal_groups(cluster, root)),
+            ('wal', wal_groups(cluster, root, on_missing_checksum=missing_checksums.add)),
             ('base', backup_groups(cluster, root, 'base')),
             ('dump', backup_groups(cluster, root, 'dump')),
         ):
@@ -405,6 +409,10 @@ def sync(scratch, receipts, result):
             if not completed:
                 raise BackupError(f'no completed {cluster} {kind} backups found')
             groups.update(completed)
+    if missing_checksums:
+        result['missing_wal_checksums'] = sorted(missing_checksums)
+        for identity in result['missing_wal_checksums']:
+            print(f'offsite-backup: missing checksum for {identity}', file=sys.stderr)
     projected = {
         identity: RemoteObject(identity, group.stamp, '', '')
         for identity, group in groups.items()
@@ -416,8 +424,15 @@ def sync(scratch, receipts, result):
     for group in groups.values():
         if group.identity in expired:
             continue
-        plain = fingerprint(group)
         previous = receipts.get(group.identity)
+        if group.identity in missing_checksums:
+            if previous is None:
+                raise BackupError(f'missing checksum for {group.identity} and no R2 receipt')
+            # A receipt is recorded before upload, so also check the remote bytes.
+            item = receipts.verify(group.identity, previous.plain, inventory)
+            remote.verify(item, scratch)
+            continue
+        plain = fingerprint(group)
         if previous and previous.plain != plain:
             raise BackupError(f'published plaintext changed for {group.identity}')
         if group.identity in inventory:

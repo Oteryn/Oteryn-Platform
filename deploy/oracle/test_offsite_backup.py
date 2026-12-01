@@ -160,6 +160,51 @@ class OffsiteBackup(unittest.TestCase):
         self.assertEqual(self.run_sync(0)['uploaded'], {'platform': 0, 'game': 0})
         self.assertEqual(self.validator.call_count, 2)
 
+    def test_receipted_wal_missing_local_checksum_allows_later_wal(self):
+        self.run_sync(0)
+        wal_dir = self.roots['platform'] / 'wal'
+        old = '000000010000000000000007.gz'
+        new = '000000010000000000000008.gz'
+        bucket = self.bin / 'bucket' / 'platform' / 'wal'
+        old_object, = (bucket / old).rglob('*.tar.age')
+        old_bytes = old_object.read_bytes()
+        (wal_dir / (old + '.sha256')).unlink()
+        (wal_dir / new).write_bytes(b'next archived WAL')
+        sums(wal_dir, new + '.sha256', (new,))
+
+        status = self.run_sync(0)
+        self.assertEqual(status['missing_wal_checksums'], [f'platform/wal/{old}'])
+        self.assertEqual(status['uploaded'], {'platform': 1, 'game': 0})
+        self.assertEqual(list((bucket / old).rglob('*.tar.age')), [old_object])
+        self.assertEqual(old_object.read_bytes(), old_bytes)
+        self.assertEqual(len(list((bucket / new).rglob('*.tar.age'))), 1)
+        self.assertEqual(self.run_sync(0)['uploaded'], {'platform': 0, 'game': 0})
+
+    def test_missing_wal_checksum_requires_a_receipt_even_if_object_exists(self):
+        self.run_sync(0)
+        name = '000000010000000000000007.gz'
+        identity = f'platform/wal/{name}'
+        (self.roots['platform'] / 'wal' / (name + '.sha256')).unlink()
+        with contextlib.closing(sqlite3.connect(self.state / 'receipts.sqlite3')) as db, db:
+            db.execute('DELETE FROM receipts WHERE identity = ?', (identity,))
+
+        status = self.run_sync(1)
+        self.assertEqual(status['missing_wal_checksums'], [identity])
+        self.assertIn('no R2 receipt', status['error'])
+        self.assertEqual(status['uploaded'], {'platform': 0, 'game': 0})
+
+    def test_missing_wal_checksum_requires_intact_receipted_ciphertext(self):
+        self.run_sync(0)
+        name = '000000010000000000000007.gz'
+        (self.roots['platform'] / 'wal' / (name + '.sha256')).unlink()
+        bucket = self.bin / 'bucket' / 'platform' / 'wal'
+        old_object, = (bucket / name).rglob('*.tar.age')
+        old_object.write_bytes(b'corrupt ciphertext')
+
+        status = self.run_sync(1)
+        self.assertIn('R2 ciphertext checksum mismatch', status['error'])
+        self.assertEqual(status['uploaded'], {'platform': 0, 'game': 0})
+
     def test_refuses_corrupt_wal_and_incomplete_platform_manifest(self):
         root = self.roots['platform']
         wal = root / 'wal' / '000000010000000000000007.gz'
