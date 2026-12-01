@@ -700,6 +700,151 @@ async fn postgres_player_routes_session_csrf_bad_input_and_success() -> TestResu
     assert_eq!(t.list(owner, false, 0).await?[0].status, "closed");
     db.finish().await
 }
+
+#[tokio::test]
+async fn postgres_player_reply_conflicts_render_localized_recovery() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let tickets = db.tickets(10)?;
+    let app = router(tickets.clone(), "http://localhost:3000").layer(
+        axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+            },
+            oteryn_web::chrome::middleware,
+        ),
+    );
+    let outsider = db.account("en").await?;
+    let (outsider_cookie, outsider_csrf) = db.cookie(outsider).await?;
+    let peer = ConnectInfo("127.0.0.1:3210".parse::<std::net::SocketAddr>()?);
+    for (language, stale_description, label, state_description) in [
+        (
+            "en",
+            "The form is out of date. Open the current page and try again.",
+            "Open current form",
+            "This action is unavailable in the current ticket state.",
+        ),
+        (
+            "pl",
+            "Formularz jest nieaktualny. Otwórz bieżącą stronę i spróbuj ponownie.",
+            "Otwórz aktualny formularz",
+            "Ta czynność jest niedostępna w obecnym stanie zgłoszenia.",
+        ),
+    ] {
+        let owner = db.account(language).await?;
+        let (cookie, csrf) = db.cookie(owner).await?;
+        let ticket = tickets
+            .create(owner, Uuid::now_v7(), "other", "Help", "Original message")
+            .await?;
+        // Advance the version while keeping the reply action available.
+        let closed = tickets
+            .change(
+                owner,
+                None,
+                ticket.id,
+                ticket.lock_version,
+                Change::Status("closed"),
+            )
+            .await?;
+        let current = tickets
+            .change(
+                owner,
+                None,
+                ticket.id,
+                closed.lock_version,
+                Change::Status("open"),
+            )
+            .await?;
+        let path = format!("/{language}/support/tickets/{}", ticket.id);
+        let reply = |cookie: &str, csrf: &str, version, body| {
+            Request::post(format!("{path}/reply"))
+                .header("cookie", cookie)
+                .header("origin", "http://localhost:3000")
+                .header("accept", "text/html")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .extension(peer)
+                .body(Body::from(format!(
+                    "_csrf={csrf}&lock_version={version}&body={body}"
+                )))
+        };
+        let response = app
+            .clone()
+            .oneshot(reply(
+                &outsider_cookie,
+                &outsider_csrf,
+                ticket.lock_version,
+                "Unauthorized",
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(!html.contains(&format!("href=\"{path}\"")));
+
+        let response = app
+            .clone()
+            .oneshot(reply(&cookie, &csrf, ticket.lock_version, "Stale")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(
+            html.contains(&format!("href=\"{path}\">{label}</a>")),
+            "missing named {language} recovery link"
+        );
+        assert!(
+            html.contains(stale_description),
+            "missing {language} stale-form explanation"
+        );
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&format!(
+            "name=\"lock_version\" value=\"{}\"",
+            current.lock_version
+        )));
+
+        let response = app
+            .clone()
+            .oneshot(reply(&cookie, &csrf, current.lock_version, "Recovered")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()["location"], path);
+        let response = app
+            .clone()
+            .oneshot(reply(&cookie, &csrf, current.lock_version + 1, "Blocked")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(
+            html.contains(state_description),
+            "missing {language} ticket-state explanation"
+        );
+        assert!(!html.contains(stale_description));
+        assert!(!html.contains(&format!("href=\"{path}\"")));
+
+        let (saved, messages) = tickets.show(owner, false, ticket.id).await?;
+        assert_eq!(saved.lock_version, current.lock_version + 1);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.body.as_str())
+                .collect::<Vec<_>>(),
+            ["Original message", "Recovered"]
+        );
+    }
+    db.finish().await
+}
+
 #[test]
 fn all_user_text_is_localized_and_html_is_escaped() -> TestResult {
     for language in ["pl", "en"] {
