@@ -657,8 +657,7 @@ async fn login(
         record_password_submission(&pool, source, None).await?;
     }
     if let Some(challenge) = challenge.map_err(unavailable)? {
-        // The logout rotation drops the session; the challenge session keeps
-        // a valid post-login target so `establish` can return to it.
+        // Carry the selected post-login target across the anonymous reset.
         let target = if staff.is_some() {
             staff_host::pending_return(&session).await
         } else {
@@ -670,7 +669,7 @@ async fn login(
         } else {
             None
         };
-        session::rotate(&session, PrivilegeChange::Logout)
+        session::rotate(&session, PrivilegeChange::ResetAnonymous)
             .await
             .map_err(unavailable)?;
         if let Some(code) = referral {
