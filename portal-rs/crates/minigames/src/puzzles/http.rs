@@ -57,7 +57,8 @@ pub fn configured_router(pool: PgPool) -> Router {
     };
     router(pool, world, flags, csrf)
 }
-pub(super) fn configured_flags() -> Flags {
+/// Read the daily puzzles feature flag shared by the web and operator entry points.
+pub fn configured_flags() -> Flags {
     Flags {
         daily_puzzles: std::env::var("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Ok("true"),
     }
