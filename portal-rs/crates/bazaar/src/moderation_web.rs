@@ -58,19 +58,9 @@ pub fn status(error: Error) -> StatusCode {
         Error::Database(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
-pub fn configured_router(pool: PgPool) -> Router {
-    // Proposed Game producers are not shipped. No runtime adapter grants authority.
-    router(
-        pool,
-        PendingIntegration,
-        PendingIntegration,
-        PendingIntegration,
-        Flags {
-            enabled: std::env::var("OTERYN_BAZAAR_MODERATION").as_deref() == Ok("true"),
-            public_profiles: std::env::var("OTERYN_BAZAAR_PROFILES").as_deref() == Ok("true"),
-            promotions: std::env::var("OTERYN_BAZAAR_PROMOTIONS").as_deref() == Ok("true"),
-        },
-    )
+pub fn configured_router(_pool: PgPool) -> Router {
+    // The configured runtime has no qualified account, visibility or ledger adapters.
+    Router::new()
 }
 pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedger + 'static>(
     pool: PgPool,
@@ -299,4 +289,34 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn configured_bazaar_surfaces_require_qualified_adapters()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let app = configured_router(pool);
+    let id = Uuid::now_v7();
+    for (method, path) in [
+        ("GET", format!("/en/account/bazaar/{id}/report")),
+        ("POST", format!("/pl/account/bazaar/{id}/report")),
+        ("GET", format!("/pl/account/bazaar/{id}/promote")),
+        ("GET", format!("/en/bazaar/sellers/{id}")),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    Ok(())
 }

@@ -272,6 +272,22 @@ impl CheckoutQuery {
             path
         }
     }
+
+    fn return_mode(&self, stripe: bool) -> Option<&str> {
+        self.stripe_return
+            .as_deref()
+            .filter(|mode| stripe && matches!(*mode, "success" | "cancel"))
+    }
+
+    fn login_target(&self, order: Uuid, locale: Locale, stripe: bool) -> String {
+        let mut target = self.target(order, locale);
+        if let Some(mode) = self.return_mode(stripe) {
+            target.push(if self.lang.is_some() { '&' } else { '?' });
+            target.push_str("stripe_return=");
+            target.push_str(mode);
+        }
+        target
+    }
 }
 
 async fn page(
@@ -286,18 +302,16 @@ async fn page(
     let Some(order) = canonical_id(&order) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let stripe = !service.sandbox_enabled();
     let Some(account) = session.account_id().await else {
-        // Return here after login. The stored target is a same-origin path built
-        // from the canonical order ID only; the login hook accepts nothing else.
-        let target = Some(checkout_path(order));
+        let target = Some(query.login_target(order, locale, stripe));
         if session.set(RETURN_KEY, &target).await.is_err() {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
             .into_response();
     };
-    let stripe = !service.sandbox_enabled();
-    let returned = stripe && matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
+    let returned = query.return_mode(stripe).is_some();
     let result = if returned {
         // A browser return only displays the local state. Stripe's signed
         // webhook is the authority for both payment and failure.
@@ -327,7 +341,7 @@ async fn page(
         csrf,
         order_id: order.order_id,
         coins: order.coins,
-        price: order.price.display(),
+        price: order.price.display_in(locale.0),
         state: locale.text(order.display_state()),
         awaiting: sandbox && order.state == OrderState::AwaitingPayment,
         refundable: service.refunds_enabled()
@@ -514,4 +528,32 @@ mod qualification_tests {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stripe_login_continuation_preserves_only_supported_return_values() -> Result<(), &'static str> {
+    let order = Uuid::now_v7();
+    let mut query = CheckoutQuery {
+        lang: Some("pl".into()),
+        stripe_return: Some("cancel".into()),
+    };
+    let locale = query.locale().map_err(|_| "expected Polish locale")?;
+    let path = checkout_path(order);
+    let target = query.login_target(order, locale, true);
+    assert_eq!(target, format!("{path}?lang=pl&stripe_return=cancel"));
+    assert!(crate::coin::is_checkout_return(&target));
+    assert_eq!(
+        query.login_target(order, locale, false),
+        format!("{path}?lang=pl")
+    );
+    query.stripe_return = Some("cancel&next=//example.com".into());
+    assert_eq!(
+        query.login_target(order, locale, true),
+        format!("{path}?lang=pl")
+    );
+    assert!(!crate::coin::is_checkout_return(&format!(
+        "{target}&lang=en"
+    )));
+    Ok(())
 }
