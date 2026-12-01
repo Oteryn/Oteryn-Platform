@@ -526,6 +526,7 @@ async fn submit<A: rbac::AccountStateReader, E: Effects>(
         )
         .await
     {
+        Ok(outcome) if outcome.cancelled => failure(locale, Error::Cancelled),
         Ok(_) => match form.wallet_account {
             Some(account) => {
                 Redirect::to(&format!("/admin/commerce/wallet?account={account}")).into_response()
@@ -635,6 +636,7 @@ pub(super) fn failure(locale: Locale, error: Error) -> Response {
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::Denied => (StatusCode::FORBIDDEN, "denied"),
         Error::Conflict => (StatusCode::CONFLICT, "conflict"),
+        Error::Cancelled => (StatusCode::CONFLICT, "request-cancelled"),
         Error::Disabled => (StatusCode::NOT_FOUND, "unavailable"),
         Error::RefundPolicy(oteryn_payments::refund_policy::Refusal::ExceedsUnspent { .. }) => {
             (StatusCode::CONFLICT, "refund-spent")

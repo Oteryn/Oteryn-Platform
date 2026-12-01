@@ -324,6 +324,25 @@ impl TestPaymentAdapter {
     ) -> Result<Option<(Uuid, oteryn_payments::Intent)>, Error> {
         let mut tx = pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
+        // Staff submit/approve/cancel take the payer before the operation. Prepare
+        // the immutable intent owner before locking either refund resource, since
+        // Payments::intent_in will lock the same account again.
+        let prepared: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT i.id,a.id FROM commerce_refunds r
+             JOIN commerce_operations o ON o.id=r.operation_id
+             JOIN payment_intents i ON i.id=r.intent_id AND i.provider=r.provider
+             JOIN accounts a ON a.id=i.account_id
+             WHERE r.operation_id=$1 AND r.provider=$2
+               AND o.approved_by IS NOT NULL AND o.result IS NOT NULL
+               AND r.provider_reference IS NULL
+               AND o.result->>'refund_outcome' IS DISTINCT FROM 'refused'
+             FOR SHARE OF a",
+        )
+        .bind(operation)
+        .bind(provider.name())
+        .fetch_optional(&mut *tx)
+        .await?;
+        rbac::mutation_budget(&mut tx).await?;
         let row = sqlx::query("SELECT r.intent_id,r.account_id,r.amount,r.currency,r.provider,r.provider_reference,o.result->>'refund_outcome' AS refund_outcome,r.state='refunding' AND r.claimed_at > now() - make_interval(secs => $2) AS claim_live FROM commerce_refunds r JOIN commerce_operations o ON o.id=r.operation_id WHERE r.operation_id=$1 AND o.approved_by IS NOT NULL AND o.result IS NOT NULL FOR UPDATE OF r,o")
             .bind(operation).bind(REFUND_CLAIM_STALE_AFTER.as_secs_f64()).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
         if row
@@ -339,12 +358,18 @@ impl TestPaymentAdapter {
         if row.try_get::<String, _>("provider")? != provider.name() {
             return Err(Error::Denied);
         }
+        let (intent_id, payer) = prepared.ok_or(Error::Invalid)?;
+        if intent_id != row.try_get::<Uuid, _>("intent_id")?
+            || payer != row.try_get::<Uuid, _>("account_id")?
+        {
+            return Err(Error::Conflict);
+        }
         let intent = self
             .payments
-            .intent_in(&mut tx, row.try_get("intent_id")?)
+            .intent_in(&mut tx, intent_id)
             .await
             .map_err(payment_error)?;
-        if intent.account_id != row.try_get::<Uuid, _>("account_id")?
+        if intent.account_id != payer
             || intent.amount.minor_units != row.try_get::<i64, _>("amount")?
             || intent.amount.currency != row.try_get::<String, _>("currency")?
         {

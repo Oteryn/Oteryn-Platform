@@ -15,6 +15,7 @@ approve = Approve as a second staff member
 invalid = Invalid input. Check the identifiers, amount and reason.
 denied = This action is not permitted.
 conflict = The request conflicts with the current state.
+request-cancelled = This request was cancelled and can no longer be approved.
 unavailable = Commerce is temporarily unavailable.
 approvals = Pending approvals
 empty = No pending requests.

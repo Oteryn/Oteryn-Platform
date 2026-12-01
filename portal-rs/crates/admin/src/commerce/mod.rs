@@ -123,6 +123,8 @@ pub struct Request {
 pub struct Outcome {
     pub id: Uuid,
     pub pending: bool,
+    /// A submission retry found the same request already cancelled.
+    pub cancelled: bool,
     pub replayed: bool,
 }
 #[derive(Debug, thiserror::Error)]
@@ -135,6 +137,8 @@ pub enum Error {
     Denied,
     #[error("commerce request conflicts with existing state")]
     Conflict,
+    #[error("commerce request was cancelled")]
+    Cancelled,
     #[error(transparent)]
     RefundPolicy(#[from] oteryn_payments::refund_policy::Refusal),
     #[error("commerce dependency unavailable")]
@@ -316,13 +320,14 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
             {
                 return Err(Error::Conflict);
             }
-            let pending = row.try_get::<Option<Value>, _>("result")?.is_none();
+            let result: Option<Value> = row.try_get("result")?;
             self.authorize_in(&mut tx, context, &request.command)
                 .await?;
             tx.commit().await?;
             return Ok(Outcome {
                 id: request.request_id,
-                pending,
+                pending: result.is_none(),
+                cancelled: result.is_some_and(|result| result == cancellation_result()),
                 replayed: true,
             });
         }
@@ -360,6 +365,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         Ok(Outcome {
             id: request.request_id,
             pending,
+            cancelled: false,
             replayed: false,
         })
     }
@@ -425,6 +431,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
             return Ok(Outcome {
                 id,
                 pending: false,
+                cancelled: false,
                 replayed: true,
             });
         }
@@ -459,6 +466,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         Ok(Outcome {
             id,
             pending: false,
+            cancelled: false,
             replayed: false,
         })
     }
