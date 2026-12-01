@@ -65,6 +65,7 @@ paid = Opłacona
 coin-refund-coins = Niewydane monety do zwrotu
 coin-refund-submit = Złóż wniosek o zwrot
 coin-refund-queued = Zwrot oczekuje na realizację
+coin-refund-exhausted = Wyczerpano próby realizacji zwrotu. Sprawa zwrotu pozostaje nierozstrzygnięta.
 coin-refund-partial = Zwrócono część płatności
 coin-refund-spent = Zwrot przekracza liczbę niewydanych monet z tego zakupu.
 coin-refund-already-requested = Złożono już wniosek o zwrot za ten zakup.

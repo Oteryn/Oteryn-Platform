@@ -65,6 +65,7 @@ paid = Paid
 coin-refund-coins = Unspent coins to refund
 coin-refund-submit = Request refund
 coin-refund-queued = Refund queued
+coin-refund-exhausted = Refund delivery exhausted. The refund remains unresolved.
 coin-refund-partial = Partially refunded
 coin-refund-spent = The refund exceeds the unspent coins from this purchase.
 coin-refund-already-requested = A refund has already been requested for this purchase.

@@ -72,6 +72,24 @@ pub async fn check_in(
 pub const JOB_KIND: &str = "payments.coin_refund";
 pub const RECOVERY_JOB: &str = "payments.coin_refund_recovery";
 pub(crate) const QUEUED_CODE: &str = "COIN_ORDER_REFUND_QUEUED";
+pub(crate) const EXHAUSTED_CODE: &str = "COIN_ORDER_REFUND_EXHAUSTED";
+
+// Payer reads use the order alias o. Settlement replaces the queued code in
+// the same transaction as the payout disposition. The outbox supplies the
+// current delivery state, including for orders booked before this projection.
+macro_rules! refund_delivery_exhausted {
+    () => {
+        "o.code='COIN_ORDER_REFUND_QUEUED' AND EXISTS (
+            SELECT FROM outbox j WHERE j.kind='payments.coin_refund'
+                AND j.idempotency_key=o.id::text
+                AND j.payload->>'order'=o.id::text
+                AND j.payload->>'intent'=o.payment_intent_id::text
+                AND (j.state='dead' OR (j.state='running' AND j.attempts>=j.max_attempts
+                                       AND j.leased_until<=statement_timestamp()))
+        )"
+    };
+}
+pub(crate) use refund_delivery_exhausted;
 pub(crate) const REFUSED_CODE: &str = "COIN_ORDER_REFUND_REFUSED";
 pub(crate) const PARTIAL_CODE: &str = "COIN_ORDER_PARTIALLY_REFUNDED";
 

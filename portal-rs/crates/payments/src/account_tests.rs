@@ -121,6 +121,7 @@ async fn database() -> Result<Option<Database>, Box<dyn std::error::Error>> {
         include_str!("../../../migrations/20261105144852_t02_web_sessions.sql"),
         include_str!("../../../migrations/20261105220221_t08_sessions.sql"),
         include_str!("../../../migrations/20261105153000_t31_payments.sql"),
+        include_str!("../../../migrations/20261105120000_t37_outbox.sql"),
         include_str!("../../../migrations/20261105220215_t16_oauth.sql"),
         include_str!("../../../migrations/20261112100005_coin_native_orders.sql"),
         include_str!("../../../migrations/20261112100010_coin_native_reversals.sql"),

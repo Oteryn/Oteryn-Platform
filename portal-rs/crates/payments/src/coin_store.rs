@@ -352,7 +352,26 @@ impl AccountReader for HostAccounts {
 
 macro_rules! order_columns {
     () => {
-        "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,code,sandbox_expired_at IS NOT NULL AS sandbox_expired,environment"
+        order_columns!("code")
+    };
+    ($code:expr) => {
+        concat!(
+            "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,",
+            $code,
+            ",sandbox_expired_at IS NOT NULL AS sandbox_expired,environment"
+        )
+    };
+}
+
+macro_rules! browser_order_code {
+    ($browser:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $browser,
+            " AND ",
+            crate::refund_policy::refund_delivery_exhausted!(),
+            " THEN 'COIN_ORDER_REFUND_EXHAUSTED' ELSE o.code END AS code"
+        )
     };
 }
 
@@ -821,16 +840,16 @@ impl CoinPurchases {
         &self,
         connection: &mut PgConnection,
         payer: Uuid,
-        account_only: bool,
+        browser: bool,
     ) -> Result<Vec<CoinOrder>, CoinError> {
         let rows = sqlx::query(concat!(
             "SELECT ",
-            order_columns!(),
-            " FROM coin_purchase_orders WHERE payer_account_id=$1 AND (NOT $3 OR character_id IS NULL) ORDER BY created_at DESC, id DESC LIMIT $2"
+            order_columns!(browser_order_code!("$3")),
+            " FROM coin_purchase_orders o WHERE payer_account_id=$1 AND (NOT $3 OR character_id IS NULL) ORDER BY created_at DESC, id DESC LIMIT $2"
         ))
         .bind(payer)
         .bind(MAX_RECENT_ORDERS)
-        .bind(account_only)
+        .bind(browser)
         .fetch_all(connection)
         .await?;
         rows.iter()
@@ -922,8 +941,8 @@ impl CoinPurchases {
     async fn find_order(&self, payer: Uuid, order: Uuid) -> Result<OrderRow, CoinError> {
         let row = sqlx::query(concat!(
             "SELECT ",
-            order_columns!(),
-            " FROM coin_purchase_orders WHERE id=$1 AND payer_account_id=$2"
+            order_columns!(browser_order_code!("true")),
+            " FROM coin_purchase_orders o WHERE id=$1 AND payer_account_id=$2"
         ))
         .bind(order)
         .bind(payer)
