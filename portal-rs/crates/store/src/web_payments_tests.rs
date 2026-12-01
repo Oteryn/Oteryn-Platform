@@ -432,6 +432,318 @@ async fn test_webhook_answers_unavailable_for_storage_failure_and_bad_request_fo
     Ok(())
 }
 
+#[tokio::test]
+async fn postgres_signed_browser_topup_reverses_after_maturity_rollback() -> TestResult {
+    use crate::worker::Handler;
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use base64::Engine;
+    use oteryn_db::outbox;
+    use oteryn_payments::{IntentState, PaymentEvent};
+    use sqlx::postgres::PgConnectOptions;
+    use tower::ServiceExt;
+
+    const SCHEMA_ENV: &str = "OTERYN_TEST_BROWSER_REVERSAL_SCHEMA";
+    const PHASE_ENV: &str = "OTERYN_TEST_BROWSER_REVERSAL_PHASE";
+    const KEY: &str = "browser-reversal-test-key-0123456789";
+    let Ok(schema) = std::env::var(SCHEMA_ENV) else {
+        let (pool, admin, schema) = database().await?.ok_or("PostgreSQL is required")?;
+        let result = (|| -> TestResult {
+            for (phase, maturity) in [
+                ("capture", "true"),
+                ("worker", "true"),
+                ("baseline", "true"),
+                ("rollback", "false"),
+                ("restore", "true"),
+            ] {
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .args([
+                        "--exact",
+                        "shop_web::tests::postgres_signed_browser_topup_reverses_after_maturity_rollback",
+                        "--nocapture",
+                    ])
+                    .env(SCHEMA_ENV, &schema)
+                    .env(PHASE_ENV, phase)
+                    .env("OTERYN_ENV", "testing")
+                    .env("OTERYN_PAYMENTS_ENABLED", "true")
+                    .env("OTERYN_WALLET_ENABLED", "true")
+                    .env("OTERYN_SHOP_ENABLED", "true")
+                    .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
+                    .env("OTERYN_SHOP_TEST_PAYMENT_KEY", KEY)
+                    .env("OTERYN_SHOP_TOP_UPS_ENABLED", "true")
+                    .env("OTERYN_SHOP_TOP_UP_PACKAGES", r#"[{"key":"fixture","coins":100,"minor_units":250,"currency":"PLN"}]"#)
+                    .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example")
+                    .env("OTERYN_COIN_MATURITY_ENABLED", maturity)
+                    .output()?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if !output.status.success() || !stdout.contains("1 passed") {
+                    return Err(format!(
+                        "phase={phase}, maturity={maturity}: {stdout}{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )
+                    .into());
+                }
+            }
+            Ok(())
+        })();
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await?;
+        return result;
+    };
+
+    let options: PgConnectOptions = std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+    let pool = sqlx::PgPool::connect_with(options.options([("search_path", &schema)])).await?;
+    let phase = std::env::var(PHASE_ENV)?;
+    if phase == "worker" {
+        let delivery = crate::wallet_topup::Delivery {
+            pool: pool.clone(),
+            payments_enabled: true,
+            wallet_enabled: true,
+        };
+        let jobs = outbox::claim(&pool, 3, 30).await?;
+        assert_eq!(jobs.len(), 3);
+        for job in jobs {
+            delivery.run(&job).await?;
+            assert!(outbox::finish(&pool, &job, None, false).await?);
+        }
+        return Ok(());
+    }
+    let maturity = oteryn_wallet::coin_maturity_enabled();
+    let app = router(pool.clone(), Default::default());
+    let provider = TestProvider::new(KEY.as_bytes())?;
+    let payments = Payments::new(
+        pool.clone(),
+        provider.clone(),
+        Accounts(pool.clone()),
+        PaymentFlags { enabled: true },
+    );
+    let post = |event: &PaymentEvent, signed: bool| {
+        let body = serde_json::to_vec(event)?;
+        let signature = if signed {
+            provider.sign(&body)?
+        } else {
+            vec![0; 32]
+        };
+        let request = Request::post("/__test/payments/webhook")
+            .header(
+                "x-test-payment-signature",
+                base64::engine::general_purpose::STANDARD.encode(signature),
+            )
+            .body(Body::from(body))?;
+        Ok::<_, Box<dyn std::error::Error>>(app.clone().oneshot(request))
+    };
+    for (name, reverse_with_maturity, state, stored_state) in [
+        ("baseline", true, IntentState::Refunded, "refunded"),
+        ("legacy", false, IntentState::Refunded, "refunded"),
+        ("chargeback", false, IntentState::Chargeback, "chargeback"),
+    ] {
+        let email = format!("{name}@example.invalid");
+        if phase == "capture" {
+            let account = Uuid::now_v7();
+            sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES($1,$2,'test','active',now(),'en')")
+                .bind(account).bind(&email).execute(&pool).await?;
+            let intent = if name == "legacy" {
+                let intent = payments
+                    .create_intent(
+                        account,
+                        Amount {
+                            minor_units: 250,
+                            currency: "PLN".into(),
+                        },
+                    )
+                    .await?;
+                // Older linked rows predate the intended-payment-intent column.
+                sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id) VALUES($1,$2,'fixture',100,250,'PLN',$3)")
+                    .bind(Uuid::now_v7()).bind(account).bind(intent.id).execute(&pool).await?;
+                intent
+            } else {
+                let (cookie, csrf) = browser_session(&pool, account).await?;
+                let form = format!("_csrf={csrf}&operation={}&package=fixture", Uuid::now_v7());
+                let checkout = app
+                    .clone()
+                    .oneshot(browser_post("/en/shop/coins", &cookie, form)?)
+                    .await?;
+                assert_eq!(checkout.status(), StatusCode::SEE_OTHER);
+                let location = checkout.headers()["location"].to_str()?;
+                let id = location
+                    .strip_prefix("/en/shop/test-checkout/")
+                    .ok_or("missing checkout URL")?;
+                payments.intent(id.parse()?).await?
+            };
+            let capture = PaymentEvent {
+                event_id: format!("{name}-paid"),
+                intent_id: intent.id,
+                provider_reference: intent.provider_reference,
+                amount: intent.amount,
+                state: IntentState::Succeeded,
+            };
+            assert_eq!(
+                post(&capture, true)?.await?.status(),
+                StatusCode::NO_CONTENT
+            );
+            continue;
+        }
+        let restored = phase == "restore";
+        if !restored && maturity != reverse_with_maturity {
+            continue;
+        }
+
+        let (account, id, reference, prior_state): (Uuid, Uuid, String, String) = sqlx::query_as(
+            "SELECT a.id,p.id,p.provider_reference,p.state FROM accounts a
+             JOIN payment_intents p ON p.account_id=a.id WHERE a.email=$1",
+        )
+        .bind(&email)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            prior_state,
+            if restored { stored_state } else { "succeeded" }
+        );
+        if !restored {
+            let mut tx = pool.begin().await?;
+            let intent = payments.intent_in(&mut tx, id).await?;
+            let staff_refund = payments.ensure_refundable_credit_in(&mut tx, &intent).await;
+            if maturity {
+                staff_refund?;
+            } else {
+                assert!(matches!(
+                    staff_refund,
+                    Err(oteryn_payments::Error::IllegalTransition)
+                ));
+            }
+            tx.rollback().await?;
+        }
+        let event = PaymentEvent {
+            event_id: format!("{name}-reversal"),
+            intent_id: id,
+            provider_reference: reference,
+            amount: Amount {
+                minor_units: 250,
+                currency: "PLN".into(),
+            },
+            state,
+        };
+        let mut wrong = event.clone();
+        wrong.amount.minor_units += 1;
+        assert_eq!(
+            post(&event, false)?.await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(post(&wrong, true)?.await?.status(), StatusCode::BAD_REQUEST);
+        if !restored && state == IntentState::Chargeback {
+            sqlx::query("ALTER TABLE browser_topup_reversals ADD CONSTRAINT retry_fixture CHECK (false) NOT VALID")
+                .execute(&pool).await?;
+            assert_eq!(
+                post(&event, true)?.await?.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            sqlx::query("ALTER TABLE browser_topup_reversals DROP CONSTRAINT retry_fixture")
+                .execute(&pool)
+                .await?;
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                post(&event, true)?.await?.status(),
+                StatusCode::NO_CONTENT,
+                "{name}"
+            );
+        }
+        let (reversal, state, debited, balance, events, audit): (Uuid, String, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT r.id, p.state, r.debited,
+                (SELECT sum(available_delta)::bigint FROM wallet_entries WHERE account_id=p.account_id),
+                (SELECT count(*) FROM payment_events WHERE intent_id=p.id),
+                (SELECT count(*) FROM audit_log WHERE action='wallet.top_up.reversed' AND target=p.id::text)
+             FROM payment_intents p JOIN browser_topup_reversals r ON r.intent_id=p.id AND r.payer=p.account_id
+             JOIN invoices i ON i.id=r.receipt_id AND i.intent_id=p.id WHERE p.id=$1",
+        ).bind(id).fetch_one(&pool).await?;
+        assert_eq!(
+            (state.as_str(), debited, balance, events, audit),
+            (stored_state, 100, 0, 2, 1)
+        );
+
+        let (cookie, _) = browser_session(&pool, account).await?;
+        for (lang, message) in [("en", "Payment refunded."), ("pl", "Płatność zwrócona.")] {
+            for path in [
+                format!("/{lang}/shop/test-checkout/{id}"),
+                format!("/{lang}/shop/coins?checkout={id}"),
+            ] {
+                let page = app
+                    .clone()
+                    .oneshot(
+                        Request::get(&path)
+                            .header("cookie", &cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(page.status(), StatusCode::OK, "{path}");
+                let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
+                assert!(html.contains(message), "{path}");
+                assert!(!html.contains("value=\"pay\""), "{path}");
+            }
+            let history = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/{lang}/shop/history"))
+                        .header("cookie", &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(history.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(history.into_body(), 65536).await?.to_vec())?;
+            let operation = format!("data-wallet-operation=\"{reversal}\"");
+            assert!(html.contains(&operation));
+            assert!(html.contains("-100 / 0"));
+        }
+        if phase == "rollback" {
+            let history = oteryn_store::purchase::database(
+                pool.clone(),
+                oteryn_store::purchase::Settings {
+                    purchase_enabled: true,
+                    delivery_enabled: true,
+                    environment: "testing".into(),
+                    source_authority: "oteryn-game/store-consumer".into(),
+                    peer_identity: "store-test-peer".into(),
+                    ..Default::default()
+                },
+                false,
+            );
+            let request = format!(
+                r#"{{"contract_version":1,"operation":"ReadStoreHistoryPageV1","source_authority":"oteryn-game/store-consumer","account_id":"{account}","before_entry_id":"0","max_entries":2}}"#
+            );
+            let page: serde_json::Value =
+                serde_json::from_slice(&history.read(request.as_bytes(), true).await?)?;
+            assert_eq!(page["entries"][0]["kind"], "COIN_PACKAGE_REVERSAL");
+            assert_eq!(page["entries"][1]["kind"], "COIN_PACKAGE_CREDIT");
+
+            sqlx::query(
+                "UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE account_id=$1",
+            )
+            .bind(account)
+            .execute(&pool)
+            .await?;
+            let (_, token) = cookie.split_once('=').ok_or("missing session token")?;
+            let download = oteryn_identity::export::stream_download(
+                &pool,
+                &oteryn_identity::export::ExportConfig { enabled: true },
+                token,
+            )
+            .await
+            .map_err(|status| status.to_string())?;
+            let exported: serde_json::Value =
+                serde_json::from_slice(&to_bytes(download, 200_000).await?)?;
+            assert_eq!(exported["payment_intents"][0]["state"], stored_state);
+            assert!(exported["payment_events"].as_array().is_some_and(|events| {
+                events.iter().any(|event| event["state"] == stored_state)
+            }));
+        }
+    }
+    Ok(())
+}
+
 async fn database() -> Result<Option<(PgPool, PgPool, String)>, Box<dyn std::error::Error>> {
     database_with_connections(8).await
 }

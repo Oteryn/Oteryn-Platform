@@ -23,8 +23,8 @@ pub struct Payments<P, A> {
     provider: P,
     accounts: A,
     flags: PaymentFlags,
-    browser_top_up_recovery: bool,
-    browser_refunds: bool,
+    browser_test_wallet: bool,
+    browser_refund_requests: bool,
     native_refunds: bool,
 }
 
@@ -59,8 +59,8 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             provider,
             accounts,
             flags,
-            browser_top_up_recovery: browser_test_wallet_enabled(),
-            browser_refunds: browser_refunds_enabled(),
+            browser_test_wallet: browser_test_wallet_enabled(),
+            browser_refund_requests: browser_refund_requests_enabled(),
             native_refunds: native_test_refunds_enabled(),
         }
     }
@@ -271,7 +271,7 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             return Ok(());
         }
         if self.provider.name() == "test" {
-            if self.browser_refunds
+            if self.browser_refund_requests
                 && browser_credit(db, intent.id, intent.account_id, &intent.amount)
                     .await?
                     .is_some()
@@ -335,9 +335,8 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             amount,
             currency,
         };
-        let recover_browser_top_up = self.browser_top_up_recovery
-            && self.provider.name() == "test"
-            && event.state == IntentState::Succeeded;
+        let browser_test_provider = self.browser_test_wallet && self.provider.name() == "test";
+        let recover_browser_top_up = browser_test_provider && event.state == IntentState::Succeeded;
         let current = IntentState::parse(row.try_get("state")?)?;
         if inserted == 0 {
             let same: bool = sqlx::query_scalar("SELECT intent_id=$3 AND state=$4 AND (browser_reversal_digest IS NULL OR browser_reversal_digest=$5)
@@ -366,7 +365,9 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             .bind(event.intent_id)
             .fetch_one(&mut *tx)
             .await?;
-            if (browser && delivered && !(self.browser_refunds && self.provider.name() == "test"))
+            // A signed reversal still settles a retained credit after maturity
+            // is paused. The writer verifies the bound invoice and wallet credit.
+            if (browser && delivered && !browser_test_provider)
                 || (!browser && event.state == IntentState::Refunded)
             {
                 return Err(Error::IllegalTransition);
@@ -528,7 +529,7 @@ async fn redrive_browser_top_up(
     Ok(())
 }
 
-fn browser_refunds_enabled() -> bool {
+fn browser_refund_requests_enabled() -> bool {
     oteryn_wallet::coin_maturity_enabled() && browser_test_wallet_enabled()
 }
 
@@ -748,7 +749,7 @@ mod tests {
             Active,
             PaymentFlags { enabled: true },
         );
-        payments.browser_top_up_recovery = false;
+        payments.browser_test_wallet = false;
         let payer = Uuid::now_v7();
         let amount = Amount {
             minor_units: 149,
@@ -790,7 +791,7 @@ mod tests {
         );
         assert!(outbox::claim(&pool, 1, 30).await?.is_empty());
 
-        payments.browser_top_up_recovery = true;
+        payments.browser_test_wallet = true;
         assert!(matches!(
             payments.webhook(&body, &[0; 32]).await,
             Err(Error::BadSignature)
@@ -860,7 +861,7 @@ mod tests {
             Active,
             PaymentFlags { enabled: true },
         );
-        payments.browser_top_up_recovery = true;
+        payments.browser_test_wallet = true;
         let payer = Uuid::now_v7();
         let intent = payments
             .create_intent(
@@ -958,7 +959,8 @@ mod tests {
             Active,
             PaymentFlags { enabled: true },
         );
-        payments.browser_refunds = false;
+        payments.browser_refund_requests = false;
+        payments.browser_test_wallet = false;
         let payer = Uuid::now_v7();
         let amount = Amount {
             minor_units: 149,
@@ -1021,7 +1023,8 @@ mod tests {
             payments.webhook(&refund, &signature).await,
             Err(Error::IllegalTransition)
         ));
-        payments.browser_refunds = true;
+        // The signed browser rail stays enabled when maturity is rolled back.
+        payments.browser_test_wallet = true;
         assert!(matches!(
             payments.webhook(&refund, &[0; 32]).await,
             Err(Error::BadSignature)
@@ -1097,7 +1100,7 @@ mod tests {
 
         for legacy in [true, false] {
             // The old process accepted success before the checkout linked the intent.
-            payments.browser_top_up_recovery = !legacy;
+            payments.browser_test_wallet = !legacy;
             let intent = payments.create_intent(payer, amount.clone()).await?;
             sqlx::query(
                 "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,
@@ -1152,7 +1155,7 @@ mod tests {
                     WebhookOutcome::Replay
                 );
                 assert!(outbox::claim(&pool, 1, 60).await?.is_empty());
-                payments.browser_top_up_recovery = true;
+                payments.browser_test_wallet = true;
                 assert!(matches!(
                     payments.webhook(&body, &[0; 32]).await,
                     Err(Error::BadSignature)
