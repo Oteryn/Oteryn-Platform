@@ -124,16 +124,17 @@ async fn report(
         Err(error) => return Err(status(error)),
     };
     match (format, dataset) {
-        ("html", "sessions") => Ok(Html(
-            render::weekly(
-                locale,
-                &report,
-                &token,
-                service.email_enabled(account).await.map_err(status)?,
+        ("html", "sessions") => {
+            let email_enabled = if service.flags.weekly_email {
+                Some(service.email_enabled(account).await.map_err(status)?)
+            } else {
+                None
+            };
+            Ok(
+                Html(render::weekly(locale, &report, &token, email_enabled).map_err(status)?)
+                    .into_response(),
             )
-            .map_err(status)?,
-        )
-        .into_response()),
+        }
         ("json", "sessions" | "drops") => Ok((
             [(
                 header::CONTENT_DISPOSITION,
@@ -386,7 +387,7 @@ pub fn configured_router(pool: PgPool) -> Router {
 pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
     let flags = Flags {
         enabled: get("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Some("true"),
-        weekly_email: false,
+        weekly_email: get(weekly::DELIVERY_MODE_ENV).as_deref() == Some("smtp"),
     };
     router(Reports::with_session_source(pool, flags, get))
 }
