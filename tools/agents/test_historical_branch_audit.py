@@ -209,5 +209,23 @@ class LiveTreeAndClaimTests(unittest.TestCase):
                 audit.active_task_branches(root),
             )
 
+    def test_duplicate_fields_cannot_hide_an_active_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / audit.ACTIVE_TASKS_PATH
+            tasks.mkdir(parents=True)
+            path = tasks / "current.md"
+            for section in ("frontmatter", "checkpoint"):
+                for key in ("branch", "lock_branch"):
+                    with self.subTest(section=section, key=key):
+                        fields = f"{key}: task/live\n{key}: none\n"
+                        if section == "frontmatter":
+                            path.write_text(f"---\n{fields}---\n")
+                        else:
+                            path.write_text(f"## Context checkpoint\n\n```yaml\n{fields}```\n")
+                        with self.assertRaisesRegex(audit.ValidationError, f"duplicate task branch field '{key}'"):
+                            audit.active_task_branches(root)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

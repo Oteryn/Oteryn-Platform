@@ -313,11 +313,15 @@ def active_task_branches(root: Path) -> dict[str, list[str]]:
         fields = [frontmatter.group(1)] if frontmatter else []
         if block is not None:
             fields.append(block)
-        claims = {
-            match.group(1): checkpoint._scalar(match.group(2))
-            for section in fields
-            for match in TASK_BRANCH_RE.finditer(section)
-        }
+        claims: dict[str, str] = {}
+        for section in fields:
+            current: dict[str, str] = {}
+            for match in TASK_BRANCH_RE.finditer(section):
+                key, value = match.groups()
+                if key in current:
+                    raise ValidationError(f"{path}: duplicate task branch field {key!r}")
+                current[key] = checkpoint._scalar(value)
+            claims.update(current)
         for branch in sorted(set(claims.values())):
             if branch.casefold() not in PLACEHOLDER_BRANCHES and not any(char.isspace() for char in branch):
                 result.setdefault(branch, []).append(path.as_posix())

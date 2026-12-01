@@ -70,16 +70,29 @@ async fn audit02_resend_locales_share_source_budget_and_cooldown()
 #[tokio::test]
 async fn verification_preserves_unrelated_session_and_logs_out_own_account()
 -> Result<(), Box<dyn std::error::Error>> {
-    verify_session_ownership(false).await
+    verify_session_ownership(SessionCase::SignedIn).await
+}
+
+#[tokio::test]
+async fn verification_preserves_rotated_unrelated_session() -> Result<(), Box<dyn std::error::Error>>
+{
+    verify_session_ownership(SessionCase::Rotated).await
 }
 
 #[tokio::test]
 async fn verification_preserves_concurrent_sign_in_cookie() -> Result<(), Box<dyn std::error::Error>>
 {
-    verify_session_ownership(true).await
+    verify_session_ownership(SessionCase::ConcurrentSignIn).await
 }
 
-async fn verify_session_ownership(rotated: bool) -> Result<(), Box<dyn std::error::Error>> {
+#[derive(PartialEq)]
+enum SessionCase {
+    SignedIn,
+    Rotated,
+    ConcurrentSignIn,
+}
+
+async fn verify_session_ownership(case: SessionCase) -> Result<(), Box<dyn std::error::Error>> {
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
@@ -87,7 +100,7 @@ async fn verify_session_ownership(rotated: bool) -> Result<(), Box<dyn std::erro
     let b: oteryn_identity::AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale) VALUES('verify-b@example.test','unused','en') RETURNING id").fetch_one(&db.pool).await?;
     let raw = "c".repeat(64);
     let hash = Sha256::digest(raw.as_bytes()).to_vec();
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,$2,'regression',repeat('d',64),now()+interval '1 hour',now()+interval '1 day')").bind(&hash).bind((!rotated).then_some(a)).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,$2,'regression',repeat('d',64),now()+interval '1 hour',now()+interval '1 day')").bind(&hash).bind((case != SessionCase::ConcurrentSignIn).then_some(a)).execute(&db.pool).await?;
     let app = crate::router(
         AppState {
             db: db.pool.clone(),
@@ -97,13 +110,14 @@ async fn verify_session_ownership(rotated: bool) -> Result<(), Box<dyn std::erro
     .layer(Extension(ConnectInfo(
         "192.0.2.81:1234".parse::<std::net::SocketAddr>()?,
     )));
+    let rotated = case != SessionCase::SignedIn;
     if rotated {
         // Model the committed state of a concurrent rotation at the verification boundary.
         sqlx::query(
             "CREATE FUNCTION rotate_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 UPDATE web_sessions SET id_hash=decode(repeat('12',32),'hex'),
-                    account_id=(SELECT id FROM accounts WHERE id<>NEW.id),
+                    account_id=COALESCE(account_id,(SELECT id FROM accounts WHERE id<>NEW.id)),
                     sudo_until=now()+interval '1 minute';
                 RETURN NEW;
             END $$",
