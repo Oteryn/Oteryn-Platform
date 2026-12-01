@@ -16,13 +16,31 @@ use oteryn_identity::{
     AccountId,
     accounts::{address_available, claim_lock, normalize_email},
     consents::FeatureFlags,
-    password, reset, verify,
+    login, password, reset, verify,
 };
 use serde::Deserialize;
+use sqlx::types::uuid::{Uuid, Variant};
 const FLASH: SessionKey<String> = SessionKey::new("identity.verification_flash");
 /// Pending referral code set by the community referral link (anonymous browsers).
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
+const RETURN: SessionKey<serde_json::Value> = SessionKey::new(login::RETURN_KEY);
 const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
+
+fn valid_return(target: &str) -> bool {
+    if login::authorize_return(target) {
+        return true;
+    }
+    // Match the checkout producer's path and canonical UUIDv7 requirement.
+    let Some(order) = target.strip_prefix("/native-account/coin-checkout/") else {
+        return false;
+    };
+    Uuid::parse_str(order).is_ok_and(|id| {
+        id.get_version_num() == 7
+            && id.get_variant() == Variant::RFC4122
+            && id.hyphenated().to_string() == order
+    })
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -197,7 +215,16 @@ async fn verification(
         if current.is_some_and(|account| account != id) {
             return message(language, &session, "verify-success", StatusCode::OK).await;
         }
-        // The fresh anonymous session keeps only a pending referral code.
+        // Carry the legacy return only from this browser's anonymous session.
+        let target = if current.is_none() {
+            session
+                .get(RETURN)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .filter(|value| value.as_str().is_some_and(valid_return))
+        } else {
+            None
+        };
         let referral = session
             .get(REFERRAL)
             .await
@@ -205,6 +232,12 @@ async fn verification(
         crate::session::rotate(&session, crate::session::PrivilegeChange::Logout)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Some(target) = target {
+            session
+                .set(RETURN, &target)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
         if let Some(code) = referral {
             session
                 .set(REFERRAL, &code)
