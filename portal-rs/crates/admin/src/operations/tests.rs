@@ -216,7 +216,7 @@ async fn reads_success_and_bad_input() -> TestResult {
             .ok_or("numeric counter for the policy")
     };
     let before = saturated(
-        rate_rows(&pool)
+        rate_rows(&pool, false)
             .await
             .map_err(|status| status.to_string())?,
     )?;
@@ -224,7 +224,7 @@ async fn reads_success_and_bad_input() -> TestResult {
         // Extra denied charges must still contribute only one saturated window.
         let _ = limiter.check(policy, std::slice::from_ref(&keys)).await;
     }
-    let rate = rate_rows(&pool)
+    let rate = rate_rows(&pool, false)
         .await
         .map_err(|status| status.to_string())?;
     assert_eq!(saturated(rate)?, before + 1);
@@ -235,7 +235,7 @@ async fn reads_success_and_bad_input() -> TestResult {
         ('identity-registration-attempt',decode(repeat('02',32),'hex'),now()-interval '3 minutes',3,3,false),
         ('identity-registration-attempt',decode(repeat('03',32),'hex'),now()-interval '2 minutes',3,2,false)")
         .execute(&pool).await?;
-    let registration_rows = rate_rows(&pool).await.map_err(|s| s.to_string())?;
+    let registration_rows = rate_rows(&pool, false).await.map_err(|s| s.to_string())?;
     assert!(
         registration_rows.contains(
             &["identity-registration-attempt", "5", "120", "1"]
@@ -294,6 +294,7 @@ async fn reads_success_and_bad_input() -> TestResult {
         .route(ROUTES[4].0, get(system_health))
         .with_state(pool.clone())
         .layer(Extension(IngestAvailability(false)))
+        .layer(Extension(PlayersQuotas(false)))
         .layer(Extension(StatisticsSlots::new()));
     for &(path, query, expected) in ROUTES {
         let response = send(app.clone(), path, query).await?;
@@ -658,5 +659,296 @@ async fn account_export_flag_requires_both_composed_routes() -> TestResult {
         );
         assert!(String::from_utf8_lossy(&body).contains(&expected));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_player_rolling_quota_denials_in_html_and_csv() -> TestResult {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = PgPool::connect(&url).await?;
+    let name = format!("player_quota_test_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+        .execute(&root)
+        .await?;
+    let options = url
+        .parse::<sqlx::postgres::PgConnectOptions>()?
+        .database(&name);
+    let pool = PgPool::connect_with(options.clone()).await?;
+    oteryn_db::migrate(&pool).await?;
+    let actor: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('staff@quota.test','unused','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    let player: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('player@quota.test','unused','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='platform_admin'",
+    )
+    .bind(actor)
+    .execute(&pool)
+    .await?;
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(&pool, actor).await?;
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(&pool)
+        .await?;
+    let compose = |pool: &PgPool, players: bool| -> TestResult<Router> {
+        let lookup = |key: &str| match key {
+            "OTERYN_ADMIN_PLAYERS" => Some(players.to_string()),
+            "OTERYN_ADMIN_PANEL" => Some("true".into()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("19".repeat(32)),
+            _ => None,
+        };
+        let identity = web::PortalIdentity::configured_from(pool.clone(), &lookup);
+        Ok(web::panel_router_with_confirmation(
+            pool.clone(),
+            web::config_from(&lookup)?,
+            identity.clone(),
+            identity,
+            players,
+            false,
+        )
+        .merge(crate::players::http::configured_router_from(
+            pool.clone(),
+            &lookup,
+        )?)
+        .merge(operations_router(
+            pool.clone(),
+            IngestAvailability(false),
+            &lookup,
+        )?))
+    };
+    let get = |path: &str, lang: &str| {
+        Request::get(path)
+            .header(header::HOST, "staff.test")
+            .header(header::COOKIE, &cookie)
+            .header(header::ACCEPT_LANGUAGE, lang)
+            .body(Body::empty())
+    };
+    let detail = format!("/admin/players/{player}");
+    let search = format!("/admin/players?field=account-id&q={player}");
+    let post = |action: &str, value: &str, token: &str| {
+        Request::post(&detail)
+            .header(header::HOST, "staff.test")
+            .header(header::ORIGIN, "https://staff.test")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={token}&action={action}&value={value}&reason=Support"
+            )))
+    };
+    let html_path = ROUTES[1].0;
+    let csv_path = ROUTES[2].0;
+    let off = compose(&pool, false)?;
+    for path in [&search, &detail] {
+        assert_eq!(
+            off.clone().oneshot(get(path, "en")?).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        off.clone()
+            .oneshot(post("edit-locale", "pl", &csrf)?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let home = off.clone().oneshot(get("/admin", "en")?).await?;
+    assert_eq!(home.status(), StatusCode::OK);
+    let home = to_bytes(home.into_body(), 256 * 1024).await?;
+    assert!(!String::from_utf8_lossy(&home).contains("href=\"/admin/players\""));
+
+    let app = compose(&pool, true)?;
+    let home = app.clone().oneshot(get("/admin", "pl")?).await?;
+    let home = to_bytes(home.into_body(), 256 * 1024).await?;
+    assert!(String::from_utf8_lossy(&home).contains("href=\"/admin/players\""));
+    assert_eq!(
+        app.clone().oneshot(get(&detail, "en")?).await?.status(),
+        StatusCode::OK
+    );
+    for (request, status) in [
+        (
+            get("/admin/players?field=account-id&q=bad", "pl")?,
+            StatusCode::BAD_REQUEST,
+        ),
+        (post("edit-locale", "bad", &csrf)?, StatusCode::BAD_REQUEST),
+        (post("edit-locale", "pl", "wrong")?, StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(app.clone().oneshot(request).await?.status(), status);
+    }
+
+    // Pre-existing rolling rows may contain admissions that have already expired.
+    sqlx::query(
+        "INSERT INTO community_ingest_budgets(publisher,route,admitted_at)
+         SELECT $1,route,ARRAY[extract(epoch FROM clock_timestamp())::double precision - 61]
+         FROM (VALUES ('staff.players.search'), ('staff.players.contact')) AS policies(route)",
+    )
+    .bind(actor.as_bytes().as_slice())
+    .execute(&pool)
+    .await?;
+    for _ in 0..30 {
+        let result = app.clone().oneshot(get(&search, "en")?).await?;
+        assert_eq!(result.status(), StatusCode::OK);
+        let body = to_bytes(result.into_body(), 256 * 1024).await?;
+        assert!(String::from_utf8_lossy(&body).contains(&detail));
+    }
+    for (action, value) in [
+        ("edit-email", "corrected%40quota.test"),
+        ("edit-locale", "pl"),
+        ("edit-locale", "en"),
+        ("edit-locale", "pl"),
+        ("edit-locale", "en"),
+        ("edit-locale", "pl"),
+    ] {
+        let result = app.clone().oneshot(post(action, value, &csrf)?).await?;
+        assert_eq!(result.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            result.headers()[header::LOCATION],
+            format!("{detail}?edited=true")
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM web_rate_limits WHERE limiter_name IN
+               ('staff.players.search', 'staff.players.contact')",
+        )
+        .fetch_one(&pool)
+        .await?,
+        0,
+        "reaching capacity alone does not prove a denial"
+    );
+    for request in [
+        get(&search, "pl")?,
+        get(&search, "en")?,
+        post("edit-locale", "en", &csrf)?,
+        post("edit-email", "refused%40quota.test", &csrf)?,
+    ] {
+        let result = app.clone().oneshot(request).await?;
+        assert_eq!(result.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(result.headers()[header::RETRY_AFTER], "60");
+    }
+    let state: (String, String, i64) = sqlx::query_as(
+        "SELECT email,locale,(SELECT count(*) FROM audit_log
+           WHERE action='players.account.edited' AND target=$1::uuid::text)
+         FROM accounts WHERE id=$1",
+    )
+    .bind(player)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(state, ("corrected@quota.test".into(), "pl".into(), 6));
+
+    // A new router with its own connections sees the committed evidence.
+    drop(app);
+    drop(off);
+    pool.close().await;
+    let pool = PgPool::connect_with(options.clone()).await?;
+    let app = compose(&pool, true)?;
+    let off = compose(&pool, false)?;
+    for (lang, title) in [("en", "Rate limits"), ("pl", "Limity żądań")] {
+        let html = app.clone().oneshot(get(html_path, lang)?).await?;
+        let csv = app.clone().oneshot(get(csv_path, lang)?).await?;
+        assert_eq!(html.status(), StatusCode::OK);
+        assert_eq!(csv.status(), StatusCode::OK);
+        let html = to_bytes(html.into_body(), 256 * 1024).await?;
+        let html = String::from_utf8_lossy(&html);
+        let csv = to_bytes(csv.into_body(), 16 * 1024).await?;
+        let csv = String::from_utf8_lossy(&csv);
+        assert!(html.contains(&format!("<h1>{title}</h1>")));
+        assert!(html.contains(&format!("href=\"{csv_path}\"")));
+        for (policy, limit) in [("staff.players.search", 30), ("staff.players.contact", 6)] {
+            let row =
+                format!("<th scope=\"row\">{policy}</th><td>{limit}</td><td>60</td><td>1</td>");
+            assert!(html.contains(&row), "{lang}: missing {row}");
+            let row = format!("{policy},{limit},60,1");
+            assert_eq!(csv.lines().filter(|line| *line == row).count(), 1, "{row}");
+        }
+        for path in [html_path, csv_path] {
+            let response = off.clone().oneshot(get(path, lang)?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let content = to_bytes(response.into_body(), 256 * 1024).await?;
+            let content = String::from_utf8_lossy(&content);
+            assert!(content.contains("identity-login"));
+            assert!(!content.contains("staff.players."));
+        }
+    }
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM web_rate_limits r
+         JOIN community_ingest_budgets b ON b.route=r.limiter_name
+           AND r.key_hash=sha256(b.publisher)
+           AND r.window_start=to_timestamp(b.admitted_at[1])
+         WHERE b.publisher=$1 AND r.denied AND r.count=r.limit_threshold+1",
+    )
+    .bind(actor.as_bytes().as_slice())
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(
+        recorded, 2,
+        "evidence is keyed to the oldest live admission"
+    );
+
+    // The rolling window ages independently of the calendar minute.
+    sqlx::query(
+        "UPDATE community_ingest_budgets
+         SET admitted_at=ARRAY[extract(epoch FROM clock_timestamp())::double precision - 61]
+         WHERE publisher=$1",
+    )
+    .bind(actor.as_bytes().as_slice())
+    .execute(&pool)
+    .await?;
+    for (request, status) in [
+        (get(&search, "pl")?, StatusCode::OK),
+        (post("edit-locale", "en", &csrf)?, StatusCode::SEE_OTHER),
+    ] {
+        assert_eq!(app.clone().oneshot(request).await?.status(), status);
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT locale FROM accounts WHERE id=$1")
+            .bind(player)
+            .fetch_one(&pool)
+            .await?,
+        "en"
+    );
+
+    // The worker's regular cleanup expires older evidence and retains both recent windows.
+    sqlx::query(
+        "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold,denied)
+         SELECT limiter_name,key_hash,window_start - interval '2 hours',count,limit_threshold,denied
+         FROM web_rate_limits WHERE limiter_name IN ('staff.players.search', 'staff.players.contact')",
+    )
+    .execute(&pool)
+    .await?;
+    let worker = oteryn_web::ratelimit::RateLimitCleanup {
+        pool: PgPool::connect_with(options).await?,
+    };
+    assert_eq!(worker.clean().await?, 2);
+    assert_eq!(worker.clean().await?, 0);
+    let csv = app.clone().oneshot(get(csv_path, "en")?).await?;
+    assert_eq!(csv.status(), StatusCode::OK);
+    let csv = to_bytes(csv.into_body(), 16 * 1024).await?;
+    let csv = String::from_utf8_lossy(&csv);
+    assert!(
+        csv.lines()
+            .any(|line| line == "staff.players.search,30,60,1")
+    );
+    assert!(
+        csv.lines()
+            .any(|line| line == "staff.players.contact,6,60,1")
+    );
+    worker.pool.close().await;
+
+    drop(app);
+    drop(off);
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {name}")))
+        .execute(&root)
+        .await?;
     Ok(())
 }

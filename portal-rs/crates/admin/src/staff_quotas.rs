@@ -1,4 +1,4 @@
-//! Fixed one-minute quotas shared by staff handlers and the inventory.
+//! One-minute quotas shared by staff handlers and the inventory.
 
 pub(crate) type MinuteQuota = (&'static str, i64);
 
@@ -10,3 +10,8 @@ pub(crate) const MAIL_OUTBOX_CHANGE: MinuteQuota = ("mail-outbox-change", 30);
 pub(crate) const MAIL_OUTBOX_BATCH: MinuteQuota = ("mail-outbox-batch", 5);
 pub(crate) const OPERATIONAL_MAIL_PREVIEW: MinuteQuota = ("operational-mail-preview", 5);
 pub(crate) const OPERATIONAL_MAIL_REVIEW: MinuteQuota = ("operational-mail-review", 15);
+
+pub(crate) type RollingQuota = (&'static str, u16);
+
+pub(crate) const PLAYER_SEARCH: RollingQuota = ("staff.players.search", 30);
+pub(crate) const PLAYER_CONTACT: RollingQuota = ("staff.players.contact", 6);

@@ -81,7 +81,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         let edit = staff_account::Edit::parse(field, value)?;
         self.target(id).await?;
         if matches!(field, Field::Email | Field::Locale) {
-            self.admit(context.account, "staff.players.contact", 6)
+            self.admit(context.account, staff_quotas::PLAYER_CONTACT)
                 .await?;
         }
         let mut tx = self.pool.begin().await?;

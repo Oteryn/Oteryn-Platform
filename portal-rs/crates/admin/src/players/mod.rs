@@ -3,6 +3,7 @@
 use crate::{
     audit::{self, AuditContext, Entry},
     rbac::{AccountStateReader, Authorizer, CheckContext, Permission},
+    staff_quotas,
 };
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
@@ -227,8 +228,30 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         tx.commit().await?;
         Ok(())
     }
-    async fn admit(&self, actor: Uuid, route: &str, limit: u16) -> Result<(), Error> {
-        if !oteryn_db::ingest_budget::admit(&self.pool, actor.as_bytes(), route, limit).await? {
+    async fn admit(
+        &self,
+        actor: Uuid,
+        (route, limit): staff_quotas::RollingQuota,
+    ) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        let denied_window =
+            oteryn_db::ingest_budget::admit_in(&mut tx, actor.as_bytes(), route, limit).await?;
+        if let Some(window_start) = denied_window {
+            // Repeated denials with the same oldest live admission share one inventory row.
+            sqlx::query(
+                "INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold,denied)
+                 VALUES($1,sha256(uuid_send($2)),to_timestamp($3),$4::bigint+1,$4,true)
+                 ON CONFLICT (limiter_name,key_hash,window_start) DO NOTHING",
+            )
+            .bind(route)
+            .bind(actor)
+            .bind(window_start)
+            .bind(i64::from(limit))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        if denied_window.is_some() {
             return Err(Error::RateLimited);
         }
         Ok(())
@@ -246,7 +269,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         if matches!(query, SearchQuery::Character(..)) && !self.flags.characters {
             return Err(Error::NotFound);
         }
-        self.admit(context.account, "staff.players.search", 30)
+        self.admit(context.account, staff_quotas::PLAYER_SEARCH)
             .await?;
         let results = self.accounts.search(query).await?;
         if results.len() > search::LIMIT {

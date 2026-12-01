@@ -25,6 +25,9 @@ pub struct InternalListenerRunning(pub bool);
 #[derive(Clone, Copy, Debug)]
 pub struct AccountExportReachable(pub bool);
 
+#[derive(Clone, Copy)]
+struct PlayersQuotas(bool);
+
 type ReadResult = Result<Response, StatusCode>;
 
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
@@ -43,7 +46,10 @@ fn operations_router(
         .layer(Extension(StatisticsSlots::new()));
     let limits = Router::new()
         .route("/admin/operations/rate-limits", get(rate_limits))
-        .route("/admin/operations/rate-limits.csv", get(rate_export));
+        .route("/admin/operations/rate-limits.csv", get(rate_export))
+        .layer(Extension(PlayersQuotas(
+            lookup("OTERYN_ADMIN_PLAYERS").as_deref() == Some("true"),
+        )));
     let flags = Router::new()
         .route("/admin/operations/flags", get(effective_flags))
         .layer(Extension(ingest));
@@ -306,7 +312,7 @@ async fn statistics(
     page.response()
 }
 
-async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
+async fn rate_rows(pool: &PgPool, players_enabled: bool) -> Result<Rows, StatusCode> {
     let registration = bounded(pool, |connection| {
         Box::pin(async {
             Ok(oteryn_identity::abuse::policy::read(connection)
@@ -349,11 +355,22 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
         .chain(identity)
         .chain(staff)
         .collect();
+    if players_enabled {
+        policies.extend(
+            [staff_quotas::PLAYER_SEARCH, staff_quotas::PLAYER_CONTACT].map(|(name, limit)| {
+                (
+                    name,
+                    i64::from(limit),
+                    i64::from(oteryn_db::ingest_budget::WINDOW_SECONDS),
+                )
+            }),
+        );
+    }
     policies.sort_unstable_by_key(|policy| policy.0);
     let names: Vec<_> = policies.iter().map(|policy| policy.0).collect();
     let thresholds: Vec<_> = policies.iter().map(|policy| policy.1).collect();
-    // The counter saturates at limit + 1. Each saturated window proves at least
-    // one denied key charge, but cannot tell us how many later charges it denied.
+    // Each row proves at least one denial for a key and window. Legacy fixed
+    // counters infer denial from saturation. Rolling policies mark it explicitly.
     let counts = bounded(pool, |connection| {
         Box::pin(
             sqlx::query_scalar::<_, i64>(
@@ -387,6 +404,7 @@ async fn rate_rows(pool: &PgPool) -> Result<Rows, StatusCode> {
 
 async fn rate_limits(
     State(pool): State<PgPool>,
+    Extension(PlayersQuotas(players_enabled)): Extension<PlayersQuotas>,
     RawQuery(raw): RawQuery,
     headers: HeaderMap,
     chrome: Option<Extension<oteryn_ui::Chrome>>,
@@ -396,17 +414,21 @@ async fn rate_limits(
         web::page_language(&headers, chrome.as_deref()),
         "ops-rate-limits",
         &["ops-policy", "ops-limit", "ops-window", "ops-saturated"],
-        rate_rows(&pool).await?,
+        rate_rows(&pool, players_enabled).await?,
     );
     page.note = "ops-rate-note";
     page.export = true;
     page.response()
 }
 
-async fn rate_export(State(pool): State<PgPool>, RawQuery(raw): RawQuery) -> ReadResult {
+async fn rate_export(
+    State(pool): State<PgPool>,
+    Extension(PlayersQuotas(players_enabled)): Extension<PlayersQuotas>,
+    RawQuery(raw): RawQuery,
+) -> ReadResult {
     no_query(raw.as_deref())?;
     let mut csv = String::from("policy,limit,window_seconds,saturated_key_windows_last_hour\r\n");
-    for row in rate_rows(&pool).await? {
+    for row in rate_rows(&pool, players_enabled).await? {
         // Policy names are static identifiers. All other columns are integers.
         csv.push_str(&row.join(","));
         csv.push_str("\r\n");
