@@ -771,7 +771,10 @@ async fn credit_return(
         .execute(&mut *db)
         .await?;
     }
-    // Project paid top-ups using the debt that remains after this return.
-    after.apply(ledger::incoming_capacity_in(db, account).await?, 0)?;
+    // A release consumes no new capacity. For net-new coins, project paid
+    // top-ups using the debt that remains after this return.
+    if gross.saturating_add(reserved_delta) > 0 {
+        after.apply(ledger::incoming_capacity_in(db, account).await?, 0)?;
+    }
     Ok(surplus - remaining)
 }

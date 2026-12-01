@@ -601,6 +601,312 @@ fn recovery_package() -> Package {
 }
 
 #[tokio::test]
+async fn postgres_worker_settles_fitting_overcommitted_checkout() -> TestResult {
+    use crate::{
+        wallet_topup::{Delivery, Policy},
+        worker::{Handler, Registry},
+    };
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use oteryn_wallet::{HistoryPage, Ledger, MAX_BALANCE, WalletFlags};
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, admin, schema) = database()
+        .await?
+        .ok_or("top-up settlement requires PostgreSQL")?;
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,email_verified_at,password_hash,status,locale)
+         VALUES('overcommitted@example.invalid',now(),'unused','active','pl') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+        .bind(account)
+        .execute(&pool)
+        .await?;
+    let adjustment = "WITH op AS (
+         INSERT INTO wallet_operations(id,kind,account_id,amount)
+         VALUES(uuidv7(),'adjustment',$1,$2) RETURNING id
+     )
+     INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+     SELECT uuidv7(),id,$1,$2,0 FROM op";
+    let max = MAX_BALANCE;
+    sqlx::query(adjustment)
+        .bind(account)
+        .bind(max - 60)
+        .execute(&pool)
+        .await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await?;
+    oteryn_wallet::reserve_incoming_in(&mut tx, Uuid::now_v7(), account, 9).await?;
+    tx.commit().await?;
+    let (cookie, csrf) = browser_session(&pool, account).await?;
+    let topups = recovery_topups(
+        &pool,
+        vec![
+            Package {
+                key: "large".into(),
+                coins: 30,
+                ..recovery_package()
+            },
+            Package {
+                key: "small".into(),
+                coins: 20,
+                ..recovery_package()
+            },
+        ],
+    )?;
+    let app = |top_ups| {
+        oteryn_store::web::router(
+            pool.clone(),
+            oteryn_store::web::Flags {
+                shop: true,
+                top_ups,
+                ..Default::default()
+            },
+            oteryn_store::web::configured_backend(pool.clone(), Some(topups.clone())),
+            vec!["https://portal.example".into()],
+        )
+    };
+    let get = |path: &str| {
+        Request::get(path)
+            .header("cookie", &cookie)
+            .body(Body::empty())
+    };
+    let mut intents = Vec::new();
+    for (lang, package) in [("en", "large"), ("pl", "small")] {
+        let coins_page = format!("/{lang}/shop/coins");
+        let disabled = app(false).oneshot(get(&coins_page)?).await?;
+        assert_eq!(disabled.status(), StatusCode::OK);
+        let body = to_bytes(disabled.into_body(), 65536).await?;
+        assert!(!String::from_utf8_lossy(&body).contains(&format!("action=\"{coins_page}\"")));
+        let response = app(true)
+            .oneshot(browser_post(
+                &coins_page,
+                &cookie,
+                format!(
+                    "_csrf={csrf}&operation={}&package={package}",
+                    Uuid::now_v7()
+                ),
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let checkout = response.headers()["location"].to_str()?;
+        let intent = Uuid::parse_str(checkout.rsplit('/').next().ok_or("missing intent")?)?;
+        assert_eq!(
+            app(false).oneshot(get(checkout)?).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        let payment =
+            |token: &str| browser_post(checkout, &cookie, format!("_csrf={token}&action=pay"));
+        assert_eq!(
+            app(true).oneshot(payment("invalid")?).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app(true).oneshot(payment(&csrf)?).await?.status(),
+            StatusCode::SEE_OTHER
+        );
+        intents.push(intent);
+    }
+    let [large, small] = intents.try_into().map_err(|_| "expected two checkouts")?;
+    // The previous staff adjustment path committed this entry after both checkouts paid.
+    sqlx::query(adjustment)
+        .bind(account)
+        .bind(31_i64)
+        .execute(&pool)
+        .await?;
+
+    let worker = pool
+        .options()
+        .clone()
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let (id, kind, payload, attempts) = sqlx::query_as(
+        "SELECT id,kind,payload::text,attempts FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1",
+    ).bind(small.to_string()).fetch_one(&worker).await?;
+    let job = oteryn_db::outbox::Job {
+        id,
+        kind,
+        payload,
+        attempts,
+    };
+    let delivery = Delivery {
+        pool: worker.clone(),
+        payments_enabled: true,
+        wallet_enabled: true,
+    };
+    for (payments_enabled, wallet_enabled) in [(false, true), (true, false)] {
+        let off = Delivery {
+            payments_enabled,
+            wallet_enabled,
+            ..delivery.clone()
+        };
+        assert_eq!(off.run(&job).await, Err("top-up features disabled".into()));
+    }
+    let mut bad_job = job.clone();
+    let mut payload: oteryn_payments::TopUpJob = serde_json::from_str(&bad_job.payload)?;
+    payload.amount += 1;
+    bad_job.payload = serde_json::to_string(&payload)?;
+    assert_eq!(
+        delivery.run(&bad_job).await,
+        Err("top-up checkout/intent/job mismatch".into())
+    );
+
+    let ledger = Ledger::new(
+        pool.clone(),
+        WalletFlags { enabled: true },
+        Policy,
+        Policy,
+        Policy,
+    );
+    assert_eq!(ledger.balance(account).await?.available, max - 29);
+    let mut registry = Registry::default();
+    registry.register("wallet.top_up", Arc::new(delivery))?;
+    assert_eq!(registry.batch(&worker).await?, 2);
+    let jobs: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT state,last_error FROM outbox WHERE kind='wallet.top_up' ORDER BY idempotency_key=$1",
+    ).bind(small.to_string()).fetch_all(&pool).await?;
+    assert_eq!(
+        jobs,
+        [
+            (
+                String::from("pending"),
+                Some(String::from("top-up wallet refused"))
+            ),
+            (String::from("done"), None)
+        ]
+    );
+    assert_eq!(ledger.balance(account).await?.available, max - 9);
+    assert!(ledger.operation(large).await?.is_none());
+    assert_eq!(
+        ledger
+            .operation(small)
+            .await?
+            .ok_or("missing credit")?
+            .amount,
+        20
+    );
+    assert_eq!(
+        ledger.history(account, HistoryPage::default()).await?[0].operation_id,
+        small
+    );
+
+    for (lang, credited) in [
+        ("en", "coins have been credited"),
+        ("pl", "coiny zostały zaksięgowane"),
+    ] {
+        let status = app(true)
+            .oneshot(get(&format!("/{lang}/shop/coins?checkout={small}"))?)
+            .await?;
+        assert_eq!(status.status(), StatusCode::OK);
+        let text = to_bytes(status.into_body(), 65536).await?;
+        assert!(String::from_utf8_lossy(&text).contains(credited));
+    }
+
+    sqlx::query(
+        "UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE account_id=$1",
+    )
+    .bind(account)
+    .execute(&pool)
+    .await?;
+    let (_, token) = cookie.split_once('=').ok_or("missing session token")?;
+    let export = oteryn_identity::export::stream_download(
+        &pool,
+        &oteryn_identity::export::ExportConfig { enabled: true },
+        token,
+    )
+    .await
+    .map_err(|status| status.to_string())?;
+    let export: serde_json::Value = serde_json::from_slice(&to_bytes(export, 1024 * 1024).await?)?;
+    assert!(
+        export["wallet_entries"]
+            .as_array()
+            .ok_or("missing wallet entries")?
+            .iter()
+            .any(|row| row["operation_id"] == small.to_string() && row["available_delta"] == 20)
+    );
+    assert!(
+        export["wallet_operations"]
+            .as_array()
+            .ok_or("missing wallet operations")?
+            .iter()
+            .any(|row| row["id"] == small.to_string() && row["kind"] == "top_up")
+    );
+
+    let mut snapshot = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *snapshot)
+        .await?;
+    let staff_wallet = oteryn_wallet::admin_view::read_in(&mut snapshot, account, None)
+        .await?
+        .ok_or("missing staff wallet")?;
+    assert_eq!(staff_wallet.balance.available, max - 9);
+    snapshot.commit().await?;
+
+    // Re-deliver after a worker restart, as after losing an acknowledgement.
+    worker.close().await;
+    let restarted = pool
+        .options()
+        .clone()
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let delivery = Delivery {
+        pool: restarted.clone(),
+        payments_enabled: true,
+        wallet_enabled: true,
+    };
+    delivery.run(&job).await?;
+    assert_eq!(ledger.balance(account).await?.available, max - 9);
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE request_id=$1 AND action='wallet.top_up.credited'",
+    )
+    .bind(small)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(audited, 1);
+
+    // The first debit makes the larger credit fit the raw balance, but the
+    // payout already has nine coins of capacity. A later debit frees that room.
+    let mut registry = Registry::default();
+    registry.register("wallet.top_up", Arc::new(delivery))?;
+    for (debit, attempts, state, available) in
+        [(-21_i64, 2, "pending", max - 30), (-9, 3, "done", max - 9)]
+    {
+        sqlx::query(adjustment)
+            .bind(account)
+            .bind(debit)
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "UPDATE outbox SET run_after=now() WHERE kind='wallet.top_up' AND idempotency_key=$1",
+        )
+        .bind(large.to_string())
+        .execute(&pool)
+        .await?;
+        assert_eq!(registry.batch(&restarted).await?, 1);
+        let row: (String, i32) = sqlx::query_as(
+            "SELECT state,attempts FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1",
+        )
+        .bind(large.to_string())
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(row, (state.into(), attempts));
+        assert_eq!(ledger.balance(account).await?.available, available);
+    }
+    restarted.close().await;
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&admin, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_concurrent_legacy_checkout_retries_keep_original_binding() -> TestResult {
     let Some((pool, admin, schema)) = database().await? else {
         return Ok(());

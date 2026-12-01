@@ -705,6 +705,136 @@ async fn postgres_own_use_release_after_flag_off_restores_original_lots() {
 }
 
 #[tokio::test]
+async fn postgres_overcommitted_wallet_accepts_rejected_rename_receipt() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("hold release requires PostgreSQL");
+    let mut service = Services::new(db.pool.clone(), settings());
+    service.coin_maturity = true;
+    let (account, character) = (Uuid::now_v7(), Uuid::now_v7());
+    let max = oteryn_wallet::MAX_BALANCE;
+    seed(&service, account, character, max - 29 - 70).await;
+    service_purchase_lot(&service, account, 70, 1, 30).await;
+    let original = service_lots(&service, account).await;
+    let command = service.request(account, rename(character)).await.unwrap();
+
+    // Succeeded checkout rows carried across the upgrade, with only 29
+    // coins of actual headroom after the historical adjustment.
+    sqlx::query(
+        "WITH intents AS (
+            INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+            SELECT id,$1,'test',id::text,149,'EUR','succeeded' FROM (VALUES (uuidv7()),(uuidv7())) v(id)
+            RETURNING id
+         )
+         INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id)
+         SELECT id,$1,'test',20 + 10 * (row_number() OVER (ORDER BY id) - 1),149,'EUR',id FROM intents",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let rejected = receipt(&command, false, 3);
+    let path = "/internal/v2/game-auth/character-commands/receipt";
+    let mut disabled = settings();
+    disabled.exchange_enabled = false;
+    assert_eq!(
+        http(
+            router(Services::new(db.pool.clone(), disabled), identities()),
+            path,
+            &rejected,
+            1
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // Recreate the service with maturity off. The stored hold still uses its
+    // original allocation path and only the command-authority peer can settle it.
+    let mut receiver = Services::new(db.pool.clone(), settings());
+    receiver.coin_maturity = false;
+    let app = router(receiver, identities());
+    assert_eq!(
+        http(app.clone(), path, &rejected, 2).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(balance(&service, account).await, (max - 99, 70));
+    let pending = "/internal/v2/game-auth/character-commands/pending";
+    let (status, before) = http(app.clone(), pending, &list(2), 1).await;
+    assert_eq!(status, StatusCode::OK);
+    let operation = command.operation_id.to_string();
+    assert!(before.contains(&operation));
+    for _ in 0..2 {
+        assert_eq!(
+            http(app.clone(), path, &rejected, 1).await.0,
+            StatusCode::OK
+        );
+    }
+    let (status, after) = http(app.clone(), pending, &list(2), 1).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!after.contains(&operation));
+    assert_eq!(
+        http(app, path, &receipt(&command, true, 3), 1).await.0,
+        StatusCode::CONFLICT
+    );
+    let saved: (String, String, String, i64) = sqlx::query_as(
+        "SELECT c.receipt_json,o.financial_state,r.status,
+                (SELECT count(*) FROM wallet_operations WHERE reference_id=r.id AND kind='release')
+         FROM character_commands c JOIN character_service_orders o ON o.operation_id=c.id
+         JOIN wallet_reservations r ON r.id=o.reservation_id WHERE c.id=$1 AND c.state='TERMINAL'",
+    )
+    .bind(command.operation_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(saved, (rejected, "RELEASED".into(), "released".into(), 1));
+    assert_eq!(balance(&service, account).await, (max - 29, 0));
+    assert_eq!(service_lots(&service, account).await, original);
+    for (lang, released) in [
+        ("en", "Coins released back to the wallet"),
+        ("pl", "Zwolniono coiny do portfela"),
+    ] {
+        let page = browser::show_with(
+            &service,
+            Some(account),
+            &character.to_string(),
+            lang,
+            String::new(),
+        )
+        .await;
+        assert_eq!(page.status(), StatusCode::OK);
+        let body = to_bytes(page.into_body(), 65536).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains(released));
+    }
+    let token = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+            idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES($1,$2,repeat('b',64),'test',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(account)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let exported = oteryn_identity::export::stream_download(
+        &db.pool,
+        &oteryn_identity::export::ExportConfig { enabled: true },
+        &token,
+    )
+    .await
+    .unwrap();
+    let bytes = to_bytes(exported, 1024 * 1024).await.unwrap();
+    let export: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        export["character_service_orders"][0]["financial_state"],
+        "RELEASED"
+    );
+    db.close().await;
+}
+
+#[tokio::test]
 async fn postgres_own_use_keeps_debt_and_owner_checks() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::open()

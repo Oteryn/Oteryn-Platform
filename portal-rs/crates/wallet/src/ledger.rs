@@ -485,8 +485,25 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
                 result => result?,
             }
         }
-        credit(tx, key, account, amount).await?;
-        let after = balance(tx, account).await?;
+        let after = if self.adjustment_kind == AdjustmentKind::TopUp
+            && paid_checkout_in(tx, key, account, amount).await?
+        {
+            let (after, _) = post_credit_deltas(tx, key, account, amount, 0).await?;
+            // This credit consumes its own paid promise. Other browser promises
+            // can predate capacity enforcement, so keep the actual ceiling and
+            // protect explicit payout reservations while draining that backlog.
+            let payouts: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(sum(amount),0)::bigint FROM wallet_incoming_capacity WHERE account_id=$1",
+            )
+            .bind(account)
+            .fetch_one(&mut **tx)
+            .await?;
+            after.apply(payouts, 0)?;
+            after
+        } else {
+            credit(tx, key, account, amount).await?;
+            balance(tx, account).await?
+        };
         let event = AdjustmentAudit {
             operation_id: key,
             account_id: account,
@@ -936,9 +953,25 @@ pub(crate) async fn credit_deltas(
     amount: i64,
     reserved: i64,
 ) -> Result<i64, Error> {
+    let (after, repaid) = post_credit_deltas(tx, key, account, amount, reserved).await?;
+    // A hold release moves existing coins between buckets. Repaying debt
+    // during the release can reduce the total further.
+    if amount.saturating_add(reserved) > 0 {
+        after.apply(incoming_capacity_in(tx, account).await?, 0)?;
+    }
+    Ok(repaid)
+}
+
+async fn post_credit_deltas(
+    tx: &mut PgConnection,
+    key: Uuid,
+    account: Uuid,
+    amount: i64,
+    reserved: i64,
+) -> Result<(Balance, i64), Error> {
     let before = balance(tx, account).await?;
     if amount == 0 && reserved == 0 {
-        return Ok(0);
+        return Ok((before, 0));
     }
     // Gross credit and debt debit commit together. Validate their net effect.
     insert_entry(tx, key, account, amount, reserved).await?;
@@ -947,10 +980,29 @@ pub(crate) async fn credit_deltas(
     } else {
         0
     };
-    let after = before.apply(amount - repaid, reserved)?;
-    let incoming = incoming_capacity_in(tx, account).await?;
-    after.apply(incoming, 0)?;
-    Ok(repaid)
+    Ok((before.apply(amount - repaid, reserved)?, repaid))
+}
+
+/// Only a succeeded, checkout-bound top-up can use its paid capacity.
+async fn paid_checkout_in(
+    db: &mut PgConnection,
+    intent: Uuid,
+    account: Uuid,
+    coins: i64,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM store_web_topups t
+            JOIN payment_intents i ON i.id=t.payment_intent_id AND i.account_id=t.account_id
+            WHERE i.id=$1 AND t.account_id=$2 AND t.coins=$3 AND i.state='succeeded'
+              AND t.minor_units=i.amount AND t.currency=i.currency
+         )",
+    )
+    .bind(intent)
+    .bind(account)
+    .bind(coins)
+    .fetch_one(db)
+    .await?)
 }
 pub(crate) async fn entry(
     tx: &mut PgConnection,
