@@ -654,7 +654,8 @@ class StagingDeploy(unittest.TestCase):
         self.assertEqual(command.call_args_list[3].args[0][-5:], cleanup)
         self.assert_isolated([item.args[0] for item in command.call_args_list],
                              'oteryn-staging-qualification')
-        report.update(suites=[], stats={'expected': 1, 'unexpected': 0, 'flaky': 0, 'skipped': 0})
+        report.update(suites=[], stats={'expected': 1, 'unexpected': 0, 'flaky': 0, 'skipped': 0},
+                      ledgerFiles=1)
         self.assertTrue(staging.playwright_summary(
             subprocess.CompletedProcess([], 0, stdout=json.dumps(report).encode()), [])[0])
         self.assertFalse(staging.playwright_summary(
@@ -662,6 +663,19 @@ class StagingDeploy(unittest.TestCase):
         dockerfile = (HERE / 'staging.Dockerfile').read_text()
         self.assertIn(f'mcr.microsoft.com/playwright:v{staging.PLAYWRIGHT_VERSION}-noble@sha256:', dockerfile)
         staging.build_context(HERE.parents[1])
+
+    def test_playwright_requires_ledger_evidence_for_legal_pages(self):
+        staging = self.staging
+        report = {'stats': {'expected': 4, 'unexpected': 0, 'flaky': 0, 'skipped': 0},
+                  'suites': [], 'errors': []}
+        for evidence, expected in (({}, False), ({'ledgerFiles': 0}, False),
+                                   ({'ledgerFiles': True}, False), ({'ledgerFiles': 1}, True)):
+            with self.subTest(evidence=evidence):
+                result = subprocess.CompletedProcess([], 0, stdout=json.dumps(report | evidence).encode())
+                with patch.object(staging, 'test_container', return_value=result):
+                    ok, summary = staging.playwright(self.root, 'specs/legal-pages.spec.mjs', [])
+                self.assertEqual(ok, expected)
+                self.assertEqual('Playwright produced no ledger evidence' in summary, not expected)
 
     def test_pg_crates_run_separately_report_failures_and_drop_test_database(self):
         staging = self.staging

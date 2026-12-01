@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { ledgerTest as test, expect } from '../fixtures.mjs';
 import { uuid7 } from '../game-sim-helpers.mjs';
 import { bearer, empty, fixture, gateway, json, nativeTls, providerEvent, publishDownloads, requestSource, sha256, waitForPortal } from '../gameapi-helpers.mjs';
 

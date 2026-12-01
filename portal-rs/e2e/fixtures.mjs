@@ -2,11 +2,15 @@ import {test as base,expect} from '@playwright/test';
 import {flushRecorder} from './ledger/record.mjs';
 export {expect};
 
-export const test=base.extend({
+// API and browser specs can share capture without making Chromium mandatory.
+export const ledgerTest=base.extend({
  ledgerCapture:[async({},use,info)=>{
    try { await use(); }
    finally { await flushRecorder(info); }
  },{auto:'all-hooks-included'}],
+});
+
+export const test=ledgerTest.extend({
  browserDiagnostics:[async({ledgerCapture,page},use,info)=>{
    const errors=[];
    const diagnostics=[];

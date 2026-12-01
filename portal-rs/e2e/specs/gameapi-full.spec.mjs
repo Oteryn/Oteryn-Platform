@@ -1,6 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { test as apiTest } from '@playwright/test';
-import { test, expect } from '../fixtures.mjs';
+import { ledgerTest as apiTest, test, expect } from '../fixtures.mjs';
 import { csrfRejected, pool, submit } from '../helpers.mjs';
 import { uuid7 } from '../game-sim-helpers.mjs';
 import {

@@ -630,6 +630,7 @@ def replace_stack(directory, sha, smtp_password, accounts, sample_sql):
 BROWSER = r"""
 const fs = require('node:fs');
 const https = require('node:https');
+const path = require('node:path');
 const { Client } = require('pg');
 const { spawn } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -709,7 +710,8 @@ function publish(report, ledgerDirectory) {
     }));
   }
   const ledgerFiles = fs.readdirSync(ledgerDirectory, {withFileTypes: true})
-    .filter(entry => entry.isFile() && entry.name.endsWith('.jsonl')).length;
+    .filter(entry => entry.isFile() && entry.name.endsWith('.jsonl') &&
+      fs.statSync(path.join(ledgerDirectory, entry.name)).size > 0).length;
   process.stdout.write(JSON.stringify({
     stats: report.stats, suites: suites(report.suites), ledgerFiles,
     errors: report.errors.map(() => ({message: 'Playwright runner error'})),
@@ -814,7 +816,11 @@ def playwright_summary(result, sensitive):
     for error in report.get('errors', []):
         first = next(iter(error.get('message', '').splitlines()), 'Playwright runner error')
         lines.append(safe_line(first, sensitive))
-    return result.returncode == 0 and passed > 0 and failed == skipped == 0 and not report.get('errors'), lines
+    tests_passed = result.returncode == 0 and passed > 0 and failed == skipped == 0 and not report.get('errors')
+    has_ledger = type(ledger_files) is int and ledger_files > 0
+    if tests_passed and not has_ledger:
+        lines.append('Playwright produced no ledger evidence')
+    return tests_passed and has_ledger, lines
 
 
 @contextmanager

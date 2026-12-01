@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, ledgerTest as test } from '../fixtures.mjs';
 import { pool, register, seedPasswordRange } from '../helpers.mjs';
 
 const editions = {

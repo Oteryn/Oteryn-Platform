@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { expect, test } from '@playwright/test';
+import { expect, ledgerTest as test } from '../fixtures.mjs';
 import { register } from '../helpers.mjs';
 import { query, seededStaff } from '../staff-rbac-helpers.mjs';
 
