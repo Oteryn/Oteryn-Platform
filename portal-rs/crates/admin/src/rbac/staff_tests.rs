@@ -2,7 +2,7 @@ use super::{Database, verified};
 use crate::{
     rbac::{
         Error, MutationAuthorization,
-        staff::{self, InvitationKey, InviteError, NewInvitation},
+        staff::{self, InvitationKey, InvitationMailError, InviteError, NewInvitation},
     },
     web::PortalIdentity,
 };
@@ -230,11 +230,24 @@ async fn invites_validate_scope_lifetime_and_recipient() {
         .await
         .unwrap();
     assert_eq!(payload, serde_json::json!({"invitation": id}));
-    let message = staff::mail(pool, &key, id, "https://portal.example.invalid")
-        .await
-        .unwrap()
-        .unwrap();
+    let origin = "https://portal.example.invalid";
+    let worker_key = InvitationKey::from_secret(&"34".repeat(32)).unwrap();
+    assert!(
+        matches!(
+            staff::mail(pool, &worker_key, id, origin).await,
+            Err(InvitationMailError::KeyMismatch)
+        ),
+        "a live invitation with a mismatched worker key must fail delivery"
+    );
+    let message = staff::mail(pool, &key, id, origin).await.unwrap().unwrap();
+    assert_eq!(message.recipient, "recipient@example.invalid");
     assert!(message.body.ends_with(&token));
+    assert!(
+        staff::mail(pool, &worker_key, Uuid::now_v7(), origin)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let foreign_proof = crate::test_staff::proof(pool, foreign).await.unwrap();
     let mut writer = pool.begin().await.unwrap();
@@ -331,6 +344,12 @@ async fn invites_validate_scope_lifetime_and_recipient() {
             .unwrap()
             .is_none()
     );
+    assert!(
+        staff::mail(pool, &worker_key, revoked, origin)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(matches!(
         staff::accept(
             pool,
@@ -353,6 +372,12 @@ async fn invites_validate_scope_lifetime_and_recipient() {
     .unwrap();
     sqlx::query("UPDATE staff_invitations SET created_at=now()-interval '2 days',expires_at=now()-interval '1 day' WHERE id=$1")
         .bind(expired).execute(pool).await.unwrap();
+    assert!(
+        staff::mail(pool, &worker_key, expired, origin)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(matches!(
         staff::accept(
             pool,
@@ -393,6 +418,12 @@ async fn invites_validate_scope_lifetime_and_recipient() {
         (first, second),
         (Ok(()), Err(InviteError::Unavailable)) | (Err(InviteError::Unavailable), Ok(()))
     ));
+    assert!(
+        staff::mail(pool, &worker_key, id, origin)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let roles: Vec<Uuid> =
         sqlx::query_scalar("SELECT role_id FROM account_roles WHERE account_id=$1")
             .bind(recipient)
