@@ -11,6 +11,10 @@ struct Fixture {
 }
 impl Fixture {
     async fn open(size: u32) -> TestResult<Self> {
+        Self::open_at(size, None).await
+    }
+
+    async fn open_at(size: u32, version: Option<i64>) -> TestResult<Self> {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let root = PgPoolOptions::new()
             .max_connections(5)
@@ -36,7 +40,11 @@ impl Fixture {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await?;
+        } else {
+            oteryn_db::migrate(&pool).await?;
+        }
         let actor = CheckContext {
             account: Uuid::now_v7(),
             require_staff_mfa: true,
@@ -1509,6 +1517,213 @@ async fn panel_grant_only_role_requires_independent_approval() -> TestResult {
         StatusCode::SEE_OTHER
     );
     assert!(assigned().await?);
+    db.close().await
+}
+
+#[tokio::test]
+async fn panel_revocation_retires_pending_operator_grant_requests() -> TestResult {
+    pending_operator_grant_requests(None).await
+}
+
+#[tokio::test]
+async fn panel_upgrade_retires_only_requests_before_revocation() -> TestResult {
+    pending_operator_grant_requests(Some(20261202103000)).await
+}
+
+async fn pending_operator_grant_requests(previous_version: Option<i64>) -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open_at(3, previous_version).await?;
+    let requester = db.actor.account;
+    let approver = Uuid::now_v7();
+    let target = Uuid::now_v7();
+    for account in [requester, approver, target] {
+        insert_account(&db, account, "active").await?;
+    }
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'",
+    )
+    .bind(approver)
+    .execute(&db.pool)
+    .await?;
+    let role: Uuid = sqlx::query_scalar(
+        "WITH new_role AS (INSERT INTO roles(key) VALUES ('grant_only') RETURNING id)
+         INSERT INTO role_permissions(role_id,permission)
+         SELECT id, 'admin.roles.grant' FROM new_role RETURNING role_id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let enabled =
+        |actor| app_for(&db, actor).layer(axum::Extension(crate::web::PrivilegedGrantsEnabled));
+    let (cookie, csrf, _) = role_page(&db, enabled(requester), requester).await?;
+    let assignment =
+        |action| format!("action={action}&account={target}&role={role}&reason=role_assignment");
+    assert_eq!(
+        post_role(
+            enabled(requester),
+            &cookie,
+            &csrf,
+            assignment("request-grant")
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    let (second_cookie, second_csrf, html) = role_page(&db, enabled(approver), approver).await?;
+    let request: Uuid = html
+        .split("name=\"grant_request\" value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .ok_or("missing grant approval form")?
+        .parse()?;
+    let approve = |id, version| {
+        format!("action=approve-grant&grant_request={id}&version={version}&reason=role_assignment")
+    };
+    assert_eq!(
+        post_role(
+            app_for(&db, approver),
+            &second_cookie,
+            &second_csrf,
+            approve(request, 1)
+        )
+        .await?,
+        StatusCode::NOT_FOUND
+    );
+    let assigned = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
+        )
+        .bind(target)
+        .bind(role)
+        .fetch_one(&db.pool)
+    };
+    let email = format!("{target}@local.test");
+    assert!(super::staff::operator_grant(&db.pool, &email, "grant_only").await?);
+    assert!(assigned().await?);
+    assert!(!super::staff::operator_grant(&db.pool, &email, "grant_only").await?);
+    sqlx::query(
+        "ALTER TABLE audit_log ADD CONSTRAINT refuse_revoke_audit
+         CHECK (action <> 'rbac.role.revoked') NOT VALID",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        post_role(app(&db), &cookie, &csrf, assignment("revoke")).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(assigned().await?);
+    let still_live: bool = sqlx::query_scalar(
+        "SELECT expires_at > clock_timestamp() FROM privileged_role_grants WHERE id=$1",
+    )
+    .bind(request)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(still_live);
+    sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT refuse_revoke_audit")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        post_role(app(&db), &cookie, &csrf, assignment("revoke")).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert!(!assigned().await?);
+    assert_eq!(
+        post_role(
+            enabled(requester),
+            &cookie,
+            &csrf,
+            assignment("request-grant")
+        )
+        .await?,
+        StatusCode::SEE_OTHER
+    );
+    let fresh: Uuid = sqlx::query_scalar(
+        "SELECT id FROM privileged_role_grants WHERE target=$1 AND role=$2 AND id<>$3",
+    )
+    .bind(target)
+    .bind(role)
+    .bind(request)
+    .fetch_one(&db.pool)
+    .await?;
+    if previous_version.is_some() {
+        let previously_live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM privileged_role_grants
+             WHERE id IN ($1, $2) AND expires_at > clock_timestamp()",
+        )
+        .bind(request)
+        .bind(fresh)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(previously_live, 2);
+        oteryn_db::migrate(&db.pool).await?;
+    }
+    let approve_as_second = |id, version| {
+        post_role(
+            enabled(approver),
+            &second_cookie,
+            &second_csrf,
+            approve(id, version),
+        )
+    };
+    for _ in 0..2 {
+        assert_eq!(approve_as_second(request, 1).await?, StatusCode::FORBIDDEN);
+        assert!(!assigned().await?);
+    }
+    let stale: (i32, Option<Uuid>, bool) = sqlx::query_as(
+        "SELECT version, approved_by, expires_at <= clock_timestamp()
+         FROM privileged_role_grants WHERE id=$1",
+    )
+    .bind(request)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stale, (1, None, true));
+
+    for (lang, approve_label) in [
+        ("en", "Approve and grant role"),
+        ("pl", "Zatwierdź i nadaj rolę"),
+    ] {
+        for (routes, flag_on) in [(enabled(approver), true), (app_for(&db, approver), false)] {
+            let response = routes
+                .oneshot(
+                    Request::get(format!("/admin/roles?lang={lang}"))
+                        .header("host", "staff.test")
+                        .header("cookie", &second_cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+            assert_eq!(html.contains(approve_label), flag_on);
+            assert_eq!(html.contains("value=\"request-grant\""), flag_on);
+            assert_eq!(html.contains(&fresh.to_string()), flag_on);
+            assert!(!html.contains(&request.to_string()));
+            assert!(html.contains("value=\"revoke\""));
+        }
+    }
+
+    let older_page = enabled(approver)
+        .oneshot(
+            Request::get(format!("/admin/roles?lang=en&grant_after={fresh}"))
+                .header("host", "staff.test")
+                .header("cookie", &second_cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(older_page.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(older_page.into_body(), 100_000).await?.to_vec())?;
+    assert!(html.contains("No pending requests."));
+    assert!(!html.contains(&request.to_string()));
+
+    assert_eq!(approve_as_second(fresh, 0).await?, StatusCode::BAD_REQUEST);
+    assert!(!assigned().await?);
+    assert_eq!(approve_as_second(fresh, 1).await?, StatusCode::SEE_OTHER);
+    assert!(assigned().await?);
+    assert_eq!(approve_as_second(fresh, 1).await?, StatusCode::FORBIDDEN);
+    let grants: Vec<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT actor FROM audit_log WHERE action='rbac.role.granted' AND target=$1 ORDER BY id",
+    )
+    .bind(target.to_string())
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(grants, [None, Some(approver)]);
     db.close().await
 }
 
