@@ -132,6 +132,7 @@ pub struct Tournament {
     pub status: String,
     organizer: Uuid,
     joined: bool,
+    catalogue_rotated: bool,
 }
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct PublishedSet {
@@ -381,7 +382,26 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         self.enabled()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         Self::active(&mut tx, actor).await?;
-        let rows=sqlx::query_as("SELECT t.id,t.capacity,t.status,t.organizer,EXISTS(SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=t.id AND e.account_id=$1) AS joined,(SELECT count(*) FROM collection_pvp_entries e WHERE e.tournament_id=t.id) AS entrants FROM collection_pvp_tournaments t WHERE (t.status='registration' OR t.organizer=$1 OR EXISTS(SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=t.id AND e.account_id=$1)) AND ($2::uuid IS NULL OR t.id<$2) ORDER BY t.id DESC LIMIT $3").bind(actor).bind(before).bind(limit).fetch_all(&mut *tx).await?;
+        let rows = sqlx::query_as(
+            "SELECT t.id,t.capacity,t.status,t.organizer,
+                    EXISTS(SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=t.id AND e.account_id=$1) AS joined,
+                    (SELECT count(*) FROM collection_pvp_entries e WHERE e.tournament_id=t.id) AS entrants,
+                    EXISTS(SELECT 1 FROM collection_pvp_entries e
+                           CROSS JOIN world_active_version a
+                           WHERE e.tournament_id=t.id AND a.singleton
+                             AND CASE WHEN pg_input_is_valid(e.deck->>'world','uuid')
+                                      THEN (e.deck->>'world')::uuid <> a.version_id END) AS catalogue_rotated
+             FROM collection_pvp_tournaments t
+             WHERE (t.status='registration' OR t.organizer=$1 OR EXISTS(
+                 SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=t.id AND e.account_id=$1
+             )) AND ($2::uuid IS NULL OR t.id<$2)
+             ORDER BY t.id DESC LIMIT $3",
+        )
+        .bind(actor)
+        .bind(before)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(rows)
     }
@@ -485,6 +505,61 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         tx.commit().await?;
         Ok(())
     }
+    /// Close an unfinished tournament whose pinned catalogue is no longer active.
+    async fn cancel_rotated_tournament(&self, actor: Uuid, tournament: Uuid) -> Result<()> {
+        self.enabled()?;
+        let mut tx = crate::browser::begin(&self.pool).await?;
+        Self::active(&mut tx, actor).await?;
+        // Start, join and play serialize on this row before changing fixtures or entries.
+        let open: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM collection_pvp_tournaments
+             WHERE id=$1 AND organizer=$2 AND status IN ('registration','active') FOR UPDATE",
+        )
+        .bind(tournament)
+        .bind(actor)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if open.is_none() {
+            return Err(Error::Refused);
+        }
+        // Retain the active pointer until commit, including across a concurrent rollback.
+        let current: Option<Uuid> = sqlx::query_scalar(
+            "SELECT version_id FROM world_active_version WHERE singleton FOR SHARE",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let rotated: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=$1
+             AND CASE WHEN pg_input_is_valid(e.deck->>'world','uuid')
+                      THEN (e.deck->>'world')::uuid <> $2 END)",
+        )
+        .bind(tournament)
+        .bind(current.ok_or(Error::Refused)?)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !rotated {
+            return Err(Error::Refused);
+        }
+        // Discard unfinished state, including any hidden submitted move. Completed
+        // fixtures keep their results and cancelled fixtures award no points.
+        sqlx::query(
+            "UPDATE collection_pvp_battles
+             SET status='cancelled',state='{}',revision=revision+1,updated_at=now()
+             WHERE tournament_id=$1 AND status='active'",
+        )
+        .bind(tournament)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE collection_pvp_tournaments SET status='cancelled',updated_at=now() WHERE id=$1",
+        )
+        .bind(tournament)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn save_deck(&self, actor: Uuid, name: &str, cards: &[Uuid]) -> Result<()> {
         self.enabled()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
