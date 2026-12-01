@@ -146,9 +146,9 @@ async fn request_with_policy(
         // be replaced only before the first claim. SMTP acceptance can outlive
         // both the worker's acknowledgement and a subsequent terminal failure.
         // In that case, resend the same message to its original eligible recipient.
-        // While a browser-bound reissue grant is live, reserve the reset row
-        // for confirmation because it also carries the verified backup binding.
-        let issuance: Option<(bool, Option<String>)> = sqlx::query_as(
+        // Reserve the reset row only while confirmation can still use its
+        // exact backup binding. The account lock serializes backup changes.
+        let issuance: Option<(bool, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "WITH owners AS (
                 SELECT a.id,a.status,b.verified_at FROM accounts a
                 LEFT JOIN account_backup_emails b ON b.account_id=a.id AND lower(b.email)=$3
@@ -187,7 +187,7 @@ async fn request_with_policy(
                 WHERE NOT EXISTS(
                     SELECT FROM account_password_resets r
                     WHERE r.account_id=$1 AND (
-                        r.key_reissue_expires_at>clock_timestamp()
+                        (r.key_reissue_expires_at>clock_timestamp() AND {LIVE_BACKUP_BINDING})
                         OR (r.created_at>clock_timestamp()-interval '60 seconds' AND NOT (
                             eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
                             AND r.recovery_email IS DISTINCT FROM $3
@@ -216,7 +216,7 @@ async fn request_with_policy(
                         AND d.created_at<=clock_timestamp()-interval '60 seconds'
                         AND d.recovery_email=$3 AND d.backup_verified_at IS NOT DISTINCT FROM eligible.verified_at)
               FROM eligible",
-        )
+        )))
         .bind(id)
         .bind(token_hash(&token))
         .bind(&email)
@@ -345,30 +345,34 @@ fn reissue_grant_hash(grant: &str, browser: &[u8]) -> Vec<u8> {
     hash.finalize().to_vec()
 }
 
-// Call under the account and address locks. The exact verification timestamp
-// distinguishes the binding that received the link from a later enrollment.
+// Correlates with the locked account's reset row (r). Keep reservation and
+// confirmation on the same binding, including after a same-address enrollment.
+const LIVE_BACKUP_BINDING: &str = "EXISTS (
+    SELECT FROM accounts a
+    JOIN account_backup_emails b ON b.account_id=a.id
+    WHERE a.id=r.account_id AND a.status='active' AND a.email_verified_at IS NOT NULL
+      AND lower(b.email)=r.recovery_email AND b.verified_at=r.backup_verified_at
+      AND b.verified_at<=clock_timestamp()
+      AND NOT EXISTS (SELECT FROM accounts WHERE lower(email)=r.recovery_email)
+      AND NOT EXISTS (
+          SELECT FROM account_backup_emails other
+          WHERE other.account_id<>r.account_id AND lower(other.email)=r.recovery_email
+            AND other.verified_at<=clock_timestamp()
+      )
+)";
+
+// Reissue takes both the account and address locks before validating the binding.
 async fn live_backup(
     conn: &mut PgConnection,
     id: AccountId,
     email: &str,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (
             SELECT FROM account_password_resets r
-            JOIN accounts a ON a.id=r.account_id
-            JOIN account_backup_emails b ON b.account_id=r.account_id
-            WHERE r.account_id=$1 AND r.recovery_email=$2
-              AND a.status='active' AND a.email_verified_at IS NOT NULL
-              AND lower(b.email)=$2 AND b.verified_at=r.backup_verified_at
-              AND b.verified_at<=clock_timestamp()
-              AND NOT EXISTS (SELECT FROM accounts WHERE lower(email)=$2)
-              AND NOT EXISTS (
-                  SELECT FROM account_backup_emails other
-                  WHERE other.account_id<>$1 AND lower(other.email)=$2
-                    AND other.verified_at<=clock_timestamp()
-              )
+            WHERE r.account_id=$1 AND r.recovery_email=$2 AND {LIVE_BACKUP_BINDING}
         )",
-    )
+    )))
     .bind(id)
     .bind(email)
     .fetch_one(conn)

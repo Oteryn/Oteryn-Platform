@@ -738,45 +738,73 @@ impl Service {
         }
         let ids: Vec<(Uuid,Uuid,String)> = sqlx::query_as("SELECT c.id,c.account_id,c.new_email FROM account_email_changes c JOIN accounts a ON a.id=c.account_id WHERE a.status='active' AND a.email_verified_at IS NOT NULL AND a.email_change_blocked_until<=clock_timestamp() AND a.email=c.old_email AND kind='primary' AND confirmed_at IS NOT NULL AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL AND apply_after<=clock_timestamp() AND expires_at>clock_timestamp() ORDER BY next_attempt_at,apply_after,c.id LIMIT 100").fetch_all(&self.pool).await?;
         let mut count = 0;
+        let mut deferred = None;
         for (id, account, address) in ids {
-            let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
-            // Address claim before the account row, as in request and confirmation.
-            crate::accounts::claim_lock(&mut tx, &address).await?;
-            let current: Option<String> = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL AND email_change_blocked_until<=clock_timestamp() FOR UPDATE").bind(account).fetch_optional(&mut *tx).await?;
-            let c: Change =
-                sqlx::query_as("SELECT * FROM account_email_changes WHERE id=$1 FOR UPDATE")
-                    .bind(id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            sqlx::query(
-                "UPDATE account_email_changes SET next_attempt_at=clock_timestamp() WHERE id=$1",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-            let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
-                .fetch_one(&mut *tx)
+            let mut tx = self.pool.begin().await?;
+            // Bound lock waits across the address, account, change and security
+            // rows so earlier candidates leave time for the rest of the batch.
+            sqlx::query("SELECT set_config('oteryn.mutation_lock_cap_ms','25',true)")
+                .execute(&mut *tx)
                 .await?;
-            if current.as_deref() != Some(&c.old_email)
-                || c.confirmed_at.is_none()
-                || c.applied_at.is_some()
-                || c.cancelled_at.is_some()
-                || c.reverted_at.is_some()
-                || c.apply_after > now
-                || c.expires_at <= now
-            {
-                tx.commit().await?;
-                continue;
-            }
-            if self.replace(&mut tx, &c, false).await? {
-                mark_applied(&mut tx, id).await?;
-                tx.commit().await?;
-                count += 1;
-            } else {
-                tx.commit().await?;
+            oteryn_db::transaction::arm_mutation_budget(&mut tx).await?;
+            match self.apply_due_change(&mut tx, id, account, &address).await {
+                Ok(applied) => {
+                    tx.commit().await?;
+                    count += usize::from(applied);
+                }
+                Err(error) => {
+                    tx.rollback().await?;
+                    if !error
+                        .as_database_error()
+                        .is_some_and(|db| db.code().as_deref() == Some("55P03"))
+                    {
+                        return Err(error);
+                    }
+                    deferred.get_or_insert(error);
+                }
             }
         }
-        Ok(count)
+        // The cleanup job still sees contention and can retry deferred rows.
+        deferred.map_or(Ok(count), Err)
+    }
+
+    async fn apply_due_change(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        account: AccountId,
+        address: &str,
+    ) -> Result<bool, sqlx::Error> {
+        // Address claim before the account row, as in request and confirmation.
+        crate::accounts::claim_lock(tx, address).await?;
+        let current: Option<String> = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL AND email_change_blocked_until<=clock_timestamp() FOR UPDATE").bind(account).fetch_optional(&mut **tx).await?;
+        let c: Change =
+            sqlx::query_as("SELECT * FROM account_email_changes WHERE id=$1 FOR UPDATE")
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await?;
+        sqlx::query(
+            "UPDATE account_email_changes SET next_attempt_at=clock_timestamp() WHERE id=$1",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut **tx)
+            .await?;
+        if current.as_deref() != Some(&c.old_email)
+            || c.confirmed_at.is_none()
+            || c.applied_at.is_some()
+            || c.cancelled_at.is_some()
+            || c.reverted_at.is_some()
+            || c.apply_after > now
+            || c.expires_at <= now
+            || !self.replace(tx, &c, false).await?
+        {
+            return Ok(false);
+        }
+        mark_applied(tx, id).await?;
+        Ok(true)
     }
 }
 /// Called under the account row lock before creating or applying a primary

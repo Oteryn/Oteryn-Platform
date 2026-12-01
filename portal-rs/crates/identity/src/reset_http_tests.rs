@@ -459,6 +459,7 @@ async fn browser_backup_key_reissue() -> TestResult {
         "primary",
         "removed-before-issue",
         "removed",
+        "replaced",
         "expired",
         "disabled",
     ] {
@@ -501,19 +502,21 @@ async fn browser_backup_key_reissue() -> TestResult {
                 payload["ciphertext"].clone(),
             )?)
             .ok_or("recovery email token")?;
+        let lang = if case == "removed" { "pl" } else { "en" };
         let app = test_router(
             db.pool.clone(),
-            Some(key),
+            Some(key.clone()),
             SessionLayer::new(db.pool.clone()),
             Enabled(case != "disabled"),
         )
         .layer(Extension(ConnectInfo(
             "127.0.0.2:2345".parse::<SocketAddr>()?,
         )));
-        let (cookie, html) = reissue_browser(&app, &format!("/en/reset-password/{token}")).await?;
+        let (cookie, html) =
+            reissue_browser(&app, &format!("/{lang}/reset-password/{token}")).await?;
         let csrf = reissue_field(&html, "_csrf")?;
-        let start = "/en/reset-password/reissue/start";
-        let confirm = "/en/reset-password/reissue/confirm";
+        let start = &format!("/{lang}/reset-password/reissue/start");
+        let confirm = &format!("/{lang}/reset-password/reissue/confirm");
         let form =
             serde_urlencoded::to_string([("_csrf", csrf), ("email", email), ("token", &token)])?;
         if case == "removed-before-issue" {
@@ -536,7 +539,7 @@ async fn browser_backup_key_reissue() -> TestResult {
             "{case}"
         );
         assert_eq!(
-            html.contains("formaction=\"/en/reset-password/reissue/start\""),
+            html.contains(&format!("formaction=\"{start}\"")),
             case != "disabled"
         );
         if response.status() == StatusCode::OK {
@@ -561,11 +564,55 @@ async fn browser_backup_key_reissue() -> TestResult {
                 &old_digest,
             ));
             match case {
-                "removed" => {
-                    sqlx::query("DELETE FROM account_backup_emails WHERE account_id=$1")
-                        .bind(id)
-                        .execute(&db.pool)
-                        .await?;
+                "removed" | "replaced" => {
+                    use oteryn_identity::email_change::{DenySecurity, Outcome, Service};
+                    let change = Service {
+                        pool: db.pool.clone(),
+                        enabled: true,
+                        security: std::sync::Arc::new(DenySecurity),
+                        origin: "https://portal.example.test".into(),
+                    };
+                    let action = "a".repeat(64);
+                    let unused = "b".repeat(64);
+                    let remove = case == "removed";
+                    // Model a backup change stored before the fix. Its link is
+                    // still handled by the real email-change token service.
+                    sqlx::query(
+                        "INSERT INTO account_email_changes
+                         (account_id,kind,old_email,new_email,confirmation_hash,revert_hash,
+                          immediate,apply_after,expires_at,revert_until,confirmed_at,applied_at)
+                         SELECT $1,'backup','primary@example.test',$2,sha256($3::bytea),
+                            sha256($4::bytea),false,now(),now()+interval '1 hour',
+                            now()+interval '1 day',CASE WHEN $5 THEN verified_at END,
+                            CASE WHEN $5 THEN verified_at END
+                         FROM account_backup_emails WHERE account_id=$1",
+                    )
+                    .bind(id)
+                    .bind(if remove {
+                        email
+                    } else {
+                        "replacement@example.test"
+                    })
+                    .bind(if remove {
+                        unused.as_bytes()
+                    } else {
+                        action.as_bytes()
+                    })
+                    .bind(if remove {
+                        action.as_bytes()
+                    } else {
+                        unused.as_bytes()
+                    })
+                    .bind(remove)
+                    .execute(&db.pool)
+                    .await?;
+                    if remove {
+                        assert_eq!(change.revert(&action).await?, Outcome::BackupRemoved);
+                        assert_eq!(change.revert(&action).await?, Outcome::Refused);
+                    } else {
+                        assert_eq!(change.confirm(&action).await?, Outcome::BackupConfirmed);
+                        assert_eq!(change.confirm(&action).await?, Outcome::Refused);
+                    }
                 }
                 "expired" => {
                     sqlx::query("UPDATE account_password_resets SET key_reissue_expires_at=clock_timestamp() WHERE account_id=$1")
@@ -620,17 +667,23 @@ async fn browser_backup_key_reissue() -> TestResult {
                 assert_eq!(outcomes, [StatusCode::OK, StatusCode::UNPROCESSABLE_ENTITY]);
                 assert_eq!(
                     app.clone()
-                        .oneshot(post(confirm, &cookie, confirmation))
+                        .oneshot(post(confirm, &cookie, confirmation.clone()))
                         .await?
                         .status(),
                     StatusCode::UNPROCESSABLE_ENTITY
                 );
                 assert_eq!(
-                    app.oneshot(post(start, &cookie, form)).await?.status(),
+                    app.clone()
+                        .oneshot(post(start, &cookie, form))
+                        .await?
+                        .status(),
                     StatusCode::UNPROCESSABLE_ENTITY
                 );
             } else {
-                let response = app.oneshot(post(confirm, &cookie, confirmation)).await?;
+                let response = app
+                    .clone()
+                    .oneshot(post(confirm, &cookie, confirmation.clone()))
+                    .await?;
                 assert_eq!(
                     response.status(),
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -660,6 +713,39 @@ async fn browser_backup_key_reissue() -> TestResult {
                 ),
                 replaced
             );
+            if matches!(case, "removed" | "replaced") {
+                // Pass the independent issuance cooldown with the unusable
+                // grant still unexpired.
+                sqlx::query(
+                    "UPDATE account_password_resets SET created_at=clock_timestamp()-interval '2 minutes'
+                     WHERE account_id=$1 AND key_reissue_expires_at>clock_timestamp()",
+                )
+                .bind(id)
+                .execute(&db.pool)
+                .await?;
+                let forgot = &format!("/{lang}/forgot-password");
+                let (new_cookie, html) = reissue_browser(&app, forgot).await?;
+                let form = serde_urlencoded::to_string([
+                    ("_csrf", reissue_field(&html, "_csrf")?),
+                    ("email", "primary@example.test"),
+                ])?;
+                for _ in 0..2 {
+                    let response = app
+                        .clone()
+                        .oneshot(post(forgot, &new_cookie, form.clone()))
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::FOUND);
+                    assert_eq!(response.headers()["location"], forgot.as_str());
+                }
+                assert_eq!(
+                    app.oneshot(post(confirm, &cookie, confirmation))
+                        .await?
+                        .status(),
+                    StatusCode::UNPROCESSABLE_ENTITY
+                );
+                assert_replacement_is_single_use(&db.pool, &key, &token, "primary@example.test")
+                    .await?;
+            }
         }
         db.close().await?;
     }

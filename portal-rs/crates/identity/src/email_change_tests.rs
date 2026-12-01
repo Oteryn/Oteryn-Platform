@@ -1608,6 +1608,174 @@ async fn blocked_email_application_leaves_time_for_unrelated_mail() -> TestResul
 }
 
 #[tokio::test]
+async fn email_change_worker_applies_later_rows_despite_contended_changes() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+    let (db, mut service, fixture) = setup().await?.ok_or("PostgreSQL required")?;
+    let mut accounts = Vec::new();
+    for (label, locale) in [
+        ("address", "en"),
+        ("account", "pl"),
+        ("change", "en"),
+        ("session", "pl"),
+        ("ready", "pl"),
+        ("expired", "en"),
+        ("unconfirmed", "pl"),
+    ] {
+        let old = format!("{label}@example.invalid");
+        let new = format!("new-{old}");
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             SELECT $2,password_hash,'active',$3,now() FROM accounts WHERE id=$1 RETURNING id",
+        )
+        .bind(fixture)
+        .bind(&old)
+        .bind(locale)
+        .fetch_one(&db.pool)
+        .await?;
+        let mut request = input(false, false);
+        request.email = new.clone();
+        request.email_confirmation = new.clone();
+        assert_eq!(service.request(id, request).await?, Outcome::Requested);
+        let body: String =
+            sqlx::query_scalar("SELECT body FROM account_email_change_mail WHERE recipient=$1")
+                .bind(&new)
+                .fetch_one(&db.pool)
+                .await?;
+        if label != "unconfirmed" {
+            let confirm = body.rsplit('/').next().ok_or("missing confirmation link")?;
+            assert_eq!(service.confirm(confirm).await?, Outcome::Confirmed);
+            assert_eq!(service.confirm(confirm).await?, Outcome::Refused);
+        }
+        sqlx::query(
+            "UPDATE account_email_changes SET apply_after=clock_timestamp()-interval '1 day',
+                 expires_at=clock_timestamp()+make_interval(secs=>$2)
+             WHERE account_id=$1",
+        )
+        .bind(id)
+        .bind(match label {
+            "ready" => 30.0_f64,
+            "expired" => -1.0,
+            _ => 3600.0,
+        })
+        .execute(&db.pool)
+        .await?;
+        accounts.push((id, old, new));
+    }
+    let handle = crate::native_recovery_test_support::handle(&db.pool, accounts[3].0).await?;
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES(sha256('worker-session'::bytea),$1,repeat('a',64),'test',now()+interval '1 hour',now()+interval '2 hours')",
+    )
+    .bind(accounts[3].0)
+    .execute(&db.pool)
+    .await?;
+    let mut lock = db.pool.begin().await?;
+    crate::accounts::claim_lock(&mut lock, &accounts[0].2).await?;
+    for (query, id) in [
+        (
+            "SELECT id FROM accounts WHERE id=$1 FOR UPDATE",
+            accounts[1].0,
+        ),
+        (
+            "SELECT id FROM account_email_changes WHERE account_id=$1 FOR UPDATE",
+            accounts[2].0,
+        ),
+        (
+            "SELECT id_hash FROM web_sessions WHERE account_id=$1 FOR UPDATE",
+            accounts[3].0,
+        ),
+    ] {
+        sqlx::query(query).bind(id).execute(&mut *lock).await?;
+    }
+    let application_state = |id| {
+        sqlx::query_as::<_, (String, bool, i64, bool)>(
+            "SELECT a.email,c.applied_at IS NOT NULL,a.native_security_generation,
+                    isfinite(c.next_attempt_at)
+             FROM accounts a JOIN account_email_changes c ON c.account_id=a.id WHERE a.id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+    };
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    service.security = Arc::new(TransactionalSecurity(crate::mfa::Mfa::new(
+        db.pool.clone(),
+        [3; 32],
+    )));
+    let worker = Worker {
+        service: service.clone(),
+        sender: sender.clone(),
+    };
+    assert!(
+        worker.clean().await.is_err(),
+        "contended work should be retried"
+    );
+    assert_eq!(
+        application_state(accounts[4].0).await?,
+        (accounts[4].2.clone(), true, 2, true)
+    );
+    for (index, (id, old, _)) in accounts.iter().enumerate() {
+        if index != 4 {
+            assert_eq!(
+                application_state(*id).await?,
+                (old.clone(), false, 1, false)
+            );
+        }
+    }
+    assert!(!crate::native_recovery_test_support::revoked(&db.pool, &handle).await?);
+    assert!(
+        sender
+            .emails
+            .lock()
+            .map_err(|_| "capture lock poisoned")?
+            .iter()
+            .any(|mail| mail.recipient == accounts[4].2
+                && mail.subject == "Bezpieczeństwo adresu e-mail")
+    );
+    lock.rollback().await?;
+    let restarted = Worker { service, sender };
+    restarted.clean().await?;
+    restarted.clean().await?;
+    for (index, (id, old, new)) in accounts.iter().enumerate() {
+        let applied = index < 5;
+        let email = if applied { new } else { old };
+        assert_eq!(
+            application_state(*id).await?,
+            (email.clone(), applied, 1 + i64::from(applied), applied)
+        );
+    }
+    assert!(crate::native_recovery_test_support::revoked(&db.pool, &handle).await?);
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+        .bind(accounts[3].0)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(sessions, 0);
+    let session = "d".repeat(64);
+    let (applied_account, old, new) = &accounts[4];
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES(sha256($1::bytea),$2,repeat('a',64),'test',now()+interval '1 hour',now()+interval '2 hours',now()+interval '5 minutes')",
+    )
+    .bind(session.as_bytes())
+    .bind(applied_account)
+    .execute(&db.pool)
+    .await?;
+    let config = crate::export::ExportConfig { enabled: true };
+    let body = crate::export::stream_download(&db.pool, &config, &session)
+        .await
+        .map_err(|status| status.to_string())?;
+    let export: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(body, 1_000_000).await?)?;
+    let changes = export["account_email_changes"]
+        .as_array()
+        .ok_or("missing exported changes")?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["old_email"], *old);
+    assert_eq!(changes[0]["new_email"], *new);
+    assert!(changes[0]["applied_at"].is_string());
+    db.close().await
+}
+
+#[tokio::test]
 async fn backup_confirmation_and_removal_leave_outgoing_hold_unchanged() -> TestResult {
     let (db, service, id) = setup().await?.ok_or("PostgreSQL required")?;
     assert_eq!(

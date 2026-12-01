@@ -853,3 +853,72 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
     assert_eq!(jobs, 2);
     db.close().await
 }
+
+#[tokio::test]
+async fn reset_request_releases_reissue_after_same_address_reverification()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let id = account(&db.pool).await?;
+    let backup = "backup@example.test";
+    let primary = "reset@example.test";
+    let browser = b"owner browser";
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
+        .bind(id).bind(backup).execute(&db.pool).await?;
+    request(&db.pool, backup, &key()).await?;
+    let original = token(&db.pool).await?;
+    let grant = issue_key_reissue(&db.pool, Enabled(true), backup, &original, browser).await?;
+    sqlx::query("UPDATE account_password_resets SET created_at=clock_timestamp()-interval '2 minutes' WHERE account_id=$1")
+        .bind(id).execute(&db.pool).await?;
+
+    // A rolled-back backup update leaves the original grant reserved.
+    let reverify =
+        "UPDATE account_backup_emails SET verified_at=clock_timestamp() WHERE account_id=$1";
+    let mut tx = db.pool.begin().await?;
+    sqlx::query(reverify).bind(id).execute(&mut *tx).await?;
+    tx.rollback().await?;
+    request(&db.pool, primary, &key()).await?;
+    assert_eq!(token(&db.pool).await?, original);
+
+    sqlx::query(reverify).bind(id).execute(&db.pool).await?;
+    request(&db.pool, primary, &key()).await?;
+    let replacement = token(&db.pool).await?;
+    assert_ne!(replacement, original);
+    assert!(matches!(
+        confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &grant.grant,
+            &grant.recovery_key,
+            browser
+        )
+        .await,
+        Err(Error::Rejected)
+    ));
+    for (email, raw, expected) in [
+        (backup, &original, Completion::Refused),
+        (primary, &replacement, Completion::Completed),
+        (primary, &replacement, Completion::Refused),
+    ] {
+        assert_eq!(complete(&db.pool, input(email, raw)).await?, expected);
+    }
+    let session = "d".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
+         VALUES(sha256($1::bytea),$2,repeat('a',64),'test',now()+interval '1 hour',now()+interval '2 hours',now()+interval '5 minutes')",
+    )
+    .bind(session.as_bytes())
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+    let config = crate::export::ExportConfig { enabled: true };
+    let body = crate::export::stream_download(&db.pool, &config, &session)
+        .await
+        .map_err(|status| status.to_string())?;
+    let export: serde_json::Value =
+        serde_json::from_slice(&axum::body::to_bytes(body, 1_000_000).await?)?;
+    let reset = &export["account_password_resets"][0];
+    assert_eq!(reset["recovery_email"], primary);
+    assert!(reset["used_at"].is_string());
+    assert!(reset.get("key_reissue_grant_hash").is_none());
+    db.close().await
+}
