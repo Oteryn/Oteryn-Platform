@@ -12,6 +12,7 @@ use http::{StatusCode, header};
 use oteryn_internal_api::{
     canonical::Value,
     guard::{self, IdentityMap, JsonRule, RoutePolicy},
+    identity_config::{self, ANALYTICS_INGEST_FLAG, Shape},
 };
 use std::{
     sync::{Arc, Mutex},
@@ -70,13 +71,14 @@ pub(super) fn configured_with_values(
 pub(super) fn identity_map(
     values: &std::collections::BTreeMap<String, String>,
 ) -> Result<IdentityMap, guard::ConfigError> {
+    let analytics_ingest = values
+        .get(ANALYTICS_INGEST_FLAG)
+        .is_some_and(|value| value == "true");
     let mut bindings = Vec::new();
     // Match the internal identity configuration forms, including the coins SAN
     // map. Reuse across separately mounted route groups must also fail closed.
     for (key, raw) in values {
-        if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Map)
-        {
+        if identity_config::shape(key.as_str()) == Some(Shape::Map) {
             let Value::Object(members) =
                 oteryn_internal_api::canonical::decode(raw.as_bytes(), 131072, 4)
                     .map_err(|_| guard::ConfigError)?
@@ -94,11 +96,12 @@ pub(super) fn identity_map(
                     group: key.clone(),
                 });
             }
-        } else if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Single)
-        {
+        } else if identity_config::shape(key.as_str()) == Some(Shape::Single) {
+            let Some(identity) = identity_config::single_san(key, raw, analytics_ingest)? else {
+                continue;
+            };
             bindings.push(guard::Binding {
-                identity: guard::Identity::san(raw)?,
+                identity,
                 group: if key == "PRODUCTS_ENTITLEMENTS_LOYALTY_STREAM_MTLS_CLIENT_IDENTITY" {
                     GROUP.into()
                 } else {

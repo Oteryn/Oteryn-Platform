@@ -757,6 +757,7 @@ async fn loyalty_stream_configured_route_uses_account_authority() {
             "loyalty-snapshot.test".into(),
         ),
     ]);
+    values.insert("OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(), String::new());
     let app = http::configured_with_values(db.pool.clone(), &values);
     let response = app
         .clone()
@@ -820,6 +821,51 @@ async fn loyalty_stream_configured_route_uses_account_authority() {
     )
     .await;
     db.close().await;
+}
+
+#[tokio::test]
+async fn loyalty_stream_blank_analytics_san_respects_route_and_ingest_flags() {
+    for (route, ingest, analytics, body, peer, expected) in [
+        (
+            "true",
+            "false",
+            "",
+            b"{}".to_vec(),
+            "loyalty-stream.test",
+            400,
+        ),
+        ("true", "false", "", body(), "unrelated.test", 401),
+        ("false", "false", "", body(), "loyalty-stream.test", 503),
+        ("true", "true", "", body(), "loyalty-stream.test", 503),
+        (
+            "true",
+            "false",
+            "loyalty-stream.test",
+            body(),
+            "loyalty-stream.test",
+            503,
+        ),
+    ] {
+        let values = std::collections::BTreeMap::from([
+            (
+                "PRODUCTS_ENTITLEMENTS_LOYALTY_STREAM_ENABLED".into(),
+                route.into(),
+            ),
+            (
+                "PRODUCTS_ENTITLEMENTS_LOYALTY_STREAM_MTLS_CLIENT_IDENTITY".into(),
+                "loyalty-stream.test".into(),
+            ),
+            ("OTERYN_ADMIN_ANALYTICS_INGEST".into(), ingest.into()),
+            ("OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(), analytics.into()),
+        ]);
+        assert_failure(
+            http::configured_with_values(lazy_stream(true).pool, &values),
+            body,
+            Some(peer),
+            expected,
+        )
+        .await;
+    }
 }
 
 #[test]

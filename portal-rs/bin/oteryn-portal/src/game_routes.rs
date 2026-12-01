@@ -55,6 +55,7 @@ use oteryn_core::Environment;
 use oteryn_internal_api::{
     canonical::{self, Value},
     guard::{Binding, ConfigError, Identity, IdentityMap},
+    identity_config::{self, ANALYTICS_INGEST_FLAG, Shape},
 };
 use oteryn_playerdata::{journal, sessions};
 use oteryn_store::{delivery, loyalty, premium, premium::profile_b, purchase};
@@ -604,13 +605,11 @@ impl Routes {
 /// and participate in overlap checks without reaching any route here.
 fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
     let analytics_ingest = values
-        .get("OTERYN_ADMIN_ANALYTICS_INGEST")
+        .get(ANALYTICS_INGEST_FLAG)
         .is_some_and(|value| value == "true");
     let mut bindings = Vec::new();
     for (key, raw) in values {
-        if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Map)
-        {
+        if identity_config::shape(key.as_str()) == Some(Shape::Map) {
             let Value::Object(members) =
                 canonical::decode(raw.as_bytes(), 131072, 4).map_err(|_| ConfigError)?
             else {
@@ -631,9 +630,10 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
                     },
                 });
             }
-        } else if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Single)
-        {
+        } else if identity_config::shape(key.as_str()) == Some(Shape::Single) {
+            let Some(identity) = identity_config::single_san(key, raw, analytics_ingest)? else {
+                continue;
+            };
             let group = match key.as_str() {
                 RESTORE_IDENTITY => restore::GROUP,
                 SERVICES_IDENTITY => services::PROJECTION_GROUP,
@@ -654,11 +654,6 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
             if group.starts_with("support-enforcement-") && !dns_name(raw) {
                 return Err(ConfigError);
             }
-            // Keep valid analytics SANs reserved for overlap checks even with ingest off.
-            let identity = match Identity::san(raw) {
-                Err(_) if key == "OTERYN_ADMIN_ANALYTICS_PEER_SAN" && !analytics_ingest => continue,
-                identity => identity?,
-            };
             bindings.push(Binding {
                 identity,
                 group: group.into(),

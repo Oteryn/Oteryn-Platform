@@ -13,6 +13,7 @@ use oteryn_internal_api::{
     canonical::{self, Value},
     coins_v2::{Call, Mutation, Route},
     guard::{self, Binding, Identity, IdentityMap, JsonRule, PublisherKey, RoutePolicy},
+    identity_config::{self, ANALYTICS_INGEST_FLAG, Shape},
 };
 use std::sync::Arc;
 
@@ -677,13 +678,21 @@ impl AuditHook for DatabasePolicy {
 /// Identity-map object format matches existing internal route identity variables.
 /// All configured peer maps participate in overlap detection.
 pub fn configured_router(pool: sqlx::PgPool) -> Router {
-    let flags = Flags {
-        transfers: std::env::var("PORTAL_COIN_TRANSFERS_ENABLED").as_deref() == Ok("true"),
-        market: std::env::var("PORTAL_COIN_MARKET_ENABLED").as_deref() == Ok("true"),
+    v1_router_from_config(pool.clone(), std::env::vars().collect())
+        .merge(Ledger::configured_coin_v2_router(pool))
+}
+
+pub(crate) fn v1_router_from_config(pool: sqlx::PgPool, vars: Vec<(String, String)>) -> Router {
+    let enabled = |key| {
+        vars.iter()
+            .any(|(name, value)| name == key && value == "true")
     };
-    let config = identities(std::env::vars().collect());
+    let flags = Flags {
+        transfers: enabled("PORTAL_COIN_TRANSFERS_ENABLED"),
+        market: enabled("PORTAL_COIN_MARKET_ENABLED"),
+    };
+    let config = identities(vars);
     let valid = config.is_ok();
-    let v2 = Ledger::configured_coin_v2_router(pool.clone());
     let ledger = Ledger::new(
         pool,
         WalletFlags {
@@ -698,15 +707,15 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
         if valid { flags } else { Flags::default() },
         config.unwrap_or_default(),
     )
-    .merge(v2)
 }
 pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::ConfigError> {
+    let analytics_ingest = vars
+        .iter()
+        .any(|(key, value)| key == ANALYTICS_INGEST_FLAG && value == "true");
     let mut bindings = Vec::new();
     let mut coins = false;
     for (key, raw) in vars {
-        if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Map)
-        {
+        if identity_config::shape(key.as_str()) == Some(Shape::Map) {
             let Value::Object(members) =
                 canonical::decode(raw.as_bytes(), 131072, 4).map_err(|_| guard::ConfigError)?
             else {
@@ -725,11 +734,12 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
                     group: if own { GROUP.into() } else { key.clone() },
                 });
             }
-        } else if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Single)
-        {
+        } else if identity_config::shape(key.as_str()) == Some(Shape::Single) {
+            let Some(identity) = identity_config::single_san(&key, &raw, analytics_ingest)? else {
+                continue;
+            };
             bindings.push(Binding {
-                identity: Identity::san(&raw)?,
+                identity,
                 group: key,
             });
         }

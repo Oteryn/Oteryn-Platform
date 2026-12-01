@@ -2712,15 +2712,41 @@ async fn db_native_coin_issuer_routes_and_binds_first_effect_and_settlement() {
         },
         identities.clone(),
     );
+    let issuer = |enabled, ingest: &str, analytics: &str| {
+        crate::coin_purchases::intent_router_from_config(
+            db.pool.clone(),
+            enabled,
+            vec![
+                (
+                    "PORTAL_GAME_COINS_IDENTITIES".into(),
+                    format!(r#"{{"{COINS}":[]}}"#),
+                ),
+                ("OTERYN_ADMIN_ANALYTICS_INGEST".into(), ingest.into()),
+                ("OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(), analytics.into()),
+            ],
+            serde_json::from_str(NATIVE_OAUTH).unwrap(),
+        )
+    };
+    for (enabled, ingest, analytics, peer, expected) in [
+        (true, "false", "", COINS, StatusCode::BAD_REQUEST),
+        (
+            true,
+            "false",
+            "",
+            "unrelated.test",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (false, "false", "", COINS, StatusCode::SERVICE_UNAVAILABLE),
+        (true, "true", "", COINS, StatusCode::SERVICE_UNAVAILABLE),
+        (true, "false", COINS, COINS, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let app = issuer(enabled, ingest, analytics);
+        assert_eq!(call(&app, peer, COIN_PATH, b"{").await.0, expected);
+    }
     let internal = legacy
         .clone()
-        .merge(ledger.coin_v2_router(true, identities.clone()))
-        .merge(crate::coin_purchases::intent_router(
-            db.pool.clone(),
-            true,
-            identities,
-            serde_json::from_str(NATIVE_OAUTH).unwrap(),
-        ));
+        .merge(ledger.coin_v2_router(true, identities))
+        .merge(issuer(true, "false", ""));
     let transfer = |op: Uuid, amount: u32| {
         oteryn_internal_api::coins_v2::object([
             ("operation_id", text(op)),

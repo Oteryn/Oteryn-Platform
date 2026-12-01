@@ -463,21 +463,26 @@ impl oteryn_wallet::native_intent::Authenticator for NativeIntentAuth {
 }
 
 pub(crate) fn configured_intent_router(pool: PgPool) -> Router {
-    let identities = oteryn_wallet::wire::identities(std::env::vars().collect());
-    intent_router(
+    intent_router_from_config(
         pool,
-        oteryn_wallet::native_intent::enabled() && identities.is_ok(),
-        identities.unwrap_or_default(),
+        oteryn_wallet::native_intent::enabled(),
+        std::env::vars().collect(),
         oauth::Config::from_env(),
     )
 }
 
-pub(crate) fn intent_router(
+pub(crate) fn intent_router_from_config(
     pool: PgPool,
     enabled: bool,
-    identities: oteryn_internal_api::guard::IdentityMap,
+    vars: Vec<(String, String)>,
     oauth: oauth::Config,
 ) -> Router {
+    let identities = oteryn_wallet::wire::identities(vars);
     let auth = NativeIntentAuth::new(pool.clone(), oauth);
-    oteryn_wallet::native_intent::coin_issuer(pool, enabled, identities, auth)
+    oteryn_wallet::native_intent::coin_issuer(
+        pool,
+        enabled && identities.is_ok(),
+        identities.unwrap_or_default(),
+        auth,
+    )
 }

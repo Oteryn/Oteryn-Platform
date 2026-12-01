@@ -1,4 +1,22 @@
 //! Authentication configuration schema. Locator-to-node metadata is not a purpose binding.
+use crate::guard::{ConfigError, Identity};
+
+pub const ANALYTICS_INGEST_FLAG: &str = "OTERYN_ADMIN_ANALYTICS_INGEST";
+const ANALYTICS_PEER_SAN: &str = "OTERYN_ADMIN_ANALYTICS_PEER_SAN";
+
+/// An empty SAN is an unset placeholder only for disabled analytics ingest.
+/// A populated analytics SAN remains reserved for collision checks.
+pub fn single_san(
+    key: &str,
+    raw: &str,
+    analytics_ingest: bool,
+) -> Result<Option<Identity>, ConfigError> {
+    if key == ANALYTICS_PEER_SAN && raw.is_empty() && !analytics_ingest {
+        return Ok(None);
+    }
+    Identity::san(raw).map(Some)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     Map,
@@ -14,7 +32,7 @@ pub fn shape(key: &str) -> Option<Shape> {
         "GAME_AUTH_NATIVE_RECOVERY_LOCATOR_IDENTITIES" => Some(Shape::Map),
         "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES" => Some(Shape::Map),
         "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES" => Some(Shape::Map),
-        "OTERYN_ADMIN_ANALYTICS_PEER_SAN" => Some(Shape::Single),
+        ANALYTICS_PEER_SAN => Some(Shape::Single),
         "OTERYN_GATEWAY_SAN" => Some(Shape::Single),
         "PORTAL_CHARACTER_COMMAND_IDENTITIES" => Some(Shape::Map),
         "PORTAL_CHARACTER_SERVICES_IDENTITY" => Some(Shape::Single),
@@ -42,6 +60,21 @@ pub fn shape(key: &str) -> Option<Shape> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_disabled_analytics_allows_an_empty_single_san() -> Result<(), ConfigError> {
+        assert_eq!(single_san(ANALYTICS_PEER_SAN, "", false)?, None);
+        assert!(single_san(ANALYTICS_PEER_SAN, "", true).is_err());
+        assert!(single_san(ANALYTICS_PEER_SAN, "invalid\n", false).is_err());
+        assert!(single_san("PORTAL_SANCTION_EXPORT_IDENTITY", "", false).is_err());
+        for ingest in [false, true] {
+            assert_eq!(
+                single_san(ANALYTICS_PEER_SAN, "game-admin-analytics", ingest)?,
+                Some(Identity::san("game-admin-analytics")?)
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn locator_node_metadata_is_not_an_authentication_purpose() {
         assert_eq!(

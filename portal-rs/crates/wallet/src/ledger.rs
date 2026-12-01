@@ -2635,6 +2635,69 @@ mod coin_wire_tests {
     }
 
     #[tokio::test]
+    async fn coins_v1_accepts_blank_analytics_san_only_with_ingest_off() -> TestResult {
+        coins_with_blank_analytics_san(
+            "v1",
+            "PORTAL_COIN_TRANSFERS_ENABLED",
+            wire::v1_router_from_config,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn coins_v2_accepts_blank_analytics_san_only_with_ingest_off() -> TestResult {
+        coins_with_blank_analytics_san("v2", COINS_V2_WIRE_FLAG, Ledger::coin_v2_router_from_config)
+            .await
+    }
+
+    async fn coins_with_blank_analytics_san(
+        version: &str,
+        flag: &str,
+        router: impl Fn(PgPool, Vec<(String, String)>) -> Router,
+    ) -> TestResult {
+        let db = Fixture::open().await?;
+        let path = format!("/internal/{version}/coins/accounts/{}/balance", db.sender);
+        for (route, ingest, analytics, authenticated, expected) in [
+            ("true", "false", "", true, StatusCode::OK),
+            ("true", "false", "", false, StatusCode::UNAUTHORIZED),
+            ("false", "false", "", true, StatusCode::SERVICE_UNAVAILABLE),
+            ("true", "true", "", true, StatusCode::SERVICE_UNAVAILABLE),
+            ("true", "false", PEER, true, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let app = router(
+                db.pool.clone(),
+                vec![
+                    (flag.into(), route.into()),
+                    (
+                        "PORTAL_GAME_COINS_IDENTITIES".into(),
+                        format!(r#"{{"{PEER}":[]}}"#),
+                    ),
+                    ("OTERYN_ADMIN_ANALYTICS_INGEST".into(), ingest.into()),
+                    ("OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(), analytics.into()),
+                ],
+            );
+            let (status, response) = call(&app, &path, None, authenticated).await?;
+            assert_eq!(
+                status, expected,
+                "route={route} ingest={ingest} analytics={analytics:?} peer={authenticated}"
+            );
+            if status == StatusCode::OK {
+                let value = canonical::decode(&response, 65536, 8)?;
+                assert_eq!(value.get("transferable"), Some(&text(100)));
+                let mutation = format!("/internal/{version}/coins/transfers");
+                assert_eq!(
+                    call(&app, &mutation, Some("{"), true).await?,
+                    (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        br#"{"result":"invalid"}"#.to_vec()
+                    )
+                );
+            }
+        }
+        db.close().await
+    }
+
+    #[tokio::test]
     async fn coins_v2_disabled_returns_unavailable() -> TestResult {
         let db = Fixture::open().await?;
         let expected = (

@@ -11,6 +11,7 @@ use axum::{
 use oteryn_internal_api::{
     canonical::{self, Value},
     guard::{self, Binding, Identity, IdentityMap, JsonRule, RoutePolicy},
+    identity_config::{self, ANALYTICS_INGEST_FLAG, Shape},
 };
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::{
@@ -38,12 +39,13 @@ impl Settings {
 /// Include all internal identity variables, including maps, in overlap checks.
 /// This function is also usable by a composition root supplying explicit bindings.
 pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::ConfigError> {
+    let analytics_ingest = vars
+        .iter()
+        .any(|(key, value)| key == ANALYTICS_INGEST_FLAG && value == "true");
     let mut bindings = Vec::new();
     let mut own = false;
     for (key, raw) in vars {
-        if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Map)
-        {
+        if identity_config::shape(key.as_str()) == Some(Shape::Map) {
             let Value::Object(members) =
                 canonical::decode(raw.as_bytes(), 131072, 4).map_err(|_| guard::ConfigError)?
             else {
@@ -55,9 +57,10 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
                     group: key.clone(),
                 });
             }
-        } else if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Single)
-        {
+        } else if identity_config::shape(key.as_str()) == Some(Shape::Single) {
+            let Some(identity) = identity_config::single_san(&key, &raw, analytics_ingest)? else {
+                continue;
+            };
             let dedicated = key == "PORTAL_SANCTION_EXPORT_IDENTITY";
             own |= dedicated;
             // The trusted adapter extracts DNS SANs; require a DNS name here.
@@ -65,7 +68,7 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
                 return Err(guard::ConfigError);
             }
             bindings.push(Binding {
-                identity: Identity::san(&raw)?,
+                identity,
                 group: if dedicated { GROUP.into() } else { key },
             });
         }
@@ -90,8 +93,16 @@ fn dns_name(name: &str) -> bool {
 }
 
 pub fn configured_router(pool: PgPool) -> Router {
-    let identities = identities(std::env::vars().collect());
-    let mut settings = Settings::from_lookup(|key| std::env::var(key).ok());
+    router_from_config(pool, std::env::vars().collect())
+}
+
+fn router_from_config(pool: PgPool, vars: Vec<(String, String)>) -> Router {
+    let mut settings = Settings::from_lookup(|key| {
+        vars.iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    });
+    let identities = identities(vars);
     settings.enabled &= identities.is_ok();
     router(pool, settings, Arc::new(identities.unwrap_or_default()))
 }
