@@ -1,6 +1,6 @@
 "use strict";
 // Work is computed locally. No password or password hash is sent to a third party.
-const form = document.querySelector('form[action$="/register"]');
+const form = document.querySelector('form[data-work-challenge]');
 if (form) {
     let busy = false;
     form.addEventListener("submit", async (event) => {
@@ -10,7 +10,7 @@ if (form) {
         busy = true;
         form.setAttribute("aria-busy", "true");
         try {
-            const response = await fetch(`${form.action}/abuse/challenge`, {
+            const response = await fetch(form.dataset.workChallenge, {
                 method: "POST",
                 credentials: "same-origin",
                 headers: { "x-csrf-token": form.elements._csrf.value }
