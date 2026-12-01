@@ -852,11 +852,21 @@ async fn mfa_disabled_keeps_plain_login_and_hides_challenge()
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 32768).await?;
-        assert!(!String::from_utf8_lossy(&body).contains("/mfa/challenge"));
+        let html = std::str::from_utf8(&body)?;
+        assert!(!html.contains("/mfa/challenge"));
+        assert!(!html.contains("/mfa/email"));
         let response = app
             .clone()
             .oneshot(
                 axum::http::Request::get(format!("/{lang}/mfa/challenge"))
+                    .body(axum::body::Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post(format!("/{lang}/mfa/email"))
                     .body(axum::body::Body::empty())?,
             )
             .await?;

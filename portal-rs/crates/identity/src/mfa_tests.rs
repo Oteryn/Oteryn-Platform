@@ -55,6 +55,20 @@ fn credentials(email: &str, password: &str) -> Credentials {
         password: password.to_owned(),
     }
 }
+async fn pending_browser(pool: &PgPool, challenge: &str) -> Result<Vec<u8>, sqlx::Error> {
+    let hash = digest(&random_token()?);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,csrf_token,data,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,jsonb_build_object($3::text,$4::text),'MFA test',now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(&hash)
+    .bind(random_token()?)
+    .bind(SESSION_PENDING_KEY)
+    .bind(challenge)
+    .execute(pool)
+    .await?;
+    Ok(hash)
+}
 #[tokio::test]
 async fn postgres_credential_changes_retain_and_retire_admission_bindings()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -208,11 +222,24 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
     );
     assert_eq!(usize::from(a?.is_some()) + usize::from(b?.is_some()), 1);
     let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
-    let (_, old) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
-    let (_, email) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
+    let browser = pending_browser(&db.pool, &challenge.token).await?;
+    assert!(
+        mfa.email_code(&challenge.token, &digest("missing browser"))
+            .await?
+            .is_none()
+    );
+    let (_, old) = mfa
+        .email_code(&challenge.token, &browser)
+        .await?
+        .ok_or("email")?;
+    let (_, email) = mfa
+        .email_code(&challenge.token, &browser)
+        .await?
+        .ok_or("email")?;
     mfa.email_delivered(&challenge.token, &email).await?;
     assert!(mfa.complete(&challenge.token, &old, false).await?.is_none());
     let other = mfa.begin_login(&creds).await?.ok_or("challenge")?;
+    assert!(mfa.email_code(&other.token, &browser).await?.is_none());
     assert!(mfa.complete(&other.token, &email, false).await?.is_none());
     assert!(
         mfa.complete(&challenge.token, &email, false)
@@ -224,7 +251,7 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
             .await?
             .is_none()
     );
-    assert!(mfa.email_code("bad").await?.is_none());
+    assert!(mfa.email_code("bad", &browser).await?.is_none());
     let expired = mfa.begin_login(&creds).await?.ok_or("challenge")?;
     sqlx::query(
         "UPDATE account_mfa_tokens SET expires_at=now()-interval '1 second' WHERE token_hash=$1",
@@ -239,7 +266,11 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
             .is_none()
     );
     let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
-    let (_, email) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
+    let browser = pending_browser(&db.pool, &challenge.token).await?;
+    let (_, email) = mfa
+        .email_code(&challenge.token, &browser)
+        .await?
+        .ok_or("email")?;
     sqlx::query(
         "UPDATE account_mfa_tokens SET expires_at=now()-interval '1 second' WHERE purpose='email'",
     )
@@ -364,12 +395,13 @@ async fn postgres_mfa_stale_generation_expiry_and_session_authorization()
             .is_none()
     );
     let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
+    let browser = pending_browser(&db.pool, &challenge.token).await?;
     sqlx::query("UPDATE account_mfa_totp SET confirmed=false WHERE account_id=$1")
         .bind(id)
         .execute(&db.pool)
         .await?;
     assert!(mfa.pending_account(&challenge.token).await?.is_none());
-    assert!(mfa.email_code(&challenge.token).await?.is_none());
+    assert!(mfa.email_code(&challenge.token, &browser).await?.is_none());
     sqlx::query("UPDATE accounts SET email_verified_at=NULL WHERE id=$1")
         .bind(id)
         .execute(&db.pool)
@@ -721,11 +753,15 @@ async fn preparing_email_resend_preserves_delivered_code_until_acceptance()
         .begin_login(&credentials("resend@example.test", "test password"))
         .await?
         .ok_or("challenge")?;
+    let browser = pending_browser(&db.pool, &challenge.token).await?;
     let (_, delivered) = mfa
-        .email_code(&challenge.token)
+        .email_code(&challenge.token, &browser)
         .await?
         .ok_or("first email")?;
-    let (_, undelivered) = mfa.email_code(&challenge.token).await?.ok_or("resend")?;
+    let (_, undelivered) = mfa
+        .email_code(&challenge.token, &browser)
+        .await?
+        .ok_or("resend")?;
     assert!(
         mfa.complete(&challenge.token, &delivered, false)
             .await?

@@ -166,6 +166,12 @@ async fn fixture(name: &str, mode: &str) -> Result {
             .env("OTERYN_ACCOUNT_PASSWORD_RESET", "true")
             .env("OTERYN_RESET_DELIVERY_KEY", "11".repeat(32));
     }
+    if name == "postgres_mfa_email_restarts_after_verification" {
+        command
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32));
+    }
     if name == "production_suspended_report_notification" {
         command
             .env("OTERYN_ACCOUNT_SESSIONS", "true")
@@ -227,6 +233,17 @@ async fn fixture(name: &str, mode: &str) -> Result {
     }
     if name == "production_smtp_senders_both_tls_modes" {
         assert_eq!(count, 4);
+    }
+    if name == "postgres_mfa_email_restarts_after_verification" {
+        assert_eq!(count, 4);
+        assert!(
+            emails
+                .iter()
+                .all(|mail| mail.contains("mfa-email@example.test"))
+        );
+        for body in ["Enter this code", "Wpisz ten kod"] {
+            assert_eq!(emails.iter().filter(|mail| mail.contains(body)).count(), 2);
+        }
     }
     Ok(())
 }
@@ -1014,6 +1031,238 @@ async fn production_smtp_senders_both_tls_modes() -> Result {
         start.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_mfa_email_restarts_after_verification() -> Result {
+    use oteryn_identity::{mfa::Mfa, verify::token_hash};
+    use std::time::Duration;
+
+    async fn wait_for_request(blocker: &mut sqlx::PgConnection) -> Result {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity
+                     WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid)))",
+                )
+                .fetch_one(&mut *blocker)
+                .await?;
+                if waiting {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await??;
+        Ok(())
+    }
+
+    if std::env::var("L9_CHILD").is_err() {
+        return fixture("postgres_mfa_email_restarts_after_verification", "implicit").await;
+    }
+    let db = crate::mfa_http::test_db::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let id = account(pool, "mfa-email@example.test").await?;
+    let mfa = Mfa::configured(pool.clone())?;
+    let enrollment = mfa.enroll(id, "old password").await?.ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?;
+    assert!(
+        mfa.confirm(id, "old password", &totp.generate_current()?)
+            .await?
+            .is_some()
+    );
+    let worker = pool
+        .options()
+        .clone()
+        .max_connections(3)
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    let web = |pool: &sqlx::PgPool| {
+        oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static")
+    };
+    let app = crate::mfa_http::configured(web(pool), pool.clone())?;
+    let email_worker = crate::mfa_http::configured(web(&worker), worker.clone())?;
+    let export = crate::export_http::router(
+        worker.clone(),
+        oteryn_identity::export::ExportConfig { enabled: true },
+    );
+    let owner = browser(pool, Some(id)).await?;
+    let (_, owner_token) = owner.0.split_once('=').ok_or("owner token")?;
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE id_hash=$1")
+        .bind(token_hash(owner_token))
+        .execute(pool)
+        .await?;
+
+    for (index, lang) in ["en", "pl"].into_iter().enumerate() {
+        let original = browser(pool, None).await?;
+        let login_path = format!("/{lang}/login");
+        let challenge_path = format!("/{lang}/mfa/challenge");
+        let email_path = format!("/{lang}/mfa/email");
+        let source = format!("192.0.2.{}", 90 + index);
+        let send_request = |method: &str, path: &str, browser: &(String, String), body: &str| {
+            request(method, path, browser, "10.0.0.1:1234", &source, body)
+        };
+        let login = app
+            .clone()
+            .oneshot(send_request(
+                "POST",
+                &login_path,
+                &original,
+                "email=mfa-email%40example.test&password=old+password",
+            )?)
+            .await?;
+        assert_eq!(login.status(), StatusCode::FOUND);
+        assert_eq!(login.headers()[header::LOCATION], challenge_path);
+        let cookie = login.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("challenge cookie")?;
+        let (_, session_token) = cookie.split_once('=').ok_or("session token")?;
+        let session_hash = token_hash(session_token);
+        let (csrf, parent): (String, String) = sqlx::query_as(
+            "SELECT csrf_token,data->>'mfa_pending' FROM web_sessions WHERE id_hash=$1 AND account_id IS NULL",
+        ).bind(&session_hash).fetch_one(pool).await?;
+        let challenge = (cookie.to_owned(), csrf);
+        let post_email = || send_request("POST", &email_path, &challenge, "");
+
+        let page = email_worker
+            .clone()
+            .oneshot(send_request("GET", &challenge_path, &challenge, "")?)
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = to_bytes(page.into_body(), 32768).await?;
+        assert!(std::str::from_utf8(&html)?.contains(&format!("action=\"{email_path}\"")));
+        let mut forged = post_email()?;
+        forged
+            .headers_mut()
+            .insert("x-csrf-token", "forged".parse()?);
+        assert_eq!(
+            email_worker.clone().oneshot(forged).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let issued_codes = || {
+            sqlx::query_scalar::<_, Vec<u8>>(
+                "SELECT token_hash FROM account_mfa_tokens WHERE purpose='email' AND parent_hash=$1",
+            )
+            .bind(token_hash(&parent))
+            .fetch_all(pool)
+        };
+        assert!(issued_codes().await?.is_empty());
+        let mut delivered = Vec::new();
+        for _ in 0..2 {
+            let response = email_worker.clone().oneshot(post_email()?).await?;
+            assert_eq!(response.status(), StatusCode::FOUND);
+            assert_eq!(response.headers()[header::LOCATION], challenge_path);
+            let replacement = issued_codes().await?;
+            assert_eq!(replacement.len(), 1);
+            assert_ne!(replacement, delivered);
+            delivered = replacement;
+        }
+
+        let verifying: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale)
+             VALUES($1,'unused',$2) RETURNING id",
+        )
+        .bind(format!("verify-mfa-email-{lang}@example.test"))
+        .bind(lang)
+        .fetch_one(pool)
+        .await?;
+        let verification_token = format!("{index:064x}");
+        sqlx::query(
+            "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+             VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+        )
+        .bind(verifying)
+        .bind(token_hash(&verification_token))
+        .execute(pool)
+        .await?;
+
+        // Pause the email request in its account limiter, after it has read the pending token.
+        let mut limiter_lock = worker.begin().await?;
+        sqlx::query("SELECT 1 FROM web_rate_limits WHERE limiter_name='identity-mfa-challenge-identity' FOR UPDATE")
+            .fetch_one(&mut *limiter_lock).await?;
+        let sending = tokio::spawn(email_worker.clone().oneshot(post_email()?));
+        wait_for_request(&mut limiter_lock).await?;
+
+        // Let issuance start but hold its MFA account lock until verification has
+        // removed the browser session. A check outside issuance would still see it.
+        let mut account_lock = worker.begin().await?;
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *account_lock)
+            .await?;
+        limiter_lock.rollback().await?;
+        wait_for_request(&mut account_lock).await?;
+        let verified = app
+            .clone()
+            .oneshot(send_request(
+                "POST",
+                &format!("/{lang}/verify-email?token={verification_token}"),
+                &challenge,
+                "",
+            )?)
+            .await?;
+        assert_eq!(verified.status(), StatusCode::OK);
+        let live: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM web_sessions WHERE id_hash=$1)")
+                .bind(&session_hash)
+                .fetch_one(pool)
+                .await?;
+        assert!(!live);
+        account_lock.rollback().await?;
+
+        let restarted = tokio::time::timeout(Duration::from_secs(5), sending).await???;
+        assert_eq!(mfa.pending_account(&parent).await?, Some(id));
+        assert_eq!(restarted.status(), StatusCode::FOUND);
+        assert_eq!(restarted.headers()[header::LOCATION], login_path);
+        assert!(!restarted.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(issued_codes().await?, delivered);
+        let replay = email_worker.clone().oneshot(post_email()?).await?;
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+        let login_page = app
+            .clone()
+            .oneshot(send_request("GET", &login_path, &challenge, "")?)
+            .await?;
+        assert_eq!(login_page.status(), StatusCode::OK);
+        assert!(login_page.headers().contains_key(header::SET_COOKIE));
+
+        let download = export
+            .clone()
+            .oneshot(send_request(
+                "POST",
+                &format!("/{lang}/account/privacy/export"),
+                &owner,
+                "",
+            )?)
+            .await?;
+        assert_eq!(download.status(), StatusCode::OK);
+        let data: serde_json::Value =
+            serde_json::from_slice(&to_bytes(download.into_body(), 1024 * 1024).await?)?;
+        let tokens = data["account_mfa_tokens"]
+            .as_array()
+            .ok_or("export tokens")?;
+        assert_eq!(
+            tokens
+                .iter()
+                .filter(|token| token["purpose"] == "email")
+                .count(),
+            index + 1
+        );
+    }
+    let (issued, refused): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE action='mfa.email_issued'),
+                count(*) FILTER (WHERE action='mfa.refused') FROM audit_log",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!((issued, refused), (4, 2));
+    worker.close().await;
+    db.close().await
 }
 
 #[tokio::test]

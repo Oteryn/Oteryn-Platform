@@ -16,7 +16,7 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_identity::{
     abuse::turnstile::{Verifier, Widget},
     login::Credentials,
-    mfa::{Authenticated, Mfa},
+    mfa::{Authenticated, Mfa, SESSION_PENDING_KEY},
     recovery_key::{FEATURE as RECOVERY_FEATURE, FeatureFlags},
 };
 use oteryn_web::{
@@ -28,7 +28,7 @@ use oteryn_web::{
 use serde::Deserialize;
 use sqlx::PgPool;
 use std::net::SocketAddr;
-pub(crate) const PENDING: SessionKey<String> = SessionKey::new("mfa_pending");
+pub(crate) const PENDING: SessionKey<String> = SessionKey::new(SESSION_PENDING_KEY);
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const FAILED: SessionKey<bool> = SessionKey::new("mfa_failed");
 const CHALLENGE_FAILED: SessionKey<bool> = SessionKey::new("mfa_challenge_failed");
@@ -862,7 +862,15 @@ async fn email(
     // SMTP must be configured before creating a fallback code; no browser response contains it.
     let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let from = std::env::var("OTERYN_MAIL_FROM").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let Some((to, code)) = context.mfa.email_code(&token).await.map_err(unavailable)? else {
+    let Some(session_hash) = session.identity_hash().await else {
+        return Ok(redirect(language, "/login"));
+    };
+    let Some((to, code)) = context
+        .mfa
+        .email_code(&token, &session_hash)
+        .await
+        .map_err(unavailable)?
+    else {
         return Ok(redirect(language, "/login"));
     };
     let text = Page::new(language, "", false);

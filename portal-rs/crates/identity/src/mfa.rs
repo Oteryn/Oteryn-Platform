@@ -16,6 +16,8 @@ const DUMMY_PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$M0Iyek83amFsS1
 static RECOVERY_HASH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// Session adapters use this key with their typed server-side session API.
 pub const SESSION_GRANT_KEY: &str = "mfa_grant";
+/// The anonymous browser session's pending MFA challenge.
+pub const SESSION_PENDING_KEY: &str = "mfa_pending";
 /// An authorization snapshot, never a checked-out connection or an open transaction.
 /// Revalidate after rotating the session to close concurrent credential-change races.
 pub struct SessionAuthorization {
@@ -543,12 +545,35 @@ impl Mfa {
     pub async fn email_code(
         &self,
         challenge: &str,
+        session_hash: &[u8],
     ) -> Result<Option<(String, String)>, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         let Some((id, state, hash)) = Self::valid(&mut tx, challenge, "challenge").await? else {
             Self::refuse(tx, None).await?;
             return Ok(None);
         };
+        // Lock after the MFA account, in the same order as session rotation.
+        // Verification can delete the browser row without consuming the MFA token.
+        let live: bool = sqlx::query_scalar(
+            "WITH browser AS MATERIALIZED (
+                 SELECT data, idle_expires_at, absolute_expires_at FROM web_sessions
+                 WHERE id_hash=$1 AND account_id IS NULL FOR SHARE
+             )
+             SELECT EXISTS(SELECT FROM browser WHERE data -> $2 = to_jsonb($3::text)
+                 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+                 AND EXISTS(SELECT FROM account_mfa_tokens
+                     WHERE token_hash=$4 AND expires_at>clock_timestamp()))",
+        )
+        .bind(session_hash)
+        .bind(SESSION_PENDING_KEY)
+        .bind(challenge)
+        .bind(digest(challenge))
+        .fetch_one(&mut *tx)
+        .await?;
+        if !live {
+            Self::refuse(tx, None).await?;
+            return Ok(None);
+        }
         let token = Self::token(&mut tx, id, &state, &hash, "email", Some(challenge), 300).await?;
         let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
             .bind(id)
