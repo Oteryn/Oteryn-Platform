@@ -4,7 +4,7 @@ use crate::{
     hireling_status,
     rbac::{
         AccountState, AccountStateReader, AccountStateUnavailable, Authorizer, Change,
-        CheckContext, Error, Permission,
+        CheckContext, Error, Permission, permission_revision,
         privileged_grants::{self, PendingGrant},
     },
 };
@@ -792,7 +792,7 @@ struct Page {
     grant: String,
     revoke: String,
     csrf: String,
-    roles: Vec<(Uuid, String)>,
+    roles: Vec<RoleRow>,
     manage: bool,
     invitations_label: Option<String>,
     next: Option<Uuid>,
@@ -827,17 +827,36 @@ struct RolePageQuery {
     grant_after: Option<Uuid>,
     lang: Option<String>,
 }
+pub(crate) struct RoleRow {
+    pub(crate) id: Uuid,
+    key: String,
+    permissions: String,
+    revision: String,
+}
+
 pub(crate) async fn role_page(
     pool: &PgPool,
     after: Option<Uuid>,
-) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
-    sqlx::query_as(
-        "SELECT id,key FROM roles WHERE ($1::uuid IS NULL OR id>$1) ORDER BY id LIMIT $2",
+) -> Result<Vec<RoleRow>, sqlx::Error> {
+    let rows: Vec<(Uuid, String, time::OffsetDateTime, Vec<String>)> = sqlx::query_as(
+        "SELECT id, key, updated_at,
+                ARRAY(SELECT permission FROM role_permissions
+                      WHERE role_id = roles.id ORDER BY permission)
+         FROM roles WHERE ($1::uuid IS NULL OR id > $1) ORDER BY id LIMIT $2",
     )
     .bind(after)
     .bind(ROLE_PAGE_SIZE)
     .fetch_all(pool)
-    .await
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, key, updated_at, permissions)| RoleRow {
+            id,
+            key,
+            revision: permission_revision(id, updated_at, &permissions),
+            permissions: permissions.join(" "),
+        })
+        .collect())
 }
 pub(crate) async fn holder_batch(
     pool: &PgPool,
@@ -1164,7 +1183,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         audit_evidence_link,
         csrf,
         next: (roles.len() == ROLE_PAGE_SIZE as usize)
-            .then(|| roles.last().map(|r| r.0))
+            .then(|| roles.last().map(|r| r.id))
             .flatten(),
         roles,
         manage,
@@ -1245,6 +1264,8 @@ struct RoleForm {
     #[serde(default)]
     permissions: String,
     #[serde(default)]
+    permission_revision: String,
+    #[serde(default)]
     grant_request: Uuid,
     #[serde(default)]
     version: i32,
@@ -1253,6 +1274,7 @@ async fn change<I: StaffSession, A: AccountStateReader>(
     State(s): State<Arc<Panel<I, A>>>,
     Extension(context): Extension<CheckContext>,
     grant_flag: Option<Extension<PrivilegedGrantsEnabled>>,
+    (Query(query), headers): (Query<RolePageQuery>, axum::http::HeaderMap),
     Form(form): Form<RoleForm>,
 ) -> Response {
     let result = match form.action.as_str() {
@@ -1279,21 +1301,37 @@ async fn change<I: StaffSession, A: AccountStateReader>(
             let Ok(permissions) = permissions else {
                 return StatusCode::BAD_REQUEST.into_response();
             };
-            let change = if form.action == "create" {
-                Change::CreateRole {
-                    key: &form.key,
-                    permissions: &permissions,
-                }
+            if form.action == "create" {
+                s.auth
+                    .change_from_panel(
+                        context,
+                        Uuid::now_v7(),
+                        Change::CreateRole {
+                            key: &form.key,
+                            permissions: &permissions,
+                        },
+                    )
+                    .await
             } else {
-                Change::SetPermissions {
-                    role: form.role,
-                    permissions: &permissions,
+                let revision = &form.permission_revision;
+                if revision.len() != 64
+                    || !revision
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return StatusCode::BAD_REQUEST.into_response();
                 }
-            };
-            s.auth
-                .change_from_panel(context, Uuid::now_v7(), change)
-                .await
-                .map(|_| ())
+                s.auth
+                    .replace_permissions_from_panel(
+                        context,
+                        Uuid::now_v7(),
+                        form.role,
+                        &permissions,
+                        revision,
+                    )
+                    .await
+            }
+            .map(|_| ())
         }
         "grant" if !form.account.is_nil() && !form.role.is_nil() => s
             .auth
@@ -1317,6 +1355,14 @@ async fn change<I: StaffSession, A: AccountStateReader>(
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
         Err(Error::InvalidInput | Error::RoleNotFound) => StatusCode::BAD_REQUEST.into_response(),
+        Err(Error::Conflict) if form.action == "set-permissions" => {
+            let message = if language_for(query.lang.as_deref(), &headers) == "pl" {
+                "Rola została zmieniona. Odśwież stronę ról i sprawdź uprawnienia przed ponownym zapisem."
+            } else {
+                "The role changed. Reload the roles page and review its permissions before saving again."
+            };
+            (StatusCode::CONFLICT, message).into_response()
+        }
         Err(Error::Conflict) => StatusCode::CONFLICT.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }

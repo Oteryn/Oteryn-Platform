@@ -347,7 +347,12 @@ fn localized_responsive_labelled_template() {
             grant: text(lang, "grant"),
             revoke: text(lang, "revoke"),
             csrf: "token".into(),
-            roles: vec![(Uuid::now_v7(), "<unsafe>".into())],
+            roles: vec![RoleRow {
+                id: Uuid::now_v7(),
+                key: "<unsafe>".into(),
+                permissions: "admin.access".into(),
+                revision: "a".repeat(64),
+            }],
             manage: true,
             next: None,
             invitations_label: None,
@@ -428,6 +433,10 @@ fn localized_responsive_labelled_template() {
             text(lang, "cms-news")
         )));
         assert!(!html.contains("<unsafe>"));
+        assert!(html.contains(&format!(
+            r#"name="permission_revision" value="{}""#,
+            page.roles[0].revision
+        )));
         assert!(html.contains("href=\"/admin/news\""));
         page.pages_link = None;
         let html = page.render().unwrap();
