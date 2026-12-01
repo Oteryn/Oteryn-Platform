@@ -35,7 +35,15 @@ pub struct Flags {
 
 /// Route construction keeps the feature absent by default, including receipts.
 pub fn router(pool: PgPool, flags: Flags) -> Router {
-    let refunds = refund_surface(&pool, |key| std::env::var(key).ok());
+    router_with_lookup(pool, flags, |key| std::env::var(key).ok())
+}
+
+pub(crate) fn router_with_lookup(
+    pool: PgPool,
+    flags: Flags,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Router {
+    let refunds = refund_surface(&pool, lookup);
     router_with_refunds(pool, flags, refunds)
 }
 
@@ -364,7 +372,8 @@ fn refund_surface(pool: &PgPool, lookup: impl Fn(&str) -> Option<String>) -> Ref
     if sandbox.enabled {
         return Some((sandbox.environment, "test"));
     }
-    let (settings, _) = crate::stripe::StripeProvider::configured_checkout(pool.clone(), lookup)?;
+    let (settings, _) =
+        crate::stripe::StripeProvider::configured_coin_purchases(pool.clone(), lookup)?;
     Some((settings.environment, "stripe"))
 }
 
@@ -405,7 +414,7 @@ async fn entries(
                 payment: None,
                 refund_checkout: row
                     .try_get::<Option<Uuid>, _>("refund_order")?
-                    .map(|id| format!("{}?lang={}", crate::coin::checkout_path(id), locale.0)),
+                    .map(crate::coin::checkout_path),
             })
         })
         .collect()

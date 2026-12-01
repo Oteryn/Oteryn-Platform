@@ -4341,6 +4341,247 @@ async fn postgres_round_three_checkout_limits_the_refund_to_its_exact_lot() -> T
 }
 
 #[tokio::test]
+async fn postgres_paused_stripe_history_link_books_refund() -> TestResult {
+    use axum::{Extension, http::header};
+    use oteryn_db::outbox;
+
+    let remote = Arc::new(QualifiedRemote {
+        sandbox: true,
+        ..Default::default()
+    });
+    let (h, _) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, false).await?;
+    let mut capture = charge_capture(
+        &order,
+        "paused_capture",
+        webhook::now()?,
+        authenticated_card(),
+    );
+    capture["livemode"] = json!(false);
+    h.deliver(&capture, StatusCode::OK).await?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    let owner = crate::account::test_session_cookie(&h.pool, h.payer).await?;
+    let foreign = crate::account::test_session_cookie(&h.pool, Uuid::now_v7()).await?;
+
+    // Rebuild the browser service over the already credited order after removing the catalogue.
+    let dir = std::env::temp_dir().join(format!("stripe-paused-history-{}", Uuid::now_v7()));
+    std::fs::create_dir(&dir)?;
+    let key = dir.join("key");
+    let webhook = dir.join("webhook");
+    std::fs::write(&key, "sk_test_checkout_transport_fixture")?;
+    std::fs::write(&webhook, SECRET)?;
+    let lookup = |name: &str| match name {
+        "OTERYN_ENV" => Some("testing".into()),
+        "OTERYN_PUBLIC_ORIGIN" => Some(ORIGIN.into()),
+        "OTERYN_PAYMENTS_ENABLED" | "OTERYN_STRIPE_ENABLED" | "OTERYN_REFUNDS_ENABLED" => {
+            Some("true".into())
+        }
+        "OTERYN_STRIPE_MERCHANT_ACCOUNT" => Some(MERCHANT.into()),
+        "OTERYN_STRIPE_SECRET_KEY_FILE" => Some(key.display().to_string()),
+        "OTERYN_STRIPE_WEBHOOK_SECRET_FILE" => Some(webhook.display().to_string()),
+        _ => None,
+    };
+    assert!(StripeProvider::configured_checkout(h.pool.clone(), lookup).is_none());
+    let (settings, provider) = StripeProvider::configured_coin_purchases(h.pool.clone(), lookup)
+        .ok_or("existing Stripe checkout")?;
+    assert!(settings.packages.is_empty());
+    let checkout = |enabled| {
+        let coins = CoinPurchases::with_stripe(
+            h.pool.clone(),
+            settings.clone(),
+            provider.clone(),
+            Arc::new(TestCoinHost(h.pool.clone())),
+        );
+        let coins = if enabled {
+            coins.with_test_refunds(&settings.environment)
+        } else {
+            coins.without_test_refunds()
+        };
+        crate::coin_http::router(h.pool.clone(), Some(Arc::new(coins)))
+    };
+    let flags = crate::account::Flags {
+        panel_premium_payments: true,
+    };
+    let app = crate::account::router_with_lookup(h.pool.clone(), flags, lookup)
+        .merge(checkout(true))
+        .layer(Extension(oteryn_web::csrf::CsrfConfig {
+            trusted_origins: vec![ORIGIN.into()],
+            ..Default::default()
+        }));
+    let disabled = crate::account::router_with_lookup(h.pool.clone(), flags, |name| {
+        if name == "OTERYN_REFUNDS_ENABLED" {
+            None
+        } else {
+            lookup(name)
+        }
+    })
+    .merge(checkout(false))
+    .layer(Extension(oteryn_web::csrf::CsrfConfig {
+        trusted_origins: vec![ORIGIN.into()],
+        ..Default::default()
+    }));
+    let get = |app: Router, path: &str, cookie: &str, expected| {
+        let request = Request::get(path)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty());
+        async move {
+            let response = app.oneshot(request?).await?;
+            assert_eq!(response.status(), expected);
+            Ok::<_, Box<dyn std::error::Error>>(String::from_utf8(
+                to_bytes(response.into_body(), 65536).await?.to_vec(),
+            )?)
+        }
+    };
+    let path = checkout_path(order.order_id);
+    let receipt = h
+        .coins
+        .order(h.payer, order.request_id)
+        .await?
+        .receipt_id
+        .ok_or("credited receipt")?;
+    let refund_path = format!("{path}?lang=en");
+    assert!(
+        get(app.clone(), &refund_path, &owner, StatusCode::OK)
+            .await?
+            .contains("name=\"refund_request\"")
+    );
+    for (lang, label) in [("pl", "Złóż wniosek o zwrot"), ("en", "Request refund")] {
+        let history = format!("/{lang}/panel/payments");
+        let target = format!("{path}?lang={lang}");
+        let hidden = get(disabled.clone(), &history, &owner, StatusCode::OK).await?;
+        assert!(!hidden.contains(&path));
+        assert!(hidden.contains(&format!(
+            "href=\"/{lang}/panel/payments/receipts/{receipt}\""
+        )));
+        assert!(
+            !get(disabled.clone(), &target, &owner, StatusCode::OK)
+                .await?
+                .contains("name=\"refund_request\"")
+        );
+        assert!(
+            !get(app.clone(), &history, &foreign, StatusCode::OK)
+                .await?
+                .contains(&path)
+        );
+        get(app.clone(), &target, &foreign, StatusCode::NOT_FOUND).await?;
+
+        let history = get(app.clone(), &history, &owner, StatusCode::OK).await?;
+        let (_, link) = history
+            .split_once(&format!("href=\"{path}"))
+            .ok_or("credited Stripe order should link to its refund while sales are paused")?;
+        let (query, _) = link.split_once('"').ok_or("refund link")?;
+        let href = format!("{path}{query}");
+        assert_eq!(href, target);
+        assert!(
+            get(app.clone(), &href, &owner, StatusCode::OK)
+                .await?
+                .contains(label)
+        );
+        let receipt_page = get(
+            app.clone(),
+            &format!("/{lang}/panel/payments/receipts/{receipt}"),
+            &owner,
+            StatusCode::OK,
+        )
+        .await?;
+        assert!(!receipt_page.contains(&path));
+    }
+
+    let html = get(app.clone(), &refund_path, &owner, StatusCode::OK).await?;
+    let field = |name: &str| -> TestResult<&str> {
+        html.split_once(&format!("name=\"{name}\" value=\""))
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(value, _)| value)
+            .ok_or_else(|| format!("missing form field {name}").into())
+    };
+    let csrf = field("_csrf")?;
+    let request_id = field("refund_request")?;
+    let submit = |coins, token: &str| {
+        Request::post(&refund_path)
+            .header(header::HOST, "oteryn.example")
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::COOKIE, &owner)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={token}&action=refund&coins={coins}&refund_request={request_id}"
+            )))
+    };
+    for (app, coins, token, status) in [
+        (disabled, 100, csrf, StatusCode::NOT_FOUND),
+        (app.clone(), 100, "wrong", StatusCode::FORBIDDEN),
+        (app.clone(), 101, csrf, StatusCode::CONFLICT),
+    ] {
+        assert_eq!(app.oneshot(submit(coins, token)?).await?.status(), status);
+    }
+
+    let job_count = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM outbox WHERE kind=$1 AND idempotency_key=$2",
+        )
+        .bind(crate::refund_policy::JOB_KIND)
+        .bind(order.order_id.to_string())
+        .fetch_one(&h.pool)
+    };
+    assert_eq!(job_count().await?, 0);
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    for _ in 0..2 {
+        assert_eq!(
+            app.clone().oneshot(submit(100, csrf)?).await?.status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    assert_eq!(job_count().await?, 1);
+
+    // The worker starts independently with settlement configuration and claims the persisted job.
+    let (settings, mut provider) = StripeProvider::configured_settlement(h.pool.clone(), lookup)
+        .ok_or("Stripe settlement during pause")?;
+    provider.transport = remote.clone();
+    let worker = crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        settings.environment,
+        Some(provider),
+    );
+    let jobs = outbox::claim_with_coin_refund_scope(
+        &h.pool,
+        5,
+        60,
+        std::time::Duration::from_secs(5),
+        &[],
+        Some(&worker.claim_scope()),
+    )
+    .await?;
+    let [job] = jobs.as_slice() else {
+        return Err("expected one durable refund job".into());
+    };
+    worker.deliver(job).await?;
+    worker.deliver(job).await?;
+    assert!(outbox::finish(&h.pool, job, None, false).await?);
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds,
+        [(format!("refund:{}", order.order_id), 499)]
+    );
+    h.assert_state(&order, OrderState::Refunded, 0).await?;
+    for lang in ["pl", "en"] {
+        let history = get(
+            app.clone(),
+            &format!("/{lang}/panel/payments"),
+            &owner,
+            StatusCode::OK,
+        )
+        .await?;
+        assert!(!history.contains(&path));
+    }
+    std::fs::remove_dir_all(dir)?;
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_round_two_refund_job_waits_for_its_provider_environment() -> TestResult {
     use oteryn_db::outbox::{CoinRefundScope, claim_with_coin_refund_scope};
 
