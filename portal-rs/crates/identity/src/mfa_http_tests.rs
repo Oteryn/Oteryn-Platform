@@ -1244,3 +1244,298 @@ async fn r2_mfa_rollback_refuses_to_strand_enrolled_accounts()
     assert!(!mfa_required(&db.pool, false, false).await?);
     db.close().await
 }
+
+const NATIVE_MFA_TEST: &str = "OTERYN_TEST_FIRST_USE_NATIVE_MFA";
+const NATIVE_MFA_CALLBACK: &str = "http://127.0.0.1:43210/callback";
+
+#[test]
+fn postgres_first_use_native_mfa_keeps_both_oauth_attempts()
+-> Result<(), Box<dyn std::error::Error>> {
+    for enabled in [true, false] {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "mfa_http::tests::first_use_native_mfa_child", "--nocapture"])
+            .env(NATIVE_MFA_TEST, if enabled { "on" } else { "off" })
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+            .env("PORTAL_OAUTH_CONFIG", serde_json::json!({
+                "enabled": enabled,
+                "clients": [{"client_id": "native-test", "redirect_uris": [NATIVE_MFA_CALLBACK]}]
+            }).to_string())
+            .env_remove("OTERYN_SMTP_HOST")
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_use_native_mfa_child() -> Result<(), Box<dyn std::error::Error>> {
+    let Ok(mode) = std::env::var(NATIVE_MFA_TEST) else {
+        return Ok(());
+    };
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let result = first_use_native_mfa_flow(&db.pool, mode == "on").await;
+    db.close().await?;
+    result
+}
+
+async fn first_use_native_mfa_app(pool: &PgPool) -> Result<Router, sqlx::Error> {
+    configured(
+        oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static"),
+        pool.clone(),
+    )
+    .await
+}
+
+async fn first_use_native_mfa_flow(
+    pool: &PgPool,
+    enabled: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let send = |app: &Router, path: &str, lang: &str, cookies: &str, form: Option<&str>| {
+        let request = Request::builder()
+            .method(if form.is_some() { "POST" } else { "GET" })
+            .uri(path)
+            .header(header::ACCEPT_LANGUAGE, lang)
+            .header(header::COOKIE, cookies)
+            .header(header::ORIGIN, "https://portal.example.test")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 44], 1234))))
+            .body(axum::body::Body::from(form.unwrap_or_default().to_owned()));
+        let app = app.clone();
+        async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request?).await?) }
+    };
+    let targets = ["english-native-state", "polish-native-state"].map(|state| {
+        serde_urlencoded::to_string([
+            ("response_type", "code"),
+            ("client_id", "native-test"),
+            ("redirect_uri", NATIVE_MFA_CALLBACK),
+            ("scope", "game:ticket"),
+            ("state", state),
+            (
+                "code_challenge",
+                "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            ),
+            ("code_challenge_method", "S256"),
+        ])
+        .map(|query| format!("/oauth/authorize?{query}"))
+    });
+    let [en, pl] = targets;
+    let targets = [en?, pl?];
+    let mut app = first_use_native_mfa_app(pool).await?;
+    let (en, pl) = tokio::try_join!(
+        send(&app, &targets[0], "en", "", None),
+        send(&app, &targets[1], "pl", "", None),
+    )?;
+    if !enabled {
+        for response in [en, pl] {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(!response.headers().contains_key(header::LOCATION));
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+        }
+        for lang in ["en", "pl"] {
+            let path = format!("/{lang}/login");
+            let page = send(&app, &path, lang, "", None).await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = native_mfa_html(page).await?;
+            assert!(html.contains(&format!("action=\"{path}\"")));
+            assert!(!html.contains("native_login="));
+        }
+        return Ok(());
+    }
+
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let account: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('native-tabs@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(pool)
+    .await?;
+    let enrollment = mfa
+        .enroll(account, "test password")
+        .await?
+        .ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let code =
+        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+    let codes = mfa
+        .confirm(account, "test password", &code)
+        .await?
+        .ok_or("confirmation")?;
+
+    assert_eq!(en.status(), StatusCode::SEE_OTHER);
+    assert_eq!(pl.status(), StatusCode::SEE_OTHER);
+    let auth_cookies = [native_mfa_cookie(&en)?, native_mfa_cookie(&pl)?];
+    let login_jar = auth_cookies.join("; ");
+    let mut pending_responses = Vec::new();
+    for (response, lang) in [(en, "en"), (pl, "pl")] {
+        let path = response.headers()[header::LOCATION].to_str()?;
+        let login = send(&app, path, lang, &login_jar, None).await?;
+        assert_eq!(login.status(), StatusCode::OK);
+        let html = native_mfa_html(login).await?;
+        assert!(html.contains(&format!("action=\"{path}\"")));
+        let form = format!(
+            "_csrf={}&email=native-tabs%40example.test&password=test+password",
+            native_mfa_csrf(&html)?,
+        );
+        let pending = send(&app, path, lang, &login_jar, Some(&form)).await?;
+        assert_eq!(pending.status(), StatusCode::FOUND);
+        pending_responses.push((path.to_owned(), pending));
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM web_sessions WHERE account_id IS NULL AND data ? 'mfa_pending'"
+        )
+        .fetch_one(pool)
+        .await?,
+        2
+    );
+
+    let mut challenges = Vec::new();
+    let mut pending_cookies = Vec::new();
+    for ((login_path, pending), original_cookie) in pending_responses.into_iter().zip(&auth_cookies)
+    {
+        let challenge = pending.headers()[header::LOCATION].to_str()?;
+        let cookie = native_mfa_cookie(&pending)?;
+        assert_eq!(
+            cookie.split_once('=').map(|(name, _)| name),
+            original_cookie.split_once('=').map(|(name, _)| name)
+        );
+        assert_eq!(
+            challenge,
+            login_path.replacen("/login", "/mfa/challenge", 1)
+        );
+        assert_ne!(&cookie, original_cookie);
+        pending_cookies.push(cookie);
+        challenges.push(challenge.to_owned());
+    }
+
+    // Rebuild the router after password submission. All challenge state comes from PostgreSQL.
+    drop(app);
+    app = first_use_native_mfa_app(pool).await?;
+    let mut jar = pending_cookies.join("; ");
+    for (index, lang) in ["en", "pl"].into_iter().enumerate() {
+        let path = &challenges[index];
+        let email = path.replace("/mfa/challenge", "/mfa/email");
+        for invalid_jar in [&pending_cookies[1 - index], &auth_cookies[index]] {
+            assert_eq!(
+                send(&app, path, lang, invalid_jar, None).await?.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let malformed = format!("/{lang}/mfa/challenge?native_login=invalid");
+        assert_eq!(
+            send(&app, &malformed, lang, &jar, None).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let page = send(&app, path, lang, &jar, None).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = native_mfa_html(page).await?;
+        for action in [path, &email] {
+            assert!(html.contains(&format!("action=\"{action}\"")));
+        }
+        let csrf = native_mfa_csrf(&html)?;
+        for action in [path, &email] {
+            assert_eq!(
+                send(&app, action, lang, &jar, Some("_csrf=wrong"))
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        if index == 0 {
+            let email_form = format!("_csrf={csrf}");
+            assert_eq!(
+                send(&app, &email, lang, &jar, Some(&email_form))
+                    .await?
+                    .status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let invalid = format!("_csrf={csrf}&code=bad");
+        let retry = send(&app, path, lang, &jar, Some(&invalid)).await?;
+        assert_eq!(retry.status(), StatusCode::FOUND);
+        assert_eq!(retry.headers()[header::LOCATION], path.as_str());
+        let retry_page = send(&app, path, lang, &jar, None).await?;
+        let retry_html = native_mfa_html(retry_page).await?;
+        assert!(retry_html.contains("id=\"mfa-error\""));
+
+        let form = format!("_csrf={csrf}&code={}", codes[index]);
+        let complete = send(&app, path, lang, &jar, Some(&form)).await?;
+        assert_eq!(complete.status(), StatusCode::FOUND);
+        assert_eq!(
+            complete.headers()[header::LOCATION],
+            targets[index].as_str()
+        );
+        let main = native_mfa_cookie(&complete)?;
+        assert!(main.starts_with(&format!("{}=", session::COOKIE_NAME)));
+        jar = format!("{}; {main}", pending_cookies.join("; "));
+        assert_eq!(
+            send(&app, path, lang, &jar, Some(&form)).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let consent = send(&app, &targets[index], lang, &jar, None).await?;
+        assert_eq!(consent.status(), StatusCode::OK);
+        let html = native_mfa_html(consent).await?;
+        let query = targets[index].split_once('?').ok_or("authorize query")?.1;
+        let approval = format!("{query}&_csrf={}&decision=approve", native_mfa_csrf(&html)?);
+        let callback = send(&app, "/oauth/authorize", lang, &jar, Some(&approval)).await?;
+        assert_eq!(callback.status(), StatusCode::FOUND);
+        let location = callback.headers()[header::LOCATION].to_str()?;
+        assert!(location.starts_with(&format!("{NATIVE_MFA_CALLBACK}?code=")));
+        assert!(location.ends_with(if index == 0 {
+            "&state=english-native-state"
+        } else {
+            "&state=polish-native-state"
+        }));
+    }
+
+    assert_eq!(sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM web_sessions WHERE account_id=$1 AND data ? 'mfa_grant' AND NOT (data ? 'mfa_pending')"
+    ).bind(account).fetch_one(pool).await?, 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM oauth_authorization_codes WHERE account_id=$1"
+        )
+        .bind(account)
+        .fetch_one(pool)
+        .await?,
+        2
+    );
+    Ok(())
+}
+
+fn native_mfa_cookie(response: &Response) -> Result<String, Box<dyn std::error::Error>> {
+    let value = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .ok_or("cookie")?
+        .to_str()?;
+    Ok(value.split(';').next().ok_or("cookie pair")?.to_owned())
+}
+
+async fn native_mfa_html(response: Response) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?)
+}
+
+fn native_mfa_csrf(html: &str) -> Result<&str, Box<dyn std::error::Error>> {
+    html.split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|value| value.split('"').next())
+        .ok_or_else(|| "csrf".into())
+}

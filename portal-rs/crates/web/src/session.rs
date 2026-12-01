@@ -24,6 +24,11 @@ fn native_cookie_name(id: Uuid) -> String {
     format!("__Host-oteryn_native_{id}")
 }
 
+fn native_cookie(attempt: Uuid, token: &str) -> String {
+    let name = native_cookie_name(attempt);
+    format!("{name}={token}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300")
+}
+
 fn referral_activity_enabled() -> bool {
     std::env::var("PORTAL_REFERRALS_ENABLED").as_deref() == Ok("true")
 }
@@ -134,6 +139,7 @@ pub struct BrowserSession {
     ip: Option<IpAddr>,
     agent: String,
     native_target: Option<(Uuid, String)>,
+    native_cookie_attempt: Option<Uuid>,
     retired: bool,
     inner: Arc<Mutex<Inner>>,
 }
@@ -149,6 +155,7 @@ impl BrowserSession {
             config,
             ip,
             native_target: None,
+            native_cookie_attempt: None,
             retired: false,
             agent: agent
                 .chars()
@@ -325,11 +332,7 @@ impl BrowserSession {
         if first_use {
             // Each concurrent first authorize response has its own browser proof.
             // A delayed authorize response cannot overwrite the main browser cookie.
-            let name = native_cookie_name(id);
-            let raw = &record.id;
-            inner.cookie = Some(format!(
-                "{name}={raw}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300"
-            ));
+            inner.cookie = Some(native_cookie(id, &record.id));
         }
         Ok(())
     }
@@ -379,6 +382,12 @@ impl BrowserSession {
         .bind(account.to_string())
         .fetch_optional(&self.pool)
         .await
+    }
+
+    /// Preserve the selector when continuing MFA on a first-use OAuth session.
+    pub fn native_login_query(&self) -> String {
+        self.native_cookie_attempt
+            .map_or_else(String::new, |id| format!("?native_login={id}"))
     }
 
     pub async fn native_login_target(&self, id: Uuid) -> Result<Option<String>, sqlx::Error> {
@@ -457,7 +466,7 @@ impl BrowserSession {
 /// Replace the anonymous cookie, CSRF token and data together when beginning MFA.
 pub async fn rotate_anonymous(
     session: &BrowserSession,
-    data: serde_json::Map<String, serde_json::Value>,
+    mut data: serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), sqlx::Error> {
     let mut inner = session.inner.lock().await;
     session.ensure(&mut inner).await?;
@@ -467,6 +476,9 @@ pub async fn rotate_anonymous(
     }
     let id = random_token()?;
     let csrf = random_token()?;
+    if let Some(attempt) = session.native_cookie_attempt {
+        data.insert("native_mfa_attempt".into(), attempt.to_string().into());
+    }
     let changed = sqlx::query(
         "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,
              data=jsonb_strip_nulls(jsonb_build_object(
@@ -493,7 +505,10 @@ pub async fn rotate_anonymous(
         csrf,
         account_id: None,
     });
-    inner.cookie = Some(cookie(&id));
+    inner.cookie = Some(match session.native_cookie_attempt {
+        Some(attempt) => native_cookie(attempt, &id),
+        None => cookie(&id),
+    });
     Ok(())
 }
 
@@ -562,7 +577,7 @@ pub async fn finish_mfa_in(
          )
          UPDATE web_sessions SET id_hash=$3, csrf_token=$4, account_id=$5,
              authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$5),
-             sudo_until=NULL, data=(previous.data-'mfa_pending'-'identity.staff_return'-'mfa_native_return')
+             sudo_until=NULL, data=(previous.data-'mfa_pending'-'identity.staff_return'-'mfa_native_return'-'native_mfa_attempt')
                  || jsonb_build_object('mfa_grant',$6::text),
              updated_at=clock_timestamp(), ip=$7::text::inet, user_agent_summary=$8
          FROM previous WHERE id_hash=$1 RETURNING previous.data",
@@ -910,26 +925,51 @@ async fn run(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     let mut session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
-    if let Some(id) = cookie_id(request.headers())? {
+    let uri = request.uri();
+    let challenge_attempt = if matches!(session_path(uri), "mfa/challenge" | "mfa/email") {
+        NativeLoginSelector::parse(uri)
+            .map_err(|_| invalid_native_mfa_selector())?
+            .native_login
+    } else {
+        None
+    };
+    let main_cookie = cookie_id(request.headers())?;
+    // A selected challenge must use its own browser proof, even when another
+    // tab has since established a main session.
+    let id = match challenge_attempt {
+        Some(attempt) => Some(
+            named_cookie(request.headers(), &native_cookie_name(attempt))?
+                .ok_or_else(invalid_native_mfa_selector)?,
+        ),
+        None => main_cookie,
+    };
+    if let Some(id) = id {
+        let selected = challenge_attempt.map(|attempt| attempt.to_string());
         let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
             sqlx::query_as(
                 "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
                 idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
              WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                 AND absolute_expires_at>clock_timestamp()
+                AND data->>'native_mfa_attempt' IS NOT DISTINCT FROM $3::text
+                 AND ($3::text IS NULL OR account_id IS NULL)
              RETURNING session_id,csrf_token,account_id",
             )
             .bind(hash(id))
             .bind(f64::from(layer.config.idle_seconds))
+            .bind(&selected)
             .fetch_optional(&layer.pool)
             .await?
         } else {
             sqlx::query_as(
                 "SELECT session_id,csrf_token,account_id FROM web_sessions
                  WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
-                 AND absolute_expires_at>clock_timestamp()",
+                 AND absolute_expires_at>clock_timestamp()
+                 AND data->>'native_mfa_attempt' IS NOT DISTINCT FROM $2::text
+                 AND ($2::text IS NULL OR account_id IS NULL)",
             )
             .bind(hash(id))
+            .bind(&selected)
             .fetch_optional(&layer.pool)
             .await?
         };
@@ -940,6 +980,12 @@ async fn run(
                 csrf,
                 account_id,
             });
+            if challenge_attempt.is_some() {
+                session.native_cookie_attempt = challenge_attempt;
+                return Ok(session);
+            }
+        } else if challenge_attempt.is_some() {
+            return Err(invalid_native_mfa_selector());
         } else if refresh {
             session.retired = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM web_retired_session_tokens retired
@@ -969,6 +1015,7 @@ async fn run(
             session.native_target = Some((attempt, target));
             let mut inner = session.inner.lock().await;
             if inner.record.as_ref().and_then(|r| r.account_id).is_none() {
+                session.native_cookie_attempt = Some(attempt);
                 inner.record = Some(Record {
                     session_id,
                     id: raw.to_owned(),
@@ -982,6 +1029,17 @@ async fn run(
     Ok(session)
 }
 
+fn invalid_native_mfa_selector() -> sqlx::Error {
+    sqlx::Error::Protocol("invalid session cookie".into())
+}
+
+fn session_path(uri: &axum::http::Uri) -> &str {
+    let path = uri.path();
+    path.strip_prefix("/en/")
+        .or_else(|| path.strip_prefix("/pl/"))
+        .unwrap_or_else(|| path.trim_start_matches('/'))
+}
+
 /// The query selector never authorizes access without its browser proof.
 #[derive(Clone, Copy, Default, serde::Deserialize)]
 pub(crate) struct NativeLoginSelector {
@@ -989,14 +1047,13 @@ pub(crate) struct NativeLoginSelector {
 }
 
 impl NativeLoginSelector {
+    fn parse(uri: &axum::http::Uri) -> Result<Self, serde_urlencoded::de::Error> {
+        serde_urlencoded::from_str(uri.query().unwrap_or_default())
+    }
+
     fn from_uri(uri: &axum::http::Uri) -> Option<Uuid> {
-        let path = uri.path();
-        let path = path
-            .strip_prefix("/en/")
-            .or_else(|| path.strip_prefix("/pl/"))
-            .unwrap_or_else(|| path.trim_start_matches('/'));
         if !matches!(
-            path,
+            session_path(uri),
             "login"
                 | "mfa/login"
                 | "register"
@@ -1006,9 +1063,7 @@ impl NativeLoginSelector {
         ) {
             return None;
         }
-        serde_urlencoded::from_str::<Self>(uri.query()?)
-            .ok()?
-            .native_login
+        Self::parse(uri).ok()?.native_login
     }
 }
 

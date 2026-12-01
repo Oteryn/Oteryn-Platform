@@ -230,6 +230,13 @@ fn redirect(language: Language, path: &str) -> Response {
     response
 }
 
+fn challenge_redirect(language: Language, session: &BrowserSession) -> Response {
+    redirect(
+        language,
+        &format!("{CHALLENGE_PATH}{}", session.native_login_query()),
+    )
+}
+
 fn unavailable(_: sqlx::Error) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
@@ -393,7 +400,11 @@ async fn refusal(
         _ => FAILED,
     };
     session.set(failed_key, &true).await.map_err(unavailable)?;
-    Ok(redirect(language, path))
+    Ok(if path == CHALLENGE_PATH {
+        challenge_redirect(language, session)
+    } else {
+        redirect(language, path)
+    })
 }
 fn recovery_enabled(flags: Option<&FeatureFlags>) -> bool {
     std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true")
@@ -488,7 +499,14 @@ async fn show_challenge(
     if pending(&context, &session).await?.is_none() {
         return Ok(redirect(language, "/login"));
     }
-    render_page(Page::new(language, "challenge", staff.is_some()), &session).await
+    render_page(
+        Page {
+            native_query: session.native_login_query(),
+            ..Page::new(language, "challenge", staff.is_some())
+        },
+        &session,
+    )
+    .await
 }
 async fn charge(
     limiter: &RateLimiter,
@@ -717,7 +735,7 @@ async fn login(
             }
             tx.commit().await.map_err(unavailable)?;
         }
-        return Ok(redirect(language, CHALLENGE_PATH));
+        return Ok(challenge_redirect(language, &session));
     }
     let authorization = context.mfa.password_session(input).await;
     let refused = matches!(authorization, Ok(None));
@@ -903,7 +921,7 @@ async fn email(
         .await
         .map_err(unavailable)?
     else {
-        return Ok(redirect(language, CHALLENGE_PATH));
+        return Ok(challenge_redirect(language, &session));
     };
     let text = Page::new(language, "", false);
     let subject = text.text("mfa-email-subject");
@@ -914,7 +932,7 @@ async fn email(
         .email_delivered(&token, &code)
         .await
         .map_err(unavailable)?;
-    Ok(redirect(language, CHALLENGE_PATH))
+    Ok(challenge_redirect(language, &session))
 }
 
 pub(crate) async fn send_email(
