@@ -313,6 +313,8 @@ struct Article<'a> {
     lang: &'a str,
     value: Translation,
     rendered: String,
+    polish_url: String,
+    english_url: String,
 }
 async fn article(
     State(repo): State<PublicRepository>,
@@ -324,17 +326,40 @@ async fn article(
         Err(e) => return failure(e, "en"),
     };
     let slug = uri.path().rsplit('/').next().unwrap_or_default();
-    match repo.article(lang, slug).await {
-        Ok(value) => {
-            let rendered = domain::render(&value.markdown);
-            page(Article {
+    let other = if lang == "pl" { "en" } else { "pl" };
+    let alternate_index = format!("/{other}/wiki");
+    let (response, alternate_url) = match repo.article_with_alternate(lang, slug).await {
+        Ok(article) => {
+            let current_url = format!("/{lang}/wiki/articles/{}", article.translation.slug);
+            let alternate_url = match article.alternate_slug {
+                Some(slug) => format!("/{other}/wiki/articles/{slug}"),
+                None => alternate_index,
+            };
+            let (polish_url, english_url) = if lang == "pl" {
+                (current_url, alternate_url.clone())
+            } else {
+                (alternate_url.clone(), current_url)
+            };
+            let rendered = domain::render(&article.translation.markdown);
+            let response = page(Article {
                 lang,
-                value,
+                value: article.translation,
                 rendered,
-            })
+                polish_url,
+                english_url,
+            });
+            (response, alternate_url)
         }
-        Err(e) => failure(e, lang),
-    }
+        Err(e) => (failure(e, lang), alternate_index),
+    };
+    (
+        Extension(oteryn_web::chrome::PageNavigation {
+            alternate_url,
+            player_links: Vec::new(),
+        }),
+        response,
+    )
+        .into_response()
 }
 #[derive(Template)]
 #[template(path = "admin/wiki/list.html", config = "wiki_askama.toml")]
@@ -731,6 +756,8 @@ async fn preview<A: AccountStateReader>(
                     lang: &locale,
                     value,
                     rendered,
+                    polish_url: "/pl/wiki".into(),
+                    english_url: "/en/wiki".into(),
                 })
             }
             None => failure(Error::NotFound, lang),

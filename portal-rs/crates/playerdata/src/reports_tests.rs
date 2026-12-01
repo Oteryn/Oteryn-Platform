@@ -728,6 +728,256 @@ async fn postgres_weekly_note_browser_round_trip() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_weekly_note_navigation_keeps_week_and_respects_reports_flag() -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("disposable PostgreSQL required")?;
+    let week = older_week();
+    let form = format!("_csrf={}&body=Older+private+note", "c".repeat(64));
+    let (service, _) = db.service();
+    let path = |lang| format!("/{lang}/account/journal/reports/weekly-note?week={week}");
+    assert_eq!(
+        journal_request(
+            &http::router(service.clone()),
+            &path("en"),
+            "a",
+            Some(&form)
+        )
+        .await?
+        .0,
+        StatusCode::SEE_OTHER
+    );
+
+    for enabled in [false, true] {
+        let mut service = service.clone();
+        service.flags.enabled = enabled;
+        let app = reports_shell(&db, service);
+        for (lang, other) in [("en", "pl"), ("pl", "en")] {
+            let entry = path(lang);
+            let (status, html) = journal_request(&app, &entry, "a", None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains("Older private note"));
+            let alternate = language_link(&html, other)?;
+            assert_eq!(alternate, path(other));
+            let (status, switched) = journal_request(&app, alternate, "a", None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(switched.contains("Older private note"));
+            let panel = html
+                .split_once("data-panel=\"player\"")
+                .ok_or("missing player panel")?
+                .1
+                .split_once("</nav>")
+                .ok_or("unclosed player panel")?
+                .0;
+            assert!(panel.contains(&format!("href=\"{entry}\"")));
+            let report = format!("/{lang}/account/journal/reports?week={week}");
+            let report_link = format!("href=\"{report}\"");
+            assert_eq!(
+                html.matches(&report_link).count(),
+                if enabled { 2 } else { 0 }
+            );
+            assert!(!html.contains("href=\"../reports\""));
+            assert!(!html.contains(&format!("href=\"/{lang}/account/journal/reports\"")));
+            let (status, report_html) = journal_request(&app, &report, "a", None).await?;
+            if enabled {
+                assert_eq!(status, StatusCode::OK);
+                let alternate = language_link(&report_html, other)?;
+                assert_eq!(
+                    alternate,
+                    format!("/{other}/account/journal/reports?week={week}")
+                );
+                let (status, switched_report) = journal_request(&app, alternate, "a", None).await?;
+                assert_eq!(status, StatusCode::OK);
+                assert!(switched_report.contains(&format!("reports/weekly-note?week={week}")));
+            } else {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            }
+
+            let invalid = format!("_csrf={}&body={}", "c".repeat(64), "x".repeat(4001));
+            let (status, refusal) = journal_request(&app, &entry, "a", Some(&invalid)).await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(language_link(&refusal, other)?, path(other));
+            assert_eq!(
+                refusal.matches(&report_link).count(),
+                if enabled { 2 } else { 0 }
+            );
+            assert_eq!(
+                journal_request(&app, &entry, "a", Some("_csrf=wrong&body=test"))
+                    .await?
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                journal_request(&app, &format!("{entry}0"), "a", None)
+                    .await?
+                    .0,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            let (_, other_account) = journal_request(&app, &entry, "b", None).await?;
+            assert!(!other_account.contains("Older private note"));
+        }
+    }
+
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_unavailable_report_navigation_keeps_week() -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("disposable PostgreSQL required")?;
+    let (mut service, _) = db.service();
+    service.source = Arc::new(DenySource);
+    let app = reports_shell(&db, service);
+    let week = older_week();
+    for (lang, other) in [("en", "pl"), ("pl", "en")] {
+        let path = format!("/{lang}/account/journal/reports?week={week}");
+        let (status, html) = journal_request(&app, &path, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let alternate = language_link(&html, other)?;
+        assert_eq!(
+            alternate,
+            format!("/{other}/account/journal/reports?week={week}")
+        );
+        let (status, switched) = journal_request(&app, alternate, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(switched.contains(&format!("reports/weekly-note?week={week}")));
+        assert!(switched.contains(&format!(
+            "href=\"/{other}/account/journal/reports/weekly-note?week={week}\""
+        )));
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_note_outside_report_retention_keeps_note_and_hides_reports() -> TestResult
+{
+    let db = Database::new()
+        .await?
+        .ok_or("disposable PostgreSQL required")?;
+    let (service, _) = db.service();
+    let week = older_week() - 15 * 604800;
+    let path = format!("/en/account/journal/reports/weekly-note?week={week}");
+    let form = format!("_csrf={}&body=Retained+note", "c".repeat(64));
+    let app = reports_shell(&db, service);
+    assert_eq!(
+        journal_request(&app, &path, "a", Some(&form)).await?.0,
+        StatusCode::SEE_OTHER
+    );
+    let (status, html) = journal_request(&app, &path, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html.contains("href=\"../reports\""));
+    assert!(!html.contains("href=\"/en/account/journal/reports\""));
+    assert!(!html.contains(&format!("href=\"/en/account/journal/reports?week={week}\"")));
+    let alternate = language_link(&html, "pl")?;
+    assert_eq!(
+        alternate,
+        format!("/pl/account/journal/reports/weekly-note?week={week}")
+    );
+    let (status, switched) = journal_request(&app, alternate, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(switched.contains("Retained note"));
+    let export = "/pl/account/journal/reports/weekly-note/export?format=json";
+    let (status, exported) = journal_request(&app, export, "a", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let exported: serde_json::Value = serde_json::from_str(&exported)?;
+    assert_eq!(exported[0]["body"], "Retained note");
+    assert_eq!(exported[0]["week_start"], week);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_report_note_language_switch_keeps_authorized_target() -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("disposable PostgreSQL required")?;
+    let (service, _) = db.service();
+    let app = reports_shell(&db, service);
+    let form = format!("_csrf={}&body=Private+target+note", "c".repeat(64));
+    for (kind, target) in [("session", id(3)), ("character", id(4))] {
+        let path = format!("/en/account/journal/reports/notes?kind={kind}&id={target}");
+        assert_eq!(
+            journal_request(&app, &path, "a", Some(&form)).await?.0,
+            StatusCode::NO_CONTENT
+        );
+        let (status, html) = journal_request(&app, &path, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        let alternate = language_link(&html, "pl")?
+            .replace("&amp;", "&")
+            .replace("&#38;", "&");
+        assert_eq!(
+            alternate,
+            format!("/pl/account/journal/reports/notes?kind={kind}&id={target}")
+        );
+        let (status, switched) = journal_request(&app, &alternate, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(switched.contains("Private target note"));
+        assert_eq!(
+            language_link(&switched, "en")?
+                .replace("&amp;", "&")
+                .replace("&#38;", "&"),
+            path
+        );
+        assert_eq!(
+            journal_request(&app, &alternate, "b", None).await?.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            journal_request(&app, &format!("{alternate}0"), "a", None)
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    db.close().await
+}
+
+fn older_week() -> i64 {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    (now - 345600).div_euclid(604800) * 604800 + 345600 - 3 * 604800
+}
+
+fn reports_shell(db: &Database, service: Reports) -> axum::Router {
+    let mut registry = oteryn_ui::Registry::default();
+    for (enabled, key, label, route) in [
+        (
+            service.flags.enabled,
+            "reports",
+            "shell-reports",
+            "account/journal/reports",
+        ),
+        (
+            true,
+            "weekly-notes",
+            "shell-weekly-notes",
+            "account/journal/reports/weekly-note",
+        ),
+    ] {
+        registry.section(enabled, key, label, route, oteryn_ui::Group::Account, false);
+    }
+    http::router(service).layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry,
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ))
+}
+
+fn language_link<'a>(
+    html: &'a str,
+    locale: &str,
+) -> std::result::Result<&'a str, Box<dyn std::error::Error>> {
+    let (before, _) = html
+        .rsplit_once(&format!("\" lang=\"{locale}\" hreflang=\"{locale}\""))
+        .ok_or("missing footer language")?;
+    Ok(before
+        .rsplit_once("href=\"")
+        .ok_or("missing language URL")?
+        .1)
+}
+
+#[tokio::test]
 async fn postgres_weekly_notes_follow_account_lifecycle() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());

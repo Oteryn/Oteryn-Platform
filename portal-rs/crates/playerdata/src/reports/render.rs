@@ -21,6 +21,12 @@ impl Locale {
             Self::En => "en",
         }
     }
+    pub fn alternate(self) -> Self {
+        match self {
+            Self::Pl => Self::En,
+            Self::En => Self::Pl,
+        }
+    }
 }
 pub fn message(locale: Locale, key: &str) -> Result<String> {
     let source = match locale {
@@ -179,6 +185,7 @@ struct WeeklyNote<'a> {
     lang: &'static str,
     title: String,
     reports: String,
+    reports_url: Option<&'a str>,
     label: String,
     hint: String,
     save: String,
@@ -203,6 +210,7 @@ pub fn weekly_note(
     csrf: &str,
     body: &str,
     invalid: bool,
+    reports_url: Option<&str>,
 ) -> Result<String> {
     let date = |seconds| {
         time::OffsetDateTime::from_unix_timestamp(seconds)
@@ -213,6 +221,7 @@ pub fn weekly_note(
         lang: locale.code(),
         title: message(locale, "weekly-notes")?,
         reports: message(locale, "title")?,
+        reports_url,
         label: message(locale, "notes")?,
         hint: message(locale, "hint")?,
         save: message(locale, "save")?,

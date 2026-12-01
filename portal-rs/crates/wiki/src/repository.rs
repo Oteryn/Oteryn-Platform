@@ -652,15 +652,43 @@ async fn record(
 pub struct PublicRepository {
     pool: PgPool,
 }
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct PublishedArticle {
+    #[sqlx(flatten)]
+    pub translation: Translation,
+    pub alternate_slug: Option<String>,
+}
+
 impl PublicRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
     pub async fn article(&self, locale: &str, slug: &str) -> Result<Translation, Error> {
+        Ok(self.article_with_alternate(locale, slug).await?.translation)
+    }
+
+    pub(crate) async fn article_with_alternate(
+        &self,
+        locale: &str,
+        slug: &str,
+    ) -> Result<PublishedArticle, Error> {
         if !matches!(locale, "pl" | "en") || !domain::slug(slug) {
             return Err(Error::NotFound);
         }
-        sqlx::query_as("SELECT r.locale,r.title,r.slug,r.summary,r.markdown FROM wiki_revisions r JOIN wiki_guides g ON g.id=r.guide_id AND g.revision_version=r.version WHERE g.status='published' AND g.published_at<=now() AND r.locale=$1 AND r.slug=$2").bind(locale).bind(slug).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)
+        sqlx::query_as(
+            "SELECT r.locale, r.title, r.slug, r.summary, r.markdown, other.slug AS alternate_slug
+             FROM wiki_revisions r
+             JOIN wiki_guides g ON g.id = r.guide_id AND g.revision_version = r.version
+             LEFT JOIN wiki_revisions other
+               ON other.guide_id = r.guide_id AND other.version = r.version AND other.locale <> r.locale
+             WHERE g.status = 'published' AND g.published_at <= now() AND r.locale = $1 AND r.slug = $2",
+        )
+        .bind(locale)
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::NotFound)
     }
     pub async fn search(
         &self,

@@ -935,6 +935,151 @@ async fn postgres_wiki_article_varies_on_saved_language() {
 }
 
 #[tokio::test]
+async fn postgres_wiki_language_links_follow_the_current_published_translation() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("disposable PostgreSQL required");
+    let repo = db.repo();
+    let actor = db.context();
+    let mut original = input();
+    original[0].slug = "pierwsze-kroki".into();
+    let guide = repo
+        .create(actor, &original, None, "Original")
+        .await
+        .unwrap();
+    repo.transition(actor, guide, 1, Action::Submit)
+        .await
+        .unwrap();
+    repo.transition(actor, guide, 2, Action::Publish)
+        .await
+        .unwrap();
+
+    let app = wiki_shell(&db);
+    assert_wiki_language_links(&app, &original).await;
+    let alias = get_with_saved_language(&app, "/wiki/articles/pierwsze-kroki", "pl").await;
+    assert_eq!(alias.status(), StatusCode::OK);
+    let alias = body(alias).await;
+    assert_eq!(
+        wiki_language_urls(&alias, "en"),
+        vec!["/en/wiki/articles/first-guide"; 2]
+    );
+    for path in [
+        "/en/wiki/articles/pierwsze-kroki",
+        "/pl/wiki/articles/Bad-Slug",
+    ] {
+        let response = get(app.clone(), path).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!body(response).await.contains("Guide en"));
+    }
+
+    repo.transition(actor, guide, 3, Action::Unpublish)
+        .await
+        .unwrap();
+    let mut edited = original.clone();
+    edited[1].slug = "updated-guide".into();
+    repo.edit(actor, guide, 4, &edited, "New slug")
+        .await
+        .unwrap();
+    for path in [
+        "/pl/wiki/articles/pierwsze-kroki",
+        "/en/wiki/articles/updated-guide",
+    ] {
+        let response = get(app.clone(), path).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!body(response).await.contains("updated-guide"));
+    }
+    repo.transition(actor, guide, 5, Action::Submit)
+        .await
+        .unwrap();
+    repo.transition(actor, guide, 6, Action::Publish)
+        .await
+        .unwrap();
+    assert_wiki_language_links(&app, &edited).await;
+    repo.transition(actor, guide, 7, Action::Unpublish)
+        .await
+        .unwrap();
+    repo.restore(actor, guide, 8, 1).await.unwrap();
+    repo.transition(actor, guide, 9, Action::Submit)
+        .await
+        .unwrap();
+    repo.transition(actor, guide, 10, Action::Publish)
+        .await
+        .unwrap();
+    assert_wiki_language_links(&wiki_shell(&db), &original).await;
+    assert_eq!(
+        get(app, "/en/wiki/articles/updated-guide").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_wiki_language_links_fall_back_for_a_missing_published_translation() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("disposable PostgreSQL required");
+    let guide = Uuid::now_v7();
+    sqlx::query("INSERT INTO wiki_guides(id,status,published_at,version,revision_version) VALUES($1,'published',now(),2,2)")
+        .bind(guide).execute(&db.pool).await.unwrap();
+    for (version, locale, slug) in [(1i64, "en", "historical-slug"), (2, "pl", "dawny-poradnik")] {
+        sqlx::query("INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note) VALUES($1,$2,$3,$4,'Old guide',$5,'Summary','Text',$6,'')")
+            .bind(Uuid::now_v7()).bind(guide).bind(version).bind(locale).bind(slug)
+            .bind(db.identity.actor).execute(&db.pool).await.unwrap();
+    }
+    let app = wiki_shell(&db);
+    let response = get(app.clone(), "/pl/wiki/articles/dawny-poradnik").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert_eq!(wiki_language_urls(&html, "en"), vec!["/en/wiki"; 2]);
+    assert_eq!(get(app.clone(), "/en/wiki").await.status(), StatusCode::OK);
+    assert_eq!(
+        get(app, "/en/wiki/articles/historical-slug").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    db.close().await;
+}
+
+fn wiki_shell(db: &Database) -> Router {
+    db.app().layer(middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ))
+}
+
+fn wiki_language_urls<'a>(html: &'a str, locale: &str) -> Vec<&'a str> {
+    html.match_indices(&format!("\" lang=\"{locale}\" hreflang=\"{locale}\""))
+        .map(|(end, _)| html[..end].rsplit_once("href=\"").unwrap().1)
+        .collect()
+}
+
+async fn assert_wiki_language_links(app: &Router, translations: &[Translation]) {
+    for (current, other) in [(0, 1), (1, 0)] {
+        let current = &translations[current];
+        let other = &translations[other];
+        let index = get(app.clone(), &format!("/{}/wiki", current.locale)).await;
+        assert_eq!(index.status(), StatusCode::OK);
+        let article = format!("/{}/wiki/articles/{}", current.locale, current.slug);
+        assert!(body(index).await.contains(&format!("href=\"{article}\"")));
+        let response = get(app.clone(), &article).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = body(response).await;
+        let links = wiki_language_urls(&html, &other.locale);
+        let alternate = format!("/{}/wiki/articles/{}", other.locale, other.slug);
+        assert_eq!(links, vec![alternate.as_str(); 2]);
+        for link in links {
+            let response = get(app.clone(), link).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(body(response).await.contains(&other.title));
+        }
+    }
+}
+
+#[tokio::test]
 async fn staff_host_flag_and_unknown_identity_deny_without_database() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let pool = PgPoolOptions::new()

@@ -15,6 +15,15 @@ pub struct Shell {
     pub registry: Registry,
     pub sessions: SessionLayer,
 }
+
+/// Navigation supplied by an HTML handler from its validated page context.
+#[derive(Clone, Debug)]
+pub struct PageNavigation {
+    pub alternate_url: String,
+    /// Replace or hide registered player links by localized route suffix.
+    pub player_links: Vec<(&'static str, Option<String>)>,
+}
+
 pub type StaffAccess = std::sync::Arc<
     dyn Fn(sqlx::types::Uuid) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
         + Send
@@ -340,17 +349,37 @@ async fn wrap_document(
         return response;
     }
     let (mut parts, body) = response.into_parts();
+    let navigation = parts.extensions.remove::<PageNavigation>();
     let bytes = match crate::decoration::buffer(body, WRAP_LIMIT, None).await {
         Ok(bytes) => bytes,
         Err(body) => return Response::from_parts(parts, body),
     };
     let wrapped = std::str::from_utf8(&bytes).ok().and_then(|page| {
         let lang = document_locale(page);
-        let localized = lang.filter(|lang| *lang != chrome.lang).map(|lang| {
+        let mut localized = lang.filter(|lang| *lang != chrome.lang).map(|lang| {
             let mut localized = registry.chrome(lang, path, chrome.account.clone());
             customize(&mut localized);
             localized
         });
+        if let Some(navigation) = &navigation {
+            let chrome = localized.get_or_insert_with(|| chrome.clone());
+            chrome.alternate_url.clone_from(&navigation.alternate_url);
+            chrome.player_navigation.retain_mut(|link| {
+                let route = link.url.splitn(3, '/').nth(2);
+                match navigation
+                    .player_links
+                    .iter()
+                    .find(|(key, _)| Some(*key) == route)
+                {
+                    Some((_, Some(url))) => {
+                        link.url.clone_from(url);
+                        true
+                    }
+                    Some((_, None)) => false,
+                    None => true,
+                }
+            });
+        }
         let (top, bottom) = oteryn_ui::shell_parts(localized.as_ref().unwrap_or(chrome))?;
         Some((inject(page, &top, &bottom)?, lang))
     });
@@ -812,6 +841,47 @@ mod response_tests {
         let html = std::str::from_utf8(&bytes)?;
         assert!(html.contains(r#"href="/en/""#));
         assert!(html.contains(r#"href="/feature?lang=pl""#));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn composed_shell_uses_page_navigation_after_localizing_document()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://localhost/unused")?;
+        let app = Router::new()
+            .route(
+                "/feature",
+                get(|| async {
+                    (
+                        axum::Extension(PageNavigation {
+                            alternate_url: "/pl/feature?key=validated".into(),
+                            player_links: Vec::new(),
+                        }),
+                        axum::response::Html(
+                            "<html lang=\"en\"><body><main>Feature</main></body></html>",
+                        ),
+                    )
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry: Registry::default(),
+                    sessions: SessionLayer::new(pool),
+                },
+                middleware,
+            ));
+        let response = app
+            .oneshot(
+                Request::get("/feature")
+                    .header(header::ACCEPT_LANGUAGE, "pl")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
+        let bytes = axum::body::to_bytes(response.into_body(), 100_000).await?;
+        let html = std::str::from_utf8(&bytes)?;
+        assert!(html.contains(r#"href="/pl/feature?key=validated" lang="pl""#));
         Ok(())
     }
 

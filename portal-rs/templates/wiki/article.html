@@ -1,2 +1,4 @@
 {% extends "wiki/layout.html" %}
+{% block polish_url %}{{ polish_url }}{% endblock %}
+{% block english_url %}{{ english_url }}{% endblock %}
 {% block content %}<article class="op-stack"><h1>{{ value.title }}</h1><p>{{ value.summary }}</p><div class="op-table-wrap">{{ rendered|safe }}</div></article>{% endblock %}

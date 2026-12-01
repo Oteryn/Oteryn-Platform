@@ -2,12 +2,13 @@
 use super::*;
 use crate::quota::Action;
 use axum::{
-    Form, Json, Router,
+    Extension, Form, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use oteryn_web::chrome::PageNavigation;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -117,6 +118,7 @@ async fn report(
         Err(Error::Unavailable) if format == "html" => {
             return Ok((
                 StatusCode::SERVICE_UNAVAILABLE,
+                Extension(week_navigation(locale, REPORTS, query.week, true)),
                 Html(render::unavailable(locale, query.week).map_err(status)?),
             )
                 .into_response());
@@ -124,17 +126,20 @@ async fn report(
         Err(error) => return Err(status(error)),
     };
     match (format, dataset) {
-        ("html", "sessions") => Ok(Html(
-            render::weekly(
-                locale,
-                &report,
-                &token,
-                service.flags.weekly_email,
-                service.email_enabled(account).await.map_err(status)?,
-            )
-            .map_err(status)?,
+        ("html", "sessions") => Ok((
+            Extension(week_navigation(locale, REPORTS, report.week.start, true)),
+            Html(
+                render::weekly(
+                    locale,
+                    &report,
+                    &token,
+                    service.flags.weekly_email,
+                    service.email_enabled(account).await.map_err(status)?,
+                )
+                .map_err(status)?,
+            ),
         )
-        .into_response()),
+            .into_response()),
         ("json", "sessions" | "drops") => Ok((
             [(
                 header::CONTENT_DISPOSITION,
@@ -174,7 +179,17 @@ async fn note(
         .await
         .map_err(status)?
         .unwrap_or_default();
-    Ok(Html(render::note(locale, &token, &body).map_err(status)?).into_response())
+    let alternate = locale.alternate().code();
+    let kind = target.kind();
+    let id = target.id;
+    Ok((
+        Extension(PageNavigation {
+            alternate_url: format!("/{alternate}/{REPORTS}/notes?kind={kind}&id={id}"),
+            player_links: Vec::new(),
+        }),
+        Html(render::note(locale, &token, &body).map_err(status)?),
+    )
+        .into_response())
 }
 async fn save_note(
     State(service): State<Reports>,
@@ -241,28 +256,91 @@ struct NoteExport {
     format: Option<String>,
 }
 
+const REPORTS: &str = "account/journal/reports";
+const WEEKLY_NOTE: &str = "account/journal/reports/weekly-note";
+
+fn week_url(locale: Locale, route: &str, week: i64) -> String {
+    format!("/{}/{route}?week={week}", locale.code())
+}
+
+fn week_navigation(
+    locale: Locale,
+    route: &str,
+    week: i64,
+    reports_available: bool,
+) -> PageNavigation {
+    PageNavigation {
+        alternate_url: week_url(locale.alternate(), route, week),
+        player_links: vec![
+            (
+                REPORTS,
+                reports_available.then(|| week_url(locale, REPORTS, week)),
+            ),
+            (WEEKLY_NOTE, Some(week_url(locale, WEEKLY_NOTE, week))),
+        ],
+    }
+}
+
+fn weekly_note_page(
+    locale: Locale,
+    week: Week,
+    clock: i64,
+    csrf: &str,
+    body: &str,
+    invalid: bool,
+    reports_enabled: bool,
+) -> std::result::Result<Response, StatusCode> {
+    // Notes can outlive the report retention window.
+    let reports_available = reports_enabled && Week::new(week.start, clock).is_ok();
+    let reports_url = reports_available.then(|| week_url(locale, REPORTS, week.start));
+    let html = render::weekly_note(
+        locale,
+        week,
+        clock,
+        csrf,
+        body,
+        invalid,
+        reports_url.as_deref(),
+    )
+    .map_err(status)?;
+    let status = if invalid {
+        StatusCode::UNPROCESSABLE_ENTITY
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Extension(week_navigation(
+            locale,
+            WEEKLY_NOTE,
+            week.start,
+            reports_available,
+        )),
+        Html(html),
+    )
+        .into_response())
+}
+
 async fn weekly_note(
     State(service): State<Reports>,
     Path(lang): Path<String>,
     headers: HeaderMap,
     Query(query): Query<NoteWeek>,
-) -> std::result::Result<Html<String>, StatusCode> {
+) -> std::result::Result<Response, StatusCode> {
     let locale = Locale::parse(&lang).map_err(status)?;
     let (account, token) = browser_actor(&service, &headers).await?;
     let clock = now()?;
     let week = Week::closed(query.week, clock).map_err(status)?;
     let note = service.weekly_note(account, week).await.map_err(status)?;
-    Ok(Html(
-        render::weekly_note(
-            locale,
-            week,
-            clock,
-            &token,
-            note.as_ref().map_or("", |note| &note.body),
-            false,
-        )
-        .map_err(status)?,
-    ))
+    weekly_note_page(
+        locale,
+        week,
+        clock,
+        &token,
+        note.as_ref().map_or("", |note| &note.body),
+        false,
+        service.flags.enabled,
+    )
 }
 
 async fn save_weekly_note(
@@ -283,18 +361,19 @@ async fn save_weekly_note(
     let body = form.body.replace("\r\n", "\n");
     if let Err(error) = service.save_weekly_note(account, week, &body).await {
         if error == Error::Invalid {
-            let html =
-                render::weekly_note(locale, week, clock, &token, &body, true).map_err(status)?;
-            return Ok((StatusCode::UNPROCESSABLE_ENTITY, Html(html)).into_response());
+            return weekly_note_page(
+                locale,
+                week,
+                clock,
+                &token,
+                &body,
+                true,
+                service.flags.enabled,
+            );
         }
         return Err(status(error));
     }
-    Ok(Redirect::to(&format!(
-        "/{}/account/journal/reports/weekly-note?week={}",
-        locale.code(),
-        week.start
-    ))
-    .into_response())
+    Ok(Redirect::to(&week_url(locale, WEEKLY_NOTE, week.start)).into_response())
 }
 
 async fn weekly_note_export(
