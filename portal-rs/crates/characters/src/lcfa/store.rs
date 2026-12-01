@@ -158,8 +158,9 @@ impl Projection {
         self.read(account, now, false).await
     }
 
-    /// The private overview requires unambiguous character claims for display.
-    pub(crate) async fn overview(
+    /// Owner-facing rosters require unambiguous character claims in the live feed.
+    /// The caller must bind the account to its authenticated principal.
+    pub async fn list_unique_characters(
         &self,
         account: AccountId,
         now: i64,

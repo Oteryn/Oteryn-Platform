@@ -439,9 +439,13 @@ async fn world(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     let name = args.required("name")?;
     let region = args.text("region")?.unwrap_or("local");
     bounded("region", region, 96)?;
-    let mut tx = pool.begin().await?;
-    lock_directory_publication(&mut tx).await?;
-    ensure_world(&mut tx, id, name, region).await?;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    let previous_size = lock_directory_publication(&mut tx).await?;
+    if ensure_world(&mut tx, id, name, region).await? {
+        check_directory_publication(&mut tx, previous_size).await?;
+    }
     tx.commit().await?;
     let not_stored: Vec<&str> = UNSTORED
         .into_iter()
@@ -465,10 +469,24 @@ async fn world(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
 /// Serialize directory writers before any World or channel row is changed.
 pub(crate) async fn lock_directory_publication(
     conn: &mut sqlx::PgConnection,
-) -> Result<(), SeedError> {
+) -> Result<usize, SeedError> {
     sqlx::query("SELECT id FROM client_directory_epoch WHERE id=1 FOR UPDATE")
-        .fetch_one(conn)
+        .fetch_one(&mut *conn)
         .await?;
+    Ok(oteryn_player_api::public_directory_size(conn).await?)
+}
+
+pub(crate) async fn check_directory_publication(
+    conn: &mut sqlx::PgConnection,
+    previous_size: usize,
+) -> Result<(), SeedError> {
+    let size = oteryn_player_api::public_directory_size(conn).await?;
+    // Permit operators to shrink a legacy oversized directory in several steps.
+    if size > oteryn_player_api::MAX_PUBLIC_DIRECTORY_BYTES && size > previous_size {
+        return Err(SeedError::Conflict(
+            "client directory response size limit reached".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -615,15 +633,19 @@ async fn channel_directory(pool: &PgPool, args: &Args<'_>) -> Result<Value, Seed
     args.only(&["worldId", "channelId", "name", "pvpType", "region"])?;
     let world = route_world_id(args)?;
     let (name, pvp_type, region) = directory_metadata(args)?;
-    let mut tx = pool.begin().await?;
-    lock_directory_publication(&mut tx).await?;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    let previous_size = lock_directory_publication(&mut tx).await?;
     let channel = scope(&mut tx, args, world).await?;
     sqlx::query("SELECT 1 FROM game_channels WHERE world_id=$1 AND channel_id=$2 FOR UPDATE")
         .bind(world)
         .bind(channel)
         .fetch_one(&mut *tx)
         .await?;
-    write_channel_directory(&mut tx, world, channel, (name, pvp_type, region)).await?;
+    if write_channel_directory(&mut tx, world, channel, (name, pvp_type, region)).await? {
+        check_directory_publication(&mut tx, previous_size).await?;
+    }
     tx.commit().await?;
     Ok(tagged(
         "channelDirectory",
@@ -642,7 +664,7 @@ pub(crate) async fn write_channel_directory(
     world: Uuid,
     channel: Uuid,
     (name, pvp_type, region): DirectoryMetadata<'_>,
-) -> Result<(), SeedError> {
+) -> Result<bool, SeedError> {
     if name.is_some() {
         let full: bool = sqlx::query_scalar(
             "SELECT NOT EXISTS(SELECT FROM game_channels WHERE world_id=$1 AND channel_id=$2 AND directory_name IS NOT NULL)
@@ -654,7 +676,7 @@ pub(crate) async fn write_channel_directory(
             ));
         }
     }
-    sqlx::query(
+    let changed = sqlx::query(
         "UPDATE game_channels \
          SET directory_name=$3, directory_pvp_type=$4, directory_region=$5 \
          WHERE world_id=$1 AND channel_id=$2 \
@@ -668,7 +690,7 @@ pub(crate) async fn write_channel_directory(
     .bind(region)
     .execute(&mut *tx)
     .await?;
-    Ok(())
+    Ok(changed.rows_affected() > 0)
 }
 
 async fn route(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {

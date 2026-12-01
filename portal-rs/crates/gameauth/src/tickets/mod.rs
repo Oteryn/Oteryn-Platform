@@ -56,6 +56,18 @@ pub struct Settings {
     /// Native bootstrap is restricted to testing and preproduction.
     pub nonproduction: bool,
 }
+impl Settings {
+    pub fn configured(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            enabled: lookup("PORTAL_GAME_TICKETS_ENABLED").as_deref() == Some("true"),
+            nonproduction: matches!(lookup("OTERYN_ENV").as_deref(), Some("testing" | "preprod")),
+        }
+    }
+
+    pub fn available(&self) -> bool {
+        self.enabled && self.nonproduction
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Tickets {
     pool: PgPool,
@@ -77,7 +89,7 @@ impl Tickets {
         }
     }
     pub fn available(&self) -> bool {
-        self.settings.enabled && self.settings.nonproduction
+        self.settings.available()
     }
     /// The transaction also rolls back token consumption if persistence fails.
     pub async fn issue(&self, bearer: &str) -> Result<Issued, Error> {
