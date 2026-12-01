@@ -154,6 +154,10 @@ impl From<rbac::Error> for Error {
 /// Implementations validate target authority in this transaction. No external
 /// effects may occur here; use the transactional outbox for provider requests.
 pub trait Effects: Send + Sync {
+    fn refund_availability(&self) -> RefundAvailability<'_> {
+        RefundAvailability::default()
+    }
+
     /// Read current target authority before accepting a pending request.
     fn inspect(
         &self,

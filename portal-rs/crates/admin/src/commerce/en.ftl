@@ -165,6 +165,7 @@ refund-coin-quantity = Unspent coins to refund
 refund-spent = The refund exceeds the unspent coins from this purchase.
 refund-already-requested = A refund has already been requested for this purchase.
 refund-unavailable = This purchase is unavailable for refund.
+refund-provider-unavailable = No compatible refund provider is configured.
 refund-below-minor-unit = The refund is below one currency minor unit.
 
 reconciliation-title = Open payment discrepancies

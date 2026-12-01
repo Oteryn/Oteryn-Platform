@@ -165,6 +165,7 @@ refund-coin-quantity = Niewydane monety do zwrotu
 refund-spent = Zwrot przekracza liczbę niewydanych monet z tego zakupu.
 refund-already-requested = Złożono już wniosek o zwrot za ten zakup.
 refund-unavailable = Ten zakup nie kwalifikuje się do zwrotu.
+refund-provider-unavailable = Nie skonfigurowano zgodnego dostawcy obsługującego zwroty.
 refund-below-minor-unit = Kwota zwrotu jest mniejsza niż najmniejsza jednostka waluty.
 
 reconciliation-title = Otwarte rozbieżności płatności

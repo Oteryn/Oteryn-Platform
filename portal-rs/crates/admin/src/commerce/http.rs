@@ -13,7 +13,7 @@ use axum::{
     routing::{get, post},
 };
 use oteryn_web::session::BrowserSession;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 /// The application injects trusted session and domain authority adapters here.
 pub fn router<I, A, E>(
@@ -209,6 +209,18 @@ struct Pending {
     adjustment_amount: Option<i64>,
     refund_amount: Option<String>,
     can_approve: bool,
+    can_cancel: bool,
+    approval_notice: Option<&'static str>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PendingRow {
+    id: Uuid,
+    target_id: Uuid,
+    actor_id: Uuid,
+    command: Value,
+    review: Value,
+    requires_approval: bool,
 }
 #[derive(Template)]
 #[template(path = "commerce/page.html", config = "src/commerce/askama.toml")]
@@ -225,6 +237,7 @@ struct Page {
     days: String,
     amount: String,
     refund_amount: String,
+    refund_provider_unavailable: bool,
     submit: String,
     pending_label: String,
     approvals: String,
@@ -332,6 +345,9 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         Err(rbac::Error::Denied) if intent.is_none() && event.is_none() => None,
         Err(error) => return failure(locale, error.into()),
     };
+    let refund_availability = s.effects.refund_availability();
+    let mut refund_queue = false;
+    let mut refund_provider_unavailable = false;
     let mut actions = vec![];
     for (key, command) in [
         ("grant", Command::Grant { days: 1 }),
@@ -353,13 +369,20 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
             continue;
         }
         match s.authorize(context, &command).await {
-            Ok(()) => actions.push(Action {
-                key,
-                title: locale.text(key),
-                days: key == "grant",
-                amount: key == "adjust",
-                request: Uuid::now_v7(),
-            }),
+            Ok(()) => {
+                refund_queue |= key == "refund";
+                if refund_availability.can_submit(&command) {
+                    actions.push(Action {
+                        key,
+                        title: locale.text(key),
+                        days: key == "grant",
+                        amount: key == "adjust",
+                        request: Uuid::now_v7(),
+                    });
+                } else {
+                    refund_provider_unavailable = true;
+                }
+            }
             Err(Error::Denied) => (),
             Err(error) => return failure(locale, error),
         }
@@ -392,12 +415,49 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         Err(error) => return failure(locale, error),
     };
     // Apply permission predicates in SQL before exposing any queue entries.
-    let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind'='adjust' AND $1) OR (command->>'kind' IN ('refund','refund_coins') AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
-        .bind(actions.iter().any(|a| a.key=="adjust")).bind(actions.iter().any(|a| a.key=="refund")).bind(filter.after).bind(actions.iter().any(|a| a.key=="grant")).fetch_all(&s.pool).await;
-    let mut pending = match rows.and_then(|rows| {
-        rows.into_iter()
+    let rows = sqlx::query_as::<_, PendingRow>(
+        "SELECT id,target_id,actor_id,command,COALESCE(review,'{}'::jsonb) AS review,requires_approval
+         FROM commerce_operations
+         WHERE result IS NULL AND actor_id IS NOT NULL
+           AND ($3::uuid IS NULL OR (created_at,id) >
+               (SELECT created_at,id FROM commerce_operations WHERE id=$3))
+           AND ((command->>'kind'='adjust' AND $1)
+             OR (command->>'kind' IN ('refund','refund_coins') AND $2)
+             OR (command->>'kind'='grant' AND $4))
+         ORDER BY created_at,id LIMIT 101",
+    )
+    .bind(actions.iter().any(|a| a.key == "adjust"))
+    .bind(refund_queue)
+    .bind(filter.after)
+    .bind(actions.iter().any(|a| a.key == "grant"))
+    .fetch_all(&s.pool)
+    .await;
+    let pending = async {
+        let rows = rows?;
+        let refund_ids = rows
+            .iter()
+            .take(100)
+            .filter(|row| {
+                matches!(
+                    row.command["kind"].as_str(),
+                    Some("refund" | "refund_coins")
+                )
+            })
+            .map(|row| row.target_id)
+            .collect::<Vec<_>>();
+        let mut targets = HashMap::new();
+        if !refund_ids.is_empty() {
+            let mut connection = s.pool.acquire().await?;
+            for target in refund_targets(&mut connection, &refund_ids).await? {
+                targets.insert(target.id, target);
+            }
+        }
+        let has_next = rows.len() > 100;
+        let pending = rows
+            .into_iter()
+            .take(100)
             .map(|r| {
-                let command: Value = r.try_get("command")?;
+                let command = r.command;
                 let kind = command
                     .get("kind")
                     .and_then(Value::as_str)
@@ -417,32 +477,43 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                 } else {
                     locale.text(label_key)
                 };
-                let review: Value = r.try_get("review")?;
+                let review = r.review;
                 let amount = review.get("amount").and_then(Value::as_i64);
                 let currency = review.get("currency").and_then(Value::as_str);
-                Ok(Pending {
-                    id: r.try_get("id")?,
-                    target: r.try_get("target_id")?,
-                    actor: r.try_get("actor_id")?,
+                let mut can_cancel = r.actor_id != context.account && r.requires_approval;
+                let mut approval_notice = None;
+                if matches!(kind, "refund" | "refund_coins") {
+                    if let Some(payment) = targets.get(&r.target_id) {
+                        can_cancel &= payment.account_id != context.account;
+                        approval_notice =
+                            refund_availability.approval_notice(kind, payment, &review);
+                    } else {
+                        can_cancel = false;
+                        approval_notice = Some("refund-unavailable");
+                    }
+                }
+                Pending {
+                    id: r.id,
+                    target: r.target_id,
+                    actor: r.actor_id,
                     command: label,
-                    can_approve: r.try_get::<Uuid, _>("actor_id")? != context.account,
+                    can_approve: can_cancel && approval_notice.is_none(),
+                    can_cancel,
+                    approval_notice,
                     adjustment_amount: amount.filter(|_| kind == "adjust"),
                     refund_amount: amount
                         .filter(|_| matches!(kind, "refund" | "refund_coins"))
                         .zip(currency)
                         .map(|(amount, currency)| format_refund_amount(amount, currency)),
-                })
+                }
             })
-            .collect::<Result<Vec<_>, sqlx::Error>>()
-    }) {
+            .collect::<Vec<_>>();
+        let next = pending.last().filter(|_| has_next).map(|row| row.id);
+        Ok((pending, next))
+    };
+    let (pending, next) = match pending.await {
         Ok(value) => value,
         Err(e) => return failure(locale, Error::Storage(e)),
-    };
-    let next = if pending.len() > 100 {
-        pending.truncate(100);
-        pending.last().map(|row| row.id)
-    } else {
-        None
     };
     let csrf = match session.csrf_token().await {
         Ok(v) => v,
@@ -461,6 +532,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         days: locale.text("days"),
         amount: locale.text("amount"),
         refund_amount: locale.text("refund-amount"),
+        refund_provider_unavailable,
         submit: locale.text("submit"),
         pending_label: locale.text("pending"),
         approvals: locale.text("approvals"),

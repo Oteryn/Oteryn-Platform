@@ -14,6 +14,10 @@ pub struct LedgerEffects<W, B, H, P> {
     pub payments: P,
 }
 pub trait PaymentActions: Send + Sync {
+    fn refund_availability(&self) -> RefundAvailability<'_> {
+        RefundAvailability::default()
+    }
+
     fn inspect(
         &self,
         connection: &mut sqlx::PgConnection,
@@ -33,6 +37,10 @@ impl<
     P: PaymentActions,
 > Effects for LedgerEffects<W, B, H, P>
 {
+    fn refund_availability(&self) -> RefundAvailability<'_> {
+        self.payments.refund_availability()
+    }
+
     async fn inspect(
         &self,
         connection: &mut sqlx::PgConnection,
@@ -557,6 +565,13 @@ async fn release_refund(pool: &PgPool, operation: Uuid, attempt: Uuid) -> Result
     Ok(())
 }
 impl PaymentActions for TestPaymentAdapter {
+    fn refund_availability(&self) -> RefundAvailability<'_> {
+        RefundAvailability {
+            legacy: self.enabled,
+            coin: None,
+        }
+    }
+
     async fn inspect(
         &self,
         connection: &mut sqlx::PgConnection,
