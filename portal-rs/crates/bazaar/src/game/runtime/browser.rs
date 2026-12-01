@@ -2616,6 +2616,95 @@ mod catalogue_tests {
     }
 
     #[tokio::test]
+    async fn postgres_report_form_accepts_full_unicode_details_in_both_locales()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let detail = "😀".repeat(1000);
+        let too_long = format!("{detail}😀");
+        for lang in ["en", "pl"] {
+            let db = BrowserFixture::new().await;
+            let listing = uid("20");
+            let reporter = uid("13");
+            let csrf = "b".repeat(64);
+            let cookie = discovery_cookie(&db, reporter, &"a".repeat(64), &csrf).await?;
+            let enabled = |key: &str| (key == "OTERYN_BAZAAR_MODERATION").then(|| "true".into());
+            let configure = crate::moderation::web::configured_router_from;
+            let app = configure(db.pool.clone(), Some(db.runtime.clone()), &enabled).layer(
+                Extension(oteryn_web::csrf::CsrfConfig {
+                    trusted_origins: vec!["https://portal.test".into()],
+                    ..Default::default()
+                }),
+            );
+            let disabled = configure(db.pool.clone(), Some(db.runtime.clone()), &|_| None);
+            let path = format!("/{lang}/account/bazaar/{listing}/report");
+            let get = || {
+                Request::get(&path)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+            };
+            assert_eq!(
+                disabled.clone().oneshot(get()?).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+            let response = app.clone().oneshot(get()?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 128 * 1024).await?;
+            let html = std::str::from_utf8(&body)?;
+            assert!(html.contains(&format!(r#"<html lang="{lang}">"#)));
+            let (_, textarea) = html.split_once("<textarea ").ok_or("missing textarea")?;
+            let (attributes, _) = textarea.split_once('>').ok_or("unclosed textarea tag")?;
+            assert!(attributes.contains(r#"name="detail""#));
+            assert!(!attributes.contains("maxlength"), "{lang}: {attributes}");
+            assert!(html.contains(&format!(r#"name="_csrf" value="{csrf}""#)));
+            let (_, id) = html
+                .split_once(r#"name="id" value=""#)
+                .ok_or("missing report ID")?;
+            let (id, _) = id.split_once('"').ok_or("unclosed report ID")?;
+            let post = |text: &str| {
+                let body = serde_urlencoded::to_string([
+                    ("_csrf", csrf.as_str()),
+                    ("id", id),
+                    ("category", "fraud"),
+                    ("detail", text),
+                ])?;
+                Ok::<_, Box<dyn std::error::Error>>(
+                    Request::post(&path)
+                        .header(header::COOKIE, &cookie)
+                        .header(header::HOST, "portal.test")
+                        .header(header::ORIGIN, "https://portal.test")
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(body))?,
+                )
+            };
+            assert_eq!(
+                disabled.oneshot(post(&detail)?).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                app.clone().oneshot(post(&too_long)?).await?.status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            for _ in 0..2 {
+                let response = app.clone().oneshot(post(&detail)?).await?;
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                assert_eq!(
+                    response.headers()[header::LOCATION].to_str()?,
+                    format!("/{lang}/bazaar/{listing}")
+                );
+            }
+            let mut connection = db.pool.acquire().await?;
+            let reports = crate::moderation::pending_reports(&mut connection).await?;
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].id, Uuid::parse_str(id)?);
+            assert_eq!(reports[0].listing_id, listing);
+            assert_eq!(reports[0].detail, detail);
+            drop(connection);
+            db.end().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn postgres_configured_bazaar_report_requires_visible_foreign_listing()
     -> Result<(), Box<dyn std::error::Error>> {
         let _guard = oteryn_db::test_support::global_lock_guard().await?;
