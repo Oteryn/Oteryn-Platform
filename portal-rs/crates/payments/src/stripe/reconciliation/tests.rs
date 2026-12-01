@@ -1,6 +1,7 @@
 use super::*;
 use crate::stripe::transport::{Reply, Transport};
 use axum::http::Request;
+use oteryn_db::outbox::Cleanup;
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use std::sync::{
     Arc,
@@ -23,6 +24,7 @@ struct StripeMock {
     require_single: bool,
     prevented: AtomicBool,
     late_dispute: bool,
+    late_win_created_at: Option<i64>,
     unavailable: AtomicBool,
     fail_charge_continuation: AtomicBool,
     refuse_charge_restart: AtomicBool,
@@ -38,6 +40,13 @@ fn charge(id: &str, amount: i64, refunded: i64) -> Value {
         "id": format!("ch_{id}"), "payment_intent": format!("pi_{id}"), "currency": "pln",
         "status": "succeeded", "captured": true, "livemode": false,
         "amount_captured": amount, "amount_refunded": refunded
+    })
+}
+
+fn late_win() -> Value {
+    json!({
+        "id":"dp_pending","charge":"ch_mismatch","amount":499,
+        "currency":"pln","status":"won","livemode":false
     })
 }
 
@@ -198,6 +207,25 @@ impl Transport for StripeMock {
                 ]),
                 "/v1/charges/ch_missing" => return Err(Error::NotFound),
                 "/v1/charges/ch_older" => charge("older", 499, 200),
+                "/v1/disputes" if self.late_win_created_at.is_some() => {
+                    let start = query["created[gte]"]
+                        .parse::<i64>()
+                        .map_err(|_| Error::InvalidInput)?;
+                    let end = query["created[lt]"]
+                        .parse::<i64>()
+                        .map_err(|_| Error::InvalidInput)?;
+                    list(
+                        if self
+                            .late_win_created_at
+                            .is_some_and(|created| (start..end).contains(&created))
+                        {
+                            vec![late_win()]
+                        } else {
+                            vec![]
+                        },
+                    )
+                }
+                "/v1/disputes/dp_pending" if self.late_win_created_at.is_some() => late_win(),
                 "/v1/disputes" if self.late_dispute => list(vec![]),
                 "/v1/disputes/dp_match" if self.late_dispute => json!({
                     "id":"dp_match","charge":"ch_match","amount":499,"currency":"pln",
@@ -898,6 +926,111 @@ async fn postgres_reconciliation_revisits_old_open_dispute_by_id() -> TestResult
         Some(("status_mismatch".into(), "open".into(), "lost".into()))
     );
     job.scan(window).await?;
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_reconciliation_reports_old_applied_loss_after_missed_win() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_database().await?;
+    let end = OffsetDateTime::now_utc() - Duration::days(30);
+    fixture(
+        &pool,
+        Window {
+            start: end - Duration::days(3),
+            end,
+        },
+    )
+    .await?;
+    // Both losses were applied outside the scan window. Only one still needs
+    // a local reinstatement. Its win has no local webhook revision.
+    sqlx::raw_sql(
+        "INSERT INTO stripe_verified_events(environment,merchant,event_id,kind,body_sha256)
+         SELECT environment,merchant,'evt_match_lost','charge.dispute.closed',body_sha256
+         FROM stripe_verified_events WHERE event_id='evt_dispute_match';
+         INSERT INTO stripe_dispute_revisions(environment,merchant,event_id,dispute_id,order_id,payer,
+                capture_id,provider_time,status,reason,minor_units,currency)
+         SELECT environment,merchant,'evt_match_lost',dispute_id,order_id,payer,
+                capture_id,provider_time + interval '1 second','lost',reason,minor_units,currency
+         FROM stripe_dispute_revisions WHERE event_id='evt_dispute_match';
+         INSERT INTO stripe_events(event_id,body_sha256,outcome)
+         VALUES ('evt_match_lost',decode(repeat('00',32),'hex'),'applied'),
+                ('evt_dispute_mismatch',decode(repeat('00',32),'hex'),'applied'),
+                ('evt_match_reinstated',decode(repeat('00',32),'hex'),'applied');
+         INSERT INTO coin_capture_reversals(id,order_id,event_id,payer,phase,dispute_id,
+                dispute_debit_proven,minor_units,coins,allocated,debited,created_at)
+         SELECT uuidv7(),order_id,event_id,payer,'lost',dispute_id,true,minor_units,100,0,0,provider_time
+         FROM stripe_dispute_revisions WHERE status='lost';
+         INSERT INTO stripe_dispute_reinstatements(id,order_id,dispute_id,event_id,coins)
+         SELECT uuidv7(),order_id,dispute_id,'evt_match_reinstated',100
+         FROM stripe_dispute_revisions WHERE event_id='evt_match_lost';",
+    )
+    .execute(&pool)
+    .await?;
+
+    let first_worker = StripeMock {
+        bad_merchant: AtomicBool::new(true),
+        ..StripeMock::default()
+    };
+    assert_eq!(
+        Reconciliation(mock_provider(pool.clone(), Arc::new(first_worker)))
+            .clean()
+            .await,
+        Err(Error::InvalidInput.to_string())
+    );
+    let runs = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM payment_reconciliation_runs");
+    assert_eq!(runs().fetch_one(&pool).await?, 0);
+
+    let mock = Arc::new(StripeMock {
+        late_win_created_at: Some((end - Duration::hours(2)).unix_timestamp()),
+        ..StripeMock::default()
+    });
+    let worker = Reconciliation(mock_provider(pool.clone(), mock.clone()));
+    worker.clean().await.map_err(std::io::Error::other)?;
+
+    let discrepancy = || {
+        sqlx::query_as::<_, (String, String, String, i64)>(
+            "SELECT reason,local_evidence->'fact'->>'status',provider_evidence->'fact'->>'status',
+                    (local_evidence->>'reversal_amount')::bigint
+             FROM payment_reconciliation_discrepancies
+             WHERE kind='dispute' AND reference='dp_pending' AND resolved_at IS NULL",
+        )
+    };
+    let expected = (
+        "status_mismatch".to_owned(),
+        "lost".to_owned(),
+        "won".to_owned(),
+        499,
+    );
+    assert_eq!(
+        discrepancy().fetch_all(&pool).await?,
+        std::slice::from_ref(&expected)
+    );
+    let (start, end, cursor, audits, outstanding): (OffsetDateTime, OffsetDateTime, String, i64, i64) =
+        sqlx::query_as(
+        "SELECT r.window_start,r.window_end,r.dispute_cursor,
+                (SELECT count(*) FROM audit_log WHERE action='stripe.payment_reconciliation.completed'
+                   AND target=r.id::text),
+                (SELECT count(*) FROM coin_capture_reversals loss
+                 WHERE loss.phase='lost' AND loss.dispute_id='dp_pending'
+                   AND NOT EXISTS (SELECT FROM stripe_dispute_reinstatements w
+                                   WHERE w.order_id=loss.order_id AND w.dispute_id=loss.dispute_id))
+         FROM payment_reconciliation_runs r",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!((cursor.as_str(), audits, outstanding), ("dp_pending", 1, 1));
+
+    let calls = mock.calls.load(Ordering::Relaxed);
+    worker.scan(Window { start, end }).await?;
+    assert_eq!(mock.calls.load(Ordering::Relaxed), calls);
+    assert_eq!(discrepancy().fetch_all(&pool).await?, [expected]);
+    assert_eq!(runs().fetch_one(&pool).await?, 1);
+
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)

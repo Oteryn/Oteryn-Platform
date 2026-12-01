@@ -156,6 +156,8 @@ impl Reconciliation {
             pending_refunds,
             terminal_refunds,
         } = provider.list_facts(window, Some(window.start)).await?;
+        // A late win can change a dispute created before the listing window.
+        // Rotate through applied losses until a local reinstatement exists.
         let revisits: Vec<String> = sqlx::query_scalar(
             "WITH cursor AS (
                  SELECT COALESCE((
@@ -164,14 +166,24 @@ impl Reconciliation {
                      ORDER BY window_end DESC LIMIT 1
                  ), '') AS after_id
              ), latest AS (
-                 SELECT DISTINCT ON (dispute_id) dispute_id,status
+                 SELECT DISTINCT ON (dispute_id) dispute_id,order_id,status
                  FROM stripe_dispute_revisions
                  WHERE environment=$1 AND merchant=$2
                  ORDER BY dispute_id,provider_time DESC,
                           (status IN ('won','lost','withdrawn','prevented')) DESC,event_id
              )
-             SELECT dispute_id FROM latest,cursor WHERE status IN ('open','inquiry')
-             ORDER BY (dispute_id<=after_id),dispute_id LIMIT 100",
+             SELECT d.dispute_id FROM latest d CROSS JOIN cursor
+             WHERE d.status IN ('open','inquiry')
+                OR (d.status='lost'
+                    AND EXISTS (
+                        SELECT FROM coin_capture_reversals loss
+                        WHERE loss.order_id=d.order_id AND loss.dispute_id=d.dispute_id AND loss.phase='lost'
+                    )
+                    AND NOT EXISTS (
+                        SELECT FROM stripe_dispute_reinstatements win
+                        WHERE win.order_id=d.order_id AND win.dispute_id=d.dispute_id
+                    ))
+             ORDER BY (d.dispute_id<=after_id),d.dispute_id LIMIT 100",
         )
         .bind(&provider.environment)
         .bind(merchant)
