@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.text("sanctions-confirm-title") }}</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+  <main class="op-panel op-stack" id="main">
+    <h1>{{ self.text("sanctions-confirm-title") }}</h1>
+    {% if failed %}<p role="alert">{{ self.text("sanctions-confirm-refused") }}</p>{% endif %}
+    <form class="op-stack" method="post">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <label for="current-password">{{ self.text("sanctions-current-password") }}</label>
+      <input class="op-input" id="current-password" type="password" name="current_password" autocomplete="current-password" maxlength="1024" required>
+      <button class="op-button op-button--primary" type="submit">{{ self.text("sanctions-confirm-submit") }}</button>
+    </form>
+    <p><a href="{{ back }}">{{ self.text("sanction-reviews") }}</a></p>
+  </main>
+</body>
+</html>
