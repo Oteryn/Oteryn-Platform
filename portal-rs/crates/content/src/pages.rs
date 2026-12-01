@@ -2,13 +2,14 @@
 use askama::Template;
 use axum::{
     Extension, Router,
-    extract::{Path, Query, State},
+    extract::{OriginalUri, Path, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Deserialize;
 use sqlx::{PgPool, Row};
+use url::Url;
 pub mod legal;
 mod staff;
 #[cfg(test)]
@@ -117,8 +118,7 @@ impl PublicActions {
         }
     }
 
-    fn allows(self, href: &str, signup_available: bool) -> bool {
-        let path = href.split(['?', '#']).next().unwrap_or_default();
+    fn allows(self, path: &str, signup_available: bool) -> bool {
         let local = path
             .strip_prefix("/en/")
             .or_else(|| path.strip_prefix("/pl/"))
@@ -142,6 +142,7 @@ impl PublicActions {
 struct PublicPages {
     pool: PgPool,
     actions: PublicActions,
+    origin: Option<Url>,
 }
 
 pub fn router(pool: PgPool) -> Router {
@@ -164,30 +165,26 @@ fn router_with_actions(pool: PgPool, actions: PublicActions) -> Router {
             .route(
                 &format!("/{lang}/faq/{{slug}}"),
                 get(
-                    move |State(state): State<PublicPages>, Path(slug): Path<String>| async move {
+                    move |State(state): State<PublicPages>,
+                          Path(slug): Path<String>,
+                          OriginalUri(uri): OriginalUri,
+                          chrome: Option<Extension<oteryn_ui::Chrome>>| async move {
                         if !valid_slug(&slug) || slug.len() > MAX_SLUG_LENGTH - FAQ_PREFIX.len() {
                             return StatusCode::NOT_FOUND.into_response();
                         }
-                        show(&state, lang, &format!("{FAQ_PREFIX}{slug}")).await
+                        show(
+                            &state,
+                            lang,
+                            &format!("{FAQ_PREFIX}{slug}"),
+                            uri.path(),
+                            chrome,
+                        )
+                        .await
                     },
                 ),
             );
-        app = app.route(
-            &format!("/{lang}/start"),
-            get(
-                move |State(state): State<PublicPages>,
-                      chrome: Option<Extension<oteryn_ui::Chrome>>| async move {
-                    show_page(
-                        &state,
-                        lang,
-                        "getting-started",
-                        chrome.map(|Extension(chrome)| chrome),
-                    )
-                    .await
-                },
-            ),
-        );
         for (route, slug) in [
+            ("start", "getting-started"),
             ("rules", "rules"),
             ("help", "support"),
             ("support", "support"),
@@ -199,14 +196,26 @@ fn router_with_actions(pool: PgPool, actions: PublicActions) -> Router {
         ] {
             app = app.route(
                 &format!("/{lang}/{route}"),
-                get(move |State(state): State<PublicPages>| async move {
-                    show(&state, lang, slug).await
-                }),
+                get(
+                    move |State(state): State<PublicPages>,
+                          OriginalUri(uri): OriginalUri,
+                          chrome: Option<Extension<oteryn_ui::Chrome>>| async move {
+                        show(&state, lang, slug, uri.path(), chrome).await
+                    },
+                ),
             );
         }
     }
-    app.with_state(PublicPages { pool, actions })
-        .layer(axum::middleware::from_fn(public_headers))
+    let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")
+        .unwrap_or_else(|_| "http://localhost:3000".to_owned());
+    app.with_state(PublicPages {
+        pool,
+        actions,
+        origin: Url::parse(&origin)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https")),
+    })
+    .layer(axum::middleware::from_fn(public_headers))
 }
 
 #[derive(Deserialize)]
@@ -274,7 +283,8 @@ async fn faq_index(pool: &PgPool, lang: &str, query: FaqQuery) -> Response {
 async fn custom(
     State(state): State<PublicPages>,
     Path(slug): Path<String>,
-    uri: axum::http::Uri,
+    OriginalUri(uri): OriginalUri,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Response {
     if !valid_slug(&slug) || reserved(&slug) {
         return StatusCode::NOT_FOUND.into_response();
@@ -284,7 +294,7 @@ async fn custom(
     } else {
         "pl"
     };
-    show(&state, lang, &slug).await
+    show(&state, lang, &slug, uri.path(), chrome).await
 }
 #[derive(Template)]
 #[template(path = "pages/start.html", config = "src/pages/askama.toml")]
@@ -292,10 +302,6 @@ struct StartPage {
     chrome: oteryn_ui::Chrome,
     title: String,
     body: String,
-}
-
-async fn show(state: &PublicPages, lang: &str, slug: &str) -> Response {
-    show_page(state, lang, slug, None).await
 }
 
 fn fallback_label(lang: &str, key: &str, available: bool) -> String {
@@ -306,12 +312,14 @@ fn fallback_label(lang: &str, key: &str, available: bool) -> String {
     }
 }
 
-async fn show_page(
+async fn show(
     state: &PublicPages,
     lang: &str,
     slug: &str,
-    chrome: Option<oteryn_ui::Chrome>,
+    path: &str,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Response {
+    let chrome = chrome.map(|Extension(chrome)| chrome);
     let result = sqlx::query("SELECT e.title,e.body,COALESCE(e.legal_version,'') AS version,COALESCE(e.legal_effective_date::text,'') AS effective FROM pages p JOIN editorial_pages e ON e.page_id=p.id JOIN editorial_pages source ON source.page_id=p.id AND source.locale='en' WHERE p.slug=$1 AND e.locale=$2 AND e.published_at<=now() AND source.published_at<=now() AND (e.expires_at IS NULL OR now()<e.expires_at) AND (source.expires_at IS NULL OR now()<source.expires_at) AND (e.locale='en' OR e.source_revision=source.revision) AND (p.slug NOT IN ('terms-of-service','privacy-policy','cookie-policy') OR (e.legal_version IS NOT NULL AND e.legal_effective_date IS NOT NULL))").bind(slug).bind(lang).fetch_optional(&state.pool).await;
     let nav_title = match slug {
         "rules" => Some("shell-rules"),
@@ -327,18 +335,18 @@ async fn show_page(
             let title: String = row.get("title");
             let version: String = row.get("version");
             let draft_notice = legal_notice(lang, slug, &version, &title, &body);
-            let rendered = match slug {
-                "support" | "report-a-bug" | "server-information" | "faq-account-access"
-                | "faq-ticket-replies" => render_public_markdown(&body, state.actions, true),
-                "getting-started" => render_public_markdown(
-                    &body,
-                    state.actions,
-                    chrome
-                        .as_ref()
-                        .is_some_and(|chrome| chrome.registration_mounted),
-                ),
-                _ => render_markdown(&body),
-            };
+            let page_url = state.origin.clone().map(|mut url| {
+                url.set_path(path);
+                url
+            });
+            let rendered = render_public_markdown(
+                &body,
+                state.actions,
+                chrome
+                    .as_ref()
+                    .is_some_and(|chrome| chrome.registration_mounted),
+                page_url,
+            );
             (
                 StatusCode::OK,
                 title,
@@ -453,8 +461,19 @@ fn render_public_markdown(
     markdown: &str,
     actions: PublicActions,
     signup_available: bool,
+    page_url: Option<Url>,
 ) -> String {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    let allows = move |href: &str| match &page_url {
+        Some(base) => base.join(href).ok().is_none_or(|target| {
+            target.origin() != base.origin() || actions.allows(target.path(), signup_available)
+        }),
+        None => {
+            let path = href.split(['?', '#']).next().unwrap_or_default();
+            actions.allows(path, signup_available)
+        }
+    };
 
     let mut events = Vec::new();
     let mut blocks = Vec::new();
@@ -463,9 +482,7 @@ fn render_public_markdown(
             Event::Start(Tag::Paragraph | Tag::Item) => {
                 blocks.push((events.len(), false));
             }
-            Event::Start(Tag::Link { dest_url, .. })
-                if !actions.allows(dest_url, signup_available) =>
-            {
+            Event::Start(Tag::Link { dest_url, .. }) if !allows(dest_url) => {
                 if let Some((_, blocked)) = blocks.last_mut() {
                     *blocked = true;
                 }
@@ -485,7 +502,7 @@ fn render_public_markdown(
     pulldown_cmark::html::push_html(&mut html, events.into_iter());
     ammonia::Builder::default()
         .attribute_filter(move |_, attr, value| {
-            (attr != "href" || actions.allows(value, signup_available)).then_some(value.into())
+            (attr != "href" || allows(value)).then_some(value.into())
         })
         .clean(&html)
         .to_string()

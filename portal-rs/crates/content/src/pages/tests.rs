@@ -1,4 +1,5 @@
 mod editorial_editions;
+mod signup_links;
 
 use super::staff::{LegalEdition, PageForm, SaveError, persist, publish_legal_edition};
 use super::*;

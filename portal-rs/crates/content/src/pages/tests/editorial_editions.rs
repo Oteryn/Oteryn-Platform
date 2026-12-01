@@ -103,7 +103,7 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
         pool.clone(),
         oteryn_admin::web::PortalIdentity::configured(pool.clone()),
     )));
-    let app = router_with_actions(
+    let without_signup = router_with_actions(
         pool.clone(),
         PublicActions {
             tickets: true,
@@ -111,6 +111,18 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
             password_reset: true,
         },
     );
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
+    registry.registration = true;
+    let app = without_signup
+        .clone()
+        .layer(axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry,
+                sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+            },
+            oteryn_web::chrome::middleware,
+        ));
     let start = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
     let start = start.format(&time::format_description::well_known::Rfc3339)?;
     let expected_window = crate::editorial::Window::parse(&start, "")?;
@@ -120,7 +132,7 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
         slug,
         public_path: path,
         editions,
-        ..
+        next_step,
     } in EDITIONS
     {
         for (locale, markdown) in editions {
@@ -164,6 +176,11 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
                 "{slug}/{locale}"
             );
             assert!(html.contains(&rendered), "{slug}/{locale}");
+            if slug == "getting-started" {
+                let paused = read_public(&without_signup, locale, path).await?;
+                assert!(!paused.contains(&format!("href=\"/{locale}/register\"")));
+                assert!(paused.contains(&format!("href=\"/{locale}/{next_step}\"")));
+            }
             if slug == "support" {
                 assert!(read_public(&app, locale, "help").await?.contains(&rendered));
             }
