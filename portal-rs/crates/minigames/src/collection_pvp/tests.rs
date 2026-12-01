@@ -423,6 +423,7 @@ async fn postgres_browser_success_refusal_csrf_and_bad_input()
             ..CsrfConfig::default()
         },
     );
+    crate::browser::assert_login_availability(app.clone(), "/pl/collection-pvp").await?;
     for (lang, title) in [("pl", "Kolekcja potworów"), ("en", "Monster collection")] {
         let response = app
             .clone()

@@ -296,11 +296,12 @@ pub async fn banner(
         ]
         .iter()
         .any(|p| path.starts_with(p));
-    let lang = if path.starts_with("/en/")
-        || request
-            .uri()
-            .query()
-            .is_some_and(|q| q.split('&').any(|p| p == "lang=en"))
+    let fallback = if path.starts_with("/en/")
+        || (!path.starts_with("/pl/")
+            && request
+                .uri()
+                .query()
+                .is_some_and(|q| q.split('&').any(|p| p == "lang=en")))
     {
         "en"
     } else {
@@ -327,6 +328,15 @@ pub async fn banner(
     };
     // Fragments and non-page responses are left intact.
     if let Some(position) = html.find("<main") {
+        let lang = match parts
+            .headers
+            .get(header::CONTENT_LANGUAGE)
+            .map(HeaderValue::as_bytes)
+        {
+            Some(b"en") => "en",
+            Some(b"pl") => "pl",
+            _ => fallback,
+        };
         let ticker = crate::today::render_ticker(&pool, lang, OffsetDateTime::now_utc()).await;
         html.insert_str(position, &ticker);
         parts.headers.remove(header::CONTENT_LENGTH);

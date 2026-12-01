@@ -213,12 +213,13 @@ async fn page<C: Collection, P: SetPayment>(
     Path(lang): Path<String>,
     Query(query): Query<PageQuery>,
     Extension(session): Extension<BrowserSession>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Response {
     if !matches!(lang.as_str(), "pl" | "en") {
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(actor) = session.account_id().await else {
-        return Redirect::to(&format!("/{lang}/login")).into_response();
+        return crate::browser::require_login(&lang, chrome.as_deref());
     };
     let result = async {
         let mut tx = crate::browser::begin(&s.pool).await?;

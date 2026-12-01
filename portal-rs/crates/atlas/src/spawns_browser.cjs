@@ -13,12 +13,24 @@ const assert = require('node:assert/strict');
     let placesFetches = 0;
     await page.route('**/en/atlas/places', async route => {
       placesFetches++;
-      await route.fulfill({contentType:'text/html', body:'<main><h1>Hunting places</h1></main>'});
+      await route.fulfill({contentType:'text/html', body:'<main class="journal-places"><h1>Hunting places</h1><ul class="places"></ul></main>'});
     });
     await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
     await page.locator('.hunting-places-layer').waitFor();
     assert.equal(placesFetches, 1);
     assert.equal(await page.locator('.hunting-places-layer').count(), 1);
+    await page.unroute('**/en/atlas/places');
+    await page.route('**/en/atlas/places', route => route.fulfill({
+      contentType:'text/html', body:'<main><h1>Sign in</h1></main>'
+    }));
+    await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`, {waitUntil:'networkidle'});
+    assert.equal(await page.locator('.hunting-places-layer').count(), 0);
+    await page.unroute('**/en/atlas/places');
+    await page.route('**/en/atlas/places', route => route.fulfill({
+      status:303, headers:{location:'/en/login'}
+    }));
+    await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`, {waitUntil:'networkidle'});
+    assert.equal(await page.locator('.hunting-places-layer').count(), 0);
     await page.unroute('**/en/atlas/places');
     const coordinates = await page.goto(`${origin}/en/atlas/7/100/200?zoom=0`);
     assert.equal(coordinates.status(), 200);

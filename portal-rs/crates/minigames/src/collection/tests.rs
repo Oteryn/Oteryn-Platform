@@ -578,6 +578,9 @@ async fn postgres_browser_collection_deck_battle_csrf_and_bad_input() {
             ..CsrfConfig::default()
         },
     );
+    crate::browser::assert_login_availability(app.clone(), "/en/collection")
+        .await
+        .unwrap();
     let mut deck_id = Uuid::nil();
     for (lang, label) in [("en", "Monster collection"), ("pl", "Kolekcja potworów")] {
         let response = app

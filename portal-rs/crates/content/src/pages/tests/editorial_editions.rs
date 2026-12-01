@@ -107,10 +107,12 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
         pool.clone(),
         PublicActions {
             tickets: true,
-            worlds: true,
             password_reset: true,
+            worlds: true,
+            login: true,
         },
     );
+    let disabled = router_with_actions(pool.clone(), PublicActions::default());
     let start = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
     let start = start.format(&time::format_description::well_known::Rfc3339)?;
     let expected_window = crate::editorial::Window::parse(&start, "")?;
@@ -166,6 +168,13 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
             assert!(html.contains(&rendered), "{slug}/{locale}");
             if slug == "support" {
                 assert!(read_public(&app, locale, "help").await?.contains(&rendered));
+                for path in [path, "help"] {
+                    let limited = read_public(&disabled, locale, path).await?;
+                    assert!(limited.contains(&format!("<h1>{title}</h1>")));
+                    assert!(!limited.contains(&format!("href=\"/{locale}/support/tickets")));
+                    assert!(!limited.contains(&format!("href=\"/{locale}/forgot-password")));
+                    assert!(limited.contains(&format!("href=\"/{locale}/support/report-a-bug\"")));
+                }
             }
             let saved: bool = sqlx::query_scalar(
                 "SELECT EXISTS (

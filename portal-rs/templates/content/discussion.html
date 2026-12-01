@@ -13,7 +13,7 @@
 </form>
 {% else if signed_in %}
 <p>{{ self.text("discussion-error-forbidden") }}</p>
-{% else %}
+{% else if login_mounted %}
 <p><a href="/{{ lang }}/login">{{ self.text("discussion-sign-in") }}</a></p>
 {% endif %}
 <h2 id="replies">{{ self.text("discussion-replies") }}</h2>

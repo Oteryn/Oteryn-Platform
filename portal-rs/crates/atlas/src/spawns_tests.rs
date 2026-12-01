@@ -640,6 +640,10 @@ async fn browser_check(
             directory: directory.into(),
             world: WorldStore::new(pool.clone(), WorldOptions { enabled: true }),
         }))
+        .route(
+            "/en/login",
+            get(|| async { axum::response::Html("<main><h1>Sign in</h1></main>") }),
+        )
         .nest_service(
             "/static",
             tower_http::services::ServeDir::new(concat!(

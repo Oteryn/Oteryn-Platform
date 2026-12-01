@@ -1,5 +1,5 @@
 use super::{Edit, Error, Review, Write, eligible, moderate, thread, write};
-use crate::news::{Options, label};
+use crate::news::{Options, PublicOrigin, label, slug_valid};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -97,6 +97,7 @@ struct Discussion<'a> {
     article: String,
     replies: Vec<Reply>,
     signed_in: bool,
+    login_mounted: bool,
     csrf: Option<String>,
     page: i64,
     pages: Pages,
@@ -116,6 +117,7 @@ async fn show(
     Extension(session): Extension<BrowserSession>,
     Path((lang, slug)): Path<(String, String)>,
     Query(query): Query<Options>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Result<Html<String>, Error> {
     let offset = query.offset(PAGE_SIZE).map_err(|_| Error::Invalid)?;
     let account = session.account_id().await;
@@ -150,6 +152,9 @@ async fn show(
         article: article.title,
         replies: replies.into_iter().take(PAGE_SIZE as usize).collect(),
         signed_in: account.is_some(),
+        login_mounted: chrome.map_or_else(oteryn_identity::login::enabled, |chrome| {
+            chrome.login_mounted
+        }),
         csrf,
         page: query.page.unwrap_or(1),
         pages,
@@ -305,6 +310,7 @@ struct ReviewPage<'a> {
     lang: &'a str,
     id: Uuid,
     reply: ReviewReply,
+    discussion_url: Option<String>,
     decisions: Vec<&'static str>,
     csrf: String,
     history: Vec<History>,
@@ -327,6 +333,7 @@ async fn detail(
     State(pool): State<PgPool>,
     Extension(session): Extension<BrowserSession>,
     Extension(context): Extension<CheckContext>,
+    Extension(origin): Extension<PublicOrigin>,
     Path(id): Path<Uuid>,
     Query(query): Query<Options>,
 ) -> Result<Html<String>, Error> {
@@ -360,10 +367,17 @@ async fn detail(
         (false, "published", _) => vec!["hide"],
         _ => vec![],
     };
+    let discussion_url = match reply.slug.as_deref() {
+        Some(slug) if reply.open && slug_valid(slug) => {
+            Some(format!("{}/en/news/{slug}/discussion", origin.0))
+        }
+        _ => None,
+    };
     render(ReviewPage {
         lang: query.lang(),
         id,
         reply,
+        discussion_url,
         decisions,
         csrf: session.csrf_token().await?,
         pages: Pages::new(&query, history.len()),

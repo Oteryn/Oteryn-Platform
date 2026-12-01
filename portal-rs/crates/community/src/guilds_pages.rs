@@ -222,7 +222,8 @@ async fn load(
     }
     // Select a bounded page of registered-world guilds before reading member
     // profiles. Count duplicate names before slicing so a page boundary cannot
-    // hide ambiguous evidence. Detail lookups must also reject cross-world ties.
+    // hide ambiguous evidence. Count same-world case variants together before
+    // matching the exact detail spelling and checking for cross-world ties.
     let (world_ids, world_names): (Vec<_>, Vec<_>) = picker.options().iter().cloned().unzip();
     let mut rows: Vec<(String, serde_json::Value, i64)> = sqlx::query_as(
         r#"WITH scoped AS (
@@ -235,12 +236,15 @@ async fn load(
                ON w.id=s.payload->'guild'->0->>'world_id'
              WHERE s.family='guild' AND NOT s.is_watermark AND s.epoch=$1::numeric
                AND NOT public_projection_conflicted('guild')
-               AND ($2::text IS NULL OR s.payload->'guild'->0->>'name'=$2)
+               AND ($2::text IS NULL OR
+                    lower((s.payload->'guild'->0->>'name') COLLATE pg_unicode_fast) =
+                    lower($2 COLLATE pg_unicode_fast))
                AND ($3::text IS NULL OR w.id=$3)
          )
          SELECT subject, payload, copies FROM scoped
-         WHERE $2 IS NOT NULL OR strpos(lower(guild_name COLLATE pg_unicode_fast),
-                                           lower($6::text COLLATE pg_unicode_fast)) > 0
+         WHERE CASE WHEN $2 IS NOT NULL THEN guild_name=$2
+                    ELSE strpos(lower(guild_name COLLATE pg_unicode_fast),
+                                lower($6::text COLLATE pg_unicode_fast)) > 0 END
          ORDER BY guild_name COLLATE "C", world_name COLLATE "C", subject
          LIMIT $7 OFFSET $8"#,
     )

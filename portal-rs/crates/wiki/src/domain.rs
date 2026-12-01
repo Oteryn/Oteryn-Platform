@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 pub enum Error {
     #[error("invalid wiki input")]
     Invalid,
+    #[error("invalid wiki entity binding")]
+    InvalidBinding,
+    #[error("historical wiki revision requires an explicit entity binding choice")]
+    BindingChoiceRequired,
     #[error("wiki state conflict")]
     Conflict,
     #[error("wiki article not found")]
@@ -41,6 +45,21 @@ pub(crate) const SLUG_BYTES: usize = 160;
 pub(crate) const SUMMARY_CHARS: usize = 1_000;
 pub(crate) const MARKDOWN_CHARS: usize = 100_000;
 pub(crate) const NOTE_CHARS: usize = 500;
+
+pub(crate) fn world_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= WORLD_KEY_BYTES && !key.chars().any(char::is_control)
+}
+
+pub(crate) fn binding(entity: Option<&str>) -> Result<(), Error> {
+    if entity.is_some_and(|value| {
+        !value.split_once(':').is_some_and(|(kind, key)| {
+            ENTITY_KINDS.contains(&kind) && world_key(key) && !matches!(key, "." | "..")
+        })
+    }) {
+        return Err(Error::InvalidBinding);
+    }
+    Ok(())
+}
 
 pub fn slug(value: &str) -> bool {
     !value.is_empty()

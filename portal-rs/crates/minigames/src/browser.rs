@@ -39,6 +39,24 @@ async fn begin_with(
     .await?;
     Ok(tx)
 }
+pub(crate) fn require_login(
+    lang: &str,
+    chrome: Option<&oteryn_ui::Chrome>,
+) -> axum::response::Response {
+    use axum::{
+        http::StatusCode,
+        response::{IntoResponse, Redirect},
+    };
+
+    if chrome.map_or_else(oteryn_identity::login::enabled, |chrome| {
+        chrome.login_mounted
+    }) {
+        Redirect::to(&format!("/{lang}/login")).into_response()
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
 pub(crate) async fn deadline(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -76,6 +94,41 @@ pub(crate) async fn operation_deadline(
     } else {
         next.run(req).await
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn assert_login_availability(
+    app: axum::Router,
+    path: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        Extension,
+        body::Body,
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+    for mounted in [false, true] {
+        let mut registry = oteryn_ui::Registry::default();
+        registry.login = mounted;
+        let lang = path.split('/').nth(1).ok_or("localized route required")?;
+        let chrome = registry.chrome(lang, path, oteryn_ui::Account::Anonymous);
+        let response = app
+            .clone()
+            .layer(Extension(chrome))
+            .oneshot(Request::get(path).body(Body::empty())?)
+            .await?;
+        if mounted {
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!("/{lang}/login")
+            );
+        } else {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(!response.headers().contains_key(header::LOCATION));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

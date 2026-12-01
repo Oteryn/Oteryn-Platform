@@ -141,7 +141,8 @@ impl Database {
     }
 }
 #[tokio::test]
-async fn legacy_article_slug_reaches_the_site_fallback() -> Result<(), Box<dyn std::error::Error>> {
+async fn legacy_article_rejects_invalid_and_localized_aliases()
+-> Result<(), Box<dyn std::error::Error>> {
     let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
     for enabled in [false, true] {
         let app = mount(
@@ -149,24 +150,13 @@ async fn legacy_article_slug_reaches_the_site_fallback() -> Result<(), Box<dyn s
             EntityState::new(pool.clone(), enabled),
         )
         .fallback(oteryn_web::redirects::redirect);
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get("/wiki/getting-started-guide?page=2&secret=hidden")
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
-        assert_eq!(
-            response.headers()[header::LOCATION],
-            "/pl/wiki/articles/getting-started-guide?page=2"
-        );
         for path in ["/wiki/bad%2Fslug", "/en/wiki/getting-started-guide"] {
             let response = app
                 .clone()
                 .oneshot(Request::get(path).body(Body::empty())?)
                 .await?;
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(!response.headers().contains_key(header::LOCATION));
         }
     }
     Ok(())
@@ -349,6 +339,54 @@ async fn postgres_editorial_results_survive_cold_and_refused_catalogue_reads() {
         }
     }
 
+    for facet in ["kind=items", "category=tools", "classification=crafting"] {
+        let (status, html) = db
+            .get(&format!("/en/wiki/search?q=Harbor&{facet}"), true)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{facet}");
+        assert!(!html.contains("harbor-published"), "{facet}");
+    }
+
+    let key = "item:craft:harbor";
+    db.entity(
+        "items",
+        key,
+        json!({"definition":{"name":"Hammer","category":"tools","classification":"crafting"}}),
+        true,
+        true,
+    )
+    .await;
+    let bound = ["en", "pl"].map(|locale| domain::Translation {
+        locale: locale.into(),
+        title: "Harbor crafting".into(),
+        slug: "harbor-crafting".into(),
+        summary: "Harbor workshop".into(),
+        markdown: "Harbor guide to a hammer.".into(),
+    });
+    let id = repo
+        .create(context, &bound, Some(&format!("items:{key}")), "")
+        .await
+        .unwrap();
+    repo.transition(context, id, 1, domain::Action::Submit)
+        .await
+        .unwrap();
+    repo.transition(context, id, 2, domain::Action::Publish)
+        .await
+        .unwrap();
+    for (facets, matches) in [
+        ("kind=items&category=tools&classification=crafting", true),
+        ("kind=creatures&category=tools", false),
+        ("category=weapons", false),
+        ("classification=combat", false),
+    ] {
+        let (status, html) = db
+            .get(&format!("/en/wiki/search?q=Harbor&{facets}"), true)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{facets}");
+        assert_eq!(html.contains("harbor-crafting"), matches, "{facets}");
+        assert!(!html.contains("harbor-published"), "{facets}");
+    }
+
     for (ready, lang) in [(false, "pl"), (true, "en")] {
         db.catalog = Some(
             CatalogStore::new(db.pool.clone(), None)
@@ -368,6 +406,8 @@ async fn postgres_editorial_results_survive_cold_and_refused_catalogue_reads() {
             "wiki/items",
             "wiki/items/legacy",
             "wiki/search?kind=items&q=Harbor",
+            "wiki/search?category=tools&q=Harbor",
+            "wiki/search?classification=crafting&q=Harbor",
         ] {
             let (status, body) = db.get(&format!("/{lang}/{path}"), true).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
@@ -547,6 +587,99 @@ fn projection_and_input_bounds() {
 }
 
 #[tokio::test]
+async fn postgres_entity_language_and_search_switch_preserve_browser_context() {
+    use oteryn_web::chrome::{AlternateUrl, Shell, middleware};
+
+    let Some(db) = Database::open().await else {
+        return;
+    };
+    db.entity(
+        "creatures",
+        "dragon",
+        json!({"names":{"pl":"Smok","en":"Dragon"},"category":"boss","classification":"reptile"}),
+        true,
+        true,
+    )
+    .await;
+    let app = db.app(true).layer(axum::middleware::from_fn_with_state(
+        Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        middleware,
+    ));
+    let request = |path: &str| {
+        Request::get(path)
+            .header(header::COOKIE, "portal_language=en")
+            .header(header::ACCEPT_LANGUAGE, "pl")
+            .extension(ConnectInfo(
+                "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap()
+    };
+    for path in [
+        "/wiki",
+        "/wiki/creatures",
+        "/wiki/creatures/dragon",
+        "/wiki/search?q=dragon",
+    ] {
+        let response = app.clone().oneshot(request(path)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(
+            response.headers()[header::VARY]
+                .to_str()
+                .unwrap()
+                .contains("Cookie")
+        );
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], "en");
+        let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains(r#"<html lang="en""#)
+        );
+    }
+    let query = "q=dragon&kind=creatures&category=boss&classification=reptile&page=1";
+    let response = app
+        .clone()
+        .oneshot(request(&format!("/en/wiki/search?{query}")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let alternate = format!("/pl/wiki/search?{query}");
+    assert_eq!(
+        response.extensions().get::<AlternateUrl>().unwrap().0,
+        alternate
+    );
+    let bytes = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    let html = std::str::from_utf8(&bytes)
+        .unwrap()
+        .replace("&#38;", "&")
+        .replace("&amp;", "&");
+    assert!(html.contains(&format!(
+        r#"class="op-button op-button--secondary" href="{alternate}" lang="pl" hreflang="pl""#
+    )));
+    assert!(html.contains(&format!(
+        r#"href="{alternate}" lang="pl" hreflang="pl" aria-label="Polski""#
+    )));
+    let translated = app.clone().oneshot(request(&alternate)).await.unwrap();
+    assert_eq!(translated.status(), StatusCode::OK);
+    assert_eq!(translated.headers()[header::CONTENT_LANGUAGE], "pl");
+    let bytes = to_bytes(translated.into_body(), 1_000_000).await.unwrap();
+    let html = std::str::from_utf8(&bytes).unwrap();
+    assert!(html.contains(r#"<html lang="pl""#));
+    assert!(html.contains("Smok"));
+    let invalid = app
+        .oneshot(request("/en/wiki/search?q=dragon&kind=unknown"))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(invalid.extensions().get::<AlternateUrl>().is_none());
+    db.close().await;
+}
+
+#[tokio::test]
 async fn postgres_ambiguous_editorial_binding_denies() {
     let Some(db) = Database::open().await else {
         return;
@@ -562,6 +695,14 @@ async fn postgres_ambiguous_editorial_binding_denies() {
         session_proof: None,
     };
     let repo = crate::repository::Repository::new(db.pool.clone(), Active);
+    let another_actor = Uuid::now_v7();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(another_actor).execute(&db.pool).await.unwrap();
+    let second = CheckContext {
+        account: another_actor,
+        ..context
+    };
+    let mut ids = Vec::new();
     for n in 0..2 {
         let translations = ["en", "pl"].map(|locale| domain::Translation {
             locale: locale.into(),
@@ -577,10 +718,31 @@ async fn postgres_ambiguous_editorial_binding_denies() {
         repo.transition(context, id, 1, domain::Action::Submit)
             .await
             .unwrap();
-        repo.transition(context, id, 2, domain::Action::Publish)
-            .await
-            .unwrap();
+        ids.push(id);
     }
+    let (left, right) = tokio::join!(
+        repo.transition(context, ids[0], 2, domain::Action::Publish),
+        repo.transition(second, ids[1], 2, domain::Action::Publish),
+    );
+    let loser = match (left, right) {
+        (Ok(()), Err(domain::Error::Conflict)) => ids[1],
+        (Err(domain::Error::Conflict), Ok(())) => ids[0],
+        other => panic!("expected one publication and one conflict, got {other:?}"),
+    };
+    let (guide, _) = repo.get(context, loser).await.unwrap();
+    assert_eq!((guide.status.as_str(), guide.version), ("in_review", 2));
+    for lang in ["en", "pl"] {
+        let (status, body) = db.get(&format!("/{lang}/wiki/items/test"), true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Uncertain prose"));
+    }
+
+    // A pre-existing ambiguous publication must still fail closed.
+    sqlx::query("UPDATE wiki_guides SET status='published',published_at=now() WHERE id=$1")
+        .bind(loser)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let (status, body) = db.get("/en/wiki/items/test", true).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!body.contains("Uncertain prose"));
@@ -716,6 +878,18 @@ async fn postgres_native_export_cache_refuses_unknown_and_proves_synthetic_200()
                 db.get(&format!("/{lang}/wiki/{path}"), true).await.0,
                 StatusCode::SERVICE_UNAVAILABLE
             );
+        }
+    }
+    for lang in ["pl", "en"] {
+        let (status, html) = db.get(&format!("/{lang}/wiki/search?q=Dragon"), true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(&t(lang, "partial")));
+        assert!(html.contains(&t(lang, "partial-empty")));
+        assert!(!html.contains(&t(lang, "empty")));
+        assert!(html.contains(&format!("href=\"/{lang}/wiki/items\"")));
+        for missing in ["areas", "creatures"] {
+            assert!(!html.contains(&format!("href=\"/{lang}/wiki/{missing}\"")));
+            assert!(!html.contains(&format!("value=\"{missing}\"")));
         }
     }
     db.world().allow("Item", key).await.unwrap();
