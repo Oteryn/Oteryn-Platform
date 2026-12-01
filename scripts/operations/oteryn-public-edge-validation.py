@@ -22,6 +22,16 @@ BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
 )
+# Locale and home routes from web/src/surface.rs, aliases from web/src/redirects.rs.
+PORTAL_LOCALES = ("pl", "en")
+BROWSER_LOCALIZED_PATHS = {
+    "/": "/",
+    "/login": "/login",
+    "/register": "/register",
+    "/forgot-password": "/forgot-password",
+    "/news": "/news",
+    "/highscores": "/rankings/level",
+}
 OUT = Path(os.getenv("OTERYN_PUBLIC_EDGE_OUT", "public-edge-validation"))
 SAFE_HEADERS = {
     "server",
@@ -221,7 +231,11 @@ def http_observation(
 
 
 def browser_observation(url: str) -> dict[str, Any]:
-    expected_path = urlsplit(url).path.rstrip("/")
+    expected_path = urlsplit(url).path.rstrip("/") or "/"
+    allowed_paths = {expected_path}
+    canonical_path = BROWSER_LOCALIZED_PATHS.get(expected_path)
+    if canonical_path is not None:
+        allowed_paths.update(f"/{lang}{canonical_path.rstrip('/')}" for lang in PORTAL_LOCALES)
     for hop in range(6):
         item = http_observation(url, user_agent=BROWSER_UA, accept="text/html,application/json")
         redirect = item["redirect_url"]
@@ -233,10 +247,11 @@ def browser_observation(url: str) -> dict[str, Any]:
             return item
         try:
             target = urlsplit(redirect)
+            target_path = target.path.rstrip("/") or "/"
             if (
                 target.scheme != "https" or target.hostname != WWW
                 or target.port not in (None, 443) or target.username is not None
-                or target.path.rstrip("/") != expected_path
+                or target_path not in allowed_paths
             ):
                 return item
         except ValueError:
