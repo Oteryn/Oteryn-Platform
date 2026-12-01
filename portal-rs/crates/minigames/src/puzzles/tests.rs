@@ -1241,6 +1241,62 @@ async fn postgres_controlled_midnight_changes_available_puzzles() -> TestResult 
 }
 
 #[tokio::test]
+async fn postgres_landing_reads_locked_day_across_utc_midnight() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let old = db.publish(Kind::Quiz).await?;
+    let tomorrow = db.today.next_day().ok_or("date overflow")?;
+    let next = db.seed(tomorrow, Kind::Quiz).await?;
+    let (cookie, _) = db.login().await?;
+    let app = db.router();
+    let request = || {
+        Request::get("/en/puzzles")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+    };
+
+    let mut publisher = db.pool.begin().await?;
+    db.service
+        .lock_publication_day(&mut publisher, db.today)
+        .await?;
+    let rollover = async {
+        // A waiting reader has already sampled the date. Cross midnight before
+        // releasing the publisher's lock so the card query runs on the next day.
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory'
+                     AND classid='puzzles_daily'::regclass::oid AND mode='ShareLock' AND NOT granted)",
+                )
+                .fetch_one(&db.pool)
+                .await?;
+                if waiting {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await??;
+        test_clock::set(&db.pool, tomorrow.midnight().assume_utc()).await?;
+        publisher.commit().await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    let (response, rolled_over) = tokio::join!(app.clone().oneshot(request()?), rollover);
+    rolled_over?;
+    let after_midnight = app.oneshot(request()?).await?;
+    db.close().await?;
+    for (response, expected, other) in [(response?, old, next), (after_midnight, next, old)] {
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(
+            html.contains(&format!("/en/puzzles/{expected}/answer")),
+            "landing omitted puzzle {expected}"
+        );
+        assert!(!html.contains(&format!("/en/puzzles/{other}/answer")));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn postgres_answer_rechecks_source_after_account_wait() -> TestResult {
     let started = std::time::Instant::now();
     let db = Database::new().await?.ok_or("PostgreSQL required")?;

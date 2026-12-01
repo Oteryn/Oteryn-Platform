@@ -247,7 +247,8 @@ impl Puzzles {
         account: Uuid,
         day: Date,
     ) -> Result<Vec<PgRow>, Error> {
-        Ok(sqlx::query("SELECT p.id,p.day,p.definition,p.image IS NOT NULL AS has_image,a.choice,a.correct FROM puzzles_daily p LEFT JOIN puzzles_answers a ON a.puzzle_id=p.id AND a.account_id=$1 WHERE p.day=$2 AND p.day=(clock_timestamp() AT TIME ZONE 'UTC')::date ORDER BY p.kind")
+        // Query the date protected by the caller's lock across UTC midnight.
+        Ok(sqlx::query("SELECT p.id,p.day,p.definition,p.image IS NOT NULL AS has_image,a.choice,a.correct FROM puzzles_daily p LEFT JOIN puzzles_answers a ON a.puzzle_id=p.id AND a.account_id=$1 WHERE p.day=$2 ORDER BY p.kind")
             .bind(account).bind(day).fetch_all(executor).await?)
     }
     async fn daily_cards(
