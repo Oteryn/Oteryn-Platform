@@ -1384,12 +1384,8 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
     if assigned && !oteryn_db::protected_role_survives(&mut tx, account, Some(role)).await? {
         return Err(Error::Denied);
     }
-    if assigned {
-        sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
-            .bind(account)
-            .bind(role)
-            .execute(&mut *tx)
-            .await?;
+    let removed = assigned && crate::rbac::revoke_membership(&mut tx, account, role).await?;
+    if removed {
         audit::append(
             &mut tx,
             Entry {
@@ -1405,7 +1401,7 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
         )
         .await?;
     }
-    if assigned && account == context.account {
+    if removed && account == context.account {
         // Self-revocation removed the actor's grant; the retained RBAC fence
         // keeps roles fixed, so only time-bound session state can change.
         s.auth.session_in(&mut tx, context).await?;
@@ -1414,7 +1410,7 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
             s.auth.check_in(&mut tx, context, permission).await?;
         }
     }
-    if assigned {
+    if removed {
         Change::Revoke { account, role }
             .revoke_browser_credentials(&mut tx, context)
             .await?;

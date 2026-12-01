@@ -229,17 +229,12 @@ impl<A: AccountStateReader> Authorizer<A> {
                 {
                     return Err(Error::Denied);
                 }
-                let affected = if grant {
-                    u64::from(self::grant(&mut tx, account, role).await?)
+                let changed = if grant {
+                    self::grant(&mut tx, account, role).await?
                 } else {
-                    sqlx::query("DELETE FROM account_roles WHERE account_id = $1 AND role_id = $2")
-                        .bind(account)
-                        .bind(role)
-                        .execute(&mut *tx)
-                        .await?
-                        .rows_affected()
+                    revoke_membership(&mut tx, account, role).await?
                 };
-                if affected == 0 {
+                if !changed {
                     self.check_in(&mut tx, context, Permission::ManageRoles)
                         .await?;
                     if panel {
@@ -334,6 +329,32 @@ pub(super) async fn grant(
     .await?
     .rows_affected()
         == 1)
+}
+
+/// The caller holds the account and RBAC mutation locks through commit.
+/// Pending invitations use the target account's current email, as redemption does.
+pub(crate) async fn revoke_membership(
+    connection: &mut sqlx::PgConnection,
+    account: Uuid,
+    role: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH removed AS (
+             DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2
+             RETURNING account_id, role_id
+         ), revoked AS (
+             UPDATE staff_invitations i SET revoked_at=clock_timestamp()
+             FROM removed r JOIN accounts a ON a.id=r.account_id
+             WHERE i.role_id=r.role_id AND i.email=lower(a.email)
+               AND i.accepted_at IS NULL AND i.revoked_at IS NULL
+               AND i.expires_at>clock_timestamp()
+         )
+         SELECT EXISTS (SELECT FROM removed)",
+    )
+    .bind(account)
+    .bind(role)
+    .fetch_one(connection)
+    .await
 }
 
 pub(super) fn validate_key(key: &str) -> Result<(), Error> {

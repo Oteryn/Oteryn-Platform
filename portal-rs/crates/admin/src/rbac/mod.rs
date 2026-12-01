@@ -12,6 +12,7 @@ mod storage;
 
 pub use catalog::{BuiltInRole, Permission};
 pub use storage::Change;
+pub(crate) use storage::revoke_membership;
 
 use sqlx::{PgConnection, PgPool};
 use std::future::Future;

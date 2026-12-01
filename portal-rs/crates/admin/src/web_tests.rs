@@ -173,6 +173,353 @@ async fn legacy_invitation_redemption_requires_panel_and_csrf() {
     }
     db.close().await;
 }
+
+#[tokio::test]
+async fn panel_role_revocation_invalidates_earlier_staff_invitations() {
+    use crate::rbac::{MutationAuthorization, staff};
+    use axum::{Extension, extract::ConnectInfo};
+    use oteryn_identity::{export, verify::token_hash};
+    use oteryn_web::{ratelimit::RateLimiter, session::COOKIE_NAME};
+    use std::net::SocketAddr;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = crate::rbac::tests::Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let pool = &db.pool;
+    let email = "recipient@example.test";
+    let manager: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+         VALUES ('manager@example.test','fixture','en','active',now()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let recipient: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+         VALUES ($1,'fixture','pl','active',now()) RETURNING id",
+    )
+    .bind(email)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(manager)
+        .execute(pool)
+        .await
+        .unwrap();
+    let support: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='support'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let moderator: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='moderator'")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+
+    let secret = "12".repeat(32);
+    let key = crate::rbac::tests::invitation_key(&secret);
+    let identity = PortalIdentity::configured_from(pool.clone(), &|setting| {
+        (setting == "OTERYN_MFA_KEY").then(|| secret.clone())
+    });
+    let authorizer = Arc::new(Authorizer::new(pool.clone(), identity.clone()));
+    let auth = MutationAuthorization::new(authorizer.clone());
+    let mut actor = CheckContext::new(manager);
+    actor.mfa_verified = true;
+    actor.session_proof = Some(crate::test_staff::proof(pool, manager).await.unwrap());
+    let issue = |email, role| {
+        staff::create(
+            pool,
+            &auth,
+            actor,
+            &key,
+            staff::NewInvitation {
+                email,
+                role,
+                days: 7,
+                locale: "en",
+            },
+        )
+    };
+    let old = issue(email, support).await.unwrap();
+    let other_role = issue(email, moderator).await.unwrap();
+    let other_email = issue("other@example.test", support).await.unwrap();
+    sqlx::query("UPDATE staff_invitations SET created_at=created_at-interval '2 days', expires_at=expires_at-interval '2 days' WHERE id=$1")
+        .bind(old).execute(pool).await.unwrap();
+
+    let origin = "https://portal.example.test";
+    let schema: String = sqlx::query_scalar("SELECT current_schema()::text")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let worker_options = pool
+        .connect_options()
+        .as_ref()
+        .clone()
+        .options([("search_path", schema)]);
+    let worker_pool = PgPoolOptions::new()
+        .connect_with(worker_options.clone())
+        .await
+        .unwrap();
+    let worker_key = crate::rbac::tests::invitation_key(&secret);
+    let mail = staff::mail(&worker_pool, &worker_key, old, origin)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_token = mail.body.rsplit_once("?token=").unwrap().1;
+    worker_pool.close().await;
+    let staff_app = |enabled| {
+        router(
+            pool.clone(),
+            PanelConfig {
+                admin_panel: enabled,
+                host: "staff.test".into(),
+            },
+            identity.clone(),
+            identity.clone(),
+        )
+    };
+    let csrf = "b".repeat(64);
+    let manager_bearer = "a".repeat(64);
+    let recipient_bearer = "c".repeat(64);
+    invitation_browser_fixture(pool, manager, &manager_bearer, &csrf).await;
+    let roles = |enabled, action, with_csrf| {
+        staff_app(enabled).oneshot(
+            Request::post("/admin/roles")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header(header::COOKIE, format!("{COOKIE_NAME}={manager_bearer}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(
+                    "x-csrf-token",
+                    if with_csrf { csrf.as_str() } else { "bad" },
+                )
+                .body(Body::from(format!(
+                    "action={action}&account={recipient}&role={support}"
+                )))
+                .unwrap(),
+        )
+    };
+    let pending_html = |lang| {
+        staff_app(true).oneshot(
+            Request::get(invitations::PATH)
+                .header("host", "staff.test")
+                .header(header::ACCEPT_LANGUAGE, lang)
+                .header(header::COOKIE, format!("{COOKIE_NAME}={manager_bearer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let redemption = |lang, method, token: &str| {
+        invitations::acceptance_router(pool.clone(), true)
+            .layer(Extension(RateLimiter::new(pool.clone())))
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(format!("/{lang}/staff-invitation?token={token}"))
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 9000))))
+                    .header(header::COOKIE, format!("{COOKIE_NAME}={recipient_bearer}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(format!("token={token}")))
+                    .unwrap(),
+            )
+    };
+
+    assert_eq!(
+        roles(true, "grant", true).await.unwrap().status(),
+        StatusCode::SEE_OTHER
+    );
+    invitation_browser_fixture(pool, recipient, &recipient_bearer, &csrf).await;
+    for path in ["/admin/roles", invitations::PATH] {
+        let disabled = request(staff_app(false), path, "staff.test").await;
+        assert_eq!(disabled.status(), StatusCode::NOT_FOUND);
+        let body = to_bytes(disabled.into_body(), 1024).await.unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains(invitations::PATH));
+    }
+    assert_eq!(
+        roles(false, "revoke", true).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        roles(true, "revoke", false).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        redemption("pl", "GET", old_token).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let before = pending_html("pl").await.unwrap();
+    assert_eq!(before.status(), StatusCode::OK);
+    let body = to_bytes(before.into_body(), 16384).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains(&format!("/{old}/revoke")));
+
+    assert_eq!(
+        roles(true, "revoke", true).await.unwrap().status(),
+        StatusCode::SEE_OTHER
+    );
+    let (assigned, revoked, accepted, sessions): (bool, bool, bool, i64) = sqlx::query_as(
+        "SELECT EXISTS (SELECT FROM account_roles WHERE account_id=$1 AND role_id=$2),
+                revoked_at IS NOT NULL, accepted_at IS NOT NULL,
+                (SELECT count(*) FROM web_sessions WHERE account_id=$1)
+         FROM staff_invitations WHERE id=$3",
+    )
+    .bind(recipient)
+    .bind(support)
+    .bind(old)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (assigned, revoked, accepted, sessions),
+        (false, true, false, 0)
+    );
+
+    // Each request builds a new router. The worker reconstructs its key from
+    // configuration and resolves delivery from the persisted invitation state.
+    invitation_browser_fixture(pool, recipient, &recipient_bearer, &csrf).await;
+    let worker_pool = PgPoolOptions::new()
+        .connect_with(worker_options)
+        .await
+        .unwrap();
+    let worker_key = crate::rbac::tests::invitation_key(&secret);
+    for lang in ["pl", "en"] {
+        let list = pending_html(lang).await.unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let body = to_bytes(list.into_body(), 16384).await.unwrap();
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(!html.contains(&format!("/{old}/revoke")));
+        for id in [other_role, other_email] {
+            assert!(html.contains(&format!("/{id}/revoke")));
+        }
+        for method in ["GET", "POST"] {
+            let result = redemption(lang, method, old_token).await.unwrap();
+            assert_eq!(result.status(), StatusCode::NOT_FOUND);
+            let body = to_bytes(result.into_body(), 16384).await.unwrap();
+            let html = String::from_utf8_lossy(&body);
+            assert!(html.contains(&text(lang, "invite-unavailable")));
+            assert!(!html.contains("<form"));
+        }
+        assert!(
+            staff::mail(&worker_pool, &worker_key, old, origin)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let (memberships, revocations, old_acceptances): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM account_roles WHERE account_id=$1 AND role_id=$2),
+                count(*) FILTER (WHERE action='rbac.role.revoked' AND target=$1::uuid::text),
+                count(*) FILTER (WHERE action='rbac.invitation.accepted' AND target=$3)
+         FROM audit_log",
+    )
+    .bind(recipient)
+    .bind(support)
+    .bind(old.to_string())
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!((memberships, revocations, old_acceptances), (0, 1, 0));
+
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '5 minutes' WHERE id_hash=$1")
+        .bind(token_hash(&manager_bearer))
+        .execute(pool)
+        .await
+        .unwrap();
+    let body = export::stream_download(
+        pool,
+        &export::ExportConfig { enabled: true },
+        &manager_bearer,
+    )
+    .await
+    .unwrap();
+    let document: serde_json::Value =
+        serde_json::from_slice(&to_bytes(body, 256 * 1024).await.unwrap()).unwrap();
+    let exported = document["staff_invitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == old.to_string())
+        .unwrap();
+    assert!(exported["revoked_at"].is_string());
+    assert!(exported["accepted_at"].is_null());
+
+    let fresh = issue(email, support).await.unwrap();
+    assert_eq!(
+        roles(true, "revoke", true).await.unwrap().status(),
+        StatusCode::SEE_OTHER
+    );
+    let mail = staff::mail(&worker_pool, &worker_key, fresh, origin)
+        .await
+        .unwrap()
+        .unwrap();
+    let fresh_token = mail.body.rsplit_once("?token=").unwrap().1;
+    assert_eq!(
+        redemption("en", "POST", fresh_token)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let granted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM account_roles WHERE account_id=$1 AND role_id=$2)",
+    )
+    .bind(recipient)
+    .bind(support)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(granted);
+
+    let pending = issue(email, support).await.unwrap();
+    authorizer
+        .change(
+            actor,
+            Uuid::now_v7(),
+            Change::Revoke {
+                account: recipient,
+                role: support,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        staff::mail(&worker_pool, &worker_key, pending, origin)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let accepted: bool = sqlx::query_scalar(
+        "SELECT accepted_at IS NOT NULL AND revoked_at IS NULL FROM staff_invitations WHERE id=$1",
+    )
+    .bind(fresh)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(accepted);
+    worker_pool.close().await;
+    db.close().await;
+}
+
+async fn invitation_browser_fixture(pool: &PgPool, account: Uuid, bearer: &str, csrf: &str) {
+    use oteryn_identity::verify::token_hash;
+    use oteryn_web::session::COOKIE_NAME;
+
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
+         VALUES ($1,now()+interval '1 hour',now()+interval '1 hour','invite-fixture',$2)",
+    )
+    .bind(token_hash(bearer))
+    .bind(csrf)
+    .execute(pool)
+    .await
+    .unwrap();
+    crate::test_staff::browser(pool, account, &format!("{COOKIE_NAME}={bearer}"))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn native_login_status_requires_staff_sign_in() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();

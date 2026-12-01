@@ -40,6 +40,10 @@ fn verified(account: Uuid) -> CheckContext {
     }
 }
 
+pub(crate) fn invitation_key(secret: &str) -> staff::InvitationKey {
+    staff::InvitationKey::from_secret(secret).unwrap()
+}
+
 #[test]
 fn permission_catalog_is_stable_unique_and_covered() {
     assert_eq!(Permission::ALL.len(), 117);
