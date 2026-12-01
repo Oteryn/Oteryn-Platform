@@ -187,5 +187,6 @@ sanction-inactive = Inactive
 query-failed = Query failed
 query-rejected = Query rejected
 query-expired = Query expired
+query-superseded = Query delivery was superseded
 query-cancelled = Query cancelled
 retry-query = Retry query

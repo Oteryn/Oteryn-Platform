@@ -25,6 +25,8 @@ pub struct Input {
     pub q: Option<String>,
     pub character: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub world: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub remediation: Option<Selection>,
 }
 impl Input {
@@ -49,6 +51,14 @@ impl Input {
                 || !id
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        {
+            return Err(Error::BadInput);
+        }
+        if let Some(world) = &self.world
+            && (self.character.is_none()
+                || world.trim().is_empty()
+                || world.len() > 256
+                || world.chars().any(char::is_control))
         {
             return Err(Error::BadInput);
         }
@@ -154,6 +164,7 @@ pub(crate) async fn record_read(
 pub(crate) struct Retry {
     pub request: Uuid,
     pub character: String,
+    pub world: String,
     pub operation: &'static str,
     pub label: String,
     pub message: String,
@@ -168,11 +179,12 @@ async fn read_snapshot<B: Backend>(
     section: &str,
 ) -> Result<Option<Snapshot>, Error> {
     match state.backend.players(actor, input, operation).await {
-        Err(Error::Terminal(request, status)) => {
+        Err(Error::Retryable(request, status, world)) => {
             let character = input.character.clone().ok_or(Error::Unavailable)?;
             page.retries.push(Retry {
                 request,
                 character,
+                world,
                 operation,
                 label: tr(page.lang, section),
                 message: tr(
@@ -182,6 +194,7 @@ async fn read_snapshot<B: Backend>(
                         super::QueryStatus::Rejected => "query-rejected",
                         super::QueryStatus::Expired => "query-expired",
                         super::QueryStatus::Cancelled => "query-cancelled",
+                        super::QueryStatus::Superseded => "query-superseded",
                         _ => return Err(Error::Unavailable),
                     },
                 ),
@@ -455,6 +468,7 @@ pub(super) async fn search<B: Backend>(
                 .to_owned(),
         ),
         character: None,
+        world: None,
         remediation: None,
     };
     let query = serde_urlencoded::to_string(&input).map_err(|_| Error::BadInput)?;
@@ -473,6 +487,7 @@ pub(super) async fn search<B: Backend>(
 #[serde(deny_unknown_fields)]
 pub(super) struct RetryForm {
     character: String,
+    world: Option<String>,
     operation: String,
     request: Uuid,
     lang: Option<String>,
@@ -496,6 +511,7 @@ pub(super) async fn retry<B: Backend>(
         q: None,
         lang: form.lang,
         character: Some(form.character),
+        world: form.world,
     };
     input.validate()?;
     state.check(actor, "game.player.read").await?;

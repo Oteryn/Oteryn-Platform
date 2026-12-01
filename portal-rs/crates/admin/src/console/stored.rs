@@ -283,8 +283,8 @@ impl StoredChannel {
             .bind(Sha256::digest(grant.as_bytes()).to_vec()).bind(actor.account).bind(&session_hash).fetch_optional(&mut *tx).await?;
         let (mfa_at, ip) = evidence.ok_or(Error::Denied)?;
         if let QueryAdmission::Retry(retry) = admission {
-            let latest: Option<(Uuid, control::Status, OffsetDateTime)> = sqlx::query_as(
-                "SELECT r.request_id,r.status,r.expires_at FROM admin_control_requests r
+            let latest: Option<control::Request> = sqlx::query_as(
+                "SELECT r.* FROM admin_control_requests r
                  JOIN audit_log a ON a.request_id=r.request_id AND a.actor=r.actor
                      AND a.action='console.query.admitted'
                  WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4
@@ -297,9 +297,13 @@ impl StoredChannel {
             .bind(&params)
             .fetch_optional(&mut *tx)
             .await?;
-            if latest.is_none_or(|(id, status, expires)| {
-                id != retry || terminal_dossier_status(status, expires).is_none()
-            }) {
+            let latest = latest
+                .filter(|request| request.request_id == retry)
+                .ok_or(Error::RetryConflict)?;
+            if Self::dossier_retry_status(&mut *tx, agent, &latest)
+                .await?
+                .is_none()
+            {
                 return Err(Error::RetryConflict);
             }
         }
@@ -597,6 +601,41 @@ impl StoredChannel {
         }
         Ok(Some(result))
     }
+    // The caller selected the owner for this target. Admission holds the
+    // ownership fence and the request row lock while checking the delivery.
+    async fn dossier_retry_status<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        agent: &control::Agent,
+        request: &control::Request,
+    ) -> Result<Option<QueryStatus>, Error> {
+        use control::Status;
+        Ok(match request.status {
+            Status::Rejected => Some(QueryStatus::Rejected),
+            Status::Failed => Some(QueryStatus::Failed),
+            Status::Cancelled => Some(QueryStatus::Cancelled),
+            Status::Expired => Some(QueryStatus::Expired),
+            Status::Queued | Status::Delivered
+                if request.expires_at <= OffsetDateTime::now_utc() =>
+            {
+                Some(QueryStatus::Expired)
+            }
+            Status::Accepted | Status::InProgress => {
+                let current = request.agent_id.as_deref() == Some(&agent.agent_id)
+                    && sqlx::query_scalar(
+                        "SELECT count(*) = 1 AND count(*) FILTER (WHERE after->>'owner_epoch'=$2::bigint::text) = 1
+                         FROM audit_log WHERE request_id=$1 AND action='admin.control.transition'
+                             AND after->>'status'='delivered' AND after ? 'owner_epoch'",
+                    )
+                    .bind(request.request_id)
+                    .bind(agent.owner_epoch)
+                    .fetch_one(executor)
+                    .await?;
+                (!current).then_some(QueryStatus::Superseded)
+            }
+            _ => None,
+        })
+    }
+
     pub(super) async fn snapshot(
         &self,
         actor: CheckContext,
@@ -610,8 +649,13 @@ impl StoredChannel {
         let target = if control::catalog::GLOBAL_READS.contains(&operation) {
             control::Target::default()
         } else {
+            let world = match admission.world {
+                Some(world) if agent.served_worlds.iter().any(|id| id == world) => world.to_owned(),
+                Some(_) => return Err(Error::Read(GameReadError::InvalidTarget)),
+                None => Self::single_world(&agent)?,
+            };
             control::Target {
-                world_id: Some(Self::single_world(&agent)?),
+                world_id: Some(world),
                 character_id: character.map(str::to_owned),
                 ..Default::default()
             }
@@ -619,15 +663,18 @@ impl StoredChannel {
         let request = self
             .authorized_request(actor.account, &agent, operation, &target, &params, None)
             .await?;
-        if let Some(retry) = admission.retry
-            && !request.as_ref().is_some_and(|request| {
-                request.request_id == retry
-                    && terminal_dossier_status(request.status, request.expires_at).is_some()
-            })
-        {
-            return Err(Error::RetryConflict);
-        }
-        if admission.retry.is_none() {
+        if let Some(retry) = admission.retry {
+            let previous = request
+                .as_ref()
+                .filter(|request| request.request_id == retry)
+                .ok_or(Error::RetryConflict)?;
+            if Self::dossier_retry_status(&self.pool, &agent, previous)
+                .await?
+                .is_none()
+            {
+                return Err(Error::RetryConflict);
+            }
+        } else {
             let result = self.verified_result(&agent, request.as_ref()).await?;
             if let Some(request) = &request {
                 if let Some(result) = result
@@ -641,9 +688,10 @@ impl StoredChannel {
                 }
                 if character.is_some() {
                     if let Some(status) =
-                        terminal_dossier_status(request.status, request.expires_at)
+                        Self::dossier_retry_status(&self.pool, &agent, request).await?
                     {
-                        return Err(Error::Terminal(request.request_id, status));
+                        let world = target.world_id.clone().ok_or(Error::Unavailable)?;
+                        return Err(Error::Retryable(request.request_id, status, world));
                     }
                     if matches!(
                         request.status,
@@ -675,23 +723,6 @@ impl StoredChannel {
         Ok(None)
     }
 }
-fn terminal_dossier_status(
-    status: control::Status,
-    expires: OffsetDateTime,
-) -> Option<QueryStatus> {
-    use control::Status;
-    match status {
-        Status::Rejected => Some(QueryStatus::Rejected),
-        Status::Failed => Some(QueryStatus::Failed),
-        Status::Cancelled => Some(QueryStatus::Cancelled),
-        Status::Expired => Some(QueryStatus::Expired),
-        Status::Queued | Status::Delivered if expires <= OffsetDateTime::now_utc() => {
-            Some(QueryStatus::Expired)
-        }
-        _ => None,
-    }
-}
-
 fn bounded_json(value: &Value, depth: usize) -> bool {
     if depth > 12 {
         return false;
@@ -822,4 +853,5 @@ mod tests;
 pub(super) struct SnapshotAdmission<'a> {
     pub session: Option<&'a BrowserSession>,
     pub retry: Option<Uuid>,
+    pub world: Option<&'a str>,
 }

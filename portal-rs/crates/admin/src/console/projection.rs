@@ -227,21 +227,20 @@ pub(super) async fn verify_sanction_account(
     value: &Value,
 ) -> Result<(), Error> {
     use oteryn_characters::lcfa::CharacterId;
-    let unavailable = Error::SanctionsUnavailable;
-    let Some(account) = sanction_account(value).map_err(|_| unavailable)? else {
+    let Some(account) = sanction_account(value).map_err(|_| Error::SanctionsUnavailable)? else {
         return Ok(());
     };
-    let character = CharacterId::parse(character).map_err(|_| unavailable)?;
+    let character = CharacterId::parse(character).map_err(|_| Error::SanctionsUnavailable)?;
     let completed =
         time::OffsetDateTime::parse(completed_at, &time::format_description::well_known::Rfc3339)
-            .map_err(|_| unavailable)?;
+            .map_err(|_| Error::SanctionsUnavailable)?;
     let completed_at = completed.unix_timestamp() + i64::from(completed.nanosecond() != 0);
     let owner = projection
         .staff_character_owner(character, completed_at)
         .await
-        .map_err(|_| unavailable)?;
+        .map_err(|_| Error::SanctionsUnavailable)?;
     if owner != Some(account) {
-        return Err(unavailable);
+        return Err(Error::SanctionsUnavailable);
     }
     Ok(())
 }

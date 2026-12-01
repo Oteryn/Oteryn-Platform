@@ -17,12 +17,12 @@ use std::{future::Future, sync::Arc};
 pub struct Flags {
     pub console: bool,
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Error {
     Denied,
     BadInput,
     Conflict,
-    Terminal(uuid::Uuid, super::QueryStatus),
+    Retryable(uuid::Uuid, super::QueryStatus, String),
     SanctionsUnavailable,
     Unavailable,
     Read(super::GameReadError, &'static str),
@@ -32,7 +32,9 @@ impl Error {
         match error {
             super::Error::Read(error) => Self::Read(error, lang),
             super::Error::RetryConflict => Self::Conflict,
-            super::Error::Terminal(request, status) => Self::Terminal(request, status),
+            super::Error::Retryable(request, status, world) => {
+                Self::Retryable(request, status, world)
+            }
             _ => Self::Unavailable,
         }
     }
@@ -43,7 +45,7 @@ impl IntoResponse for Error {
             Self::Denied => StatusCode::FORBIDDEN,
             Self::BadInput => StatusCode::BAD_REQUEST,
             Self::Conflict => StatusCode::CONFLICT,
-            Self::Unavailable | Self::SanctionsUnavailable | Self::Terminal(..) => {
+            Self::Unavailable | Self::SanctionsUnavailable | Self::Retryable(..) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Self::Read(error, lang) => {
@@ -265,6 +267,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> StoredMetadata<A> {
                 super::stored::SnapshotAdmission {
                     session: self.session.as_ref(),
                     retry,
+                    world: input.world.as_deref(),
                 },
                 operation,
                 permission,
@@ -382,6 +385,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 super::stored::SnapshotAdmission {
                     session: self.session.as_ref(),
                     retry: None,
+                    world: None,
                 },
                 "admin.ledger.query",
                 "game.audit.read",
@@ -448,6 +452,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 super::stored::SnapshotAdmission {
                     session: self.session.as_ref(),
                     retry: None,
+                    world: None,
                 },
                 "admin.policy.get",
                 "game.ops.read",

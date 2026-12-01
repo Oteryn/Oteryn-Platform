@@ -118,8 +118,8 @@ pub enum Error {
     Invalid,
     #[error("query cannot be retried in its current state")]
     RetryConflict,
-    #[error("query reached a terminal state")]
-    Terminal(Uuid, QueryStatus),
+    #[error("query requires a retry")]
+    Retryable(Uuid, QueryStatus, String),
     #[error("Game read refused")]
     Read(GameReadError),
     #[error("channel unavailable")]
@@ -332,6 +332,7 @@ pub enum QueryStatus {
     ReadError(GameReadError),
     Expired,
     Cancelled,
+    Superseded,
 }
 impl QueryStatus {
     fn key(self) -> &'static str {
@@ -344,6 +345,7 @@ impl QueryStatus {
             Self::ReadError(error) => error.key(),
             Self::Expired => "expired",
             Self::Cancelled => "cancelled",
+            Self::Superseded => "superseded",
         }
     }
 }
