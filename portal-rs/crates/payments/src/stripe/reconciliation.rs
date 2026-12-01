@@ -81,9 +81,7 @@ impl Reconciliation {
     pub const JOB: &str = "stripe.payment-reconciliation";
 
     pub fn configured(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        if lookup("OTERYN_PAYMENTS_ENABLED").as_deref() != Some("true")
-            || CoinSettings::from_lookup(&lookup).enabled
-        {
+        if CoinSettings::from_lookup(&lookup).enabled {
             return None;
         }
         let (_, provider) = StripeProvider::configured(pool, lookup)?;

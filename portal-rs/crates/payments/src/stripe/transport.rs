@@ -14,6 +14,9 @@ use hyper_util::{
 use crate::Error;
 
 pub(super) const DEADLINE: Duration = Duration::from_secs(8);
+// Merchant verification and the provider request have independent deadlines.
+// Allow another eight seconds for pool acquisition and the bounded database bind.
+pub(super) const BINDING_DEADLINE: Duration = Duration::from_secs(3 * DEADLINE.as_secs());
 pub(super) type Reply<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, Error>> + Send + 'a>>;
 
 pub(super) trait Transport: Send + Sync {

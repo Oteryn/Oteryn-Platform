@@ -178,7 +178,7 @@ impl From<sqlx::Error> for CoinError {
     }
 }
 
-/// Payer-wide allowance for retained quotes and issuance in a rolling hour.
+/// Allowance for retained quotes and issuance per payer and provider scope in a rolling hour.
 /// Consumed quotes count while recent or attached to an unpaid order.
 pub const MAX_OUTSTANDING_QUOTES: i64 = 100;
 /// Maximum expired, unconsumed quotes pruned by one catalogue request.
@@ -352,7 +352,9 @@ impl AccountReader for HostAccounts {
 
 macro_rules! order_columns {
     () => {
-        "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,code,sandbox_expired_at IS NOT NULL AS sandbox_expired,environment"
+        "id,payer_account_id,payment_intent_id,request_id,revision,package_id,quote_id,character_id,coins,minor_units,currency,exponent,state,checkout_url,receipt_id,review_required,code,sandbox_expired_at IS NOT NULL AS sandbox_expired,environment,
+         (SELECT q.maturity_policy->>'stripe_merchant' FROM coin_purchase_quotes q
+          WHERE q.id=coin_purchase_orders.quote_id) AS stripe_merchant"
     };
 }
 
@@ -363,6 +365,7 @@ struct OrderRow {
     intent: Uuid,
     sandbox_expired: bool,
     environment: String,
+    stripe_merchant: Option<String>,
 }
 fn stripe_environment(environment: &str) -> bool {
     environment.starts_with("stripe:")
@@ -376,6 +379,7 @@ fn order_row(row: &PgRow) -> Result<OrderRow, CoinError> {
         payer: row.try_get("payer_account_id")?,
         intent: row.try_get("payment_intent_id")?,
         sandbox_expired: row.try_get("sandbox_expired")?,
+        stripe_merchant: row.try_get("stripe_merchant")?,
         order: CoinOrder {
             version: VERSION,
             order_id: row.try_get("id")?,
@@ -635,7 +639,7 @@ impl CoinPurchases {
         existing: OrderRow,
         request: &CoinOrderRequest,
     ) -> Result<CoinOrder, CoinError> {
-        let order = existing.order;
+        let order = self.visible_order(existing);
         if order.package_id == request.package_id
             && order.quote_id == request.quote_id
             && order.character_id == request.character_id
@@ -689,7 +693,7 @@ impl CoinPurchases {
             .ok_or(CoinError::Invalid)
     }
 
-    /// Issues independent quotes within a bounded payer-wide allowance, then
+    /// Issues independent quotes within a bounded payer and provider allowance, then
     /// reuses matching live quotes. Expired unused quotes are pruned in batches.
     pub async fn catalogue(
         &self,
@@ -744,8 +748,23 @@ impl CoinPurchases {
         }
         sqlx::query("DELETE FROM coin_purchase_quotes WHERE id IN (SELECT q.id FROM coin_purchase_quotes q WHERE q.payer_account_id=$1 AND q.consumed_at IS NULL AND q.expires_at<=clock_timestamp() AND q.created_at<=clock_timestamp()-interval '1 hour' AND NOT EXISTS (SELECT 1 FROM coin_purchase_orders o WHERE o.quote_id=q.id) ORDER BY q.created_at,q.id LIMIT $2 FOR UPDATE OF q)")
             .bind(payer).bind(QUOTE_PRUNE_BATCH).execute(&mut *tx).await?;
-        let mut outstanding: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM coin_purchase_quotes WHERE payer_account_id=$1 AND (consumed_at IS NULL OR created_at>clock_timestamp()-interval '1 hour' OR EXISTS (SELECT 1 FROM coin_purchase_orders o WHERE o.quote_id=coin_purchase_quotes.id AND o.state IN ('awaiting_payment','processing'))) LIMIT $2) q")
-            .bind(payer).bind(MAX_OUTSTANDING_QUOTES).fetch_one(&mut *tx).await?;
+        let mut outstanding: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (
+                SELECT 1 FROM coin_purchase_quotes q
+                WHERE q.payer_account_id=$1 AND q.environment=$2
+                  AND (q.maturity_policy->>'stripe_merchant') IS NOT DISTINCT FROM $3
+                  AND (q.consumed_at IS NULL OR q.created_at>clock_timestamp()-interval '1 hour'
+                       OR EXISTS (SELECT FROM coin_purchase_orders o
+                                  WHERE o.quote_id=q.id AND o.state IN ('awaiting_payment','processing')))
+                LIMIT $4
+             ) outstanding",
+        )
+        .bind(payer)
+        .bind(&self.settings.environment)
+        .bind(self.provider.merchant())
+        .bind(MAX_OUTSTANDING_QUOTES)
+        .fetch_one(&mut *tx)
+        .await?;
         // A refused catalogue retains cleanup but issues no partial catalogue.
         sqlx::query("SAVEPOINT quote_issuance")
             .execute(&mut *tx)
@@ -834,8 +853,23 @@ impl CoinPurchases {
         .fetch_all(connection)
         .await?;
         rows.iter()
-            .map(|row| order_row(row).map(|row| row.order))
+            .map(|row| order_row(row).map(|row| self.visible_order(row)))
             .collect()
+    }
+
+    fn can_checkout(&self, row: &OrderRow) -> bool {
+        if self.provider.sandbox() {
+            !stripe_environment(&row.environment)
+        } else {
+            stripe_environment(&row.environment) && row.environment == self.settings.environment
+        }
+    }
+
+    fn visible_order(&self, mut row: OrderRow) -> CoinOrder {
+        if !self.can_checkout(&row) || row.stripe_merchant.as_deref() != self.provider.merchant() {
+            row.order.checkout_url = None;
+        }
+        row.order
     }
 
     /// Reservations are not available; review comes from the payer's orders.
@@ -938,7 +972,7 @@ impl CoinPurchases {
         self.enabled()?;
         self.find(payer, request)
             .await?
-            .map(|row| row.order)
+            .map(|row| self.visible_order(row))
             .ok_or(CoinError::NotFound)
     }
 
@@ -1143,8 +1177,21 @@ impl CoinPurchases {
         if !live {
             return Err(CoinError::Conflict);
         }
-        let unpaid: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT 1 FROM coin_purchase_orders WHERE payer_account_id=$1 AND state IN ('awaiting_payment','processing') LIMIT $2) o")
-            .bind(payer).bind(MAX_OUTSTANDING_QUOTES).fetch_one(&mut *tx).await?;
+        let unpaid: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM (
+                SELECT 1 FROM coin_purchase_orders o JOIN coin_purchase_quotes q ON q.id=o.quote_id
+                WHERE o.payer_account_id=$1 AND o.environment=$2
+                  AND (q.maturity_policy->>'stripe_merchant') IS NOT DISTINCT FROM $3
+                  AND o.state IN ('awaiting_payment','processing')
+                LIMIT $4
+             ) unpaid",
+        )
+        .bind(payer)
+        .bind(&self.settings.environment)
+        .bind(self.provider.merchant())
+        .bind(MAX_OUTSTANDING_QUOTES)
+        .fetch_one(&mut *tx)
+        .await?;
         if unpaid >= MAX_OUTSTANDING_QUOTES {
             return Err(CoinError::Unavailable);
         }
@@ -1202,7 +1249,7 @@ impl CoinPurchases {
         order: Uuid,
     ) -> Result<CoinOrder, CoinError> {
         self.enabled()?;
-        Ok(self.find_order(payer, order).await?.order)
+        Ok(self.visible_order(self.find_order(payer, order).await?))
     }
 
     pub(crate) fn sandbox_enabled(&self) -> bool {
@@ -1214,9 +1261,7 @@ impl CoinPurchases {
         self.enabled()?;
         let mut row = self.find_order(payer, order).await?;
         if row.order.state == OrderState::AwaitingPayment {
-            if stripe_environment(&row.environment) == self.provider.sandbox()
-                || (!self.provider.sandbox() && row.environment != self.settings.environment)
-            {
+            if !self.can_checkout(&row) {
                 return Err(CoinError::Unavailable);
             }
             self.payable(payer, order, "checkout").await?;
@@ -1235,7 +1280,7 @@ impl CoinPurchases {
                 }
             }
         }
-        Ok(row.order)
+        Ok(self.visible_order(row))
     }
 
     /// Sandbox decision by the payer: signs a `TestProvider` event and applies it
@@ -1466,6 +1511,19 @@ impl CoinPurchases {
             if !same {
                 return Err(Error::InvalidInput);
             }
+        }
+        let current: String = intent.try_get("state")?;
+        if self.provider.merchant().is_some()
+            && event.state == EventState::Succeeded
+            && current == "succeeded"
+            && order.order.state == OrderState::Processing
+            && order.order.review_required
+            && order.order.receipt_id.is_none()
+            && self.resume_missing_capture(tx, &order, event).await?
+        {
+            return Ok(WebhookOutcome::Applied);
+        }
+        if inserted == 0 {
             return Ok(WebhookOutcome::Replay);
         }
         if (order.sandbox_expired && event.state != EventState::Pending)
@@ -1485,7 +1543,6 @@ impl CoinPurchases {
             .await?;
             return Ok(WebhookOutcome::Applied);
         }
-        let current: String = intent.try_get("state")?;
         // The order lock serializes every reversal of this order.
         let reversal: Option<(String, String)> =
             sqlx::query_as("SELECT kind,outcome FROM coin_purchase_reversals WHERE order_id=$1")
@@ -1526,6 +1583,52 @@ impl CoinPurchases {
             EventState::Pending => return Err(Error::IllegalTransition),
         }
         Ok(WebhookOutcome::Applied)
+    }
+
+    /// A qualified Checkout can record success before capture evidence arrives.
+    /// Recheck that specific hold under the same locks as the original settlement.
+    async fn resume_missing_capture(
+        &self,
+        tx: &mut Transaction<'static, Postgres>,
+        order: &OrderRow,
+        event: &CoinEvent,
+    ) -> Result<bool, Error> {
+        let ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM stripe_capture_evidence WHERE order_id=$1)
+                AND EXISTS (
+                    SELECT FROM audit_log WHERE request_id=$2 AND action='coin_purchase.payment_held'
+                      AND after->>'reason'='purchase_capture_or_policy_missing'
+                      AND after->>'order_id'=$1::text
+                )
+                AND NOT EXISTS (SELECT FROM coin_purchase_reversals WHERE order_id=$1)",
+        )
+        .bind(order.order.order_id)
+        .bind(order.intent)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !ready
+            || self
+                .try_credit(tx, order)
+                .await
+                .map_err(host_error)?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        let paid = Self::finish_order(tx, order, OrderState::Paid, false)
+            .await
+            .map_err(host_error)?;
+        audit(
+            tx,
+            None,
+            "coin_purchase.payment_reconciled",
+            &order.order.order_id.to_string(),
+            order.intent,
+            json!({"state": order.order.state}),
+            json!({"state": paid.state, "receipt_id": paid.receipt_id, "event_id": event.event_id}),
+        )
+        .await?;
+        Ok(true)
     }
 
     /// `paid` or `failed`. A payer no longer eligible (restricted, closed,

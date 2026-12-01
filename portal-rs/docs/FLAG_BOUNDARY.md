@@ -220,8 +220,9 @@ continuous recorded coverage and 12 months of inactivity.
 - Record the reviewed commit, the flag and its prerequisites, the evidence
   from the round, and the resolution of every finding before enabling it.
 
-Stripe is off unless `OTERYN_STRIPE_ENABLED=true` and both secret files, the
-HTTPS origin, and the PLN package catalogue are valid. An enabled native
+Stripe requires `OTERYN_STRIPE_ENABLED=true`, `OTERYN_PAYMENTS_ENABLED=true`,
+and `OTERYN_COIN_MATURITY_ENABLED=true`, along with a valid merchant account ID,
+both secret files, the HTTPS origin, and the PLN package catalogue. An enabled native
 sandbox keeps precedence in testing and preprod. The Stripe webhook uses
 `Stripe-Signature` on the same path as the sandbox webhook and has its own
 flag and file-based signing secret. See [Stripe setup](payments-stripe.md).

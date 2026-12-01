@@ -425,11 +425,30 @@ impl Service {
     }
 
     pub(super) async fn recover_event(&self, merchant: &str) -> Result<(), Error> {
+        // Reviewed evidence is still verified. Only revisit it when its local
+        // dependency exists. The apply transaction rechecks every binding.
         let event: Option<String> = sqlx::query_scalar(
             "WITH due AS (
                 SELECT e.event_id FROM stripe_verified_events e
                 WHERE environment=$1 AND merchant=$2 AND retry_at<=clock_timestamp()
-                  AND (outcome='pending' OR (
+                  AND (outcome='pending' OR (outcome='review' AND EXISTS (
+                       SELECT FROM stripe_checkout_requests r
+                       JOIN stripe_checkouts s USING(order_id)
+                       JOIN payment_intents i ON i.id=r.request_key AND i.provider='stripe'
+                         AND i.provider_reference=s.session_id
+                       WHERE r.environment=e.environment AND r.merchant=e.merchant AND r.status='bound'
+                         AND (
+                           (r.order_id=(e.effect->'action'->'Checkout'->>'order')::uuid AND (
+                              e.effect->'action'->'Checkout'->>'state'<>'succeeded'
+                              OR (s.payment_intent IS NULL AND e.effect->>'payment_intent' IS NOT NULL)
+                              OR EXISTS (SELECT FROM stripe_capture_evidence c WHERE c.order_id=r.order_id)
+                           ))
+                           OR (s.payment_intent=e.effect->>'payment_intent' AND (
+                              e.effect->'action' ? 'Capture'
+                              OR e.effect->'action'->'Dispute'->>'status'<>'lost'
+                           ))
+                         )
+                     )) OR (
                        outcome IN ('review','rejected','illegal_transition') AND EXISTS (
                          SELECT FROM stripe_capture_evidence c
                          WHERE c.environment=e.environment AND c.merchant=e.merchant
@@ -452,7 +471,7 @@ impl Service {
         if let Some(event) = event {
             let binding = self.recover_binding(merchant, &event);
             if let Ok(result) =
-                sqlx::__rt::timeout(std::time::Duration::from_secs(12), binding).await
+                sqlx::__rt::timeout(super::transport::BINDING_DEADLINE, binding).await
             {
                 result?;
             }
@@ -1017,6 +1036,7 @@ impl Service {
             return Ok(());
         };
         let mut tx = self.provider.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
         let binding: Option<Binding> = sqlx::query_as(
             "SELECT r.order_id,o.payer_account_id AS payer,o.payment_intent_id AS intent,
                     s.session_id AS session,s.payment_intent,r.minor_units,r.currency,

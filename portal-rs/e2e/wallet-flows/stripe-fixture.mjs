@@ -48,9 +48,9 @@ export const test = browserTest.extend({
         OTERYN_STRIPE_SECRET_KEY_FILE: apiKey,
         OTERYN_STRIPE_WEBHOOK_SECRET_FILE: webhookKey,
         OTERYN_BAZAAR_TIBIA_FUNDING: 'true',
-        // Keep refund dispatch and remote Stripe reconciliation out of this profile.
         OTERYN_REFUNDS_ENABLED: 'false',
-        OTERYN_PAYMENTS_ENABLED: 'false',
+        OTERYN_PAYMENTS_ENABLED: 'true',
+        OTERYN_COIN_MATURITY_ENABLED: 'true',
       };
       closeBrowser = await startOutboxBrowser({
         upstreamPort: port, caFile, env,

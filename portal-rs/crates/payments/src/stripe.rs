@@ -72,12 +72,19 @@ struct Session {
 
 impl StripeProvider {
     /// The caller gives the configured sandbox precedence. Stripe requires an
-    /// explicit flag, both secret files, an HTTPS origin and a PLN catalogue.
+    /// explicit opt-in, payment reconciliation, coin maturity and qualified credentials.
     pub fn configured(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Option<(CoinSettings, Self)> {
-        if lookup("OTERYN_STRIPE_ENABLED").as_deref() != Some("true") {
+        if [
+            "OTERYN_STRIPE_ENABLED",
+            "OTERYN_PAYMENTS_ENABLED",
+            "OTERYN_COIN_MATURITY_ENABLED",
+        ]
+        .into_iter()
+        .any(|flag| lookup(flag).as_deref() != Some("true"))
+        {
             return None;
         }
         let merchant = lookup("OTERYN_STRIPE_MERCHANT_ACCOUNT")

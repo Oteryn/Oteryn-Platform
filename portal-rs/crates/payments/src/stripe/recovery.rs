@@ -6,7 +6,7 @@ use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use super::{StripeProvider, webhook::Service};
+use super::{StripeProvider, transport::BINDING_DEADLINE, webhook::Service};
 use crate::{
     Amount, Error,
     coin::{CoinSettings, REVIEW_CODE},
@@ -324,7 +324,7 @@ impl Recovery {
         .await?;
         if let Some(order) = order {
             let recovery = provider.recover_checkout(merchant, order);
-            match sqlx::__rt::timeout(std::time::Duration::from_secs(12), recovery).await {
+            match sqlx::__rt::timeout(BINDING_DEADLINE, recovery).await {
                 Ok(Ok(_) | Err(Error::InvalidInput | Error::Unavailable)) | Err(_) => {}
                 Ok(Err(error)) => return Err(error),
             }
