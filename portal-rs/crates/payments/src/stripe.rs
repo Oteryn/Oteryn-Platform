@@ -639,8 +639,10 @@ impl StripeProvider {
                         Some(RefundOutcome::Superseded(reference))
                     }
                     (Some(outcome), _, _) => Some(outcome),
-                    (None, true, _) => return Err(Error::Unavailable),
-                    (None, false, Some(reference)) if full => {
+                    // A verified full return with no matching tag supersedes a
+                    // tagged booking, even when a won dispute permits refusal.
+                    (None, true, _) if !(full && tagged) => return Err(Error::Unavailable),
+                    (None, _, Some(reference)) if full => {
                         Some(RefundOutcome::Superseded(reference))
                     }
                     (None, false, Some(reference))

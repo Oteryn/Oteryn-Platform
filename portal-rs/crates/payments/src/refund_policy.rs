@@ -861,11 +861,11 @@ async fn settle_pre_credit_in(
             (reference, "superseded", "coin_purchase.refund_superseded")
         }
     };
-    if disposition == "superseded" && purchase.state == "refunded" {
-        // Verified readback can arrive after the reversal journal terminalizes
-        // the order. Validate the terminal pre-credit state under the same locks.
+    if disposition != "refused" && matches!(purchase.state.as_str(), "refunded" | "chargeback") {
+        // The journal owns reversal state, including any pending reinstatement.
+        // Record the booking's result under the same intent and order locks.
         let terminal_before_credit: bool = sqlx::query_scalar(
-            "SELECT o.receipt_id IS NULL AND i.state='refunded'
+            "SELECT o.receipt_id IS NULL AND i.state=o.state
              FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
              WHERE o.id=$1",
         )
@@ -1157,7 +1157,7 @@ pub(crate) async fn resolve_reversal_refund_in(
 impl outbox::Cleanup for Dispatch {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
-            self.recover_dead(false)
+            self.recover_booked_refund(false)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -1168,7 +1168,7 @@ impl outbox::Cleanup for Recovery {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
         Box::pin(async {
             self.dispatch
-                .recover_dead(self.allow_initial_post)
+                .recover_booked_refund(self.allow_initial_post)
                 .await
                 .map_err(|error| error.to_string())
         })
@@ -1220,18 +1220,20 @@ impl Dispatch {
         .await?)
     }
 
-    async fn recover_dead(&self, allow_initial_post: bool) -> Result<(), Error> {
+    async fn recover_booked_refund(&self, allow_initial_post: bool) -> Result<(), Error> {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
-        // Claim a bounded read-only recovery attempt. Never reset the POST
-        // budget or use a new provider key after an exhausted delivery.
-        let job: Option<(Uuid, String, String)> = sqlx::query_as(
+        // While delivery is disabled, also reserve paused jobs for readback.
+        // An expired owner loses its lease without spending a delivery attempt.
+        let job: Option<(Uuid, String, String, String, outbox::OffsetDateTime)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
-                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
+                 WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
+                   AND (j.state='dead' OR (NOT $4 AND (j.state='pending'
+                        OR (j.state='running' AND j.leased_until<=clock_timestamp()))))
                    AND j.payload->>'order'=j.idempotency_key
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
                    AND (EXISTS (SELECT FROM audit_log a WHERE a.target=o.id::text
@@ -1246,15 +1248,22 @@ impl Dispatch {
                                    WHERE p.order_id=o.id AND p.outcome IS NULL))
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
-             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
-             FROM due WHERE j.id=due.id RETURNING j.id,j.idempotency_key,j.payload::text",
+             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes',
+                 state=CASE WHEN j.state<>'running' THEN j.state
+                            WHEN j.attempts>=j.max_attempts THEN 'dead' ELSE 'pending' END,
+                 last_error=CASE WHEN j.state='running' THEN 'lease expired during refund delivery'
+                                 ELSE j.last_error END,
+                 leased_until=NULL,updated_at=now()
+             FROM due WHERE j.id=due.id
+             RETURNING j.id,j.idempotency_key,j.payload::text,j.state,j.run_after",
         )
         .bind(JOB_KIND)
         .bind(&self.environment)
         .bind(stripe.merchant())
+        .bind(allow_initial_post)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((job, order_key, payload)) = job else {
+        let Some((job, order_key, payload, state, retry_at)) = job else {
             return Ok(());
         };
         let refund = Refund::from_payload(&payload)?;
@@ -1292,7 +1301,14 @@ impl Dispatch {
                 Some(tagged) => tagged,
                 None => booking_uses_tag(&mut tx, &refund).await?,
             };
-            if allow_initial_post && refund.coins > 0 && attempt.is_none() && !dispute_open {
+            if allow_initial_post
+                && attempt.is_none()
+                && !dispute_open
+                && (refund.coins > 0
+                    || verified_pre_credit(&mut tx, refund.order, merchant).await?)
+            {
+                // Delivery rechecks eligibility after provider readback and uses
+                // the original key. A recorded POST can only be read back here.
                 tx.commit().await?;
                 self.deliver_refund(&refund, StripePosting::FirstAttempt)
                     .await?;
@@ -1314,8 +1330,16 @@ impl Dispatch {
         } else {
             tx.commit().await?;
         }
-        sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")
-            .bind(job).execute(&self.pool).await?;
+        // Fence acknowledgement against a newer reservation or delivery claim.
+        sqlx::query(
+            "UPDATE outbox SET state='done',last_error=NULL,updated_at=now()
+             WHERE id=$1 AND state=$2 AND run_after=$3",
+        )
+        .bind(job)
+        .bind(state)
+        .bind(retry_at)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }
