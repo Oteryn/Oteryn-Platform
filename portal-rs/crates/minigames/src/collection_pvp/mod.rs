@@ -386,11 +386,19 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
             "SELECT t.id,t.capacity,t.status,t.organizer,
                     EXISTS(SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=t.id AND e.account_id=$1) AS joined,
                     (SELECT count(*) FROM collection_pvp_entries e WHERE e.tournament_id=t.id) AS entrants,
-                    EXISTS(SELECT 1 FROM collection_pvp_entries e
-                           CROSS JOIN world_active_version a
-                           WHERE e.tournament_id=t.id AND a.singleton
-                             AND CASE WHEN pg_input_is_valid(e.deck->>'world','uuid')
-                                      THEN (e.deck->>'world')::uuid <> a.version_id END) AS catalogue_rotated
+                    EXISTS(
+                        SELECT 1 FROM (
+                            SELECT e.deck->>'world' AS world FROM collection_pvp_entries e
+                            WHERE t.status='registration' AND e.tournament_id=t.id
+                            UNION ALL
+                            SELECT pin.world FROM collection_pvp_battles b
+                            CROSS JOIN LATERAL (VALUES (b.left_deck->>'world'), (b.right_deck->>'world')) pin(world)
+                            WHERE t.status='active' AND b.tournament_id=t.id
+                        ) pinned
+                        CROSS JOIN world_active_version a
+                        WHERE a.singleton AND CASE WHEN pg_input_is_valid(pinned.world,'uuid')
+                            THEN pinned.world::uuid <> a.version_id END
+                    ) AS catalogue_rotated
              FROM collection_pvp_tournaments t
              WHERE (t.status='registration' OR t.organizer=$1 OR EXISTS(
                  SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=t.id AND e.account_id=$1
@@ -511,30 +519,38 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         let mut tx = crate::browser::begin(&self.pool).await?;
         Self::active(&mut tx, actor).await?;
         // Start, join and play serialize on this row before changing fixtures or entries.
-        let open: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM collection_pvp_tournaments
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM collection_pvp_tournaments
              WHERE id=$1 AND organizer=$2 AND status IN ('registration','active') FOR UPDATE",
         )
         .bind(tournament)
         .bind(actor)
         .fetch_optional(&mut *tx)
-        .await?;
-        if open.is_none() {
-            return Err(Error::Refused);
-        }
+        .await?
+        .ok_or(Error::Refused)?;
         // Retain the active pointer until commit, including across a concurrent rollback.
         let current: Option<Uuid> = sqlx::query_scalar(
             "SELECT version_id FROM world_active_version WHERE singleton FOR SHARE",
         )
         .fetch_one(&mut *tx)
         .await?;
+        // Started fixtures retain their deck snapshots even when account disposal removes entries.
         let rotated: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM collection_pvp_entries e WHERE e.tournament_id=$1
-             AND CASE WHEN pg_input_is_valid(e.deck->>'world','uuid')
-                      THEN (e.deck->>'world')::uuid <> $2 END)",
+            "SELECT EXISTS(
+                SELECT 1 FROM (
+                    SELECT e.deck->>'world' AS world FROM collection_pvp_entries e
+                    WHERE $3='registration' AND e.tournament_id=$1
+                    UNION ALL
+                    SELECT pin.world FROM collection_pvp_battles b
+                    CROSS JOIN LATERAL (VALUES (b.left_deck->>'world'), (b.right_deck->>'world')) pin(world)
+                    WHERE $3='active' AND b.tournament_id=$1
+                ) pinned
+                WHERE CASE WHEN pg_input_is_valid(pinned.world,'uuid') THEN pinned.world::uuid <> $2 END
+            )",
         )
         .bind(tournament)
         .bind(current.ok_or(Error::Refused)?)
+        .bind(status)
         .fetch_one(&mut *tx)
         .await?;
         if !rotated {
