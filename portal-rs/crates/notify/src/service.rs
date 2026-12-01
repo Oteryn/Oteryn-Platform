@@ -6,6 +6,7 @@ use lettre::{
 };
 use oteryn_db::outbox::{self, OffsetDateTime, PgPool, Postgres, Transaction, Uuid};
 use std::{
+    env::VarError,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -342,12 +343,20 @@ pub struct SmtpSender {
     from: String,
 }
 impl SmtpSender {
+    /// Uses the portal mail sender when the dedicated SMTP sender is unset.
     pub fn configured() -> Result<Self> {
+        Self::from_lookup(|key| std::env::var(key))
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> std::result::Result<String, VarError>) -> Result<Self> {
         Self::new(
-            &std::env::var("OTERYN_SMTP_HOST")?,
-            std::env::var("OTERYN_SMTP_USERNAME")?,
-            std::env::var("OTERYN_SMTP_PASSWORD")?,
-            std::env::var("OTERYN_SMTP_FROM")?,
+            &get("OTERYN_SMTP_HOST")?,
+            get("OTERYN_SMTP_USERNAME")?,
+            get("OTERYN_SMTP_PASSWORD")?,
+            match get("OTERYN_SMTP_FROM") {
+                Err(VarError::NotPresent) => get("OTERYN_MAIL_FROM"),
+                configured => configured,
+            }?,
         )
     }
 
@@ -734,6 +743,47 @@ fn smtp_message(from: &str, email: &Email) -> Result<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn configured_smtp_sender(
+        smtp_from: Option<&str>,
+        mail_from: Option<&str>,
+    ) -> Result<SmtpSender> {
+        SmtpSender::from_lookup(|key| {
+            match key {
+                "OTERYN_SMTP_HOST" => Some("smtp.example.invalid"),
+                "OTERYN_SMTP_USERNAME" | "OTERYN_SMTP_PASSWORD" => Some("fixture"),
+                "OTERYN_SMTP_FROM" => smtp_from,
+                "OTERYN_MAIL_FROM" => mail_from,
+                _ => None,
+            }
+            .map(str::to_owned)
+            .ok_or(VarError::NotPresent)
+        })
+    }
+
+    #[test]
+    fn smtp_sender_uses_portal_mail_sender_when_override_is_absent() -> Result<()> {
+        let mail_from = "portal@example.invalid";
+        let smtp_from = "notifications@example.invalid";
+        assert_eq!(
+            configured_smtp_sender(None, Some(mail_from))?.from,
+            mail_from
+        );
+        assert_eq!(
+            configured_smtp_sender(Some(smtp_from), Some(mail_from))?.from,
+            smtp_from
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn smtp_sender_refuses_missing_or_invalid_sender() {
+        assert!(configured_smtp_sender(None, None).is_err());
+        assert!(configured_smtp_sender(None, Some("invalid address")).is_err());
+        for invalid in ["", "invalid address"] {
+            assert!(configured_smtp_sender(Some(invalid), Some("portal@example.invalid")).is_err());
+        }
+    }
 
     #[test]
     fn newsletter_formats_both_parts() -> Result<()> {
