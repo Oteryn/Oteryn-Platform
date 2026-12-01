@@ -785,7 +785,7 @@ async fn detail(
             facts.push((t(lang, field), value.to_string()));
         }
     }
-    // Resolve only the current published revision; multiple bindings are ambiguous.
+    // Resolve only the current published revision.
     let markdown: Result<Vec<String>, _> = sqlx::query_scalar(
         "SELECT r.markdown FROM wiki_guides g
          JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
@@ -797,9 +797,10 @@ async fn detail(
     .fetch_all(&state.pool)
     .await;
     let editorial = match markdown.as_deref() {
-        Ok([]) => String::new(),
         Ok([source]) => domain::render(source),
-        _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
+        // Omit editorial prose when absent or ambiguous.
+        Ok(_) => String::new(),
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
     let delivery_link = state.delivery_link(lang, kind, &entity).await;
     // Recheck after editorial and delivery I/O so a world switch or visibility denial cannot mix versions.

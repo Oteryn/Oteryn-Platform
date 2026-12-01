@@ -684,8 +684,14 @@ async fn postgres_ambiguous_editorial_binding_denies() {
     let Some(db) = Database::open().await else {
         return;
     };
-    db.entity("items", "test", json!({"name":"Test item"}), true, true)
-        .await;
+    db.entity(
+        "items",
+        "test",
+        json!({"names":{"en":"Test item","pl":"Przedmiot testowy"},"weight":47}),
+        true,
+        true,
+    )
+    .await;
     let actor = Uuid::now_v7();
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(actor).execute(&db.pool).await.unwrap();
     let context = CheckContext {
@@ -709,7 +715,7 @@ async fn postgres_ambiguous_editorial_binding_denies() {
             title: "Ambiguous description".into(),
             slug: format!("description-{n}"),
             summary: "Summary".into(),
-            markdown: "Uncertain prose".into(),
+            markdown: format!("Uncertain prose {n} in {locale}"),
         });
         let id = repo
             .create(context, &translations, Some("items:test"), "")
@@ -724,28 +730,69 @@ async fn postgres_ambiguous_editorial_binding_denies() {
         repo.transition(context, ids[0], 2, domain::Action::Publish),
         repo.transition(second, ids[1], 2, domain::Action::Publish),
     );
-    let loser = match (left, right) {
-        (Ok(()), Err(domain::Error::Conflict)) => ids[1],
-        (Err(domain::Error::Conflict), Ok(())) => ids[0],
+    let winner = match (left, right) {
+        (Ok(()), Err(domain::Error::Conflict)) => 0,
+        (Err(domain::Error::Conflict), Ok(())) => 1,
         other => panic!("expected one publication and one conflict, got {other:?}"),
     };
+    let loser = ids[1 - winner];
     let (guide, _) = repo.get(context, loser).await.unwrap();
     assert_eq!((guide.status.as_str(), guide.version), ("in_review", 2));
     for lang in ["en", "pl"] {
         let (status, body) = db.get(&format!("/{lang}/wiki/items/test"), true).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(body.contains("Uncertain prose"));
+        assert!(body.contains(&format!("Uncertain prose {winner} in {lang}")));
     }
 
-    // A pre-existing ambiguous publication must still fail closed.
+    // Reproduce a second binding published before the conflict check existed.
     sqlx::query("UPDATE wiki_guides SET status='published',published_at=now() WHERE id=$1")
         .bind(loser)
         .execute(&db.pool)
         .await
         .unwrap();
-    let (status, body) = db.get("/en/wiki/items/test", true).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!body.contains("Uncertain prose"));
+    for (lang, title) in [("en", "Test item"), ("pl", "Przedmiot testowy")] {
+        let path = format!("/{lang}/wiki/items/test");
+        let (status, body) = db.get(&path, true).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(body.contains(&format!("<h1>{title}</h1>")));
+        assert!(body.contains(&format!("<dt>{}</dt><dd>47</dd>", t(lang, "weight"))));
+        assert!(body.contains(&db.version.to_string()));
+        assert!(body.contains(&t(lang, "no-editorial")));
+        assert!(!body.contains("Uncertain prose"));
+
+        for listing in ["", "/items", "/search?kind=items"] {
+            let (status, body) = db.get(&format!("/{lang}/wiki{listing}"), true).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains(&format!("href=\"{path}\"")));
+        }
+        let (status, body) = db.get(&path, false).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains(title));
+        for listing in ["", "/search?q=description"] {
+            let (status, body) = db.get(&format!("/{lang}/wiki{listing}"), false).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!body.contains(&format!("href=\"{path}\"")));
+            assert!(!body.contains(&format!("href=\"/{lang}/wiki/items\"")));
+            assert!(body.contains("description-0") && body.contains("description-1"));
+        }
+        assert_eq!(
+            db.get(&format!("/{lang}/wiki/items"), false).await.0,
+            StatusCode::NOT_FOUND
+        );
+        for n in 0..2 {
+            let (status, body) = db
+                .get(&format!("/{lang}/wiki/articles/description-{n}"), false)
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains(&format!("Uncertain prose {n} in {lang}")));
+        }
+    }
+    db.world().deny(world_kind("items"), "test").await.unwrap();
+    for lang in ["en", "pl"] {
+        let (status, body) = db.get(&format!("/{lang}/wiki/items/test"), true).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("Uncertain prose"));
+    }
     db.close().await;
 }
 
