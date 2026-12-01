@@ -1,6 +1,7 @@
 {% extends "account/register_base.html" %}
 {% block title %}{{ self.text("verify-title") }}{% endblock %}
 {% block content %}<h1>{{ self.text("verify-title") }}</h1><p role="status">{{ self.text(key) }}</p>
+{% if restart_native %}<p>{{ self.native_restart_hint() }}</p>{% endif %}
 {% if key != "verify-success" %}
 <a href="/{{ lang }}/verify-email/resend">{{ self.text("verify-resend") }}</a>
 {% if correction_enabled && !authenticated %}<a href="/{{ lang }}/verify-email/correct">{{ self.correction_title() }}</a>{% endif %}

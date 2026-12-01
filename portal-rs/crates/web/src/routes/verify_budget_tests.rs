@@ -607,3 +607,193 @@ async fn verification_carries_only_valid_anonymous_native_return()
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn deployed_verification_offers_safe_native_restart_for_legacy_signups()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_gameauth::oauth::{Client, Config};
+    use serde_json::json;
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let valid_target = "/oauth/authorize?response_type=code&client_id=desktop&redirect_uri=http%3A%2F%2F127.0.0.1%3A5791%2Fcallback&scope=game%3Aticket&state=signup-before-deploy&code_challenge=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&code_challenge_method=S256";
+    let fresh_target = valid_target.replace("before-deploy", "after-deploy");
+    let english_hint = "Return to the game client and start sign-in again.";
+    let polish_hint = "Wróć do klienta gry i rozpocznij logowanie ponownie.";
+    let cases = [
+        ("en", true, true, json!(valid_target), Some(english_hint)),
+        ("pl", true, true, json!(valid_target), Some(polish_hint)),
+        ("en", false, true, json!(valid_target), None),
+        ("pl", true, false, json!(valid_target), None),
+        ("en", true, true, json!("//other.example.test"), None),
+        ("pl", true, true, json!({"target": valid_target}), None),
+        ("en", true, true, serde_json::Value::Null, None),
+    ];
+
+    for (index, (locale, oauth_enabled, login_enabled, legacy, hint)) in
+        cases.into_iter().enumerate()
+    {
+        let account: AccountId = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused',$2) RETURNING id",
+        )
+        .bind(format!("pending-native-{index}@example.test"))
+        .bind(locale)
+        .fetch_one(&db.pool)
+        .await?;
+        let mut tx = db.pool.begin().await?;
+        verify::issue(&mut tx, account, locale).await?;
+        tx.commit().await?;
+        let token = latest_verification_token(&db, account).await?;
+
+        // The previous authorize adapter wrote an attempt and a browser-wide
+        // return. The pending account and its email token had no link to either.
+        let raw = format!("{:064x}", index + 1);
+        let old_hash = Sha256::digest(raw.as_bytes()).to_vec();
+        let csrf = "a".repeat(64);
+        let mut data = if legacy.is_null() {
+            json!({})
+        } else {
+            json!({
+                "native_oauth_return": legacy,
+                "native_login_attempts": [{"id": sqlx::types::Uuid::now_v7(), "target": legacy}],
+            })
+        };
+        if index == 0 {
+            data["oauth_return"] = json!("/oauth/authorize?state=unrelated");
+        }
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,data)
+             VALUES($1,'legacy signup',$2,now()+interval '1 hour',now()+interval '1 day',$3)",
+        )
+        .bind(&old_hash)
+        .bind(&csrf)
+        .bind(data)
+        .execute(&db.pool)
+        .await?;
+
+        let app = crate::router_with_oauth(
+            AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+            false,
+            Config {
+                enabled: oauth_enabled,
+                clients: vec![Client {
+                    client_id: "desktop".into(),
+                    redirect_uris: vec!["http://127.0.0.1/callback".into()],
+                }],
+            },
+            login_enabled,
+        )
+        .layer(Extension(ConnectInfo(std::net::SocketAddr::from((
+            [192, 0, 2, 90 + u8::try_from(index)?],
+            1234,
+        )))));
+        let path = format!("/{locale}/verify-email?token={token}");
+        let cookie = format!("{}={raw}", crate::session::COOKIE_NAME);
+        let confirmation = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(confirmation.status(), StatusCode::OK);
+        let confirm = |cookie: &str, csrf: &str| {
+            Request::post(&path)
+                .header("cookie", cookie)
+                .header("x-csrf-token", csrf)
+                .body(Body::empty())
+        };
+        let refused = app.clone().oneshot(confirm(&cookie, "wrong csrf")?).await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        assert!(verify::available(&db.pool, &token).await?);
+
+        let verified = app.clone().oneshot(confirm(&cookie, &csrf)?).await?;
+        assert_eq!(verified.status(), StatusCode::OK);
+        assert!(!verified.headers().contains_key("location"));
+        let new_cookie = verified.headers()["set-cookie"]
+            .to_str()?
+            .split(';')
+            .next()
+            .ok_or("missing replacement browser cookie")?
+            .to_owned();
+        let (_, new_raw) = new_cookie.split_once('=').ok_or("malformed cookie")?;
+        let html = axum::body::to_bytes(verified.into_body(), 100_000).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert_eq!(
+            html.contains(english_hint),
+            hint == Some(english_hint),
+            "unexpected English native restart guidance for case {index}"
+        );
+        assert_eq!(
+            html.contains(polish_hint),
+            hint == Some(polish_hint),
+            "unexpected Polish native restart guidance for case {index}"
+        );
+        assert!(!html.contains("/oauth/authorize"));
+        assert!(!html.contains("before-deploy"));
+
+        let activated: bool = sqlx::query_scalar(
+            "SELECT email_verified_at IS NOT NULL AND status='active' FROM accounts WHERE id=$1",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+        assert!(activated);
+        assert!(
+            !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM web_sessions WHERE id_hash=$1)"
+            )
+            .bind(&old_hash)
+            .fetch_one(&db.pool)
+            .await?
+        );
+        let new_csrf: String = sqlx::query_scalar(
+            "SELECT csrf_token FROM web_sessions WHERE id_hash=$1 AND account_id IS NULL
+             AND NOT (data ?| ARRAY['native_oauth_return', 'oauth_return', 'native_login_attempts'])",
+        )
+        .bind(Sha256::digest(new_raw.as_bytes()).to_vec())
+        .fetch_one(&db.pool)
+        .await?;
+        let replay = app
+            .clone()
+            .oneshot(confirm(&new_cookie, &new_csrf)?)
+            .await?;
+        assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!replay.headers().contains_key("set-cookie"));
+
+        if hint.is_some() || !oauth_enabled {
+            let restart = app
+                .oneshot(
+                    Request::get(&fresh_target)
+                        .header("cookie", &new_cookie)
+                        .header("accept-language", locale)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            if hint.is_some() {
+                assert_eq!(restart.status(), StatusCode::SEE_OTHER);
+                let selector = restart.headers()["location"]
+                    .to_str()?
+                    .strip_prefix(&format!("/{locale}/login?native_login="))
+                    .ok_or("fresh native authorization must offer the localized sign-in")?;
+                let attempt: (String, String) = sqlx::query_as(
+                    "SELECT data->'native_login_attempts'->0->>'id',
+                            data->'native_login_attempts'->0->>'target'
+                     FROM web_sessions WHERE id_hash=$1 AND account_id IS NULL",
+                )
+                .bind(Sha256::digest(new_raw.as_bytes()).to_vec())
+                .fetch_one(&db.pool)
+                .await?;
+                assert_eq!(attempt, (selector.to_owned(), fresh_target.clone()));
+            } else {
+                assert_eq!(restart.status(), StatusCode::NOT_FOUND);
+            }
+        }
+    }
+    db.close().await
+}

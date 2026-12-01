@@ -23,6 +23,10 @@ const FLASH: SessionKey<String> = SessionKey::new("identity.verification_flash")
 /// Pending referral code set by the community referral link (anonymous browsers).
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
+
+#[derive(Clone, Copy)]
+pub(crate) struct NativeRestartEnabled(pub(crate) bool);
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/verify-email", get(verification).post(verification))
@@ -61,6 +65,7 @@ struct VerifyPage {
     lang: &'static str,
     language: Language,
     key: &'static str,
+    restart_native: bool,
     csrf: String,
     authenticated: bool,
     correction_enabled: bool,
@@ -72,6 +77,12 @@ impl VerifyPage {
     fn correction_title(&self) -> &'static str {
         correction_title(self.language)
     }
+    fn native_restart_hint(&self) -> &'static str {
+        match self.language {
+            Language::En => "Return to the game client and start sign-in again.",
+            Language::Pl => "Wróć do klienta gry i rozpocznij logowanie ponownie.",
+        }
+    }
 }
 pub(crate) async fn message(
     language: Language,
@@ -79,10 +90,21 @@ pub(crate) async fn message(
     key: &'static str,
     status: StatusCode,
 ) -> Result<Response, StatusCode> {
+    verification_message(language, session, key, status, false).await
+}
+
+async fn verification_message(
+    language: Language,
+    session: &BrowserSession,
+    key: &'static str,
+    status: StatusCode,
+    restart_native: bool,
+) -> Result<Response, StatusCode> {
     let page = VerifyPage {
         lang: language.code(),
         language,
         key,
+        restart_native,
         authenticated: session.account_id().await.is_some(),
         correction_enabled: correction_enabled(),
         csrf: session
@@ -124,7 +146,10 @@ async fn verification(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     Extension(query): Extension<Token>,
-    peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    (native_restart, peer): (
+        Option<Extension<NativeRestartEnabled>>,
+        Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
+    ),
     (method, headers): (axum::http::Method, axum::http::HeaderMap),
 ) -> Result<Response, StatusCode> {
     let Some(Extension(axum::extract::ConnectInfo(peer))) = peer else {
@@ -182,14 +207,33 @@ async fn verification(
         let native_key = crate::session::SessionKey::<Option<String>>::new(
             oteryn_identity::login::NATIVE_RETURN_KEY,
         );
-        let (return_key, oauth) = if session.account_id().await.is_none() {
+        let (return_key, oauth, restart_native) = if session.account_id().await.is_none() {
             let native = session
                 .native_signup_target(id)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                 .filter(|target| oteryn_identity::login::authorize_return(target));
             if native.is_some() {
-                (native_key, native)
+                (native_key, native, false)
+            } else if session
+                .get(SessionKey::<serde_json::Value>::new(
+                    oteryn_identity::login::NATIVE_RETURN_KEY,
+                ))
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .is_some_and(|value| {
+                    value
+                        .as_str()
+                        .is_some_and(oteryn_identity::login::authorize_return)
+                })
+            {
+                // Older sessions recorded the last native request before signup.
+                // It has no account binding, so require a fresh client request.
+                (
+                    native_key,
+                    None,
+                    matches!(native_restart, Some(Extension(NativeRestartEnabled(true)))),
+                )
             } else {
                 let legacy = session
                     .get(oauth_key.clone())
@@ -197,10 +241,10 @@ async fn verification(
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                     .flatten()
                     .filter(|target| oteryn_identity::login::authorize_return(target));
-                (oauth_key, legacy)
+                (oauth_key, legacy, false)
             }
         } else {
-            (native_key, None)
+            (native_key, None, false)
         };
         let referral = session
             .get(REFERRAL)
@@ -228,7 +272,14 @@ async fn verification(
             .set(FLASH, &language.text("verify-success"))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        message(language, &session, "verify-success", StatusCode::OK).await
+        verification_message(
+            language,
+            &session,
+            "verify-success",
+            StatusCode::OK,
+            restart_native,
+        )
+        .await
     } else {
         message(
             language,
