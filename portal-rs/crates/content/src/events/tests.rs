@@ -882,7 +882,13 @@ async fn postgres_events_share_the_public_read_budget() {
 async fn public_html(app: &Router, path: &str) -> String {
     let response = app
         .clone()
-        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::get(path)
+                .header(header::HOST, "staff.test")
+                .header(header::ACCEPT, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -1212,5 +1218,206 @@ async fn postgres_event_detail_alias_resolves_only_published_localized_slugs() {
             StatusCode::NOT_FOUND
         );
     }
+    db.close().await;
+}
+
+fn with_portal_shell(app: Router, pool: &PgPool) -> Router {
+    let mut registry = oteryn_ui::Registry::default();
+    crate::navigation::register(&mut registry);
+    app.layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry,
+            sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+        },
+        crate::discovery::shell,
+    ))
+}
+
+fn footer_language_link(html: &str, lang: &str) -> String {
+    let (_, footer) = html.split_once("class=\"foot-langs\"").unwrap();
+    let (links, _) = footer.split_once("</nav>").unwrap();
+    let (before_lang, _) = links.split_once(&format!("\" lang=\"{lang}\"")).unwrap();
+    before_lang.rsplit_once("href=\"").unwrap().1.to_owned()
+}
+
+#[tokio::test]
+async fn postgres_event_footer_switch_uses_published_translation_and_archive_fallback() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let event = Uuid::now_v7();
+    let collision = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO events(id,status,starts_at,ends_at,created_by,updated_by,published_by)
+         SELECT id,'published','2020-01-01','2020-01-02',id,id,id
+         FROM unnest(ARRAY[$1::uuid, $2::uuid]) AS input(id)",
+    )
+    .bind(event)
+    .bind(collision)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO event_translations(event_id,locale,title,slug,summary,body)
+         VALUES ($1,'en','Lantern festival','lantern-festival','Summary','Body'),
+                ($1,'pl','Święto lampionów','swieto-lampionow','Opis','Treść'),
+                ($2,'pl','Other event','lantern-festival','Opis','Treść')",
+    )
+    .bind(event)
+    .bind(collision)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let app = with_portal_shell(web::public_router(db.pool.clone()), &db.pool);
+    let en = "/en/events/lantern-festival";
+    let pl = "/pl/events/swieto-lampionow";
+
+    // Force discovery's best-effort read to time out while event routes remain readable.
+    let mut lock = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE editorial_discovery IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let switched = footer_language_link(&public_html(&app, en).await, "pl");
+    lock.rollback().await.unwrap();
+    let polish = public_html(&app, &switched).await;
+    assert!(polish.contains("<h1>Święto lampionów</h1>"), "{switched}");
+    assert_eq!(switched, pl);
+    let switched_back = footer_language_link(&polish, "en");
+    assert_eq!(switched_back, en);
+    assert!(
+        public_html(&app, &switched_back)
+            .await
+            .contains("<h1>Lantern festival</h1>")
+    );
+
+    // The colliding slug still resolves to a different published event in Polish.
+    assert!(
+        public_html(&app, "/pl/events/lantern-festival")
+            .await
+            .contains("<h1>Other event</h1>")
+    );
+    sqlx::query("DELETE FROM event_translations WHERE event_id=$1 AND locale='pl'")
+        .bind(event)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for (source, lang, archive) in [
+        (en, "pl", "/pl/events"),
+        ("/pl/events/lantern-festival", "en", "/en/events"),
+    ] {
+        let switched = footer_language_link(&public_html(&app, source).await, lang);
+        assert_eq!(switched, archive);
+        let archive = public_html(&app, &switched).await;
+        assert!(archive.contains(&format!("<html lang=\"{lang}\"")));
+        assert!(archive.contains(&format!("href=\"/{lang}/events/lantern-festival\"")));
+    }
+    assert_eq!(
+        request(app.clone(), pl).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        request(app, "/en/events/Invalid!").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_staff_event_footer_switch_preserves_preview_revision_and_guard() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let (actor, auth, identity) = db.author().await;
+    let events = Events::new(db.pool.clone());
+    let mut content = draft("english-preview");
+    content.en.title = "English preview".into();
+    content.pl = Some(Translation {
+        title: "Polski podgląd".into(),
+        slug: "polski-podglad".into(),
+        summary: "Opis".into(),
+        body: "Treść".into(),
+    });
+    let id = events
+        .save(&auth, context(actor), None, content.clone())
+        .await
+        .unwrap();
+    let en = format!("/admin/events/{id}/preview/en/1");
+    let pl = format!("/admin/events/{id}/preview/pl/1");
+    let editor = format!("/admin/events/{id}/edit");
+    let app = with_portal_shell(staff(db.pool.clone(), identity.clone()), &db.pool);
+    let english = public_html(&app, &en).await;
+    let switched = footer_language_link(&english, "pl");
+    assert_eq!(switched, pl);
+    let polish = public_html(&app, &switched).await;
+    assert!(polish.contains("<h1>Polski podgląd</h1>"));
+    assert_eq!(footer_language_link(&polish, "en"), en);
+    assert!(english.contains("<h1>English preview</h1>"));
+
+    let disabled = web::admin_router(
+        db.pool.clone(),
+        PanelConfig {
+            admin_panel: false,
+            host: "staff.test".into(),
+        },
+        identity.clone(),
+        identity.clone(),
+    );
+    let response = request(with_portal_shell(disabled, &db.pool), &switched).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let denied = Identity {
+        actor: Uuid::now_v7(),
+        ..identity.clone()
+    };
+    assert_eq!(
+        request(staff(db.pool.clone(), denied), &switched)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let no_mfa = Identity {
+        mfa: false,
+        ..identity
+    };
+    assert_eq!(
+        request(staff(db.pool.clone(), no_mfa), &switched)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for invalid in [
+        format!("/admin/events/{id}/preview/xx/1"),
+        format!("/admin/events/{id}/preview/pl/0"),
+    ] {
+        assert_eq!(
+            request(app.clone(), &invalid).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        request(
+            web::public_router(db.pool.clone()),
+            "/pl/events/polski-podglad"
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    content.pl = None;
+    events
+        .save(&auth, context(actor), Some((id, 1)), content)
+        .await
+        .unwrap();
+    assert_eq!(
+        request(app.clone(), &switched).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let english = public_html(&app, &format!("/admin/events/{id}/preview/en/2")).await;
+    let switched = footer_language_link(&english, "pl");
+    assert_eq!(switched, editor);
+    assert!(
+        public_html(&app, &switched)
+            .await
+            .contains("English preview")
+    );
     db.close().await;
 }

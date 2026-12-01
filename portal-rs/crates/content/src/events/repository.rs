@@ -46,6 +46,14 @@ pub(super) struct ZonedEvent {
     pub event: PublicEvent,
     pub local_start: PrimitiveDateTime,
     pub local_end: PrimitiveDateTime,
+    pub alternate_slug: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct PreviewEvent {
+    #[sqlx(flatten)]
+    pub event: PublicEvent,
+    pub has_alternate: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -107,8 +115,11 @@ impl Events {
         Ok(sqlx::query_as(
             "SELECT e.id,t.title,t.slug,t.summary,t.body,e.starts_at,e.ends_at,
                     e.starts_at AT TIME ZONE $5 AS local_start,
-                    e.ends_at AT TIME ZONE $5 AS local_end
+                    e.ends_at AT TIME ZONE $5 AS local_end,
+                    alternate.slug AS alternate_slug
              FROM events e JOIN event_translations t ON t.event_id=e.id
+             LEFT JOIN event_translations alternate
+               ON $2::text IS NOT NULL AND alternate.event_id=e.id AND alternate.locale<>t.locale
              WHERE e.status='published' AND e.published_by IS NOT NULL
                AND t.locale=$1 AND ($2::text IS NULL OR t.slug=$2)
              ORDER BY (e.ends_at>clock_timestamp()) DESC,e.featured DESC,e.starts_at,e.id
@@ -205,14 +216,16 @@ impl Events {
         .fetch_all(&self.pool)
         .await?)
     }
-    pub(crate) async fn preview(
+    pub(super) async fn preview(
         &self,
         id: Uuid,
         locale: &str,
         revision: i64,
-    ) -> Result<PublicEvent, Error> {
+    ) -> Result<PreviewEvent, Error> {
         sqlx::query_as(
-            "SELECT e.id,t.title,t.slug,t.summary,t.body,e.starts_at,e.ends_at
+            "SELECT e.id,t.title,t.slug,t.summary,t.body,e.starts_at,e.ends_at,
+                    EXISTS (SELECT FROM event_translations alternate
+                            WHERE alternate.event_id=e.id AND alternate.locale<>t.locale) AS has_alternate
              FROM events e JOIN event_translations t ON t.event_id=e.id
              WHERE e.id=$1 AND t.locale=$2 AND e.lock_version=$3",
         )

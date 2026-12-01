@@ -22,6 +22,7 @@ use oteryn_admin::{
 };
 use oteryn_web::{
     Language,
+    chrome::AlternateUrl,
     ratelimit::{self, ClientSource, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, SessionLayer},
 };
@@ -146,6 +147,9 @@ fn locale(v: &str) -> Result<&str, Error> {
     } else {
         Err(Error::NotFound)
     }
+}
+fn alternate_locale(lang: &str) -> &'static str {
+    if lang == "pl" { "en" } else { "pl" }
 }
 fn text(lang: &str, key: &str) -> String {
     let Ok(id) = lang.parse::<unic_langid::LanguageIdentifier>() else {
@@ -327,20 +331,31 @@ async fn show(
     };
     match events.public_page(&lang, Some(&slug), 0, 1, &zone).await {
         Ok(mut rows) => match rows.pop() {
-            Some(row) => oteryn_web::render(&PublicPage {
-                lang: &lang,
-                title: row.event.title.clone(),
-                calendar_label: text(&lang, "calendar"),
-                zone_label: text(&lang, "time-zone"),
-                export_label: text(&lang, "export-event"),
-                zone,
-                empty: String::new(),
-                events: vec![EventCard::new(&lang, row)],
-                detail: true,
-                preview_notice: String::new(),
-                next_label: String::new(),
-                next: 0,
-            }),
+            Some(row) => {
+                let alternate_lang = alternate_locale(&lang);
+                let alternate_url = match row.alternate_slug.as_deref() {
+                    Some(slug) if valid_slug(slug) => format!("/{alternate_lang}/events/{slug}"),
+                    _ => format!("/{alternate_lang}/events"),
+                };
+                (
+                    Extension(AlternateUrl(alternate_url)),
+                    oteryn_web::render(&PublicPage {
+                        lang: &lang,
+                        title: row.event.title.clone(),
+                        calendar_label: text(&lang, "calendar"),
+                        zone_label: text(&lang, "time-zone"),
+                        export_label: text(&lang, "export-event"),
+                        zone,
+                        empty: String::new(),
+                        events: vec![EventCard::new(&lang, row)],
+                        detail: true,
+                        preview_notice: String::new(),
+                        next_label: String::new(),
+                        next: 0,
+                    }),
+                )
+                    .into_response()
+            }
             None => StatusCode::NOT_FOUND.into_response(),
         },
         Err(e) => response(e),
@@ -363,6 +378,7 @@ fn detail(lang: &str, event: PublicEvent, preview_notice: String) -> Response {
                 event,
                 local_start,
                 local_end,
+                alternate_slug: None,
             },
         )],
         detail: true,
@@ -670,7 +686,19 @@ async fn preview<A: AccountStateReader>(
 ) -> Result<Response, StatusCode> {
     let lang = preview::locale(&lang)?;
     Ok(match s.events.preview(id, lang, revision).await {
-        Ok(event) => preview::response(detail(lang, event, preview::notice(lang)), lang),
+        Ok(row) => {
+            let alternate_lang = alternate_locale(lang);
+            let alternate_url = if row.has_alternate {
+                format!("/admin/events/{id}/preview/{alternate_lang}/{revision}")
+            } else {
+                format!("/admin/events/{id}/edit")
+            };
+            (
+                Extension(AlternateUrl(alternate_url)),
+                preview::response(detail(lang, row.event, preview::notice(lang)), lang),
+            )
+                .into_response()
+        }
         Err(error) => response(error),
     })
 }
