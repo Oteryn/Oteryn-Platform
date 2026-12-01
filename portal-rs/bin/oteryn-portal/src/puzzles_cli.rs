@@ -1,5 +1,5 @@
 use oteryn_admin::{audit, rbac};
-use oteryn_minigames::puzzles::{CliPublication, Error, Flags, Puzzles};
+use oteryn_minigames::puzzles::{CliPublication, Error, Puzzles, configured_flags};
 use oteryn_world::{WorldOptions, WorldStore};
 use serde_json::{Value, json};
 use std::{path::Path, process::ExitCode};
@@ -50,9 +50,11 @@ async fn run(args: &[String]) -> Result<Value, &'static str> {
     if actor.is_nil() {
         return Err("Denied");
     }
-    if std::env::var("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() != Ok("true")
-        || std::env::var("OTERYN_WORLD_ENABLED").as_deref() != Ok("true")
-    {
+    let flags = configured_flags();
+    let world_options = WorldOptions {
+        enabled: oteryn_world::configured_world_enabled(),
+    };
+    if !flags.daily_puzzles || !world_options.enabled {
         return Err("Disabled");
     }
     let config = oteryn_core::Config::from_env().map_err(|_| "Configuration")?;
@@ -62,14 +64,8 @@ async fn run(args: &[String]) -> Result<Value, &'static str> {
     let publication = CliPublication::read(file).map_err(publication_error)?;
     let id = publication.publication_id;
     let root = file.parent().ok_or("InvalidDocument")?;
-    let world = WorldStore::new(pool.clone(), WorldOptions { enabled: true });
-    let service = Puzzles::new(
-        pool.clone(),
-        world,
-        Flags {
-            daily_puzzles: true,
-        },
-    );
+    let world = WorldStore::new(pool.clone(), world_options);
+    let service = Puzzles::new(pool.clone(), world, flags);
     let prepared = service
         .prepare_publication(publication, root)
         .await

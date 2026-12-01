@@ -51,9 +51,11 @@ The editorial caller supplies a meaningful equivalent clue in both languages.
 ## Publish a UTC day
 
 Run the admin CLI from a trusted operator shell, with the portal database
-configured and both `OTERYN_DAILY_PUZZLES_ENABLED=true` and
-`OTERYN_WORLD_ENABLED=true`. Pass the UUID of an active, email-verified staff account with the
-`puzzles.publish` permission, granted to the built-in `platform_admin` role.
+configured and `OTERYN_DAILY_PUZZLES_ENABLED=true`. Enable World reads with
+`OTERYN_WORLD_ENABLED=true`, `PORTAL_WORLD_ENABLED=1`, or both. Every World
+flag you set must use its enabled value. Pass the UUID of an active,
+email-verified staff account with the `puzzles.publish` permission, granted to
+the built-in `platform_admin` role.
 
 ```sh
 oteryn-portal admin-cli puzzles publish publication.json --actor <account-uuid>
