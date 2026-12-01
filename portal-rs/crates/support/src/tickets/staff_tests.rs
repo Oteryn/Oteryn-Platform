@@ -13,6 +13,15 @@ async fn postgres_configured_staff_support_domain_actions() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_staff_applies_duration_and_lifts_without_rewriting_reason() -> TestResult {
+    configured_staff_fixture(
+        "postgres_staff_applies_duration_and_lifts_without_rewriting_reason",
+        Some("duration"),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn postgres_staff_message_pagination() -> TestResult {
     configured_staff_fixture("postgres_staff_message_pagination", Some("messages")).await
 }
@@ -308,6 +317,15 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         let csrf = csrf.clone();
         async move { staff_post(app, &host, &cookie, &csrf, area, id, &form).await }
     };
+    if scenario == Some("duration") {
+        check_timed_sanction(&pool, &app, &host, &cookie, &csrf, owner).await?;
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        root.close().await;
+        return Ok(());
+    }
     assert_eq!(
         post(
             "support/tickets",
@@ -814,6 +832,82 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     eprintln!("{test_name} duration: {:?}", started.elapsed());
     Ok(())
 }
+async fn check_timed_sanction(
+    pool: &PgPool,
+    app: &Router,
+    host: &str,
+    cookie: &str,
+    csrf: &str,
+    owner: Uuid,
+) -> TestResult {
+    let area = "moderation/enforcement";
+    let get = |path: String| async move {
+        let request = Request::get(path)
+            .header("host", host)
+            .header("cookie", cookie)
+            .body(Body::empty())?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(app.clone().oneshot(request).await?)
+    };
+    let create = get(format!("/admin/{area}/create")).await?;
+    assert_eq!(create.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(create.into_body(), 100_000).await?.to_vec())?;
+    let create_form = html
+        .split("<form ")
+        .find(|part| part.contains(r#"name="action" value="apply_sanction""#))
+        .ok_or("missing timed sanction form")?;
+    assert!(create_form.contains(r#"name="duration_hours" min="1" max="8760" required"#));
+    let id: Uuid = create_form
+        .split_once(&format!(r#"action="/admin/{area}/"#))
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .ok_or("missing action target")?
+        .0
+        .parse()?;
+    let submit = |form: String| async move {
+        staff_post(app.clone(), host, cookie, csrf, area, id, &form).await
+    };
+    let apply = |hours| {
+        format!(
+            "lock_version=1&action=apply_sanction&target={owner}&category=warning&public_reason=Original+reason&moderator_notes=&duration_hours={hours}"
+        )
+    };
+    assert_eq!(submit(apply(0)).await?, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        staff_post(app.clone(), host, cookie, "wrong", area, id, &apply(3)).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(submit(apply(3)).await?, StatusCode::SEE_OTHER);
+    let row: (Uuid, String, i64) = sqlx::query_as(
+        "SELECT account_id,status,extract(epoch FROM expires_at-effective_at)::bigint FROM sanctions WHERE id=$1",
+    ).bind(id).fetch_one(pool).await?;
+    assert_eq!(row, (owner, "active".into(), 10_800));
+    let detail = get(format!("/admin/{area}/{id}")).await?;
+    assert_eq!(detail.status(), StatusCode::OK);
+    let body = String::from_utf8(to_bytes(detail.into_body(), 100_000).await?.to_vec())?;
+    assert!(body.contains(r#"name="action" value="revoke_sanction""#));
+    let lift = |version| {
+        format!("lock_version={version}&action=revoke_sanction&public_reason=Lift+reason")
+    };
+    assert_eq!(submit(lift(2)).await?, StatusCode::CONFLICT);
+    assert_eq!(submit(lift(1)).await?, StatusCode::SEE_OTHER);
+    let row: (String, i64, String) =
+        sqlx::query_as("SELECT status,lock_version,public_reason FROM sanctions WHERE id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(row, ("revoked".into(), 2, "Original reason".into()));
+    let actions: Vec<String> = sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE target=$1 AND (after->>'reason_sha256') ~ '^[0-9a-f]{64}$' ORDER BY id",
+    ).bind(id.to_string()).fetch_all(pool).await?;
+    assert_eq!(
+        actions,
+        [
+            "support.enforcement_sanction_applied",
+            "support.enforcement_sanction_revoked"
+        ]
+    );
+    Ok(())
+}
+
 async fn staff_post(
     app: Router,
     host: &str,

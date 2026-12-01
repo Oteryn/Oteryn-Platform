@@ -3416,7 +3416,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:854",
+      "source": "crates/admin/src/support_web.rs:860",
       "ordinal": 1,
       "action": "{}/{}",
       "actionVariants": [
@@ -3438,7 +3438,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:854",
+      "source": "crates/admin/src/support_web.rs:860",
       "ordinal": 2,
       "action": "{}/{}",
       "actionVariants": [
@@ -3459,7 +3459,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:854",
+      "source": "crates/admin/src/support_web.rs:860",
       "ordinal": 3,
       "action": "{}/{}",
       "actionVariants": [
@@ -3481,7 +3481,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:854",
+      "source": "crates/admin/src/support_web.rs:860",
       "ordinal": 4,
       "action": "{}/{}",
       "actionVariants": [
@@ -3524,7 +3524,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:854",
+      "source": "crates/admin/src/support_web.rs:860",
       "ordinal": 5,
       "action": "{}/{}",
       "actionVariants": [
@@ -3546,7 +3546,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:854",
+      "source": "crates/admin/src/support_web.rs:860",
       "ordinal": 6,
       "action": "{}/{}",
       "actionVariants": [
@@ -3569,7 +3569,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:854",
+      "source": "crates/admin/src/support_web.rs:860",
       "ordinal": 7,
       "action": "{}/{}",
       "actionVariants": [
@@ -3578,18 +3578,35 @@
       "fields": [
         "_csrf",
         "lock_version",
-        "action"
+        "action",
+        "target",
+        "category",
+        "public_reason",
+        "moderator_notes",
+        "duration_hours"
       ],
       "submits": [
         {
           "name": "action",
-          "value": "approve_sanction"
+          "value": "apply_sanction"
+        },
+        {
+          "name": "category",
+          "value": "warning"
+        },
+        {
+          "name": "category",
+          "value": "restriction"
+        },
+        {
+          "name": "category",
+          "value": "suspension"
         },
         {}
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:854",
+      "source": "crates/admin/src/support_web.rs:860",
       "ordinal": 8,
       "action": "{}/{}",
       "actionVariants": [
@@ -3641,8 +3658,49 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:854",
+      "source": "crates/admin/src/support_web.rs:860",
       "ordinal": 9,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/enforcement/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "approve_sanction"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:860",
+      "ordinal": 10,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/enforcement/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "public_reason"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "revoke_sanction"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:860",
+      "ordinal": 11,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/enforcement/{id}"
@@ -3682,8 +3740,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:854",
-      "ordinal": 10,
+      "source": "crates/admin/src/support_web.rs:860",
+      "ordinal": 12,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/enforcement/{id}"
@@ -3712,7 +3770,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:989",
+      "source": "crates/admin/src/support_web.rs:1007",
       "ordinal": 1,
       "action": "{{ path }}/{{ request_key }}",
       "actionVariants": [

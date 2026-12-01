@@ -208,6 +208,7 @@ impl Backend for StaffSupport {
                 target,
                 ..
             } => *target,
+            Command::ApplySanction { target, .. } => *target,
             Command::IssueGameSanction(sanction) => sanction.target,
             _ => sqlx::query_scalar(
                 "SELECT account_id FROM support_staff_sanction_queue WHERE id=$1",
@@ -234,7 +235,7 @@ impl Backend for StaffSupport {
             | Command::LinkSanction { .. } => {
                 "SELECT id FROM player_reports WHERE id=$1 FOR UPDATE"
             }
-            Command::Sanction { create: true, .. } => {
+            Command::Sanction { create: true, .. } | Command::ApplySanction { .. } => {
                 "SELECT id FROM sanctions WHERE false AND id=$1 FOR UPDATE"
             }
             _ => "SELECT id FROM sanctions WHERE id=$1 FOR UPDATE",
@@ -612,9 +613,43 @@ impl Backend for StaffSupport {
                     .await?;
                     return Ok((before, after));
                 }
-                self.sanctions
+                let translated = match command {
+                    Command::ApplySanction {
+                        target,
+                        category,
+                        public_reason,
+                        moderator_notes,
+                        duration_hours,
+                    } => {
+                        let now: i64 = sqlx::query_scalar(
+                            "SELECT floor(extract(epoch FROM clock_timestamp()))::bigint",
+                        )
+                        .fetch_one(&mut **tx)
+                        .await
+                        .map_err(|_| StaffError::Unavailable)?;
+                        Some(Command::Sanction {
+                            create: true,
+                            status: "active".into(),
+                            target: *target,
+                            category: category.clone(),
+                            public_reason: public_reason.clone(),
+                            moderator_notes: moderator_notes.clone(),
+                            effective_at: now,
+                            expires_at: Some(now + duration_hours * 3600),
+                        })
+                    }
+                    _ => None,
+                };
+                let applied_duration = translated.is_some();
+                let command = translated.as_ref().unwrap_or(command);
+                let (before, mut after) = self
+                    .sanctions
                     .staff_apply(tx, context, (id, version), command, notifications)
-                    .await
+                    .await?;
+                if applied_duration {
+                    after["reason_sha256"] = after["public_reason_sha256"].clone();
+                }
+                Ok((before, after))
             }
         }
     }

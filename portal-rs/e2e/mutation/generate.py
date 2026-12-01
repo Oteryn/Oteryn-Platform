@@ -167,7 +167,7 @@ def support_forms(row, source, domain):
             resolved = re.fullmatch(rf"{ACTION}(?:\s*,\s*{ACTION})*\s*,?", actions.strip())
         if not entries or not resolved:
             raise ValueError(f"unresolved support action list for {area}")
-        for action, fields in entries + guarded.get(area, []):
+        for action, fields in dict.fromkeys(entries + guarded.get(area, [])):
             if fields == "&[][..]":
                 fields = ""
             elif fields.startswith("&["):

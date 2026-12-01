@@ -670,6 +670,7 @@ async fn execute_with_deadline<A: AccountStateReader, B: Backend>(
         || (matches!(
             command,
             Command::Sanction { create: true, .. }
+                | Command::ApplySanction { .. }
                 | Command::CharacterSanction { create: true, .. }
         ) && version != 1)
         || (matches!(command, Command::CharacterSanction { .. }) && !uuid_v7(id))

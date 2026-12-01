@@ -805,10 +805,16 @@ async fn render_record(
         Area::Enforcement => {
             let mut actions = Vec::new();
             if character.is_none() {
-                if record.status == "pending" {
+                if create {
+                    actions.push(("apply_sanction", APPLY_SANCTION_FIELDS));
+                    actions.push(("sanction", SANCTION_FIELDS));
+                } else if record.status == "pending" {
                     actions.push(("approve_sanction", &[][..]));
                 } else {
                     actions.push(("sanction", SANCTION_FIELDS));
+                    if record.status == "active" {
+                        actions.push(("revoke_sanction", &["public_reason"][..]));
+                    }
                 }
             }
             if character_enabled
@@ -894,7 +900,7 @@ async fn render_record(
                     .expires_at
                     .map(|time| time.to_string())
                     .unwrap_or_default(),
-                ("public_reason", Some(_)) => record.title.clone(),
+                ("public_reason", Some(_)) if *action != "revoke_sanction" => record.title.clone(),
                 ("moderator_notes", Some(_)) => record
                     .messages
                     .iter()
@@ -916,6 +922,11 @@ async fn render_record(
                 body.push_str(&format!(
                     "<p><label>{}<br><input class=\"op-input\" type=\"number\" name=\"{field}\" value=\"{}\" min=\"1\" required></label></p>",
                     text(lang, field), escape(&value)
+                ));
+            } else if *field == "duration_hours" {
+                body.push_str(&format!(
+                    "<p><label>{}<br><input class=\"op-input\" type=\"number\" name=\"duration_hours\" min=\"1\" max=\"{}\" required></label></p>",
+                    text(lang, field), super::MAX_SANCTION_DURATION_HOURS
                 ));
             } else if choices.is_empty() {
                 body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\">{}</textarea></label></p>",text(lang,field),escape(&value)));
@@ -960,7 +971,14 @@ async fn render_record(
         }
         body.push_str(&format!(
             "<button class=\"op-button\" type=\"submit\">{}</button></form>",
-            text(lang, if create { "create" } else { action })
+            text(
+                lang,
+                if create && *action != "apply_sanction" {
+                    "create"
+                } else {
+                    action
+                }
+            )
         ));
     }
     if !game_profiles.is_empty() {
@@ -1023,6 +1041,13 @@ impl GameSanctionForm<'_> {
     }
 }
 
+const APPLY_SANCTION_FIELDS: &[&str] = &[
+    "target",
+    "category",
+    "public_reason",
+    "moderator_notes",
+    "duration_hours",
+];
 const SANCTION_FIELDS: &[&str] = &[
     "target",
     "category",

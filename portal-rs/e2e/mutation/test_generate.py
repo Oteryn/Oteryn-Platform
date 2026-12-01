@@ -90,6 +90,7 @@ print(perf_counter() - started)
             "/admin/moderation/reports/{id}": {"moderate", "verify_report_target", "link_sanction"},
             "/admin/moderation/enforcement/{id}": {
                 "approve_sanction", "sanction", "character_sanction", "appeal", "issue_game_sanction",
+                "apply_sanction", "revoke_sanction",
             },
         }
         self.assertEqual(set(by_action), set().union(*expected.values()))
@@ -97,6 +98,10 @@ print(perf_counter() - started)
             self.assertEqual({op for op, form in by_action.items() if form["actionVariants"] == [path]}, actions)
         self.assertIn({"name": "status", "value": "closed"}, by_action["moderate"]["submits"])
         self.assertIn("character_id", by_action["character_sanction"]["fields"])
+        self.assertIn("duration_hours", by_action["apply_sanction"]["fields"])
+        self.assertIn("target", by_action["apply_sanction"]["fields"])
+        self.assertIn("public_reason", by_action["revoke_sanction"]["fields"])
+        self.assertNotIn("target", by_action["revoke_sanction"]["fields"])
         self.assertIn({"name": "profile", "value": "JAIL"}, by_action["issue_game_sanction"]["submits"])
 
 

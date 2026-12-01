@@ -330,7 +330,7 @@ test('moderation triages private reports and applies or revokes a bounded Platfo
     expect(created).toEqual({ account_id: target.id, category: 'restriction', status: 'active',
       public_reason: applied.public_reason, seconds: 10800 });
     const [createdAudit] = await query(
-      "SELECT actor,before,after FROM audit_log WHERE target=$1 AND action='support.enforcement_created'", [sanction],
+      "SELECT actor,before,after FROM audit_log WHERE target=$1 AND action='support.enforcement_sanction_applied'", [sanction],
     );
     expect(createdAudit).toMatchObject({ actor: moderator.id, before: null,
       after: { status: 'active', lock_version: 1, reason_sha256: digest(applied.public_reason) } });
@@ -414,7 +414,7 @@ test('moderation triages private reports and applies or revokes a bounded Platfo
       { status: 'revoked', lock_version: 2, public_reason: applied.public_reason },
     ]);
     const [liftAudit] = await query(
-      "SELECT actor,before,after FROM audit_log WHERE target=$1 AND action='support.enforcement_updated'", [sanction],
+      "SELECT actor,before,after FROM audit_log WHERE target=$1 AND action='support.enforcement_sanction_revoked'", [sanction],
     );
     expect(liftAudit).toMatchObject({ actor: moderator.id, before: { status: 'active', lock_version: 1 },
       after: { status: 'revoked', lock_version: 2, reason_sha256: digest(lifted) } });

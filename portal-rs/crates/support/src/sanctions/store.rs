@@ -763,6 +763,16 @@ impl Service {
                     status.clone()
                 }
             }
+            Command::RevokeSanction { .. } => {
+                let row = current.as_ref().ok_or(StaffError::NotFound)?;
+                if row.enforcement_profile.is_some() {
+                    return Err(StaffError::Conflict);
+                }
+                command.transition(&row.status)?;
+                sqlx::query("UPDATE sanctions SET status='revoked',lock_version=lock_version+1,updated_at=clock_timestamp() WHERE id=$1")
+                    .bind(id).execute(&mut **tx).await.map_err(|_| StaffError::Unavailable)?;
+                "revoked".to_owned()
+            }
             Command::ApproveSanction => {
                 let row = current.as_ref().ok_or(StaffError::NotFound)?;
                 command.transition(&row.status)?;
@@ -824,7 +834,9 @@ impl Service {
             _ => return Err(StaffError::Invalid),
         };
         let body = match command {
-            Command::Sanction { public_reason, .. } => public_reason.trim().to_owned(),
+            Command::Sanction { public_reason, .. } | Command::RevokeSanction { public_reason } => {
+                public_reason.trim().to_owned()
+            }
             Command::ApproveSanction => current
                 .as_ref()
                 .ok_or(StaffError::NotFound)?
@@ -875,9 +887,7 @@ impl Service {
                 .fetch_one(&mut **tx)
                 .await
                 .map_err(|_| StaffError::Unavailable)?;
-        Ok((
-            before,
-            json!({
+        let mut after = json!({
                 "status": next,
                 "account_id": target,
                 "category": category,
@@ -887,8 +897,11 @@ impl Service {
                 "lock_version": if current.is_none() { 1 } else { version+1+i64::from(matches!(command, Command::Appeal { .. })) },
                 "public_reason_sha256": text_digest(&public_reason),
                 "moderator_notes_sha256": moderator_notes.as_deref().map(text_digest),
-            }),
-        ))
+        });
+        if let Command::RevokeSanction { public_reason } = command {
+            after["reason_sha256"] = json!(text_digest(public_reason.trim()));
+        }
+        Ok((before, after))
     }
 
     async fn apply_character_sanction(
