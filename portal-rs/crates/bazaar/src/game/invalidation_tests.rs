@@ -196,6 +196,279 @@ async fn invalidation_unlocks_character_after_expired_escrow_bind() {
     invalidation_after_refused_escrow_bind("CHAR_CMD_INTENT_EXPIRED").await;
 }
 
+async fn legacy_escrow_expiry() -> (BrowserFixture, PreparedIntent, String) {
+    let db = locked_character_fixture(false).await;
+    lifecycle_table_tests::authorize_seller(&db).await;
+    sqlx::query(
+        "UPDATE bazaar_listings SET ends_at=clock_timestamp()+interval '1 day' WHERE id=$1",
+    )
+    .bind(uid("30"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    db.runtime.tick().await.unwrap();
+    let bind = newest_intent(&db, uid("30"), Command::Bind).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    let receipt = receive_rejection(
+        db.runtime.authority(),
+        &mut tx,
+        &bind,
+        "CHAR_CMD_INTENT_EXPIRED",
+        now,
+    )
+    .await;
+    sqlx::query("UPDATE bazaar_authority_assets SET refusal_code='CHAR_CMD_INTENT_EXPIRED' WHERE listing_id=$1")
+        .bind(uid("30")).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    (db, bind, receipt)
+}
+
+async fn audit_escrow_expiry(db: &BrowserFixture, bind: &PreparedIntent, receipt: &str) {
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    assert_eq!(
+        audit(db.runtime.authority(), &mut tx, bind, receipt, now).await,
+        ReceiptResult::Stored
+    );
+    tx.commit().await.unwrap();
+}
+
+async fn escrow_expiry_state(
+    db: &BrowserFixture,
+    bind: &PreparedIntent,
+) -> (Option<String>, Option<Uuid>, bool) {
+    sqlx::query_as(
+        "SELECT a.refusal_code, r.evidence_operation_id,
+                EXISTS(SELECT 1 FROM character_commands WHERE id=$2)
+         FROM bazaar_authority_assets a
+         LEFT JOIN bazaar_authority_transfer_retirements r ON r.operation_id=$2
+         WHERE a.listing_id=$1",
+    )
+    .bind(uid("30"))
+    .bind(id(text(&bind.value, "transfer_operation_id").unwrap()).unwrap())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap()
+}
+
+async fn assert_recovered_escrow_views(db: &BrowserFixture, active: bool) {
+    use axum::http::StatusCode;
+
+    let app = db
+        .runtime
+        .browser_router()
+        .merge(crate::activity::router(db.pool.clone(), true));
+    let seller = character_sale_session(db, uid("11")).await;
+    let listing = uid("30");
+    for lang in ["pl", "en"] {
+        let detail = format!("/{lang}/bazaar/{listing}");
+        let public_detail_status = if active {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        for (path, expected) in [
+            (format!("/{lang}/bazaar"), StatusCode::OK),
+            (format!("/{lang}/bazaar/items"), StatusCode::OK),
+            (format!("/{lang}/bazaar/discovery"), StatusCode::OK),
+            (detail.clone(), public_detail_status),
+            (
+                format!("/{lang}/bazaar/items/{listing}"),
+                public_detail_status,
+            ),
+        ] {
+            let (status, html) = character_sale_get(&app, path.clone(), "").await;
+            assert_eq!(status, expected, "{path}");
+            assert_eq!(
+                html.contains(&format!(r#"href="{detail}""#)),
+                active,
+                "{path}"
+            );
+        }
+        for path in [format!("/{lang}/account/bazaar"), detail.clone()] {
+            let (status, html) = character_sale_get(&app, path, &seller).await;
+            assert_eq!(status, StatusCode::OK);
+            let state = if active { "active" } else { "cancelled" };
+            assert!(html.contains(&format!(r#"data-listing="{listing}" data-state="{state}""#)));
+        }
+        let activity = format!("/{lang}/account/bazaar/activity");
+        for path in [activity.clone(), format!("{activity}?listing={listing}")] {
+            let (status, html) = character_sale_get(&app, path, &seller).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(html.contains(&format!(r#"href="?listing={listing}""#)));
+            if active {
+                assert!(html.contains(if lang == "pl" { "Aktywna" } else { "Active" }));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn postgres_legacy_escrow_bind_expiry_retries_after_current_audit() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, expired, receipt) = legacy_escrow_expiry().await;
+    let listing = uid("30");
+    db.runtime.tick().await.unwrap();
+    assert_eq!(
+        escrow_expiry_state(&db, &expired).await,
+        (Some("CHAR_CMD_INTENT_EXPIRED".into()), None, false)
+    );
+    assert_eq!(outbox_count(&db, Command::Bind).await, 1);
+    assert_eq!(outbox_count(&db, Command::Unlock).await, 0);
+
+    audit_escrow_expiry(&db, &expired, &receipt).await;
+    let worker = runtime::Runtime {
+        pool: db.pool.clone(),
+        config: db.runtime.config.clone(),
+    };
+    for _ in 0..3 {
+        oteryn_db::outbox::Cleanup::clean(&worker).await.unwrap();
+    }
+    let expired_operation = id(text(&expired.value, "operation_id").unwrap()).unwrap();
+    assert_eq!(
+        escrow_expiry_state(&db, &expired).await,
+        (None, Some(expired_operation), false)
+    );
+    assert_eq!(outbox_count(&db, Command::Bind).await, 2);
+    assert_eq!(outbox_count(&db, Command::Unlock).await, 0);
+    let bind = newest_intent(&db, listing, Command::Bind).await;
+    let transfer = id(text(&bind.value, "transfer_operation_id").unwrap()).unwrap();
+    assert_ne!(
+        bind.value.get("operation_id"),
+        expired.value.get("operation_id")
+    );
+    assert_ne!(
+        bind.value.get("transfer_operation_id"),
+        expired.value.get("transfer_operation_id")
+    );
+    assert_eq!(
+        text(&bind.value, "purpose").unwrap(),
+        "BAZAAR_LISTING_ESCROW"
+    );
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    let facts = format!(
+        r#"{{"character_id":"{}","lock_id":"{}","lock_revision":"2","transfer_operation_id":"{transfer}","transfer_binding_digest":"{}"}}"#,
+        uid("31"),
+        uid("32"),
+        text(&bind.value, "transfer_binding_digest").unwrap()
+    );
+    committed_fact(worker.authority(), &mut tx, &bind, &facts, now).await;
+    tx.commit().await.unwrap();
+    worker.tick().await.unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    character_transfer_receipt(&mut tx, transfer, (uid("11"), uid("40")), now).await;
+    character_status(&db, &mut tx, "locked", transfer, ("2", "2"), now).await;
+    tx.commit().await.unwrap();
+    worker.tick().await.unwrap();
+    assert_eq!(listing_state(&db).await, crate::State::Active);
+    assert_eq!(outbox_count(&db, Command::Bind).await, 2);
+    assert_recovered_escrow_views(&db, true).await;
+    db.end().await;
+}
+
+#[tokio::test]
+async fn postgres_legacy_escrow_bind_expiry_finishes_owner_cancellation() {
+    use axum::{
+        body::Body,
+        extract::ConnectInfo,
+        http::{Request, StatusCode, header},
+    };
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (mut db, expired, receipt) = legacy_escrow_expiry().await;
+    let request_id = Uuid::now_v7();
+    let seller = character_sale_session(&db, uid("11")).await;
+    let buyer = character_sale_session(&db, uid("13")).await;
+    let csrf = "c".repeat(64);
+    let bad_csrf = "d".repeat(64);
+    let app = db.runtime.browser_router();
+    for (cookie, token, expected) in [
+        (&buyer, &csrf, StatusCode::FORBIDDEN),
+        (&seller, &bad_csrf, StatusCode::FORBIDDEN),
+        (&seller, &csrf, StatusCode::SEE_OTHER),
+        (&seller, &csrf, StatusCode::SEE_OTHER),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/pl/account/bazaar/{}/control", uid("30")))
+                    .extension(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 40000))))
+                    .header(header::COOKIE, cookie)
+                    .header(header::ORIGIN, &db.runtime.config.public_origin)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "request_id={request_id}&action=cancel&_csrf={token}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    db.runtime.tick().await.unwrap();
+    assert_eq!(outbox_count(&db, Command::Unlock).await, 0);
+    audit_escrow_expiry(&db, &expired, &receipt).await;
+
+    let previous_worker = db.runtime.clone();
+    lifecycle_table_tests::set_resync_fence(&mut db, 3, 4);
+    let mut tx = db.pool.begin().await.unwrap();
+    Outbox::reopen(&mut tx, 3, 4).await.unwrap();
+    let authority = db.runtime.authority();
+    recovery_tests::replay_except(authority, &mut tx, uid("30"), Some(Command::Bind)).await;
+    recovery_tests::replay(authority, &mut tx, uid("20")).await;
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        previous_worker.tick().await,
+        Err(Error::Unavailable)
+    ));
+    db.runtime.tick().await.unwrap();
+    assert_eq!(
+        escrow_expiry_state(&db, &expired).await,
+        (Some("CHAR_CMD_INTENT_EXPIRED".into()), None, false)
+    );
+    assert_eq!(outbox_count(&db, Command::Unlock).await, 0);
+    assert_eq!(outbox_count(&db, Command::Bind).await, 1);
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    let replay =
+        receive_rejection(authority, &mut tx, &expired, "CHAR_CMD_INTENT_EXPIRED", now).await;
+    tx.commit().await.unwrap();
+    db.runtime.tick().await.unwrap();
+    assert_eq!(outbox_count(&db, Command::Unlock).await, 0);
+    audit_escrow_expiry(&db, &expired, &replay).await;
+    assert!(matches!(
+        db.runtime.tick().await,
+        Err(Error::ResyncEvidenceChanged)
+    ));
+    assert_pending_escrow_unlock(&db).await;
+    commit_escrow_unlock(&db, 1).await;
+    assert!(matches!(
+        db.runtime.tick().await,
+        Err(Error::ResyncEvidenceChanged)
+    ));
+    assert_eq!(listing_state(&db).await, crate::State::Cancelled);
+    assert_eq!(
+        escrow_expiry_state(&db, &expired).await,
+        (
+            Some("CHAR_CMD_INTENT_EXPIRED".into()),
+            Some(id(text(&expired.value, "operation_id").unwrap()).unwrap()),
+            false,
+        )
+    );
+    db.runtime.tick().await.unwrap();
+    assert_eq!(outbox_count(&db, Command::Bind).await, 1);
+    assert_eq!(outbox_count(&db, Command::Unlock).await, 1);
+    assert_recovered_escrow_views(&db, false).await;
+    db.end().await;
+}
+
 async fn invalidation_after_refused_escrow_bind(code: &str) {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = locked_character_fixture(false).await;
@@ -209,6 +482,14 @@ async fn invalidation_after_refused_escrow_bind(code: &str) {
 }
 
 async fn assert_invalidation_unlock(db: &BrowserFixture, lock_revision: u64) {
+    assert_pending_escrow_unlock(db).await;
+    commit_escrow_unlock(db, lock_revision).await;
+    db.runtime.tick().await.unwrap();
+    assert_eq!(listing_state(db).await, crate::State::Cancelled);
+    assert_eq!(count(db, uid("30"), Command::Unlock).await, 1);
+}
+
+async fn assert_pending_escrow_unlock(db: &BrowserFixture) {
     let listing = uid("30");
     for _ in 0..2 {
         db.runtime.tick().await.unwrap();
@@ -216,11 +497,14 @@ async fn assert_invalidation_unlock(db: &BrowserFixture, lock_revision: u64) {
         assert_eq!(
             count(db, listing, Command::Unlock).await,
             1,
-            "approved invalidation must stage an unlock when escrow cannot commit"
+            "cancellation must stage an unlock when escrow cannot commit"
         );
         assert_eq!(count(db, listing, Command::Bind).await, 1);
     }
-    let unlock = newest_intent(db, listing, Command::Unlock).await;
+}
+
+async fn commit_escrow_unlock(db: &BrowserFixture, lock_revision: u64) {
+    let unlock = newest_intent(db, uid("30"), Command::Unlock).await;
     assert_eq!(
         number(&unlock.value, "expected_lock_revision").unwrap(),
         lock_revision
@@ -236,9 +520,6 @@ async fn assert_invalidation_unlock(db: &BrowserFixture, lock_revision: u64) {
     );
     committed_fact(db.runtime.authority(), &mut tx, &unlock, &facts, now).await;
     tx.commit().await.unwrap();
-    db.runtime.tick().await.unwrap();
-    assert_eq!(listing_state(db).await, crate::State::Cancelled);
-    assert_eq!(count(db, listing, Command::Unlock).await, 1);
 }
 
 async fn locked_character_fixture(escrowed: bool) -> BrowserFixture {

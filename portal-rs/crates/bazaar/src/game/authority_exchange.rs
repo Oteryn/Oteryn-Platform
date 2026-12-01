@@ -279,6 +279,25 @@ impl Authority {
         listing: Uuid,
         purpose: &str,
     ) -> Result<Option<(Uuid, Uuid)>, Error> {
+        self.bind_refusal(db, listing, purpose, false).await
+    }
+
+    pub(super) async fn expired_escrow_bind(
+        &self,
+        db: &mut sqlx::PgConnection,
+        listing: Uuid,
+    ) -> Result<Option<(Uuid, Uuid)>, Error> {
+        self.bind_refusal(db, listing, "BAZAAR_LISTING_ESCROW", true)
+            .await
+    }
+
+    async fn bind_refusal(
+        &self,
+        db: &mut sqlx::PgConnection,
+        listing: Uuid,
+        purpose: &str,
+        expired: bool,
+    ) -> Result<Option<(Uuid, Uuid)>, Error> {
         let transfer: Option<Uuid> = sqlx::query_scalar("SELECT operation_id FROM bazaar_all_transfers WHERE listing_id=$1 AND purpose=$2 ORDER BY source_revision DESC LIMIT 1")
             .bind(listing).bind(purpose).fetch_optional(&mut *db).await?;
         let Some(transfer) = transfer else {
@@ -293,8 +312,18 @@ impl Authority {
             return Ok(None);
         };
         if receipt.committed
-            || text(&receipt.value, "result_code")? == "CHAR_CMD_INTENT_EXPIRED"
+            || (text(&receipt.value, "result_code")? == "CHAR_CMD_INTENT_EXPIRED") != expired
             || text(&intent.value, "purpose")? != purpose
+        {
+            return Ok(None);
+        }
+        if expired
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM character_commands WHERE id=$1)",
+            )
+            .bind(transfer)
+            .fetch_one(&mut *db)
+            .await?
         {
             return Ok(None);
         }

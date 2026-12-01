@@ -8,6 +8,7 @@ enum RefusedCharacterCustody {
     UnlockedClosed,
     SellerLock,
     RejectedBind { bind: Uuid, transfer: Uuid },
+    ExpiredBind { bind: Uuid, transfer: Uuid },
     Escrowed,
     UnpublishedBind { bind: Uuid, transfer: Uuid },
     Fenced,
@@ -259,9 +260,9 @@ impl Runtime {
         let refusal: Option<String> = row.try_get("refusal_code")?;
         if matches!(l.state, State::Draft | State::Cancelled)
             && l.kind == Kind::Character
-            && refusal.is_some()
+            && let Some(refusal) = &refusal
         {
-            self.recover_refused_character(&mut tx, &l).await?;
+            self.recover_refused_character(&mut tx, &l, refusal).await?;
             tx.commit().await?;
             return Ok(());
         }
@@ -319,7 +320,14 @@ impl Runtime {
                         Kind::Item if receipt.command == Command::Escrow => {
                             self.cancel_listing(&mut tx, id).await?;
                         }
-                        Kind::Character => self.recover_refused_character(&mut tx, &l).await?,
+                        Kind::Character => {
+                            self.recover_refused_character(
+                                &mut tx,
+                                &l,
+                                text(&receipt.value, "result_code")?,
+                            )
+                            .await?
+                        }
                         Kind::Item => {}
                     }
                 }
@@ -1050,8 +1058,9 @@ impl Runtime {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         listing: &Listing,
+        refusal: &str,
     ) -> Result<(), Error> {
-        match self.refused_character_custody(tx, listing).await? {
+        match self.refused_character_custody(tx, listing, refusal).await? {
             RefusedCharacterCustody::RejectedClosed | RefusedCharacterCustody::UnlockedClosed => {
                 if listing.state == State::Draft {
                     self.cancel_listing(tx, listing.id).await?;
@@ -1061,6 +1070,22 @@ impl Runtime {
             RefusedCharacterCustody::RejectedBind { bind, transfer } => {
                 self.retire_refused_bind(tx, bind, transfer).await?;
                 self.unlock(tx, listing).await?;
+            }
+            RefusedCharacterCustody::ExpiredBind { bind, transfer } => {
+                self.retire_refused_bind(tx, bind, transfer).await?;
+                if super::characters::cancelling_legacy_escrow_expiry(tx, listing.id).await? {
+                    self.unlock(tx, listing).await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE bazaar_authority_assets SET refusal_code=NULL WHERE listing_id=$1",
+                    )
+                    .bind(listing.id)
+                    .execute(&mut **tx)
+                    .await?;
+                    // Stage the retry before releasing the listing lock to cancellation.
+                    self.transfer(tx, listing, "BAZAAR_LISTING_ESCROW", None)
+                        .await?;
+                }
             }
             RefusedCharacterCustody::Escrowed => self.stage_return(tx, listing).await?,
             RefusedCharacterCustody::UnpublishedBind { bind, transfer } => {
@@ -1082,6 +1107,7 @@ impl Runtime {
         &self,
         db: &mut PgConnection,
         listing: &Listing,
+        refusal: &str,
     ) -> Result<RefusedCharacterCustody, Error> {
         use RefusedCharacterCustody::*;
         let locks: Vec<Uuid> = sqlx::query_scalar(
@@ -1128,6 +1154,16 @@ impl Runtime {
         }
         if no_transfer {
             return Ok(SellerLock);
+        }
+        if refusal == "CHAR_CMD_INTENT_EXPIRED" {
+            sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+                .execute(&mut *db)
+                .await?;
+            if let Some((bind, transfer)) =
+                self.authority().expired_escrow_bind(db, listing.id).await?
+            {
+                return Ok(ExpiredBind { bind, transfer });
+            }
         }
         if let Some((bind, transfer)) = self
             .authority()
