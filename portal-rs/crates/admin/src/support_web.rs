@@ -632,10 +632,11 @@ async fn render_record(
             {
                 actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
             }
-            if character_enabled {
-                if retained_character && matches!(record.status.as_str(), "active" | "expired") {
-                    actions.push(("revoke_character_sanction", &[][..]));
-                }
+            if character_enabled
+                && retained_character
+                && matches!(record.status.as_str(), "active" | "expired")
+            {
+                actions.push(("revoke_character_sanction", &[][..]));
             }
             if record.status != "pending"
                 && record
@@ -883,7 +884,7 @@ async fn change<A: AccountStateReader, B: Backend>(
     if match input.command {
         Command::CharacterSanction { create, .. } => {
             !character_enabled || (create && !s.backend.character_sanction_creation())
-        },
+        }
         Command::RevokeCharacterSanction => !character_enabled || !retained,
         _ => false,
     } {

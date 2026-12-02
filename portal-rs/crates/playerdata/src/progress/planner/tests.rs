@@ -53,7 +53,7 @@ async fn owner_gets_one_due_reminder_and_can_complete_it() -> Result<(), Box<dyn
         sqlx::query("CREATE TABLE accounts (id uuid PRIMARY KEY, status text, email_verified_at timestamptz)").execute(&pool).await?;
         sqlx::raw_sql(include_str!("../../../../../migrations/20261125100026_gap47_journal_goals.sql"))
             .execute(&pool).await?;
-        sqlx::raw_sql(include_str!("../../../../../migrations/20261202160001_playerdata_goal_requests.sql"))
+        sqlx::raw_sql(include_str!("../../../../../migrations/20261202160010_playerdata_goal_requests.sql"))
             .execute(&pool).await?;
         let owner = Uuid::now_v7();
         let other = Uuid::now_v7();

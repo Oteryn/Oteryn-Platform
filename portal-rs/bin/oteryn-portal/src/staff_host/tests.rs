@@ -655,6 +655,7 @@ async fn auth_regression_login_recovery_links_follow_locales_hosts_and_flags() -
                     DeliveryKey::parse(&"11".repeat(32)).ok_or("delivery key")?,
                     sessions,
                     Enabled(true),
+                    true,
                 ));
             }
             let flags = if enabled {

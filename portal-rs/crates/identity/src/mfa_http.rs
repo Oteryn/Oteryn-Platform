@@ -1,7 +1,7 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
 use crate::login_http::{
-    RecoveryLinks, TurnstileAdmission, TurnstileForm, oauth_query, oauth_return, record_password_submission,
-    submission_source,
+    RecoveryLinks, TurnstileAdmission, TurnstileForm, oauth_query, oauth_return,
+    record_password_submission, submission_source,
 };
 use crate::staff_host::{self, StaffHost};
 use askama::Template;
@@ -971,8 +971,7 @@ async fn email(
     Extension(session): Extension<BrowserSession>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
-    uri: Uri,
-    staff: Option<Extension<StaffHost>>,
+    (uri, staff): (Uri, Option<Extension<StaffHost>>),
 ) -> Result<Response, StatusCode> {
     let target = staff.is_none().then(|| oauth_return(&uri)).flatten();
     if session.account_id().await.is_some() {

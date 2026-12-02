@@ -606,17 +606,17 @@ impl Transport for BusyStripe {
                 form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes()).collect();
             let path = request.uri().path();
             let data = match path {
-                "/v1/account" => return Ok(serde_json::to_vec(&json!({"id":MERCHANT})).unwrap()),
+                "/v1/account" => {
+                    return serde_json::to_vec(&json!({"id":MERCHANT}))
+                        .map_err(|_| Error::Unavailable);
+                }
                 "/v1/charges" => {
                     let start = match query.get("starting_after") {
-                        Some(cursor) => {
-                            cursor
-                                .strip_prefix("ch_busy_")
-                                .unwrap()
-                                .parse::<usize>()
-                                .unwrap()
-                                + 1
-                        }
+                        Some(cursor) => cursor
+                            .strip_prefix("ch_busy_")
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .and_then(|value| value.checked_add(1))
+                            .ok_or(Error::InvalidInput)?,
                         None => {
                             self.first_charge_pages.fetch_add(1, Ordering::Relaxed);
                             0

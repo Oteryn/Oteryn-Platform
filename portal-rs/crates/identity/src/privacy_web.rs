@@ -382,8 +382,16 @@ mod http_tests {
         assert!(html.contains("Privacy and language"));
         assert!(html.contains(r#"name="baseline" value="0""#));
         for (lang, section, label) in [
-            ("en", "Portal journal settings", "Disable journal in the portal"),
-            ("pl", "Ustawienia dziennika w portalu", "Wyłącz dziennik w portalu"),
+            (
+                "en",
+                "Portal journal settings",
+                "Disable journal in the portal",
+            ),
+            (
+                "pl",
+                "Ustawienia dziennika w portalu",
+                "Wyłącz dziennik w portalu",
+            ),
         ] {
             let path = format!("/{lang}/account/privacy");
             let action = format!("{path}?action=journal-opt-out");

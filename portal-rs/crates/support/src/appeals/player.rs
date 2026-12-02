@@ -171,7 +171,7 @@ pub(super) async fn change(
     )
     .bind(id)
     .bind(owner)
-    .bind(typed_revision.is_some())
+    .bind(typed.is_some())
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;

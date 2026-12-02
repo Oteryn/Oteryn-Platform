@@ -289,13 +289,25 @@ impl Terminations {
         proof: &ActorProof,
         current_password: &str,
     ) -> Result<()> {
+        // Password verification is expensive. Keep it outside the account lock
+        // so cancellation and finalization only contend during their mutations.
+        let password_hash: String = sqlx::query_scalar(
+            "SELECT password_hash FROM accounts WHERE id=$1 AND status IN ('active','suspended')",
+        )
+        .bind(account)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::Unavailable)?;
+        verify_password(current_password, password_hash.clone()).await?;
+
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         let locked = lock(&mut tx, account).await?.ok_or(Error::Unavailable)?;
-        if !matches!(locked.status.as_str(), "active" | "suspended") {
+        if !matches!(locked.status.as_str(), "active" | "suspended")
+            || locked.password_hash != password_hash
+        {
             return Err(Error::Unavailable);
         }
-        verify_password(current_password, locked.password_hash).await?;
         let termination = pending(&mut tx, account).await?;
         self.boundary.authorize(&mut tx, account, proof).await?;
         let termination = termination.ok_or(Error::NoPending)?;

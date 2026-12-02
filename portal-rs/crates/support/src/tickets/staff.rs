@@ -352,9 +352,19 @@ impl Backend for StaffSupport {
         id: Uuid,
         after: Option<Uuid>,
     ) -> std::result::Result<Record, StaffError> {
-        self.load_record(area, id, after)
-            .await
-            .map(|(record, _)| record)
+        let (mut record, character) = self.load_record(area, id, after, true).await?;
+        if let Some(character) = character {
+            record.messages.push(StaffMessage {
+                id: None,
+                body: format!(
+                    "{} · {}",
+                    character.profile.as_str(),
+                    character.character_id
+                ),
+                internal: false,
+            });
+        }
+        Ok(record)
     }
 
     async fn load_enforcement(
@@ -362,7 +372,7 @@ impl Backend for StaffSupport {
         id: Uuid,
         after: Option<Uuid>,
     ) -> std::result::Result<(Record, Option<CharacterEnforcement>), StaffError> {
-        self.load_record(Area::Enforcement, id, after).await
+        self.load_record(Area::Enforcement, id, after, false).await
     }
 
     async fn apply(
@@ -479,6 +489,7 @@ impl StaffSupport {
         area: Area,
         id: Uuid,
         after: Option<Uuid>,
+        use_queue_title: bool,
     ) -> std::result::Result<(Record, Option<CharacterEnforcement>), StaffError> {
         self.available(area)?;
         if area == Area::Tickets {
@@ -518,6 +529,7 @@ impl StaffSupport {
             }
             _ => {
                 "SELECT q.id,q.lock_version,coalesce(d.public_reason,q.public_reason) AS title,
+                    q.public_reason AS queue_title,
                     CASE WHEN EXISTS (SELECT FROM sanctions s WHERE s.id=q.id AND s.withdrawn)
                          THEN 'withdrawn' ELSE q.status END AS status,
                     q.message AS public_message,q.outcome AS public_outcome,
@@ -591,7 +603,11 @@ impl StaffSupport {
                     enforcement,
                     id: row.try_get("id")?,
                     version: row.try_get("lock_version")?,
-                    title: row.try_get("title")?,
+                    title: row.try_get(if area == Area::Enforcement && use_queue_title {
+                        "queue_title"
+                    } else {
+                        "title"
+                    })?,
                     status: row.try_get("status")?,
                     appeal_status: row.try_get("appeal_status")?,
                     messages,

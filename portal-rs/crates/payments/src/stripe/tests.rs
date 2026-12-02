@@ -2452,6 +2452,18 @@ async fn postgres_checkout_review_preserves_binding_and_projects_unbound_review(
         ..QualifiedRemote::default()
     });
     let (h, mut worker) = Harness::qualified_at(remote.clone(), Some(20261130200000)).await?;
+    // The current capture handler needs this independent table while the
+    // checkout repair migration remains pending for the upgrade assertions.
+    let dispute_history = oteryn_db::MIGRATOR
+        .iter()
+        .find(|migration| migration.version == 20261202160012)
+        .ok_or("missing Stripe dispute history migration")?;
+    sqlx::migrate::Migrate::apply(
+        &mut *h.pool.acquire().await?,
+        "_sqlx_migrations",
+        dispute_history,
+    )
+    .await?;
     let order = h.new_order().await?;
     assert!(matches!(
         h.coins.checkout(h.payer, order.order_id).await,
@@ -4086,7 +4098,7 @@ async fn postgres_dispute_settles_attempted_refund_without_payout() -> TestResul
 async fn postgres_combined_precredit_losses_terminalize_payment_intent() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let (h, _) =
-        Harness::qualified_at(Arc::new(QualifiedRemote::default()), Some(20261201160000)).await?;
+        Harness::qualified_at(Arc::new(QualifiedRemote::default()), Some(20261202160759)).await?;
     let order = h.new_order().await?;
     let timestamp = webhook::now()?;
     h.start(&order).await?;
@@ -4436,7 +4448,7 @@ async fn postgres_refund_retries_dead_job_inside_the_original_stripe_key_window(
 
 #[tokio::test]
 async fn postgres_full_capture_refund_combines_prior_clawback_and_exact_lot_payout() -> TestResult {
-    let (h, provider) = Harness::qualified_at(Arc::default(), Some(20261201160000)).await?;
+    let (h, provider) = Harness::qualified_at(Arc::default(), Some(20261202162107)).await?;
     let order = capture_refund_order(&h).await?;
     let timestamp = webhook::now()?;
     let notice = |id, cumulative| {

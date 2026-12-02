@@ -179,7 +179,7 @@ impl Database {
         .execute(&pool)
         .await?;
         sqlx::raw_sql(include_str!(
-            "../../../../migrations/20261202160002_support_atlas_report_publication.sql"
+            "../../../../migrations/20261202160013_support_atlas_report_publication.sql"
         ))
         .execute(&pool)
         .await?;

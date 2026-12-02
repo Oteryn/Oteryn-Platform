@@ -2346,13 +2346,6 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
         .next()
         .unwrap()
         .to_owned();
-    let request = body
-        .split("name=\"request\" value=\"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap();
     // Support data and actions stay refused for the moderator.
     let search = app(moderator, true)
         .oneshot(

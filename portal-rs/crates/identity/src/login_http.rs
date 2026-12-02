@@ -152,10 +152,9 @@ async fn page(
     session: &BrowserSession,
     failed: bool,
     passkeys_enabled: bool,
-    staff: Option<&StaffHost>,
+    (staff, target): (Option<&StaffHost>, Option<&str>),
     recovery_links: RecoveryLinks,
     turnstile: Widget,
-    target: Option<&str>,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
         lang: language.code(),
@@ -205,6 +204,12 @@ pub(crate) async fn take_recovery_notice(
         language.code(),
     ))
 }
+type LoginExtensions = (
+    Option<Extension<StaffHost>>,
+    Option<Extension<RecoveryLinks>>,
+    Option<Extension<oteryn_identity::recovery_key::FeatureFlags>>,
+);
+
 async fn show(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
@@ -212,11 +217,7 @@ async fn show(
     headers: HeaderMap,
     Extension(nonce): Extension<CspNonce>,
     verifier: Option<Extension<Verifier>>,
-    staff: Option<Extension<StaffHost>>,
-    (links, flags): (
-        Option<Extension<RecoveryLinks>>,
-        Option<Extension<oteryn_identity::recovery_key::FeatureFlags>>,
-    ),
+    (staff, links, flags): LoginExtensions,
 ) -> Result<Response, StatusCode> {
     let target = staff.is_none().then(|| oauth_return(&uri)).flatten();
     if staff.is_none() && target.is_none() {
@@ -250,10 +251,9 @@ async fn show(
         &session,
         failed,
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
-        staff.as_deref(),
+        (staff.as_deref(), target.as_deref()),
         RecoveryLinks::for_login(links, flags.as_deref(), staff.is_some()),
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
-        target.as_deref(),
     )
     .await
 }
@@ -280,11 +280,7 @@ async fn submit(
         TurnstileForm,
         Option<Extension<TurnstileAdmission>>,
     ),
-    staff: Option<Extension<StaffHost>>,
-    (links, flags): (
-        Option<Extension<RecoveryLinks>>,
-        Option<Extension<oteryn_identity::recovery_key::FeatureFlags>>,
-    ),
+    (staff, links, flags): LoginExtensions,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     let target = staff.is_none().then(|| oauth_return(&uri)).flatten();
@@ -294,10 +290,9 @@ async fn submit(
             &session,
             false,
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
-            staff.as_deref(),
+            (staff.as_deref(), target.as_deref()),
             RecoveryLinks::for_login(links, flags.as_deref(), staff.is_some()),
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
-            target.as_deref(),
         )
         .await;
     }
@@ -494,7 +489,11 @@ async fn establish(
             .retire_with(LOGIN_FAILED, true)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        return Ok(redirect(&login_location(language, staff, target.as_deref())));
+        return Ok(redirect(&login_location(
+            language,
+            staff,
+            target.as_deref(),
+        )));
     }
     crate::sessions_http::complete_login(pool, session, id).await?;
     if let Some(staff) = staff {
@@ -637,5 +636,9 @@ pub(crate) fn login_location(
     staff: Option<&StaffHost>,
     target: Option<&str>,
 ) -> String {
-    format!("{}{}", StaffHost::login_url(language, staff), oauth_query(target))
+    format!(
+        "{}{}",
+        StaffHost::login_url(language, staff),
+        oauth_query(target)
+    )
 }

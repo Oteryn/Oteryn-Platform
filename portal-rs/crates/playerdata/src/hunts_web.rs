@@ -521,7 +521,14 @@ async fn index(
             String::new(),
             next.map(|offset| next_page_query(&filter, offset)),
         ),
-        Err(Error::Unavailable) => page(&lang, Vec::new(), page_size, "unavailable", String::new(), None),
+        Err(Error::Unavailable) => page(
+            &lang,
+            Vec::new(),
+            page_size,
+            "unavailable",
+            String::new(),
+            None,
+        ),
         Err(error) => status(error).into_response(),
     }
 }

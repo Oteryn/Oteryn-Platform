@@ -776,7 +776,7 @@ impl Mfa {
             Self::refuse(tx, Some(id)).await?;
             return Ok(None);
         };
-        let grant = Self::token(&mut tx, id, &state, &hash, "grant", None, 86400).await?;
+        let grant = Self::token(&mut tx, id, &state, &hash, "grant", 86400).await?;
         tx.commit().await?;
         Ok(Some(grant))
     }

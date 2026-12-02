@@ -44,6 +44,3 @@ missing = This sanction page is unavailable.
 unavailable = Sanction history is temporarily unavailable. Try again later.
 account-navigation = Account navigation
 account = My account
-
-MUTE = Mute
-JAIL = Jail

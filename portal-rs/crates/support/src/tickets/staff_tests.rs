@@ -855,9 +855,9 @@ struct CharacterFixture<'a> {
 }
 
 impl CharacterFixture<'_> {
-    const AREA: &str = "moderation/enforcement";
-    const REVOKE: &str = "lock_version=1&action=revoke_character_sanction";
-    const ACCEPT: &str =
+    const AREA: &'static str = "moderation/enforcement";
+    const REVOKE: &'static str = "lock_version=1&action=revoke_character_sanction";
+    const ACCEPT: &'static str =
         "lock_version=1&action=appeal&appeal_status=accepted&appeal_outcome=Accepted";
 
     async fn issue(&self, typed: bool, appeal: bool) -> TestResult<Uuid> {

@@ -227,8 +227,6 @@ impl Dispatch {
             "SELECT o.id FROM coin_purchase_orders o
              JOIN payment_intents i ON i.id=o.payment_intent_id AND i.account_id=o.payer_account_id
              WHERE o.id=ANY($1) AND o.environment=$2 AND i.provider=$3
-                    AND o.id::text=j.payload->>'order'
-                    AND o.payment_intent_id::text=j.payload->>'intent'
                AND i.amount=o.minor_units AND i.currency=o.currency
                AND ($3='test' OR EXISTS (
                    SELECT FROM stripe_checkouts s
@@ -455,9 +453,14 @@ impl Dispatch {
         tx.commit().await?;
 
         let mut disputed_refusal = false;
-        if send && self.post_enabled && remaining_ms > 0
+        if send
+            && self.post_enabled
+            && remaining_ms > 0
             && (stripe.merchant().is_none()
-                || !stripe.pending_dispute_loss(refund.order).await?.is_some_and(|loss| loss.full_debit))
+                || !stripe
+                    .pending_dispute_loss(refund.order)
+                    .await?
+                    .is_some_and(|loss| loss.full_debit))
         {
             let deadline = started + Duration::from_millis(remaining_ms.min(KEY_WINDOW_MS) as u64);
             match stripe
@@ -474,7 +477,9 @@ impl Dispatch {
             }
         }
         if (readback_on_failure || disputed_refusal)
-            && self.recover_stripe(stripe, refund, tagged, disputed_refusal).await?
+            && self
+                .recover_stripe(stripe, refund, tagged, disputed_refusal)
+                .await?
         {
             return Ok(());
         }
@@ -535,7 +540,10 @@ impl Dispatch {
             self.finish(refund, outcome).await?;
         }
         let mut connection = self.pool.acquire().await?;
-        if payout_in(&mut connection, refund.order, refund.request_id).await?.is_none() {
+        if payout_in(&mut connection, refund.order, refund.request_id)
+            .await?
+            .is_none()
+        {
             return Err(Error::Unavailable);
         }
         Ok(true)
@@ -786,7 +794,9 @@ pub(crate) async fn record_dispute_refund_readback(
     let mut tx = pool.begin().await?;
     oteryn_db::mutation_budget(&mut tx).await?;
     lock_delivery_in(&mut tx, refund, environment, "stripe").await?;
-    if payout_in(&mut tx, refund.order, refund.request_id).await?.is_none()
+    if payout_in(&mut tx, refund.order, refund.request_id)
+        .await?
+        .is_none()
         && dispute_refund_readback_in(&mut tx, refund.request_id, event)
             .await?
             .is_none()

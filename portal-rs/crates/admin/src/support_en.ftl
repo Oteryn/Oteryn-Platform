@@ -76,3 +76,4 @@ game-replaced = Game replaced the sanction
 game-revoked = Game revoked the sanction
 game-expired = Game confirmed the sanction expired
 game-rejected = Game rejected the command
+game-confirmed = Decision confirmed by Game

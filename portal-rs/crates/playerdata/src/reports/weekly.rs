@@ -12,6 +12,7 @@ use uuid::Uuid;
 pub const SCHEDULE_JOB: &str = "journal.weekly-email.schedule";
 pub const DELIVERY_JOB: &str = "journal.weekly-email.deliver";
 pub const DELIVERY_MODE_ENV: &str = "OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY";
+const MAX_DELIVERY_ATTEMPTS: i32 = 5;
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Serialize, Deserialize)]
@@ -139,11 +140,30 @@ impl WeeklyEmail {
             &key,
             OffsetDateTime::now_utc(),
             // Retry source and lease failures until an SMTP handoff starts.
-            5,
+            MAX_DELIVERY_ATTEMPTS,
         )
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub async fn deliver_queued(&self, job: &Job) -> Result<()> {
+        let result = self.deliver(job).await;
+        if result == Err(Error::UnconfirmedHandoff) {
+            // The handler observed the failure and will acknowledge its live
+            // claim. Further attempts can report the persisted fence but cannot
+            // call SMTP. An abandoned claim retains its single-handoff budget.
+            sqlx::query(
+                "UPDATE outbox SET max_attempts=GREATEST(max_attempts,$3)
+                 WHERE id=$1 AND attempts=$2 AND state='running' AND leased_until>clock_timestamp()",
+            )
+            .bind(job.id)
+            .bind(job.attempts)
+            .bind(MAX_DELIVERY_ATTEMPTS)
+            .execute(&self.reports.pool)
+            .await?;
+        }
+        result
     }
 
     pub async fn deliver(&self, job: &Job) -> Result<()> {
@@ -177,9 +197,13 @@ impl WeeklyEmail {
         // Avoid report I/O for a recipient who already withdrew consent.
         let mut preflight = self.reports.pool.begin().await?;
         oteryn_db::mutation_budget(&mut preflight).await?;
-        let eligible = recipient(&mut preflight, reference.account_id, Some(reference.week_start))
-            .await?
-            .is_some();
+        let eligible = recipient(
+            &mut preflight,
+            reference.account_id,
+            Some(reference.week_start),
+        )
+        .await?
+        .is_some();
         preflight.commit().await?;
         if !eligible {
             return Ok(());

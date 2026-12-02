@@ -211,6 +211,8 @@ async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> T
         StatusCode::NOT_FOUND
     );
     let path = format!("/en{mailed_path}");
+    let app = router(service, SessionLayer::new(db.pool.clone()), false)
+        .fallback(oteryn_web::redirects::redirect);
     let resumed = app
         .clone()
         .oneshot(req("GET", &mailed_path, "", "")?)

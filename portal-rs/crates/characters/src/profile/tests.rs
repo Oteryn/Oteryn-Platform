@@ -401,11 +401,27 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
         "stale character save cleared the account-wide hide"
     );
     assert_eq!(
-        http::save_form(&service, account, "Belric", b"comment=Legacy+form", 1000, &test_session(account)).await,
+        http::save_form(
+            &service,
+            account,
+            "Belric",
+            b"comment=Legacy+form",
+            1000,
+            &test_session(account)
+        )
+        .await,
         Err(Error::Conflict)
     );
     assert_eq!(
-        http::save_form(&service, account, "Belric", body.as_bytes(), 1000, &test_session(account)).await,
+        http::save_form(
+            &service,
+            account,
+            "Belric",
+            body.as_bytes(),
+            1000,
+            &test_session(account)
+        )
+        .await,
         Err(Error::Conflict),
         "a stale form cannot overwrite the character settings"
     );
@@ -550,7 +566,16 @@ async fn postgres_profile_takes_account_before_feed_like_termination()
                     };
                     let account_hide = Some(value.hide_all_characters);
                     service
-                        .save(account, "Aldric", value, 1000, SaveConditions { account_hide, ..SaveConditions::default() })
+                        .save(
+                            account,
+                            "Aldric",
+                            value,
+                            1000,
+                            SaveConditions {
+                                account_hide,
+                                ..SaveConditions::default()
+                            },
+                        )
                         .await
                         .is_ok()
                 }

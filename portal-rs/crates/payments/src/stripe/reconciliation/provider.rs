@@ -153,17 +153,18 @@ impl<'a> Scan<'a> {
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
         let mut cursor: Option<String> = None;
-        let page_budget = if endpoint == "refunds" { MAX_REFUND_PAGES } else { MAX_PAGES };
+        let page_budget = if endpoint == "refunds" {
+            MAX_REFUND_PAGES
+        } else {
+            MAX_PAGES
+        };
         for _ in 0..page_budget {
+            let after = cursor.as_deref();
             let page = self
-                .list_page(endpoint, params, cursor.as_deref(), PAGE_SIZE)
+                .list_page(endpoint, params, after, PAGE_SIZE, |page: &List<T>| {
+                    page.validate_ids(after, &id, prefix, &mut seen)
+                })
                 .await?;
-            for item in &page.data {
-                let reference = id(item);
-                if !stripe_id(reference, prefix) || !seen.insert(reference.to_owned()) {
-                    return Err(Error::Unavailable.into());
-                }
-            }
             cursor = page.data.last().map(|item| id(item).to_owned());
             rows.extend(page.data);
             if !page.has_more {
@@ -179,6 +180,7 @@ impl<'a> Scan<'a> {
         params: &[(&str, &str)],
         after: Option<&str>,
         limit: usize,
+        validate_ids: impl FnOnce(&List<T>) -> Result<(), Error> + Send,
     ) -> Result<List<T>, Error> {
         let query = {
             let mut form = form_urlencoded::Serializer::new(String::new());
@@ -194,10 +196,31 @@ impl<'a> Scan<'a> {
             if page.data.len() > limit || (page.has_more && page.data.is_empty()) {
                 return Err(Error::Unavailable);
             }
-            Ok(())
+            validate_ids(page)
         })
         .await?
         .ok_or(Error::Unavailable)
+    }
+
+    async fn dense_page<T: DeserializeOwned + Serialize>(
+        &self,
+        endpoint: &str,
+        params: &[(&str, &str)],
+        after: Option<&str>,
+        limit: usize,
+        (id, prefix): (impl Fn(&T) -> &str + Sync, &str),
+    ) -> Result<(List<T>, Option<String>), Error> {
+        let page = self
+            .list_page(endpoint, params, after, limit, |page: &List<T>| {
+                page.validate_ids(after, &id, prefix, &mut BTreeSet::new())
+            })
+            .await?;
+        let next = if page.has_more {
+            page.data.last().map(|row| id(row).to_owned())
+        } else {
+            None
+        };
+        Ok((page, next))
     }
 
     pub(super) async fn list_fact_page(
@@ -220,10 +243,15 @@ impl<'a> Scan<'a> {
         let mut facts = BTreeMap::new();
         let next = match cursor.source {
             PageSource::Charges => {
-                let page: List<Charge> = self
-                    .list_page("charges", &created, after, DENSE_PAGE_SIZE)
+                let (page, next) = self
+                    .dense_page(
+                        "charges",
+                        &created,
+                        after,
+                        DENSE_PAGE_SIZE,
+                        (|row: &Charge| &row.id, "ch_"),
+                    )
                     .await?;
-                let next = page.next_cursor(after, |row| &row.id, "ch_")?;
                 for charge in page.data {
                     if let Some(fact) = self.charge_fact(&charge, "charge")? {
                         facts.insert(("charge", charge.id), fact);
@@ -232,10 +260,15 @@ impl<'a> Scan<'a> {
                 next
             }
             PageSource::Refunds => {
-                let page: List<Refund> = self
-                    .list_page("refunds", &created, after, DENSE_PAGE_SIZE)
+                let (page, next) = self
+                    .dense_page(
+                        "refunds",
+                        &created,
+                        after,
+                        DENSE_PAGE_SIZE,
+                        (|row: &Refund| &row.id, "re_"),
+                    )
                     .await?;
-                let next = page.next_cursor(after, |row| &row.id, "re_")?;
                 let charges = refund_charges(page.data)?;
                 for charge in charges {
                     let key = ("refund", charge);
@@ -245,10 +278,15 @@ impl<'a> Scan<'a> {
                 next
             }
             PageSource::Disputes => {
-                let page: List<Dispute> = self
-                    .list_page("disputes", &created, after, DENSE_PAGE_SIZE)
+                let (page, next) = self
+                    .dense_page(
+                        "disputes",
+                        &created,
+                        after,
+                        DENSE_PAGE_SIZE,
+                        (|row: &Dispute| &row.id, "dp_"),
+                    )
                     .await?;
-                let next = page.next_cursor(after, |row| &row.id, "dp_")?;
                 for dispute in page.data {
                     facts.insert(("dispute", dispute.id.clone()), self.dispute_fact(dispute)?);
                 }
@@ -256,8 +294,15 @@ impl<'a> Scan<'a> {
             }
             PageSource::Payouts => {
                 // Each completed payout can require its own statement reads.
-                let page: List<Payout> = self.list_page("payouts", &arrival, after, 1).await?;
-                let next = page.next_cursor(after, |row| &row.id, "po_")?;
+                let (page, next) = self
+                    .dense_page(
+                        "payouts",
+                        &arrival,
+                        after,
+                        1,
+                        (|row: &Payout| &row.id, "po_"),
+                    )
+                    .await?;
                 for payout in page.data {
                     facts.insert(
                         ("payout", payout.id.clone()),
@@ -482,25 +527,23 @@ impl<'a> Scan<'a> {
 }
 
 impl<T> List<T> {
-    fn next_cursor(
+    fn validate_ids(
         &self,
         after: Option<&str>,
         id: impl Fn(&T) -> &str,
         prefix: &str,
-    ) -> Result<Option<String>, Error> {
-        let mut seen = BTreeSet::new();
+        seen: &mut BTreeSet<String>,
+    ) -> Result<(), Error> {
         for item in &self.data {
             let reference = id(item);
-            if !stripe_id(reference, prefix) || after == Some(reference) || !seen.insert(reference)
+            if !stripe_id(reference, prefix)
+                || after == Some(reference)
+                || !seen.insert(reference.to_owned())
             {
                 return Err(Error::Unavailable);
             }
         }
-        Ok(if self.has_more {
-            self.data.last().map(|item| id(item).to_owned())
-        } else {
-            None
-        })
+        Ok(())
     }
 }
 

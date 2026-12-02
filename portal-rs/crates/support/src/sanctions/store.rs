@@ -639,11 +639,11 @@ impl Service {
             .bind(id).bind(target).fetch_optional(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
         if !matches!(command, Command::RevokeCharacterSanction)
             && enforcement_decisions::enforcement_owner(tx, id)
-            .await
-            .map_err(super::staff_error)?
-            .is_some()
+                .await
+                .map_err(super::staff_error)?
+                .is_some()
         {
-            if matches!(command, Command::Sanction { create: true, .. }) {
+            if !matches!(command, Command::CharacterSanction { create: false, .. }) {
                 return Err(StaffError::Conflict);
             }
             let (before, after) = self

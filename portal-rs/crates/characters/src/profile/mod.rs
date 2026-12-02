@@ -312,9 +312,12 @@ impl Service {
             name,
             value,
             now,
-            SaveConditions { account_hide, ..SaveConditions::default() },
+            SaveConditions {
+                account_hide,
+                ..SaveConditions::default()
+            },
         )
-            .await
+        .await
     }
 
     async fn update_with_account_hide(
@@ -387,7 +390,10 @@ impl Service {
         let previous = Self::preferences(&mut tx, account, id)
             .await
             .map_err(SaveError::Domain)?;
-        if conditions.baseline.is_some_and(|baseline| baseline != previous.baseline()) {
+        if conditions
+            .baseline
+            .is_some_and(|baseline| baseline != previous.baseline())
+        {
             return Err(SaveError::Domain(Error::Conflict));
         }
         if value.is_main_character {

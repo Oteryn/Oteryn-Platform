@@ -267,9 +267,7 @@ impl Command {
             Self::Sanction { create: true, .. } => "support.enforcement_created",
             Self::Sanction { .. }
             | Self::CharacterSanction { create: false, .. }
-            | Self::RevokeCharacterSanction => {
-                "support.enforcement_updated"
-            }
+            | Self::RevokeCharacterSanction => "support.enforcement_updated",
             Self::ApproveSanction => "support.enforcement_approved",
             Self::WithdrawSanction => "support.enforcement_withdrawn",
             Self::IssueGameSanction(_) | Self::CharacterSanction { create: true, .. } => {

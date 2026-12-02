@@ -76,3 +76,4 @@ game-replaced = Gra zastąpiła karę
 game-revoked = Gra uchyliła karę
 game-expired = Gra potwierdziła wygaśnięcie kary
 game-rejected = Gra odrzuciła polecenie
+game-confirmed = Decyzja potwierdzona przez grę

@@ -519,11 +519,7 @@ fn register_playerdata_jobs(
 
 impl Handler for weekly::WeeklyEmail {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
-        Box::pin(async move {
-            weekly::WeeklyEmail::deliver(self, job)
-                .await
-                .map_err(|e| e.to_string())
-        })
+        Box::pin(async move { self.deliver_queued(job).await.map_err(|e| e.to_string()) })
     }
 }
 

@@ -8,4 +8,11 @@ SET max_attempts = 1,
                       ELSE last_error END,
     updated_at = clock_timestamp()
 WHERE kind = 'journal.weekly-email.deliver'
-  AND state IN ('pending', 'running');
+  AND state IN ('pending', 'running')
+  -- Persisted handoff evidence prevents a repeat SMTP call. A running legacy
+  -- claim with that fence can be recovered to record the unknown outcome.
+  AND NOT (state = 'running' AND EXISTS (
+      SELECT FROM pd_report_deliveries d
+      WHERE d.handoff_started_at IS NOT NULL
+        AND outbox.idempotency_key = d.account_id::text || ':' || d.week_start::text
+  ));

@@ -458,7 +458,6 @@ impl Reports {
         })
     }
 
-
     pub async fn email_enabled(&self, account: Uuid) -> Result<bool> {
         Ok(self.email_state(account).await?.enabled)
     }

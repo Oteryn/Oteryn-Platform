@@ -1266,7 +1266,7 @@ fn oauth_request(
     path: &str,
     cookie: &str,
     body: String,
-) -> axum::http::Request<axum::body::Body> {
+) -> Result<axum::http::Request<axum::body::Body>, axum::http::Error> {
     axum::http::Request::builder()
         .method(method)
         .uri(path)
@@ -1276,7 +1276,6 @@ fn oauth_request(
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 8080))))
         .body(axum::body::Body::from(body))
-        .expect("OAuth browser test request")
 }
 fn oauth_cookie(response: &Response) -> Result<&str, Box<dyn std::error::Error>> {
     Ok(response
@@ -1343,14 +1342,14 @@ async fn oauth_tabs_resume_their_own_authorize_attempt() -> OAuthTestResult {
     );
     let r = app
         .clone()
-        .oneshot(oauth_request("GET", &first, "", String::new()))
+        .oneshot(oauth_request("GET", &first, "", String::new())?)
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
     let guest = oauth_cookie(&r)?.to_owned();
     let login_first = r.headers()[header::LOCATION].to_str()?.to_owned();
     let r = app
         .clone()
-        .oneshot(oauth_request("GET", &second, &guest, String::new()))
+        .oneshot(oauth_request("GET", &second, &guest, String::new())?)
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
     let login_second = r.headers()[header::LOCATION].to_str()?.to_owned();
@@ -1361,14 +1360,14 @@ async fn oauth_tabs_resume_their_own_authorize_attempt() -> OAuthTestResult {
             "/oauth/authorize?unrecognized=1",
             &guest,
             String::new(),
-        ))
+        )?)
         .await?;
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     assert!(!r.headers().contains_key(header::LOCATION));
 
     let (action, csrf) = oauth_form(
         app.clone()
-            .oneshot(oauth_request("GET", &login_first, &guest, String::new()))
+            .oneshot(oauth_request("GET", &login_first, &guest, String::new())?)
             .await?,
     )
     .await?;
@@ -1380,7 +1379,7 @@ async fn oauth_tabs_resume_their_own_authorize_attempt() -> OAuthTestResult {
             &action,
             &guest,
             format!("_csrf={csrf}&email={OAUTH_EMAIL}&password=bad"),
-        ))
+        )?)
         .await?;
     assert_eq!(bad.status(), StatusCode::FOUND);
     assert_eq!(bad.headers()[header::LOCATION], login_first);
@@ -1391,7 +1390,7 @@ async fn oauth_tabs_resume_their_own_authorize_attempt() -> OAuthTestResult {
             &action,
             &guest,
             format!("_csrf={csrf}&email={OAUTH_EMAIL}&password=test+password"),
-        ))
+        )?)
         .await?;
     assert_eq!(good.status(), StatusCode::FOUND);
     assert_eq!(good.headers()[header::LOCATION], first);
@@ -1403,14 +1402,14 @@ async fn oauth_tabs_resume_their_own_authorize_attempt() -> OAuthTestResult {
             &login_second,
             signed_in,
             String::new(),
-        ))
+        )?)
         .await?;
     assert_eq!(other.status(), StatusCode::FOUND);
     assert_eq!(other.headers()[header::LOCATION], second);
     for target in [&first, &second] {
         assert_eq!(
             app.clone()
-                .oneshot(oauth_request("GET", target, signed_in, String::new()))
+                .oneshot(oauth_request("GET", target, signed_in, String::new())?)
                 .await?
                 .status(),
             StatusCode::OK
@@ -1422,7 +1421,7 @@ async fn oauth_tabs_resume_their_own_authorize_attempt() -> OAuthTestResult {
             "/en/login?oauth_return=https%3A%2F%2Felsewhere.example",
             signed_in,
             String::new(),
-        ))
+        )?)
         .await?;
     assert_eq!(external.headers()[header::LOCATION], "/en/");
     db.close().await?;
@@ -1457,7 +1456,7 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
     let target = format!("/oauth/authorize?{fields}");
     let guest = app
         .clone()
-        .oneshot(oauth_request("GET", &target, "", String::new()))
+        .oneshot(oauth_request("GET", &target, "", String::new())?)
         .await?;
     let cookie = oauth_cookie(&guest)?.to_owned();
     let csrf: String = sqlx::query_scalar(
@@ -1474,7 +1473,7 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
     ] {
         let r = app
             .clone()
-            .oneshot(oauth_request(method, path, &cookie, body))
+            .oneshot(oauth_request(method, path, &cookie, body)?)
             .await?;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         let returned = r.headers()[header::LOCATION].to_str()?.to_owned();
@@ -1487,7 +1486,7 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
     let location = location.ok_or("step-up URL")?;
     let (action, form_csrf) = oauth_form(
         app.clone()
-            .oneshot(oauth_request("GET", &location, &cookie, String::new()))
+            .oneshot(oauth_request("GET", &location, &cookie, String::new())?)
             .await?,
     )
     .await?;
@@ -1502,7 +1501,7 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
     ] {
         let refused = app
             .clone()
-            .oneshot(oauth_request("POST", &action, &cookie, body))
+            .oneshot(oauth_request("POST", &action, &cookie, body)?)
             .await?;
         assert_eq!(refused.status(), status);
     }
@@ -1513,7 +1512,7 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
             &action,
             &cookie,
             format!("_csrf={csrf}&code={code}"),
-        ))
+        )?)
         .await?;
     assert_eq!(good.status(), StatusCode::FOUND);
     assert_eq!(good.headers()[header::LOCATION], target);
@@ -1531,19 +1530,19 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
             &action,
             elevated,
             format!("_csrf={elevated_csrf}&code={code}"),
-        ))
+        )?)
         .await?;
     assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(
         app.clone()
-            .oneshot(oauth_request("GET", &target, elevated, String::new()))
+            .oneshot(oauth_request("GET", &target, elevated, String::new())?)
             .await?
             .status(),
         StatusCode::OK
     );
     assert_eq!(
         app.clone()
-            .oneshot(oauth_request("GET", &target, &cookie, String::new()))
+            .oneshot(oauth_request("GET", &target, &cookie, String::new())?)
             .await?
             .status(),
         StatusCode::SEE_OTHER
@@ -1554,7 +1553,7 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
             "/oauth/authorize",
             elevated,
             format!("{fields}&decision=approve&_csrf={elevated_csrf}"),
-        ))
+        )?)
         .await?;
     assert_eq!(approved.status(), StatusCode::FOUND);
     let callback = approved.headers()[header::LOCATION].to_str()?;
