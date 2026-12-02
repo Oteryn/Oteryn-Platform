@@ -17,3 +17,4 @@ deaths = Show deaths
 kills = Show kills
 online-time = Show online time
 comment = Public comment (500 characters)
+conflict = These settings changed since you opened the form. Review the current values and try again.

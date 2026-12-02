@@ -605,10 +605,22 @@ async fn display_round_trip(
         )
         .await?;
     assert_eq!(initial.status(), StatusCode::OK);
+    let baseline = |html: &str| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(html
+            .split_once("name=\"baseline\" value=\"")
+            .ok_or("missing baseline")?
+            .1
+            .split_once('"')
+            .ok_or("invalid baseline")?
+            .0
+            .to_owned())
+    };
+    let initial = axum::body::to_bytes(initial.into_body(), 65536).await?;
+    let original = baseline(std::str::from_utf8(&initial)?)?;
     let saved = app
         .clone()
         .oneshot(request(format!(
-            "_csrf={csrf}&display_name=%20%3Cb%3EAlias%3C%2Fb%3E%20&locale=pl"
+            "_csrf={csrf}&baseline={original}&display_name=%20%3Cb%3EAlias%3C%2Fb%3E%20&locale=pl"
         ))?)
         .await?;
     assert_eq!(saved.status(), StatusCode::OK);
@@ -619,6 +631,16 @@ async fn display_round_trip(
     )?;
     assert!(confirmed.contains("Display settings saved."));
     assert!(confirmed.contains("value=\"pl\" selected"));
+    let stale = app
+        .clone()
+        .oneshot(request(format!(
+            "_csrf={csrf}&baseline={original}&display_name=Stale&locale=en"
+        ))?)
+        .await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let stale = axum::body::to_bytes(stale.into_body(), 65536).await?;
+    assert!(std::str::from_utf8(&stale)?.contains("value=\"pl\" selected"));
+    let latest = baseline(&confirmed)?;
     let current = app
         .clone()
         .oneshot(
@@ -675,7 +697,7 @@ async fn display_round_trip(
     let failed = app
         .clone()
         .oneshot(request(format!(
-            "_csrf={csrf}&display_name=Changed&locale=en"
+            "_csrf={csrf}&baseline={latest}&display_name=Changed&locale=en"
         ))?)
         .await?;
     assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -684,7 +706,7 @@ async fn display_round_trip(
         .bind(owner).execute(pool).await?;
     let refused = app
         .oneshot(request(format!(
-            "_csrf={csrf}&display_name=Refused&locale=en"
+            "_csrf={csrf}&baseline={latest}&display_name=Refused&locale=en"
         ))?)
         .await?;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);

@@ -2322,3 +2322,86 @@ async fn postgres_operator_reconciles_only_matching_current_closure_evidence() -
     assert!(!s.finalize(account).await?);
     db.close().await
 }
+
+#[tokio::test]
+async fn email_change_and_close_command_exclude_each_other() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let boundary = boundary(settings(), Arc::new(Recovery(AtomicU64::new(3))));
+    let service = service(&db, boundary.clone());
+    let closure = request(&service, account).await;
+    db.due(closure.id).await?;
+    let live_change: Uuid = sqlx::query_scalar("INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+        confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until)
+        SELECT id,'primary',email,'pending@example.invalid',sha256('confirm'),sha256('revert'),true,
+            now(),now()+interval '8 days',now()+interval '30 days' FROM accounts WHERE id=$1 RETURNING id")
+        .bind(account).fetch_one(&db.pool).await?;
+    let lifecycle = serde_json::to_vec(&wire::LifecycleRequest {
+        contract_version: 2,
+        operation: "ReadAccountClosureLifecycleV1".into(),
+        source_authority: "oteryn:character-authority:primary".into(),
+        account_id: account.to_string(),
+        termination_id: closure.id.to_string(),
+        recovery_generation: "3".into(),
+        audience: "OTERYN_PLATFORM_CHARACTER_AUTHORITY".into(),
+    })?;
+    assert_eq!(service.run_worker(1).await?.blocked, 1);
+    let issued = || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT close_operation_id IS NOT NULL FROM plat3_closure_work WHERE termination_id=$1",
+        )
+        .bind(closure.id)
+        .fetch_one(&db.pool)
+    };
+    assert!(!issued().await?);
+    assert!(matches!(
+        boundary.read_lifecycle(&db.pool, &lifecycle).await,
+        Err(Error::UnknownState)
+    ));
+    sqlx::query("UPDATE account_email_changes SET cancelled_at=now() WHERE id=$1")
+        .bind(live_change)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(service.run_worker(1).await?.blocked, 1); // Awaiting Game proof.
+    assert!(issued().await?);
+    assert!(boundary.read_lifecycle(&db.pool, &lifecycle).await.is_ok());
+
+    let (raw, digest) = crate::recovery_key::generate_candidate().await?;
+    sqlx::query(
+        "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())",
+    )
+    .bind(account)
+    .bind(digest)
+    .execute(&db.pool)
+    .await?;
+    let email = crate::email_change::Service {
+        pool: db.pool.clone(),
+        enabled: true,
+        origin: "https://portal.example.invalid".into(),
+        security: Arc::new(crate::email_change::TransactionalSecurity(
+            crate::mfa::Mfa::new(db.pool.clone(), [9; 32]),
+        )),
+    };
+    let current_email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(
+        email
+            .recover(crate::email_change::RecoveryRequest {
+                current_email,
+                email: "after-issue@example.invalid".into(),
+                email_confirmation: "after-issue@example.invalid".into(),
+                proof: raw,
+            })
+            .await?,
+        crate::email_change::Outcome::Refused
+    );
+    let unused: bool =
+        sqlx::query_scalar("SELECT used_at IS NULL FROM account_recovery_keys WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(unused);
+    db.close().await
+}

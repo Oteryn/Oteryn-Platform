@@ -1145,3 +1145,61 @@ async fn residual_signup_mail_survives_a_live_delivery_lease() -> TestResult {
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn finalization_releases_former_primary_address_for_registration() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let old_email = "former@example.invalid";
+    sqlx::query("INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+        confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,applied_at)
+        SELECT id,'primary',$2,email,sha256('confirm'),sha256('revert'),true,
+            now()-interval '16 days',now()-interval '8 days',now()+interval '14 days',now()-interval '16 days'
+        FROM accounts WHERE id=$1")
+        .bind(account).bind(old_email).execute(&db.pool).await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let termination = request(&service, account).await?;
+    db.due(termination.id).await?;
+    let mut claim = db.pool.begin().await?;
+    assert!(
+        crate::accounts::Accounts::create(&mut claim, old_email, "unused", "en")
+            .await?
+            .is_none()
+    );
+    claim.commit().await?;
+    assert_eq!(service.run_worker(1).await?.finalized, 1);
+    let mut claim = db.pool.begin().await?;
+    assert!(
+        crate::accounts::Accounts::create(&mut claim, old_email, "unused", "en")
+            .await?
+            .is_some()
+    );
+    claim.commit().await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn contested_closure_allows_later_account_to_finalize() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let first = db.account().await?;
+    let second = db.account().await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    for account in [first, second] {
+        let t = request(&service, account).await?;
+        db.due(t.id).await?;
+    }
+    let mut lock = db.pool.begin().await?;
+    super::lock(&mut lock, first)
+        .await?
+        .ok_or("missing account")?;
+    let result =
+        tokio::time::timeout(std::time::Duration::from_secs(12), service.run_worker(1)).await??;
+    assert_eq!(result.finalized, 1);
+    let closed: Uuid = sqlx::query_scalar("SELECT id FROM accounts WHERE status='closed'")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(closed, second);
+    lock.rollback().await?;
+    assert_eq!(service.run_worker(1).await?.finalized, 1);
+    db.close().await
+}

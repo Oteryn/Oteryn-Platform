@@ -364,7 +364,8 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
             .hidden
     );
     let body = format!(
-        "rendered_hide_all_characters={}&comment=Saved+from+an+older+form",
+        "baseline={}&rendered_hide_all_characters={}&comment=Saved+from+an+older+form",
+        stale_form.baseline(),
         u8::from(stale_form.hide_all_characters)
     );
     http::save_form(&service, account, "Belric", body.as_bytes(), 1000)
@@ -379,11 +380,24 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
         saved.hide_all_characters,
         "stale character save cleared the account-wide hide"
     );
+    assert_eq!(
+        http::save_form(&service, account, "Belric", b"comment=Legacy+form", 1000).await,
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        http::save_form(&service, account, "Belric", body.as_bytes(), 1000).await,
+        Err(Error::Conflict),
+        "a stale form cannot overwrite the character settings"
+    );
     for (body, expected) in [
-        ("comment=Legacy+form", true),
         ("rendered_hide_all_characters=1", false),
         ("rendered_hide_all_characters=0&hide_all_characters=1", true),
     ] {
+        let (_, latest) = service
+            .edit(account, "Belric", 1000)
+            .await
+            .map_err(|error| format!("edit Belric: {error:?}"))?;
+        let body = format!("baseline={}&{body}", latest.baseline());
         http::save_form(&service, account, "Belric", body.as_bytes(), 1000)
             .await
             .map_err(|error| format!("save Belric form: {error:?}"))?;
@@ -509,7 +523,7 @@ async fn postgres_profile_takes_account_before_feed_like_termination()
                     };
                     let account_hide = Some(value.hide_all_characters);
                     service
-                        .save(account, "Aldric", value, account_hide, 1000)
+                        .save(account, "Aldric", value, account_hide, None, 1000)
                         .await
                         .is_ok()
                 }

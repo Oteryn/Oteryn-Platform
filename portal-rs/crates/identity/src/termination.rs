@@ -315,7 +315,7 @@ impl Terminations {
         // Persist the immutable close intent independently of proof availability. Network
         // delivery is an outbox concern outside both account-lock transactions.
         {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = crate::account_sweep::begin(&self.pool).await?;
             if let Some(locked) = lock(&mut tx, account).await?
                 && let Some(termination) = pending(&mut tx, account).await?
             {
@@ -326,12 +326,16 @@ impl Terminations {
                     .fetch_one(&mut *tx)
                     .await?;
                 if eligible && due {
+                    if crate::email_change::has_pending(&mut tx, account).await? {
+                        return Err(Error::UnknownState);
+                    }
+                    check_role_survivors(&mut tx, account).await?;
                     self.boundary.prepare(&mut tx, &termination).await?;
                 }
             }
             tx.commit().await?;
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = crate::account_sweep::begin(&self.pool).await?;
         let Some(locked) = lock(&mut tx, account).await? else {
             return Ok(false);
         };
@@ -393,7 +397,7 @@ impl Terminations {
             return Err(Error::InvalidInput);
         }
         self.boundary.reconcile(&self.pool, limit).await?;
-        let accounts: Vec<AccountId> = sqlx::query_scalar("SELECT account_id FROM account_terminations WHERE cancelled_at IS NULL AND finalized_at IS NULL AND scheduled_for<=now() ORDER BY updated_at,account_id LIMIT $1")
+        let accounts: Vec<AccountId> = sqlx::query_scalar("SELECT t.account_id FROM account_terminations t JOIN accounts a ON a.id=t.account_id WHERE t.cancelled_at IS NULL AND t.finalized_at IS NULL AND t.scheduled_for<=now() ORDER BY t.updated_at,t.account_id LIMIT $1 FOR UPDATE OF a,t SKIP LOCKED")
             .bind(limit).fetch_all(&self.pool).await?;
         let mut result = WorkerResult::default();
         for account in accounts {
@@ -406,8 +410,20 @@ impl Terminations {
                 Err(_) => {
                     result.blocked += 1;
                     // Rotate refused work so a full blocked batch cannot starve later rows.
-                    sqlx::query("UPDATE account_terminations SET updated_at=now() WHERE account_id=$1 AND cancelled_at IS NULL AND finalized_at IS NULL")
-                        .bind(account).execute(&self.pool).await?;
+                    let mut tx = crate::account_sweep::begin(&self.pool).await?;
+                    let rotated = sqlx::query("WITH candidate AS (
+                        SELECT id FROM account_terminations WHERE account_id=$1 AND cancelled_at IS NULL
+                          AND finalized_at IS NULL FOR UPDATE SKIP LOCKED)
+                        UPDATE account_terminations SET updated_at=clock_timestamp()
+                        WHERE id=(SELECT id FROM candidate)")
+                        .bind(account).execute(&mut *tx).await;
+                    match rotated {
+                        Ok(_) => tx.commit().await?,
+                        Err(error) if crate::account_sweep::contested(&error) => {
+                            tx.rollback().await?
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
                 }
             }
         }

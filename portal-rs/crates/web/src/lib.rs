@@ -286,7 +286,9 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     return error.response(lang, false);
                 }
             }
-            oteryn_characters::profile::update(&state.db, account, lang.code(), &name, body).await
+            let csrf = session.existing_csrf_token().await.unwrap_or_default();
+            oteryn_characters::profile::update(&state.db, account, lang.code(), &name, body, &csrf)
+                .await
         },
     );
     let badge_routes = get(

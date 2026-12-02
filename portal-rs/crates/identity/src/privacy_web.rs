@@ -8,7 +8,7 @@ use axum::{
     routing::get,
 };
 use fluent_bundle::{FluentBundle, FluentResource};
-use oteryn_identity::privacy::{Preferences, Privacy};
+use oteryn_identity::privacy::{Preferences, Privacy, SaveOutcome};
 use oteryn_web::session::{BrowserSession, SessionLayer};
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -75,7 +75,7 @@ async fn private_response(request: Request, next: axum::middleware::Next) -> Res
 }
 #[derive(Template)]
 #[template(
-    source = r#"<!doctype html><html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/app.css"><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-stack"><h1>{{ title }}</h1>{% if invalid %}<p role="alert">{{ error }}</p>{% endif %}<form method="post" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><label class="op-row"><input type="checkbox" name="public_account_association" value="1"{% if prefs.public_account_association %} checked{% endif %}>{{ association }}</label><label class="op-row"><input type="checkbox" name="public_status_visible" value="1"{% if prefs.public_status_visible %} checked{% endif %}>{{ status }}</label><label for="locale">{{ language }}</label><select class="op-input" id="locale" name="locale"><option value="pl"{% if prefs.locale == "pl" %} selected{% endif %}>Polski</option><option value="en"{% if prefs.locale == "en" %} selected{% endif %}>English</option></select><button class="op-button" type="submit">{{ save }}</button></form>
+    source = r#"<!doctype html><html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/app.css"><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-stack"><h1>{{ title }}</h1>{% if !error.is_empty() %}<p role="alert">{{ error }}</p>{% endif %}<form method="post" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="baseline" value="{{ prefs.privacy_revision }}"><label class="op-row"><input type="checkbox" name="public_account_association" value="1"{% if prefs.public_account_association %} checked{% endif %}>{{ association }}</label><label class="op-row"><input type="checkbox" name="public_status_visible" value="1"{% if prefs.public_status_visible %} checked{% endif %}>{{ status }}</label><label for="locale">{{ language }}</label><select class="op-input" id="locale" name="locale"><option value="pl"{% if prefs.locale == "pl" %} selected{% endif %}>Polski</option><option value="en"{% if prefs.locale == "en" %} selected{% endif %}>English</option></select><button class="op-button" type="submit">{{ save }}</button></form>
 {% if let Some(path) = self.export_action() %}<p><a href="/{{ lang }}/{{ path }}">{{ self.shell_text("shell-account-export") }}</a></p>{% endif %}
 {% if closure_available %}<p><a href="/{{ lang }}/account/privacy/delete">{{ self.closure_label() }}</a></p>{% endif %}
 {% if self.overview_enabled() %}<p><a href="/account">{{ self.shell_text("shell-account-overview-back") }}</a></p>{% endif %}
@@ -90,7 +90,6 @@ struct Page {
     language: String,
     save: String,
     error: String,
-    invalid: bool,
     prefs: Preferences,
     csrf: String,
     pending_closure: bool,
@@ -147,7 +146,7 @@ async fn page(
     state: &PrivacyState,
     session: &BrowserSession,
     lang: &str,
-    invalid: bool,
+    status_code: StatusCode,
 ) -> Result<Response, StatusCode> {
     let title = text(lang, "title")?;
     let id = session.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
@@ -176,8 +175,11 @@ async fn page(
         status: text(lang, "status")?,
         language: text(lang, "language")?,
         save: text(lang, "save")?,
-        error: text(lang, "invalid")?,
-        invalid,
+        error: match status_code {
+            StatusCode::UNPROCESSABLE_ENTITY => text(lang, "invalid")?,
+            StatusCode::CONFLICT => text(lang, "conflict")?,
+            _ => String::new(),
+        },
         prefs,
         pending_closure,
         closure_available,
@@ -187,9 +189,7 @@ async fn page(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
     };
     let mut response = oteryn_web::render(&page);
-    if invalid {
-        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
-    }
+    *response.status_mut() = status_code;
     response.headers_mut().insert(
         header::CONTENT_LANGUAGE,
         lang.parse().map_err(|_| StatusCode::NOT_FOUND)?,
@@ -201,13 +201,14 @@ async fn show(
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(&state, &session, &lang, false).await
+    page(&state, &session, &lang, StatusCode::OK).await
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
     #[serde(rename = "_csrf")]
     _csrf: Option<String>,
+    baseline: Option<i64>,
     public_account_association: Option<String>,
     public_status_visible: Option<String>,
     locale: String,
@@ -267,11 +268,11 @@ async fn update(
             matches!(input.locale.as_str(), "pl" | "en").then_some((input, association, status))
         });
     let Some((input, association, status)) = parsed else {
-        return page(&state, &session, &lang, true).await;
+        return page(&state, &session, &lang, StatusCode::UNPROCESSABLE_ENTITY).await;
     };
-    state
+    match state
         .policy
-        .update(
+        .update_at_revision(
             &state.pool,
             oteryn_identity::mutation_actor::MutationActor::browser(
                 id,
@@ -283,10 +284,15 @@ async fn update(
             association,
             status,
             &input.locale,
+            input.baseline.unwrap_or(-1),
         )
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .ok_or(StatusCode::FORBIDDEN)?;
+    {
+        SaveOutcome::Saved(_) => {}
+        SaveOutcome::Refused => return Err(StatusCode::FORBIDDEN),
+        SaveOutcome::Conflict => return page(&state, &session, &lang, StatusCode::CONFLICT).await,
+    }
     Ok(Redirect::to(&format!("/{}/account/privacy", input.locale)).into_response())
 }
 #[cfg(test)]
@@ -365,6 +371,7 @@ mod http_tests {
         );
         let html = String::from_utf8(to_bytes(response.into_body(), 16384).await?.to_vec())?;
         assert!(html.contains("Privacy and language"));
+        assert!(html.contains(r#"name="baseline" value="0""#));
         for (body, status) in [
             ("locale=pl".to_string(), StatusCode::FORBIDDEN),
             (
@@ -372,8 +379,12 @@ mod http_tests {
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (
-                format!("_csrf={csrf}&locale=pl&public_status_visible=1"),
+                format!("_csrf={csrf}&baseline=0&locale=pl&public_status_visible=1"),
                 StatusCode::SEE_OTHER,
+            ),
+            (
+                format!("_csrf={csrf}&baseline=0&locale=en&public_account_association=1"),
+                StatusCode::CONFLICT,
             ),
         ] {
             let response = app
@@ -390,7 +401,7 @@ mod http_tests {
                 .await?;
             assert_eq!(response.status(), status);
         }
-        for attempt in 0..9 {
+        for attempt in 0..8 {
             let response = app
                 .clone()
                 .oneshot(
@@ -403,7 +414,7 @@ mod http_tests {
                         .body(Body::from(format!("_csrf={csrf}&locale=xx")))?,
                 )
                 .await?;
-            if attempt == 8 {
+            if attempt == 7 {
                 assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
                 assert!(response.headers().contains_key(header::RETRY_AFTER));
             }
