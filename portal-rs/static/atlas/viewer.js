@@ -344,7 +344,7 @@ async function atlasSpawns(publication, redraw, install) {
   const atlas = document.getElementById('atlas');
   const lang = document.documentElement.lang;
   if (!atlas || !['pl', 'en'].includes(lang)) return;
-  fetch(`/${lang}/atlas/places`, { credentials: 'same-origin', cache: 'no-store', redirect: 'error' })
+  fetch(`/${lang}/atlas/places`, { credentials: 'same-origin', cache: 'no-store', redirect: 'manual' })
     .then(response => response.ok ? response.text() : null)
     .then(markup => {
       if (!markup) return;

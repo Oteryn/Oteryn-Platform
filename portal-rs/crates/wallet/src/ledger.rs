@@ -1831,6 +1831,28 @@ pub async fn incoming_capacity_with_topup_in(
         .iter()
         .map(|(_, _, owed)| owed)
         .sum();
+    // Commerce refund state is relevant only to an undelivered, paid browser
+    // checkout. New succeeded checkouts acquire the same wallet lock.
+    let (reserved, pending_browser_credit): (i64, bool) = sqlx::query_as(
+        "SELECT (SELECT COALESCE(sum(amount), 0)::bigint
+                 FROM wallet_incoming_capacity WHERE account_id=$1),
+                EXISTS (
+                    SELECT 1 FROM store_web_topups t
+                    JOIN payment_intents i ON i.id=COALESCE(t.payment_intent_id,t.intended_payment_intent_id)
+                        AND i.account_id=t.account_id
+                    WHERE t.account_id=$1 AND i.state='succeeded'
+                      AND NOT EXISTS (SELECT 1 FROM wallet_operations w
+                                      WHERE w.id=i.id AND w.account_id=t.account_id AND w.kind='top_up')
+                )",
+    )
+    .bind(account)
+    .fetch_one(&mut *db)
+    .await?;
+    if !pending_browser_credit {
+        return reserved
+            .checked_add((proposed_coins - repayable).max(0))
+            .ok_or(Refusal::Overflow.into());
+    }
     Ok(sqlx::query_scalar(
         "WITH packages AS (
             SELECT COALESCE(sum(t.coins), 0) + $2::bigint AS gross
@@ -1846,13 +1868,13 @@ pub async fn incoming_capacity_with_topup_in(
                        OR o.result->>'refund_outcome' IS DISTINCT FROM 'refused')
               )
         )
-        SELECT ((SELECT COALESCE(sum(amount), 0) FROM wallet_incoming_capacity WHERE account_id=$1)
-                + CASE WHEN gross > 0 THEN GREATEST(0, gross - $3::bigint) ELSE 0 END)::bigint
+        SELECT ($4::bigint + GREATEST(0, gross - $3::bigint))::bigint
         FROM packages",
     )
     .bind(account)
     .bind(proposed_coins)
     .bind(repayable)
+    .bind(reserved)
     .fetch_one(db)
     .await?)
 }
