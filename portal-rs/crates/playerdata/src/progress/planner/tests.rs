@@ -53,6 +53,8 @@ async fn owner_gets_one_due_reminder_and_can_complete_it() -> Result<(), Box<dyn
         sqlx::query("CREATE TABLE accounts (id uuid PRIMARY KEY, status text, email_verified_at timestamptz)").execute(&pool).await?;
         sqlx::raw_sql(include_str!("../../../../../migrations/20261125100026_gap47_journal_goals.sql"))
             .execute(&pool).await?;
+        sqlx::raw_sql(include_str!("../../../../../migrations/20261202160001_playerdata_goal_requests.sql"))
+            .execute(&pool).await?;
         let owner = Uuid::now_v7();
         let other = Uuid::now_v7();
         sqlx::query("INSERT INTO accounts VALUES ($1,'active',now()),($2,'active',now())")
@@ -79,6 +81,38 @@ async fn owner_gets_one_due_reminder_and_can_complete_it() -> Result<(), Box<dyn
         change(&pool, owner, id, Action::Complete).await?;
         let saved = list(&pool, owner).await?;
         assert!(saved[0].completed && !saved[0].due);
+        sqlx::raw_sql(include_str!("../../../../../migrations/20261105144852_t02_web_sessions.sql"))
+            .execute(&pool).await?;
+        sqlx::raw_sql(include_str!("../../../../../migrations/20261105220221_t08_sessions.sql"))
+            .execute(&pool).await?;
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+                     VALUES(sha256(repeat('a',64)::bytea),$1,repeat('b',64),'test',now()+interval '1 hour',now()+interval '1 hour'),
+                           (sha256(repeat('c',64)::bytea),$2,repeat('b',64),'test',now()+interval '1 hour',now()+interval '1 hour')")
+            .bind(owner).bind(other).execute(&pool).await?;
+        let app = crate::progress::web::router(pool.clone());
+        use axum::{body::Body, http::{Request, StatusCode, header}};
+        use tower::ServiceExt;
+        let request_id = Uuid::now_v7();
+        let create_path = "/en/account/journal";
+        let delete_path = format!("{create_path}/goals/{request_id}");
+        let body = format!("request_id={request_id}&kind=quest&title=Original&remind_on=");
+        for (path, bearer, form, expected) in [
+            (create_path, "a", body.clone(), StatusCode::SEE_OTHER),
+            (&delete_path, "c", "action=delete".into(), StatusCode::NOT_FOUND),
+            (&delete_path, "a", "action=delete".into(), StatusCode::SEE_OTHER),
+            (create_path, "a", body.clone(), StatusCode::SEE_OTHER),
+            (create_path, "a", body.replace("Original", "Changed"), StatusCode::BAD_REQUEST),
+        ] {
+            let response = app.clone().oneshot(Request::post(path)
+                .header(header::COOKIE, format!("__Host-oteryn_session={}", bearer.repeat(64)))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={}&{form}", "b".repeat(64))))?).await?;
+            assert_eq!(response.status(), expected);
+            if path == delete_path && expected == StatusCode::SEE_OTHER {
+                assert_eq!(list(&pool, owner).await?.len(), 1);
+            }
+        }
+        assert_eq!(list(&pool, owner).await?.len(), 1, "a deleted goal must never reappear");
         for _ in 1..LIMIT {
             create(&pool, owner, goal("")).await?;
         }

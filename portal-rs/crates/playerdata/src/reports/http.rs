@@ -2,12 +2,13 @@
 use super::*;
 use crate::quota::Action;
 use axum::{
-    Form, Json, Router,
+    Extension, Form, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use oteryn_web::session::{BrowserSession, SessionKey};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -38,6 +39,8 @@ struct PreferenceForm {
     #[serde(rename = "_csrf", alias = "csrf")]
     csrf: String,
     enabled: Option<String>,
+    revision: i64,
+    week: Option<i64>,
 }
 
 fn status(error: Error) -> StatusCode {
@@ -45,6 +48,7 @@ fn status(error: Error) -> StatusCode {
         Error::Disabled => StatusCode::SERVICE_UNAVAILABLE,
         Error::Denied => StatusCode::NOT_FOUND,
         Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
+        Error::Conflict => StatusCode::CONFLICT,
         Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
@@ -96,13 +100,33 @@ fn now() -> std::result::Result<i64, StatusCode> {
         .and_then(|d| i64::try_from(d.as_secs()).ok())
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)
 }
+const LOGIN_RETURN: SessionKey<Option<String>> =
+    SessionKey::new(oteryn_identity::login::RETURN_KEY);
+
+/// Only a canonical localized report path with a numeric week may survive login.
+pub fn is_report_return(target: &str) -> bool {
+    let Some(week) = target
+        .strip_prefix("/en/account/journal/reports?week=")
+        .or_else(|| target.strip_prefix("/pl/account/journal/reports?week="))
+    else {
+        return false;
+    };
+    week.parse::<i64>().is_ok_and(|start| {
+        start >= 345600 && start.to_string() == week && (start - 345600) % 604800 == 0
+    })
+}
+
+fn report_path(locale: Locale, week: i64) -> String {
+    format!("/{}/account/journal/reports?week={week}", locale.code())
+}
+
 async fn report(
     State(service): State<Reports>,
     Path(lang): Path<String>,
+    Extension(session): Extension<BrowserSession>,
     headers: HeaderMap,
     Query(query): Query<Selection>,
 ) -> std::result::Result<Response, StatusCode> {
-    let (account, token) = actor(&service, &headers).await?;
     let locale = Locale::parse(&lang).map_err(status)?;
     let format = query.format.as_deref().unwrap_or("html");
     let dataset = query.dataset.as_deref().unwrap_or("sessions");
@@ -112,28 +136,57 @@ async fn report(
     ) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    let report = match service.weekly(account, query.week, now()?).await {
+    let clock = now()?;
+    Week::closed(query.week, clock).map_err(status)?;
+    let html = format == "html";
+    if !html {
+        service.enabled().map_err(status)?;
+    }
+    let (account, token) = match browser_actor(&service, &headers).await {
+        Ok(actor) => actor,
+        Err(StatusCode::FORBIDDEN)
+            if html && service.flags.enabled && session.account_id().await.is_none() =>
+        {
+            let target = report_path(locale, query.week);
+            session
+                .set(LOGIN_RETURN, &Some(target))
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            return Ok(Redirect::to(&format!("/{}/login", locale.code())).into_response());
+        }
+        Err(StatusCode::FORBIDDEN) if !service.flags.enabled => {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Err(error) => return Err(error),
+    };
+    let preference = if html {
+        let state = service.email_state(account).await.map_err(status)?;
+        render::email_settings(
+            locale,
+            query.week,
+            &token,
+            &state,
+            service.flags.email_delivery(),
+        )
+        .map_err(status)?
+    } else {
+        String::new()
+    };
+    let report = match service.weekly(account, query.week, clock).await {
         Ok(report) => report,
-        Err(Error::Unavailable) if format == "html" => {
+        Err(error) if html => {
             return Ok((
-                StatusCode::SERVICE_UNAVAILABLE,
-                Html(render::unavailable(locale, query.week).map_err(status)?),
+                status(error),
+                Html(render::unavailable(locale, query.week, &preference).map_err(status)?),
             )
                 .into_response());
         }
         Err(error) => return Err(status(error)),
     };
     match (format, dataset) {
-        ("html", "sessions") => Ok(Html(
-            render::weekly(
-                locale,
-                &report,
-                &token,
-                service.email_enabled(account).await.map_err(status)?,
-            )
-            .map_err(status)?,
-        )
-        .into_response()),
+        ("html", "sessions") => {
+            Ok(Html(render::weekly(locale, &report, &preference).map_err(status)?).into_response())
+        }
         ("json", "sessions" | "drops") => Ok((
             [(
                 header::CONTENT_DISPOSITION,
@@ -196,18 +249,24 @@ async fn preference(
     Path(lang): Path<String>,
     headers: HeaderMap,
     Form(form): Form<PreferenceForm>,
-) -> std::result::Result<StatusCode, StatusCode> {
-    Locale::parse(&lang).map_err(status)?;
-    let (account, token) = actor(&service, &headers).await?;
+) -> std::result::Result<Response, StatusCode> {
+    let locale = Locale::parse(&lang).map_err(status)?;
+    let (account, token) = browser_actor(&service, &headers).await?;
     csrf(&token, &form.csrf)?;
     if form.enabled.as_deref().is_some_and(|v| v != "true") {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
+    if let Some(week) = form.week {
+        Week::closed(week, now()?).map_err(status)?;
+    }
     service
-        .email_preference(account, form.enabled.is_some())
+        .email_preference(account, form.enabled.is_some(), form.revision)
         .await
         .map_err(status)?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(match form.week {
+        Some(week) => Redirect::to(&report_path(locale, week)).into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }
 async fn notes_export(
     State(service): State<Reports>,
@@ -393,10 +452,7 @@ pub fn configured_router(pool: PgPool) -> Router {
 }
 
 pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
-    let flags = Flags {
-        enabled: get("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Some("true"),
-        weekly_email: false,
-    };
+    let flags = Flags::from_lookup(&get);
     router(Reports::with_session_source(pool, flags, get))
 }
 

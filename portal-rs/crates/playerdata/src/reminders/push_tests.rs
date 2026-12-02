@@ -148,9 +148,46 @@ async fn exercise(pool: &PgPool) -> Result<()> {
     };
     let (owner, cookie, csrf) = account(pool, 'a').await?;
     let (_, other, other_csrf) = account(pool, 'b').await?;
-    let disabled = browser_router(pool.clone(), Flags::default(), ORIGIN, PUBLIC_KEY.into());
-    let app = browser_router(pool.clone(), flags, ORIGIN, PUBLIC_KEY.into());
+    let disabled = browser_router(
+        pool.clone(),
+        Flags::default(),
+        ORIGIN,
+        Some(PUBLIC_KEY.into()),
+    );
+    let app = browser_router(pool.clone(), flags, ORIGIN, Some(PUBLIC_KEY.into()));
     let body = subscription(ENDPOINT);
+    let undeliverable = browser_router(pool.clone(), flags, ORIGIN, None);
+    let response = undeliverable
+        .clone()
+        .oneshot(
+            Request::get(PATH)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 16384)
+            .await?
+            .to_vec(),
+    )?;
+    assert!(!html.contains("id=\"push-enable\""));
+    assert!(html.contains("Browser reminder delivery is unavailable."));
+    assert_eq!(
+        request(&undeliverable, "POST", &cookie, &csrf, ORIGIN, body.clone()).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        request(&undeliverable, "POST", &cookie, "", ORIGIN, body.clone()).await?,
+        StatusCode::FORBIDDEN
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pd_journal_push_subscriptions WHERE account_id=$1",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(count, 0);
     assert_eq!(
         request(&disabled, "GET", &cookie, &csrf, ORIGIN, body.clone()).await?,
         StatusCode::NOT_FOUND
@@ -277,7 +314,15 @@ async fn exercise(pool: &PgPool) -> Result<()> {
             }
             _ => {
                 assert_eq!(
-                    request(&app, "DELETE", &cookie, &csrf, ORIGIN, revoke.clone()).await?,
+                    request(
+                        &undeliverable,
+                        "DELETE",
+                        &cookie,
+                        &csrf,
+                        ORIGIN,
+                        revoke.clone()
+                    )
+                    .await?,
                     StatusCode::NO_CONTENT
                 );
                 assert_eq!(

@@ -8,6 +8,7 @@ pub struct Repository {
     pool: PgPool,
     flags: Flags,
 }
+
 impl Repository {
     pub fn new(pool: PgPool, flags: Flags) -> Self {
         Self { pool, flags }

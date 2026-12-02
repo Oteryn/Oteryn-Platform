@@ -58,7 +58,7 @@ impl WeeklyEmail {
     }
 
     fn enabled(&self) -> bool {
-        self.reports.flags.enabled && self.reports.flags.weekly_email
+        self.reports.flags.email_delivery()
     }
 
     async fn schedule(&self) -> Result<()> {

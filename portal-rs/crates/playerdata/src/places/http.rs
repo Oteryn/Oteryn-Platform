@@ -121,6 +121,7 @@ struct Page {
     available: bool,
     unavailable: String,
     participating: bool,
+    revision: i64,
     csrf: String,
     title: String,
     help: String,
@@ -154,6 +155,7 @@ async fn owner(session: &BrowserSession) -> Result<uuid::Uuid, StatusCode> {
 #[derive(Serialize)]
 struct Preference {
     participating: bool,
+    revision: i64,
 }
 async fn preference(
     State(store): State<PlacesStore>,
@@ -164,8 +166,10 @@ async fn preference(
     Locale::parse(&lang)?;
     no_filters(query)?;
     let account = owner(&session).await?;
+    let (participating, revision) = store.preference_state(account, account).await?;
     Ok(Json(Preference {
-        participating: store.preference(account, account).await?,
+        participating,
+        revision,
     }))
 }
 #[derive(Deserialize)]
@@ -173,6 +177,7 @@ async fn preference(
 struct Update {
     _csrf: String,
     participating: String,
+    revision: i64,
 }
 async fn update(
     State(store): State<PlacesStore>,
@@ -193,7 +198,7 @@ async fn update(
         .charge(store.pool(), account)
         .await?;
     store
-        .set_preference(account, account, participating)
+        .update_preference(account, account, participating, Some(form.revision))
         .await?;
     Ok(Redirect::to(&format!("/{lang}/atlas/places")))
 }
@@ -207,7 +212,7 @@ async fn page(
     let locale = Locale::parse(&lang)?;
     no_filters(query)?;
     let account = owner(&session).await?;
-    let participating = store.preference(account, account).await?;
+    let (participating, revision) = store.preference_state(account, account).await?;
     Action::PlacesRead.charge(store.pool(), account).await?;
     let (status, available, rows) = match store.daily(account).await {
         Ok(rows) => (StatusCode::OK, true, rows),
@@ -224,6 +229,7 @@ async fn page(
         available,
         unavailable: locale.text("unavailable"),
         participating,
+        revision,
         csrf: session
             .csrf_token()
             .await

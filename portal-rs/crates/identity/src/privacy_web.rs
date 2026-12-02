@@ -77,7 +77,9 @@ async fn private_response(request: Request, next: axum::middleware::Next) -> Res
 #[template(
     source = r#"<!doctype html><html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/app.css"><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-stack"><h1>{{ title }}</h1>{% if !error.is_empty() %}<p role="alert">{{ error }}</p>{% endif %}<form method="post" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="baseline" value="{{ prefs.privacy_revision }}"><label class="op-row"><input type="checkbox" name="public_account_association" value="1"{% if prefs.public_account_association %} checked{% endif %}>{{ association }}</label><label class="op-row"><input type="checkbox" name="public_status_visible" value="1"{% if prefs.public_status_visible %} checked{% endif %}>{{ status }}</label><label for="locale">{{ language }}</label><select class="op-input" id="locale" name="locale"><option value="pl"{% if prefs.locale == "pl" %} selected{% endif %}>Polski</option><option value="en"{% if prefs.locale == "en" %} selected{% endif %}>English</option></select><button class="op-button" type="submit">{{ save }}</button></form>
 {% if let Some(path) = self.export_action() %}<p><a href="/{{ lang }}/{{ path }}">{{ self.shell_text("shell-account-export") }}</a></p>{% endif %}
-<p><a href="/{{ lang }}/account/privacy?{{ journal_action }}">{{ journal_label }}</a></p>
+<section><h2>{{ journal_label }}</h2>
+<p><a href="/{{ lang }}/account/privacy?{{ journal_action }}">{{ journal_opt_out }}</a></p>
+</section>
 {% if closure_available %}<p><a href="/{{ lang }}/account/privacy/delete">{{ self.closure_label() }}</a></p>{% endif %}
 {% if self.overview_enabled() %}<p><a href="/account">{{ self.shell_text("shell-account-overview-back") }}</a></p>{% endif %}
 </main></body></html>"#,
@@ -97,6 +99,7 @@ struct Page {
     closure_available: bool,
     journal_action: &'static str,
     journal_label: String,
+    journal_opt_out: String,
 }
 impl Page {
     fn shell_text(&self, key: &str) -> String {
@@ -188,6 +191,7 @@ async fn page(
         closure_available,
         journal_action: oteryn_playerdata::store::opt_out::ACTION,
         journal_label: text(lang, "journal")?,
+        journal_opt_out: text(lang, "journal-opt-out")?,
         csrf: session
             .csrf_token()
             .await
@@ -377,9 +381,9 @@ mod http_tests {
         let html = String::from_utf8(to_bytes(response.into_body(), 16384).await?.to_vec())?;
         assert!(html.contains("Privacy and language"));
         assert!(html.contains(r#"name="baseline" value="0""#));
-        for (lang, label) in [
-            ("en", "Portal journal settings"),
-            ("pl", "Ustawienia dziennika w portalu"),
+        for (lang, section, label) in [
+            ("en", "Portal journal settings", "Disable journal in the portal"),
+            ("pl", "Ustawienia dziennika w portalu", "Wyłącz dziennik w portalu"),
         ] {
             let path = format!("/{lang}/account/privacy");
             let action = format!("{path}?action=journal-opt-out");
@@ -393,6 +397,7 @@ mod http_tests {
                 .await?;
             assert_eq!(response.status(), StatusCode::OK);
             let html = String::from_utf8(to_bytes(response.into_body(), 16384).await?.to_vec())?;
+            assert!(html.contains(&format!("<h2>{section}</h2>")));
             assert!(html.contains(&format!(r#"href="{action}">{label}</a>"#)));
             let response = app
                 .clone()
@@ -403,6 +408,8 @@ mod http_tests {
                 )
                 .await?;
             assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(response.into_body(), 16384).await?.to_vec())?;
+            assert!(html.contains(&format!("<h1>{label}</h1>")));
             let response = app
                 .clone()
                 .oneshot(HttpRequest::get(&action).body(Body::empty())?)

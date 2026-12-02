@@ -7,6 +7,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+
 #[derive(Clone)]
 pub(crate) struct Journal {
     pub pool: PgPool,

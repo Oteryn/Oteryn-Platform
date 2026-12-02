@@ -540,10 +540,7 @@ fn register_playerdata_jobs(
     pool: &PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     register_journal_cleanup(registry, pool)?;
-    let flags = reports::Flags {
-        enabled: std::env::var("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Ok("true"),
-        weekly_email: std::env::var(weekly::DELIVERY_MODE_ENV).as_deref() == Ok("smtp"),
-    };
+    let flags = reports::Flags::from_lookup(|key| std::env::var(key).ok());
     if !flags.enabled || !flags.weekly_email {
         registry
             .disabled

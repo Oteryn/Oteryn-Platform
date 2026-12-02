@@ -4,7 +4,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use tower::ServiceExt;
-type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 const START: i64 = 1792972800;
 const NOW: i64 = START + 604800 + 60;
 fn id(n: u128) -> Uuid {
@@ -129,11 +129,11 @@ fn localized_pages_escape_notes() -> TestResult {
             std::fs::write(format!("{directory}/note-{}.html", locale.code()), &html)?;
         }
         let report = build(id(1), Week::new(START, NOW)?, snapshot(id(1)))?;
-        assert!(!render::weekly(locale, &report, "token", false)?.contains("604800"));
+        assert!(!render::weekly(locale, &report, "")?.contains("604800"));
         if let Ok(directory) = std::env::var("PORTAL_REPORTS_RENDER_DIR") {
             std::fs::write(
                 format!("{directory}/week-{}.html", locale.code()),
-                render::weekly(locale, &report, "token", false)?,
+                render::weekly(locale, &report, "")?,
             )?;
         }
     }
@@ -473,7 +473,7 @@ async fn postgres_optional_email_deduplicates_and_denies_unknown_owner() -> Test
             .email_week(id(1), START, NOW, Locale::En, &notify)
             .await?
     );
-    service.email_preference(id(1), true).await?;
+    service.email_preference(id(1), true, 0).await?;
     assert!(
         !service
             .email_week(id(1), START, NOW, Locale::En, &notify)
@@ -534,7 +534,7 @@ async fn postgres_email_week_real_account_adapter_one_connection() -> TestResult
         .await?;
     let (mut service, _) = db.service();
     service.pool = pool.clone();
-    service.email_preference(id(1), true).await?;
+    service.email_preference(id(1), true, 0).await?;
     sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'news',true,false)").bind(id(1)).execute(&pool).await?;
     let notify = oteryn_notify::Notifications {
         pool: pool.clone(),
@@ -1234,4 +1234,105 @@ async fn journal_request(
         response.status(),
         String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
     ))
+}
+
+#[tokio::test]
+async fn postgres_weekly_email_consent_without_a_readable_report() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (mut service, _) = db.service();
+    service.source = Arc::new(DenySource);
+    let app = http::router(service.clone());
+    let path = "/en/account/journal/reports";
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let week = now - (now - 345600).rem_euclid(604800) - 604800;
+    let selected = format!("{path}?week={week}");
+    let cookie = format!("__Host-oteryn_session={}", "a".repeat(64));
+    let report = async |app: &axum::Router| -> TestResult<String> {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&selected)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        Ok(String::from_utf8(
+            to_bytes(response.into_body(), 32768).await?.to_vec(),
+        )?)
+    };
+    let post = async |app: &axum::Router, form: String| -> TestResult<StatusCode> {
+        Ok(app
+            .clone()
+            .oneshot(
+                Request::post(format!("{path}/email"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(form))?,
+            )
+            .await?
+            .status())
+    };
+    let csrf = "c".repeat(64);
+    let first = report(&app).await?;
+    assert!(first.contains("name=\"enabled\""));
+    assert!(first.contains("Turn on News emails"));
+    assert!(first.contains("name=\"revision\" value=\"0\""));
+    let subscribe = format!("_csrf={csrf}&enabled=true&revision=0&week={week}");
+    assert_eq!(
+        post(&app, "enabled=true&revision=0".into()).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(&app, format!("_csrf={csrf}&enabled=bad&revision=0")).await?,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("{path}/email"))
+                .header(header::COOKIE, &cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(subscribe.clone()))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], selected);
+    assert!(service.email_state(id(1)).await?.enabled);
+
+    let mut no_delivery = service.clone();
+    no_delivery.flags.weekly_email = false;
+    let no_delivery = http::router(no_delivery);
+    let settings = report(&no_delivery).await?;
+    assert!(settings.contains("Weekly email delivery is unavailable."));
+    assert!(settings.contains("Withdraw weekly email consent"));
+    assert!(!settings.contains("name=\"enabled\""));
+
+    let mut no_reports = service.clone();
+    no_reports.flags.enabled = false;
+    let no_reports = http::router(no_reports);
+    assert!(
+        report(&no_reports)
+            .await?
+            .contains("Withdraw weekly email consent")
+    );
+    assert_eq!(
+        post(&no_reports, format!("_csrf={csrf}&revision=1")).await?,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(post(&app, subscribe).await?, StatusCode::CONFLICT);
+    assert_eq!(
+        post(
+            &no_delivery,
+            format!("_csrf={csrf}&enabled=true&revision=2")
+        )
+        .await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let state = service.email_state(id(1)).await?;
+    assert!(!state.enabled);
+    assert_eq!(state.revision, 2);
+    db.close().await
 }

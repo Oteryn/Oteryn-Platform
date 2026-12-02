@@ -26,7 +26,7 @@ async function registration() {
     return worker;
 }
 
-const ready = supported ? registration().catch(() => null) : Promise.resolve(null);
+const ready = supported && enable ? registration().catch(() => null) : Promise.resolve(null);
 
 async function update(method, body) {
     const response = await fetch(location.pathname, {
@@ -38,7 +38,7 @@ async function update(method, body) {
 }
 
 async function change(optIn) {
-    enable.disabled = true;
+    if (enable) enable.disabled = true;
     revoke.disabled = true;
     try {
         if (optIn && await Notification.requestPermission() !== "granted") {
@@ -66,14 +66,14 @@ async function change(optIn) {
     } catch {
         feedback.textContent = pl ? "Nie udało się zmienić przypomnień." : "Could not update browser reminders.";
     } finally {
-        enable.disabled = !supported;
+        if (enable) enable.disabled = !supported;
         revoke.disabled = false;
     }
 }
 
-enable.disabled = !supported;
+if (enable) enable.disabled = !supported;
 if (!supported) {
     feedback.textContent = pl ? "Ta przeglądarka nie obsługuje powiadomień push." : "This browser does not support push notifications.";
 }
-enable.addEventListener("click", () => change(true));
+enable?.addEventListener("click", () => change(true));
 revoke.addEventListener("click", () => change(false));
