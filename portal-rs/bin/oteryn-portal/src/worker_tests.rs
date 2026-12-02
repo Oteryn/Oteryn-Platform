@@ -1642,19 +1642,22 @@ async fn lock_order_topup_and_refund_prepare_account_before_intent() -> TestResu
 
 #[tokio::test]
 async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestResult {
-    use oteryn_admin::commerce::*;
     const RECEIVER: &str = "OTERYN_AUDIT3_REFUND_RECEIVER";
+    const APPROVAL: &str = "OTERYN_AUDIT3_REFUND_APPROVAL";
     const TEST_KEY: &str = "audit3-only-browser-refund-key-012";
-    // The browser receiver must be qualified even while the refund consumer
-    // is paused. Isolate both configurations from parallel tests.
+    // Isolate the paused worker and the receiver-enabled approval from parallel tests.
     let test = "worker::tests::disabled_consumers_preserve_approved_refund_and_resume_once";
     if std::env::var_os(RECEIVER).is_none() {
         let output = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", test, "--nocapture"])
             .env(RECEIVER, "1")
             .env("OTERYN_ENV", "testing")
+            .env("OTERYN_SHOP_ENABLED", "true")
+            .env("OTERYN_SHOP_TOP_UPS_ENABLED", "true")
             .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
             .env("OTERYN_SHOP_TEST_PAYMENT_KEY", TEST_KEY)
+            .env("OTERYN_WALLET_ENABLED", "false")
+            .env("OTERYN_REFUNDS_ENABLED", "false")
             .output()?;
         assert!(
             output.status.success(),
@@ -1680,10 +1683,16 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
             })
             .connect(&url)
             .await?;
-        let registry = configured(pool.clone()).await?;
-        assert!(registry.handlers.contains_key("commerce.refund"));
-        registry.batch(&pool).await?;
-        registry.batch(&pool).await?;
+        if let Ok(approval) = std::env::var(APPROVAL) {
+            let [staff, approver, intent, operation] = serde_json::from_str(&approval)?;
+            approve_paused_browser_refund(&pool, TEST_KEY, staff, approver, intent, operation)
+                .await?;
+        } else {
+            let registry = configured(pool.clone()).await?;
+            assert!(registry.handlers.contains_key("commerce.refund"));
+            registry.batch(&pool).await?;
+            registry.batch(&pool).await?;
+        }
         pool.close().await;
         return Ok(());
     }
@@ -1707,51 +1716,19 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         .bind(intent).bind(buyer).bind(format!("test:{intent}")).execute(&db.pool).await?;
     query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id) VALUES(uuidv7(),$1,'fixed',100,100,'PLN',$2)")
         .bind(buyer).bind(intent).execute(&db.pool).await?;
-    let adapter = || -> Result<TestPaymentAdapter, Box<dyn std::error::Error>> {
-        Ok(TestPaymentAdapter::new(
-            db.pool.clone(),
-            oteryn_payments::TestProvider::new(TEST_KEY.as_bytes())?,
-            oteryn_payments::PaymentFlags { enabled: true },
-        ))
-    };
-    let flags = Flags {
-        enabled: true,
-        payments: true,
-        refunds: true,
-        premium: false,
-        wallet: false,
-    };
-    let service = Commerce::new(
-        db.pool.clone(),
-        oteryn_admin::web::PortalIdentity::configured(db.pool.clone()),
-        domain_effects(db.pool.clone(), flags, Some(adapter()?)),
-        flags,
-    );
-    let staff_proof = crate::test_staff::proof(&db.pool, staff).await.ok();
-    let approver_proof = crate::test_staff::proof(&db.pool, approver).await.ok();
-    let context = |account| oteryn_admin::rbac::CheckContext {
-        account,
-        require_staff_mfa: true,
-        mfa_verified: true,
-        session_proof: if account == staff {
-            staff_proof
-        } else {
-            approver_proof
-        },
-    };
     let operation = Uuid::now_v7();
-    service
-        .submit(
-            context(staff),
-            Request {
-                request_id: operation,
-                target: intent,
-                reason: "Approved customer refund request".into(),
-                command: Command::Refund,
-            },
-        )
-        .await?;
-    service.approve(context(approver), operation).await?;
+    // The receiver requires Wallet and Payments, which would also register
+    // wallet.top_up in the process that exercises the paused worker.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env("OTERYN_AUDIT3_REFUND_SCHEMA", &db.schema)
+        .env(APPROVAL, serde_json::to_string(&[staff, approver, intent, operation])?)
+        .env("OTERYN_WALLET_ENABLED", "true")
+        .env("OTERYN_PAYMENTS_ENABLED", "true")
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("browser refund approval failed: {}", String::from_utf8_lossy(&output.stderr)).into());
+    }
     let registry = configured(db.pool.clone()).await?;
     assert!(
         registry.disabled.iter().any(|k| k == "commerce.refund"),
@@ -1855,6 +1832,60 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         "PG disabled_consumers_preserve_approved_refund_and_resume_once duration={:.3}s",
         started.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+async fn approve_paused_browser_refund(
+    pool: &PgPool,
+    signing_key: &str,
+    staff: Uuid,
+    approver: Uuid,
+    intent: Uuid,
+    operation: Uuid,
+) -> TestResult {
+    use oteryn_admin::commerce::*;
+    let adapter = TestPaymentAdapter::new(
+        pool.clone(),
+        oteryn_payments::TestProvider::new(signing_key.as_bytes())?,
+        oteryn_payments::PaymentFlags { enabled: true },
+    );
+    let flags = Flags {
+        enabled: true,
+        payments: true,
+        refunds: true,
+        premium: false,
+        wallet: false,
+    };
+    let service = Commerce::new(
+        pool.clone(),
+        oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+        domain_effects(pool.clone(), flags, Some(adapter)),
+        flags,
+    );
+    let staff_proof = crate::test_staff::proof(pool, staff).await.ok();
+    let approver_proof = crate::test_staff::proof(pool, approver).await.ok();
+    let context = |account| oteryn_admin::rbac::CheckContext {
+        account,
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: if account == staff {
+            staff_proof
+        } else {
+            approver_proof
+        },
+    };
+    service
+        .submit(
+            context(staff),
+            Request {
+                request_id: operation,
+                target: intent,
+                reason: "Approved customer refund request".into(),
+                command: Command::Refund,
+            },
+        )
+        .await?;
+    service.approve(context(approver), operation).await?;
     Ok(())
 }
 
