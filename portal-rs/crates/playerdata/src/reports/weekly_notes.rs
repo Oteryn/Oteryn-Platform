@@ -1,5 +1,5 @@
 //! Owner-authored notes on a completed UTC week.
-use super::{Error, Reports, Result, Week, validate_note_body};
+use super::{EditScope, Error, Reports, Result, Week, validate_note_body};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -15,31 +15,31 @@ impl Reports {
         &self,
         account: Uuid,
         week: Week,
-    ) -> Result<Option<WeeklyNote>> {
-        Ok(sqlx::query_as(
-            "SELECT id,week_start,body FROM pd_weekly_notes WHERE account_id=$1 AND week_start=$2",
+    ) -> Result<(i64, Option<String>)> {
+        sqlx::query_as(
+            "SELECT a.pd_weekly_note_revision,n.body FROM accounts a
+             LEFT JOIN pd_weekly_notes n ON n.account_id=a.id AND n.week_start=$2
+             WHERE a.id=$1",
         )
         .bind(account)
         .bind(week.start)
         .fetch_optional(&self.pool)
-        .await?)
+        .await?
+        .ok_or(Error::Denied)
     }
 
     pub(super) async fn save_weekly_note(
         &self,
         account: Uuid,
         week: Week,
+        revision: i64,
         body: &str,
     ) -> Result<()> {
         validate_note_body(body)?;
         let mut tx = self.pool.begin().await?;
-        sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR SHARE",
-        )
-        .bind(account)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::Denied)?;
+        EditScope::WeeklyNote
+            .advance(&mut tx, account, revision)
+            .await?;
 
         if body.trim().is_empty() {
             sqlx::query("DELETE FROM pd_weekly_notes WHERE account_id=$1 AND week_start=$2")

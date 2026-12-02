@@ -48,13 +48,14 @@ pub fn message(locale: Locale, key: &str) -> Result<String> {
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><p>{{ start_date }} – {{ end_date }} UTC</p><p><a href=\"reports/weekly-note?week={{ start }}\">{{ weekly_notes }}</a></p><dl><dt>{{ sessions }}</dt><dd>{{ count }}</dd><dt>{{ duration }}</dt><dd>{{ seconds }}</dd><dt>{{ gained }}</dt><dd>{{ gain }}</dd><dt>{{ lost }}</dt><dd>{{ loss }}</dd></dl><nav aria-label=\"{{ title }}\"><a href=\"?week={{ start }}&amp;format=json\">JSON</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=sessions\">CSV ({{ sessions }})</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=drops\">CSV ({{ drops }})</a></nav><ul>{% for session in report.sessions %}<li>{{ session.id }} <a href=\"reports/notes?kind=session&amp;id={{ session.id }}\">{{ note_label }}</a> <a href=\"reports/notes?kind=character&amp;id={{ session.character_id }}\">{{ character_note }}</a></li>{% endfor %}</ul><form class=\"op-stack\" method=\"post\" action=\"reports/email\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><label><input type=\"checkbox\" name=\"enabled\" value=\"true\"{% if email_enabled %} checked{% endif %}>{{ optin }}</label><button class=\"op-button\">{{ preferences }}</button></form></main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><p>{{ start_date }} – {{ end_date }} UTC</p><p><a href=\"reports/weekly-note?week={{ start }}\">{{ weekly_notes }}</a></p><dl><dt>{{ sessions }}</dt><dd>{{ count }}</dd><dt>{{ duration }}</dt><dd>{{ seconds }}</dd><dt>{{ gained }}</dt><dd>{{ gain }}</dd><dt>{{ lost }}</dt><dd>{{ loss }}</dd></dl><nav aria-label=\"{{ title }}\"><a href=\"?week={{ start }}&amp;format=json\">JSON</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=sessions\">CSV ({{ sessions }})</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=drops\">CSV ({{ drops }})</a></nav><ul>{% for session in report.sessions %}<li>{{ session.id }} <a href=\"reports/notes?kind=session&amp;id={{ session.id }}\">{{ note_label }}</a> <a href=\"reports/notes?kind=character&amp;id={{ session.character_id }}\">{{ character_note }}</a></li>{% endfor %}</ul><form class=\"op-stack\" method=\"post\" action=\"reports/email?week={{ start }}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"revision\" value=\"{{ revision }}\"><label><input type=\"checkbox\" name=\"enabled\" value=\"true\"{% if email_enabled %} checked{% endif %}>{{ optin }}</label><button class=\"op-button\">{{ preferences }}</button></form></main></body></html>",
     ext = "html"
 )]
 struct Weekly<'a> {
     report: &'a Report,
     weekly_notes: String,
     email_enabled: bool,
+    revision: i64,
     note_label: String,
     character_note: String,
     lang: &'a str,
@@ -75,11 +76,17 @@ struct Weekly<'a> {
     optin: String,
     preferences: String,
 }
-pub fn weekly(locale: Locale, report: &Report, csrf: &str, email_enabled: bool) -> Result<String> {
+pub fn weekly(
+    locale: Locale,
+    report: &Report,
+    csrf: &str,
+    (revision, email_enabled): (i64, bool),
+) -> Result<String> {
     Weekly {
         report,
         weekly_notes: message(locale, "weekly-notes")?,
         email_enabled,
+        revision,
         note_label: message(locale, "notes")?,
         character_note: message(locale, "character-note")?,
         lang: locale.code(),
@@ -111,7 +118,7 @@ pub fn weekly(locale: Locale, report: &Report, csrf: &str, email_enabled: bool) 
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><label for=\"note\">{{ title }}</label><p id=\"hint\">{{ hint }}</p><textarea class=\"op-input\" id=\"note\" name=\"body\" rows=\"8\" cols=\"24\" maxlength=\"4000\" aria-describedby=\"hint\">{{ body }}</textarea><button class=\"op-button\">{{ save }}</button></form></main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"revision\" value=\"{{ revision }}\"><label for=\"note\">{{ title }}</label><p id=\"hint\">{{ hint }}</p><textarea class=\"op-input\" id=\"note\" name=\"body\" rows=\"8\" cols=\"24\" maxlength=\"4000\" aria-describedby=\"hint\">{{ body }}</textarea><button class=\"op-button\">{{ save }}</button></form></main></body></html>",
     ext = "html"
 )]
 struct Note<'a> {
@@ -121,8 +128,9 @@ struct Note<'a> {
     save: String,
     csrf: &'a str,
     body: &'a str,
+    revision: i64,
 }
-pub fn note(locale: Locale, csrf: &str, body: &str) -> Result<String> {
+pub fn note(locale: Locale, csrf: &str, revision: i64, body: &str) -> Result<String> {
     Note {
         lang: locale.code(),
         title: message(locale, "notes")?,
@@ -130,6 +138,7 @@ pub fn note(locale: Locale, csrf: &str, body: &str) -> Result<String> {
         save: message(locale, "save")?,
         csrf,
         body,
+        revision,
     }
     .render()
     .map_err(|_| Error::Unavailable)
@@ -168,7 +177,7 @@ pub fn unavailable(locale: Locale, week: i64) -> Result<String> {
 struct WeeklyNote<'a> {
     lang: &'static str,
     title: String,
-    reports: String,
+    reports: Option<String>,
     label: String,
     hint: String,
     save: String,
@@ -183,6 +192,7 @@ struct WeeklyNote<'a> {
     next: Option<i64>,
     csrf: &'a str,
     body: &'a str,
+    revision: i64,
     error: Option<String>,
 }
 
@@ -191,7 +201,8 @@ pub fn weekly_note(
     week: Week,
     clock: i64,
     csrf: &str,
-    body: &str,
+    (revision, body): (i64, &str),
+    reports_enabled: bool,
     invalid: bool,
 ) -> Result<String> {
     let date = |seconds| {
@@ -202,7 +213,9 @@ pub fn weekly_note(
     WeeklyNote {
         lang: locale.code(),
         title: message(locale, "weekly-notes")?,
-        reports: message(locale, "title")?,
+        reports: reports_enabled
+            .then(|| message(locale, "title"))
+            .transpose()?,
         label: message(locale, "notes")?,
         hint: message(locale, "hint")?,
         save: message(locale, "save")?,
@@ -219,6 +232,7 @@ pub fn weekly_note(
         next: Week::closed(week.end, clock).ok().map(|value| value.start),
         csrf,
         body,
+        revision,
         error: invalid
             .then(|| message(locale, "weekly-note-invalid"))
             .transpose()?,

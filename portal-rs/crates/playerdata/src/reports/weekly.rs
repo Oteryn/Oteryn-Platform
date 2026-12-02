@@ -151,22 +151,44 @@ impl WeeklyEmail {
         let reference: Reference =
             serde_json::from_str(&job.payload).map_err(|_| Error::Invalid)?;
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        if self
-            .reports
-            .weekly(reference.account_id, reference.week_start, now)
-            .await
-            .is_err()
-        {
-            return Ok(());
+        match Week::new(reference.week_start, now) {
+            Ok(_) => {}
+            Err(Error::Denied) => return Ok(()), // The week aged out of retention.
+            Err(error) => return Err(error),
         }
-        // Resolve the current verified address and both consents after the source
-        // check, immediately before rendering/sending. Queue payloads carry neither.
-        let Some((address, locale)) = recipient(
+        let handoff: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT handoff_started_at IS NOT NULL,handoff_confirmed_at IS NOT NULL
+             FROM pd_report_deliveries WHERE account_id=$1 AND week_start=$2",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .fetch_optional(&self.reports.pool)
+        .await?;
+        match handoff {
+            None | Some((_, true)) => return Ok(()),
+            Some((true, false)) => return Err(Error::UnconfirmedHandoff),
+            Some((false, false)) => {}
+        }
+        if recipient(
             &self.reports.pool,
             reference.account_id,
             Some(reference.week_start),
         )
         .await?
+        .is_none()
+        {
+            return Ok(());
+        }
+        // The source can recover between attempts, including when its stream is
+        // currently unavailable or coverage is still incomplete.
+        self.reports
+            .weekly(reference.account_id, reference.week_start, now)
+            .await?;
+
+        let mut tx = self.reports.pool.begin().await?;
+        // Lock and recheck both consents immediately before recording the handoff.
+        let Some((address, locale)) =
+            recipient(&mut *tx, reference.account_id, Some(reference.week_start)).await?
         else {
             return Ok(());
         };
@@ -190,7 +212,28 @@ impl WeeklyEmail {
             .unsubscribe
             .link(reference.account_id, Category::News, now)
             .map_err(|_| Error::Unavailable)?;
-        // The job ID is the SMTP Message-ID on every retry.
+        // Persist a one-way handoff fence before calling SMTP. A crash or lost
+        // acknowledgment can leave delivery unknown; the worker must never resubmit.
+        let started = sqlx::query(
+            "WITH own_claim AS (
+                 SELECT id FROM outbox WHERE id=$3 AND attempts=$4 AND state='running'
+                   AND leased_until > clock_timestamp() FOR UPDATE
+             )
+             UPDATE pd_report_deliveries SET handoff_started_at=clock_timestamp()
+             WHERE account_id=$1 AND week_start=$2 AND handoff_started_at IS NULL
+               AND EXISTS (SELECT 1 FROM own_claim)",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .bind(job.id)
+        .bind(job.attempts)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if started != 1 {
+            return Err(Error::Unavailable);
+        }
+        tx.commit().await?;
         self.sender
             .send(&Email {
                 id: job.id,
@@ -201,7 +244,16 @@ impl WeeklyEmail {
                 unsubscribe: Some(unsubscribe),
             })
             .await
-            .map_err(|_| Error::Unavailable)
+            .map_err(|_| Error::UnconfirmedHandoff)?;
+        sqlx::query(
+            "UPDATE pd_report_deliveries SET handoff_confirmed_at=clock_timestamp()
+             WHERE account_id=$1 AND week_start=$2",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .execute(&self.reports.pool)
+        .await?;
+        Ok(())
     }
 }
 

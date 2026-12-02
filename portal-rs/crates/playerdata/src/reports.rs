@@ -22,6 +22,8 @@ pub enum Error {
     Disabled,
     Denied,
     Invalid,
+    Conflict,
+    UnconfirmedHandoff,
     Unavailable,
 }
 impl std::fmt::Display for Error {
@@ -273,6 +275,65 @@ fn valid_key(key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c))
 }
 
+// The counters survive clears without keeping note bodies or deleted target IDs.
+enum EditScope {
+    WeeklyNote,
+    ReportNote,
+    Email,
+}
+
+impl EditScope {
+    async fn advance(
+        self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        revision: i64,
+    ) -> Result<()> {
+        if revision < 0 {
+            return Err(Error::Invalid);
+        }
+        let query = match self {
+            Self::WeeklyNote => {
+                "UPDATE accounts SET pd_weekly_note_revision=pd_weekly_note_revision+1
+                WHERE id=$1 AND pd_weekly_note_revision=$2
+                AND status='active' AND email_verified_at IS NOT NULL"
+            }
+            Self::ReportNote => {
+                "UPDATE accounts SET pd_report_note_revision=pd_report_note_revision+1
+                WHERE id=$1 AND pd_report_note_revision=$2
+                AND status='active' AND email_verified_at IS NOT NULL"
+            }
+            Self::Email => {
+                "UPDATE accounts SET pd_report_email_revision=pd_report_email_revision+1
+                WHERE id=$1 AND pd_report_email_revision=$2
+                AND status='active' AND email_verified_at IS NOT NULL"
+            }
+        };
+        if sqlx::query(query)
+            .bind(account)
+            .bind(revision)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected()
+            == 1
+        {
+            return Ok(());
+        }
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1
+                           AND status='active' AND email_verified_at IS NOT NULL)",
+        )
+        .bind(account)
+        .fetch_one(&mut **tx)
+        .await?;
+        Err(if active {
+            Error::Conflict
+        } else {
+            Error::Denied
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Reports {
     pub pool: PgPool,
@@ -309,22 +370,47 @@ impl Reports {
         build(account, week, self.source.snapshot(account, week).await?)
     }
     pub async fn note(&self, account: Uuid, target: Target) -> Result<Option<String>> {
+        Ok(self.note_editor(account, target).await?.1)
+    }
+
+    async fn note_editor(&self, account: Uuid, target: Target) -> Result<(i64, Option<String>)> {
         self.enabled()?;
         target.validate()?;
         let mut tx = self.pool.begin().await?;
         let since = self.source.authorize(&mut tx, account, target).await?;
-        let body = sqlx::query_scalar("SELECT body FROM pd_report_notes WHERE account_id=$1 AND target_kind=$2 AND target_id=$3 AND updated_at >= $4")
-            .bind(account).bind(target.kind()).bind(target.id).bind(since).fetch_optional(&mut *tx).await?;
+        let edit = sqlx::query_as(
+            "SELECT a.pd_report_note_revision,n.body FROM accounts a
+             LEFT JOIN pd_report_notes n ON n.account_id=a.id AND n.target_kind=$2
+               AND n.target_id=$3 AND n.updated_at >= $4
+             WHERE a.id=$1",
+        )
+        .bind(account)
+        .bind(target.kind())
+        .bind(target.id)
+        .bind(since)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
         tx.commit().await?;
-        Ok(body)
+        Ok(edit)
     }
+
     /// Empty text deletes a note. No markup is interpreted, no copied game text.
-    pub async fn save_note(&self, account: Uuid, target: Target, body: &str) -> Result<()> {
+    pub async fn save_note(
+        &self,
+        account: Uuid,
+        target: Target,
+        revision: i64,
+        body: &str,
+    ) -> Result<()> {
         self.enabled()?;
         target.validate()?;
         validate_note_body(body)?;
         let mut tx = self.pool.begin().await?;
         self.source.authorize(&mut tx, account, target).await?;
+        EditScope::ReportNote
+            .advance(&mut tx, account, revision)
+            .await?;
         if body.trim().is_empty() {
             sqlx::query("DELETE FROM pd_report_notes WHERE account_id=$1 AND target_kind=$2 AND target_id=$3")
                 .bind(account).bind(target.kind()).bind(target.id).execute(&mut *tx).await?;
@@ -335,20 +421,36 @@ impl Reports {
         tx.commit().await?;
         Ok(())
     }
+
     pub async fn email_enabled(&self, account: Uuid) -> Result<bool> {
+        Ok(self.email_editor(account).await?.1)
+    }
+
+    async fn email_editor(&self, account: Uuid) -> Result<(i64, bool)> {
         self.enabled()?;
-        let value: Option<bool> = sqlx::query_scalar(
-            "SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1",
+        sqlx::query_as(
+            "SELECT a.pd_report_email_revision,COALESCE(p.email_enabled,false)
+             FROM accounts a LEFT JOIN pd_report_preferences p ON p.account_id=a.id
+             WHERE a.id=$1",
         )
         .bind(account)
         .fetch_optional(&self.pool)
-        .await?;
-        Ok(value == Some(true))
+        .await?
+        .ok_or(Error::Denied)
     }
-    pub async fn email_preference(&self, account: Uuid, enabled: bool) -> Result<()> {
+
+    pub async fn email_preference(
+        &self,
+        account: Uuid,
+        revision: i64,
+        enabled: bool,
+    ) -> Result<()> {
         self.enabled()?;
+        let mut tx = self.pool.begin().await?;
+        EditScope::Email.advance(&mut tx, account, revision).await?;
         sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,updated_at=now()")
-            .bind(account).bind(enabled).execute(&self.pool).await?;
+            .bind(account).bind(enabled).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
     /// T09 composition seam: caller supplies the authenticated owner. Reauthorize

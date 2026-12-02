@@ -54,6 +54,17 @@ this task does not edit identity implementation files.
   revisions are decimal strings. Zero hunting duration is valid and no rate is
   invented. CSV uses CRLF, quotes all cells and neutralizes formula-leading cells.
 
+## Scheduled delivery
+
+The configured SMTP worker rechecks report and News consent before recording its
+handoff. Source and storage failures before handoff use the outbox retry budget.
+Once the worker has durably recorded the start of a handoff, it will never
+automatically submit that account/week again. If SMTP or the worker loses the
+acknowledgment, the outbox records an unconfirmed handoff for investigation.
+This also covers an interruption between recording the handoff and calling SMTP.
+The migration treats attempts made by the old worker as unconfirmed. Drain old
+weekly-email workers before migration so they cannot claim work during the cutover.
+
 ## Browser surface
 
 Both `pl` and `en` expose `/account/journal/reports` with a required `week` Unix
@@ -64,7 +75,10 @@ annotation; POST requires the current session CSRF token, and empty text deletes
 `reports/notes/export` downloads authorized notes. `reports/email` updates the
 report opt-in through CSRF-protected POST. Only an active verified account with a
 current browser session can use the surface. All responses are private/no-store.
-Foreign targets return 404 and malformed or excessive notes return 422.
+Foreign targets return 404 and malformed or excessive notes return 422. Note
+and preference forms carry an edit revision. A newer accepted edit invalidates
+older forms for that account and editor, including a note cleared in another tab.
+A stale revision returns 409.
 
 The annotation tables cascade on account erasure. A journal adapter must suppress
 expired/deleted targets immediately and coordinate annotation payload purging with

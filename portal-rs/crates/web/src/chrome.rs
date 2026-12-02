@@ -77,7 +77,7 @@ pub async fn with_chrome(
         .unwrap_or_else(|| crate::surface::negotiate(request.headers()))
         .code();
     let account = crate::session::chrome_account(&shell.sessions, &mut request).await;
-    let path = request.uri().path().to_owned();
+    let path = request.uri().path();
     let local = path
         .strip_prefix("/pl/")
         .or_else(|| path.strip_prefix("/en/"))
@@ -96,7 +96,12 @@ pub async fn with_chrome(
         use axum::response::IntoResponse;
         return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
     }
-    let mut chrome = shell.registry.chrome(lang, &path, account);
+    let location = request
+        .uri()
+        .path_and_query()
+        .map_or(path, |value| value.as_str());
+    let mut chrome = shell.registry.chrome(lang, location, account);
+    let location = location.to_owned();
     customize(&mut chrome);
     request.extensions_mut().insert(chrome.clone());
     let browser = accepts_html(&request);
@@ -160,7 +165,8 @@ pub async fn with_chrome(
             response = replacement;
         }
     }
-    let mut response = wrap_document(response, &shell.registry, &path, &chrome, customize).await;
+    let mut response =
+        wrap_document(response, &shell.registry, &location, &chrome, customize).await;
     if response
         .headers()
         .get(header::CONTENT_TYPE)
