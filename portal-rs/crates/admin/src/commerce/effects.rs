@@ -537,12 +537,28 @@ async fn refuse_refund(
     if released != 1 {
         return Err(Error::Unavailable);
     }
-    sqlx::query("UPDATE commerce_operations SET result=result || jsonb_build_object('refund_outcome','refused'::text,'queued',false),updated_at=now() WHERE id=$1")
-        .bind(operation).execute(&mut *tx).await?;
-    // The original job can be dead or finishing its final attempt. A fresh
-    // delivery uses the same intent key in the wallet ledger.
-    sqlx::query("INSERT INTO outbox(kind,payload,idempotency_key,max_attempts) SELECT kind,payload,$2,max_attempts FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1 AND state<>'done' ON CONFLICT(kind,idempotency_key) DO NOTHING")
-        .bind(intent.to_string()).bind(format!("refund-refused:{operation}")).execute(&mut *tx).await?;
+    let capacity_refund: bool = sqlx::query_scalar(
+        "UPDATE commerce_operations SET result=result || jsonb_build_object('refund_outcome','refused'::text,'queued',false),updated_at=now()
+         WHERE id=$1
+         RETURNING actor_id IS NULL AND command->>'kind'='topup_capacity_refund' AND target_id=$2",
+    )
+    .bind(operation)
+    .bind(intent)
+    .fetch_one(&mut *tx)
+    .await?;
+    // Capacity refunds can own delivery after the original job completes.
+    // A fresh job uses the same intent key in the wallet ledger.
+    sqlx::query(
+        "INSERT INTO outbox(kind,payload,idempotency_key,max_attempts)
+         SELECT kind,payload,$2,max_attempts FROM outbox
+         WHERE kind='wallet.top_up' AND idempotency_key=$1 AND (state<>'done' OR $3)
+         ON CONFLICT(kind,idempotency_key) DO NOTHING",
+    )
+    .bind(intent.to_string())
+    .bind(format!("refund-refused:{operation}"))
+    .bind(capacity_refund)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }

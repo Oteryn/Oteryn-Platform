@@ -13,14 +13,20 @@ pub struct Delivery {
     pub pool: PgPool,
     pub payments_enabled: bool,
     pub wallet_enabled: bool,
+    pub capacity_refunds_enabled: bool,
 }
-pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), String> {
+pub fn register(
+    registry: &mut Registry,
+    pool: PgPool,
+    capacity_refunds_enabled: bool,
+) -> Result<(), String> {
     registry.register(
         "wallet.top_up",
         Arc::new(Delivery {
             pool,
             payments_enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true"),
             wallet_enabled: std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true"),
+            capacity_refunds_enabled,
         }),
     )
 }
@@ -228,6 +234,9 @@ impl Delivery {
             &credit,
             Err(wallet::Error::Refused(wallet::Refusal::Overflow))
         ) {
+            if !self.capacity_refunds_enabled {
+                return Err("top-up exceeds wallet capacity and refund delivery is unavailable");
+            }
             oteryn_admin::commerce::queue_topup_capacity_refund_in(&mut tx, payload.intent_id)
                 .await
                 .map_err(|_| "top-up capacity refund unavailable")?;
@@ -344,6 +353,37 @@ mod tests {
     #[tokio::test]
     async fn postgres_legacy_topup_and_payout_keep_capacity_and_replay_once()
     -> Result<(), Box<dyn std::error::Error>> {
+        legacy_topup_and_payout(true).await
+    }
+
+    #[tokio::test]
+    async fn postgres_topup_overflow_stays_retryable_without_commerce_refunds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CHILD: &str = "OTERYN_TEST_TOPUP_CAPACITY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "wallet_topup::tests::postgres_topup_overflow_stays_retryable_without_commerce_refunds",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("OTERYN_ENV", "testing")
+                .env("OTERYN_PAYMENTS_ENABLED", "true")
+                .env("OTERYN_WALLET_ENABLED", "true")
+                .env("OTERYN_ADMIN_COMMERCE", "true")
+                .env("OTERYN_REFUNDS_ENABLED", "true")
+                .env_remove("OTERYN_COMMERCE_TEST_PROVIDER_KEY_FILE")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        legacy_topup_and_payout(false).await
+    }
+
+    async fn legacy_topup_and_payout(
+        commerce_refunds_enabled: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let (pool, admin, schema) = isolated_pool().await?;
         oteryn_db::MIGRATOR.run_to(20261203100000, &pool).await?;
         let provider = TestProvider::new(&[42; 32])?;
@@ -354,6 +394,7 @@ mod tests {
             pool: pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: commerce_refunds_enabled,
         };
 
         let mut promised = Vec::new();
@@ -423,20 +464,53 @@ mod tests {
         }
         oteryn_db::migrate(&pool).await?;
 
+        if !commerce_refunds_enabled {
+            let registry = crate::worker::configured(pool.clone()).await?;
+            for (_, _, _, _, job) in &promised {
+                sqlx::query("UPDATE outbox SET max_attempts=1 WHERE id=$1")
+                    .bind(job.id)
+                    .execute(&pool)
+                    .await?;
+            }
+            assert_eq!(registry.batch(&pool).await?, 2);
+        }
+
         for (fits, payer, balance, mut event, job) in promised {
             let intent = event.intent_id;
-            for _ in 0..2 {
-                assert!(matches!(
-                    delivery.credit(&job).await?,
-                    DeliveryOutcome::Complete
-                ));
+            if commerce_refunds_enabled {
+                for _ in 0..2 {
+                    assert!(matches!(
+                        delivery.credit(&job).await?,
+                        DeliveryOutcome::Complete
+                    ));
+                }
+            } else {
+                let (state, last_error): (String, Option<String>) =
+                    sqlx::query_as("SELECT state,last_error FROM outbox WHERE id=$1")
+                        .bind(job.id)
+                        .fetch_one(&pool)
+                        .await?;
+                assert_eq!(state, if fits { "done" } else { "dead" });
+                assert_eq!(
+                    last_error.as_deref(),
+                    (!fits).then_some(
+                        "top-up exceeds wallet capacity and refund delivery is unavailable"
+                    ),
+                );
+                let refund_jobs: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM outbox WHERE kind='commerce.refund' AND idempotency_key=$1",
+                )
+                .bind(intent.to_string())
+                .fetch_one(&pool)
+                .await?;
+                assert_eq!(refund_jobs, 0);
             }
             let refund: Option<Uuid> =
                 sqlx::query_scalar("SELECT operation_id FROM commerce_refunds WHERE intent_id=$1")
                     .bind(intent)
                     .fetch_optional(&pool)
                     .await?;
-            if fits {
+            if fits || !commerce_refunds_enabled {
                 assert_eq!(refund, None);
             } else {
                 let operation = refund.ok_or("refund was not queued")?;
@@ -479,7 +553,15 @@ mod tests {
                 wallet::reserved_incoming_capacity_in(&mut tx, payer).await?,
                 25
             );
-            assert_eq!(wallet::incoming_capacity_in(&mut tx, payer).await?, 25);
+            let unfulfilled_topup = if !fits && !commerce_refunds_enabled {
+                25
+            } else {
+                0
+            };
+            assert_eq!(
+                wallet::incoming_capacity_in(&mut tx, payer).await?,
+                25 + unfulfilled_topup
+            );
             let actual: i64 = sqlx::query_scalar(
                 "SELECT sum(available_delta)::bigint FROM wallet_entries WHERE account_id=$1",
             )
@@ -535,6 +617,7 @@ mod tests {
             pool: pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         };
 
         for credit_first in [false, true] {

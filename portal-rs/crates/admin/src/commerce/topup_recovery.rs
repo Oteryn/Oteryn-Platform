@@ -43,6 +43,7 @@ pub(super) struct Candidate {
 // Used both for discovery and for revalidation after the mutation locks. The
 // exact JSON text matches the worker's typed payload, including integer units.
 // A definitive provider refusal releases the same fence as approved_refund_in.
+// When a refusal created a replacement, only that job is eligible for recovery.
 const CANDIDATES: &str = "
     SELECT p.id AS intent, t.operation_id AS checkout, j.id AS job, j.attempts,
            j.max_attempts, p.account_id AS account
@@ -52,7 +53,12 @@ const CANDIDATES: &str = "
     )
         AND (t.intended_payment_intent_id IS NULL OR t.intended_payment_intent_id=p.id)
         AND (t.account_id,t.minor_units,t.currency)=(p.account_id,p.amount,p.currency)
-    JOIN outbox j ON j.kind='wallet.top_up' AND j.idempotency_key=p.id::text
+    LEFT JOIN commerce_refunds r ON r.intent_id=p.id
+    LEFT JOIN commerce_operations o ON o.id=r.operation_id
+    LEFT JOIN outbox replacement ON replacement.kind='wallet.top_up'
+        AND replacement.idempotency_key='refund-refused:' || r.operation_id::text
+    JOIN outbox j ON j.kind='wallet.top_up'
+        AND j.idempotency_key=coalesce(replacement.idempotency_key,p.id::text)
     WHERE p.id>$1 AND p.account_id<>$2 AND ($3::uuid IS NULL OR p.id=$3)
       AND p.state='succeeded' AND j.state='dead' AND j.leased_until IS NULL
       AND j.attempts>=j.max_attempts AND j.attempts<$4
@@ -68,11 +74,8 @@ const CANDIDATES: &str = "
       )
       AND NOT EXISTS (SELECT FROM coin_purchase_orders c WHERE c.payment_intent_id=p.id)
       AND NOT EXISTS (SELECT FROM wallet_operations w WHERE w.id=p.id)
-      AND NOT EXISTS (
-        SELECT FROM commerce_refunds r JOIN commerce_operations o ON o.id=r.operation_id
-        WHERE r.intent_id=p.id AND (r.provider_reference IS NOT NULL
-              OR o.result->>'refund_outcome' IS DISTINCT FROM 'refused')
-      )
+      AND (r.operation_id IS NULL
+           OR (r.provider_reference IS NULL AND o.result->>'refund_outcome'='refused'))
     ORDER BY p.id LIMIT $5";
 
 pub(super) async fn list(

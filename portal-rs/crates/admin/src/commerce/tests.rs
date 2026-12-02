@@ -3923,6 +3923,128 @@ async fn pg_reconciliation_requeues_exhausted_browser_topup()
 }
 
 #[tokio::test]
+async fn pg_reconciliation_requeues_replacement_topup_after_refund_refusal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let h = Harness::new().await.ok_or("PostgreSQL required")?;
+    let staff = router(
+        h.pool.clone(),
+        crate::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Session(h.actor, h.pool.clone()),
+        Authority(h.pool.clone()),
+        h.effects(),
+        flags(),
+    );
+    for capacity_refund in [false, true] {
+        let (mut operation, intent) = if capacity_refund {
+            let intent = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                 VALUES($1,$2,'test','capacity-refusal',100,'PLN','succeeded')",
+            )
+            .bind(intent)
+            .bind(h.target)
+            .execute(&h.pool)
+            .await?;
+            (Uuid::nil(), intent)
+        } else {
+            queued_refund(&h).await
+        };
+        sqlx::query(
+            "INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+             VALUES(uuidv7(),$1,$2,100,'PLN')",
+        )
+        .bind(intent)
+        .bind(h.target)
+        .execute(&h.pool)
+        .await?;
+        let checkout: Uuid = sqlx::query_scalar(
+            "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id)
+             VALUES(uuidv7(),$1,'test',25,100,'PLN',$2) RETURNING operation_id",
+        )
+        .bind(h.target)
+        .bind(intent)
+        .fetch_one(&h.pool)
+        .await?;
+        let original: Uuid = sqlx::query_scalar(
+            "INSERT INTO outbox(kind,payload,idempotency_key,state,attempts,max_attempts)
+             VALUES('wallet.top_up',jsonb_build_object('intent_id',$1::uuid,'account_id',$2::uuid,
+                    'amount',100,'currency','PLN'),$1::uuid::text,$3,1,1) RETURNING id",
+        )
+        .bind(intent)
+        .bind(h.target)
+        .bind(if capacity_refund { "done" } else { "dead" })
+        .fetch_one(&h.pool)
+        .await?;
+        if capacity_refund {
+            let mut tx = h.pool.begin().await?;
+            effects::queue_topup_capacity_refund_in(&mut tx, intent).await?;
+            operation =
+                sqlx::query_scalar("SELECT operation_id FROM commerce_refunds WHERE intent_id=$1")
+                    .bind(intent)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            tx.commit().await?;
+        }
+        let provider = RefundStub {
+            refuse: true,
+            ..Default::default()
+        };
+        h.effects()
+            .payments
+            .deliver_refund_with(&provider, &h.pool, operation)
+            .await?;
+        assert_eq!(provider.keys(), vec![intent]);
+
+        let replacement: Uuid = sqlx::query_scalar(
+            "UPDATE outbox SET state='dead',attempts=max_attempts
+             WHERE kind='wallet.top_up' AND idempotency_key=$1 RETURNING id",
+        )
+        .bind(format!("refund-refused:{operation}"))
+        .fetch_one(&h.pool)
+        .await?;
+        let (candidates, _) = topup_recovery::list(&h.pool, h.actor, None).await?;
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|row| row.intent == intent)
+                .map(|row| row.job)
+                .collect::<Vec<_>>(),
+            vec![replacement],
+        );
+        let (cookie, csrf) = login(staff.clone()).await;
+        let reply = staff.clone().oneshot(
+            HttpRequest::post(format!("/admin/commerce/reconciliation/{intent}/retry-top-up"))
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&checkout={checkout}&job={replacement}&attempts=1&note=Verified+refund+refusal"
+                )))?,
+        ).await?;
+        assert_eq!(reply.status(), StatusCode::SEE_OTHER);
+        let state = |job| {
+            sqlx::query_scalar::<_, String>("SELECT state FROM outbox WHERE id=$1")
+                .bind(job)
+                .fetch_one(&h.pool)
+        };
+        assert_eq!(state(replacement).await?, "pending");
+        assert_eq!(
+            state(original).await?,
+            if capacity_refund { "done" } else { "dead" }
+        );
+        let (candidates, _) = topup_recovery::list(&h.pool, h.actor, None).await?;
+        assert!(candidates.iter().all(|row| row.intent != intent));
+    }
+    h.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn pg_payment_reconciliation_view_requires_rbac_and_csrf_and_audits_resolution() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let h = Harness::new().await.expect("PORTAL_TEST_DATABASE_URL");
