@@ -474,6 +474,15 @@ async fn postgres_http_owner_details_comparison_and_bad_query()
             .await?;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
+    let mut page_sessions = vec![a.session_id, b.session_id];
+    for _ in 0..49 {
+        let mut hunt = a.clone();
+        hunt.session_id = Uuid::now_v7();
+        repo.project(&permit, &hunt, current + 60).await?;
+        page_sessions.push(hunt.session_id);
+    }
+    assert_hunt_pagination(&router, &"a".repeat(64), &page_sessions, 50).await?;
+
     let response = router
         .oneshot(
             Request::post(format!("/en/account/hunts/{}/share", a.session_id))
@@ -483,6 +492,63 @@ async fn postgres_http_owner_details_comparison_and_bad_query()
         .await?;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     cleanup(&pool, &schema).await?;
+    Ok(())
+}
+
+async fn assert_hunt_pagination(
+    browser: &axum::Router,
+    token: &str,
+    page_sessions: &[Uuid],
+    page_size: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let get = async |query: &str| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(browser
+            .clone()
+            .oneshot(
+                Request::get(format!("/en/account/hunts{query}"))
+                    .header(
+                        "cookie",
+                        format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+                    )
+                    .body(Body::empty())?,
+            )
+            .await?)
+    };
+    let first_page = get("?party=false").await?;
+    assert_eq!(first_page.status(), StatusCode::OK);
+    let html = async |body| -> Result<String, Box<dyn std::error::Error>> {
+        Ok(String::from_utf8(
+            axum::body::to_bytes(body, 1024 * 1024).await?.to_vec(),
+        )?)
+    };
+    let first_page: String = html(first_page.into_body()).await?;
+    let next = first_page
+        .split("rel=\"next\" href=\"")
+        .nth(1)
+        .and_then(|tail| tail.split('"').next())
+        .ok_or("missing hunt continuation")?;
+    let next = next.replace("&amp;", "&").replace("&#38;", "&");
+    assert_eq!(next, format!("?offset={page_size}&party=false"));
+    let second_page = get(&next).await?;
+    assert_eq!(second_page.status(), StatusCode::OK);
+    let second_page: String = html(second_page.into_body()).await?;
+    assert_eq!(first_page.matches("class=\"op-card\"").count(), page_size);
+    assert_eq!(second_page.matches("class=\"op-card\"").count(), 1);
+    assert!(!second_page.contains("rel=\"next\""));
+    for id in page_sessions {
+        let href = format!("href=\"/en/account/hunts/{id}\"");
+        assert_ne!(first_page.contains(&href), second_page.contains(&href));
+    }
+    assert_eq!(
+        get("?offset=10001").await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+
     Ok(())
 }
 
@@ -694,6 +760,36 @@ async fn postgres_reconciled_solo_hunt_is_current_and_replay_safe()
         reader.read(Uuid::now_v7(), now, &filter, &[session]).await,
         Err(Error::Unavailable | Error::NotFound)
     ));
+
+    // The configured G-9 browser uses a 20-row boundary. Open its rendered
+    // continuation and check that none of the 21 eligible sessions disappear.
+    let mut page_sessions = vec![session];
+    for revision in 4..=23 {
+        let id = Uuid::now_v7();
+        let bytes = segment
+            .replace(&binding.session, &id.to_string())
+            .replace(&binding.segment, &Uuid::now_v7().to_string())
+            .replace("\"1793836800\"", &format!("\"{start}\""))
+            .replace("\"1793836860\"", &format!("\"{}\"", start + 60))
+            .replace(
+                "\"source_revision\":\"1\"",
+                &format!("\"source_revision\":\"{revision}\""),
+            )
+            .replace("\"rare_drop_count\":1", "\"rare_drop_count\":0");
+        assert_eq!(publish(&bytes).await?, StatusCode::OK);
+        page_sessions.push(id);
+    }
+    let token = "a".repeat(64);
+    use sha2::{Digest, Sha256};
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES ($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 hour')")
+        .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind("c".repeat(64))
+        .execute(&pool).await?;
+    let browser = web::configured_router_from(pool.clone(), |key| match key {
+        "OTERYN_PLAYERDATA_HUNTS_READ" => Some("true".into()),
+        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some(binding.authority.clone()),
+        _ => None,
+    });
+    assert_hunt_pagination(&browser, &token, &page_sessions, 20).await?;
 
     let transfer = Uuid::now_v7();
     sqlx::query(

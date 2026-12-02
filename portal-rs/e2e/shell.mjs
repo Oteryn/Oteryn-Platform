@@ -1,4 +1,4 @@
-import fs from 'node:fs';
+import {loadInventory} from './matrix.mjs';
 import {expect, request, test} from '@playwright/test';
 import {waitForWikiBudget} from './helpers.mjs';
 import AxeBuilder from '@axe-core/playwright';
@@ -7,10 +7,10 @@ export function isHome(page) {
   return /^\/(?:pl|en)\/?$/.test(new URL(page.url()).pathname);
 }
 
-const registry = JSON.parse(fs.readFileSync(new URL('./inventory.json', import.meta.url), 'utf8')).sections;
+const registry = loadInventory().sections;
 const additionalDestinations = [
   '/account/security/email', '/account/privacy/delete', '/account/privacy/export',
-  '/account/dashboard', '/account/journal', '/account/badges', '/atlas/bestiary', '/wiki/places',
+  '/account/badges',
 ];
 const shellLinks = 'header#portal-header a, #podglad-konta a, footer.foot a';
 const pathKey = path => path.replace(/^\/(pl|en)(?=\/|$)/, '').replace(/\/$/, '');

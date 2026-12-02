@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import re
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -28,6 +29,11 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
         if related.is_file() and related != file:
             flag_source += related.read_text()
     flags = sorted(set(re.findall(r'"((?:OTERYN|PORTAL|PANEL)_[A-Z_]+(?:ENABLED|READ|MFA|LOGIN|PASSKEYS|TICKETS|CONSOLE|PANEL|CREDENTIALS|SESSIONS|RECOVERY_KEYS|EMAIL_CHANGE|PASSWORD_RESET|PAYMENTS|PRESENT|INGEST))"', flag_source)))
+    constants = dict(re.findall(r'const (\w+): &str = "(/[^"]+)";', source))
+    # Resolve literal path constants before scanning method router expressions.
+    for name, value in constants.items():
+        source = re.sub(r'(\.route\(\s*)' + name + r'(?=,)',
+                        lambda match: match[1] + f'"{value}"', source)
     matches = list(re.finditer(r'\.route\(\s*(?:&format!\()?"([^"\n]+)"', source))
     # Routes whose path variable comes from a literal array in the same router.
     if re.search(r'\.route\(\s*(?:path|&format!\("\{path\}/data")', source):
@@ -65,7 +71,7 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
                     if depth == 0:
                         tail = source[m.end():end]
                         break
-        methods = sorted(set(x.upper() for x in re.findall(r'\b(get|post|put|delete|patch)\(', tail))) or ['GET']
+        methods = sorted(set(x.upper() for x in re.findall(r'\b(get|post|put|delete|patch)(?:::[^\(]*?)?\(', tail))) or ['GET']
         key = (crate, path)
         row = rows.setdefault(key, dict(route=path, crate=crate, flags=flags, methods=[], sources=[]))
         row['methods'] = sorted(set(row['methods'] + methods))
@@ -88,10 +94,13 @@ for crate, paths in extra.items():
 sections=[]
 for file in sorted((ROOT/'crates').glob('*/src/navigation.rs')):
     source=file.read_text()
-    for m in re.finditer(r'registry\.section\((.*?)\);',source,re.S):
-        literals=re.findall(r'"([^"\n]+)"',m[1])
-        section,label,path=literals[-3:]
-        sections.append(dict(section=section,label=label,path=canonical(path),crate=file.parts[-3],group=re.search(r'Group::(\w+)',m[1])[1],footer=m[1].strip().rstrip(',').endswith('true'),source=str(file.relative_to(ROOT))))
+    for m in re.finditer(
+        r'registry\.section\((?:(?!registry\.section\().)*?,\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]+)",'
+        r'\s*Group::(\w+),\s*(true|false),?\s*\);', source, re.S
+    ):
+        section, label, path, group, footer = m.groups()
+        sections.append(dict(section=section,label=label,path=canonical(path),crate=file.parts[-3],
+                             group=group,footer=footer == 'true',source=str(file.relative_to(ROOT))))
 order = re.findall(r'oteryn_(\w+)::navigation::register', (ROOT/'bin/oteryn-portal/src/main.rs').read_text())
 sections.sort(key=lambda row: order.index(row['crate']) if row['crate'] in order else len(order))
 for row in rows.values():
@@ -106,6 +115,23 @@ for row in rows.values():
     if row['crate']=='bazaar' and row['route']=='/{lang}/bazaar/items/{id}/{action}':
         row['notApplicable']='Compatibility item action adapter is not mounted when the qualified Bazaar runtime is selected; current actions use account/bazaar listing bids and control endpoints (bazaar.spec.mjs). The absence is asserted as 404.'
 result=dict(routes=list(rows.values()),sections=sections)
+if sys.argv[1:] == ['--player-matrix']:
+    # These module registrations feed the shared player and related staff views.
+    sources = {
+        'crates/atlas/src/bestiary/web.rs', 'crates/atlas/src/spawns.rs', 'crates/atlas/src/web.rs',
+        'crates/bazaar/src/moderation_web.rs', 'crates/playerdata/src/dashboard/web.rs',
+        'crates/playerdata/src/hunts_web.rs', 'crates/playerdata/src/items/web.rs',
+        'crates/playerdata/src/places/http.rs', 'crates/playerdata/src/progress/web.rs',
+        'crates/playerdata/src/reminders/push.rs', 'crates/playerdata/src/reports/http.rs',
+        'crates/wiki/src/places/mod.rs', 'crates/wiki/src/web.rs', 'crates/world/src/admin.rs',
+    }
+    print(json.dumps(dict(
+        routes=[row for row in rows.values()
+                if any(source.rsplit(':', 1)[0] in sources for source in row['sources'])],
+        sections=[row for row in sections if row['crate'] in {'atlas', 'playerdata', 'wiki'}],
+    )))
+    sys.exit()
+
 (ROOT/'e2e/inventory.json').write_text(json.dumps(result,indent=2)+'\n')
 lines=['# Portal coverage inventory','','Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all four projects. Unprefixed aliases are retained separately. Source locations identify the owning router; route methods are retained in inventory.json. This inventory is provisional until the executed matrix is reconciled.','','| Route | Module crate | Enabling flags | Actor | Spec + case | Result |','| --- | --- | --- | --- | --- | --- |']
 for row in result['routes']:

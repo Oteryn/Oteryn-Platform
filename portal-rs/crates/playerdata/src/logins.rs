@@ -304,10 +304,17 @@ impl Logins {
         }
         Ok(())
     }
+    pub(crate) fn history_enabled(progress_read: bool, login_history: bool) -> bool {
+        progress_read && login_history
+    }
+
     /// Authenticate the actor in Identity before calling; there is deliberately
     /// no requested account parameter. Recheck accepted authority per subject.
     pub async fn history(&self, actor: Uuid) -> Result<Vec<Entry>> {
-        if !self.flags.progress_read_enabled || !self.flags.game_login_history_enabled {
+        if !Self::history_enabled(
+            self.flags.progress_read_enabled,
+            self.flags.game_login_history_enabled,
+        ) {
             return Err(Error::Unavailable);
         }
         let mut tx = self.pool.begin().await?;

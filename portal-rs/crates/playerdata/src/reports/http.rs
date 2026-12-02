@@ -259,6 +259,7 @@ async fn weekly_note(
             &token,
             note.as_ref().map_or("", |note| &note.body),
             false,
+            service.flags.enabled,
         )
         .map_err(status)?,
     ))
@@ -282,8 +283,16 @@ async fn save_weekly_note(
     let body = form.body.replace("\r\n", "\n");
     if let Err(error) = service.save_weekly_note(account, week, &body).await {
         if error == Error::Invalid {
-            let html =
-                render::weekly_note(locale, week, clock, &token, &body, true).map_err(status)?;
+            let html = render::weekly_note(
+                locale,
+                week,
+                clock,
+                &token,
+                &body,
+                true,
+                service.flags.enabled,
+            )
+            .map_err(status)?;
             return Ok((StatusCode::UNPROCESSABLE_ENTITY, Html(html)).into_response());
         }
         return Err(status(error));

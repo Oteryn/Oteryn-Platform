@@ -101,7 +101,7 @@ pub struct PlacesState {
     pub enabled: bool,
     pub source: Arc<dyn PublicPlaces>,
 }
-fn enabled() -> bool {
+pub fn enabled() -> bool {
     std::env::var("PORTAL_WIKI_PLACES_ENABLED").as_deref() == Ok("true")
 }
 
@@ -118,7 +118,7 @@ pub fn configured_with_catalog(db: sqlx::PgPool) -> Router {
         return configured_router();
     }
     router(PlacesState {
-        enabled: std::env::var("PORTAL_WIKI_PLACES_ENABLED").as_deref() == Ok("true"),
+        enabled: enabled(),
         source: Arc::new(SamplePlaces(oteryn_world::WorldStore::new(
             db,
             oteryn_world::WorldOptions {

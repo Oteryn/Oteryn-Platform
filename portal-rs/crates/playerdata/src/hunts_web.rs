@@ -92,7 +92,11 @@ fn mount(
 }
 
 pub fn configured_router(pool: PgPool) -> Router {
-    let settings = crate::sessions::Settings::from_lookup(|key| std::env::var(key).ok());
+    configured_router_from(pool, |key| std::env::var(key).ok())
+}
+
+pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
+    let settings = crate::sessions::Settings::from_lookup(&get);
     mount(
         Journal {
             pool,
@@ -100,7 +104,7 @@ pub fn configured_router(pool: PgPool) -> Router {
         },
         None,
         Flags {
-            read: std::env::var("OTERYN_PLAYERDATA_HUNTS_READ").is_ok_and(|v| v == "true"),
+            read: get("OTERYN_PLAYERDATA_HUNTS_READ").as_deref() == Some("true"),
             party: crate::sessions::party_privacy_accepted(),
         },
         Arc::new(Unpriced),
@@ -117,16 +121,15 @@ impl Web {
         let Some(projected) = &self.projected else {
             return self.journal.read(account, now, filter, ids).await;
         };
-        let sessions = if ids.is_empty() {
-            projected.list(account, now, filter).await?
-        } else {
-            let mut sessions = Vec::new();
-            for id in ids {
-                sessions.push(projected.detail(account, now, *id).await?);
-            }
-            sessions
-        };
-        Ok(sessions
+        let mut sessions = Vec::new();
+        for id in ids {
+            sessions.push(projected.detail(account, now, *id).await?);
+        }
+        Ok(Self::projected_hunts(sessions))
+    }
+
+    fn projected_hunts(sessions: Vec<Session>) -> Vec<Hunt> {
+        sessions
             .into_iter()
             .map(|session| {
                 let parties = session
@@ -145,7 +148,31 @@ impl Web {
                     drops: None,
                 }
             })
-            .collect())
+            .collect()
+    }
+
+    async fn list(
+        &self,
+        account: Uuid,
+        now: i64,
+        filter: &Filter,
+    ) -> Result<(Vec<Hunt>, Option<i64>), Error> {
+        let (hunts, more, size) = if let Some(projected) = &self.projected {
+            let (sessions, more) = projected.list_page(account, now, filter).await?;
+            (
+                Self::projected_hunts(sessions),
+                more,
+                super::PROJECTED_PAGE_SIZE,
+            )
+        } else {
+            let (hunts, more) = self.journal.read_page(account, now, filter, &[]).await?;
+            (hunts, more, super::JOURNAL_PAGE_SIZE)
+        };
+        let next = filter.offset.unwrap_or_default() + size;
+        Ok((
+            hunts,
+            (more && next <= super::MAX_HUNT_OFFSET).then_some(next),
+        ))
     }
 }
 async fn private_headers(request: axum::extract::Request, next: Next) -> Response {
@@ -250,6 +277,8 @@ struct Page {
     unavailable: String,
     character: String,
     offset: String,
+    next_label: String,
+    next_page: Option<String>,
     place: String,
     from: String,
     until: String,
@@ -263,7 +292,14 @@ struct Page {
     split: String,
     cards: Vec<Card>,
 }
-fn page(lang: &str, cards: Vec<Card>, list: bool, state: &str, price_amounts: String) -> Response {
+fn page(
+    lang: &str,
+    cards: Vec<Card>,
+    list: bool,
+    state: &str,
+    price_amounts: String,
+    next_page: Option<String>,
+) -> Response {
     let page = Page {
         lang: lang.to_owned(),
         title: text(lang, "title"),
@@ -281,6 +317,8 @@ fn page(lang: &str, cards: Vec<Card>, list: bool, state: &str, price_amounts: St
         unavailable: text(lang, "derived"),
         character: text(lang, "character"),
         offset: text(lang, "offset"),
+        next_label: text(lang, "hunts-next-page"),
+        next_page,
         place: text(lang, "place"),
         from: text(lang, "from"),
         until: text(lang, "until"),
@@ -445,7 +483,7 @@ fn card(lang: &str, hunt: &Hunt, prices: &dyn Pricing, flags: Flags, full: bool)
 }
 
 fn unavailable_page(lang: &str, list: bool) -> Response {
-    page(lang, Vec::new(), list, "unavailable", String::new())
+    page(lang, Vec::new(), list, "unavailable", String::new(), None)
 }
 
 async fn index(
@@ -466,8 +504,8 @@ async fn index(
         Ok(n) => n,
         Err(e) => return e.into_response(),
     };
-    match state.read(account, now, &filter, &[]).await {
-        Ok(hunts) => page(
+    match state.list(account, now, &filter).await {
+        Ok((hunts, next)) => page(
             &lang,
             hunts
                 .iter()
@@ -480,10 +518,28 @@ async fn index(
                 "applied-prefix"
             },
             String::new(),
+            next.map(|offset| next_page_query(&filter, offset)),
         ),
         Err(Error::Unavailable) => unavailable_page(&lang, true),
         Err(error) => status(error).into_response(),
     }
+}
+
+fn next_page_query(filter: &Filter, offset: i64) -> String {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("offset", &offset.to_string());
+    for (key, value) in [
+        ("character", filter.character.map(|id| id.to_string())),
+        ("place", filter.place.clone()),
+        ("from", filter.from.map(|value| value.to_string())),
+        ("until", filter.until.map(|value| value.to_string())),
+        ("party", filter.party.map(|value| value.to_string())),
+    ] {
+        if let Some(value) = value {
+            query.append_pair(key, &value);
+        }
+    }
+    query.finish()
 }
 
 async fn drop_journal(
@@ -577,6 +633,7 @@ async fn detail(
                 false,
                 "applied-prefix",
                 raw,
+                None,
             )
         }
         Err(error) => status(error).into_response(),
@@ -641,6 +698,7 @@ async fn comparison(
         false,
         "comparison-results",
         String::new(),
+        None,
     )
 }
 
@@ -757,7 +815,7 @@ mod tests {
                     },
                 ],
             }];
-            let response = page(lang, cards, true, "applied-prefix", String::new());
+            let response = page(lang, cards, true, "applied-prefix", String::new(), None);
             let html = String::from_utf8(
                 axum::body::to_bytes(response.into_body(), 1024 * 1024)
                     .await?
