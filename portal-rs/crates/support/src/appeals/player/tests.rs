@@ -1,6 +1,16 @@
 use super::*;
 use sqlx::postgres::PgPoolOptions;
 
+async fn change(
+    pool: &PgPool,
+    owner: Uuid,
+    id: Uuid,
+    version: i64,
+    action: PlayerAction<'_>,
+) -> Result<(), Error> {
+    super::change(pool, owner, id, version, action, None).await
+}
+
 async fn test_database(url: &str) -> Result<(PgPool, PgPool, String), Box<dyn std::error::Error>> {
     let root = PgPool::connect(url).await?;
     let schema = format!("player_appeal_{}", Uuid::now_v7().simple());

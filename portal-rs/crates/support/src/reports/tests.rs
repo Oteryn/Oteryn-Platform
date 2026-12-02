@@ -141,6 +141,19 @@ impl Database {
         .execute(&pool)
         .await?;
         sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261105220209_accounts_native_security_generation.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        // The fixture omits the reset and closure tables used by the rest of
+        // 20261115110002_fix_02_identity.sql.
+        sqlx::query(
+            "ALTER TABLE web_sessions ADD COLUMN authorization_generation bigint
+             CHECK (authorization_generation > 0)",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
             "../../../../migrations/20261105220234_t33c_reports.sql"
         ))
         .execute(&pool)
@@ -413,8 +426,17 @@ async fn postgres_rate_limit_is_persistent_and_resets() -> TestResult {
 async fn session(db: &Database, owner: Uuid, digit: char) -> Result<(String, String), sqlx::Error> {
     let token = digit.to_string().repeat(64);
     let csrf = "b".repeat(64);
-    sqlx::query("INSERT INTO web_sessions (id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES ($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day')")
-        .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(&csrf).bind(owner).execute(&db.pool).await?;
+    sqlx::query(
+        "INSERT INTO web_sessions
+            (id_hash,csrf_token,account_id,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation)
+         SELECT $1,$2,id,'fixture',now()+interval '1 hour',now()+interval '1 day',native_security_generation
+         FROM accounts WHERE id=$3",
+    )
+    .bind(Sha256::digest(token.as_bytes()).to_vec())
+    .bind(&csrf)
+    .bind(owner)
+    .execute(&db.pool)
+    .await?;
     Ok((
         format!("{}={token}", oteryn_web::session::COOKIE_NAME),
         csrf,

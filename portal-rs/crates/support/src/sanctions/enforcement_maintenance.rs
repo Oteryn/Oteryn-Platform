@@ -94,53 +94,9 @@ impl Maintenance {
         if !self.settings.reader_enabled {
             return Ok(0);
         }
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
+        let alarms = crate::enforcement_overdue::Scan::new(self.pool.clone())
+            .overdue_at(Some(now))
             .await?;
-        oteryn_db::mutation_budget(&mut tx).await?;
-        // Receipt admission uses the same command row lock. Skip in-flight
-        // ingress. Its committed receipt removes the candidate atomically.
-        let operations: Vec<Uuid> = sqlx::query_scalar(
-            "WITH due AS MATERIALIZED (
-                 SELECT operation_id FROM support_enforcement_result_candidates
-                 WHERE published_at <= $1::timestamptz - interval '5 minutes'
-                 ORDER BY published_at, operation_id LIMIT $2
-             )
-             SELECT locked.operation_id FROM due
-             CROSS JOIN LATERAL (
-                 SELECT operation_id FROM support_enforcement_commands
-                 WHERE operation_id = due.operation_id FOR UPDATE SKIP LOCKED
-             ) locked",
-        )
-        .bind(now)
-        .bind(BATCH_SIZE)
-        .fetch_all(&mut *tx)
-        .await?;
-        if operations.is_empty() {
-            return Ok(0);
-        }
-
-        // The fresh snapshot after locking excludes candidates already retired
-        // by concurrent ingress or a previous alarm.
-        let alarms: Vec<Uuid> = sqlx::query_scalar(
-            "WITH resultless AS (
-                 DELETE FROM support_enforcement_result_candidates
-                 WHERE operation_id = ANY($1) RETURNING operation_id, published_at
-             ), alarms AS (
-                 INSERT INTO audit_log (action, target, before, after, request_id, created_at)
-                 SELECT 'support.enforcement_result_overdue', operation_id::text, 'null'::jsonb,
-                        jsonb_build_object('published_at', published_at), uuidv7(), $2
-                 FROM resultless
-                 RETURNING id
-             )
-             SELECT id, pg_notify('oteryn_operator_alerts', id::text) FROM alarms",
-        )
-        .bind(&operations)
-        .bind(now)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
         Ok(alarms.len())
     }
 }

@@ -75,6 +75,16 @@ async fn postgres_published_character_lifts_require_dispatch() -> TestResult {
     .await
 }
 
+#[tokio::test]
+async fn postgres_admin_support_starts_without_mail_when_tickets_and_reports_are_off() -> TestResult
+{
+    configured_staff_fixture(
+        "postgres_admin_support_starts_without_mail_when_tickets_and_reports_are_off",
+        Some("no-mail"),
+    )
+    .await
+}
+
 async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> TestResult {
     // Exercise the configured production composition with an isolated, explicit
     // fixture environment; never mutate process-global environment in the suite.
@@ -173,6 +183,76 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.test/unsubscribe".to_owned()),
         _ => None,
     };
+    if scenario == Some("no-mail") {
+        let without_mail = |key: &str| match key {
+            "OTERYN_SUPPORT_TICKETS" | "OTERYN_REPORTS_ENABLED" => Some("false".to_owned()),
+            "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" | "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => None,
+            _ => lookup(key),
+        };
+        let app = configured_staff_router_from(pool.clone(), &without_mail)
+            .map_err(|error| error.to_string())?;
+        for (path, expected) in [
+            (
+                format!("/admin/moderation/enforcement/{sanction}"),
+                StatusCode::OK,
+            ),
+            (
+                format!("/admin/support/tickets/{ticket}"),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header("host", &host)
+                        .header("cookie", &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected);
+        }
+        let form = "lock_version=1&action=appeal&appeal_status=reviewing&appeal_outcome=";
+        let review = async || {
+            staff_post(
+                app.clone(),
+                &host,
+                &cookie,
+                &csrf,
+                "moderation/enforcement",
+                sanction,
+                form,
+            )
+            .await
+        };
+        assert_eq!(review().await?, StatusCode::SERVICE_UNAVAILABLE);
+        let status = async || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM support_appeal_workflows WHERE sanction_id=$1",
+            )
+            .bind(sanction)
+            .fetch_one(&pool)
+            .await
+        };
+        assert_eq!(status().await?, "requested");
+
+        sqlx::query("UPDATE account_notification_prefs SET email_enabled=false WHERE account_id=$1 AND category='support'")
+            .bind(owner).execute(&pool).await?;
+        assert_eq!(review().await?, StatusCode::SEE_OTHER);
+        assert_eq!(status().await?, "reviewing");
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notifications WHERE account_id=$1")
+                .bind(owner)
+                .fetch_one(&pool)
+                .await?,
+            1
+        );
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return Ok(());
+    }
     let app =
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
     if matches!(scenario, Some("issue" | "character")) {
@@ -189,7 +269,13 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         } else {
             fixture.detail().await?;
         }
-    } else if let Some(scenario @ ("typed_revoke" | "legacy_revoke" | "dispatch")) = scenario {
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return Ok(());
+    }
+    if let Some(scenario @ ("typed_revoke" | "legacy_revoke" | "dispatch")) = scenario {
         let fixture = CharacterFixture {
             pool: &pool,
             actor: staff,

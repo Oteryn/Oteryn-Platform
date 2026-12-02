@@ -1,6 +1,7 @@
 //! Owner-scoped history for confirmed Platform sanctions.
 use super::{Action, Appeals, Error, Status};
 use crate::sanctions::valid_id;
+use oteryn_web::session::BrowserSession;
 use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -119,6 +120,7 @@ pub(super) async fn change(
     id: Uuid,
     expected: i64,
     action: PlayerAction<'_>,
+    session: Option<&BrowserSession>,
 ) -> Result<(), Error> {
     valid_id(id).map_err(|_| Error::Invalid)?;
     if expected < 1 {
@@ -173,6 +175,11 @@ pub(super) async fn change(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;
+    if let Some(session) = session
+        && !session.live_in(&mut tx).await?
+    {
+        return Err(Error::NotFound);
+    }
     if admission.is_none() && typed.is_none() {
         // Registered N009 decisions can change outside the appeal workflow.
         // Take the publication fence before checking the latest revision.

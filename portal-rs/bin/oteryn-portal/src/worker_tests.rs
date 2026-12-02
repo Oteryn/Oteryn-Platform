@@ -2169,11 +2169,11 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     for (position, operation_id, age, result) in [
         (1i64, overdue, 300, None),
         (2, Uuid::now_v7(), 240, None),
-        (3, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
+        (3, Uuid::now_v7(), 240, Some(("APPLIED", "OK"))),
         (
             4,
             Uuid::now_v7(),
-            300,
+            240,
             Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),
         ),
     ] {
@@ -2818,6 +2818,10 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
     .into_iter()
     .enumerate()
     {
+        if index == 1 {
+            query("ALTER TABLE support_enforcement_commands ALTER COLUMN created_at SET DEFAULT clock_timestamp()-interval '4 minutes'")
+                .execute(&mut *tx).await?;
+        }
         if index == 2 {
             query("ALTER TABLE support_enforcement_commands ALTER COLUMN created_at SET DEFAULT clock_timestamp()")
                 .execute(&mut *tx).await?;

@@ -1,58 +1,66 @@
-//! Read-only enforcement journal scan for the E7 operator alarm.
+//! Collect the E7 operator alarm once per original or reopened receipt window.
 
 use sqlx::PgPool;
-use std::sync::atomic::{AtomicI64, Ordering};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
-const PAGE_SIZE: i64 = 1024;
+const BATCH_SIZE: i64 = 100;
 
 #[derive(Debug)]
 pub struct Scan {
     pool: PgPool,
-    after: AtomicI64,
 }
 
 impl Scan {
     pub fn new(pool: PgPool) -> Self {
-        Self {
-            pool,
-            after: AtomicI64::new(0),
-        }
+        Self { pool }
     }
 
-    /// Examine one indexed page and wrap at the end to revisit unresolved operations.
     pub async fn overdue(&self) -> Result<Vec<Uuid>, sqlx::Error> {
-        let after = self.after.load(Ordering::Relaxed);
-        // Publication time is the journal's created_at. As in reconciliation,
-        // only receipts in the active restore epoch can satisfy the deadline.
-        let rows: Vec<(i64, Option<Uuid>)> = sqlx::query_as(
-            "SELECT c.position,
-                    CASE WHEN c.created_at <= statement_timestamp() - interval '5 minutes'
-                         AND (SELECT r.receipt_revision FROM support_enforcement_current_results r
-                              WHERE r.operation_id = c.operation_id
-                              ORDER BY r.receipt_revision DESC LIMIT 1) IS NULL
-                         THEN c.operation_id END
-             FROM (SELECT position, operation_id, created_at FROM support_enforcement_commands
-                   WHERE position > $1 ORDER BY position LIMIT $2) c
-             ORDER BY c.position",
+        self.overdue_at(None).await
+    }
+
+    pub(crate) async fn overdue_at(
+        &self,
+        now: Option<OffsetDateTime>,
+    ) -> Result<Vec<Uuid>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        // Use the same lock order as A3. A timely receipt can retire a candidate
+        // while a worker waits, and a restore can supersede a receipt window.
+        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
+            .fetch_one(&mut *tx)
+            .await?;
+        let alarms = sqlx::query_scalar(
+            "WITH due AS MATERIALIZED (
+                 SELECT operation_id, result_epoch FROM support_enforcement_result_candidates
+                 WHERE published_at <= coalesce($1, statement_timestamp()) - interval '5 minutes'
+                 ORDER BY published_at, operation_id, result_epoch LIMIT $2
+             ), locked AS MATERIALIZED (
+                 SELECT due.operation_id, due.result_epoch FROM due
+                 CROSS JOIN LATERAL (
+                     SELECT operation_id FROM support_enforcement_commands
+                     WHERE operation_id = due.operation_id FOR UPDATE SKIP LOCKED
+                 ) command
+             ), claimed AS (
+                 DELETE FROM support_enforcement_result_candidates c USING locked
+                 WHERE c.operation_id = locked.operation_id AND c.result_epoch = locked.result_epoch
+                 RETURNING c.operation_id, c.result_epoch, c.published_at
+             ), alarms AS (
+                 INSERT INTO audit_log (action, target, before, after, request_id, created_at)
+                 SELECT 'support.enforcement_result_overdue', operation_id::text, 'null'::jsonb,
+                        jsonb_build_object('published_at', published_at, 'result_epoch', result_epoch),
+                        uuidv7(), coalesce($1, statement_timestamp())
+                 FROM claimed RETURNING id, target
+             )
+             SELECT target::uuid FROM alarms
+             CROSS JOIN LATERAL pg_notify('oteryn_operator_alerts', id::text)",
         )
-        .bind(after)
-        .bind(PAGE_SIZE)
-        .fetch_all(&self.pool)
+        .bind(now)
+        .bind(BATCH_SIZE)
+        .fetch_all(&mut *tx)
         .await?;
-        let next = if rows.len() == PAGE_SIZE as usize {
-            rows.last().map_or(0, |row| row.0)
-        } else {
-            0
-        };
-        // Concurrent claims can repeat an alarm, but a late scan must not
-        // replace progress made by another scan from the same cursor.
-        let _ = self
-            .after
-            .compare_exchange(after, next, Ordering::Relaxed, Ordering::Relaxed);
-        Ok(rows
-            .into_iter()
-            .filter_map(|(_, operation)| operation)
-            .collect())
+        tx.commit().await?;
+        Ok(alarms)
     }
 }
