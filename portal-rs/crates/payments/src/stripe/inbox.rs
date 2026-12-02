@@ -433,6 +433,10 @@ impl Service {
                        outcome='review' AND EXISTS (
                          SELECT FROM stripe_checkout_requests r
                          JOIN stripe_checkouts s USING(order_id)
+                         JOIN coin_purchase_orders o ON o.id=r.order_id
+                         JOIN payment_intents i ON i.id=o.payment_intent_id AND i.provider='stripe'
+                           AND i.provider_reference=s.session_id AND i.account_id=o.payer_account_id
+                           AND i.amount=r.minor_units AND i.currency=r.currency
                          WHERE r.environment=e.environment AND r.merchant=e.merchant
                            AND r.status='bound'
                            AND ((e.effect->'action' ? 'Capture'

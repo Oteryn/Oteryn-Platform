@@ -22,6 +22,7 @@ pub struct Payments<P, A> {
     accounts: A,
     flags: PaymentFlags,
     browser_refunds: bool,
+    browser_reversals: bool,
     native_refunds: bool,
 }
 
@@ -51,12 +52,14 @@ pub(crate) async fn prepare_intent_account(
 
 impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     pub fn new(pool: PgPool, provider: P, accounts: A, flags: PaymentFlags) -> Self {
+        let browser_reversals = browser_test_payments_enabled();
         Self {
             pool,
             provider,
             accounts,
             flags,
-            browser_refunds: browser_refunds_enabled(),
+            browser_refunds: browser_reversals && oteryn_wallet::coin_maturity_enabled(),
+            browser_reversals,
             native_refunds: native_test_refunds_enabled(),
         }
     }
@@ -249,7 +252,8 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             return Ok(());
         }
         if self.provider.name() == "test" {
-            if self.browser_refunds
+            if self.browser_reversals
+                && (self.browser_refunds || approved_refund_in(db, intent.id).await?)
                 && browser_credit(db, intent.id, intent.account_id, &intent.amount)
                     .await?
                     .is_some()
@@ -355,7 +359,7 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             .bind(event.intent_id)
             .fetch_one(&mut *tx)
             .await?;
-            if (browser && delivered && !(self.browser_refunds && self.provider.name() == "test"))
+            if (browser && delivered && !(self.browser_reversals && self.provider.name() == "test"))
                 || (!browser && event.state == IntentState::Refunded)
             {
                 return Err(Error::IllegalTransition);
@@ -480,9 +484,8 @@ async fn retry_browser_top_up_in(
     Ok(())
 }
 
-fn browser_refunds_enabled() -> bool {
-    oteryn_wallet::coin_maturity_enabled()
-        && std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
+fn browser_test_payments_enabled() -> bool {
+    std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
         && std::env::var("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
 }
@@ -691,6 +694,7 @@ mod tests {
             PaymentFlags { enabled: true },
         );
         payments.browser_refunds = false;
+        payments.browser_reversals = false;
         let payer = Uuid::now_v7();
         let amount = Amount {
             minor_units: 149,
@@ -735,7 +739,37 @@ mod tests {
             payments.webhook(&refund, &signature).await,
             Err(Error::IllegalTransition)
         ));
-        payments.browser_refunds = true;
+        // The signed browser rail remains enabled after maturity is rolled back.
+        payments.browser_reversals = true;
+        let mut tx = pool.begin().await?;
+        let intent = payments.intent_in(&mut tx, event.intent_id).await?;
+        assert!(matches!(
+            payments.ensure_refundable_credit_in(&mut tx, &intent).await,
+            Err(Error::IllegalTransition)
+        ));
+        tx.rollback().await?;
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "WITH approved AS (
+                INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,
+                                                requires_approval,approved_by,result)
+                VALUES (uuidv7(),uuidv7(),$1,'{}',repeat('0',64),true,uuidv7(),'{}')
+                RETURNING id
+             )
+             INSERT INTO commerce_refunds(operation_id,intent_id,account_id,amount,currency,
+                                          provider,provider_reference,state)
+             SELECT id,$1,$2,$3,$4,'test','dispatched-fixture','done' FROM approved",
+        )
+        .bind(intent.id)
+        .bind(payer)
+        .bind(intent.amount.minor_units)
+        .bind(&intent.amount.currency)
+        .execute(&mut *tx)
+        .await?;
+        payments
+            .ensure_refundable_credit_in(&mut tx, &intent)
+            .await?;
+        tx.commit().await?;
         assert!(matches!(
             payments.webhook(&refund, &[0; 32]).await,
             Err(Error::BadSignature)

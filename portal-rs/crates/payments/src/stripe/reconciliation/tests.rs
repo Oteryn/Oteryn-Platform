@@ -36,7 +36,7 @@ impl Transport for StripeMock {
             assert!(request.headers()["authorization"].is_sensitive());
             let query: BTreeMap<_, _> =
                 form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes()).collect();
-            let list = |data| json!({"data": data, "has_more": false});
+            let list = |data: Vec<Value>| json!({"data": data, "has_more": false});
             let reply = match request.uri().path() {
                 "/v1/account" => {
                     json!({"id": if self.bad_merchant.load(Ordering::Relaxed) { "acct_other" } else { MERCHANT }})
@@ -218,6 +218,34 @@ async fn database(url: &str) -> TestResult<(PgPool, PgPool, String)> {
     Ok((pool, root, schema))
 }
 
+async fn reconciliation_db() -> TestResult<(PgPool, PgPool, String)> {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, root, schema) = database(&url).await?;
+    Ok((root, pool, schema))
+}
+
+async fn close_reconciliation_db(root: PgPool, pool: PgPool, schema: String) -> TestResult {
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+fn reconciliation(pool: PgPool, transport: Arc<dyn Transport>) -> Reconciliation {
+    Reconciliation(StripeProvider {
+        pool,
+        environment: ENVIRONMENT.into(),
+        merchant: Some(MERCHANT.into()),
+        live: false,
+        checkout_ready: true,
+        origin: "https://example.test".into(),
+        key: "sk_test_fixture".into(),
+        webhook_secret: "whsec_fixture".into(),
+        transport,
+    })
+}
+
 #[tokio::test]
 async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_replay() -> TestResult
 {
@@ -233,23 +261,19 @@ async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_r
     };
     fixture(&pool, window).await?;
     let mock = Arc::new(StripeMock::default());
-    let job = Reconciliation(StripeProvider {
-        pool: pool.clone(),
-        environment: ENVIRONMENT.into(),
-        merchant: Some(MERCHANT.into()),
-        live: false,
-        checkout_ready: true,
-        origin: "https://example.test".into(),
-        key: "sk_test_fixture".into(),
-        webhook_secret: "whsec_fixture".into(),
-        transport: mock.clone(),
-    });
+    let job = reconciliation(pool.clone(), mock.clone());
 
     mock.bad_merchant.store(true, Ordering::Relaxed);
-    assert!(matches!(job.scan(window).await, Err(Error::InvalidInput)));
+    assert!(matches!(
+        job.scan(window).await,
+        Err(ScanError::Payment(Error::InvalidInput))
+    ));
     mock.bad_merchant.store(false, Ordering::Relaxed);
     mock.unavailable.store(true, Ordering::Relaxed);
-    assert!(matches!(job.scan(window).await, Err(Error::Unavailable)));
+    assert!(matches!(
+        job.scan(window).await,
+        Err(ScanError::Payment(Error::Unavailable))
+    ));
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM payment_reconciliation_runs")
             .fetch_one(&pool)
@@ -364,11 +388,208 @@ async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_r
     .fetch_one(&pool)
     .await?;
     assert_eq!(prevented, "prevented");
-    pool.close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-        .execute(&root)
+    close_reconciliation_db(root, pool, schema).await
+}
+
+struct CoverageMock {
+    refund_start: i64,
+    paginated: AtomicBool,
+    cursor_resumed: AtomicBool,
+}
+
+impl Transport for CoverageMock {
+    fn send(&self, request: Request<String>) -> Reply<'_> {
+        Box::pin(async move {
+            assert_eq!(request.method(), "GET");
+            let query: BTreeMap<_, _> =
+                form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes()).collect();
+            let list = |data: Vec<Value>| json!({"data": data, "has_more": false});
+            let reply = match request.uri().path() {
+                "/v1/account" => json!({"id": MERCHANT}),
+                "/v1/charges" | "/v1/disputes" | "/v1/payouts" => list(Vec::new()),
+                "/v1/refunds" => {
+                    let start: i64 = query["created[gte]"]
+                        .parse()
+                        .map_err(|_| Error::InvalidInput)?;
+                    let end: i64 = query["created[lt]"]
+                        .parse()
+                        .map_err(|_| Error::InvalidInput)?;
+                    let limit: usize = query["limit"].parse().map_err(|_| Error::InvalidInput)?;
+                    let mut entries = (0..1034)
+                        .filter(|i| {
+                            // 1001 refunds fall on one second. Another 33 target
+                            // different older captures in the following second.
+                            let created = self.refund_start + i64::from(*i >= 1001);
+                            (start..end).contains(&created)
+                        })
+                        .rev()
+                        .peekable();
+                    if let Some(after) = query.get("starting_after") {
+                        let after = after
+                            .strip_prefix("re_")
+                            .ok_or(Error::InvalidInput)?
+                            .parse::<i32>()
+                            .map_err(|_| Error::InvalidInput)?;
+                        while entries.peek().is_some_and(|entry| *entry >= after) {
+                            entries.next();
+                        }
+                        if limit < 50 {
+                            self.cursor_resumed.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    let data = entries
+                        .by_ref()
+                        .take(limit)
+                        .map(|i| {
+                            let charge = if i < 1001 {
+                                "ch_older_bulk".to_owned()
+                            } else {
+                                format!("ch_older{i}")
+                            };
+                            json!({"id":format!("re_{i}"), "charge":charge, "status":"succeeded"})
+                        })
+                        .collect::<Vec<_>>();
+                    let has_more = entries.peek().is_some();
+                    if has_more && limit == 50 {
+                        self.paginated.store(true, Ordering::Relaxed);
+                    }
+                    json!({"data":data,"has_more":has_more})
+                }
+                path if path.starts_with("/v1/charges/ch_older") => {
+                    charge(path.trim_start_matches("/v1/charges/ch_"), 499, 200)
+                }
+                _ => return Err(Error::InvalidInput),
+            };
+            serde_json::to_vec(&reply).map_err(|_| Error::Unavailable)
+        })
+    }
+}
+
+async fn current_cutoff(pool: &PgPool) -> TestResult<OffsetDateTime> {
+    Ok(sqlx::query_scalar(
+        "SELECT date_trunc('hour', clock_timestamp(), 'UTC') - interval '1 hour'",
+    )
+    .fetch_one(pool)
+    .await?)
+}
+
+#[tokio::test]
+async fn pg_reconciliation_resumes_dense_and_missed_coverage() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_db().await?;
+    let end = current_cutoff(&pool).await?;
+    let last_end = end - Duration::days(8);
+    sqlx::query(
+        "INSERT INTO payment_reconciliation_runs(environment,merchant,window_start,window_end)
+         VALUES($1,$2,$3-interval '3 days',$3)",
+    )
+    .bind(ENVIRONMENT)
+    .bind(MERCHANT)
+    .bind(last_end)
+    .execute(&pool)
+    .await?;
+    let mock = Arc::new(CoverageMock {
+        refund_start: (last_end + Duration::hours(1)).unix_timestamp(),
+        paginated: AtomicBool::new(false),
+        cursor_resumed: AtomicBool::new(false),
+    });
+    let progress = || {
+        sqlx::query_as::<_, (OffsetDateTime, OffsetDateTime, OffsetDateTime)>(
+            "SELECT window_start,covered_until,window_end FROM payment_reconciliation_runs
+         WHERE covered_until IS NOT NULL ORDER BY window_end DESC LIMIT 1",
+        )
+        .fetch_one(&pool)
+    };
+    reconciliation(pool.clone(), mock.clone()).clean().await?;
+    assert!(mock.paginated.load(Ordering::Relaxed));
+    assert_eq!(progress().await?, (last_end, last_end, end));
+    // Recreate the worker after every attempt to exercise only durable progress.
+    for _ in 0..180 {
+        reconciliation(pool.clone(), mock.clone()).clean().await?;
+        if progress().await?.1 == end {
+            break;
+        }
+    }
+    assert_eq!(progress().await?, (last_end, end, end));
+    assert!(mock.cursor_resumed.load(Ordering::Relaxed));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM payment_reconciliation_discrepancies
+         WHERE kind='refund' AND reason='missing_local'",
+        )
+        .fetch_one(&pool)
+        .await?,
+        34
+    );
+    close_reconciliation_db(root, pool, schema).await
+}
+
+struct LateWinMock;
+
+impl Transport for LateWinMock {
+    fn send(&self, request: Request<String>) -> Reply<'_> {
+        Box::pin(async move {
+            assert_eq!(request.method(), "GET");
+            let reply = match request.uri().path() {
+                "/v1/account" => json!({"id":MERCHANT}),
+                "/v1/charges" | "/v1/refunds" | "/v1/disputes" | "/v1/payouts" => {
+                    json!({"data":[],"has_more":false})
+                }
+                "/v1/disputes/dp_match" => {
+                    json!({"id":"dp_match","charge":"ch_match","amount":499,"currency":"pln","status":"needs_response","livemode":false})
+                }
+                "/v1/disputes/dp_pending" => {
+                    json!({"id":"dp_pending","charge":"ch_mismatch","amount":499,"currency":"pln","status":"won","livemode":false})
+                }
+                _ => return Err(Error::InvalidInput),
+            };
+            serde_json::to_vec(&reply).map_err(|_| Error::Unavailable)
+        })
+    }
+}
+
+#[tokio::test]
+async fn pg_reconciliation_revisits_older_locally_lost_disputes() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = reconciliation_db().await?;
+    let old_end = current_cutoff(&pool).await? - Duration::days(90);
+    fixture(
+        &pool,
+        Window {
+            start: old_end - Duration::days(3),
+            end: old_end,
+        },
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO stripe_events(event_id,body_sha256,outcome)
+         VALUES ('evt_old_loss',decode(repeat('00',32),'hex'),'applied')",
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO coin_capture_reversals
+            (id,order_id,event_id,payer,phase,dispute_id,dispute_debit_proven,minor_units,coins,allocated,debited)
+         SELECT uuidv7(),order_id,'evt_old_loss',payer,'lost',dispute_id,false,minor_units,0,0,0
+         FROM stripe_dispute_revisions WHERE dispute_id='dp_pending'",
+    )
+    .execute(&pool)
+    .await?;
+    reconciliation(pool.clone(), Arc::new(LateWinMock))
+        .clean()
         .await?;
-    Ok(())
+    let evidence: (String, String, i64) = sqlx::query_as(
+        "SELECT local_evidence->'fact'->>'status',provider_evidence->'fact'->>'status',
+                (local_evidence->>'reversal_amount')::bigint
+         FROM payment_reconciliation_discrepancies
+         WHERE reference='dp_pending' AND reason='status_mismatch'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(evidence, ("lost".into(), "won".into(), 499));
+    close_reconciliation_db(root, pool, schema).await
 }
 
 #[derive(Default)]
@@ -451,6 +672,7 @@ async fn postgres_reconciliation_resumes_a_window_over_page_and_lookup_limits() 
         environment: ENVIRONMENT.into(),
         merchant: Some(MERCHANT.into()),
         live: false,
+        checkout_ready: true,
         origin: "https://example.test".into(),
         key: "sk_test_fixture".into(),
         webhook_secret: "whsec_fixture".into(),

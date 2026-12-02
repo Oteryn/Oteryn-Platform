@@ -45,7 +45,7 @@ WITH captures AS NOT MATERIALIZED (
         WHERE environment = $1 AND merchant = $2 AND dispute_id = keys.dispute_id
         ORDER BY provider_time DESC, event_id DESC LIMIT 1
     ) d
-)
+), facts AS (
 SELECT 'charge' AS kind, capture_id AS reference, minor_units AS amount, currency,
        payment_intent AS binding, NULL::text AS status, order_id, NULL::bigint AS reversal_amount
 FROM captures WHERE (captured_at >= $3 AND captured_at < $4) OR capture_id = ANY($5)
@@ -64,3 +64,8 @@ SELECT 'dispute', d.dispute_id, d.minor_units, d.currency, d.capture_id, d.statu
                               WHERE detailed.order_id = d.order_id AND detailed.phase = 'lost'))
        ) END
 FROM disputes d
+)
+SELECT * FROM facts
+WHERE $9::text IS NULL OR (kind COLLATE "C", reference COLLATE "C") > ($9, $10 COLLATE "C")
+ORDER BY kind COLLATE "C", reference COLLATE "C"
+LIMIT $8

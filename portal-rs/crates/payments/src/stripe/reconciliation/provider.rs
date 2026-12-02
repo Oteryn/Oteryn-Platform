@@ -5,10 +5,16 @@ use std::{
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{Fact, Key, PayoutStatement, Remote, StripeProvider, Window, evidence_digest};
+use super::{
+    DENSE_PAGE_SIZE, Fact, Key, PageCursor, PageSource, PayoutStatement, Remote, ScanError,
+    StripeProvider, Window, evidence_digest,
+};
 use crate::{Error, stripe::webhook::stripe_id};
 
 const PAGE_SIZE: usize = 50;
+const MAX_REFUND_PAGES: usize = 20;
+const MAX_PAGES: usize = 32;
+pub(super) const MAX_LOOKUPS: usize = 64;
 
 #[derive(Deserialize, Serialize)]
 struct List<T> {
@@ -143,47 +149,134 @@ impl<'a> Scan<'a> {
         params: &[(&str, &str)],
         id: impl Fn(&T) -> &str + Sync,
         prefix: &str,
-    ) -> Result<Vec<T>, Error> {
+    ) -> Result<Vec<T>, ScanError> {
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
         let mut cursor: Option<String> = None;
-        loop {
-            let query = {
-                let mut form = form_urlencoded::Serializer::new(String::new());
-                form.extend_pairs(params.iter().copied());
-                form.append_pair("limit", "50");
-                if let Some(cursor) = &cursor {
-                    form.append_pair("starting_after", cursor);
+        let page_budget = if endpoint == "refunds" { MAX_REFUND_PAGES } else { MAX_PAGES };
+        for _ in 0..page_budget {
+            let page = self
+                .list_page(endpoint, params, cursor.as_deref(), PAGE_SIZE)
+                .await?;
+            for item in &page.data {
+                let reference = id(item);
+                if !stripe_id(reference, prefix) || !seen.insert(reference.to_owned()) {
+                    return Err(Error::Unavailable.into());
                 }
-                form.finish()
-            };
-            let page: List<T> = self
-                .read(&format!("{endpoint}?{query}"), |page: &Option<List<T>>| {
-                    let page = page.as_ref().ok_or(Error::Unavailable)?;
-                    if page.data.len() > PAGE_SIZE || (page.has_more && page.data.is_empty()) {
-                        return Err(Error::Unavailable);
-                    }
-                    for item in &page.data {
-                        let reference = id(item);
-                        if !stripe_id(reference, prefix) || !seen.insert(reference.to_owned()) {
-                            return Err(Error::Unavailable);
-                        }
-                    }
-                    Ok(())
-                })
-                .await?
-                .ok_or(Error::Unavailable)?;
+            }
             cursor = page.data.last().map(|item| id(item).to_owned());
             rows.extend(page.data);
             if !page.has_more {
                 return Ok(rows);
             }
         }
+        Err(ScanError::Capacity)
     }
 
-    pub(super) async fn list_facts(&self) -> Result<BTreeMap<Key, Remote>, Error> {
-        let start = self.window.start.unix_timestamp().to_string();
-        let end = self.window.end.unix_timestamp().to_string();
+    async fn list_page<T: DeserializeOwned + Serialize>(
+        &self,
+        endpoint: &str,
+        params: &[(&str, &str)],
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<List<T>, Error> {
+        let query = {
+            let mut form = form_urlencoded::Serializer::new(String::new());
+            form.extend_pairs(params.iter().copied());
+            form.append_pair("limit", &limit.to_string());
+            if let Some(after) = after {
+                form.append_pair("starting_after", after);
+            }
+            form.finish()
+        };
+        self.read(&format!("{endpoint}?{query}"), |page: &Option<List<T>>| {
+            let page = page.as_ref().ok_or(Error::Unavailable)?;
+            if page.data.len() > limit || (page.has_more && page.data.is_empty()) {
+                return Err(Error::Unavailable);
+            }
+            Ok(())
+        })
+        .await?
+        .ok_or(Error::Unavailable)
+    }
+
+    pub(super) async fn list_fact_page(
+        &self,
+        window: Window,
+        cursor: &PageCursor,
+    ) -> Result<(BTreeMap<Key, Remote>, Option<String>), Error> {
+        let start = window.start.unix_timestamp().to_string();
+        let end = window.end.unix_timestamp().to_string();
+        let created = [
+            ("created[gte]", start.as_str()),
+            ("created[lt]", end.as_str()),
+        ];
+        let arrival = [
+            ("arrival_date[gte]", start.as_str()),
+            ("arrival_date[lt]", end.as_str()),
+            ("status", "paid"),
+        ];
+        let after = cursor.after.as_deref();
+        let mut facts = BTreeMap::new();
+        let next = match cursor.source {
+            PageSource::Charges => {
+                let page: List<Charge> = self
+                    .list_page("charges", &created, after, DENSE_PAGE_SIZE)
+                    .await?;
+                let next = page.next_cursor(after, |row| &row.id, "ch_")?;
+                for charge in page.data {
+                    if let Some(fact) = self.charge_fact(&charge, "charge")? {
+                        facts.insert(("charge", charge.id), fact);
+                    }
+                }
+                next
+            }
+            PageSource::Refunds => {
+                let page: List<Refund> = self
+                    .list_page("refunds", &created, after, DENSE_PAGE_SIZE)
+                    .await?;
+                let next = page.next_cursor(after, |row| &row.id, "re_")?;
+                let charges = refund_charges(page.data)?;
+                for charge in charges {
+                    let key = ("refund", charge);
+                    let fact = self.lookup_fact(&key).await?.ok_or(Error::Unavailable)?;
+                    facts.insert(key, fact);
+                }
+                next
+            }
+            PageSource::Disputes => {
+                let page: List<Dispute> = self
+                    .list_page("disputes", &created, after, DENSE_PAGE_SIZE)
+                    .await?;
+                let next = page.next_cursor(after, |row| &row.id, "dp_")?;
+                for dispute in page.data {
+                    facts.insert(("dispute", dispute.id.clone()), self.dispute_fact(dispute)?);
+                }
+                next
+            }
+            PageSource::Payouts => {
+                // Each completed payout can require its own statement reads.
+                let page: List<Payout> = self.list_page("payouts", &arrival, after, 1).await?;
+                let next = page.next_cursor(after, |row| &row.id, "po_")?;
+                for payout in page.data {
+                    facts.insert(
+                        ("payout", payout.id.clone()),
+                        self.payout_fact(payout).await?,
+                    );
+                }
+                next
+            }
+            PageSource::Local => return Err(Error::InvalidInput),
+        };
+        Ok((facts, next))
+    }
+
+    pub(super) async fn list_facts(
+        &self,
+        window: Window,
+    ) -> Result<BTreeMap<Key, Remote>, ScanError> {
+        let start = window.start.unix_timestamp().to_string();
+        let end = window.end.unix_timestamp().to_string();
         let created = [
             ("created[gte]", start.as_str()),
             ("created[lt]", end.as_str()),
@@ -202,14 +295,7 @@ impl<'a> Scan<'a> {
             tokio::try_join!(charges, refunds, disputes, payouts)?;
 
         let mut facts = BTreeMap::new();
-        let mut refund_charges = BTreeSet::new();
-        for refund in refunds.into_iter().filter(|row| row.status == "succeeded") {
-            let charge = refund
-                .charge
-                .filter(|id| stripe_id(id, "ch_"))
-                .ok_or(Error::Unavailable)?;
-            refund_charges.insert(charge);
-        }
+        let mut refund_charges = refund_charges(refunds)?;
         for charge in &charges {
             if let Some(fact) = self.charge_fact(charge, "charge")? {
                 facts.insert(("charge", charge.id.clone()), fact);
@@ -220,6 +306,9 @@ impl<'a> Scan<'a> {
                     .ok_or(Error::Unavailable)?;
                 facts.insert(("refund", charge.id.clone()), fact);
             }
+        }
+        if refund_charges.len() > MAX_LOOKUPS || payouts.len() > MAX_LOOKUPS {
+            return Err(ScanError::Capacity);
         }
         // The ledger records cumulative refunded principal per charge. A refund
         // in the window selects its charge even when the capture is older.
@@ -343,14 +432,26 @@ impl<'a> Scan<'a> {
             return Err(Error::Unavailable);
         }
         let statement = if status == "completed" {
-            let mut entries = self
+            let mut entries = match self
                 .paged(
                     "balance_transactions",
                     &[("payout", &payout.id)],
                     |row: &BalanceTransaction| &row.id,
                     "txn_",
                 )
-                .await?;
+                .await
+            {
+                Ok(entries) => entries,
+                Err(ScanError::Payment(error)) => return Err(error),
+                // Keep other coverage and flag this payout for review when its
+                // individual statement cannot be verified within the read budget.
+                Err(ScanError::Capacity) => {
+                    return Ok(Remote {
+                        fact,
+                        statement: None,
+                    });
+                }
+            };
             // Exclude the payout transfer itself from the component total if
             // Stripe includes it, and verify its direction and amount.
             entries.sort_unstable_by(|left, right| left.id.cmp(&right.id));
@@ -378,6 +479,42 @@ impl<'a> Scan<'a> {
         };
         Ok(Remote { fact, statement })
     }
+}
+
+impl<T> List<T> {
+    fn next_cursor(
+        &self,
+        after: Option<&str>,
+        id: impl Fn(&T) -> &str,
+        prefix: &str,
+    ) -> Result<Option<String>, Error> {
+        let mut seen = BTreeSet::new();
+        for item in &self.data {
+            let reference = id(item);
+            if !stripe_id(reference, prefix) || after == Some(reference) || !seen.insert(reference)
+            {
+                return Err(Error::Unavailable);
+            }
+        }
+        Ok(if self.has_more {
+            self.data.last().map(|item| id(item).to_owned())
+        } else {
+            None
+        })
+    }
+}
+
+fn refund_charges(refunds: Vec<Refund>) -> Result<BTreeSet<String>, Error> {
+    refunds
+        .into_iter()
+        .filter(|refund| refund.status == "succeeded")
+        .map(|refund| {
+            refund
+                .charge
+                .filter(|id| stripe_id(id, "ch_"))
+                .ok_or(Error::Unavailable)
+        })
+        .collect()
 }
 
 fn fact(

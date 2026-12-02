@@ -918,7 +918,10 @@ impl Dispatch {
                    ))
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
-             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
+             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes',
+                 state=CASE WHEN j.attempts>=j.max_attempts THEN 'dead'
+                            WHEN j.state='running' THEN 'pending' ELSE j.state END,
+                 leased_until=NULL,updated_at=now()
              FROM due WHERE j.id=due.id
              RETURNING j.id,j.idempotency_key,j.payload::text,j.attempts,j.run_after",
         )
@@ -975,8 +978,7 @@ impl Dispatch {
         }
         sqlx::query(
             "UPDATE outbox SET state='done',last_error=NULL,leased_until=NULL,updated_at=now()
-             WHERE id=$1 AND attempts=$2 AND run_after=$3 AND (state IN ('dead','pending')
-                 OR (state='running' AND leased_until<=clock_timestamp()))",
+             WHERE id=$1 AND attempts=$2 AND run_after=$3 AND state IN ('dead','pending')",
         )
         .bind(job)
         .bind(attempts)
