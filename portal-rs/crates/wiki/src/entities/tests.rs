@@ -577,13 +577,19 @@ async fn postgres_ambiguous_editorial_binding_denies() {
         repo.transition(context, id, 1, domain::Action::Submit)
             .await
             .unwrap();
-        repo.transition(context, id, 2, domain::Action::Publish)
+        // Recreate rows that could have been published before the binding check.
+        sqlx::query("UPDATE wiki_guides SET status='published',published_at=now() WHERE id=$1")
+            .bind(id)
+            .execute(&db.pool)
             .await
             .unwrap();
     }
-    let (status, body) = db.get("/en/wiki/items/test", true).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!body.contains("Uncertain prose"));
+    for lang in ["pl", "en"] {
+        let (status, body) = db.get(&format!("/{lang}/wiki/items/test"), true).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Test item"));
+        assert!(!body.contains("Uncertain prose"));
+    }
     db.close().await;
 }
 
