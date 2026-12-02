@@ -85,13 +85,45 @@ for crate, paths in extra.items():
         rows.setdefault((crate,path),dict(route=path,crate=crate,flags=[],methods=['GET'],sources=['literal-array router']))
         if path.startswith('/admin/analytics'):
             rows.setdefault((crate,path+'/data'),dict(route=path+'/data',crate=crate,flags=['OTERYN_ADMIN_ANALYTICS_PRESENT'],methods=['GET'],sources=['crates/admin/src/analytics/web.rs']))
-sections=[]
-for file in sorted((ROOT/'crates').glob('*/src/navigation.rs')):
-    source=file.read_text()
-    for m in re.finditer(r'registry\.section\((.*?)\);',source,re.S):
-        literals=re.findall(r'"([^"\n]+)"',m[1])
-        section,label,path=literals[-3:]
-        sections.append(dict(section=section,label=label,path=canonical(path),crate=file.parts[-3],group=re.search(r'Group::(\w+)',m[1])[1],footer=m[1].strip().rstrip(',').endswith('true'),source=str(file.relative_to(ROOT))))
+def navigation_entries(source):
+    literal = r'"([^"\n]+)"'
+    for call in re.finditer(r'registry\.section\((.*?)\);', source, re.S):
+        args = call[1]
+        tail = re.search(r'Group::(\w+),\s*(true|false),?\s*$', args)
+        group, footer = tail.groups()
+        footer = footer == 'true'
+        if re.fullmatch(r'enabled, section, label, path', args[:tail.start()].strip().rstrip(',')):
+            # Use the registration's literal tuple array. A conditional label
+            # uses the else arm for the default registry (no pending closure).
+            loop = re.search(
+                r'for \(enabled, section, label, path\) in \[(.*?)\]\s*\{\s*$',
+                source[:call.start()], re.S,
+            )
+            label = rf'(?:{literal}|if [^{{]+\{{[^{{}}]+\}}\s*else\s*\{{\s*{literal}\s*\}})'
+            entries = re.finditer(
+                rf'{literal}\s*,\s*{label}\s*,\s*{literal}\s*,?\s*\),', loop[1],
+            )
+            for section, plain, default, path in (entry.groups() for entry in entries):
+                yield section, plain or default, path, group, footer
+            continue
+
+        if re.search(r',\s*path,\s*$', args[:tail.start()]):
+            # An optional path comes from the same helper as the registry.
+            binding = re.search(r'if let Some\(path\) = (\w+)\(\) \{\s*$', source[:call.start()])
+            helper = re.search(rf'fn {binding[1]}\(\)[^{{]*\{{([^}}]+)\}}', source)
+            path = re.search(rf'\.then_some\({literal}\)', helper[1])[1]
+            section, label = re.findall(literal, args)[-2:]
+        else:
+            section, label, path = re.findall(literal, args)[-3:]
+        yield section, label, path, group, footer
+
+
+sections = []
+for file in sorted((ROOT / 'crates').glob('*/src/navigation.rs')):
+    for section, label, path, group, footer in navigation_entries(file.read_text()):
+        sections.append(dict(section=section, label=label, path=canonical(path),
+                             crate=file.parts[-3], group=group, footer=footer,
+                             source=str(file.relative_to(ROOT))))
 order = re.findall(r'oteryn_(\w+)::navigation::register', (ROOT/'bin/oteryn-portal/src/main.rs').read_text())
 sections.sort(key=lambda row: order.index(row['crate']) if row['crate'] in order else len(order))
 for row in rows.values():
