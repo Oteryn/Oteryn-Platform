@@ -252,6 +252,7 @@ async fn finish(
         Outcome::Changed => "changed",
         Outcome::BackupConfirmed => "backup-confirmed",
         Outcome::BackupRemoved => "backup-removed",
+        Outcome::BackupRestored => "backup-restored",
         Outcome::Cancelled => "cancelled",
         Outcome::Reverted => "reverted",
         Outcome::Refused => "failed",
@@ -263,8 +264,10 @@ async fn finish(
     s.set(FLASH, &key.to_owned())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if matches!(outcome, Outcome::BackupConfirmed | Outcome::BackupRemoved)
-        && s.account_id().await.is_some()
+    if matches!(
+        outcome,
+        Outcome::BackupConfirmed | Outcome::BackupRemoved | Outcome::BackupRestored
+    ) && s.account_id().await.is_some()
     {
         return Ok(redirect(&format!("/{}/account/security/email", l.code())));
     }

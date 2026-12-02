@@ -12,6 +12,7 @@ pub enum Error {
     NotFound,
     Unavailable,
     BadInput,
+    Conflict,
     RateLimited,
 }
 impl From<sqlx::Error> for Error {
@@ -34,6 +35,30 @@ pub struct Preferences {
 
     pub show_guild: bool,
     pub is_main_character: bool,
+}
+impl Preferences {
+    fn baseline(&self) -> String {
+        use sha2::{Digest, Sha256};
+        // The account-wide switch has its own independent rendered value.
+        let mut hash = Sha256::new();
+        hash.update(
+            [
+                self.hidden,
+                self.show_account,
+                self.show_status,
+                self.show_house,
+                self.show_skills,
+                self.show_deaths,
+                self.show_kills,
+                self.show_online_time,
+                self.show_guild,
+                self.is_main_character,
+            ]
+            .map(u8::from),
+        );
+        hash.update(self.comment.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -275,7 +300,7 @@ impl Service {
         now: i64,
     ) -> Result<(), Error> {
         let account_hide = Some(value.hide_all_characters);
-        self.update_with_account_hide(account, name, value, account_hide, now)
+        self.update_with_account_hide(account, name, value, account_hide, None, now)
             .await
     }
 
@@ -285,6 +310,7 @@ impl Service {
         name: &str,
         value: Preferences,
         account_hide: Option<bool>,
+        baseline: Option<&str>,
         now: i64,
     ) -> Result<(), Error> {
         if value.comment.chars().count() > 500
@@ -295,7 +321,7 @@ impl Service {
         // Retry only rolled-back serialization/deadlock failures, with bounded attempts.
         for attempt in 0..3 {
             match self
-                .save(account, name, value.clone(), account_hide, now)
+                .save(account, name, value.clone(), account_hide, baseline, now)
                 .await
             {
                 Err(SaveError::Sql(e))
@@ -319,6 +345,7 @@ impl Service {
         name: &str,
         value: Preferences,
         account_hide: Option<bool>,
+        baseline: Option<&str>,
         now: i64,
     ) -> Result<(), SaveError> {
         let mut tx = self.begin().await.map_err(SaveError::Domain)?;
@@ -344,6 +371,9 @@ impl Service {
         let previous = Self::preferences(&mut tx, account, id)
             .await
             .map_err(SaveError::Domain)?;
+        if baseline.is_some_and(|baseline| baseline != previous.baseline()) {
+            return Err(SaveError::Domain(Error::Conflict));
+        }
         if value.is_main_character {
             sqlx::query("UPDATE character_profiles SET is_main_character=false,updated_at=now() WHERE account_id=$1 AND is_main_character AND character_id IS DISTINCT FROM $2").bind(account).bind(id).execute(&mut *tx).await?;
         }
