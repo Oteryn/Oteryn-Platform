@@ -181,7 +181,7 @@ async fn denial(
     context: AuditContext,
     target: &str,
 ) -> Result<(), crate::rbac::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     audit::append(
         &mut tx,
         Entry {
@@ -436,10 +436,7 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
 async fn read_transaction(
     pool: &PgPool,
 ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET LOCAL statement_timeout = '3s'")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     if !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(71140001)")
         .fetch_one(&mut *tx)
         .await?

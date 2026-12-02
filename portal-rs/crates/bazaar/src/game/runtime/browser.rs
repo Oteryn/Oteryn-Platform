@@ -2393,10 +2393,17 @@ mod catalogue_tests {
                 expected
             );
         }
-        sqlx::query("UPDATE bazaar_listings SET state='active' WHERE id=$1")
-            .bind(listing)
-            .execute(&db.pool)
-            .await?;
+        let set_state = |state| {
+            oteryn_db::transaction::run_transaction(&db.pool, async move |tx| {
+                crate::lifecycle::write_listing(
+                    tx.connection().await?,
+                    listing,
+                    crate::lifecycle::Event::Listing(state),
+                )
+                .await
+            })
+        };
+        set_state(State::Active).await?;
         let open = get().await?;
         assert!(!open.contains(resume));
         assert!(open.contains(cancel));
@@ -2409,10 +2416,7 @@ mod catalogue_tests {
         .await?;
         for awaiting_delivery in [false, true] {
             if awaiting_delivery {
-                sqlx::query("UPDATE bazaar_listings SET state='awaiting_delivery' WHERE id=$1")
-                    .bind(listing)
-                    .execute(&db.pool)
-                    .await?;
+                set_state(State::AwaitingDelivery).await?;
             }
             let html = get().await?;
             assert!(!html.contains(resume));

@@ -253,7 +253,9 @@ async fn page(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PageQuery {
+    #[serde(default, deserialize_with = "optional_text")]
     class: Option<String>,
+    #[serde(default, deserialize_with = "optional_text")]
     difficulty: Option<String>,
     #[serde(default, deserialize_with = "optional_stars")]
     stars: Option<u8>,

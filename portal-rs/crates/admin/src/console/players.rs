@@ -13,13 +13,13 @@ use axum::{
     extract::{Query, State},
     response::Response,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct Input {
     pub lang: Option<String>,
     pub q: Option<String>,
@@ -33,6 +33,29 @@ pub struct Input {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remediation: Option<Selection>,
 }
+
+impl<'de> Deserialize<'de> for Input {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let input = Input::deserialize(deserializer)?;
+        if input.remediation.is_some()
+            && (input.world.is_some()
+                || input.inventory_after.is_some()
+                || input.sanctions_after.is_some())
+        {
+            return Err(serde::de::Error::custom(
+                "character dossier filters are invalid for remediation",
+            ));
+        }
+        Ok(input)
+    }
+}
+
+impl Serialize for Input {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Input::serialize(self, serializer)
+    }
+}
+
 impl Input {
     pub fn validate(&self) -> Result<(), Error> {
         language(self.lang.as_deref())?;

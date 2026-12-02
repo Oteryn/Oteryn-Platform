@@ -35,33 +35,40 @@ impl Config {
         if !ingest && !present {
             return Ok(Self::default());
         }
-        let mut config = Self {
+        let (requests_per_minute, max_staging_bytes) = if ingest {
+            ingest_limits(lookup)?
+        } else {
+            (1200, 268_435_456)
+        };
+        let config = Self {
             ingest,
             present,
             authority: lookup("OTERYN_ADMIN_ANALYTICS_AUTHORITY").unwrap_or_default(),
             privacy: lookup("OTERYN_ADMIN_ANALYTICS_PRIVACY").unwrap_or_default(),
-            requests_per_minute: 1200,
-            max_staging_bytes: 268_435_456,
+            requests_per_minute,
+            max_staging_bytes,
         };
-        if ingest {
-            if let Some(rate) = lookup("OTERYN_ADMIN_ANALYTICS_RATE") {
-                config.requests_per_minute = rate.parse().map_err(|_| guard::ConfigError)?;
-            }
-            if let Some(bytes) = lookup("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES") {
-                config.max_staging_bytes = bytes.parse().map_err(|_| guard::ConfigError)?;
-            }
-            if !(1..=6000).contains(&config.requests_per_minute)
-                || config.max_staging_bytes < 8_388_608
-            {
-                return Err(guard::ConfigError);
-            }
-        }
         if config.authority.is_empty() || config.privacy.is_empty() {
             return Err(guard::ConfigError);
         }
         Ok(config)
     }
 }
+fn ingest_limits(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(u32, u64), guard::ConfigError> {
+    let rate = lookup("OTERYN_ADMIN_ANALYTICS_RATE")
+        .map_or(Ok(1200), |value| value.parse())
+        .map_err(|_| guard::ConfigError)?;
+    let bytes = lookup("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES")
+        .map_or(Ok(268_435_456), |value| value.parse())
+        .map_err(|_| guard::ConfigError)?;
+    if !(1..=6000).contains(&rate) || bytes < 8_388_608 {
+        return Err(guard::ConfigError);
+    }
+    Ok((rate, bytes))
+}
+
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -205,6 +212,12 @@ fn router_from_lookup(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let config = Config::from_lookup(lookup)?;
+    // The combined deployment validates supplied ingest settings whenever
+    // analytics is active, even if only the presentation routes are enabled.
+    if config.present && !config.ingest {
+        ingest_limits(lookup)?;
+        ingest_binding(lookup)?;
+    }
     let identities = ingest_identities(config.ingest, lookup)?;
     let internal = router(pool.clone(), config.clone(), Arc::new(identities));
     let presentation = web::configured_router(pool.clone(), config)?;
@@ -227,15 +240,20 @@ fn ingest_identities(
     if !enabled {
         return IdentityMap::new(Vec::new());
     }
-    let bindings = match lookup("OTERYN_ADMIN_ANALYTICS_PEER_SAN") {
-        Some(san) if san == "game-admin-analytics" => vec![guard::Binding {
+    IdentityMap::new(ingest_binding(lookup)?.into_iter().collect())
+}
+
+fn ingest_binding(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<guard::Binding>, guard::ConfigError> {
+    match lookup("OTERYN_ADMIN_ANALYTICS_PEER_SAN") {
+        Some(san) if san == "game-admin-analytics" => Ok(Some(guard::Binding {
             identity: guard::Identity::san(&san)?,
             group: "game-admin-analytics".into(),
-        }],
-        Some(_) => return Err(guard::ConfigError),
-        None => Vec::new(),
-    };
-    IdentityMap::new(bindings)
+        })),
+        Some(_) => Err(guard::ConfigError),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]

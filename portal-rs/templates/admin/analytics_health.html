@@ -6,7 +6,9 @@
   <label>{% if lang == "en" %}World{% else %}Świat{% endif %}<input class="op-input" name="world" value="{{ world }}" required></label>
   <button class="op-button" type="submit">{% if lang == "en" %}Show{% else %}Pokaż{% endif %}</button>
 </form>
-{% if !feeds.is_empty() %}
+{% if feeds.is_empty() %}
+<p data-state="unavailable">{% if lang == "en" %}Feed health is unavailable until you select a world.{% else %}Stan źródła jest niedostępny do czasu wybrania świata.{% endif %}</p>
+{% else %}
 <p>{% if lang == "en" %}Coverage for the latest UTC bucket past the 24-hour release delay. Privacy policy{% else %}Pokrycie najnowszego przedziału UTC po upływie 24 godzin. Polityka prywatności{% endif %}: {{ policy }}</p>
 <div class="op-table-wrap"><table>
   <thead>

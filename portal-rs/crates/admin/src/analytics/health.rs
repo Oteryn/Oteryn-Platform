@@ -122,6 +122,11 @@ pub(super) async fn read<I: StaffSession, A: AccountStateReader>(
     };
     if request.uri().path().ends_with("/data") {
         return axum::Json(json!({
+            "state": if feeds.iter().any(|feed| feed.state == "covered") {
+                "available"
+            } else {
+                "unavailable"
+            },
             "world": world,
             "as_of": now.to_string(),
             "feeds": feeds,

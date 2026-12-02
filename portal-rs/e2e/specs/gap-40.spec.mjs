@@ -53,7 +53,8 @@ test('Premium expiry and receipts after a settled Store purchase', async ({ page
     const offer = {
       ...item,
       offer_key: 'gap40-premium',
-      units: [{ ...item.units[0], product_id: 'oteryn.test_premium', unit_kind: 'PREMIUM_TIME' }],
+      // crates/store/src/catalog.rs:68 requires the account-wide Premium v1 grant.
+      units: [{ ...item.units[0], product_id: 'oteryn.premium_time', unit_kind: 'PREMIUM_TIME', grant_key: 'premium_time' }],
     };
     catalog.offers.push(offer);
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-e2e-premium-'));

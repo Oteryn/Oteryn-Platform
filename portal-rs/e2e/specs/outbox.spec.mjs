@@ -349,7 +349,8 @@ test('Store delivery receipts reconcile an item and premium entitlement without 
   const premium = {
     ...item,
     offer_key: 'test-premium',
-    units: [{ ...item.units[0], product_id: 'oteryn.test_premium', unit_kind: 'PREMIUM_TIME' }],
+    // crates/store/src/catalog.rs:68 requires the account-wide Premium v1 grant.
+    units: [{ ...item.units[0], product_id: 'oteryn.premium_time', unit_kind: 'PREMIUM_TIME', grant_key: 'premium_time' }],
   };
   catalog.offers.push(premium);
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'portal-e2e-outbox-'));

@@ -626,11 +626,11 @@ async fn audit02_reversion_rechecks_deadline_after_normalized_address_lock_wait(
 }
 
 #[derive(Debug)]
-struct RejectOld;
-impl oteryn_notify::EmailSender for RejectOld {
+struct RejectRecipient(&'static str);
+impl oteryn_notify::EmailSender for RejectRecipient {
     fn send<'a>(&'a self, email: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
         Box::pin(async move {
-            if email.recipient == "old@example.invalid" {
+            if email.recipient == self.0 {
                 Err("recipient refused".into())
             } else {
                 Ok(())
@@ -783,7 +783,7 @@ async fn rollback_email_change_worker_preserves_pending_staff_notice() -> TestRe
     .await?;
     let worker = Worker {
         service,
-        sender: Arc::new(RejectOld),
+        sender: Arc::new(RejectRecipient("staff-target@example.invalid")),
     };
     worker.tick().await?;
     let state: (bool, bool, i32, bool) = sqlx::query_as(
@@ -930,7 +930,7 @@ async fn bzb_failed_email_does_not_starve_later_delivery() -> TestResult {
     sqlx::query("UPDATE account_email_change_mail SET created_at=now()-interval '1 day' WHERE recipient='old@example.invalid'").execute(&db.pool).await?;
     let worker = super::mail::Worker {
         service,
-        sender: Arc::new(RejectOld),
+        sender: Arc::new(RejectRecipient("old@example.invalid")),
     };
     worker.tick().await?;
     let rows: Vec<(String, bool, i32, bool)> = sqlx::query_as("SELECT recipient,delivered_at IS NOT NULL,delivery_attempts,next_attempt_at>clock_timestamp() FROM account_email_change_mail ORDER BY recipient").fetch_all(&db.pool).await?;

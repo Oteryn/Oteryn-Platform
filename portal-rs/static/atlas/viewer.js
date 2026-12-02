@@ -114,7 +114,7 @@
   view.onpointerup = view.onpointercancel = () => { drag=null; };
   new ResizeObserver(draw).observe(view);
   draw();
-  atlasSpawns(data.publication, wikiEntities, draw, fn => { overlay=fn; draw(); });
+  atlasSpawns(data.publication, draw, fn => { overlay=fn; draw(); });
 })();
 
 function announce(node, value) {
@@ -130,7 +130,7 @@ function wikiEntityLabel(enabled, lang, kind, key, label = key) {
 }
 
 // Uses the shared viewer coordinate frame and its keyboard navigation.
-async function atlasSpawns(publication, wikiEntities, redraw, install) {
+async function atlasSpawns(publication, redraw, install) {
   const lang = document.documentElement.lang;
   let text, wikiCreatures;
   try {
@@ -261,7 +261,7 @@ async function atlasSpawns(publication, wikiEntities, redraw, install) {
       const details=element('details'), summary=element('summary',text.spawns); details.append(summary);
       for(const point of group) {
         const row=element('p');
-        const creature = wikiEntityLabel(wikiEntities && wikiCreatures, lang, 'creatures', point.creature);
+        const creature = wikiEntityLabel(wikiCreatures, lang, 'creatures', point.creature);
         const respawn = point.respawn_ms == null
           ? text['no-ordinary-respawn']
           : `${text.respawn}: ${point.respawn_ms / 1000}`;
@@ -355,7 +355,7 @@ async function atlasSpawns(publication, wikiEntities, redraw, install) {
   const atlas = document.getElementById('atlas');
   const lang = document.documentElement.lang;
   if (!atlas || !['pl', 'en'].includes(lang)) return;
-  fetch(`/${lang}/atlas/places`, { credentials: 'same-origin', cache: 'no-store', redirect: 'error' })
+  fetch(`/${lang}/atlas/places`, { credentials: 'same-origin', cache: 'no-store', redirect: 'manual' })
     .then(response => response.ok ? response.text() : null)
     .then(markup => {
       if (!markup) return;

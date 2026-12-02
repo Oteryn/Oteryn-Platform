@@ -54,6 +54,9 @@ fn postgres_web_oauth_authorize_requires_account_bound_mfa() -> Result {
         .env("OTERYN_MFA_KEY", key)
         .env("PORTAL_OAUTH_CONFIG", config.to_string())
         .env("OTERYN_ACCOUNT_LOGIN", "true")
+        // gameauth/src/tickets/mod.rs:60 gates the OAuth ticket scope on both settings.
+        .env("OTERYN_ENV", "testing")
+        .env("PORTAL_GAME_TICKETS_ENABLED", "true")
         .output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -310,6 +313,9 @@ fn postgres_web_native_challenge_completes_through_the_router() -> Result {
         .env(CHALLENGE_CHILD, "1")
         .env("PORTAL_OAUTH_CONFIG", config.to_string())
         .env("OTERYN_ACCOUNT_LOGIN", "true")
+        // gameauth/src/tickets/mod.rs:60 gates the challenge's ticket scope on both settings.
+        .env("OTERYN_ENV", "testing")
+        .env("PORTAL_GAME_TICKETS_ENABLED", "true")
         .env("PORTAL_NATIVE_LOGIN_CHALLENGE", r#"{"enabled":true}"#)
         .env(
             "PORTAL_NATIVE_LOGIN_CHALLENGE_KEYS",

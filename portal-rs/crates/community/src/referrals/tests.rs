@@ -200,6 +200,7 @@ impl Database {
                 source_authority: "referral-tests".into(),
                 peer_identity: "referral.test".into(),
                 enabled_unit_kinds: vec![kind.into()],
+                premium_snapshot_available: kind == "PREMIUM_TIME",
                 purchases_per_account_per_minute: 60,
                 ..purchase::Settings::default()
             },

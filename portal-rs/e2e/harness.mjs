@@ -15,7 +15,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import https from 'node:https';
 import http from 'node:http';
-import { Socket } from 'node:net';
+import { createServer, Socket } from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
@@ -386,8 +386,6 @@ async function start() {
     await outboxBrowser;
     if (closing) return;
   }
-  fs.writeFileSync(path.join(dirs.secrets, 'env.json'), JSON.stringify(env), { mode: 0o600 });
-
   log('migrate');
   const migrationLog = fs.openSync(path.join(dirs.logs, 'migrate.log'), 'a');
   try {
@@ -412,6 +410,18 @@ async function start() {
   }
 
   // ---- services ----------------------------------------------------------------
+  // Multiple harnesses can run in one job. Give each gateway its own loopback
+  // release endpoint instead of sharing the deployment default.
+  env.GATEWAY_RELEASE_PORT = await new Promise((resolve, reject) => {
+    const reservation = createServer();
+    reservation.once('error', reject);
+    reservation.listen(0, '127.0.0.1', () => {
+      const { port } = reservation.address();
+      reservation.close(error => error ? reject(error) : resolve(String(port)));
+    });
+  });
+  if (closing) return;
+  fs.writeFileSync(path.join(dirs.secrets, 'env.json'), JSON.stringify(env), { mode: 0o600 });
   for (const role of ['serve', 'worker', 'gateway']) {
     const file = path.join(dirs.logs, `${role}.log`);
     const fd = fs.openSync(file, 'a');
