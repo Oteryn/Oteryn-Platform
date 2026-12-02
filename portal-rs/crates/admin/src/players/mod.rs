@@ -5,6 +5,7 @@ use crate::{
     rbac::{AccountStateReader, Authorizer, CheckContext, Permission},
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, PgPool};
 use std::future::Future;
 use uuid::Uuid;
@@ -436,9 +437,18 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     /// cause 4 on the security revocation stream; device sessions are revoked by
     /// the existing trigger). No status, sanction or credential changes. The
     /// audit row (actor, target, time, reason) commits in the same transaction.
-    pub async fn kick(&self, context: CheckContext, id: Uuid, reason: &str) -> Result<i64, Error> {
+    pub async fn kick(
+        &self,
+        context: CheckContext,
+        id: Uuid,
+        request: Uuid,
+        reason: &str,
+    ) -> Result<i64, Error> {
         self.check_kick(context, id).await?;
+        valid_id(request)?;
         valid_text(reason, 500)?;
+        let reason = reason.trim();
+        let reason_digest = Sha256::digest(reason.as_bytes());
         self.target(id).await?;
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
@@ -452,6 +462,19 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         .await?;
         self.check_in(&mut tx, context, Permission::KickAccountSessions)
             .await?;
+        let previous: Option<(Uuid, Uuid, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT actor_id,target_id,reason_digest,generation FROM staff_kick_requests WHERE request_id=$1",
+        )
+        .bind(request)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((actor, target, digest, generation)) = previous {
+            if actor != context.account || target != id || digest.as_slice() != &reason_digest[..] {
+                return Err(Error::Conflict);
+            }
+            tx.commit().await?;
+            return Ok(generation);
+        }
         // A self-kick intentionally advances the generation in the retained proof.
         let expiry = if id == context.account {
             Some(crate::rbac::SessionExpiry::capture(&mut tx, context).await?)
@@ -468,6 +491,20 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
                 oteryn_identity::security_revocations::Error::Encoding => Error::Unavailable,
             })?
             .ok_or(Error::NotFound)?;
+        let recorded = sqlx::query(
+            "INSERT INTO staff_kick_requests(request_id,actor_id,target_id,reason_digest,generation)
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT (request_id) DO NOTHING",
+        )
+        .bind(request)
+        .bind(context.account)
+        .bind(id)
+        .bind(&reason_digest[..])
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
+        if recorded.rows_affected() != 1 {
+            return Err(Error::Conflict);
+        }
         if expiry.is_none() {
             self.check_in(&mut tx, context, Permission::KickAccountSessions)
                 .await?;
@@ -477,7 +514,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
             context,
             "players.kick",
             id,
-            json!({"reason":reason.trim(),"native_security_generation":generation}),
+            json!({"reason":reason,"native_security_generation":generation}),
         )
         .await?;
         if let Some(expiry) = expiry {

@@ -25,12 +25,35 @@ pub async fn reopen_in_tx(
     restored: u64,
     generation: u64,
 ) -> Result<i64, Error> {
-    let restored = i64::try_from(restored).map_err(|_| Error::Invalid)?;
-    let generation = i64::try_from(generation).map_err(|_| Error::Invalid)?;
     if restored == 0 || generation <= restored {
         return Err(Error::Invalid);
     }
     lock_restore(tx, true).await?;
+    let Ok(generation) = i64::try_from(generation) else {
+        // The character notice uses u64. A generation outside the A3 range
+        // cannot carry enforcement reopens, but an unrelated restore can proceed.
+        let affected: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM (
+                    SELECT DISTINCT ON (operation_id) recovery_generation
+                    FROM support_enforcement_current_results
+                    ORDER BY operation_id, receipt_revision DESC
+                ) latest WHERE recovery_generation >= $1::text::numeric
+             ) OR EXISTS (
+                SELECT 1 FROM support_enforcement_reopens reopen
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM support_enforcement_replacement_results r
+                    WHERE r.operation_id=reopen.operation_id AND r.terminal
+                      AND r.result_epoch >= reopen.new_generation
+                )
+             )",
+        )
+        .bind(restored.to_string())
+        .fetch_one(&mut **tx)
+        .await?;
+        return if affected { Err(Error::Invalid) } else { Ok(0) };
+    };
+    let restored = i64::try_from(restored).map_err(|_| Error::Invalid)?;
     if let Some(prior) = sqlx::query_as::<_, (i64, i64)>(
         "SELECT restored_generation, new_generation FROM support_enforcement_restore_events
          WHERE restore_event_id=$1",

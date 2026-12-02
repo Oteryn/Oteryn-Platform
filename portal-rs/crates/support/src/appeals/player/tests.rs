@@ -1,12 +1,8 @@
 use super::*;
 use sqlx::postgres::PgPoolOptions;
 
-#[tokio::test]
-async fn postgres_confirmed_sanction_history_and_player_actions()
--> Result<(), Box<dyn std::error::Error>> {
-    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
-    let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let root = PgPool::connect(&url).await?;
+async fn test_database(url: &str) -> Result<(PgPool, PgPool, String), Box<dyn std::error::Error>> {
+    let root = PgPool::connect(url).await?;
     let schema = format!("player_appeal_{}", Uuid::now_v7().simple());
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&root)
@@ -23,9 +19,19 @@ async fn postgres_confirmed_sanction_history_and_player_actions()
                 Ok(())
             })
         })
-        .connect(&url)
+        .connect(url)
         .await?;
     oteryn_db::migrate(&pool).await?;
+
+    Ok((root, pool, schema))
+}
+
+#[tokio::test]
+async fn postgres_confirmed_sanction_history_and_player_actions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = test_database(&url).await?;
 
     let owner = Uuid::now_v7();
     let other = Uuid::now_v7();
@@ -254,6 +260,133 @@ async fn owner_history_and_appeal_submission() -> Result<(), Box<dyn std::error:
         change(&pool, owner, sanction, 3, submit("Please review again")).await,
         Err(Error::Conflict)
     ));
+
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_owner_can_view_acknowledge_and_appeal_character_sanctions()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::{Method, Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = test_database(&url).await?;
+    let owner = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let csrf = "a".repeat(64);
+    let owner_bearer = oteryn_identity::mfa::random_token()?;
+    let other_bearer = oteryn_identity::mfa::random_token()?;
+    for (id, bearer) in [(owner, &owner_bearer), (other, &other_bearer)] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,$2,'fixture','active','en')")
+            .bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await?;
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3,(SELECT native_security_generation FROM accounts WHERE id=$2))")
+            .bind(oteryn_identity::mfa::digest(bearer)).bind(id).bind(&csrf).execute(&pool).await?;
+    }
+
+    let typed = Uuid::now_v7();
+    let registered = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    let start = time::OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    let end = start + 600_000;
+    sqlx::query(
+        "INSERT INTO support_enforcement_decisions
+        (id,account_id,character_id,profile,revision,local_only,revoked,
+         effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason)
+         VALUES($1,$2,$3,'MUTE',1,true,false,$4,$5,1,7,'Typed character decision')",
+    )
+    .bind(typed)
+    .bind(owner)
+    .bind(character)
+    .bind(start)
+    .bind(end)
+    .execute(&pool)
+    .await?;
+    sqlx::query("SELECT support_sanction_export_append($1,$2,$3,2::smallint,7,'Registered character decision',$4,$5,false)")
+        .bind(registered).bind(owner).bind(character).bind(start).bind(end).execute(&pool).await?;
+    sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id) VALUES($1,$2)")
+        .bind(registered)
+        .bind(owner)
+        .execute(&pool)
+        .await?;
+
+    let origin = "https://portal.test";
+    let app = super::super::router(pool.clone(), origin);
+    let request = |method: Method, path: &str, bearer: &str, body: String| {
+        let app = app.clone();
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "portal.test")
+            .header("origin", origin)
+            .header("cookie", format!("__Host-oteryn_session={bearer}"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                3210,
+            ))))
+            .body(Body::from(body));
+        async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(req?).await?) }
+    };
+
+    let history = "/en/account/sanctions";
+    let response = request(Method::GET, history, &owner_bearer, String::new()).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    for id in [typed, registered] {
+        let path = format!("{history}/{id}");
+        assert!(page.contains(&path));
+        let response = request(Method::GET, &path, &other_bearer, String::new()).await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = request(Method::GET, &path, &owner_bearer, String::new()).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let detail = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(detail.contains(r#"name="version" value="1""#));
+        assert!(detail.contains(&character.to_string()));
+
+        let post = |bearer: &str, version: i64, action: &str| {
+            request(
+                Method::POST,
+                &path,
+                bearer,
+                format!("_csrf={csrf}&version={version}&{action}"),
+            )
+        };
+        assert_eq!(
+            post(&other_bearer, 1, "action=acknowledge").await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post(&owner_bearer, 1, "action=acknowledge").await?.status(),
+            StatusCode::SEE_OTHER
+        );
+        if id == typed {
+            assert_eq!(
+                post(&owner_bearer, 1, "action=submit&message=Stale")
+                    .await?
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        }
+        assert_eq!(
+            post(&owner_bearer, 2, "action=submit&message=Please+review")
+                .await?
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        let response = request(Method::GET, &path, &owner_bearer, String::new()).await?;
+        let detail = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(detail.contains("Please review"));
+    }
 
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))

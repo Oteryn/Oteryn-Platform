@@ -364,7 +364,7 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
     let rows = sqlx::query_as::<_, QueueAppeal>(
         "SELECT a.sanction_id AS id, s.public_reason AS title, a.status
          FROM support_appeal_workflows a
-         JOIN sanctions s ON s.id=a.sanction_id AND s.account_id=a.owner_id
+         JOIN support_staff_sanction_queue s ON s.id=a.sanction_id AND s.account_id=a.owner_id
          WHERE a.status IN ('requested','reviewing') AND s.status<>'pending'
          ORDER BY a.created_at DESC, a.sanction_id DESC
          LIMIT $1 OFFSET $2",
@@ -482,7 +482,7 @@ async fn create_page<A: AccountStateReader, B: Backend>(
         headers,
         RecordView {
             create: true,
-            character_enabled: config.character_enabled,
+            character_enabled: config.character_enabled && s.backend.character_sanction_creation(),
             ..Default::default()
         },
         s.game_profiles(),
@@ -608,14 +608,18 @@ async fn render_record(
         Area::Reports => vec![("moderate", &["status", "public_outcome", "moderator_notes"])],
         Area::Enforcement => {
             let mut actions = Vec::new();
-            if character.is_none() {
+            if !character.as_ref().is_some_and(|character| character.typed) {
                 if record.status == "pending" {
                     actions.push(("approve_sanction", &[][..]));
                 } else {
                     actions.push(("sanction", SANCTION_FIELDS));
                 }
             }
-            if character_enabled && (create || character.is_some()) {
+            if character_enabled
+                && (create
+                    || (record.status != "revoked"
+                        && character.as_ref().is_some_and(|details| details.typed)))
+            {
                 actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
             }
             if record.status != "pending"
@@ -643,6 +647,12 @@ async fn render_record(
                 "<input type=\"hidden\" name=\"create\" value=\"{create}\">"
             ));
         }
+        if character_form && create {
+            body.push_str(&format!(
+                "<p><label>{}<input class=\"op-input\" type=\"number\" name=\"reason_code\" min=\"1\" max=\"65535\" required></label></p>",
+                text(lang, "reason_code"),
+            ));
+        }
         for field in *fields {
             let choices: &[&str] = match (*field, area) {
                 ("status", Area::Tickets) => &[
@@ -654,6 +664,7 @@ async fn render_record(
                 ],
                 ("status", Area::Reports) => report_status_choices(&record.status),
                 ("status", Area::Enforcement) if create => &["active"],
+                ("status", Area::Enforcement) if character_form => &["active", "revoked"],
                 ("status", Area::Enforcement) => match record.status.as_str() {
                     "expired" => &["expired"],
                     "revoked" => &["revoked"],
@@ -824,10 +835,10 @@ fn enforcement_outcome_key(outcome: &EnforcementOutcome) -> &'static str {
         EnforcementOutcome::StoredResult(receipt) => match receipt.state {
             EnforcementResultState::AcceptedPending => "game-pending",
             EnforcementResultState::Rejected => "game-rejected",
-            EnforcementResultState::Applied
-            | EnforcementResultState::Replaced
-            | EnforcementResultState::Revoked
-            | EnforcementResultState::Expired => "game-confirmed",
+            EnforcementResultState::Applied => "game-applied",
+            EnforcementResultState::Replaced => "game-replaced",
+            EnforcementResultState::Revoked => "game-revoked",
+            EnforcementResultState::Expired => "game-expired",
         },
     }
 }
@@ -853,13 +864,20 @@ async fn change<A: AccountStateReader, B: Backend>(
     if input.command.area() != area {
         return status(Error::Invalid);
     }
-    if !character_enabled && matches!(input.command, Command::CharacterSanction { .. }) {
+    if matches!(input.command, Command::CharacterSanction { create, .. }
+        if !character_enabled || (create && !s.backend.character_sanction_creation()))
+    {
         return status(Error::NotFound);
     }
     let destination = if let Command::IssueGameSanction(sanction) = &input.command {
         if !s.game_profiles().contains(&sanction.profile) {
             return status(Error::NotFound);
         }
+        base(area).to_owned()
+    } else if matches!(
+        input.command,
+        Command::CharacterSanction { create: true, .. }
+    ) {
         base(area).to_owned()
     } else {
         format!("{}/{id}", base(area))

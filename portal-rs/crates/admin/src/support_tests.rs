@@ -139,6 +139,10 @@ impl AccountStateReader for Active {
 #[derive(Clone, Default)]
 struct TestBackend(bool, Option<EnforcementOutcome>);
 impl Backend for TestBackend {
+    fn character_sanction_creation(&self) -> bool {
+        true
+    }
+
     fn game_sanction_issuer(&self) -> Option<&dyn GameSanctionIssuer> {
         self.0.then_some(self)
     }
@@ -173,6 +177,7 @@ impl Backend for TestBackend {
                 }),
             },
             Some(CharacterEnforcement {
+                typed: true,
                 character_id: Uuid::now_v7(),
                 profile: EnforcementProfile::Mute,
                 outcome,
@@ -500,7 +505,7 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
     let character = Uuid::now_v7();
     let path = format!("/admin/moderation/enforcement/{}", Uuid::now_v7());
     let form = format!(
-        "action=character_sanction&create=true&status=active&lock_version=1&target={target}&character_id={character}&profile=MUTE&public_reason=Reason&moderator_notes=&effective_at=1900000000&expires_at=1900000060"
+        "action=character_sanction&create=true&status=active&lock_version=1&target={target}&character_id={character}&profile=MUTE&reason_code=7&public_reason=Reason&moderator_notes=&effective_at=1900000000&expires_at=1900000060"
     );
     let post = |app: axum::Router, csrf_token: &str, form: &str| {
         app.oneshot(
@@ -523,8 +528,13 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
         ),
         (
             form.replace("create=true", "create=false")
+                .replace("&reason_code=7", "")
                 .replace("lock_version=1", "lock_version=2"),
             StatusCode::CONFLICT,
+        ),
+        (
+            form.replace("&reason_code=7", ""),
+            StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
             form.replace(&character.to_string(), &Uuid::nil().to_string()),
@@ -582,7 +592,7 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
             result_digest: Sha256::digest(b"test result").into(),
         })
     };
-    let confirmed = "Decision confirmed by Game";
+    let confirmed = "Game applied the sanction";
     for (outcome, label) in [
         (EnforcementOutcome::PlatformLocal, "Platform only"),
         (EnforcementOutcome::Pending, "Awaiting Game confirmation"),

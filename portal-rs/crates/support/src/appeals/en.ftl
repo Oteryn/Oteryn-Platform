@@ -1,6 +1,7 @@
 title = Sanction history
 back = Back to sanction history
 empty = There are no sanctions on this page.
+character = Character
 category = Type
 warning = Warning
 restriction = Restriction
@@ -41,3 +42,6 @@ missing = This sanction page is unavailable.
 unavailable = Sanction history is temporarily unavailable. Try again later.
 account-navigation = Account navigation
 account = My account
+
+MUTE = Mute
+JAIL = Jail

@@ -1,6 +1,7 @@
 title = Historia kar
 back = Wróć do historii kar
 empty = Na tej stronie nie ma kar.
+character = Postać
 category = Rodzaj
 warning = Ostrzeżenie
 restriction = Ograniczenie
@@ -41,3 +42,6 @@ missing = Ta strona kary jest niedostępna.
 unavailable = Historia kar jest chwilowo niedostępna. Spróbuj ponownie później.
 account-navigation = Nawigacja konta
 account = Moje konto
+
+MUTE = Wyciszenie
+JAIL = Więzienie

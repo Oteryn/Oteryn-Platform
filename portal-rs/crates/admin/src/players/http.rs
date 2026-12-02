@@ -162,6 +162,7 @@ struct Page {
     coin_hold: Option<CoinHold>,
     /// `Some(id)` when the viewer may only kick that account.
     kick_target: Option<String>,
+    kick_request: Uuid,
     can_kick: bool,
     revocation_export: Option<bool>,
     game_revocations: Option<Vec<RecentRevocation>>,
@@ -260,6 +261,7 @@ impl Page {
             coin_debt_label: text(lang, "coin-debt"),
             coin_hold: None,
             kick_target: None,
+            kick_request: Uuid::now_v7(),
             can_kick: false,
             revocation_export: None,
             game_revocations: None,
@@ -456,7 +458,13 @@ async fn change<A: AccountStateReader, I: Accounts>(
         "note" => s.note(context, id, &form.body).await?,
         "logout" => s.logout_all(context, id, &form.reason).await?,
         "kick" => {
-            s.kick(context, id, &form.reason).await?;
+            s.kick(
+                context,
+                id,
+                form.request.ok_or(Error::BadInput)?,
+                &form.reason,
+            )
+            .await?;
             location.push_str("#game-revocations");
         }
         "release-coin-hold" => {

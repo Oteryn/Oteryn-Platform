@@ -178,6 +178,37 @@ impl Configuration {
         create_web::Settings::configure_exchange(exchange);
         Ok(config)
     }
+    pub fn staff_enforcement_enabled(&self, environment: Environment) -> bool {
+        let get = |key: &str| self.values.get(key).cloned();
+        let Ok(bindings) = &self.registry else {
+            return false;
+        };
+        let enforcement = enforcement::Settings::from_lookup(get);
+        if !enforcement.reader_enabled
+            || !enforcement.results_enabled
+            || !has_groups(
+                bindings,
+                &[enforcement::READER_GROUP, enforcement::RESULTS_GROUP],
+            )
+            || !crate::internal_tls::Config::from_env().is_ok_and(|tls| tls.is_some())
+        {
+            return false;
+        }
+        if get("PORTAL_GAME_RESTORE_NOTICE_ENABLED").as_deref() == Some("true") {
+            let restore = restore::Settings {
+                enabled: true,
+                source_authority: get("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY")
+                    .unwrap_or_default(),
+                ..restore::Settings::default()
+            };
+            restore.available()
+                && qualified_environment(environment)
+                && has_groups(bindings, &[restore::GROUP])
+        } else {
+            true
+        }
+    }
+
     fn new(values: Values) -> Result<Self, ConfigError> {
         validate_store_restore(&values)?;
         let registry = bindings(&values);
@@ -359,26 +390,21 @@ impl Routes {
         let mut enforcement_settings = enforcement::Settings::from_lookup(get);
         enforcement_settings.reader_enabled &= valid;
         enforcement_settings.results_enabled &= valid;
-        // As before the exchange existed, attach the participant only where
-        // enforcement results can be ingested on this listener.
-        let enforcement_participant = enforcement_participant.filter(|_| {
-            enforcement_settings.results_enabled
-                && bindings
-                    .iter()
-                    .any(|binding| binding.group == enforcement::RESULTS_GROUP)
-        });
+        // Restore still needs to inspect enforcement history when the wire
+        // routes are disabled. It only needs a live exchange if work reopens.
         let enforcement_exchange = enforcement_participant.map(|participant| {
             let available = restore_settings.available()
                 && qualified
                 && enforcement_settings.reader_enabled
                 && enforcement_settings.results_enabled
-                && [
-                    restore::GROUP,
-                    enforcement::READER_GROUP,
-                    enforcement::RESULTS_GROUP,
-                ]
-                .iter()
-                .all(|group| bindings.iter().any(|binding| binding.group == *group));
+                && has_groups(
+                    &bindings,
+                    &[
+                        restore::GROUP,
+                        enforcement::READER_GROUP,
+                        enforcement::RESULTS_GROUP,
+                    ],
+                );
             restore::EnforcementExchange {
                 participant,
                 available,
@@ -599,6 +625,12 @@ impl Routes {
 /// Bindings for the shared authentication configuration schema. Dedicated settings
 /// get their route group; other authentication purposes retain their setting name
 /// and participate in overlap checks without reaching any route here.
+fn has_groups(bindings: &[Binding], groups: &[&str]) -> bool {
+    groups
+        .iter()
+        .all(|group| bindings.iter().any(|binding| binding.group == *group))
+}
+
 fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
     let mut bindings = Vec::new();
     for (key, raw) in values {
