@@ -1,6 +1,6 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
 use crate::login_http::{
-    TurnstileAdmission, TurnstileForm, record_password_submission, submission_source,
+    RecoveryLinks, TurnstileAdmission, TurnstileForm, record_password_submission, submission_source,
 };
 use crate::staff_host::{self, StaffHost};
 use askama::Template;
@@ -68,7 +68,7 @@ pub fn configured(app: Router, pool: PgPool) -> Result<Router, sqlx::Error> {
         .collect();
     Ok(compose(app, pool, mfa, sessions))
 }
-fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Router {
+pub(crate) fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Router {
     let context = Context {
         mfa,
         limiter: RateLimiter::new(pool),
@@ -238,7 +238,7 @@ struct Page {
     failed: bool,
     recovery_notice: String,
     passkeys_enabled: bool,
-    recovery_enabled: bool,
+    recovery_links: RecoveryLinks,
     secret: String,
     codes: Vec<String>,
     devices: Vec<String>,
@@ -256,7 +256,7 @@ impl Page {
             failed: false,
             recovery_notice: String::new(),
             passkeys_enabled: false,
-            recovery_enabled: false,
+            recovery_links: RecoveryLinks::default(),
             secret: String::new(),
             codes: vec![],
             devices: vec![],
@@ -321,6 +321,10 @@ async fn render_page(mut page: Page, session: &BrowserSession) -> Result<Respons
     if page.mode != "codes" {
         page.csrf = session.csrf_token().await.map_err(unavailable)?;
     }
+    if page.mode == "login" && page.turnstile.error.is_empty() {
+        page.recovery_notice =
+            crate::login_http::take_recovery_notice(session, page.language).await?;
+    }
     let mut response = oteryn_web::render(&page);
     TurnstileCsp::mark(&mut response, &page.turnstile);
     if !page.turnstile.error.is_empty() && response.status() == StatusCode::OK {
@@ -332,7 +336,10 @@ async fn show_login(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
-    flags: Option<Extension<FeatureFlags>>,
+    (links, flags): (
+        Option<Extension<RecoveryLinks>>,
+        Option<Extension<FeatureFlags>>,
+    ),
     headers: HeaderMap,
     (Extension(nonce), verifier, rejection): TurnstileForm,
     staff: Option<Extension<StaffHost>>,
@@ -347,14 +354,9 @@ async fn show_login(
     render_page(
         Page {
             login_url: StaffHost::login_url(language, staff.as_deref()),
-            recovery_notice: if rejected {
-                String::new()
-            } else {
-                crate::login_http::take_recovery_notice(&session, language).await?
-            },
             passkeys_enabled: staff.is_none()
                 && crate::passkeys_http::sign_in_available(&uri, &headers),
-            recovery_enabled: recovery_enabled(flags.as_deref()),
+            recovery_links: RecoveryLinks::for_login(links, flags.as_deref(), staff.is_some()),
             turnstile: Widget::new(
                 verifier.as_deref(),
                 Some(&nonce.0),
@@ -390,7 +392,7 @@ async fn refusal(
     session.set(failed_key, &true).await.map_err(unavailable)?;
     Ok(redirect(language, path))
 }
-fn recovery_enabled(flags: Option<&FeatureFlags>) -> bool {
+pub(crate) fn recovery_enabled(flags: Option<&FeatureFlags>) -> bool {
     std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true")
         || flags.is_some_and(|flags| flags.contains(RECOVERY_FEATURE))
 }
@@ -538,9 +540,7 @@ async fn validate_rotated_session(
     if matches!(valid, Ok(true)) {
         return Ok(());
     }
-    session::rotate(session, PrivilegeChange::Logout)
-        .await
-        .map_err(unavailable)?;
+    session.retire(None).await.map_err(unavailable)?;
     Err(if valid.is_err() {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
@@ -571,9 +571,7 @@ async fn establish(
     .await
     .map_err(unavailable)?;
     if let Err(error) = session.set(GRANT, &auth.grant).await {
-        session::rotate(session, PrivilegeChange::Logout)
-            .await
-            .map_err(unavailable)?;
+        session.retire(None).await.map_err(unavailable)?;
         return Err(unavailable(error));
     }
     validate_rotated_session(context, session, &authorization).await?;
@@ -600,7 +598,12 @@ async fn login(
         Option<Extension<RateLimiter>>,
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
-    (headers, uri, flags): (HeaderMap, OriginalUri, Option<Extension<FeatureFlags>>),
+    (headers, uri, links, flags): (
+        HeaderMap,
+        OriginalUri,
+        Option<Extension<RecoveryLinks>>,
+        Option<Extension<FeatureFlags>>,
+    ),
     (turnstile, admitted, staff): (
         TurnstileForm,
         Option<Extension<TurnstileAdmission>>,
@@ -613,7 +616,7 @@ async fn login(
             Extension(language),
             Extension(session),
             uri,
-            flags,
+            (links, flags),
             headers,
             turnstile,
             staff,
@@ -1060,19 +1063,12 @@ async fn confirm(
         .await
         .map_err(unavailable)?
     {
-        // Confirmation already revoked the session in the transaction. The
-        // one-time recovery codes must reach the browser without a second write.
-        let mut response = oteryn_web::render(&Page {
+        // The transaction already revoked the session. Deliver the codes
+        // without a cookie write that could race with a later sign-in.
+        return Ok(oteryn_web::render(&Page {
             codes,
             ..Page::new(language, "codes", staff.is_some())
-        });
-        response.headers_mut().append(
-            header::SET_COOKIE,
-            HeaderValue::from_static(
-                "__Host-oteryn_session=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
-            ),
-        );
-        return Ok(response);
+        }));
     }
     refusal(language, &session, "/mfa").await
 }

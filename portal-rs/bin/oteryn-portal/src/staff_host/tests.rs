@@ -498,3 +498,96 @@ fn the_public_host_is_not_a_dedicated_staff_host() {
     assert!(!shares("staff.example", None));
     assert!(!shares("", Some("https://portal.example")));
 }
+
+#[tokio::test]
+async fn auth_regression_login_recovery_links_follow_locales_hosts_and_flags() -> TestResult {
+    use crate::login_http::RecoveryLinks;
+    use oteryn_identity::recovery_key::{Enabled, FEATURE, FeatureFlags};
+    use oteryn_identity::reset::DeliveryKey;
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    for mfa in [false, true] {
+        for enabled in [false, true] {
+            let pool = db.pool.clone();
+            let sessions = SessionLayer::new(pool.clone());
+            let mut app = public_routes(pool.clone()).merge(crate::login_http::router(
+                pool.clone(),
+                true,
+                sessions.clone(),
+            ));
+            if mfa {
+                app = crate::mfa_http::compose(
+                    app,
+                    pool.clone(),
+                    Mfa::new(pool.clone(), [7; 32]),
+                    sessions.clone(),
+                );
+            }
+            if enabled {
+                app = app.merge(crate::reset_http::router(
+                    pool.clone(),
+                    DeliveryKey::parse(&"11".repeat(32)).ok_or("delivery key")?,
+                    sessions,
+                    Enabled(true),
+                ));
+            }
+            let flags = if enabled {
+                FeatureFlags::from([FEATURE.to_owned()])
+            } else {
+                FeatureFlags::new()
+            };
+            let app = layer(
+                app.layer(axum::Extension(flags))
+                    .layer(axum::Extension(RecoveryLinks {
+                        password: enabled,
+                        email: enabled,
+                        ..RecoveryLinks::default()
+                    })),
+                panel(true),
+            );
+            for (locale, label) in [
+                ("en", "Forgot your password?"),
+                ("pl", "Nie pamiętasz hasła?"),
+            ] {
+                for host in [STAFF, PUBLIC] {
+                    let page = app
+                        .clone()
+                        .oneshot(
+                            browser_request(&format!("/{locale}/login"), host)
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    assert_eq!(page.status(), StatusCode::OK);
+                    let html =
+                        String::from_utf8(to_bytes(page.into_body(), 100_000).await?.to_vec())?;
+                    for (path, shown) in [
+                        ("forgot-password", enabled),
+                        ("recovery-key", enabled),
+                        ("mfa/disable", enabled && mfa),
+                        ("email-change/recover", enabled && host == PUBLIC),
+                    ] {
+                        assert_eq!(
+                            html.contains(&format!("href=\"/{locale}/{path}\"")),
+                            shown,
+                            "{locale} {host} {path}"
+                        );
+                    }
+                    assert_eq!(html.contains(label), enabled);
+                    if enabled {
+                        let forgot = app
+                            .clone()
+                            .oneshot(
+                                browser_request(&format!("/{locale}/forgot-password"), host)
+                                    .body(Body::empty())?,
+                            )
+                            .await?;
+                        assert_eq!(forgot.status(), StatusCode::OK);
+                    }
+                }
+            }
+        }
+    }
+    db.close().await
+}

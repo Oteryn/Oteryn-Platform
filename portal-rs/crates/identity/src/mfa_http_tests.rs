@@ -17,7 +17,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             failed: true,
             recovery_notice: String::new(),
             passkeys_enabled: false,
-            recovery_enabled: false,
+            recovery_links: RecoveryLinks::default(),
             secret: String::new(),
             codes: vec![],
             devices: vec![],
@@ -1145,17 +1145,21 @@ async fn enrollment_renders_recovery_codes_after_transactional_session_revocatio
     let response = app.oneshot(attempt("test+password", &code)?).await?;
     assert!(mfa.enrolled(id).await?);
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(
-        response.headers()[header::SET_COOKIE]
-            .to_str()?
-            .contains("Max-Age=0")
-    );
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
     let html = String::from_utf8(
         axum::body::to_bytes(response.into_body(), 100_000)
             .await?
             .to_vec(),
     )?;
     assert_eq!(html.matches("<textarea").count(), 8);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM web_sessions WHERE account_id=$1)"
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?
+    );
     db.close().await
 }
 

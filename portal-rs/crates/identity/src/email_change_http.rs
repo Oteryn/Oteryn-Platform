@@ -122,6 +122,10 @@ async fn page(
     kind: &str,
 ) -> Result<Response, StatusCode> {
     let text = |key: &str| text(language.code(), key).map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
+    let csrf = session
+        .csrf_token()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let status = session
         .get(FLASH)
         .await
@@ -139,10 +143,7 @@ async fn page(
         lang: language.code().into(),
         title: text(if signed_out { "recover-title" } else { "title" })?,
         status,
-        csrf: session
-            .csrf_token()
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        csrf,
         request: kind == "request",
         signed_out,
         current_email: text("current-email")?,
@@ -313,15 +314,19 @@ async fn request(
         }
         Err(_) => (Outcome::Refused, false),
     };
-    let path = if recovery && outcome == Outcome::Requested {
-        session::rotate(&s, session::PrivilegeChange::Logout)
+    if recovery && outcome == Outcome::Requested {
+        s.retire_with(FLASH, "requested".to_owned())
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        "email-change/recover"
-    } else {
-        "account/security/email"
-    };
-    finish(l, s, outcome, &format!("/{}/{path}", l.code())).await
+        return Ok(redirect(&format!("/{}/email-change/recover", l.code())));
+    }
+    finish(
+        l,
+        s,
+        outcome,
+        &format!("/{}/account/security/email", l.code()),
+    )
+    .await
 }
 async fn recover(
     State(service): State<Service>,

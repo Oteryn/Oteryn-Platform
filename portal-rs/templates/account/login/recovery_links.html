@@ -1,0 +1,3 @@
+{% if recovery_links.password %}<p><a href="/{{ lang }}/forgot-password">{{ language.text("identity-forgot-password") }}</a></p>{% endif %}
+{% if recovery_links.key %}<p><a href="/{{ lang }}/recovery-key">{{ language.text("identity-recover-with-key") }}</a></p>{% endif %}
+{% if recovery_links.email %}<p><a href="/{{ lang }}/email-change/recover">{{ language.text("identity-recover-email") }}</a></p>{% endif %}

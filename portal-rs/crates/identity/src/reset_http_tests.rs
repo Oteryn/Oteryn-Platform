@@ -118,9 +118,7 @@ fn post(path: &str, cookie: &str, body: String) -> axum::http::Request<axum::bod
 }
 #[tokio::test]
 async fn browser_reset_success_and_bad_input() -> TestResult {
-    let Some(db) = db::Database::open().await? else {
-        return Ok(());
-    };
+    let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
     let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
     let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale,status,email_verified_at) VALUES ('browser@example.test','old','en','active',now()) RETURNING id").fetch_one(&db.pool).await?;
     let app = router(
@@ -130,6 +128,11 @@ async fn browser_reset_success_and_bad_input() -> TestResult {
         Enabled(false),
         true,
     )
+    .merge(crate::login_http::router(
+        db.pool.clone(),
+        true,
+        SessionLayer::new(db.pool.clone()),
+    ))
     .layer(Extension(ConnectInfo(
         "127.0.0.2:2345".parse::<SocketAddr>()?,
     )));
@@ -237,11 +240,41 @@ async fn browser_reset_success_and_bad_input() -> TestResult {
             );
         } else {
             assert_eq!(response.headers()["location"], "/en/login");
-            assert!(
-                response.headers()["set-cookie"]
-                    .to_str()?
-                    .contains("Max-Age=0")
-            );
+            // Delay applying this response while another tab signs in.
+            let (guest, login_html) = reissue_browser(&app, "/en/login").await?;
+            let login_csrf = reissue_field(&login_html, "_csrf")?;
+            let login = app.clone().oneshot(post(
+                "/en/login",
+                &guest,
+                format!("_csrf={login_csrf}&email=browser%40example.test&password=a+long+new+password"),
+            )).await?;
+            assert_eq!(login.status(), StatusCode::FOUND);
+            assert_eq!(login.headers()["location"], "/en/");
+            let authenticated = login.headers()["set-cookie"]
+                .to_str()?
+                .split(';')
+                .next()
+                .ok_or("cookie")?;
+            assert!(!response.headers().contains_key("set-cookie"));
+            let browser = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::get("/en/login")
+                        .header("cookie", authenticated)
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(browser.headers()["location"], "/en/");
+            let stale = app
+                .clone()
+                .oneshot(post(
+                    "/en/forgot-password",
+                    &cookie,
+                    format!("_csrf={csrf}&email=browser%40example.test"),
+                ))
+                .await?;
+            assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+            assert!(!stale.headers().contains_key("set-cookie"));
         }
     }
     let hash: String = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1")
@@ -452,6 +485,7 @@ async fn r9_bare_forgot_password_redirects() -> Result<(), Box<dyn std::error::E
 async fn browser_backup_key_reissue() -> TestResult {
     for case in [
         "success",
+        "request-during-confirmation",
         "primary",
         "removed-before-issue",
         "removed",
@@ -499,7 +533,7 @@ async fn browser_backup_key_reissue() -> TestResult {
             .ok_or("recovery email token")?;
         let app = router(
             db.pool.clone(),
-            key,
+            key.clone(),
             SessionLayer::new(db.pool.clone()),
             Enabled(case != "disabled"),
             true,
@@ -590,7 +624,17 @@ async fn browser_backup_key_reissue() -> TestResult {
                 ("grant", grant),
                 ("recovery_key", raw),
             ])?;
-            let replaced = case == "success";
+            if case == "request-during-confirmation" {
+                // Age the link's issuance as if the owner opened it from an older message.
+                sqlx::query("UPDATE account_password_resets SET created_at=clock_timestamp()-interval '61 seconds'")
+                    .execute(&db.pool).await?;
+                let requester = ForgotBrowser::open(&db.pool, key.clone()).await?;
+                requester.request("primary@example.test").await?;
+                let tokens = queued_reset_tokens(&db.pool, &key).await?;
+                assert_eq!(tokens.len(), 2);
+                assert_ne!(tokens[1], token);
+            }
+            let replaced = matches!(case, "success" | "request-during-confirmation");
             if replaced {
                 let (other_cookie, other_html) =
                     reissue_browser(&app, "/en/forgot-password").await?;
@@ -872,5 +916,40 @@ async fn forgot_password_replaces_primary_link_through_verified_backup() -> Test
     browser.request(backup).await?;
     browser.request(RESET_PRIMARY).await?;
     assert_replacement_is_single_use(&db.pool, &key, &original, backup).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn forgot_password_ignores_unusable_backup_proof_on_primary() -> TestResult {
+    let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+    let id = resend_account(&db.pool).await?;
+    let backup = "backup@example.test";
+    sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
+        .bind(id).bind(backup).execute(&db.pool).await?;
+    let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
+    let browser = ForgotBrowser::open(&db.pool, key.clone()).await?;
+    browser.request(backup).await?;
+    let original = queued_reset_tokens(&db.pool, &key)
+        .await?
+        .pop()
+        .ok_or("missing reset")?;
+    let claims = oteryn_db::outbox::claim(&db.pool, 1, 60).await?;
+    let [claim] = claims.as_slice() else {
+        return Err("expected one live claim".into());
+    };
+
+    browser.request(RESET_PRIMARY).await?;
+    assert_eq!(
+        queued_reset_tokens(&db.pool, &key).await?,
+        std::slice::from_ref(&original)
+    );
+    sqlx::query("DELETE FROM account_backup_emails WHERE account_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    browser.request(RESET_PRIMARY).await?;
+    // Switching channels does not mutate the worker's live claim.
+    assert!(oteryn_db::outbox::finish(&db.pool, claim, None, false).await?);
+    assert_replacement_is_single_use(&db.pool, &key, &original, RESET_PRIMARY).await?;
     db.close().await
 }

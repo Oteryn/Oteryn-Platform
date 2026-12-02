@@ -373,7 +373,9 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 None => oteryn_bazaar::characters::http::configured_router(),
             });
             let app = app.merge(oteryn_bazaar::history::router(db.clone(), &origin));
-            let app = app.merge(reset_http::configured_router(db.clone()));
+            let reset = reset_http::configured_router(db.clone());
+            let password_recovery = reset.has_routes();
+            let app = app.merge(reset);
             let app = app.merge(passkeys_http::configured_router(db.clone())?);
             let app = oteryn_wiki::entities::mount(
                 app,
@@ -390,7 +392,9 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 db.clone(),
                 oteryn_content::announcements::banner,
             ));
-            let app = app.merge(email_change_http::configured_router(db.clone()));
+            let email_change = email_change_http::configured_router(db.clone());
+            let email_recovery = email_change.has_routes();
+            let app = app.merge(email_change);
             let app = app.merge(oteryn_admin::commerce::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::controls::http::configured_router(db.clone())?);
             let app = sessions_http::configured(app, db.clone());
@@ -444,7 +448,13 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_playerdata::reminders::push::router(db.clone()));
             let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
             let app = owner_surfaces::mount(app, db.clone());
-            let app = mfa_http::configured(app, db.clone())?;
+            let app = mfa_http::configured(app, db.clone())?.layer(axum::Extension(
+                login_http::RecoveryLinks {
+                    password: password_recovery,
+                    email: email_recovery,
+                    ..Default::default()
+                },
+            ));
             let app = app.merge(oteryn_web::search::routes(
                 oteryn_web::search::SearchState {
                     pool: db.clone(),

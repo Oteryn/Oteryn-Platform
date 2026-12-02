@@ -300,9 +300,6 @@ async fn mutate(
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
     if outcome == Outcome::SignedOut {
-        session::rotate(&session, session::PrivilegeChange::Logout)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         return Ok(redirect(&format!("/{}/login", language.code())));
     }
     session
@@ -444,7 +441,8 @@ pub(crate) async fn complete_login(
         .await
         .is_err()
     {
-        session::rotate(session, session::PrivilegeChange::Logout)
+        session
+            .retire(None)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         return Err(StatusCode::SERVICE_UNAVAILABLE);

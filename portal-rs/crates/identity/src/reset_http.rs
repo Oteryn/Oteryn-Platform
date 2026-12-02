@@ -47,7 +47,7 @@ pub fn configured_router(pool: PgPool) -> Router {
     let mail_ready = crate::reset_delivery::ready(pool.clone(), key.clone());
     router(pool, key, sessions, reissue, mail_ready)
 }
-fn router(
+pub(crate) fn router(
     pool: PgPool,
     key: DeliveryKey,
     sessions: SessionLayer,
@@ -424,9 +424,7 @@ async fn submit_reset(
     };
     match reset::complete(&pool, input).await.map_err(unavailable)? {
         reset::Completion::Completed => {
-            session::rotate(&session, session::PrivilegeChange::Logout)
-                .await
-                .map_err(unavailable)?;
+            session.retire(None).await.map_err(unavailable)?;
             return Ok(redirect(language, "login"));
         }
         reset::Completion::Refused => {}

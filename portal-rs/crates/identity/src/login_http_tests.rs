@@ -59,9 +59,9 @@ async fn disabled_has_no_routes() -> TestResult {
 }
 #[tokio::test]
 async fn postgres_browser_login_logout_csrf_and_limits() -> TestResult {
-    let Some(database) = database::Database::open().await? else {
-        return Ok(());
-    };
+    let database = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
     let pool = database.pool.clone();
     let email = format!("browser-{}@example.test", uuid::Uuid::now_v7());
     let hash = oteryn_identity::password::hash("test password")?;
@@ -132,6 +132,28 @@ async fn postgres_browser_login_logout_csrf_and_limits() -> TestResult {
     assert_eq!(response.status(), StatusCode::FOUND);
     let authenticated = cookie(&response)?;
     assert_ne!(guest, authenticated);
+    let stale_get = app
+        .clone()
+        .oneshot(request("GET", "/en/login", &guest, "")?)
+        .await?;
+    assert_eq!(stale_get.status(), StatusCode::CONFLICT);
+    assert!(!stale_get.headers().contains_key(header::SET_COOKIE));
+    assert!(
+        stale_get.headers()[header::CACHE_CONTROL]
+            .to_str()?
+            .contains("no-store")
+    );
+    let stale_post = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/en/login",
+            &guest,
+            &format!("_csrf={token}&email={email}&password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(stale_post.status(), StatusCode::FORBIDDEN);
+    assert!(!stale_post.headers().contains_key(header::SET_COOKIE));
     let response = app
         .clone()
         .oneshot(request("GET", "/en/login", &authenticated, "")?)
