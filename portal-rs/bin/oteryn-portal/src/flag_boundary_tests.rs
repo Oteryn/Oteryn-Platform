@@ -540,6 +540,11 @@ mod flag_boundary {
             ("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "flag-boundary-notification-key-00000000"),
             ("OTERYN_NOTIFY_UNSUBSCRIBE_URL", "https://localhost/unsubscribe"),
             ("OTERYN_WEBAUTHN_RP_ID", "localhost"),
+            ("OTERYN_SMTP_HOST", "localhost"),
+            ("OTERYN_SMTP_USERNAME", "fixture"),
+            ("OTERYN_SMTP_PASSWORD", "fixture"),
+            ("OTERYN_MAIL_FROM", "fixture@example.test"),
+            ("OTERYN_LCFA_SOURCE_AUTHORITY", "oteryn:character-authority:primary"),
             ("OTERYN_SHOP_TOP_UP_PACKAGES", r#"[{"key":"coins-100","coins":100,"minor_units":250,"currency":"PLN"}]"#),
             ("OTERYN_SHOP_TEST_PAYMENT_KEY", "flag-boundary-shop-test-key-0000000000"),
             ("PORTAL_ATLAS_DELIVERY_ENABLED", "1"),
@@ -1850,7 +1855,7 @@ mod flag_boundary {
                 listener: Listener::Admission,
                 method: 'G',
                 path: path.into(),
-                status: 404,
+                status: 503,
                 location: None,
                 fallback: false,
             }),
@@ -2697,7 +2702,9 @@ mod flag_boundary {
         } else {
             ""
         };
-        let csrf = if path.ends_with("/account/notifications") {
+        let csrf = if matches!(path, "/logout" | "/en/logout" | "/pl/logout")
+            || path.ends_with("/account/notifications")
+        {
             ""
         } else {
             CSRF
