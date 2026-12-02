@@ -2415,7 +2415,10 @@ async fn email_change_and_close_command_exclude_each_other() -> TestResult {
     assert!(issued().await?);
     assert!(boundary.read_lifecycle(&db.pool, &lifecycle).await.is_ok());
 
-    let (raw, digest) = crate::recovery_key::generate_candidate().await?;
+    let (raw, digest) = crate::recovery_key::Argon2Slot::acquire()
+        .await?
+        .generate_candidate()
+        .await?;
     sqlx::query(
         "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())",
     )

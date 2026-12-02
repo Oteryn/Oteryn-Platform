@@ -1378,7 +1378,10 @@ async fn failed_recovery_delivery_can_retry_with_the_same_key_once_per_live_atte
         db.pool.clone(),
         [9; 32],
     )));
-    let (key, digest) = crate::recovery_key::generate_candidate().await?;
+    let (key, digest) = crate::recovery_key::Argon2Slot::acquire()
+        .await?
+        .generate_candidate()
+        .await?;
     sqlx::query(
         "INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,now())",
     )
