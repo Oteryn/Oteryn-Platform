@@ -874,7 +874,7 @@ async fn pg_browser_owner_foreign_and_unknown_evidence() {
             .unwrap()
             .to_string()
     }
-    let Some(db) = TestDb::new().await else {
+    let Some(db) = TestDb::with_migrations(true).await else {
         return;
     };
     let second = Uuid::parse_str(&ident(99)).unwrap();
@@ -882,31 +882,6 @@ async fn pg_browser_owner_foreign_and_unknown_evidence() {
         second_bank_account: Some(second),
         ..TestEvidence::new()
     });
-    // Browser rotation now retains the real identity resource before sessions.
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261105155256_t03_accounts.sql"
-    ))
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261105144852_t02_web_sessions.sql"
-    ))
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261105220221_t08_sessions.sql"
-    ))
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261105160300_t04a_rate_limits.sql"
-    ))
-    .execute(&db.pool)
-    .await
-    .unwrap();
     for account in [actor(), second] {
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES($1,$1::text||'@example.invalid','test','active',clock_timestamp(),'en')")
             .bind(account).execute(&db.pool).await.unwrap();

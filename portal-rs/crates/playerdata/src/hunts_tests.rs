@@ -833,8 +833,9 @@ async fn postgres_reconciled_solo_hunt_is_current_and_replay_safe()
             .is_empty()
     );
 
-    // The production journal router must advance by the same size used by its query.
-    for revision in 4..=52 {
+    // Grow the same data set to 50 hunts and verify the production journal
+    // router advances by the same size used by its query.
+    for revision in 24..=52 {
         let hunt = segment
             .replace(
                 "\"source_revision\":\"1\"",
@@ -847,10 +848,6 @@ async fn postgres_reconciled_solo_hunt_is_current_and_replay_safe()
             .replace("\"rare_drop_count\":1", "\"rare_drop_count\":0");
         assert_eq!(publish(&hunt).await?, StatusCode::OK, "hunt {revision}");
     }
-    let token = "a".repeat(64);
-    sqlx::query("INSERT INTO web_sessions (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
-                 VALUES (sha256($1::text::bytea),$2,repeat('b',64),'test',now()+interval '1 hour',now()+interval '1 hour')")
-        .bind(&token).bind(account).execute(&pool).await?;
     let browser = web::mount(
         journal::Journal {
             pool: pool.clone(),
