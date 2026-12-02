@@ -1273,7 +1273,8 @@ async fn postgres_signed_test_topup_requires_topups_and_wallet_to_settle() -> Te
     };
     let intent = topups
         .create(payer, Uuid::now_v7(), "fixture".into())
-        .await?;
+        .await
+        .map_err(|error| format!("fixture checkout refused: {error:?}"))?;
     let reference: String =
         sqlx::query_scalar("SELECT provider_reference FROM payment_intents WHERE id=$1")
             .bind(intent)
