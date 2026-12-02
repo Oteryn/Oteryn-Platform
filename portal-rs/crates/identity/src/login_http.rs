@@ -184,6 +184,8 @@ async fn show(
 ) -> Result<Response, StatusCode> {
     if let Some(staff) = &staff {
         staff.remember_return(&session).await?;
+    } else {
+        remember_weekly_report(&session, &uri).await?;
     }
     if session.account_id().await.is_some() {
         if staff.is_some() {
@@ -471,8 +473,7 @@ mod tests;
 const LOGIN_FAILED: SessionKey<bool> = SessionKey::new("login_failed");
 const RETURN: SessionKey<Option<String>> = SessionKey::new(login::RETURN_KEY);
 /// The stored post-login target, read and cleared once a login has succeeded.
-/// Only the native OAuth authorize route and the exact coin checkout path are
-/// accepted; anything else (absent, malformed, another origin) yields `None`.
+/// Only allowlisted same-origin routes can be returned.
 pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<String>, sqlx::Error> {
     let Some(target) = session.get(RETURN).await?.flatten() else {
         return Ok(None);
@@ -481,7 +482,30 @@ pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<Strin
     Ok(Some(target).filter(|t| accepted(t)))
 }
 fn accepted(target: &str) -> bool {
-    login::authorize_return(target) || oteryn_payments::coin::is_checkout_return(target)
+    login::authorize_return(target)
+        || oteryn_payments::coin::is_checkout_return(target)
+        || login::weekly_report_return(target)
+}
+
+pub(crate) async fn remember_weekly_report(
+    session: &BrowserSession,
+    uri: &Uri,
+) -> Result<(), StatusCode> {
+    #[derive(serde::Deserialize)]
+    struct ReportReturn {
+        report: String,
+    }
+
+    if let Some(query) = uri.query().filter(|query| query.len() <= 512)
+        && let Ok(query) = serde_urlencoded::from_str::<ReportReturn>(query)
+        && login::weekly_report_return(&query.report)
+        && session.account_id().await.is_none()
+    {
+        keep_return(session, Some(query.report))
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    }
+    Ok(())
 }
 /// Reads the stored target before a session is replaced, so a challenge on
 /// the new session can still return to it.

@@ -94,7 +94,15 @@ pub async fn with_chrome(
             || matches!(local, "pass" | "atlas/places"))
     {
         use axum::response::IntoResponse;
-        return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
+        let mut login = format!("/{lang}/login");
+        if let Some(target) = request.uri().path_and_query()
+            && oteryn_identity::login::weekly_report_return(target.as_str())
+            && let Ok(query) = serde_urlencoded::to_string([("report", target.as_str())])
+        {
+            login.push('?');
+            login.push_str(&query);
+        }
+        return axum::response::Redirect::to(&login).into_response();
     }
     let mut chrome = shell.registry.chrome(lang, &path, account);
     customize(&mut chrome);

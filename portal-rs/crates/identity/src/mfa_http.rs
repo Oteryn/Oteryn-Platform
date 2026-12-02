@@ -169,9 +169,7 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     {
         // The MFA password entry is an alias of the protected browser login.
         let mut login = path.replace("/mfa/login", "/login");
-        if request.extensions().get::<StaffHost>().is_some()
-            && let Some(query) = request.uri().query()
-        {
+        if let Some(query) = request.uri().query() {
             login.push('?');
             login.push_str(query);
         }
@@ -347,10 +345,14 @@ async fn show_login(
     staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
     let rejected = rejection.is_some();
-    if !rejected && let Some(staff) = &staff {
-        staff.remember_return(&session).await?;
-        if session.account_id().await.is_some() {
-            return staff_host::return_after_login(&session).await;
+    if !rejected {
+        if let Some(staff) = &staff {
+            staff.remember_return(&session).await?;
+            if session.account_id().await.is_some() {
+                return staff_host::return_after_login(&session).await;
+            }
+        } else {
+            crate::login_http::remember_weekly_report(&session, &uri).await?;
         }
     }
     render_page(
