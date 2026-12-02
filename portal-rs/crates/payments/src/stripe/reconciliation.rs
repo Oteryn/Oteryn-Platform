@@ -75,7 +75,7 @@ struct Discrepancy<'a> {
 }
 
 #[derive(Debug)]
-pub struct Reconciliation(StripeProvider);
+pub struct Reconciliation(pub(super) StripeProvider);
 
 impl Reconciliation {
     pub const JOB: &str = "stripe.payment-reconciliation";

@@ -189,8 +189,11 @@ impl CoinPurchases {
         self
     }
 
-    pub(crate) fn refunds_enabled(&self) -> bool {
-        self.refunds.is_some()
+    pub(crate) async fn refund_bound(&self, order: Uuid) -> Result<bool, sqlx::Error> {
+        match &self.refunds {
+            Some(refunds) => Ok(!refunds.bound_orders(&self.pool, &[order]).await?.is_empty()),
+            None => Ok(false),
+        }
     }
 
     pub async fn refund_order(

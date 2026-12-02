@@ -16,17 +16,21 @@ WITH captures AS NOT MATERIALIZED (
     UNION
     SELECT order_id FROM captures WHERE capture_id = ANY($6)
 ), refund_totals AS (
-    SELECT c.capture_id, c.currency, c.order_id, GREATEST(
-        (SELECT max(r.minor_units) FROM coin_capture_reversals r
-         WHERE r.order_id = c.order_id AND r.phase = 'refund'),
+    -- The order-level recovery flag describes the combined Wallet loss.
+    -- Use it only for historical whole refunds without principal evidence.
+    SELECT c.capture_id, c.currency, c.order_id, COALESCE(
+        GREATEST(
+            (SELECT max(r.minor_units) FROM coin_capture_reversals r
+             WHERE r.order_id = c.order_id AND r.phase = 'refund'),
+            (SELECT max((a.after->'amount'->>'minor_units')::bigint
+                         + COALESCE((a.after->>'prior_capture_refunded_minor')::bigint, 0))
+             FROM audit_log a JOIN wallet_operations w ON w.id = a.request_id
+             WHERE w.reference_id = c.order_id AND w.reason = 'coin-purchase-refund'
+               AND a.action = 'coin_purchase.refund_dispatched')
+        ),
         (SELECT c.minor_units FROM coin_purchase_reversals r
          WHERE r.order_id = c.order_id AND r.kind = 'refund'
-           AND r.provider = 'stripe' AND NOT r.partial),
-        (SELECT max((a.after->'amount'->>'minor_units')::bigint
-                     + COALESCE((a.after->>'prior_capture_refunded_minor')::bigint, 0))
-         FROM audit_log a JOIN wallet_operations w ON w.id = a.request_id
-         WHERE w.reference_id = c.order_id AND w.reason = 'coin-purchase-refund'
-           AND a.action = 'coin_purchase.refund_dispatched')
+           AND r.provider = 'stripe' AND NOT r.partial)
     ) AS amount
     FROM refund_orders r JOIN captures c USING (order_id)
 ), dispute_candidates AS (
@@ -53,9 +57,11 @@ SELECT 'dispute', d.dispute_id, d.minor_units, d.currency, d.capture_id, d.statu
        CASE WHEN d.status = 'lost' THEN COALESCE(
            (SELECT max(r.minor_units) FROM coin_capture_reversals r
             WHERE r.order_id = d.order_id AND r.dispute_id = d.dispute_id AND r.phase = 'lost'),
-           (SELECT d.minor_units FROM coin_purchase_reversals r
+           (SELECT c.minor_units FROM coin_purchase_reversals r JOIN captures c USING (order_id)
             WHERE r.order_id = d.order_id AND r.kind = 'chargeback'
-              AND r.provider = 'stripe' AND NOT r.partial)
+              AND r.provider = 'stripe' AND NOT r.partial
+              AND NOT EXISTS (SELECT FROM coin_capture_reversals detailed
+                              WHERE detailed.order_id = d.order_id AND detailed.phase = 'lost'))
        ) END
 FROM disputes d
 LIMIT $8
