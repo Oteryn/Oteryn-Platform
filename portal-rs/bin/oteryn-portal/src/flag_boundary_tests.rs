@@ -2693,7 +2693,7 @@ mod flag_boundary {
         } else if path.ends_with("/journal/reports/notes") {
             "&body=flag-boundary"
         } else if path.ends_with("/journal/reports/email") {
-            "&enabled=true"
+            "&enabled=true&revision=0"
         } else {
             ""
         };

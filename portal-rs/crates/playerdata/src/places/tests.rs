@@ -439,7 +439,9 @@ async fn postgres_http_owner_form_csrf_and_localization() {
                     .method("POST")
                     .header(header::COOKIE, &cookie)
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                    .body(Body::from(format!("_csrf={csrf}&participating={value}")))
+                    .body(Body::from(format!(
+                        "_csrf={csrf}&participating={value}&revision=0"
+                    )))
                     .unwrap(),
             )
             .await
@@ -462,6 +464,26 @@ async fn postgres_http_owner_form_csrf_and_localization() {
         .unwrap();
     assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
     assert!(store.preference(id, id).await.unwrap());
+    for (participating, revision, expected) in [
+        (false, 1, StatusCode::SEE_OTHER),
+        (true, 0, StatusCode::CONFLICT),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/en/atlas/places/participation")
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={csrf}&participating={participating}&revision={revision}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(store.preference_state(id, id).await.unwrap(), (false, 2));
     let filtered = app
         .clone()
         .oneshot(

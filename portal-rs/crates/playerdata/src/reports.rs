@@ -22,6 +22,7 @@ pub enum Error {
     Disabled,
     Denied,
     Invalid,
+    Conflict,
     Unavailable,
 }
 impl std::fmt::Display for Error {
@@ -40,6 +41,26 @@ impl From<sqlx::Error> for Error {
 pub struct Flags {
     pub enabled: bool,
     pub weekly_email: bool,
+}
+
+impl Flags {
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            enabled: get("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Some("true"),
+            weekly_email: get(weekly::DELIVERY_MODE_ENV).as_deref() == Some("smtp"),
+        }
+    }
+
+    fn email_delivery(self) -> bool {
+        self.enabled && self.weekly_email
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct EmailPreference {
+    enabled: bool,
+    revision: i64,
+    news_enabled: bool,
 }
 
 /// UTC Monday 00:00 inclusive to next Monday exclusive, only completed weeks.
@@ -335,20 +356,61 @@ impl Reports {
         tx.commit().await?;
         Ok(())
     }
-    pub async fn email_enabled(&self, account: Uuid) -> Result<bool> {
-        self.enabled()?;
-        let value: Option<bool> = sqlx::query_scalar(
-            "SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1",
+    async fn email_state(&self, account: Uuid) -> Result<EmailPreference> {
+        let (enabled, revision, news_enabled) = sqlx::query_as(
+            "SELECT COALESCE(r.email_enabled,false), COALESCE(r.revision,0),
+                    COALESCE(n.email_enabled,false)
+             FROM accounts a LEFT JOIN pd_report_preferences r ON r.account_id=a.id
+             LEFT JOIN account_notification_prefs n ON n.account_id=a.id AND n.category='news'
+             WHERE a.id=$1",
         )
         .bind(account)
-        .fetch_optional(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(value == Some(true))
+        Ok(EmailPreference {
+            enabled,
+            revision,
+            news_enabled,
+        })
     }
-    pub async fn email_preference(&self, account: Uuid, enabled: bool) -> Result<()> {
-        self.enabled()?;
-        sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,updated_at=now()")
-            .bind(account).bind(enabled).execute(&self.pool).await?;
+
+    async fn email_preference(&self, account: Uuid, enabled: bool, revision: i64) -> Result<()> {
+        if revision < 0 {
+            return Err(Error::Invalid);
+        }
+        if enabled && !self.flags.email_delivery() {
+            return Err(Error::Disabled);
+        }
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let owner: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM accounts WHERE id=$1 AND status='active'
+             AND email_verified_at IS NOT NULL FOR NO KEY UPDATE",
+        )
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if owner.is_none() {
+            return Err(Error::Denied);
+        }
+        let current: Option<i64> =
+            sqlx::query_scalar("SELECT revision FROM pd_report_preferences WHERE account_id=$1")
+                .bind(account)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current.unwrap_or_default() != revision {
+            return Err(Error::Conflict);
+        }
+        sqlx::query(
+            "INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2)
+             ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,
+                 revision=pd_report_preferences.revision+1,updated_at=now()",
+        )
+        .bind(account)
+        .bind(enabled)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
     /// T09 composition seam: caller supplies the authenticated owner. Reauthorize

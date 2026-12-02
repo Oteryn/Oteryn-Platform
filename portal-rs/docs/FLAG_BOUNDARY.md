@@ -4,6 +4,8 @@ The portal follows the zero-target rule from 2026-11-18. With a feature off,
 its routes must be absent or return their documented disabled response, its
 work must stay unclaimed, and its tables must receive no feature writes.
 The retention and finalization exceptions below continue to enforce their existing duties.
+Signed-in owners can withdraw weekly report email consent while reports or delivery
+are disabled. The off-profile POST probe submits an opt-in and expects 503.
 
 HTTP observability remains active in every profile. Its error recording may
 insert and update `portal_errors` and `portal_error_rate` when a route returns 5xx.

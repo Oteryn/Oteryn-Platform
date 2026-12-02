@@ -112,15 +112,19 @@ pub(super) async fn create(pool: &PgPool, account: Uuid, form: NewGoal) -> Resul
     lock_owner(&mut tx, account).await?;
     let (title, date) = form.fields()?;
     let replay: Option<bool> = sqlx::query_scalar(
-        "SELECT kind=$3 AND title=$4 AND remind_on IS NOT DISTINCT FROM $5
-         FROM pd_journal_goals WHERE id=$1 AND account_id=$2",
+        "SELECT COALESCE(
+            (SELECT kind=$3 AND title=$4 AND remind_on IS NOT DISTINCT FROM $5
+             FROM pd_journal_goals WHERE id=$1 AND account_id=$2),
+            (SELECT request_digest = pd_journal_goal_digest($3,$4,$5)
+             FROM pd_journal_goal_requests WHERE id=$1 AND account_id=$2)
+         )",
     )
     .bind(form.request_id)
     .bind(account)
     .bind(&form.kind)
     .bind(title)
     .bind(date)
-    .fetch_optional(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     if let Some(matches) = replay {
         return if matches { Ok(()) } else { Err(Error::Invalid) };

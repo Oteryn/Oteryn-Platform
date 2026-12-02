@@ -343,13 +343,19 @@ impl Logins {
                 let Some(cut) = cut else {
                     continue;
                 };
+                // A retained row from an earlier ownership period is outside this cut.
+                let before_period = row.entered_at < cut.visibility_floor_ms;
+                if row.character_id.is_some() && before_period {
+                    continue;
+                }
                 let character_revision = row
                     .character_revision
                     .as_deref()
                     .map(str::parse::<u64>)
                     .transpose()
                     .map_err(|_| Error::Unavailable)?;
-                if row.entered_at > now
+                if before_period
+                    || row.entered_at > now
                     || row.left_at.is_some_and(|left| left > now)
                     || row.world_id != cut.world_id
                     || character_revision
@@ -362,7 +368,6 @@ impl Logins {
                     || row.revision != cut.projection_revision.map(|v| v.to_string())
                     || row.source.parse::<u64>().map_err(|_| Error::Unavailable)?
                         > cut.complete_through
-                    || row.entered_at < cut.visibility_floor_ms
                 {
                     return Err(Error::Unavailable);
                 }

@@ -8,6 +8,8 @@ pub struct Repository {
     pool: PgPool,
     flags: Flags,
 }
+pub(crate) const PAGE_SIZE: i64 = 50;
+
 impl Repository {
     pub fn new(pool: PgPool, flags: Flags) -> Self {
         Self { pool, flags }
@@ -97,10 +99,10 @@ impl Repository {
         if !super::v7(account) || now <= 0 {
             return Err(Error::Invalid);
         }
-        let rows = sqlx::query("SELECT s.facts FROM pd_hunt_sessions s JOIN pd_hunt_access a USING (account_id, session_id) WHERE s.account_id=$1 AND a.allowed AND a.complete AND a.stream_generation=s.stream_generation AND a.character_revision=s.character_revision AND s.expires_at>$2 AND s.ended_at<=$2 AND ($3::uuid IS NULL OR s.character_id=$3) AND ($4::text IS NULL OR s.facts->'places' ? $4) AND ($5::bigint IS NULL OR s.started_at >= $5) AND ($6::bigint IS NULL OR s.started_at < $6) AND ($7::boolean IS NULL OR s.has_party=$7) AND ($8 OR NOT s.has_party) ORDER BY s.ended_at DESC, s.session_id LIMIT 50 OFFSET $9")
+        let rows = sqlx::query("SELECT s.facts FROM pd_hunt_sessions s JOIN pd_hunt_access a USING (account_id, session_id) WHERE s.account_id=$1 AND a.allowed AND a.complete AND a.stream_generation=s.stream_generation AND a.character_revision=s.character_revision AND s.expires_at>$2 AND s.ended_at<=$2 AND ($3::uuid IS NULL OR s.character_id=$3) AND ($4::text IS NULL OR s.facts->'places' ? $4) AND ($5::bigint IS NULL OR s.started_at >= $5) AND ($6::bigint IS NULL OR s.started_at < $6) AND ($7::boolean IS NULL OR s.has_party=$7) AND ($8 OR NOT s.has_party) ORDER BY s.ended_at DESC, s.session_id LIMIT $10 OFFSET $9")
             .bind(account).bind(now).bind(filter.character).bind(&filter.place)
             .bind(filter.from).bind(filter.until).bind(filter.party).bind(self.flags.party)
-            .bind(filter.offset.unwrap_or(0)).fetch_all(&self.pool).await.map_err(|_| Error::Storage)?;
+            .bind(filter.offset.unwrap_or(0)).bind(PAGE_SIZE).fetch_all(&self.pool).await.map_err(|_| Error::Storage)?;
         rows.into_iter()
             .map(|row| {
                 let facts: serde_json::Value = row.try_get("facts").map_err(|_| Error::Storage)?;

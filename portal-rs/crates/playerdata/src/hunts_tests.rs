@@ -737,6 +737,79 @@ async fn postgres_reconciled_solo_hunt_is_current_and_replay_safe()
             .is_empty()
     );
 
+    // The production journal router must advance by the same size used by its query.
+    for revision in 4..=52 {
+        let hunt = segment
+            .replace(
+                "\"source_revision\":\"1\"",
+                &format!("\"source_revision\":\"{revision}\""),
+            )
+            .replace(&binding.session, &Uuid::now_v7().to_string())
+            .replace(&binding.segment, &Uuid::now_v7().to_string())
+            .replace("\"1793836800\"", &format!("\"{}\"", start + revision))
+            .replace("\"1793836860\"", &format!("\"{}\"", start + revision + 60))
+            .replace("\"rare_drop_count\":1", "\"rare_drop_count\":0");
+        assert_eq!(publish(&hunt).await?, StatusCode::OK, "hunt {revision}");
+    }
+    let token = "a".repeat(64);
+    sqlx::query("INSERT INTO web_sessions (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+                 VALUES (sha256($1::text::bytea),$2,repeat('b',64),'test',now()+interval '1 hour',now()+interval '1 hour')")
+        .bind(&token).bind(account).execute(&pool).await?;
+    let browser = web::mount(
+        journal::Journal {
+            pool: pool.clone(),
+            source: binding.authority.clone(),
+        },
+        None,
+        Flags {
+            read: true,
+            party: false,
+        },
+        Arc::new(Unpriced),
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    let mut offset = 0;
+    for expected in [20, 20, 10] {
+        let response = browser
+            .clone()
+            .oneshot(
+                Request::get(format!("/en/account/hunts?offset={offset}"))
+                    .header("cookie", format!("__Host-oteryn_session={token}"))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await?
+                .to_vec(),
+        )?;
+        let step: usize = html
+            .split_once("max=\"10000\" step=\"")
+            .ok_or("missing offset step")?
+            .1
+            .split_once('"')
+            .ok_or("invalid offset step")?
+            .0
+            .parse()?;
+        let links = html.split("<h2><a href=\"/en/account/hunts/").skip(1);
+        let before = seen.len();
+        for link in links {
+            assert!(
+                seen.insert(
+                    link.split_once('"')
+                        .ok_or("invalid hunt link")?
+                        .0
+                        .to_owned()
+                )
+            );
+        }
+        assert_eq!(seen.len() - before, expected);
+        offset += step;
+    }
+    assert_eq!(seen.len(), 50);
+    assert!(seen.contains(&session.to_string()));
+
     let restore = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation)

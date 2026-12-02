@@ -918,3 +918,85 @@ async fn login_displays_recovery_confirmation_once() -> TestResult {
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_weekly_email_link_returns_to_the_selected_week_after_login() -> TestResult {
+    let Some(database) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = database.pool.clone();
+    let email = format!("report-{}@example.test", uuid::Uuid::now_v7());
+    let hash = oteryn_identity::password::hash("test password")?;
+    sqlx::query(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                 VALUES($1,$2,'active','pl',now())",
+    )
+    .bind(&email)
+    .bind(hash)
+    .execute(&pool)
+    .await?;
+    use oteryn_playerdata::reports::{DenySource, Flags, Reports, http};
+    let app =
+        router(pool.clone(), true, SessionLayer::new(pool.clone())).merge(http::router(Reports {
+            pool,
+            source: std::sync::Arc::new(DenySource),
+            flags: Flags {
+                enabled: true,
+                weekly_email: true,
+            },
+        }));
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let week = now - (now - 345600).rem_euclid(604800) - 2 * 604800;
+    let report = format!("/pl/account/journal/reports?week={week}");
+    let malformed = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/pl/account/journal/reports?week=bad",
+            "",
+            "",
+        )?)
+        .await?;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert!(!malformed.headers().contains_key(header::LOCATION));
+    let download = app
+        .clone()
+        .oneshot(request("GET", &format!("{report}&format=json"), "", "")?)
+        .await?;
+    assert_eq!(download.status(), StatusCode::FORBIDDEN);
+    let response = app
+        .clone()
+        .oneshot(request("GET", &report, "", "")?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/pl/login");
+    let guest = cookie(&response)?;
+    let login_page = app
+        .clone()
+        .oneshot(request("GET", "/pl/login", &guest, "")?)
+        .await?;
+    let login_html = body(login_page).await?;
+    let token = csrf(&login_html)?;
+    let signed_in = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/pl/login",
+            &guest,
+            &format!("_csrf={token}&email={email}&password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(signed_in.status(), StatusCode::FOUND);
+    assert_eq!(signed_in.headers()[header::LOCATION], report);
+    let response = app
+        .oneshot(request("GET", &report, &cookie(&signed_in)?, "")?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        body(response)
+            .await?
+            .contains(&format!("reports/weekly-note?week={week}"))
+    );
+    database.close().await?;
+    Ok(())
+}
