@@ -156,9 +156,19 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     .filter(|v| v.trim().split(['-', ';']).next() == Some("en"))
                     .map_or("pl", |_| "en")
                     .to_owned();
-                let csrf = match session.csrf_token().await {
-                    Ok(v) => v,
-                    Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                let csrf = if request
+                    .extensions()
+                    .get::<session::SupersededOAuthAuthorization>()
+                    .is_some()
+                {
+                    // Authorization can redirect a signed-out visitor without
+                    // allocating a cookie that could replace the live successor.
+                    String::new()
+                } else {
+                    match session.csrf_token().await {
+                        Ok(v) => v,
+                        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    }
                 };
                 let account = session.account_id().await;
                 let mut mfa_grant_hash = None;

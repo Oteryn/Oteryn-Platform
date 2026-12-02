@@ -1540,13 +1540,16 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
             .status(),
         StatusCode::OK
     );
+    let superseded = app
+        .clone()
+        .oneshot(oauth_request("GET", &target, &cookie, String::new())?)
+        .await?;
+    assert_eq!(superseded.status(), StatusCode::SEE_OTHER);
     assert_eq!(
-        app.clone()
-            .oneshot(oauth_request("GET", &target, &cookie, String::new())?)
-            .await?
-            .status(),
-        StatusCode::SEE_OTHER
+        superseded.headers()[header::LOCATION],
+        format!("/en/login{}", oauth_query(Some(&target)))
     );
+    assert!(!superseded.headers().contains_key(header::SET_COOKIE));
     let approved = app
         .oneshot(oauth_request(
             "POST",

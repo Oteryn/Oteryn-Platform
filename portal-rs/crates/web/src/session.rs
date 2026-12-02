@@ -543,6 +543,9 @@ pub async fn passive_middleware(
     with_session(layer, request, next, false).await
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SupersededOAuthAuthorization;
+
 async fn with_session(
     layer: SessionLayer,
     mut request: Request,
@@ -592,6 +595,12 @@ async fn with_session(
                     Some(StatusCode::NO_CONTENT)
                 } else if form_read {
                     match session.superseded().await {
+                        Ok(true) if request.uri().path() == "/oauth/authorize" => {
+                            request
+                                .extensions_mut()
+                                .insert(SupersededOAuthAuthorization);
+                            None
+                        }
                         Ok(true) => Some(StatusCode::CONFLICT),
                         Ok(false) => None,
                         Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
