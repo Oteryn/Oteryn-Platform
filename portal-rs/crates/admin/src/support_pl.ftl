@@ -63,6 +63,7 @@ reason_code = Kod publicznego powodu
 game_public_reason = Publiczny powód (do 120 bajtów UTF-8)
 
 character_sanction = Zapisz karę dla postaci
+revoke_character_sanction = Cofnij karę dla postaci
 character-sanction-title = Kary dla postaci
 character_id = UUID postaci gracza
 platform-decision = Decyzja platformy

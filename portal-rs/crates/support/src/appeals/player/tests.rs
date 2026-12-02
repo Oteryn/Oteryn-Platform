@@ -255,6 +255,113 @@ async fn owner_history_and_appeal_submission() -> Result<(), Box<dyn std::error:
         Err(Error::Conflict)
     ));
 
+    // Both sources are visible in the staff queue, including local-only typed
+    // decisions that have never published an N009 row.
+    let typed = Uuid::now_v7();
+    let exported = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    sqlx::query("INSERT INTO support_enforcement_decisions(id,account_id,character_id,profile,revision,local_only,revoked,effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason) VALUES($1,$2,$3,'MUTE',2,true,false,1794000000000,1894000000000,9,7,'Typed public reason')")
+        .bind(typed).bind(owner).bind(character).execute(&pool).await?;
+    sqlx::query("SELECT support_sanction_export_append($1,$2,$3,2::smallint,7,'Exported public reason',1794000000000,1894000000000,false)")
+        .bind(exported).bind(owner).bind(character).execute(&pool).await?;
+    for (id, is_typed) in [(typed, true), (exported, false)] {
+        sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id,typed_enforcement) VALUES($1,$2,$3)")
+            .bind(id).bind(owner).bind(is_typed).execute(&pool).await?;
+    }
+    use axum::{
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::{Method, Request, StatusCode},
+    };
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    let csrf = "a".repeat(64);
+    let mut cookies = Vec::new();
+    for account in [owner, other] {
+        let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation)
+                     SELECT $1,id,$2,'test',now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$3")
+            .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(&csrf).bind(account)
+            .execute(&pool).await?;
+        cookies.push(format!("{}={token}", oteryn_web::session::COOKIE_NAME));
+    }
+    let origin = "https://portal.test";
+    let app = crate::appeals::router(pool.clone(), origin);
+    let base = "/en/account/sanctions";
+    let peer = ConnectInfo("127.0.0.1:3210".parse::<std::net::SocketAddr>()?);
+    let send = |method: Method, path: String, cookie: String, body: String| {
+        let app = app.clone();
+        async move {
+            Ok::<_, Box<dyn std::error::Error>>(
+                app.oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("cookie", cookie)
+                        .header("origin", origin)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .extension(peer)
+                        .body(Body::from(body))?,
+                )
+                .await?,
+            )
+        }
+    };
+    let response = send(Method::GET, base.into(), cookies[0].clone(), String::new()).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+    for (id, version, label, reason) in [
+        (typed, 2, "Chat mute", "Typed public reason"),
+        (exported, 1, "Jail", "Exported public reason"),
+    ] {
+        let path = format!("{base}/{id}");
+        assert!(html.contains(&path));
+        let get = |cookie: String| send(Method::GET, path.clone(), cookie, String::new());
+        let post = |cookie: String, form: String| send(Method::POST, path.clone(), cookie, form);
+        let appeal =
+            |version| format!("_csrf={csrf}&version={version}&action=submit&message=Please+review");
+        assert_eq!(
+            get(cookies[1].clone()).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            post(cookies[1].clone(), appeal(version)).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        let response = get(cookies[0].clone()).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let detail = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(detail.contains(reason));
+        assert!(detail.contains(label));
+        assert_eq!(
+            post(
+                cookies[0].clone(),
+                format!("_csrf={csrf}&version={version}&action=acknowledge")
+            )
+            .await?
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        if id == typed {
+            assert_eq!(
+                post(cookies[0].clone(), appeal(version)).await?.status(),
+                StatusCode::CONFLICT
+            );
+        }
+        assert_eq!(
+            post(cookies[0].clone(), appeal(version + 1))
+                .await?
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        let response = get(cookies[0].clone()).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let detail = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(detail.contains("Appeal submitted"));
+        assert!(detail.contains("Acknowledged"));
+    }
+
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)

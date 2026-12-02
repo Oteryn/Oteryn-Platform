@@ -5,7 +5,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use tower::ServiceExt;
-type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
+type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[tokio::test]
 async fn postgres_configured_staff_support_domain_actions() -> TestResult {
@@ -25,6 +25,33 @@ async fn postgres_permanent_sanction_expiry_conflict() -> TestResult {
     configured_staff_fixture(
         "postgres_permanent_sanction_expiry_conflict",
         Some("expiry"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_typed_character_revocation_uses_typed_writer() -> TestResult {
+    configured_staff_fixture(
+        "postgres_typed_character_revocation_uses_typed_writer",
+        Some("typed_revoke"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_legacy_character_revoke_form_has_a_writer() -> TestResult {
+    configured_staff_fixture(
+        "postgres_legacy_character_revoke_form_has_a_writer",
+        Some("legacy_revoke"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_published_character_lifts_require_dispatch() -> TestResult {
+    configured_staff_fixture(
+        "postgres_published_character_lifts_require_dispatch",
+        Some("dispatch"),
     )
     .await
 }
@@ -117,6 +144,22 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     };
     let app =
         configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
+    if let Some(scenario @ ("typed_revoke" | "legacy_revoke" | "dispatch")) = scenario {
+        let fixture = CharacterFixture {
+            pool: &pool,
+            actor: staff,
+            owner,
+            host: &host,
+            cookie: &cookie,
+            csrf: &csrf,
+        };
+        fixture.verify(scenario, &lookup).await?;
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return Ok(());
+    }
     if scenario == Some("locks") {
         let path = schema.clone();
         let concurrent_pool = sqlx::postgres::PgPoolOptions::new().max_connections(8)
@@ -640,6 +683,226 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     eprintln!("{test_name} duration: {:?}", started.elapsed());
     Ok(())
 }
+struct CharacterFixture<'a> {
+    pool: &'a PgPool,
+    actor: Uuid,
+    owner: Uuid,
+    host: &'a str,
+    cookie: &'a str,
+    csrf: &'a str,
+}
+
+impl CharacterFixture<'_> {
+    const AREA: &str = "moderation/enforcement";
+    const REVOKE: &str = "lock_version=1&action=revoke_character_sanction";
+    const ACCEPT: &str =
+        "lock_version=1&action=appeal&appeal_status=accepted&appeal_outcome=Accepted";
+
+    async fn issue(&self, typed: bool, appeal: bool) -> TestResult<Uuid> {
+        use crate::sanctions::enforcement::{self, Command, Intent, Profile, Profiles};
+        use oteryn_admin::audit::{self, AuditContext, Entry};
+        let id = Uuid::now_v7();
+        let character = Uuid::now_v7();
+        let start = 1_794_000_000_000_i64;
+        let end = 1_894_000_000_000_i64;
+        let mut tx = self.pool.begin().await?;
+        if typed {
+            sqlx::query("INSERT INTO support_enforcement_decisions(id,account_id,character_id,profile,revision,command_revision,local_only,revoked,effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason) VALUES($1,$2,$3,'MUTE',1,1,false,false,$4,$5,9,7,'Retained penalty')")
+                .bind(id).bind(self.owner).bind(character).bind(start).bind(end).execute(&mut *tx).await?;
+        }
+        sqlx::query("SELECT support_sanction_export_append($1,$2,$3,1::smallint,7,'Retained penalty',$4,$5,false)")
+            .bind(id).bind(self.owner).bind(character).bind(start).bind(end).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO support_appeal_workflows(sanction_id,owner_id,typed_enforcement,status,message) VALUES($1,$2,$3,$4,$5)")
+            .bind(id).bind(self.owner).bind(typed)
+            .bind(if appeal { "requested" } else { "none" })
+            .bind(appeal.then_some("Please review"))
+            .execute(&mut *tx).await?;
+        let request_id = Uuid::now_v7();
+        let audit_ref = audit::append(
+            &mut tx,
+            Entry {
+                context: AuditContext {
+                    actor: Some(self.actor),
+                    request_id,
+                },
+                action: "fixture.character_penalty",
+                target: &id.to_string(),
+                before: serde_json::Value::Null,
+                after: serde_json::json!({"id": id}),
+            },
+        )
+        .await?;
+        enforcement::record(
+            &mut tx,
+            &Profiles::parse(Some(r#"["MUTE"]"#))?,
+            &Command {
+                operation_id: Uuid::now_v7(),
+                sanction_stream_id: id,
+                intent: Intent::Apply,
+                profile: Profile::Mute,
+                decision_revision: 1,
+                prior_decision_revision: None,
+                policy_revision: 9,
+                account_id: self.owner,
+                character_id: character,
+                effective_at_ms: Some(start),
+                expires_at_ms: Some(end),
+                reason_code: Some(7),
+                decided_at_ms: start,
+                audit_ref,
+                correlation_id: request_id,
+            },
+        )
+        .await?
+        .ok_or("fixture command was not recorded")?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    async fn post(&self, router: Router, id: Uuid, form: &str) -> TestResult<StatusCode> {
+        staff_post(
+            router,
+            self.host,
+            self.cookie,
+            self.csrf,
+            Self::AREA,
+            id,
+            form,
+        )
+        .await
+    }
+
+    async fn assert_lift(&self, id: Uuid, typed: bool, lifted: bool) -> TestResult {
+        let version = if lifted { 2_i64 } else { 1 };
+        let export = sqlx::query_as::<_, (i64, bool)>("SELECT decision_revision,revoked FROM support_sanction_export_revisions WHERE sanction_stream_id=$1 ORDER BY decision_revision DESC LIMIT 1").bind(id).fetch_one(self.pool).await?;
+        assert_eq!(export, (version, lifted));
+        if typed {
+            let decision = sqlx::query_as::<_, (i64, bool)>(
+                "SELECT revision,revoked FROM support_enforcement_decisions WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_one(self.pool)
+            .await?;
+            assert_eq!(decision, export);
+        }
+        let command = sqlx::query_as::<_, (i64, String, i64)>("SELECT decision_revision,intent,(convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint FROM support_enforcement_commands WHERE sanction_stream_id=$1 ORDER BY position DESC LIMIT 1").bind(id).fetch_one(self.pool).await?;
+        assert_eq!(
+            command,
+            (version, if lifted { "REVOKE" } else { "APPLY" }.into(), 9)
+        );
+        Ok(())
+    }
+
+    async fn verify(&self, scenario: &str, lookup: &dyn Fn(&str) -> Option<String>) -> TestResult {
+        let router = |reader: bool, profile: bool| {
+            configured_staff_router_from(self.pool.clone(), &|key| match key {
+                "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED" => Some("true".into()),
+                "PORTAL_GAME_ENFORCEMENT_ENABLED" if reader => Some("true".into()),
+                "PORTAL_GAME_ENFORCEMENT_PROFILES" if profile => Some(r#"["MUTE"]"#.into()),
+                _ => lookup(key),
+            })
+            .map_err(|e| e.to_string())
+        };
+        let enabled = router(true, true)?;
+        if scenario == "dispatch" {
+            for (typed, form) in [
+                (false, Self::ACCEPT),
+                (true, Self::ACCEPT),
+                (false, Self::REVOKE),
+                (true, Self::REVOKE),
+            ] {
+                let has_appeal = form == Self::ACCEPT;
+                let id = self.issue(typed, has_appeal).await?;
+                let notices: i64 = sqlx::query_scalar("SELECT count(*) FROM notifications")
+                    .fetch_one(self.pool)
+                    .await?;
+                for disabled in [router(false, true)?, router(true, false)?] {
+                    assert_eq!(
+                        self.post(disabled, id, form).await?,
+                        StatusCode::SERVICE_UNAVAILABLE
+                    );
+                    self.assert_lift(id, typed, false).await?;
+                    if has_appeal {
+                        let status: String = sqlx::query_scalar(
+                            "SELECT status FROM support_appeal_workflows WHERE sanction_id=$1",
+                        )
+                        .bind(id)
+                        .fetch_one(self.pool)
+                        .await?;
+                        assert_eq!(status, "requested");
+                    }
+                    assert_eq!(
+                        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM notifications")
+                            .fetch_one(self.pool)
+                            .await?,
+                        notices
+                    );
+                }
+                assert_eq!(
+                    self.post(enabled.clone(), id, form).await?,
+                    StatusCode::SEE_OTHER
+                );
+                self.assert_lift(id, typed, true).await?;
+            }
+            return Ok(());
+        }
+        let typed = scenario == "typed_revoke";
+        let id = self.issue(typed, typed).await?;
+        if typed {
+            let generic = format!(
+                "lock_version=1&action=sanction&status=revoked&target={}&category=restriction&public_reason=Retained+penalty&moderator_notes=&effective_at=1794000000&expires_at=1894000000",
+                self.owner
+            );
+            assert_eq!(
+                self.post(enabled.clone(), id, &generic).await?,
+                StatusCode::CONFLICT
+            );
+            self.assert_lift(id, true, false).await?;
+        }
+        let page = enabled
+            .clone()
+            .oneshot(
+                Request::get(format!("/admin/{}/{id}", Self::AREA))
+                    .header("host", self.host)
+                    .header("cookie", self.cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains("name=\"action\" value=\"revoke_character_sanction\""));
+        assert!(!html.contains("name=\"action\" value=\"sanction\""));
+        assert_eq!(
+            self.post(
+                enabled.clone(),
+                id,
+                "lock_version=2&action=revoke_character_sanction"
+            )
+            .await?,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            self.post(enabled.clone(), id, Self::REVOKE).await?,
+            StatusCode::SEE_OTHER
+        );
+        self.assert_lift(id, typed, true).await?;
+        if typed {
+            let accept =
+                "lock_version=2&action=appeal&appeal_status=accepted&appeal_outcome=Accepted";
+            assert_eq!(self.post(enabled, id, accept).await?, StatusCode::SEE_OTHER);
+            let (decision, export, commands): (i64, i64, i64) = sqlx::query_as(
+                "SELECT d.revision,
+                        (SELECT max(decision_revision) FROM support_sanction_export_revisions WHERE sanction_stream_id=d.id),
+                        (SELECT count(*) FROM support_enforcement_commands WHERE sanction_stream_id=d.id)
+                 FROM support_enforcement_decisions d WHERE id=$1",
+            )
+            .bind(id).fetch_one(self.pool).await?;
+            assert_eq!((decision, export, commands), (3, 3, 2));
+        }
+        Ok(())
+    }
+}
+
 async fn staff_post(
     app: Router,
     host: &str,

@@ -63,6 +63,7 @@ reason_code = Public reason code
 game_public_reason = Public reason (up to 120 UTF-8 bytes)
 
 character_sanction = Save character sanction
+revoke_character_sanction = Revoke character sanction
 character-sanction-title = Character enforcement
 character_id = Target character UUID
 platform-decision = Platform decision

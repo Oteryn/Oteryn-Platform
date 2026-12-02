@@ -285,6 +285,9 @@ impl restore::EnforcementReconciliation for EnforcementRestore {
 
 fn restore_error(error: enforcement::Error) -> restore::Error {
     match error {
+        // A3 uses positive signed generations. Refuse an unrepresentable notice
+        // as input and roll it back even when there are no results to reopen.
+        enforcement::Error::Invalid => restore::Error::BadInput,
         enforcement::Error::Conflict => restore::Error::Conflict,
         _ => restore::Error::Unavailable,
     }
@@ -359,14 +362,9 @@ impl Routes {
         let mut enforcement_settings = enforcement::Settings::from_lookup(get);
         enforcement_settings.reader_enabled &= valid;
         enforcement_settings.results_enabled &= valid;
-        // As before the exchange existed, attach the participant only where
-        // enforcement results can be ingested on this listener.
-        let enforcement_participant = enforcement_participant.filter(|_| {
-            enforcement_settings.results_enabled
-                && bindings
-                    .iter()
-                    .any(|binding| binding.group == enforcement::RESULTS_GROUP)
-        });
+        // A3 fences against every committed notice, including those accepted
+        // while the exchange is disabled. Keep its reconciliation participant
+        // in the notice path, with availability tracked separately.
         let enforcement_exchange = enforcement_participant.map(|participant| {
             let available = restore_settings.available()
                 && qualified
@@ -846,6 +844,95 @@ async fn enforcement_results_require_a_qualified_restore_adapter()
             expected
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn restore_notice_rejects_generations_outside_a3_range()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = PgPool::connect(&url).await?;
+    let schema = format!("support_restore_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await?;
+    let search_path = schema.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(search_path)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+    let peer = "restore.oteryn.internal";
+    let max = i64::MAX as u64;
+    for (exchange_enabled, restored, next, expected, count) in [
+        (true, max - 1, max + 1, StatusCode::BAD_REQUEST, 0),
+        (false, max + 1, max + 2, StatusCode::BAD_REQUEST, 0),
+        (false, max - 1, max, StatusCode::OK, 1),
+    ] {
+        let values = [
+            ("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true"),
+            ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn-game"),
+            (RESTORE_IDENTITY, peer),
+            (
+                enforcement::READER_IDENTITY,
+                "enforcement-reader.oteryn.internal",
+            ),
+            (
+                enforcement::RESULTS_IDENTITY,
+                "enforcement-results.oteryn.internal",
+            ),
+            (
+                "PORTAL_GAME_ENFORCEMENT_ENABLED",
+                if exchange_enabled { "true" } else { "false" },
+            ),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+        let app = Routes::configured(pool.clone(), &values, Environment::Testing)
+            .await
+            .mount(Router::new());
+        let event = uuid::Uuid::now_v7();
+        let body = format!(
+            r#"{{"contract_version":1,"operation":"PublishGameRestoreNoticeV1","source_authority":"oteryn-game","restore_event_id":"{event}","restored_generation":"{restored}","new_recovery_generation":"{next}","restore_point":"1","backup_label":"fixture"}}"#
+        );
+        let mut request = Request::post(restore::PATH)
+            .header("content-type", "application/json")
+            .body(Body::from(body))?;
+        request.extensions_mut().insert(
+            oteryn_internal_api::guard::VerifiedClient::from_verified_tls13_http11(Identity::san(
+                peer,
+            )?),
+        );
+        assert_eq!(
+            app.oneshot(request).await?.status(),
+            expected,
+            "exchange enabled: {exchange_enabled}"
+        );
+        for sql in [
+            "SELECT count(*) FROM character_restore_notices",
+            "SELECT count(*) FROM support_enforcement_restore_events",
+        ] {
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool).await?,
+                count
+            );
+        }
+    }
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
     Ok(())
 }
 

@@ -119,6 +119,10 @@ pub fn configured_staff_router_from(
     )
 }
 impl Backend for StaffSupport {
+    fn retained_character_revocation(&self) -> bool {
+        true
+    }
+
     async fn prepare(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -298,7 +302,7 @@ impl Backend for StaffSupport {
             }
             _ => {
                 "SELECT id,lock_version,public_reason AS title,status,message AS public_message,outcome AS public_outcome,
-                    moderator_notes AS private_message,account_id,category,effective_at,expires_at,appeal_status,character_id,profile
+                    moderator_notes AS private_message,account_id,coalesce(profile,category) AS category,effective_at,expires_at,appeal_status,character_id,profile
                  FROM support_staff_sanction_queue WHERE id=$1"
             }
         };
@@ -432,7 +436,7 @@ impl Backend for StaffSupport {
         }
     }
 }
-fn enforcement_error(error: crate::sanctions::Error) -> StaffError {
+pub(crate) fn enforcement_error(error: crate::sanctions::Error) -> StaffError {
     use crate::sanctions::Error;
     match error {
         Error::Disabled | Error::NotFound => StaffError::NotFound,
