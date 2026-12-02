@@ -2615,7 +2615,18 @@ async fn postgres_weekly_worker_quarantines_legacy_attempts_on_upgrade() -> Test
         .bind(job.id)
         .execute(&db.pool)
         .await?;
+    let unclaimed = db.enqueue(weekly::DELIVERY_JOB, "unclaimed", 5).await?;
+    query("UPDATE outbox SET run_after=now()+interval '1 day' WHERE id=$1")
+        .bind(unclaimed)
+        .execute(&db.pool)
+        .await?;
     oteryn_db::migrate(&db.pool).await?;
+    let untouched: (String, i32, i32) =
+        sqlx::query_as("SELECT state,attempts,max_attempts FROM outbox WHERE id=$1")
+            .bind(unclaimed)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(untouched, ("pending".into(), 0, 5));
 
     assert_eq!(registry.batch(&db.pool).await?, 1);
     assert!(sender.emails.lock().map_err(|e| e.to_string())?.is_empty());
