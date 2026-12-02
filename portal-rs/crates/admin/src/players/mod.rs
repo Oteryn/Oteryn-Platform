@@ -43,7 +43,7 @@ pub struct Flags {
     pub characters: bool,
     /// The existing default-off Game revocation export flag.
     pub game_revocation_export: bool,
-    /// The coin-native purchase flag; coin purchase holds exist only with it.
+    /// Enable staff tools for retained coin purchase holds and debt.
     pub coin_holds: bool,
 }
 /// No credentials, email, network address, device fingerprint or session token.

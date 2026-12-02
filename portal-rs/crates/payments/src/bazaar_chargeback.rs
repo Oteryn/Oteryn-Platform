@@ -189,8 +189,26 @@ impl CoinPurchases {
         self
     }
 
-    pub(crate) fn refunds_enabled(&self) -> bool {
-        self.refunds.is_some()
+    pub(crate) fn refund_binding(&self) -> Option<(&str, &str)> {
+        self.refunds
+            .as_ref()
+            .map(crate::refund_policy::Dispatch::binding)
+    }
+
+    pub(crate) async fn can_serve_refund(&self, order: Uuid) -> Result<bool, CoinError> {
+        let Some((provider, environment)) = self.refund_binding() else {
+            return Ok(false);
+        };
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM coin_purchase_orders o JOIN payment_intents p
+             ON p.id=o.payment_intent_id AND p.account_id=o.payer_account_id
+             WHERE o.id=$1 AND p.provider=$2 AND o.environment=$3 AND p.state='succeeded')",
+        )
+        .bind(order)
+        .bind(provider)
+        .bind(environment)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     pub async fn refund_order(
@@ -350,12 +368,19 @@ impl CoinPurchases {
             Ok(voluntary) => voluntary,
             Err(Error::Unavailable)
                 if qualified
-                    && matches!(phase, CapturePhase::Refund)
-                    && (minor == order.minor_units || payout.is_some()) =>
+                    && (matches!(phase, CapturePhase::Lost(..))
+                        || (matches!(phase, CapturePhase::Refund)
+                            && (minor == order.minor_units || payout.is_some()))) =>
             {
                 let needs_dispute_proof = minor < order.minor_units
-                    && (1..order.minor_units).contains(&totals.disputed)
-                    && !totals.dispute_debit_proven;
+                    && !totals.dispute_debit_proven
+                    && match phase {
+                        CapturePhase::Refund => (1..order.minor_units).contains(&totals.disputed),
+                        CapturePhase::Lost(_, proved) => {
+                            !proved && (1..order.minor_units).contains(&totals.refunded)
+                        }
+                        _ => false,
+                    };
                 if needs_dispute_proof
                     || awaiting_game(tx, &order, &event.event_id).await?
                     || !crate::refund_policy::resolve_reversal_refund_in(
@@ -364,6 +389,7 @@ impl CoinPurchases {
                         event.intent_id,
                         &event.event_id,
                         payout,
+                        minor == order.minor_units,
                     )
                     .await?
                 {
@@ -518,7 +544,9 @@ impl CoinPurchases {
         .execute(&mut **tx)
         .await?;
 
-        if !before_credit && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..)) {
+        if (!before_credit || covered == order.minor_units)
+            && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..))
+        {
             let target = if disputed > 0 || order.intent_state == "chargeback" {
                 OrderState::Chargeback
             } else {

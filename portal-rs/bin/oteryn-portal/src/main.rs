@@ -320,7 +320,6 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_admin::console::access::configured_router(
                 db.clone(),
             )?);
-            let app = app.merge(oteryn_payments::account::configured_router(db.clone()));
             let app = app.merge(coin_purchases::configured_router(db.clone()));
             let app = app.merge(oteryn_atlas::web::configured_router(db.clone()));
             let app = app.merge(login_http::configured_router(db.clone()));

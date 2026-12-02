@@ -2717,3 +2717,82 @@ async fn backlog_pg_mfa_approval_rolls_back_when_evidence_expires_during_audit()
         .unwrap();
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_staff_releases_retained_stripe_hold_with_checkout_disabled() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    for id in [db.target, db.support, db.approver] {
+        sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic-hash','active','en',now())")
+            .bind(id).bind(format!("{id}@example.invalid")).execute(&db.pool).await.unwrap();
+    }
+    let order = coin_hold_fixture(&db).await;
+    sqlx::query("UPDATE coin_purchase_orders SET environment='stripe:production' WHERE id=$1")
+        .bind(order)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE coin_purchase_reversals SET provider='stripe' WHERE order_id=$1")
+        .bind(order)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let hold = hold_identity(&db).await;
+    let app = http::configured_router_from(db.pool.clone(), &|key| match key {
+        "OTERYN_ADMIN_PLAYERS" | "OTERYN_ADMIN_PANEL" => Some("true".into()),
+        "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+        "OTERYN_ENV" => Some("production".into()),
+        "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
+        _ => None,
+    })
+    .unwrap();
+    let approver = staff_security_cookie(&db.pool, db.approver, 'c').await;
+    let support = staff_security_cookie(&db.pool, db.support, 'b').await;
+    let path = format!("/admin/players/{}", db.target);
+    let page = app
+        .clone()
+        .oneshot(
+            Request::get(&path)
+                .header("host", "staff.test")
+                .header("cookie", &approver)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let html =
+        String::from_utf8(to_bytes(page.into_body(), 100000).await.unwrap().to_vec()).unwrap();
+    let action = format!("action=release-coin-hold&hold={hold}&reason=Reviewed");
+    for (cookie, csrf, expected) in [
+        (&support, "a".repeat(64), StatusCode::FORBIDDEN),
+        (&approver, "wrong".into(), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            staff_security_post(&app, &path, "staff.test", cookie, &csrf, &action).await,
+            expected
+        );
+    }
+    assert!(html.contains("value=\"release-coin-hold\""));
+    assert!(html.contains(&hold.to_string()));
+    assert_eq!(
+        staff_security_post(
+            &app,
+            &path,
+            "staff.test",
+            &approver,
+            &"a".repeat(64),
+            &action
+        )
+        .await,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(coin_hold_state(&db).await, (0, 1, 1));
+    let debt: i64 = sqlx::query_scalar("SELECT owed FROM coin_outstanding_debts WHERE order_id=$1")
+        .bind(order)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(debt, 500);
+    db.close().await;
+}
