@@ -1047,8 +1047,7 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
                         AND operation_id=$2 AND reason='character_authority.restore_retired_create_unavailable')",
     ).bind(event).bind(retired).fetch_one(&pool).await.unwrap();
     assert!(queued);
-    // Simulate an already-open restore from before the upgrade. Game may still
-    // have the old result and can replace its receipt without a new intent.
+    // Reproduce an already-committed reopen from before the exchange check.
     let mut tx = pool.begin().await.unwrap();
     sqlx::query(
         "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count)
@@ -1073,6 +1072,28 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
         response(app.clone(), PATH, NOTICE, Some(1)).await.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    assert_eq!(commands.status(retired).await.unwrap().receipt_json, None);
+    // The reopen superseded the first receipt. The refused notice replay must
+    // preserve those exact bytes and leave the reopen awaiting replacement.
+    let (retained, acknowledged, replaced): (String, bool, bool) = sqlx::query_as(
+        "SELECT prior.receipt_json, n.acknowledged_at IS NOT NULL,
+                r.new_receipt_id IS NOT NULL
+         FROM character_restore_reopens r
+         JOIN character_restore_notices n USING (restore_event_id)
+         JOIN character_restore_receipts prior ON prior.id=r.superseded_receipt_id
+         WHERE r.restore_event_id=$1 AND r.operation_id=$2
+           AND prior.superseded_at IS NOT NULL",
+    )
+    .bind(event)
+    .bind(retired)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retained, first);
+    assert!(!acknowledged);
+    assert!(!replaced);
+
+    // Game can still replace the receipt without a new intent.
     let replacement = receipt(4);
     assert_eq!(
         response(app.clone(), RECEIPT_PATH, &replacement, Some(2))
