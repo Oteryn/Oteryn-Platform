@@ -643,6 +643,30 @@ impl Service {
                 .map_err(super::staff_error)?
                 .is_some()
         {
+            if matches!(command, Command::Sanction { create: false, .. }) {
+                // A published decision without a terminal Game result still
+                // has unresolved typed state. Local and confirmed decisions
+                // reject the unsupported account-sanction command outright.
+                let resolved: bool = sqlx::query_scalar(
+                    "SELECT d.local_only OR EXISTS (
+                         SELECT FROM support_enforcement_commands c
+                         JOIN support_enforcement_current_results r ON r.operation_id=c.operation_id
+                            AND convert_from(r.result,'UTF8')::jsonb->>'command_digest'=c.command_digest
+                         WHERE c.sanction_stream_id=d.id AND c.decision_revision=d.command_revision
+                           AND c.account_id=d.account_id AND c.character_id=d.character_id
+                           AND c.profile=d.profile AND r.terminal
+                     ) FROM support_enforcement_decisions d WHERE d.id=$1",
+                )
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+                return Err(if resolved {
+                    StaffError::Invalid
+                } else {
+                    StaffError::Conflict
+                });
+            }
             if !matches!(command, Command::CharacterSanction { create: false, .. }) {
                 return Err(StaffError::Conflict);
             }
