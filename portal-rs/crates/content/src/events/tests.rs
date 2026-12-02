@@ -1121,7 +1121,9 @@ async fn postgres_event_create_replays_same_form() {
     let db = Database::open()
         .await
         .expect("PORTAL_TEST_DATABASE_URL required");
-    let (_, _, identity) = db.author().await;
+    let (actor, _, identity) = db.author().await;
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'events-editor@example.invalid','fixture','active','en',now())")
+        .bind(actor).execute(&db.pool).await.unwrap();
     let app = staff(db.pool.clone(), identity);
     let form = request(app.clone(), "/admin/events/create").await;
     assert_eq!(form.status(), StatusCode::OK);
@@ -1172,13 +1174,20 @@ async fn postgres_event_create_replays_same_form() {
         .unwrap();
     assert_eq!(replay.status(), StatusCode::SEE_OTHER);
     assert_eq!(created.headers()["location"], replay.headers()["location"]);
-    for (key, title) in [(key, "Changed"), (&Uuid::now_v7().to_string(), "Event")] {
+    for (key, title, status) in [
+        (key, "Changed", StatusCode::CONFLICT),
+        (
+            &Uuid::now_v7().to_string(),
+            "Event",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
         let rejected = app
             .clone()
             .oneshot(mutation(csrf, key, title))
             .await
             .unwrap();
-        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        assert_eq!(rejected.status(), status);
     }
     let audit_count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='events.event_created'")

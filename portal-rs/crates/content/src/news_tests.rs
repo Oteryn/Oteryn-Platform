@@ -644,9 +644,13 @@ async fn postgres_news_lifecycle() {
         .unwrap();
     assert_eq!(replay.status(), StatusCode::FOUND);
     assert_eq!(created.headers()["location"], replay.headers()["location"]);
-    for (key, title) in [
-        (request_key, "Modified"),
-        (&Uuid::now_v7().to_string(), "Browser"),
+    for (key, title, status) in [
+        (request_key, "Modified", StatusCode::CONFLICT),
+        (
+            &Uuid::now_v7().to_string(),
+            "Browser",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
     ] {
         assert_eq!(
             guarded()
@@ -654,7 +658,7 @@ async fn postgres_news_lifecycle() {
                 .await
                 .unwrap()
                 .status(),
-            StatusCode::CONFLICT
+            status
         );
     }
     let browser_id: Uuid = sqlx::query_scalar("SELECT id FROM news WHERE slug='browser-news'")

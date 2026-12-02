@@ -1056,8 +1056,11 @@ mod tests {
                     .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
                     .env("OTERYN_MFA_KEY", "07".repeat(32))
                     .env("OTERYN_SMTP_HOST", "localhost")
+                    .env("OTERYN_SMTP_TLS_MODE", "starttls")
+                    .env("OTERYN_SMTP_PORT", "587")
                     .env("OTERYN_SMTP_USERNAME", "fixture")
                     .env("OTERYN_SMTP_PASSWORD", "fixture")
+                    .env("OTERYN_SMTP_FROM", "portal@example.test")
                     .env("OTERYN_MAIL_FROM", "portal@example.test")
                     .output()?;
                 let stdout = String::from_utf8_lossy(&output.stdout);
