@@ -805,6 +805,17 @@ impl GrantSigner for FeedAgingSigner {
     fn resign(&self, input: &str, expires: u64, now: u64) -> Result<String, Error> {
         self.inner.resign(input, expires, now)
     }
+
+    fn resign_async<'a>(&'a self, input: &'a str, expires: u64, now: u64) -> Future<'a, String> {
+        Box::pin(async move {
+            let token = self.inner.resign_async(input, expires, now).await?;
+            sqlx::query("UPDATE audit_expiry_clock SET instant=instant+interval '2 seconds'")
+                .execute(&self.pool)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            Ok(token)
+        })
+    }
 }
 
 #[tokio::test]
@@ -897,7 +908,20 @@ async fn wave2_01_unrelated_account_lock_does_not_block_recovery() -> TestResult
     Ok(())
 }
 
-async fn http_app(f: &Fixture) -> Result<axum::Router, Box<dyn std::error::Error>> {
+fn http_app(
+    f: &Fixture,
+    recovery: Option<RecoveryIssuer>,
+    require_device_binding: bool,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    let handles = if recovery.is_some() {
+        Handles::On {
+            lifetime_seconds: 3600,
+            require_device_binding,
+            devices_enabled: true,
+        }
+    } else {
+        Handles::Off
+    };
     use sha2::{Digest, Sha256};
     let path = f.directory.join("service-digest");
     std::fs::write(
@@ -912,8 +936,9 @@ async fn http_app(f: &Fixture) -> Result<axum::Router, Box<dyn std::error::Error
             tokens: Some(ServiceTokens::from_files(&path, None)?),
             protocol3: Some(Protocol3 {
                 runtime: f.authority.issuance.runtime.clone(),
-                handles: Handles::Off,
+                handles,
             }),
+            recovery,
             ..AdmissionConfig::default()
         },
         Arc::new(Accounts),
@@ -926,7 +951,7 @@ async fn wave2_02_revoke_deadline_covers_row_lock() -> TestResult {
     let started = std::time::Instant::now();
     let f = Fixture::new().await?;
     let (request, _) = recovery_fixture(&f).await?;
-    let app = http_app(&f).await?;
+    let app = http_app(&f, None, false)?;
     let mut blocker = f.db.pool.begin().await?;
     sqlx::query("SELECT handle_hash FROM native_recovery_handles WHERE handle_hash=$1 FOR UPDATE")
         .bind(&request.handle_hash[..])
@@ -966,7 +991,7 @@ async fn wave2_02_incomplete_bodies_have_absolute_deadline() -> TestResult {
     let f = Fixture::new().await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let app = http_app(&f).await?;
+    let app = http_app(&f, None, false)?;
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     for path in [
         "native-admissions",
@@ -1717,4 +1742,88 @@ async fn admission_refuses_stale_watermark_after_preparation() -> TestResult {
     .await;
     assert_eq!(result.err().map(|r| r.error), Some(Error::RouteUnavailable));
     f.close().await
+}
+
+#[tokio::test]
+async fn recovery_http_refuses_handle_or_device_expiring_during_signing_and_replay() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    for bound_device in [false, true] {
+        let f = Fixture::new().await?;
+        let at = fresh_clock(&f).await?;
+        let (request, mut issuer) = recovery_fixture(&f).await?;
+        let mut body: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../docs/contracts/fixtures/native-gateway-protocol3-v1/recover-request.json"
+        ))?;
+        body["character_id"] = request.character_id.to_string().into();
+        body["attempt_ref"] = request.attempt_ref.to_string().into();
+        if bound_device {
+            use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+            use ed25519_dalek::{Signer, SigningKey};
+            use sha2::{Digest, Sha256};
+            let key = SigningKey::from_bytes(&[7; 32]);
+            let public_key = key.verifying_key().to_bytes();
+            let thumbprint = URL_SAFE_NO_PAD.encode(Sha256::digest(public_key));
+            let family: Uuid = sqlx::query_scalar("INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,native_generation,absolute_expires_at,idle_expires_at,device_public_key,device_key_thumbprint) VALUES(uuidv7(),$1,uuidv7(),'recovery-expiry',1,1,$2::bigint+100,$2::bigint+1,$3,$4) RETURNING id")
+                .bind(f.account).bind(at).bind(&public_key[..]).bind(&thumbprint).fetch_one(&f.db.pool).await?;
+            sqlx::query("UPDATE native_recovery_handles SET device_family_id=$1, device_key_thumbprint=$2 WHERE handle_hash=$3")
+                .bind(family).bind(&thumbprint).bind(&request.handle_hash[..]).execute(&f.db.pool).await?;
+            let handle_hash: String = request
+                .handle_hash
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let proof_input = serde_json::json!({
+                "attempt_ref": request.attempt_ref,
+                "character_id": request.character_id,
+                "device_key_thumbprint": thumbprint,
+                "purpose": "oteryn-native-recovery-pop-v1",
+                "recovery_handle_sha256": handle_hash,
+            });
+            let signature = key.sign(&serde_json::to_vec(&proof_input)?);
+            body["device_proof"] = serde_json::json!({
+                "kid": thumbprint,
+                "sig": URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+            });
+        } else {
+            sqlx::query(
+                "UPDATE native_recovery_handles SET expires_at=$1::bigint+1 WHERE handle_hash=$2",
+            )
+            .bind(at)
+            .bind(&request.handle_hash[..])
+            .execute(&f.db.pool)
+            .await?;
+        }
+        let body = serde_json::to_vec(&body)?;
+        let fast = http_app(&f, Some(issuer.clone()), bound_device)?;
+        issuer.signer = Some(Arc::new(FeedAgingSigner {
+            inner: issuer.signer.take().ok_or("signer")?,
+            pool: f.db.pool.clone(),
+        }));
+        let slow = http_app(&f, Some(issuer), bound_device)?;
+        let recover = |app: axum::Router| {
+            Ok::<_, axum::http::Error>(
+                app.oneshot(
+                    Request::post("/internal/v1/game-auth/native-recoveries")
+                        .header("authorization", "Bearer wave2-test-service")
+                        .body(Body::from(body.clone()))?,
+                ),
+            )
+        };
+        let refused = recover(slow.clone())?.await?;
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        let committed: i64 = sqlx::query_scalar("SELECT count(*) FROM native_recoveries")
+            .fetch_one(&f.db.pool)
+            .await?;
+        assert_eq!(committed, 0);
+
+        set_clock(&f.db.pool, at).await?;
+        assert_eq!(recover(fast.clone())?.await?.status(), StatusCode::OK);
+        assert_eq!(recover(fast)?.await?.status(), StatusCode::OK);
+        assert_eq!(recover(slow)?.await?.status(), StatusCode::UNAUTHORIZED);
+        f.close().await?;
+    }
+    Ok(())
 }

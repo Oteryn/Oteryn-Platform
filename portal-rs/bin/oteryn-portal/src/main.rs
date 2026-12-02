@@ -664,7 +664,7 @@ type ListenerCompletion = (
 
 fn register_private_listeners(
     handles: [(&'static str, Option<tokio::task::JoinHandle<()>>); 2],
-    admission: tokio::task::JoinHandle<std::io::Result<()>>,
+    admission: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 ) -> tokio::task::JoinSet<ListenerCompletion> {
     let mut listeners = tokio::task::JoinSet::new();
     for (name, handle) in handles {
@@ -672,7 +672,9 @@ fn register_private_listeners(
             listeners.spawn(async move { (name, handle.await.map(|()| Ok(()))) });
         }
     }
-    listeners.spawn(async move { ("admission", admission.await) });
+    if let Some(admission) = admission {
+        listeners.spawn(async move { ("admission", admission.await) });
+    }
     listeners
 }
 
@@ -800,7 +802,7 @@ mod tests {
             });
             let listeners = register_private_listeners(
                 [("internal-mtls", None), ("native-tls", None)],
-                admission,
+                Some(admission),
             );
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(1),
