@@ -459,6 +459,7 @@ pub(super) struct PreparedResponse {
     expires: i64,
     at: i64,
     recovery_expires: Option<i64>,
+    recovery_authority_expires: Option<i64>,
     measured: std::time::Instant,
 }
 impl PreparedResponse {
@@ -473,19 +474,29 @@ impl PreparedResponse {
             expires,
             at,
             recovery_expires,
+            recovery_authority_expires: None,
             measured: std::time::Instant::now(),
         };
         prepared.finish()?;
         Ok(prepared)
     }
+    pub(super) fn with_recovery_authority(mut self, expires_at: i64) -> Result<Self, Error> {
+        self.recovery_authority_expires = Some(expires_at);
+        self.finish()?;
+        Ok(self)
+    }
+
     pub(super) fn finish(&self) -> Result<Vec<u8>, Error> {
         let elapsed =
             i64::try_from(self.measured.elapsed().as_millis()).map_err(|_| Error::Unavailable)?;
-        wire::refresh_validity(
-            &self.response,
-            self.expires,
-            self.at.saturating_add(elapsed),
-            self.recovery_expires,
-        )
+        let now = self.at.saturating_add(elapsed);
+        if self
+            .recovery_authority_expires
+            .is_some_and(|expires| now.div_euclid(1000) >= expires)
+        {
+            // The recovery caller maps this rejection to HandleRejected.
+            return Err(Error::TicketRejected);
+        }
+        wire::refresh_validity(&self.response, self.expires, now, self.recovery_expires)
     }
 }

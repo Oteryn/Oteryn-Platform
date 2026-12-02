@@ -1175,6 +1175,17 @@ async fn postgres_challenge_page_validates_binding_identity_and_csrf() -> TestRe
     }
     let (status, _) = get_page(&mine, &query).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, pending) = challenged(&db, &config, account, &email).await?;
+    let query = attempt_query(&pending.to_string(), RETURN, STATE);
+    assert_eq!(get_page(&mine, &query).await?.0, StatusCode::OK);
+    sqlx::query(
+        "UPDATE accounts SET native_security_generation=native_security_generation+1 WHERE id=$1",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let renewed = browser_app(&db, Some(account), config).await?;
+    assert_eq!(get_page(&renewed, &query).await?.0, StatusCode::BAD_REQUEST);
     db.close().await
 }
 
