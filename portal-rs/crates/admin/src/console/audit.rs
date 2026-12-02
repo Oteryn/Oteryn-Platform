@@ -144,7 +144,9 @@ async fn platform_rows(
         .push(TARGET)
         .push(" AS target, created_at, before, after FROM audit_log WHERE TRUE");
     if !binding_alerts {
-        query.push(" AND action IS DISTINCT FROM 'ops.playerdata_binding_conflict'");
+        query
+            .push(" AND action IS DISTINCT FROM ")
+            .push_bind(crate::audit::PLAYERDATA_BINDING_CONFLICT);
     }
     if let Some(request) = filter.request_id {
         query.push(" AND request_id = ").push_bind(request);

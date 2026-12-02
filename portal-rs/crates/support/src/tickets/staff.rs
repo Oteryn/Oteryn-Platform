@@ -709,20 +709,10 @@ pub(crate) async fn notify(
     ) {
         return Err(StaffError::Denied);
     }
-    let locale = match locale.as_str() {
-        "pl" => oteryn_notify::Locale::Pl,
-        "en" => oteryn_notify::Locale::En,
-        _ => return Err(StaffError::Denied),
-    };
+    let locale = notification_locale(&locale)?;
     let template = EmailTemplate::Support { body: body(locale) };
     if !verified || status == "closed" {
-        let portal:bool=sqlx::query_scalar("SELECT coalesce((SELECT portal_enabled FROM account_notification_prefs WHERE account_id=$1 AND category='support'),true)").bind(recipient).fetch_one(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
-        if portal {
-            let rendered = template
-                .render(locale)
-                .map_err(|_| StaffError::Unavailable)?;
-            sqlx::query("INSERT INTO notifications(account_id,category,subject,body) VALUES($1,'support',$2,$3)").bind(recipient).bind(rendered.subject).bind(rendered.text).execute(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
-        }
+        notify_portal(tx, recipient, locale, &template).await?;
     } else {
         let snapshot = Notifications {
             pool: notifications.pool.clone(),
@@ -736,6 +726,31 @@ pub(crate) async fn notify(
             .enqueue(tx, recipient, &template)
             .await
             .map_err(|_| StaffError::Unavailable)?;
+    }
+    Ok(())
+}
+pub(super) fn notification_locale(
+    locale: &str,
+) -> std::result::Result<oteryn_notify::Locale, StaffError> {
+    match locale {
+        "pl" => Ok(oteryn_notify::Locale::Pl),
+        "en" => Ok(oteryn_notify::Locale::En),
+        _ => Err(StaffError::Denied),
+    }
+}
+
+pub(super) async fn notify_portal(
+    tx: &mut Transaction<'_, Postgres>,
+    recipient: Uuid,
+    locale: oteryn_notify::Locale,
+    template: &EmailTemplate,
+) -> std::result::Result<(), StaffError> {
+    let portal:bool=sqlx::query_scalar("SELECT coalesce((SELECT portal_enabled FROM account_notification_prefs WHERE account_id=$1 AND category='support'),true)").bind(recipient).fetch_one(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
+    if portal {
+        let rendered = template
+            .render(locale)
+            .map_err(|_| StaffError::Unavailable)?;
+        sqlx::query("INSERT INTO notifications(account_id,category,subject,body) VALUES($1,'support',$2,$3)").bind(recipient).bind(rendered.subject).bind(rendered.text).execute(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
     }
     Ok(())
 }

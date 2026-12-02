@@ -411,6 +411,115 @@ async fn assert_game_issuance_dispatch(
 }
 
 #[tokio::test]
+async fn postgres_enforcement_authorization_obeys_browser_deadline() {
+    use axum::{
+        Extension, Router,
+        body::Body,
+        http::{Request, StatusCode},
+        middleware,
+        routing::post,
+    };
+    use oteryn_web::session::{SessionLayer, middleware as session_middleware};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tower::ServiceExt;
+
+    #[derive(Clone)]
+    struct BlockedAccountState(Arc<AtomicBool>);
+    impl AccountStateReader for BlockedAccountState {
+        async fn state(&self, _: Uuid) -> Result<AccountState, AccountStateUnavailable> {
+            self.0.store(true, Ordering::Relaxed);
+            std::future::pending().await
+        }
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (pool, root, schema) = crate::audit::control_tests::database()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('enforcement@example.test','fixture','active',now(),'en') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(&pool, account)
+        .await
+        .unwrap();
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let started = Arc::new(AtomicBool::new(false));
+    let auth = Authorizer::new(pool.clone(), BlockedAccountState(started.clone()));
+    let sessions = SessionLayer::new(pool.clone()).with_bounded_refresh();
+    let context = CheckContext {
+        account,
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: Some(proof),
+    };
+    let request_key = Uuid::now_v7();
+    let path = format!("/admin/moderation/enforcement/{request_key}");
+    let handler_pool = pool.clone();
+    let app = web::with_browser_deadline(
+        Router::new()
+            .route(
+                "/admin/moderation/enforcement/{id}",
+                post(
+                    async move |Extension(deadline): Extension<SessionMutationDeadline>| {
+                        let command = Command::IssueGameSanction(GameSanction {
+                            profile: GameSanctionProfile::Mute,
+                            target: Uuid::now_v7(),
+                            character: Uuid::now_v7(),
+                            reason_code: NonZeroU16::MIN,
+                            public_reason: "Chat moderation".into(),
+                            moderator_notes: String::new(),
+                            effective_at: 2_000_000_000,
+                            expires_at: 2_000_000_300,
+                        });
+                        assert_eq!(
+                            execute_with_deadline(
+                                &handler_pool,
+                                &auth,
+                                &PendingSupport,
+                                context,
+                                (request_key, 1),
+                                &command,
+                                (Some(&deadline), None),
+                            )
+                            .await,
+                            Err(Error::Unavailable)
+                        );
+                        StatusCode::SERVICE_UNAVAILABLE
+                    },
+                ),
+            )
+            .layer(middleware::from_fn_with_state(sessions, session_middleware)),
+    );
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.oneshot(
+            Request::post(path)
+                .header("cookie", cookie)
+                .header("x-csrf-token", csrf)
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("enforcement authorization must finish at the browser deadline")
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(started.load(Ordering::Relaxed));
+    crate::audit::control_tests::close(pool, root, schema).await;
+}
+
+#[tokio::test]
 async fn postgres_support_atomic_audit_and_refusal() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {

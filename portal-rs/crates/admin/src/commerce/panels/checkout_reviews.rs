@@ -101,7 +101,7 @@ pub(super) async fn record(
     order: Uuid,
     payer: Uuid,
     actor: Uuid,
-    request_id: Uuid,
+    (request_id, replay): (Uuid, bool),
     version: String,
     hash: String,
 ) -> Result<Option<AuditChange>, Error> {
@@ -119,6 +119,11 @@ pub(super) async fn record(
         .await?
         .pop()
         .ok_or(Error::Conflict)?;
+    // A bound checkout has moved to the payment review surface. Once
+    // eligibility is confirmed, a replay can acknowledge its earlier review.
+    if replay {
+        return Ok(None);
+    }
     if observed.review_version != version {
         return Err(Error::Conflict);
     }
@@ -135,29 +140,13 @@ pub(super) async fn record(
     .bind(request_id)
     .bind(actor)
     .bind(order)
-    .bind(&hash)
-    .bind(&result)
+    .bind(hash)
+    .bind(result)
     .execute(&mut *conn)
     .await?
     .rows_affected();
     if inserted == 0 {
-        let replay: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM commerce_operations
-             WHERE id=$1 AND actor_id=$2 AND target_id=$3 AND reason_sha256=$4
-               AND command->>'kind'='reconcile' AND result=$5)",
-        )
-        .bind(request_id)
-        .bind(actor)
-        .bind(order)
-        .bind(hash)
-        .bind(result)
-        .fetch_one(&mut *conn)
-        .await?;
-        return if replay {
-            Ok(None)
-        } else {
-            Err(Error::Conflict)
-        };
+        return Err(Error::Conflict);
     }
     Ok(Some(
         CommerceAudit::CheckoutReview {

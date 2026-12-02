@@ -347,15 +347,7 @@ pub(super) async fn is_protected_role(
     connection: &mut sqlx::PgConnection,
     role: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM roles r WHERE r.id=$1 AND
-         (r.key IN ('owner','platform_admin') OR EXISTS(
-            SELECT 1 FROM role_permissions rp WHERE rp.role_id=r.id AND rp.permission='admin.roles.manage'
-         )))",
-    )
-    .bind(role)
-    .fetch_one(connection)
-    .await
+    requires_grant_approval(connection, &[role]).await
 }
 
 impl<A: AccountStateReader> Authorizer<A> {

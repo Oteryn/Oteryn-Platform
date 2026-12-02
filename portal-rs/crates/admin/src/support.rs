@@ -694,16 +694,21 @@ async fn execute_with_deadline<A: AccountStateReader, B: Backend>(
         return Err(Error::Denied);
     }
     let permissions = command.permissions();
-    for &permission in permissions {
-        auth.check(context, permission)
-            .await
-            .map_err(authorization_error)?;
-    }
-    if matches!(command, Command::Moderate { .. }) {
-        auth.check_any(context, Area::Reports.permissions())
-            .await
-            .map_err(authorization_error)?;
-    }
+    crate::web::read_request(deadline, async {
+        for &permission in permissions {
+            auth.check(context, permission)
+                .await
+                .map_err(authorization_error)?;
+        }
+        if matches!(command, Command::Moderate { .. }) {
+            auth.check_any(context, Area::Reports.permissions())
+                .await
+                .map_err(authorization_error)?;
+        }
+        Ok::<(), Error>(())
+    })
+    .await
+    .map_err(|_| Error::Unavailable)??;
     let issuance = if let Command::IssueGameSanction(sanction) = command {
         let issuer = backend
             .game_sanction_issuer()

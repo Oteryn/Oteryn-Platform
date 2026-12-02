@@ -434,15 +434,14 @@ impl Tickets {
             .map_err(|_| Error::Denied)?;
         }
         if notify {
-            let owner_locale =
-                oteryn_identity::accounts::Accounts::find_by_id_in(tx, ticket.account_id)
-                    .await?
-                    .ok_or(Error::Denied)?
-                    .locale;
+            let owner = oteryn_identity::accounts::Accounts::find_by_id_in(tx, ticket.account_id)
+                .await?
+                .ok_or(Error::Denied)?;
+            let owner_locale = &owner.locale;
             let body = format!(
                 "{} /{}/support/tickets/{}",
                 text::text(
-                    &owner_locale,
+                    owner_locale,
                     if reply {
                         "notification-reply"
                     } else {
@@ -453,10 +452,19 @@ impl Tickets {
                 id
             );
             if matches!(source, MutationSource::Direct(_)) {
-                self.notifications
-                    .enqueue(tx, ticket.account_id, &EmailTemplate::Support { body })
-                    .await
-                    .map_err(|_| Error::Notification)?;
+                let template = EmailTemplate::Support { body };
+                if owner.status == "active" && owner.email_verified_at.is_some() {
+                    self.notifications
+                        .enqueue(tx, owner.id, &template)
+                        .await
+                        .map_err(|_| Error::Notification)?;
+                } else {
+                    let locale = staff::notification_locale(owner_locale)
+                        .map_err(|_| Error::Notification)?;
+                    staff::notify_portal(tx, owner.id, locale, &template)
+                        .await
+                        .map_err(|_| Error::Notification)?;
+                }
             } else {
                 // Queue mutations use the locked account snapshot, so a caller
                 // holding the sole pool connection never re-enters the pool.

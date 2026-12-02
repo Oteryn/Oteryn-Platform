@@ -9,7 +9,11 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-struct Auditor(bool);
+enum Auditor {
+    Full,
+    Platform,
+    Denied,
+}
 
 impl rbac::MutationCheck for Auditor {
     fn check<'a>(
@@ -19,7 +23,10 @@ impl rbac::MutationCheck for Auditor {
         permission: Permission,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), rbac::Error>> + Send + 'a>> {
         Box::pin(async move {
-            if self.0 || permission == Permission::Access {
+            if matches!(self, Self::Full)
+                || permission == Permission::Access
+                || (matches!(self, Self::Platform) && permission == Permission::ViewAudit)
+            {
                 Ok(())
             } else {
                 Err(rbac::Error::Denied)
@@ -90,16 +97,16 @@ async fn daily_evidence_lifecycle() {
         .unwrap();
     assert_eq!(assigned, day);
     assert!(matches!(
-        store::export(&pool, &Auditor(false), actor, &day).await,
+        store::export(&pool, &Auditor::Denied, actor, &day).await,
         Err(Error::Authorization(rbac::Error::Denied))
     ));
     for invalid_day in [&today, &expired] {
         assert!(matches!(
-            store::export(&pool, &Auditor(true), actor, invalid_day).await,
+            store::export(&pool, &Auditor::Full, actor, invalid_day).await,
             Err(Error::OutsideWindow)
         ));
     }
-    let first = store::export(&pool, &Auditor(true), actor, &day)
+    let first = store::export(&pool, &Auditor::Full, actor, &day)
         .await
         .unwrap();
     let evidence: Value = serde_json::from_slice(&first).unwrap();
@@ -118,7 +125,7 @@ async fn daily_evidence_lifecycle() {
         .await
         .unwrap();
     assert_eq!(assigned, today);
-    let second = store::export(&pool, &Auditor(true), actor, &day)
+    let second = store::export(&pool, &Auditor::Full, actor, &day)
         .await
         .unwrap();
     assert_eq!(first, second);
@@ -131,9 +138,68 @@ async fn daily_evidence_lifecycle() {
         .await
         .unwrap();
     assert!(matches!(
-        store::export(&pool, &Auditor(true), actor, &second_day).await,
+        store::export(&pool, &Auditor::Full, actor, &second_day).await,
         Err(Error::Integrity)
     ));
+    close(pool, root, schema).await;
+}
+
+#[tokio::test]
+async fn daily_evidence_filters_binding_alerts_without_changing_the_seal() {
+    let Some(_guard) = oteryn_db::test_support::global_lock_guard().await.unwrap() else {
+        return;
+    };
+    let Some((pool, root, schema)) = database().await else {
+        return;
+    };
+    let (_, day) = store::window(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO audit_log (action, target, before, after, request_id, created_at)
+         SELECT action, target, '{}', '{}', uuidv7(), $1::text::date::timestamp AT TIME ZONE 'UTC'
+         FROM (VALUES ('test.action','regular'), ($2,'sensitive-binding')) AS entry(action,target)",
+    )
+    .bind(&day)
+    .bind(crate::audit::PLAYERDATA_BINDING_CONFLICT)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let actor = CheckContext::new(Uuid::now_v7());
+    let restricted = store::export(&pool, &Auditor::Platform, actor, &day)
+        .await
+        .unwrap();
+    let filtered: Value = serde_json::from_slice(&restricted).unwrap();
+    let entries = filtered["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["sequence"], 1);
+    assert_eq!(entries[0]["record"]["target"], "regular");
+    assert_eq!(entries[0]["hash"], filtered["head"]);
+    let full = store::export(&pool, &Auditor::Full, actor, &day)
+        .await
+        .unwrap();
+    let full: Value = serde_json::from_slice(&full).unwrap();
+    let entries = full["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["record"]["target"] == "sensitive-binding")
+    );
+    let seal: (String, i32) = sqlx::query_as(
+        "SELECT encode(head,'hex'),entry_count FROM audit_evidence_seals WHERE day=$1::text::date",
+    )
+    .bind(&day)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(full["head"], seal.0);
+    assert_eq!(seal.1, 2);
+    assert_ne!(filtered["head"], full["head"]);
+    assert_eq!(
+        store::export(&pool, &Auditor::Platform, actor, &day)
+            .await
+            .unwrap(),
+        restricted
+    );
     close(pool, root, schema).await;
 }
 
@@ -158,7 +224,7 @@ async fn daily_evidence_accepts_events_with_a_fixed_snapshot() {
     .await
     .unwrap();
     let actor = CheckContext::new(Uuid::now_v7());
-    let first = store::export(&pool, &Auditor(true), actor, &day)
+    let first = store::export(&pool, &Auditor::Full, actor, &day)
         .await
         .unwrap();
     let event: (String, String) = sqlx::query_as(
@@ -173,7 +239,7 @@ async fn daily_evidence_accepts_events_with_a_fixed_snapshot() {
     .unwrap();
     writer.commit().await.unwrap();
     assert_eq!(event, (today, day.clone()));
-    let second = store::export(&pool, &Auditor(true), actor, &day)
+    let second = store::export(&pool, &Auditor::Full, actor, &day)
         .await
         .unwrap();
     assert_eq!(first, second);
@@ -199,7 +265,7 @@ async fn daily_export_requires_a_matching_seal() {
     assert!(matches!(
         store::export(
             &pool,
-            &Auditor(true),
+            &Auditor::Full,
             CheckContext::new(Uuid::now_v7()),
             &day
         )
@@ -231,7 +297,7 @@ async fn oversized_day_remains_unsealed() {
     assert!(matches!(
         store::export(
             &pool,
-            &Auditor(true),
+            &Auditor::Full,
             CheckContext::new(Uuid::now_v7()),
             &day
         )

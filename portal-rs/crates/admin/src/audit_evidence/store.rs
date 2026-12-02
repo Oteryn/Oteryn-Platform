@@ -56,11 +56,11 @@ impl Record {
 }
 
 #[derive(Serialize)]
-struct Link {
+struct Link<'a> {
     sequence: usize,
     previous_hash: String,
     hash: String,
-    record: Record,
+    record: &'a Record,
 }
 
 #[derive(Serialize)]
@@ -68,7 +68,7 @@ struct Evidence<'a> {
     version: &'static str,
     day: &'a str,
     head: String,
-    entries: Vec<Link>,
+    entries: Vec<Link<'a>>,
 }
 
 pub(super) async fn window(pool: &PgPool) -> Result<(String, String), sqlx::Error> {
@@ -186,15 +186,18 @@ async fn load(connection: &mut PgConnection, day: &str) -> Result<Vec<Record>, E
         .collect()
 }
 
-fn chain(day: &str, records: Vec<Record>) -> Result<(Evidence<'_>, [u8; 32]), Error> {
+fn chain<'a>(
+    day: &'a str,
+    records: impl IntoIterator<Item = &'a Record>,
+) -> Result<(Evidence<'a>, [u8; 32]), Error> {
     let mut digest: [u8; 32] = Sha256::digest(format!("{VERSION}\n{day}")).into();
-    let mut entries = Vec::with_capacity(records.len());
+    let mut entries = Vec::new();
     for record in records {
         let previous_hash = format!("{:x}", sha2::digest::Output::<Sha256>::from(digest));
         let mut hash = Sha256::new();
         hash.update(previous_hash.as_bytes());
         hash.update(b"\n");
-        hash.update(serde_json_canonicalizer::to_vec(&record)?);
+        hash.update(serde_json_canonicalizer::to_vec(record)?);
         let next = hash.finalize();
         digest = next.into();
         entries.push(Link {
@@ -239,7 +242,8 @@ pub(super) async fn export(
         PERMISSIONS,
     )
     .await?;
-    let (evidence, digest) = chain(day, load(&mut tx, day).await?)?;
+    let records = load(&mut tx, day).await?;
+    let (evidence, digest) = chain(day, &records)?;
     let count = i32::try_from(evidence.entries.len()).map_err(|_| Error::Limit)?;
     let stored: Option<(Vec<u8>, i32)> = sqlx::query_as(
         "SELECT head, entry_count FROM audit_evidence_seals WHERE day = $1::text::date",
@@ -264,6 +268,25 @@ pub(super) async fn export(
             .await?;
         }
     }
+    let visible = match authority
+        .check(&mut tx, actor, Permission::ReadPlayerdataBindingAlerts)
+        .await
+    {
+        Ok(()) => None,
+        Err(rbac::Error::Denied) => Some(
+            // Keep the permanent seal over the complete day. The download gets
+            // its own verifiable chain over the rows the actor can read.
+            chain(
+                day,
+                records
+                    .iter()
+                    .filter(|record| record.action != audit::PLAYERDATA_BINDING_CONFLICT),
+            )?
+            .0,
+        ),
+        Err(error) => return Err(error.into()),
+    };
+    let download = visible.as_ref().unwrap_or(&evidence);
     let request_id = Uuid::now_v7();
     audit::append(
         &mut tx,
@@ -275,14 +298,14 @@ pub(super) async fn export(
             action: "audit.evidence.exported",
             target: day,
             before: serde_json::Value::Null,
-            after: serde_json::json!({"head": evidence.head, "entry_count": count}),
+            after: serde_json::json!({"head": download.head, "entry_count": download.entries.len()}),
         },
     )
     .await?;
     for &permission in PERMISSIONS {
         authority.check(&mut tx, actor, permission).await?;
     }
-    let body = serde_json::to_vec(&evidence)?;
+    let body = serde_json::to_vec(download)?;
     tx.commit().await?;
     tracing::info!(
         target: "oteryn_admin::audit_anchor",

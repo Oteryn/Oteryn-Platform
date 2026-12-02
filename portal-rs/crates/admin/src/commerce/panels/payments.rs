@@ -708,9 +708,15 @@ pub(in crate::commerce) async fn record_review(
     {
         return Error::Invalid.response(&chrome);
     }
-    let payer_query = match subject {
-        Subject::Payment(_) => "SELECT account_id FROM payment_intents WHERE id=$1",
-        Subject::Checkout(_) => "SELECT payer_account_id FROM coin_purchase_orders WHERE id=$1",
+    let (payer_query, resolution) = match subject {
+        Subject::Payment(_) => (
+            "SELECT account_id FROM payment_intents WHERE id=$1",
+            "reviewed_no_payment_state_change",
+        ),
+        Subject::Checkout(_) => (
+            "SELECT payer_account_id FROM coin_purchase_orders WHERE id=$1",
+            "checkout_evidence_reviewed",
+        ),
     };
     let payer = match sqlx::query_scalar(payer_query)
         .bind(id)
@@ -728,8 +734,24 @@ pub(in crate::commerce) async fn record_review(
         Action { permission: Permission::ReconcilePayments, reason: &reason, reason_codes: &[REVIEWED], step_up: StepUp::SessionMfa },
         || Ok((vec![payer], (hash, version))),
         |conn, (hash, version)| Box::pin(async move {
+            // Bind retries to the recorded decision. A new review still has
+            // to match the current evidence for the selected subject.
+            let replay: Option<bool> = sqlx::query_scalar(
+                "SELECT (actor_id=$2 AND target_id=$3 AND reason_sha256=$4
+                         AND command->>'kind'='reconcile' AND result->>'resolution_code'=$5
+                         AND result->>'review_version'=$6) IS TRUE
+                 FROM commerce_operations WHERE id=$1",
+            ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(resolution).bind(&version)
+                .fetch_optional(&mut *conn).await?;
+            if replay == Some(false) {
+                return Err(Error::Conflict);
+            }
+            let replay = replay == Some(true);
             if let Subject::Checkout(order) = subject {
-                return checkout_reviews::record(conn, order, payer, actor.account, request_id, version, hash).await;
+                return checkout_reviews::record(conn, order, payer, actor.account, (request_id, replay), version, hash).await;
+            }
+            if replay {
+                return Ok(None);
             }
             lock_evidence(conn, id, payer).await?;
             let observed: Payment = sqlx::query_as(PAYMENTS)
@@ -748,13 +770,7 @@ pub(in crate::commerce) async fn record_review(
             ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(observed.state).bind(&version)
                 .execute(&mut *conn).await?.rows_affected();
             if inserted == 0 {
-                let replay: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM commerce_operations
-                     WHERE id=$1 AND actor_id=$2 AND target_id=$3 AND reason_sha256=$4
-                       AND command->>'kind'='reconcile' AND result->>'resolution_code'='reviewed_no_payment_state_change'
-                       AND result->>'review_version'=$5)"
-                ).bind(request_id).bind(actor.account).bind(id).bind(hash).bind(version).fetch_one(&mut *conn).await?;
-                return if replay { Ok(None) } else { Err(Error::Conflict) };
+                return Err(Error::Conflict);
             }
             Ok(Some(CommerceAudit::PaymentReview { id: request_id, intent: id, state }.into()))
         }),

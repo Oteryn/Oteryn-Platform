@@ -2527,10 +2527,9 @@ async fn postgres_exhausted_browser_topup_requires_current_review_evidence() {
             .unwrap()
             .to_owned()
     };
-    let post = |html: &str| {
+    let post = |html: &str, request_id: Uuid| {
         let csrf = hidden(html, "_csrf");
         let version = hidden(html, "version");
-        let request_id = Uuid::now_v7();
         app.clone().oneshot(
             HttpRequest::post(path)
                 .header("host", "staff.test")
@@ -2561,10 +2560,11 @@ async fn postgres_exhausted_browser_topup_requires_current_review_evidence() {
         "exhausted intended-only checkout must be flagged"
     );
     let before_retry = detail().await;
+    let acknowledged = Uuid::now_v7();
     assert!(before_retry.contains("Stopped after retries"));
     assert!(before_retry.contains("<dd>10</dd>"));
     assert_eq!(
-        post(&before_retry).await.unwrap().status(),
+        post(&before_retry, acknowledged).await.unwrap().status(),
         StatusCode::SEE_OTHER
     );
     assert!(
@@ -2582,7 +2582,7 @@ async fn postgres_exhausted_browser_topup_requires_current_review_evidence() {
         "live retry leaves the queue"
     );
     assert_eq!(
-        post(&before_retry).await.unwrap().status(),
+        post(&before_retry, Uuid::now_v7()).await.unwrap().status(),
         StatusCode::CONFLICT
     );
     let retried = oteryn_db::outbox::claim(&h.pool, 1, 60).await.unwrap();
@@ -2598,8 +2598,16 @@ async fn postgres_exhausted_browser_topup_requires_current_review_evidence() {
         "new delivery generation requires review"
     );
     assert_eq!(
-        post(&before_retry).await.unwrap().status(),
+        post(&before_retry, Uuid::now_v7()).await.unwrap().status(),
         StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(&before_retry, acknowledged).await.unwrap().status(),
+        StatusCode::SEE_OTHER
+    );
+    assert!(
+        queue().await.contains(&payment_text),
+        "a replay does not review new evidence"
     );
     let before_credit = detail().await;
 
@@ -2626,7 +2634,7 @@ async fn postgres_exhausted_browser_topup_requires_current_review_evidence() {
         "credited checkout must leave the queue"
     );
     assert_eq!(
-        post(&before_credit).await.unwrap().status(),
+        post(&before_credit, Uuid::now_v7()).await.unwrap().status(),
         StatusCode::CONFLICT
     );
     assert_eq!(h.count("commerce_operations").await, 1);
@@ -4185,6 +4193,17 @@ async fn postgres_unbound_checkout_review_records_order_evidence() {
         .unwrap();
     let queue_html = html(app.clone().oneshot(get(&queue)).await.unwrap()).await;
     assert!(queue_html.contains(&format!("order={order}")));
+
+    let retried = app
+        .clone()
+        .oneshot(post(&subject, &token, &version))
+        .await
+        .unwrap();
+    assert_eq!(retried.status(), StatusCode::SEE_OTHER);
+    assert_eq!(retried.headers()["location"], detail);
+    assert_eq!(h.count("commerce_operations").await, 1);
+    let still_queued = html(app.clone().oneshot(get(&queue)).await.unwrap()).await;
+    assert!(still_queued.contains(&format!("order={order}")));
 
     // Once a real intent is bound, the checkout can only be reviewed through
     // the payment subject.

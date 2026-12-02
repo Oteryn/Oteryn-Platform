@@ -1178,6 +1178,91 @@ async fn postgres_notification_transaction_with_exhausted_pool() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn postgres_localized_staff_reply_commits_for_suspended_owner() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let owner = db.account("pl").await?;
+    let actor = db.account("en").await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='support'",
+    )
+    .bind(actor)
+    .execute(&db.pool)
+    .await?;
+    let tickets = db.tickets(10)?;
+    let ticket = tickets
+        .create(owner, Uuid::now_v7(), "other", "Help", "body")
+        .await?;
+    sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'support',true,true)")
+        .bind(owner)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(owner)
+        .execute(&db.pool)
+        .await?;
+    let (cookie, csrf) = db.cookie(actor).await?;
+    let adapter = StaffAdapter {
+        mfa: true,
+        state: oteryn_admin::rbac::AccountState::Active,
+    };
+    let app = staff_router(
+        tickets.clone(),
+        oteryn_admin::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        adapter.clone(),
+        adapter,
+    );
+    let response = app
+        .oneshot(
+            Request::post(format!("/en/admin/support/tickets/{}/reply", ticket.id))
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .extension(ConnectInfo(
+                    "127.0.0.1:3210".parse::<std::net::SocketAddr>()?,
+                ))
+                .body(Body::from(format!(
+                    "_csrf={csrf}&lock_version=1&reason=Reviewed+ticket&body=Answer&internal=false"
+                )))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response.headers()[axum::http::header::LOCATION],
+        format!("/en/admin/support/tickets/{}", ticket.id)
+    );
+    let (updated, messages) = tickets.show(actor, true, ticket.id).await?;
+    assert_eq!(updated.status, "waiting_user");
+    assert_eq!(updated.lock_version, 2);
+    assert!(updated.unread_reply);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].body, "Answer");
+    let notice: String = sqlx::query_scalar(
+        "SELECT body FROM notifications WHERE account_id=$1 AND category='support'",
+    )
+    .bind(owner)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(notice.contains("Pomoc odpowiedziała"));
+    let (emails, audits): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM email_outbox WHERE account_id=$1),
+                (SELECT count(*) FROM audit_log WHERE action='support.ticket_replied' AND target=$2)",
+    )
+    .bind(owner)
+    .bind(ticket.id.to_string())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((emails, audits), (0, 1));
+    db.finish().await
+}
+
 async fn staff_waiting_mutation_rechecks_authority(
     name: &str,
     method: &str,

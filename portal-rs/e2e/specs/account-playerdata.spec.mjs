@@ -166,7 +166,7 @@ test('journal report and notes enforce Game access and email preferences persist
     const response = await privatePage(page, path, 503);
     expect(await response.text()).not.toContain(player.email);
   }
-  await privatePage(page, target, 404);
+  await privatePage(page, target, 503);
   const world = '0192a000-0000-7000-8000-000000000012';
   const character = '019a541b-a000-7000-8000-000000000001';
   for (const path of [
@@ -188,18 +188,17 @@ test('journal report and notes enforce Game access and email preferences persist
   await privatePage(page, `${account}/notifications`);
   await csrfRejected(page, target, {body: 'Local journal note'});
   expect((await post(page, target, {body: 'x'.repeat(4001)})).status()).toBe(422);
-  expect((await post(page, target, {body: 'Local journal note'})).status()).toBe(404);
+  expect((await post(page, target, {body: 'Local journal note'})).status()).toBe(503);
   const preference = `${reports}/email`;
   await csrfRejected(page, preference, {enabled: 'true'});
   expect((await post(page, preference, {enabled: 'invalid'})).status()).toBe(422);
   const db = pool();
   try {
-    for (const enabled of [true, false]) {
-      const fields = enabled ? {enabled: 'true'} : {};
-      expect((await post(page, preference, fields)).status()).toBe(204);
-      const result = await db.query('SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1', [player.id]);
-      expect(result.rows).toEqual([{email_enabled: enabled}]);
-    }
+    const saved = () => db.query('SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1', [player.id]);
+    expect((await post(page, preference, {enabled: 'true'})).status()).toBe(503);
+    expect((await saved()).rows).toEqual([]);
+    expect((await post(page, preference, {})).status()).toBe(204);
+    expect((await saved()).rows).toEqual([{email_enabled: false}]);
   } finally {
     await db.end();
   }

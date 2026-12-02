@@ -44,7 +44,7 @@ test('journal notes refuse writes to an unknown hunt session', async ({page}, in
     form: {_csrf: csrf, body: 'Private note for a missing session.'},
     headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
   });
-  expect(response.status()).toBe(404);
+  expect(response.status()).toBe(503);
   expect(response.headers()['cache-control']).toBe('private, no-store');
 });
 

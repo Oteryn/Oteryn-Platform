@@ -124,14 +124,15 @@ role as non-owners, requires localized validation for invalid inputs, and
 reads the stored profile after each form submission. Profile saves advance
 the privacy revision, so the replay criterion is inapplicable.
 
-The journal report page returns 503 because its production `DenySource`
-adapter supplies no accepted Game journal authority. The matrix checks the
-absent weekly form and the valid-session note submission's 404 with no row.
+The local journal report page returns 503 because the harness configures no
+Game journal source authority. The matrix checks the
+absent weekly form and the valid-session note submission's 503 with no row.
 The email preference route still exposes its account-local write. The matrix
 checks missing and invalid CSRF, denial for an anonymous browser and owner
 overrides from another player and content editor, localized input errors,
-the persisted opt-in and opt-out, and replay of the same opt-in. The
-unavailable report page prevents a browser-form success for either journal row.
+repeat opt-in refusal with delivery disabled, and the persisted opt-out of an
+existing preference. The unavailable report page prevents a browser-form
+success for either journal row.
 
 The standard harness produces an inactive Game catalogue with no accepted
 world version. Its atlas returns 503 without annotation forms. The matrix

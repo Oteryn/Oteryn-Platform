@@ -1233,11 +1233,11 @@ test('journal write boundary refuses notes without source authority and isolates
     const payload = { ...fields, body: 'Matrix note on an unavailable journal source' };
     await rejected({ page, url: note, fields: payload, snapshot: notes, baseline });
     const denied = await sendForm(page, note, payload);
-    expect(denied.status()).toBe(404);
+    expect(denied.status()).toBe(503);
     expect(denied.headers()['cache-control']).toContain('no-store');
     expect(await notes()).toEqual(baseline);
     for (const { screen, account, csrf } of outsiders) {
-      expect((await sendForm(screen, note, { ...payload, _csrf: csrf })).status()).toBe(404);
+      expect((await sendForm(screen, note, { ...payload, _csrf: csrf })).status()).toBe(503);
       expect(await notes()).toEqual(baseline);
       expect(await query('SELECT target_id FROM pd_report_notes WHERE account_id=$1', [account.id])).toEqual([]);
     }
@@ -1268,10 +1268,14 @@ test('journal write boundary refuses notes without source authority and isolates
         { name: 'numeric flag outside the checkbox contract', patch: { enabled: '2' } },
       ],
     });
-    expect((await sendForm(page, email, optIn)).status()).toBe(204);
-    expect(await snapshot()).toEqual([{ email_enabled: true }]);
-    expect((await sendForm(page, email, optIn)).status()).toBe(204);
-    expect(await snapshot()).toEqual([{ email_enabled: true }]);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const refused = await sendForm(page, email, optIn);
+      expect(refused.status()).toBe(503);
+      expect(refused.headers()['cache-control']).toContain('no-store');
+      expect(await snapshot()).toEqual(preferences);
+    }
+    // A preference stored before delivery was disabled can still be turned off.
+    await query('INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,true)', [actor.id]);
     expect((await sendForm(page, email, fields)).status()).toBe(204);
     expect(await snapshot()).toEqual([{ email_enabled: false }]);
   } finally {
