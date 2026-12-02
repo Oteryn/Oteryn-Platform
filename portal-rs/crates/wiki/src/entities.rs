@@ -725,7 +725,8 @@ async fn detail(
             facts.push((t(lang, field), value.to_string()));
         }
     }
-    // Resolve only the current published revision; multiple bindings are ambiguous.
+    // Resolve only the current published revision. Older publications may
+    // contain ambiguous bindings, so omit their editorial prose.
     let markdown: Result<Vec<String>, _> = sqlx::query_scalar(
         "SELECT r.markdown FROM wiki_guides g
          JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
@@ -737,9 +738,9 @@ async fn detail(
     .fetch_all(&state.pool)
     .await;
     let editorial = match markdown.as_deref() {
-        Ok([]) => String::new(),
         Ok([source]) => domain::render(source),
-        _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
+        Ok(_) => String::new(),
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
     let map_link = if state.delivery {
         oteryn_atlas::delivery::available_wiki_map_link(&state.pool, lang, kind, key)

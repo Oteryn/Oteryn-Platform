@@ -104,19 +104,6 @@ fn now() -> std::result::Result<i64, StatusCode> {
 const LOGIN_RETURN: SessionKey<Option<String>> =
     SessionKey::new(oteryn_identity::login::RETURN_KEY);
 
-/// Only a canonical localized report path with a numeric week may survive login.
-pub fn is_report_return(target: &str) -> bool {
-    let Some(week) = target
-        .strip_prefix("/en/account/journal/reports?week=")
-        .or_else(|| target.strip_prefix("/pl/account/journal/reports?week="))
-    else {
-        return false;
-    };
-    week.parse::<i64>().is_ok_and(|start| {
-        start >= 345600 && start.to_string() == week && (start - 345600) % 604800 == 0
-    })
-}
-
 fn report_path(locale: Locale, week: i64) -> String {
     format!("/{}/account/journal/reports?week={week}", locale.code())
 }

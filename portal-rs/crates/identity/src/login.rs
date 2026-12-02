@@ -118,7 +118,7 @@ async fn verify_authorized(
     }))
 }
 
-/// Session key for coin checkout and return targets from pre-upgrade sessions.
+/// Session key for checkout, weekly reports and OAuth returns from pre-upgrade sessions.
 pub const RETURN_KEY: &str = "oauth_return";
 /// The OAuth pages a login returns to: the authorize route and the native
 /// login challenge page (`OTERYN_NATIVE_LOGIN_CHALLENGE_V1`).
@@ -139,6 +139,21 @@ pub fn authorize_return(target: &str) -> bool {
                         .all(|b| b.is_ascii_graphic() && b != b'#' && b != b'\\')
             })
         })
+}
+
+/// The two owner-report pages addressed by the weekly email links.
+pub fn weekly_report_return(target: &str) -> bool {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    matches!(
+        path,
+        "/pl/account/journal/reports" | "/en/account/journal/reports"
+    ) && (query.is_empty()
+        || query.strip_prefix("week=").is_some_and(|week| {
+            let digits = week.strip_prefix('-').unwrap_or(week);
+            week.len() <= 20
+                && digits.bytes().all(|byte| byte.is_ascii_digit())
+                && week.parse::<i64>().is_ok()
+        }))
 }
 
 #[cfg(test)]

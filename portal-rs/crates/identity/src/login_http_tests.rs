@@ -1077,3 +1077,92 @@ async fn postgres_weekly_email_link_returns_to_the_selected_week_after_login() -
     database.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_weekly_email_link_retains_locale_and_week_through_login() -> TestResult {
+    let Some(database) = database::Database::open().await? else {
+        return Err("PORTAL_TEST_DATABASE_URL is required for this regression".into());
+    };
+    let pool = database.pool.clone();
+    let email = "weekly-report@example.test";
+    let hash = oteryn_identity::password::hash("test password")?;
+    sqlx::query("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active','en',now())")
+        .bind(email)
+        .bind(hash)
+        .execute(&pool)
+        .await?;
+    let sessions = SessionLayer::new(pool.clone());
+    let reports = oteryn_playerdata::reports::Reports::with_session_source(
+        pool.clone(),
+        oteryn_playerdata::reports::Flags {
+            enabled: true,
+            weekly_email: false,
+        },
+        |_| None,
+    );
+    let app = router(pool, true, sessions.clone())
+        .merge(oteryn_playerdata::reports::http::router(reports))
+        .layer(axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions,
+            },
+            oteryn_web::chrome::middleware,
+        ));
+
+    let now = sqlx::types::time::OffsetDateTime::now_utc();
+    let week = now.unix_timestamp().div_euclid(86400) * 86400
+        - (i64::from(now.weekday().number_days_from_monday()) + 14) * 86400;
+    let polish = format!("/pl/account/journal/reports?week={week}");
+    let english = format!("/en/account/journal/reports?week={}", week - 604800);
+    for (lang, supplied, expected) in [
+        ("pl", polish.as_str(), polish.as_str()),
+        ("en", english.as_str(), english.as_str()),
+        (
+            "en",
+            "//example.org/en/account/journal/reports?week=0",
+            "/en/",
+        ),
+        ("pl", "/pl/account/journal/reports?week=bad", "/pl/"),
+    ] {
+        let login = if supplied == expected {
+            let response = app
+                .clone()
+                .oneshot(request("GET", supplied, "", "")?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            response.headers()[header::LOCATION].to_str()?.to_owned()
+        } else {
+            let query = serde_urlencoded::to_string([("report", supplied)])?;
+            format!("/{lang}/login?{query}")
+        };
+        let response = app.clone().oneshot(request("GET", &login, "", "")?).await?;
+        let guest = cookie(&response)?;
+        let token = csrf(&body(response).await?)?.to_owned();
+        let form = format!("_csrf={token}&email={email}&password=test+password");
+        let response = app
+            .clone()
+            .oneshot(request("POST", &format!("/{lang}/login"), &guest, &form)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], expected);
+        let owner = cookie(&response)?;
+        assert_ne!(owner, guest);
+        if let Some((_, week)) = expected.split_once("?week=") {
+            let report = app
+                .clone()
+                .oneshot(request("GET", expected, &owner, "")?)
+                .await?;
+            // With no journal source configured, the owner sees the requested
+            // week's unavailable document from the real report handler.
+            assert_eq!(report.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(
+                body(report)
+                    .await?
+                    .contains(&format!("reports/weekly-note?week={week}"))
+            );
+        }
+    }
+    database.close().await?;
+    Ok(())
+}

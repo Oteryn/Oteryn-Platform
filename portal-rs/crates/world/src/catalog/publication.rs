@@ -133,16 +133,9 @@ impl Candidate {
         let current_cut = review::cut(&mut *tx, true)
             .await
             .map_err(|_| Error::Unavailable)?;
-        // The row is locked above. An operator rollback selection pauses automatic
-        // publication: only the retained configured pin is accepted, unpublished.
-        let operator_selected: bool = sqlx::query_scalar(
-            "SELECT rollback_selected AND snapshot_id IS NOT NULL
-             FROM world_catalog_publication WHERE singleton",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| Error::Unavailable)?;
-        if operator_selected {
+        // A rollback pauses unreviewed publication. A reviewed refresh must
+        // present the exact cut (including the rollback token) locked above.
+        if current_cut.rollback_selected && observed.is_none() {
             return if current_cut.configured.as_deref() == Some(self.snapshot_id()) {
                 Ok(())
             } else {
@@ -152,7 +145,8 @@ impl Candidate {
         let pin = review::Pin::from(self);
         let approval = if let Some(observed) = observed {
             if &current_cut != observed {
-                if current_cut.active.as_deref() == Some(self.snapshot_id())
+                if !current_cut.rollback_selected
+                    && current_cut.active.as_deref() == Some(self.snapshot_id())
                     && current_cut.configured.as_deref() == Some(self.snapshot_id())
                 {
                     // An equivalent authorized refresh already committed.

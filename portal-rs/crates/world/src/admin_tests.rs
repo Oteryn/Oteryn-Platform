@@ -851,6 +851,31 @@ async fn authorize_current_cut(
     Ok(())
 }
 
+async fn reviewed_authorization_form(
+    pool: &PgPool,
+    identity: &Identity,
+    source: &Source,
+    active: &str,
+    configured: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let response = get(
+        native_app(pool, identity, source.clone(), true),
+        &format!("/admin/world?candidate={}", source.fence.snapshot_id),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(response.into_body(), 200000).await?;
+    let html = std::str::from_utf8(&html)?;
+    assert!(html.contains("Authorize publication"));
+    let mut form = authorization_body(source, active, configured);
+    for field in ["rollback_token", "rollback_selected"] {
+        if let Some((_, value)) = html.split_once(&format!("name=\"{field}\" value=\"")) {
+            form.push_str(&format!("&{field}={}", value.split('"').next().unwrap()));
+        }
+    }
+    Ok(form)
+}
+
 async fn exact_snapshot_rollback(
     pool: &PgPool,
     identity: &Identity,
@@ -1043,7 +1068,11 @@ async fn exact_snapshot_rollback(
         Some(b.fence.snapshot_id.clone()),
     );
     assert_eq!(
-        reader.with_readiness(ready).active_version_id().await?,
+        reader
+            .clone()
+            .with_readiness(ready)
+            .active_version_id()
+            .await?,
         Some(av)
     );
 
@@ -1068,6 +1097,98 @@ async fn exact_snapshot_rollback(
             json!({"snapshot_id":b.fence.snapshot_id}),
             json!({"snapshot_id":a.fence.snapshot_id})
         )]
+    );
+    let resume_path = "/admin/world/catalog/authorize";
+    let review = |pin| {
+        reviewed_authorization_form(
+            pool,
+            identity,
+            pin,
+            &a.fence.snapshot_id,
+            &b.fence.snapshot_id,
+        )
+    };
+    let stale = review(&c_source).await?;
+    let reselect = review(&b).await?;
+    assert_eq!(
+        post_to(
+            native_app(pool, identity, b.clone(), true),
+            resume_path,
+            cookie,
+            csrf,
+            reselect
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    refresh_source_in_background(
+        pool.clone(),
+        b.clone(),
+        true,
+        policy,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await??;
+    assert_eq!(active().await?, Some(bv));
+    assert_eq!(
+        request(identity.clone(), av, csrf, true).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(active().await?, Some(av));
+
+    let resume_app = || native_app(pool, identity, c_source.clone(), true);
+    assert_eq!(
+        post_to(resume_app(), resume_path, cookie, csrf, stale)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let resume_form = review(&c_source).await?;
+    assert_eq!(
+        post_to(
+            resume_app(),
+            resume_path,
+            cookie,
+            "wrong",
+            resume_form.clone()
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(active().await?, Some(av));
+    assert_eq!(
+        post_to(resume_app(), resume_path, cookie, csrf, resume_form)
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let ready = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        refresh_source_in_background(pool.clone(), c_source.clone(), true, policy, ready.clone())
+            .await?,
+        Ok(Some(c_source.fence.snapshot_id.clone()))
+    );
+    let current = CatalogStore::new(pool.clone(), Some(c_source.clone())).with_readiness(ready);
+    assert!(current.active_version_id().await?.is_some());
+    assert_eq!(active().await?, None);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT rollback_selected FROM world_catalog_publication WHERE singleton"
+        )
+        .fetch_one(pool)
+        .await?
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM audit_log
+         WHERE action='world.catalog.activated' AND actor=$1 AND target=$2)"
+        )
+        .bind(identity.account)
+        .bind(&c_source.fence.snapshot_id)
+        .fetch_one(pool)
+        .await?
     );
     Ok(())
 }

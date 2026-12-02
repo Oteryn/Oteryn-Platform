@@ -378,6 +378,9 @@ async fn show_login(
     {
         return Ok(staff_host::redirect_to_admin(staff.destination()));
     }
+    if !rejected && staff.is_none() && target.is_none() {
+        crate::login_http::remember_weekly_report(&session, &uri).await?;
+    }
     render_page(
         Page {
             login_url: StaffHost::login_url(language, staff.as_deref()),

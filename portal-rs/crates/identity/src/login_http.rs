@@ -219,6 +219,9 @@ async fn show(
     ),
 ) -> Result<Response, StatusCode> {
     let target = staff.is_none().then(|| oauth_return(&uri)).flatten();
+    if staff.is_none() && target.is_none() {
+        remember_weekly_report(&session, &uri).await?;
+    }
     if session.account_id().await.is_some() {
         if let Some(staff) = staff.as_deref() {
             return Ok(staff_host::redirect_to_admin(staff.destination()));
@@ -570,7 +573,28 @@ pub(crate) async fn take_return(session: &BrowserSession) -> Result<Option<Strin
 fn accepted(target: &str) -> bool {
     login::authorize_return(target)
         || oteryn_payments::coin::is_checkout_return(target)
-        || oteryn_playerdata::reports::http::is_report_return(target)
+        || login::weekly_report_return(target)
+}
+
+pub(crate) async fn remember_weekly_report(
+    session: &BrowserSession,
+    uri: &Uri,
+) -> Result<(), StatusCode> {
+    #[derive(serde::Deserialize)]
+    struct ReportReturn {
+        report: String,
+    }
+
+    if let Some(query) = uri.query().filter(|query| query.len() <= 512)
+        && let Ok(query) = serde_urlencoded::from_str::<ReportReturn>(query)
+        && login::weekly_report_return(&query.report)
+        && session.account_id().await.is_none()
+    {
+        keep_return(session, Some(query.report))
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    }
+    Ok(())
 }
 /// Reads the stored target before a session is replaced, so a challenge on
 /// the new session can still return to it.

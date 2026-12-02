@@ -77,11 +77,13 @@ async fn browser_flow(
     let mut layer = SessionLayer::new(db.pool.clone());
     layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
     let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer);
+    let report = "/en/account/journal/reports?week=1794787200";
+    let query = serde_urlencoded::to_string([("report", report)])?;
     let response = app
         .clone()
         .oneshot(
             axum::http::Request::builder()
-                .uri("/en/login")
+                .uri(format!("/en/login?{query}"))
                 .body(axum::body::Body::empty())?,
         )
         .await?;
@@ -114,6 +116,13 @@ async fn browser_flow(
                 "_csrf={token}&email=browser%40example.test&password=test+password"
             )))?)
     };
+    let remembered: Option<String> = sqlx::query_scalar(
+        "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id IS NULL",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(remembered.as_deref(), Some(report));
+
     // A stored authorize target survives the challenge rotation and is the
     // post-MFA destination, consumed once.
     let target = "/oauth/authorize?response_type=code&client_id=c&state=s";
