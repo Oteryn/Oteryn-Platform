@@ -922,6 +922,58 @@ async fn first_apply_expiry(db: &Database) -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_expiry_keeps_originating_policy_revision() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::empty()
+        .await?
+        .ok_or("PostgreSQL test database required")?;
+    let mut sanction = Command {
+        policy_revision: 9,
+        ..apply()
+    };
+    let expired = async {
+        oteryn_db::migrate(&db.pool).await?;
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale)
+             VALUES ($1,'owner@example.invalid','fixture','active','en'),
+                    ($2,'staff@example.invalid','fixture','active','en')",
+        )
+        .bind(sanction.account_id)
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+
+        let mut tx = db.pool.begin().await?;
+        sanction.decision_revision = persist_platform_sanction(&mut tx, &sanction, id(1), None)
+            .await
+            .map_err(|error| format!("persist restriction: {error:?}"))?;
+        persist_typed_decision(&mut tx, &sanction).await?;
+        record(&mut tx, &mute(), &sanction)
+            .await?
+            .ok_or("missing APPLY")?;
+        tx.commit().await?;
+
+        Expiry::new(db.pool.clone(), mute()).reconcile().await?;
+        let commands: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT command FROM support_enforcement_commands
+             WHERE sanction_stream_id=$1 AND intent='EXPIRE'",
+        )
+        .bind(sanction.sanction_stream_id)
+        .fetch_all(&db.pool)
+        .await?;
+        Ok::<_, Box<dyn std::error::Error>>(commands)
+    }
+    .await;
+    db.cleanup().await?;
+
+    let expired = expired?;
+    assert_eq!(expired.len(), 1);
+    let command: serde_json::Value = serde_json::from_slice(&expired[0])?;
+    assert_eq!(command["policy_revision"], sanction.policy_revision);
+    Ok(())
+}
+
+#[tokio::test]
 async fn refused_expiry_blocks_replacement_in_dossier_on_postgres() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::isolated(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;

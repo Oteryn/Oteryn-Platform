@@ -2084,6 +2084,7 @@ pub(super) async fn persist_typed_decision(
 struct DueExpiry {
     sanction_id: Uuid,
     decision_revision: i64,
+    policy_revision: i64,
     profile: String,
     account_id: Uuid,
     character_id: Uuid,
@@ -2160,6 +2161,7 @@ impl Expiry {
             .unzip();
         let due = sqlx::query_as::<_, DueExpiry>(
             "SELECT d.sanction_id,d.decision_revision,d.profile,c.account_id,d.character_id,
+                    (convert_from(c.command, 'UTF8')::jsonb->>'policy_revision')::bigint AS policy_revision,
                     c.operation_id,head.operation_id AS head_operation,head.decision_revision AS head_revision,
                     terminal.state AS head_state
              FROM unnest($1::uuid[], $2::bigint[]) AS page(sanction_id,decision_revision)
@@ -2229,7 +2231,7 @@ impl Expiry {
                 profile,
                 decision_revision: revision,
                 prior_decision_revision: None,
-                policy_revision: 1,
+                policy_revision: item.policy_revision,
                 account_id: item.account_id,
                 character_id: item.character_id,
                 effective_at_ms: None,
