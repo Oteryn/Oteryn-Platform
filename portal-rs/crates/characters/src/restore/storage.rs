@@ -153,16 +153,19 @@ impl Restore {
             };
             sqlx::query("INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id) SELECT DISTINCT ON (r.operation_id) $1,r.operation_id,r.superseded_receipt_id FROM character_restore_reopens r JOIN character_commands c ON c.id=r.operation_id WHERE r.new_receipt_id IS NULL AND c.state='PENDING' ORDER BY r.operation_id,r.created_at,r.restore_event_id ON CONFLICT DO NOTHING").bind(notice.id).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id) SELECT $1,c.id,r.id FROM character_commands c JOIN character_restore_receipts r ON r.operation_id=c.id AND r.superseded_at IS NULL WHERE c.state='TERMINAL' AND r.recovery_generation >= $2 ON CONFLICT DO NOTHING").bind(notice.id).bind(&notice.restored).execute(&mut *tx).await?;
-            let retired: Option<Uuid> = sqlx::query_scalar(
-                r#"SELECT c.id FROM character_restore_reopens r JOIN character_commands c ON c.id=r.operation_id
-                   WHERE r.restore_event_id=$1 AND c.command='CreateCharacter'
-                     AND NOT starts_with(c.intent_json,'{"contract_version":2,')
-                   ORDER BY c.id LIMIT 1"#,
+            let creates: Vec<(Uuid, String)> = sqlx::query_as(
+                "SELECT c.id,c.intent_json FROM character_restore_reopens r
+                 JOIN character_commands c ON c.id=r.operation_id
+                 WHERE r.restore_event_id=$1 AND c.command=$2 ORDER BY c.id",
             )
             .bind(notice.id)
-            .fetch_optional(&mut *tx)
+            .bind(crate::commands::CREATE)
+            .fetch_all(&mut *tx)
             .await?;
-            if let Some(operation) = retired {
+            if let Some((operation, _)) = creates
+                .into_iter()
+                .find(|(_, intent)| crate::commands::create_intent(intent.as_bytes()).is_err())
+            {
                 tx.rollback().await?;
                 alarm(&self.pool, Some(notice.id), Some(operation),
                       "character_authority.restore_retired_create_unavailable").await?;

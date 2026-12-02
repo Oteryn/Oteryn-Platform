@@ -913,10 +913,20 @@ async fn fx_store_after_ack() {
     };
     let restore = Restore::new(pool.clone(), settings());
     let ack = restore.notice(NOTICE.as_bytes()).await.unwrap();
-    sqlx::raw_sql("CREATE TABLE store_operations(id int); INSERT INTO store_operations VALUES (1)")
-        .execute(&pool)
-        .await
-        .unwrap();
+    // Restore reads the three Store evidence tables before accepting a notice.
+    sqlx::raw_sql(
+        "CREATE TABLE store_operations(operation_id uuid PRIMARY KEY, state text NOT NULL);
+         CREATE TABLE store_receipts(operation_id uuid, receipt_id uuid, outcome text,
+             recovery_generation numeric, superseded_by_restore_event_id uuid);
+         CREATE TABLE store_reconcile_state(restore_event_id uuid, resolved_receipt_id uuid);
+         WITH effect AS (
+             INSERT INTO store_operations VALUES (uuidv7(), 'COMMITTED') RETURNING operation_id
+         ) INSERT INTO store_receipts
+             SELECT operation_id, uuidv7(), 'COMMITTED', 4, NULL FROM effect;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     assert_eq!(restore.notice(NOTICE.as_bytes()).await.unwrap(), ack);
     assert!(matches!(
         restore.notice(notice(4, 5).as_bytes()).await,
@@ -1026,46 +1036,12 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
         .unwrap();
     assert_eq!(alarms.len(), 1);
     assert_eq!(alarms[0].event_id, Some(event));
+    assert_eq!(alarms[0].operation_id, Some(retired));
     assert_eq!(
         alarms[0].reason,
-        "character_authority.restore_notice_exchange_unavailable"
+        "character_authority.restore_retired_create_unavailable"
     );
 
-    // Reproduce an already-committed reopen from before the exchange check.
-    let mut tx = pool.begin().await.unwrap();
-    sqlx::query(
-        "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count)
-         VALUES ($1,$2,'00000000000000000004',1)",
-    )
-    .bind(event).bind(NOTICE).execute(&mut *tx).await.unwrap();
-    sqlx::query(
-        "INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id)
-         SELECT $1,operation_id,id FROM character_restore_receipts WHERE operation_id=$2",
-    )
-    .bind(event)
-    .bind(retired)
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE character_commands SET receipt_json=NULL,state='PENDING' WHERE id=$1")
-        .bind(retired)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    assert_eq!(
-        response(app.clone(), PATH, NOTICE, Some(1)).await.0,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        commands
-            .status(retired)
-            .await
-            .unwrap()
-            .receipt_json
-            .as_deref(),
-        Some(first.as_str())
-    );
     let queued: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM character_restore_queue WHERE restore_event_id=$1
                         AND operation_id=$2 AND reason='character_authority.restore_retired_create_unavailable')",
@@ -1093,6 +1069,10 @@ async fn db_retired_create_leaves_room_for_v2_and_still_reconciles() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+    assert_eq!(
+        response(app.clone(), PATH, NOTICE, Some(1)).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     let replacement = receipt(4);
     assert_eq!(
         response(app.clone(), RECEIPT_PATH, &replacement, Some(2))
@@ -1277,13 +1257,14 @@ async fn round2_v1_restore_without_services_exchange() {
 
     let pending = include_str!("../commands/fixtures/pending-request.json")
         .replace("oteryn:character-authority:primary", "oteryn-game-eu1");
-    let restored_read = include_str!("../commands/fixtures/read-request.json")
-        .replace("oteryn:character-authority:primary", "oteryn-game-eu1");
+    let missing_read = include_str!("../commands/fixtures/read-request.json")
+        .replace("oteryn:character-authority:primary", "oteryn-game-eu1")
+        .replace(OP, &Uuid::now_v7().to_string());
     assert_eq!(
         response(
             app.clone(),
             "/internal/v1/game-auth/character-commands/read",
-            &restored_read,
+            &missing_read,
             Some(2),
         )
         .await

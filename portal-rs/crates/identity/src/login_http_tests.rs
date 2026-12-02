@@ -955,6 +955,8 @@ fn r2_concurrent_native_login_forms_bind_their_own_attempts() -> TestResult {
     let output = std::process::Command::new(std::env::current_exe()?)
         .args(["--exact", "login_http::tests::native_login_attempts_child", "--nocapture"])
         .env("OTERYN_R2_NATIVE_LOGIN_CHILD", "true")
+        .env("OTERYN_ENV", "testing")
+        .env("PORTAL_GAME_TICKETS_ENABLED", "true")
         .env("OTERYN_ACCOUNT_LOGIN", "true")
         .env("PORTAL_OAUTH_CONFIG", serde_json::json!({
             "enabled": true,

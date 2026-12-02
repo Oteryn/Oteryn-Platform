@@ -67,12 +67,7 @@ impl RetainedReceipt {
         }
         let intent = Intent::parse(&self.intent)?;
         let receipt = Receipt::parse(&self.receipt)?;
-        let historical = if intent.command == "CloseAccount" {
-            bind_retained_close_receipt(&receipt, &intent, current)?
-        } else {
-            receipt.bind(&intent, current)?;
-            false
-        };
+        let historical = bind_retained_receipt(&receipt, &intent, current)?;
         if receipt.source_authority != authority || receipt.outcome != "COMMITTED" {
             return Err(Error::UnknownState);
         }
@@ -224,7 +219,6 @@ impl GameBoundary {
             || intent.lifecycle_generation != generation.to_string()
             || intent.scheduled_for != work.scheduled_for.unix_timestamp().to_string()
             || intent.decision != work.resolution
-            || (historical && work.resolution.is_some())
             || (work.resolution.is_some()
                 && intent.close_operation_id != work.close_operation_id.map(|id| id.to_string()))
         {
@@ -302,7 +296,7 @@ impl GameBoundary {
     }
 }
 
-pub(super) fn bind_retained_close_receipt(
+pub(super) fn bind_retained_receipt(
     receipt: &Receipt,
     intent: &Intent,
     current: u64,
@@ -328,9 +322,6 @@ pub(super) fn require_matching_projection(
     if projection.account_id != result.account_id
         || projection.source_authority != wm.source_authority
         || projection.projection_epoch != wm.projection_epoch
-        || (historical
-            && wire::number(&projection.projection_epoch, true)?
-                <= wire::number(&result.projection_epoch, true)?)
         || observed > wire::number(&wm.complete_through, false)?
         || observed < wire::number(&receipt.decided_at, false)?
         || record.termination_id != result.termination_id

@@ -78,7 +78,7 @@ test('account actions are reachable and return to the correct account page', asy
   await navigate(overviewLink, overview);
   await navigate(action(exportAction), exportAction);
   const downloadEvent = page.waitForEvent('download');
-  await page.locator('main form button').click();
+  await page.locator('main form button[type=submit]:not([formaction])').click();
   const download = await downloadEvent;
   expect(download.suggestedFilename()).toBe('account-data.json');
   expect(await readFile(await download.path(), 'utf8')).toContain(account.email);

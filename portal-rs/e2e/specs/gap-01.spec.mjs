@@ -25,6 +25,7 @@ const test = base.extend({
       OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY: 'oteryn-game-e2e',
       OTERYN_ACCOUNT_OVERVIEW_ENABLED: 'true',
       PORTAL_PUBLIC_PROFILES_ENABLED: 'true',
+      OTERYN_CHARACTER_PROFILES_ENABLED: 'true',
     };
     await fs.writeFile(wrapper, [
       '#!' + process.execPath,
@@ -201,6 +202,27 @@ test('character creation follows the receipt and the refreshed account roster', 
     await page.goto(statusPath);
     await expect(page.locator('main [role=status]')).toContainText(langIsPl ? 'jest już na liście' : 'now in the account roster');
     await rosterLink.click();
+    await expect(rosterEntry).toHaveCount(0);
+    await expect(page.locator('main section[aria-labelledby=characters]').getByText(name, { exact: true }))
+      .toBeVisible();
+
+    // The owner roster can list the name before the public directory has a
+    // qualified profile to link to. Publish that evidence through its own peer.
+    const profiles = gamePeer('public-projections');
+    const profileAuthority = process.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY;
+    const profilePath = '/internal/v1/game-public';
+    const observed = sourceTime();
+    await gameJson(profiles, profilePath + '/character-profile', {
+      ...envelope('PublishCharacterProfileV1', profileAuthority),
+      character_id: character, projection_epoch: '1', projection_revision: '1',
+      source_observed_at: observed,
+      profile: [{ world_id: world, name, vocation: 2, level: '1', guild: [], guild_visible: false }],
+    });
+    await gameJson(profiles, profilePath + '/watermark', {
+      ...envelope('PublishPublicProjectionWatermarkV1', profileAuthority),
+      family: 'character_profile', projection_epoch: '1', complete_through: observed, observed_at: observed,
+    });
+    await page.reload();
     await expect(rosterEntry).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 

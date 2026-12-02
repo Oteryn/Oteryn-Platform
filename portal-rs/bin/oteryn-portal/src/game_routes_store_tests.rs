@@ -2190,7 +2190,9 @@ const NATIVE_OAUTH: &str = r#"{"enabled":true,"clients":[{"client_id":"native-co
 async fn native_token(db: &Database, scope: &str) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use oteryn_gameauth::oauth;
-    let config = serde_json::from_str(NATIVE_OAUTH).unwrap();
+    let mut config: oauth::Config = serde_json::from_str(NATIVE_OAUTH).unwrap();
+    // oauth::Config::scope gates the ticket used as a wrong-scope control.
+    config.game_ticket_enabled = true;
     let verifier = "n".repeat(43);
     let code = oauth::authorize(
         &db.pool,
@@ -2513,10 +2515,11 @@ async fn db_mounted_native_store_v2_retains_funding_deadlines_after_proof_expiry
         BUY,
     );
     let mut tx = db.pool.begin().await.unwrap();
+    // Advance the fixture's proof expiry without simulating a renewal.
     sqlx::raw_sql(
-        "ALTER TABLE wallet_coin_wire_intents DISABLE TRIGGER wallet_coin_wire_intents_retained;
+        "ALTER TABLE wallet_coin_wire_intents DISABLE TRIGGER wallet_coin_wire_intent_renewal;
          UPDATE wallet_coin_wire_intents SET expires_at=clock_timestamp()-interval '1 second';
-         ALTER TABLE wallet_coin_wire_intents ENABLE TRIGGER wallet_coin_wire_intents_retained;",
+         ALTER TABLE wallet_coin_wire_intents ENABLE TRIGGER wallet_coin_wire_intent_renewal;",
     )
     .execute(&mut *tx)
     .await

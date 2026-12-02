@@ -2115,7 +2115,7 @@ async fn package_credit_and_provider_reversal_history() {
     let browser_invoice = Uuid::now_v7();
     let partial = Uuid::now_v7();
     let later_refund = Uuid::now_v7();
-    db.fund(ACCOUNT, 1).await;
+    db.fund(ACCOUNT, 2).await;
     let mut tx = db.pool.begin().await.unwrap();
     db.wallet()
         .with_adjustment_kind(oteryn_wallet::AdjustmentKind::TopUp)
@@ -2472,6 +2472,8 @@ async fn r3_store_refuses_invalid_premium_tuples_at_import_and_checkout() {
         .unwrap();
     let mut settings = settings();
     settings.enabled_unit_kinds = vec!["PREMIUM_TIME".into()];
+    // Premium checkout also requires the snapshot source (purchase_repository.rs).
+    settings.premium_snapshot_available = true;
     let service = db.service(settings);
     let mut bad_offer = Catalog::parse(PREMIUM_CATALOG).unwrap().offers()[0].clone();
     bad_offer.units[0].product_version = "2".into();

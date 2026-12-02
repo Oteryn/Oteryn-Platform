@@ -1856,7 +1856,7 @@ mod flag_boundary {
                 listener: Listener::Admission,
                 method: 'G',
                 path: path.into(),
-                status: 503,
+                status: 404,
                 location: None,
                 fallback: false,
             }),

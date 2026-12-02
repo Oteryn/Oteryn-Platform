@@ -1319,6 +1319,12 @@ mod tests {
                 ])
                 .env(CHILD, "1")
                 .env("PORTAL_ACCOUNT_CLOSURE_ENABLED", "true")
+                .env("PORTAL_ACCOUNT_TERMINATION_ENABLED", "true")
+                .env("PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION", "3")
+                .env("OTERYN_ENV", "testing")
+                .env("OTERYN_ACCOUNT_LOGIN", "true")
+                .env("OTERYN_LCFA_ENABLED", "true")
+                .env("OTERYN_LCFA_SOURCE_AUTHORITY", "oteryn:portfolio")
                 .status()?;
             assert!(status.success(), "deletion page subprocess: {status}");
             return Ok(());

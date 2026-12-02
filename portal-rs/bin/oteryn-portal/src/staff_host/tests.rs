@@ -297,6 +297,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         },
         shell,
     ));
+    let app = crate::registration_delivery::admission(app, true, true);
     let app = configured(oteryn_web::register::configured(app))?;
 
     let response = app

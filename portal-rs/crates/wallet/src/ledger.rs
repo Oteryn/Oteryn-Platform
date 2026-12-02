@@ -1165,7 +1165,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         .bind(key)
         .fetch_optional(&mut **tx)
         .await?
-        .unwrap_or(true);
+        .unwrap_or(self.coin_maturity);
         let operation = Operation {
             key,
             kind: "reserve",
@@ -1178,11 +1178,17 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         if claim(tx, &operation).await? {
             return receipt(tx, key, true).await;
         }
-        market_inventory::check_account(tx, account).await?;
-        crate::debt::check_spendable_balance_in(tx, account).await?;
-        outgoing::check_provider_loss(tx, account).await?;
+        let spend = if own_use {
+            market_inventory::check_account(tx, account).await?;
+            crate::debt::check_spendable_balance_in(tx, account).await?;
+            outgoing::check_provider_loss(tx, account).await?;
+            Spend::OwnUse
+        } else {
+            crate::debt::check_payer_in(tx, account).await?;
+            Spend::Eligible
+        };
         let as_of = maturity::clock_if(tx, self.coin_maturity).await?;
-        maturity::allocate(tx, key, account, amount, Spend::OwnUse, as_of).await?;
+        maturity::allocate(tx, key, account, amount, spend, as_of).await?;
         entry(tx, key, account, -amount, amount).await?;
         sqlx::query("INSERT INTO wallet_reservations (id, account_id, amount) VALUES ($1,$2,$3)")
             .bind(key)
@@ -1631,9 +1637,9 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
             return Err(Refusal::SameAccount.into());
         }
         let retained_legacy_settlement = !fresh && wire.is_none() && legacy.is_some();
-        if retained_legacy_settlement {
+        let suspended_seller = if retained_legacy_settlement {
             self.legacy_settlement_suspended_seller(&mut tx, seller)
-                .await?;
+                .await?
         } else {
             for account in lock_order(seller, buyer) {
                 if legacy.is_some() && account == buyer {
@@ -1642,7 +1648,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
                     self.active(&mut tx, account).await?;
                 }
             }
-        }
+            false
+        };
         for account in lock_order(seller, buyer) {
             lock(&mut tx, account).await?;
         }
@@ -1677,8 +1684,10 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         .await?;
         self.check_wire_claim(&mut tx, trade, replayed, false, wire, legacy)
             .await?;
-        if !retained_legacy_settlement {
+        if !suspended_seller {
             self.allowed(&mut tx, seller).await?;
+        }
+        if !retained_legacy_settlement {
             self.allowed(&mut tx, buyer).await?;
         }
         if !replayed {
