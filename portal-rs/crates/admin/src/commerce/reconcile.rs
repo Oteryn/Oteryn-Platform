@@ -1,7 +1,7 @@
-//! Operator reconciliation of refunds whose `commerce.refund` outbox job is
-//! dead (Issue #1922). It revives the same job; the worker then runs the one
-//! refund path (claim, provider call keyed by the intent id, finalize).
+//! Operator reconciliation for legacy Commerce and sandbox exact-lot refunds.
+//! Revive the original outbox job so the domain worker keeps its existing key.
 use super::*;
+use sqlx::PgConnection;
 
 /// Rows revived per run; a larger backlog needs another run.
 pub const RECONCILE_BATCH: i64 = 100;
@@ -15,8 +15,8 @@ pub struct DeadRefund {
     pub attempt: Option<Uuid>,
 }
 
-/// Finds unsettled refunds whose `commerce.refund` job is dead and, unless
-/// `dry_run`, returns that same job (same key and payload) to `pending` with
+/// Finds unsettled Commerce or sandbox exact-lot refunds with a dead job and,
+/// unless `dry_run`, returns that same job (same key and payload) to `pending` with
 /// its attempts reset, writing one `commerce.refund.reconciled` audit row per
 /// revival in the same transaction. A refund whose intent the payment ledger
 /// already shows refunded is left untouched. A `refunding` row is skipped while its
@@ -26,6 +26,15 @@ pub async fn reconcile_dead_refunds(
     pool: &PgPool,
     actor: Uuid,
     dry_run: bool,
+) -> Result<Vec<DeadRefund>, Error> {
+    reconcile_dead_refunds_with_lookup(pool, actor, dry_run, |key| std::env::var(key).ok()).await
+}
+
+pub(super) async fn reconcile_dead_refunds_with_lookup(
+    pool: &PgPool,
+    actor: Uuid,
+    dry_run: bool,
+    lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<Vec<DeadRefund>, Error> {
     if actor.is_nil() {
         return Err(Error::Denied);
@@ -42,8 +51,24 @@ pub async fn reconcile_dead_refunds(
     if !permitted {
         return Err(Error::Denied);
     }
-    let found: Vec<(Uuid, Uuid, String, Option<Uuid>)> = sqlx::query_as("SELECT r.operation_id,o.id,r.state,r.attempt_id FROM commerce_refunds r JOIN outbox o ON o.kind='commerce.refund' AND o.idempotency_key=r.intent_id::text AND o.payload->>'operation'=r.operation_id::text WHERE o.state='dead' AND r.provider_reference IS NULL AND NOT EXISTS(SELECT 1 FROM payment_intents i WHERE i.id=r.intent_id AND i.state='refunded') AND NOT (r.state='refunding' AND r.claimed_at > now() - make_interval(secs => $1)) ORDER BY r.operation_id LIMIT $2 FOR UPDATE OF r,o")
+    let mut found: Vec<(Uuid, Uuid, String, Option<Uuid>)> = sqlx::query_as("SELECT r.operation_id,o.id,r.state,r.attempt_id FROM commerce_refunds r JOIN outbox o ON o.kind='commerce.refund' AND o.idempotency_key=r.intent_id::text AND o.payload->>'operation'=r.operation_id::text WHERE o.state='dead' AND r.provider_reference IS NULL AND NOT EXISTS(SELECT 1 FROM payment_intents i WHERE i.id=r.intent_id AND i.state='refunded') AND NOT (r.state='refunding' AND r.claimed_at > now() - make_interval(secs => $1)) ORDER BY r.operation_id LIMIT $2 FOR UPDATE OF r,o")
         .bind(REFUND_CLAIM_STALE_AFTER.as_secs_f64()).bind(RECONCILE_BATCH).fetch_all(&mut *tx).await?;
+    // Stripe has its own provider readback and idempotency window. Sandbox
+    // delivery is deterministic and already validates the original booking.
+    let settings = oteryn_payments::coin::CoinSettings::from_lookup(&lookup);
+    if found.len() < RECONCILE_BATCH as usize
+        && settings.enabled
+        && lookup("OTERYN_REFUNDS_ENABLED").as_deref() == Some("true")
+    {
+        found.extend(
+            sandbox_dead_refunds(
+                &mut tx,
+                &settings.environment,
+                RECONCILE_BATCH - found.len() as i64,
+            )
+            .await?,
+        );
+    }
     let found: Vec<DeadRefund> = found
         .into_iter()
         .map(|(operation, job, state, attempt)| DeadRefund {
@@ -77,4 +102,41 @@ pub async fn reconcile_dead_refunds(
     }
     tx.commit().await?;
     Ok(found)
+}
+
+async fn sandbox_dead_refunds(
+    db: &mut PgConnection,
+    environment: &str,
+    limit: i64,
+) -> Result<Vec<(Uuid, Uuid, String, Option<Uuid>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT w.id,j.id,o.state,NULL::uuid
+         FROM outbox j
+         JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
+         JOIN payment_intents i ON i.id=o.payment_intent_id AND i.account_id=o.payer_account_id
+           AND i.amount=o.minor_units AND i.currency=o.currency
+         JOIN wallet_lot_allocations a ON a.purchase_id=o.id
+         JOIN wallet_operations w ON w.id=a.operation_id AND w.reference_id=o.id
+           AND w.account_id=o.payer_account_id AND w.amount=-a.coins
+           AND w.reason='coin-purchase-refund'
+         JOIN wallet_incoming_capacity c ON c.id=w.id AND c.account_id=w.account_id
+           AND c.amount=a.coins
+         WHERE j.kind=$1 AND j.state='dead'
+           AND i.provider='test' AND i.state='succeeded'
+           AND o.environment=$3 AND o.state='paid' AND NOT o.review_required
+           AND j.payload=jsonb_build_object(
+             'request_id',w.id,'order',o.id,'intent',i.id,'coins',a.coins,'amount',
+             jsonb_build_object('minor_units',floor(o.minor_units::numeric*a.coins/o.coins),
+                                'currency',o.currency))
+           AND NOT EXISTS (
+             SELECT FROM audit_log l WHERE l.request_id=w.id AND l.action IN (
+               'coin_purchase.refund_dispatched','coin_purchase.refund_refused',
+               'coin_purchase.refund_superseded'))
+         ORDER BY w.id LIMIT $2 FOR UPDATE OF j",
+    )
+    .bind(oteryn_payments::refund_policy::JOB_KIND)
+    .bind(limit)
+    .bind(environment)
+    .fetch_all(db)
+    .await
 }

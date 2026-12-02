@@ -1238,6 +1238,7 @@ impl TopUps for QuotedCheckout {
                     currency: "PLN".into(),
                 },
                 pending: true,
+                retry_delivery: false,
                 status: "checkout-pending".into(),
                 transferability: self.0,
             }))

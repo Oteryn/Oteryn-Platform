@@ -543,6 +543,15 @@ impl CoinPurchases {
         }
     }
 
+    fn checkout_configured(&self) -> Result<(), CoinError> {
+        match &self.provider {
+            CoinProvider::Stripe(provider) if !provider.checkout_ready => {
+                Err(CoinError::Unavailable)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The payer always comes from the token, never from the request.
     pub async fn payer(&self, bearer: &str) -> Result<Uuid, CoinError> {
         self.enabled()?;
@@ -706,6 +715,7 @@ impl CoinPurchases {
         browser_package: Option<Uuid>,
     ) -> Result<CoinCatalogue, CoinError> {
         self.enabled()?;
+        self.checkout_configured()?;
         if let Some(character) = character {
             self.owned(payer, character).await?;
         }
@@ -1046,6 +1056,7 @@ impl CoinPurchases {
         if let Some(existing) = self.find(payer, request.request_id).await? {
             return self.replay(payer, existing, request).await;
         }
+        self.checkout_configured()?;
         if let Some(character) = request.character_id {
             self.owned(payer, character).await?;
         }
@@ -1219,6 +1230,7 @@ impl CoinPurchases {
             {
                 return Err(CoinError::Unavailable);
             }
+            self.checkout_configured()?;
             self.payable(payer, order, "checkout").await?;
             if self.ensure_intent(&row).await.is_err() {
                 return Err(CoinError::Unavailable);

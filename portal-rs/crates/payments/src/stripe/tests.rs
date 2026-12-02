@@ -145,6 +145,7 @@ fn provider(pool: PgPool, transport: Arc<dyn Transport>, sandbox: bool) -> Strip
         .into(),
         origin: ORIGIN.into(),
         live: !sandbox,
+        checkout_ready: true,
         merchant: None,
         key: KEY.into(),
         webhook_secret: SECRET.into(),
@@ -258,12 +259,20 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
         StripeProvider::configured(pool.clone(), |name| vars.get(name).cloned())
             .ok_or("valid Stripe settings")?;
     assert!(settings.enabled && stripe.live);
+    assert!(!stripe.checkout_ready);
     assert_eq!(settings.environment, "stripe:production");
     assert!(!format!("{stripe:?}").contains(SECRET));
     assert!(!format!("{stripe:?}").contains(KEY));
     assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
     vars.insert("OTERYN_PAYMENTS_ENABLED", "true".into());
     assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_some());
+    let (_, stripe) = StripeProvider::configured(pool.clone(), |name| vars.get(name).cloned())
+        .ok_or("valid provider without maturity")?;
+    assert!(!stripe.checkout_ready);
+    vars.insert("OTERYN_COIN_MATURITY_ENABLED", "true".into());
+    let (_, stripe) = StripeProvider::configured(pool.clone(), |name| vars.get(name).cloned())
+        .ok_or("valid checkout configuration")?;
+    assert!(stripe.checkout_ready);
     vars.insert("OTERYN_STRIPE_ENABLED", "false".into());
     assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_none());
     vars.insert("OTERYN_STRIPE_ENABLED", "true".into());
@@ -1011,6 +1020,7 @@ struct QualifiedRemote {
     merchant: Option<&'static str>,
     fail_first: Option<Timeout>,
     refund_conflict: bool,
+    lose_first_refund_before_commit: bool,
     lose_refund_response: bool,
     external_refunded: AtomicBool,
     external_refund_amount: Option<i64>,
@@ -1026,6 +1036,7 @@ enum Timeout {
 #[derive(Default)]
 struct RemoteState {
     refunds: Vec<(String, i64)>,
+    refund_bodies: Vec<String>,
     successful_refund: Option<Value>,
     requests: Vec<(String, String)>,
     sessions: BTreeMap<String, Value>,
@@ -1052,7 +1063,10 @@ impl Transport for QualifiedRemote {
                         .to_owned();
                     let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
                     state.refunds.push((key, amount));
-                    if self.refund_conflict {
+                    state.refund_bodies.push(request.body().clone());
+                    if self.refund_conflict
+                        || (self.lose_first_refund_before_commit && state.refunds.len() == 1)
+                    {
                         return Err(Error::Unavailable);
                     }
                     let refund = json!({"id":"re_qualified","status":"succeeded","amount":amount,
@@ -1068,7 +1082,9 @@ impl Transport for QualifiedRemote {
                 }
                 "/v1/refunds"
                     if request.method() == "GET"
-                        && (self.refund_conflict || self.lose_refund_response) =>
+                        && (self.refund_conflict
+                            || self.lose_refund_response
+                            || self.lose_first_refund_before_commit) =>
                 {
                     let query: BTreeMap<_, _> = form_urlencoded::parse(
                         request.uri().query().ok_or(Error::InvalidInput)?.as_bytes(),
@@ -3051,4 +3067,264 @@ async fn bind_qualified_order(h: &Harness, order: &CoinOrder, live: bool) -> Tes
     binding["livemode"] = json!(live);
     h.deliver(&binding, StatusCode::OK).await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_dead_stripe_refund_replays_only_within_original_window() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    for expired in [false, true] {
+        let remote = Arc::new(QualifiedRemote {
+            lose_first_refund_before_commit: true,
+            ..Default::default()
+        });
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let order = h.new_order().await?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        h.deliver(
+            &charge_capture(
+                &order,
+                "retry_capture",
+                webhook::now()?,
+                authenticated_card(),
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        let booking = h
+            .coins
+            .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+            .await?;
+        let jobs = oteryn_db::outbox::claim(&h.pool, 5, 60).await?;
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        let dispatch = crate::refund_policy::Dispatch::for_checkout(
+            h.pool.clone(),
+            provider.environment.clone(),
+            Some(provider),
+        );
+        if expired {
+            sqlx::query(
+                "INSERT INTO audit_log(action,target,before,after,request_id,created_at)
+                 VALUES('coin_purchase.refund_attempted',$1,'null',jsonb_build_object('tagged',true),$2,
+                        clock_timestamp()-interval '24 hours')",
+            )
+            .bind(order.order_id.to_string())
+            .bind(booking.request_id)
+            .execute(&h.pool)
+            .await?;
+        } else {
+            assert!(matches!(
+                dispatch.deliver(job).await,
+                Err(Error::Unavailable)
+            ));
+        }
+        sqlx::query(
+            "UPDATE outbox SET state='dead',attempts=max_attempts,leased_until=NULL WHERE id=$1",
+        )
+        .bind(job.id)
+        .execute(&h.pool)
+        .await?;
+        dispatch.clean().await?;
+        let (state, reserved, reason): (String, bool, Option<String>) = sqlx::query_as(
+            "SELECT state,EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$2),last_error
+             FROM outbox WHERE id=$1",
+        )
+        .bind(job.id)
+        .bind(booking.request_id)
+        .fetch_one(&h.pool)
+        .await?;
+        if expired {
+            assert_eq!((state.as_str(), reserved), ("dead", true));
+            assert_eq!(
+                reason.as_deref(),
+                Some("Stripe refund unconfirmed after idempotency window")
+            );
+            assert!(
+                remote
+                    .state
+                    .lock()
+                    .map_err(|_| "remote fixture lock")?
+                    .refunds
+                    .is_empty()
+            );
+        } else {
+            assert_eq!((state.as_str(), reserved), ("done", false));
+            {
+                let state = remote.state.lock().map_err(|_| "remote fixture lock")?;
+                assert_eq!(
+                    state.refunds,
+                    vec![(format!("refund:{}", booking.intent), 199); 2]
+                );
+                assert_eq!(state.refund_bodies[0], state.refund_bodies[1]);
+            }
+            h.assert_state(&order, OrderState::Paid, 60).await?;
+        }
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_reviewed_stripe_capture_resumes_after_checkout_binding() -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    // A signed capture arrives before a hosted session has been bound.
+    let capture = charge_capture(
+        &order,
+        "late_binding",
+        webhook::now()?,
+        authenticated_card(),
+    );
+    h.deliver(&capture, StatusCode::ACCEPTED).await?;
+    sqlx::query(
+        "UPDATE stripe_verified_events SET received_at=clock_timestamp()-interval '8 days'
+         WHERE event_id='evt_late_binding'",
+    )
+    .execute(&h.pool)
+    .await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_late_binding").await?, "review");
+    let mut conflicting = capture.clone();
+    conflicting["data"]["object"]["id"] = json!("ch_other");
+    h.deliver(&conflicting, StatusCode::CONFLICT).await?;
+
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    sqlx::query(
+        "UPDATE stripe_verified_events SET retry_at=now() WHERE event_id='evt_late_binding'",
+    )
+    .execute(&h.pool)
+    .await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_late_binding").await?, "applied");
+    assert_eq!(h.deliver(&capture, StatusCode::OK).await?["replay"], true);
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    let second = h.new_order().await?;
+    h.start(&second).await?;
+    let paid = qualified_event(
+        session(&second, "paid_late_capture", "completed", "paid"),
+        webhook::now()?,
+    );
+    h.deliver(&paid, StatusCode::ACCEPTED).await?;
+    sqlx::query(
+        "UPDATE stripe_verified_events SET received_at=clock_timestamp()-interval '8 days',retry_at=now()
+         WHERE event_id='evt_paid_late_capture'",
+    ).execute(&h.pool).await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_paid_late_capture").await?, "review");
+    h.assert_state(&second, OrderState::Processing, 100).await?;
+
+    let mut captured = charge_capture(
+        &second,
+        "separate_capture",
+        webhook::now()?,
+        authenticated_card(),
+    );
+    captured["type"] = json!("charge.captured");
+    h.deliver(&captured, StatusCode::OK).await?;
+    sqlx::query(
+        "UPDATE stripe_verified_events SET retry_at=now() WHERE event_id='evt_paid_late_capture'",
+    )
+    .execute(&h.pool)
+    .await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_paid_late_capture").await?, "applied");
+    let reconciled = h.coins.reconcile(h.payer, second.request_id).await?;
+    assert_eq!(reconciled.state, OrderState::Paid);
+    h.assert_state(&second, OrderState::Paid, 200).await?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_checkout_configuration_fences_quote_and_order_creation() -> TestResult {
+    let (h, _) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let dir = std::env::temp_dir().join(format!("stripe-checkout-config-{}", Uuid::now_v7()));
+    std::fs::create_dir(&dir)?;
+    let key = dir.join("key");
+    let webhook = dir.join("webhook");
+    std::fs::write(&key, KEY)?;
+    std::fs::write(&webhook, SECRET)?;
+    let vars = BTreeMap::from([
+        ("OTERYN_STRIPE_ENABLED", "true".into()),
+        ("OTERYN_STRIPE_MERCHANT_ACCOUNT", MERCHANT.into()),
+        ("OTERYN_ENV", "production".into()),
+        ("OTERYN_PUBLIC_ORIGIN", ORIGIN.into()),
+        ("PORTAL_COIN_PACKAGES", PACKAGE.into()),
+        ("OTERYN_STRIPE_SECRET_KEY_FILE", key.display().to_string()),
+        (
+            "OTERYN_STRIPE_WEBHOOK_SECRET_FILE",
+            webhook.display().to_string(),
+        ),
+        ("OTERYN_PAYMENTS_ENABLED", "true".into()),
+        ("OTERYN_COIN_MATURITY_ENABLED", "true".into()),
+    ]);
+
+    let (_, provider) = StripeProvider::configured(h.pool.clone(), |key| vars.get(key).cloned())
+        .ok_or("valid provider")?;
+    let ready = h.service(&provider)?;
+    let catalogue = ready.catalogue(h.payer, None).await?;
+    let package = catalogue.packages.first().ok_or("valid quote")?;
+    let input = CoinOrderRequest {
+        request_id: Uuid::now_v7(),
+        package_id: package.id,
+        quote_id: package.quote_id,
+        character_id: None,
+    };
+    for missing in ["OTERYN_PAYMENTS_ENABLED", "OTERYN_COIN_MATURITY_ENABLED"] {
+        let (_, provider) = StripeProvider::configured(h.pool.clone(), |key| {
+            vars.get(key).filter(|_| key != missing).cloned()
+        })
+        .ok_or("existing webhook and recovery still configured")?;
+        let incomplete = h.service(&provider)?;
+        assert!(matches!(
+            incomplete.catalogue(h.payer, None).await,
+            Err(CoinError::Unavailable)
+        ));
+        assert!(matches!(
+            incomplete.create_order(h.payer, &input).await,
+            Err(CoinError::Unavailable)
+        ));
+    }
+    let order = ready.create_order(h.payer, &input).await?;
+    assert_eq!(order.state, OrderState::AwaitingPayment);
+    std::fs::remove_dir_all(dir)?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn stripe_setup_subscribes_to_both_capture_events() -> TestResult {
+    let setup = include_str!("../../../../docs/payments-stripe.md");
+    let capture_kinds = ["charge.succeeded", "charge.captured"];
+    for kind in capture_kinds {
+        assert!(
+            setup.contains(&format!("- `{kind}`")),
+            "missing Stripe subscription: {kind}"
+        );
+    }
+
+    let (h, _) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    let now = webhook::now()?;
+    let checkout = qualified_event(session(&order, "setup_paid", "completed", "paid"), now);
+    h.deliver(&checkout, StatusCode::ACCEPTED).await?;
+    h.assert_state(&order, OrderState::AwaitingPayment, 0)
+        .await?;
+    let mut invalid = charge_capture(&order, "setup_short_capture", now, authenticated_card());
+    invalid["data"]["object"]["amount_captured"] = json!(1);
+    h.deliver(&invalid, StatusCode::BAD_REQUEST).await?;
+    for (index, kind) in capture_kinds.into_iter().enumerate() {
+        let mut capture = charge_capture(
+            &order,
+            &format!("setup_capture_{index}"),
+            now,
+            authenticated_card(),
+        );
+        capture["type"] = json!(kind);
+        h.deliver(&capture, StatusCode::OK).await?;
+        h.assert_state(&order, OrderState::Paid, 100).await?;
+    }
+    h.close().await
 }

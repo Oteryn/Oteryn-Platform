@@ -263,8 +263,29 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         Err(Error::IllegalTransition)
     }
 
-    /// A duplicate event is a no-op, including concurrent deliveries. Validation, state change,
-    /// invoice and outbox enqueue either all commit or all roll back.
+    /// A payer can retry a dead, already-paid browser checkout. The payment
+    /// intent lock serializes the retry with credit and provider reversal.
+    pub async fn retry_browser_top_up(&self, intent: Uuid, payer: Uuid) -> Result<(), Error> {
+        self.enabled()?;
+        if self.provider.name() != "test" {
+            return Err(Error::Disabled);
+        }
+        let mut tx = self.pool.begin().await?;
+        if prepare_intent_account(&mut tx, intent, self.provider.name()).await? != payer {
+            return Err(Error::NotFound);
+        }
+        sqlx::query("SELECT id FROM payment_intents WHERE id=$1 FOR UPDATE")
+            .bind(intent)
+            .fetch_one(&mut *tx)
+            .await?;
+        retry_browser_top_up_in(&mut tx, intent, payer, Some(payer)).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Replays preserve the original payment, invoice and job key. A verified
+    /// success replay can return its dead browser credit job to the worker.
+    /// Validation, payment state and outbox changes commit together.
     pub async fn webhook(&self, body: &[u8], signature: &[u8]) -> Result<WebhookOutcome, Error> {
         self.enabled()?;
         if body.len() > 65536 {
@@ -315,6 +336,9 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
                 .fetch_one(&mut *tx).await?;
             if !same {
                 return Err(Error::InvalidInput);
+            }
+            if event.state == IntentState::Succeeded && self.provider.name() == "test" {
+                retry_browser_top_up_in(&mut tx, event.intent_id, account_id, None).await?;
             }
             tx.commit().await?;
             return Ok(WebhookOutcome::Replay);
@@ -399,6 +423,61 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         tx.commit().await?;
         Ok(WebhookOutcome::Applied)
     }
+}
+
+/// Reuse the exact enqueued job and wallet operation key. A dead letter alone
+/// cannot establish that the checkout was paid or that credit is still owed.
+async fn retry_browser_top_up_in(
+    tx: &mut sqlx::PgConnection,
+    intent: Uuid,
+    payer: Uuid,
+    actor: Option<Uuid>,
+) -> Result<(), Error> {
+    let job: Option<Uuid> = sqlx::query_scalar(
+        "SELECT j.id FROM outbox j
+         JOIN payment_intents i ON i.id::text=j.idempotency_key
+         JOIN store_web_topups t ON t.payment_intent_id=i.id AND t.account_id=i.account_id
+            AND t.minor_units=i.amount AND t.currency=i.currency
+         JOIN invoices v ON v.intent_id=i.id AND v.account_id=i.account_id
+            AND v.amount=i.amount AND v.currency=i.currency
+         WHERE i.id=$1 AND i.account_id=$2 AND i.provider='test' AND i.state='succeeded'
+           AND t.coins BETWEEN 1 AND $3
+           AND j.kind='wallet.top_up' AND j.state='dead'
+           AND j.payload=jsonb_build_object('intent_id',i.id,'account_id',i.account_id,
+                                           'amount',i.amount,'currency',i.currency)
+           AND EXISTS (SELECT FROM payment_events e WHERE e.intent_id=i.id
+                       AND e.provider=i.provider AND e.state='succeeded')
+           AND NOT EXISTS (SELECT FROM wallet_operations w WHERE w.id=i.id)
+         FOR UPDATE OF j",
+    )
+    .bind(intent)
+    .bind(payer)
+    .bind(oteryn_wallet::MAX_BALANCE)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(job) = job
+        && !approved_refund_in(tx, intent).await?
+    {
+        sqlx::query(
+            "UPDATE outbox SET state='pending',attempts=0,run_after=now(),
+                               leased_until=NULL,last_error=NULL,updated_at=now()
+             WHERE id=$1",
+        )
+        .bind(job)
+        .execute(&mut *tx)
+        .await?;
+        crate::coin_store::audit_order(
+            tx,
+            actor,
+            "wallet.top_up.requeued",
+            &intent.to_string(),
+            intent,
+            serde_json::json!({"job":job,"state":"dead"}),
+            serde_json::json!({"job":job,"state":"pending"}),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn browser_refunds_enabled() -> bool {

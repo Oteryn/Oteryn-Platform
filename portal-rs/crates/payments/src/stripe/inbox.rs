@@ -430,6 +430,23 @@ impl Service {
                 SELECT e.event_id FROM stripe_verified_events e
                 WHERE environment=$1 AND merchant=$2 AND retry_at<=clock_timestamp()
                   AND (outcome='pending' OR (
+                       outcome='review' AND EXISTS (
+                         SELECT FROM stripe_checkout_requests r
+                         JOIN stripe_checkouts s USING(order_id)
+                         WHERE r.environment=e.environment AND r.merchant=e.merchant
+                           AND r.status='bound'
+                           AND ((e.effect->'action' ? 'Capture'
+                                 AND s.payment_intent=e.effect->>'payment_intent')
+                             OR (r.order_id::text=e.effect->'action'->'Checkout'->>'order'
+                                 AND s.session_id=e.effect->'action'->'Checkout'->>'session'
+                                 AND (e.effect->'action'->'Checkout'->>'state'<>'succeeded'
+                                      OR (s.payment_intent IS NULL AND e.effect->>'payment_intent' IS NOT NULL)
+                                      OR EXISTS (
+                                        SELECT FROM stripe_capture_evidence c
+                                        WHERE c.order_id=r.order_id AND c.environment=r.environment
+                                          AND c.merchant=r.merchant
+                                      ))))
+                       )) OR (
                        outcome IN ('review','rejected','illegal_transition') AND EXISTS (
                          SELECT FROM stripe_capture_evidence c
                          WHERE c.environment=e.environment AND c.merchant=e.merchant

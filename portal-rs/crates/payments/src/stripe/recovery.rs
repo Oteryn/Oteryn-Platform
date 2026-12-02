@@ -44,6 +44,9 @@ impl StripeProvider {
         operation: Uuid,
         amount: &Amount,
     ) -> Result<String, Error> {
+        if !self.checkout_ready {
+            return Err(Error::Disabled);
+        }
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         let (order, coins, started, policy): (Uuid, i64, bool, Option<String>) = sqlx::query_as(
