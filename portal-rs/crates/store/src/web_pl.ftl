@@ -36,6 +36,7 @@ checkout-pending = Wybierz wynik płatności testowej.
 checkout-succeeded = Płatność przyjęta, środki zostaną zaksięgowane po przetworzeniu.
 checkout-failed = Płatność odrzucona lub anulowana. Nie przyznano coinów.
 checkout-refunded = Płatność zwrócona.
+checkout-chargeback = Płatność cofnięta w ramach procedury chargeback.
 checkout-credited = Płatność przyjęta, coiny zostały zaksięgowane.
 
 coins-label = Coiny

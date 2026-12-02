@@ -287,7 +287,7 @@ async fn execute<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook>(
                 return Err(Refusal::UnknownAccount.into());
             }
             let r = ledger
-                .operation(key)
+                .legacy_operation(key)
                 .await?
                 .ok_or(Refusal::UnknownAccount)?;
             return legacy_receipt(ledger, r).await;

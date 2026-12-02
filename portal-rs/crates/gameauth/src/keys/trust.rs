@@ -482,13 +482,7 @@ async fn database_seconds(connection: &mut PgConnection) -> Result<u64, KeyError
 /// The witness fault as an `Unavailable` cause at the caller's source line.
 #[track_caller]
 fn witness_fault(fault: &WitnessFault) -> KeyError {
-    unavailable(match *fault {
-        WitnessFault::LockBusy => CauseKind::LockBusy,
-        WitnessFault::Io(kind) => CauseKind::Io(kind),
-        WitnessFault::Blocking => CauseKind::Blocking,
-        WitnessFault::Integrity => CauseKind::Integrity,
-        WitnessFault::Entropy => CauseKind::Entropy,
-    })
+    unavailable(fault.cause_kind())
 }
 pub(super) fn decode_key(encoded: &str) -> Result<[u8; 32], KeyError> {
     let bytes = URL_SAFE_NO_PAD

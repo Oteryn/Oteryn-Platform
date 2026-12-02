@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -163,6 +165,66 @@ class ApprovalTests(unittest.TestCase):
                 current_manifest=self.manifest,
                 current_branches={"old/a": "c" * 40, "old/b": "b" * 40},
             )
+
+
+class LiveTreeAndClaimTests(unittest.TestCase):
+    def test_same_patch_id_with_different_indentation_is_not_incorporation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", tmp, *args], text=True).strip()
+
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture")
+            source = root / "page.py"
+            source.write_text("if enabled:\n    run()\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            git("switch", "-qc", "candidate")
+            source.write_text("if enabled:\n    run()\n    finish()\n")
+            git("commit", "-qam", "conditional")
+            candidate = git("rev-parse", "HEAD")
+            git("switch", "-q", "main")
+            source.write_text("if enabled:\n    run()\nfinish()\n")
+            git("commit", "-qam", "unconditional")
+            result = audit.branch_relation(root, git("rev-parse", "HEAD"), candidate)
+        self.assertEqual(0, result["patch_unique_commit_count"])
+        self.assertFalse(result["incorporated"])
+
+    def test_claims_only_use_frontmatter_and_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / audit.ACTIVE_TASKS_PATH
+            tasks.mkdir(parents=True)
+            path = tasks / "current.md"
+            path.write_text(
+                "---\nbranch: task/previous\nlock_branch: task/lock\n---\n"
+                "branch: old/historical\n\n"
+                "## Context checkpoint\n\n```yaml\nbranch: task/current # claim\n```\n"
+            )
+            self.assertEqual(
+                {"task/current": [path.as_posix()], "task/lock": [path.as_posix()]},
+                audit.active_task_branches(root),
+            )
+
+    def test_duplicate_fields_cannot_hide_an_active_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / audit.ACTIVE_TASKS_PATH
+            tasks.mkdir(parents=True)
+            path = tasks / "current.md"
+            for section in ("frontmatter", "checkpoint"):
+                for key in ("branch", "lock_branch"):
+                    with self.subTest(section=section, key=key):
+                        fields = f"{key}: task/live\n{key}: none\n"
+                        if section == "frontmatter":
+                            path.write_text(f"---\n{fields}---\n")
+                        else:
+                            path.write_text(f"## Context checkpoint\n\n```yaml\n{fields}```\n")
+                        with self.assertRaisesRegex(audit.ValidationError, f"duplicate task branch field '{key}'"):
+                            audit.active_task_branches(root)
 
 
 if __name__ == "__main__":

@@ -158,7 +158,13 @@ where
     ) -> FutureResult<'_, Vec<oteryn_wallet::HistoryEntry>> {
         Box::pin(async move {
             self.wallet
-                .history(account, oteryn_wallet::HistoryPage { before, limit: 25 })
+                .history(
+                    account,
+                    oteryn_wallet::HistoryPage {
+                        before,
+                        limit: super::HISTORY_PAGE_SIZE as u16 + 1,
+                    },
+                )
                 .await
                 .map_err(Error::from)
         })

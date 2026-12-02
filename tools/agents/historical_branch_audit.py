@@ -12,6 +12,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+import checkpoint
+
 from branch_lifecycle import ApiError, GitHubClient, ValidationError
 
 ISSUE_NUMBER = 1068
@@ -20,7 +22,7 @@ CONFIRMATION = "DELETE_REVIEWED_HISTORICAL_REDUNDANT_BRANCHES_ISSUE_1068"
 DEFAULT_APPROVAL_PATH = Path("docs/agents/HISTORICAL_BRANCH_DELETION_APPROVAL.json")
 ACTIVE_TASKS_PATH = Path("docs/agents/tasks/active")
 FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-TASK_BRANCH_RE = re.compile(r"^\s*(?:branch|lock_branch):\s*([^\s#]+)\s*$", re.MULTILINE)
+TASK_BRANCH_RE = re.compile(r"^(branch|lock_branch):[ \t]*(.*)$", re.MULTILINE)
 RESERVED_PURPOSE_RE = re.compile(r"(?:^|[-_/])(backup|rollback|recovery)(?:$|[-_/])", re.IGNORECASE)
 PLACEHOLDER_BRANCHES = {"", "none", "null", "unknown", "n/a", "pending"}
 
@@ -182,9 +184,6 @@ def branch_relation(root: Path, main_sha: str, branch_sha: str) -> dict[str, Any
     elif tree_equal:
         incorporated = True
         proof = "TREE_EQUAL_TO_MAIN"
-    elif not unique_merges and not patch_unique:
-        incorporated = True
-        proof = "PATCH_EQUIVALENT_TO_MAIN"
     else:
         incorporated = False
         proof = "UNIQUE_HISTORY_REMAINS"
@@ -309,11 +308,23 @@ def active_task_branches(root: Path) -> dict[str, list[str]]:
         if path.name.casefold() == "readme.md":
             continue
         text = path.read_text(encoding="utf-8")
-        for match in TASK_BRANCH_RE.finditer(text):
-            branch = match.group(1).strip().strip("'\"")
-            if branch.casefold() in PLACEHOLDER_BRANCHES:
-                continue
-            result.setdefault(branch, []).append(path.as_posix())
+        frontmatter = re.match(r"\A---[ \t]*\n(.*?)^---[ \t]*$", text, re.M | re.S)
+        block = checkpoint.extract_checkpoint_block(text, source=path)
+        fields = [frontmatter.group(1)] if frontmatter else []
+        if block is not None:
+            fields.append(block)
+        claims: dict[str, str] = {}
+        for section in fields:
+            current: dict[str, str] = {}
+            for match in TASK_BRANCH_RE.finditer(section):
+                key, value = match.groups()
+                if key in current:
+                    raise ValidationError(f"{path}: duplicate task branch field {key!r}")
+                current[key] = checkpoint._scalar(value)
+            claims.update(current)
+        for branch in sorted(set(claims.values())):
+            if branch.casefold() not in PLACEHOLDER_BRANCHES and not any(char.isspace() for char in branch):
+                result.setdefault(branch, []).append(path.as_posix())
     return result
 
 

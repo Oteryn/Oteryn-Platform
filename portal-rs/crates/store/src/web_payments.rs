@@ -240,7 +240,8 @@ impl TopUps for PaymentTopUps {
                     IntentState::Succeeded if credited => "checkout-credited",
                     IntentState::Succeeded => "checkout-succeeded",
                     IntentState::Failed => "checkout-failed",
-                    IntentState::Refunded | IntentState::Chargeback => "checkout-refunded",
+                    IntentState::Refunded => "checkout-refunded",
+                    IntentState::Chargeback => "checkout-chargeback",
                 }
                 .into(),
             }))

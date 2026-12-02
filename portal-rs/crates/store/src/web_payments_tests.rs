@@ -242,6 +242,13 @@ async fn browser_payment_replay(retry_dead: bool) -> TestResult {
                 .await?;
         assert_eq!(events, 1);
         if action == "pay" {
+            // Simulate an older checkout interrupted after publishing its intent.
+            sqlx::query(
+                "UPDATE store_web_topups SET payment_intent_id=NULL WHERE payment_intent_id=$1",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await?;
             use crate::worker::Handler;
             let (job_id, payload): (Uuid, String) = sqlx::query_as("SELECT id,payload::text FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1").bind(id.to_string()).fetch_one(&pool).await?;
             let job = oteryn_db::outbox::Job {
@@ -254,6 +261,7 @@ async fn browser_payment_replay(retry_dead: bool) -> TestResult {
                 pool: pool.clone(),
                 payments_enabled: true,
                 wallet_enabled: true,
+                capacity_refunds_enabled: false,
             };
             if retry_dead {
                 let jobs = oteryn_db::outbox::claim(&pool, 10, 60).await?;
@@ -265,6 +273,9 @@ async fn browser_payment_replay(retry_dead: bool) -> TestResult {
                 delivery.run(&job).await?;
             }
             delivery.run(&job).await?;
+            let linked: bool = sqlx::query_scalar("SELECT payment_intent_id=$1 FROM store_web_topups WHERE intended_payment_intent_id=$1")
+                .bind(id).fetch_one(&pool).await?;
+            assert!(linked);
             let balance: i64 = sqlx::query_scalar(
                 "SELECT SUM(available_delta)::bigint FROM wallet_entries WHERE account_id=$1",
             )
@@ -291,7 +302,7 @@ async fn browser_payment_replay(retry_dead: bool) -> TestResult {
                 .map_err(|e| format!("{e:?}"))?
                 .ok_or("missing charged-back checkout")?;
             assert!(!reversed.pending);
-            assert_eq!(reversed.status, "checkout-refunded");
+            assert_eq!(reversed.status, "checkout-chargeback");
         }
     }
     // Keep the three checkout intents and their append-only payment records.
@@ -593,6 +604,7 @@ async fn postgres_dummy_checkout_browser_360px() -> TestResult {
             pool: worker_pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         };
         loop {
             let jobs = match oteryn_db::outbox::claim(&worker_pool, 10, 30).await {
@@ -766,8 +778,8 @@ async fn postgres_checkout_resumes_after_claim_and_after_intent_commit() -> Test
     use tower::ServiceExt;
     for table in ["payment_intents", "store_web_topups"] {
         let operation = Uuid::now_v7();
-        // Fail before intent commit, then independently after intent commit at
-        // the link writer. The claim survives either transaction's rollback.
+        // Either an intent insert failure or a link failure rolls back the
+        // entire intent publication. The pre-existing claim survives.
         sqlx::raw_sql("CREATE FUNCTION interrupt_checkout() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected checkout interruption'; END $$").execute(&pool).await?;
         let trigger = if table == "payment_intents" {
             "CREATE TRIGGER interrupt_checkout BEFORE INSERT ON payment_intents FOR EACH ROW EXECUTE FUNCTION interrupt_checkout()"
@@ -792,7 +804,7 @@ async fn postgres_checkout_resumes_after_claim_and_after_intent_commit() -> Test
             .bind(reserved)
             .fetch_one(&pool)
             .await?;
-        assert_eq!(count, i64::from(table == "store_web_topups"));
+        assert_eq!(count, 0, "intent published without its checkout link");
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP TRIGGER interrupt_checkout ON {table}; DROP FUNCTION interrupt_checkout()"
         )))

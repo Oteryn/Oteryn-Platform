@@ -68,26 +68,60 @@ async fn audit02_resend_locales_share_source_budget_and_cooldown()
 }
 
 #[tokio::test]
-async fn verification_preserves_unrelated_session_and_logs_out_own_account()
--> Result<(), Box<dyn std::error::Error>> {
-    verify_session_ownership(false).await
+async fn verification_preserves_legacy_oauth_return() -> Result<(), Box<dyn std::error::Error>> {
+    let target = "/oauth/authorize?response_type=code&client_id=oteryn-client&state=s%20t";
+    verify_legacy_oauth_return(serde_json::json!(target), Some(target)).await
 }
 
 #[tokio::test]
-async fn verification_preserves_rotated_unrelated_session() -> Result<(), Box<dyn std::error::Error>>
-{
-    verify_session_ownership(true).await
+async fn verification_discards_invalid_legacy_oauth_return()
+-> Result<(), Box<dyn std::error::Error>> {
+    for stored in [
+        serde_json::json!("//elsewhere.example.test/oauth/authorize?state=s"),
+        serde_json::json!({"target": "/oauth/authorize?state=s"}),
+    ] {
+        verify_legacy_oauth_return(stored, None).await?;
+    }
+    Ok(())
 }
 
-async fn verify_session_ownership(rotated: bool) -> Result<(), Box<dyn std::error::Error>> {
+async fn verify_legacy_oauth_return(
+    stored: serde_json::Value,
+    expected: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
-    let a: oteryn_identity::AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale) VALUES('verify-a@example.test','unused','en') RETURNING id").fetch_one(&db.pool).await?;
-    let b: oteryn_identity::AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale) VALUES('verify-b@example.test','unused','en') RETURNING id").fetch_one(&db.pool).await?;
-    let raw = "c".repeat(64);
+    let id: AccountId = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-oauth@example.test','unused','en') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let raw = "a".repeat(64);
     let hash = Sha256::digest(raw.as_bytes()).to_vec();
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,$2,'regression',repeat('d',64),now()+interval '1 hour',now()+interval '1 day')").bind(&hash).bind(a).execute(&db.pool).await?;
+    let csrf = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,data)
+         VALUES($1,'regression',$2,now()+interval '1 hour',now()+interval '1 day',$3)",
+    )
+    .bind(&hash)
+    .bind(&csrf)
+    .bind(serde_json::json!({
+        "oauth_return": stored,
+        "referral.code": "invite-code",
+        "mfa_pending": "old-challenge"
+    }))
+    .execute(&db.pool)
+    .await?;
+    let token = "c".repeat(64);
+    sqlx::query(
+        "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+         VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+    )
+    .bind(id)
+    .bind(verify::token_hash(&token))
+    .execute(&db.pool)
+    .await?;
     let app = crate::router(
         AppState {
             db: db.pool.clone(),
@@ -97,9 +131,114 @@ async fn verify_session_ownership(rotated: bool) -> Result<(), Box<dyn std::erro
     .layer(Extension(ConnectInfo(
         "192.0.2.81:1234".parse::<std::net::SocketAddr>()?,
     )));
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/en/verify-email?token={token}"))
+                .header("x-csrf-token", &csrf)
+                .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("set-cookie"));
+    let form = app
+        .oneshot(
+            Request::get("/en/verify-email/resend")
+                .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(form.status(), StatusCode::OK);
+    let cookie = form.headers()["set-cookie"].to_str()?;
+    let fresh = cookie
+        .strip_prefix(&format!("{}=", crate::session::COOKIE_NAME))
+        .and_then(|rest| rest.split_once(';'))
+        .ok_or("missing replacement session cookie")?
+        .0;
+    assert_ne!(fresh, raw);
+    let (account, fresh_csrf, data): (Option<AccountId>, String, serde_json::Value) =
+        sqlx::query_as("SELECT account_id,csrf_token,data FROM web_sessions WHERE id_hash=$1")
+            .bind(Sha256::digest(fresh.as_bytes()).to_vec())
+            .fetch_one(&db.pool)
+            .await?;
+    assert!(account.is_none());
+    assert_ne!(fresh_csrf, csrf);
+    assert_eq!(data["referral.code"], "invite-code");
+    assert!(data.get("mfa_pending").is_none());
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1)"
+        )
+        .bind(hash)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    db.close().await?;
+    assert_eq!(
+        data.get("oauth_return"),
+        expected.map(serde_json::Value::from).as_ref()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn verification_preserves_unrelated_session_and_logs_out_own_account()
+-> Result<(), Box<dyn std::error::Error>> {
+    verify_session_ownership(SessionCase::SignedIn).await
+}
+
+#[tokio::test]
+async fn verification_preserves_rotated_unrelated_session() -> Result<(), Box<dyn std::error::Error>>
+{
+    verify_session_ownership(SessionCase::Rotated).await
+}
+
+#[tokio::test]
+async fn verification_preserves_concurrent_sign_in_cookie() -> Result<(), Box<dyn std::error::Error>>
+{
+    verify_session_ownership(SessionCase::ConcurrentSignIn).await
+}
+
+#[derive(PartialEq)]
+enum SessionCase {
+    SignedIn,
+    Rotated,
+    ConcurrentSignIn,
+}
+
+async fn verify_session_ownership(case: SessionCase) -> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let a: oteryn_identity::AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale) VALUES('verify-a@example.test','unused','en') RETURNING id").fetch_one(&db.pool).await?;
+    let b: oteryn_identity::AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale) VALUES('verify-b@example.test','unused','en') RETURNING id").fetch_one(&db.pool).await?;
+    let raw = "c".repeat(64);
+    let hash = Sha256::digest(raw.as_bytes()).to_vec();
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,$2,'regression',repeat('d',64),now()+interval '1 hour',now()+interval '1 day')").bind(&hash).bind((case != SessionCase::ConcurrentSignIn).then_some(a)).execute(&db.pool).await?;
+    let app = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .layer(Extension(ConnectInfo(
+        "192.0.2.81:1234".parse::<std::net::SocketAddr>()?,
+    )));
+    let rotated = case != SessionCase::SignedIn;
     if rotated {
         // Model the committed state of a concurrent rotation at the verification boundary.
-        sqlx::query("CREATE FUNCTION rotate_fixture() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE web_sessions SET id_hash=decode(repeat('12',32),'hex'),sudo_until=now()+interval '1 minute'; RETURN NEW; END $$").execute(&db.pool).await?;
+        sqlx::query(
+            "CREATE FUNCTION rotate_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                UPDATE web_sessions SET id_hash=decode(repeat('12',32),'hex'),
+                    account_id=COALESCE(account_id,(SELECT id FROM accounts WHERE id<>NEW.id)),
+                    sudo_until=now()+interval '1 minute';
+                RETURN NEW;
+            END $$",
+        )
+        .execute(&db.pool)
+        .await?;
         sqlx::query("CREATE TRIGGER rotate_fixture AFTER UPDATE OF email_verified_at ON accounts FOR EACH ROW EXECUTE FUNCTION rotate_fixture()").execute(&db.pool).await?;
     }
     for (id, token) in [(b, "e".repeat(64)), (a, "f".repeat(64))] {
@@ -125,6 +264,7 @@ async fn verify_session_ownership(rotated: bool) -> Result<(), Box<dyn std::erro
                 alive,
                 "verification must preserve the rotated unrelated session"
             );
+            assert!(!response.headers().contains_key("set-cookie"));
             break;
         }
         let verified: bool = sqlx::query_scalar(

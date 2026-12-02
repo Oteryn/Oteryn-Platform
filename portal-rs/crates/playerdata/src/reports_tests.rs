@@ -129,12 +129,12 @@ fn localized_pages_escape_notes() -> TestResult {
             std::fs::write(format!("{directory}/note-{}.html", locale.code()), &html)?;
         }
         let report = build(id(1), Week::new(START, NOW)?, snapshot(id(1)))?;
-        assert!(!render::weekly(locale, &report, "")?.contains("604800"));
+        let settings =
+            render::email_settings(locale, START, "token", &EmailPreference::default(), true)?;
+        let html = render::weekly(locale, &report, &settings)?;
+        assert!(!html.contains("604800"));
         if let Ok(directory) = std::env::var("PORTAL_REPORTS_RENDER_DIR") {
-            std::fs::write(
-                format!("{directory}/week-{}.html", locale.code()),
-                render::weekly(locale, &report, "")?,
-            )?;
+            std::fs::write(format!("{directory}/week-{}.html", locale.code()), html)?;
         }
     }
     Ok(())
@@ -771,10 +771,15 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         journal_request(&disabled, &report, "a", None).await?.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let app = http::configured_router_from(db.pool.clone(), |key| match key {
+    let report_settings = |key: &str| match key {
         "OTERYN_JOURNAL_REPORTS_ENABLED" => Some("true".into()),
         "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
         _ => None,
+    };
+    let app = http::configured_router_from(db.pool.clone(), report_settings);
+    let smtp_app = http::configured_router_from(db.pool.clone(), |key| match key {
+        weekly::DELIVERY_MODE_ENV => Some("smtp".into()),
+        _ => report_settings(key),
     });
     for format in ["html", "csv&dataset=drops", "json"] {
         let (status, body) =
@@ -786,6 +791,63 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         journal_request(&app, &format!("{report}&format=json"), "b", None).await?;
     assert_ne!(status, StatusCode::OK);
     assert!(!foreign.contains("item:ruby"));
+
+    let csrf = format!("_csrf={}", "c".repeat(64));
+    let (service, _) = db.service();
+    for lang in ["pl", "en"] {
+        let page = format!("/{lang}/account/journal/reports?week={week}");
+        let email = format!("/{lang}/account/journal/reports/email");
+        let (_, smtp_html) = journal_request(&smtp_app, &page, "a", None).await?;
+        let revision = form_revision(&smtp_html)?;
+        let optin = format!("{csrf}&revision={revision}&enabled=true");
+        assert_eq!(
+            journal_request(&app, &email, "a", Some(&optin)).await?.0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{lang}: opt-in while weekly delivery is off"
+        );
+        assert!(!service.email_enabled(id(1)).await?);
+        let (status, html) = journal_request(&app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!html.contains("action=\"reports/email\""));
+
+        let (status, html) = journal_request(&smtp_app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(html.contains("name=\"enabled\" value=\"true\">"));
+        assert!(html.contains(&render::message(Locale::parse(lang)?, "optin")?));
+        assert_eq!(
+            journal_request(&smtp_app, &email, "a", Some(&optin))
+                .await?
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(service.email_enabled(id(1)).await?);
+
+        let (status, html) = journal_request(&app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(html.contains("action=\"reports/email\""));
+        assert!(html.contains(&render::message(Locale::parse(lang)?, "email-withdraw")?));
+        assert!(!html.contains("name=\"enabled\""));
+        let optout = format!("{csrf}&revision={}", form_revision(&html)?);
+        let invalid = format!("{optout}&enabled=false");
+        for (body, status) in [
+            ("_csrf=wrong", StatusCode::FORBIDDEN),
+            (invalid.as_str(), StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            assert_eq!(
+                journal_request(&app, &email, "a", Some(body)).await?.0,
+                status
+            );
+            assert!(service.email_enabled(id(1)).await?);
+        }
+        assert_eq!(
+            journal_request(&app, &email, "a", Some(&optout)).await?.0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(!service.email_enabled(id(1)).await?);
+        let (status, html) = journal_request(&app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!html.contains("action=\"reports/email\""));
+    }
 
     let form = |revision| {
         format!(

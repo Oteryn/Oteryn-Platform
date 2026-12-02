@@ -117,8 +117,19 @@ def load_contract(path: Path | None = None) -> GovernanceContract:
     )
 
 
-def _scalar(value: str) -> str:
+def _strip_scalar_comment(value: str) -> str:
     value = value.strip()
+    if value.startswith(('"', "'")):
+        # Skip escaped double quotes and doubled single quotes in the quoted scalar.
+        quoted = re.match(r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')""", value)
+        if quoted and re.fullmatch(r"(?:[ \t]+#.*)?", value[quoted.end():]):
+            return quoted.group()
+        return value
+    return re.split(r"(?:^|[ \t]+)#", value, maxsplit=1)[0]
+
+
+def _scalar(value: str) -> str:
+    value = _strip_scalar_comment(value)
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
         return value[1:-1]
     return value
@@ -174,7 +185,7 @@ def parse_checkpoint_block(block: str, *, source: Path | None = None) -> dict[st
                 raise CheckpointError(f"{location}:{lineno}: invalid top-level checkpoint line")
             key, value = stripped.split(":", 1)
             key = key.strip()
-            value = value.strip()
+            value = _strip_scalar_comment(value)
             if key in seen_top_level:
                 raise CheckpointError(f"{location}:{lineno}: duplicate top-level key {key!r}")
             seen_top_level.add(key)
@@ -289,7 +300,7 @@ def validate_checkpoint(
         )
 
     status = str(data.get("status", "")).strip()
-    if status and status not in contract.allowed_statuses:
+    if status not in contract.allowed_statuses:
         errors.append(
             f"{location}: unsupported checkpoint status {status!r}; expected one of "
             f"{', '.join(sorted(contract.allowed_statuses))}"

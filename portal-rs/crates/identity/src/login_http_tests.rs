@@ -616,15 +616,18 @@ async fn stale_logout_response_order(logout_first: bool) -> TestResult {
     .execute(pool)
     .await?;
     let app = router(pool.clone(), true, SessionLayer::new(pool.clone())).merge(
-        crate::credentials_http::router(oteryn_identity::credentials::Credentials {
-            pool: pool.clone(),
-            enabled: true,
-            revoker: Arc::new(oteryn_identity::credentials::TransactionalRevoker),
-            notifications: Arc::new(
-                oteryn_identity::sessions::security_notifications(pool.clone())
-                    .map_err(|error| error.to_string())?,
-            ),
-        }),
+        crate::credentials_http::router(
+            oteryn_identity::credentials::Credentials {
+                pool: pool.clone(),
+                enabled: true,
+                revoker: Arc::new(oteryn_identity::credentials::TransactionalRevoker),
+                notifications: Arc::new(
+                    oteryn_identity::sessions::security_notifications(pool.clone())
+                        .map_err(|error| error.to_string())?,
+                ),
+            },
+            false,
+        ),
     );
     let old_cookie = format!("{}={raw}", session::COOKIE_NAME);
     let mut logout_request = request("POST", "/en/logout", &old_cookie, "")?;

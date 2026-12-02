@@ -38,9 +38,12 @@ if [[ "$root_source" == "$device"* ]]; then
   fail "refusing to touch the root-system block device"
 fi
 
+if ! mount_status="$(lsblk -nrpo NAME,MOUNTPOINT "$device")" || [[ -z "$mount_status" ]]; then
+  fail "lsblk could not inspect the evidence device; refusing to format it"
+fi
 while read -r name mounted; do
   [[ -z "${mounted:-}" ]] || fail "device or child is mounted: $name -> $mounted"
-done < <(lsblk -nrpo NAME,MOUNTPOINT "$device")
+done <<<"$mount_status"
 
 # Only a deliberately blank second virtual/physical disk is accepted. Existing
 # signatures are never wiped automatically, and an inspection failure is a

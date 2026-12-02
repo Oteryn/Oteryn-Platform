@@ -93,6 +93,7 @@ pub struct GameBoundary {
     local: Arc<dyn Boundary>,
     recovery: Arc<dyn RecoveryFence>,
     publisher: Option<VerifyingKey>,
+    portfolio_authority: String,
     authority: String,
 }
 impl GameBoundary {
@@ -118,6 +119,7 @@ impl GameBoundary {
             local,
             recovery,
             publisher: publisher.into(),
+            portfolio_authority: authority.clone(),
             authority,
         })
     }
@@ -180,21 +182,10 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
         let intent = Intent::parse(&intent_raw)?;
-        // A delayed resolution commit acknowledges the original decision. A delayed
-        // refusal records the terminal outcome for reconciliation.
+        // Retain delayed decisions in their original generation. Finalization
+        // still requires independently refreshed proof for a historical close.
         let decided_generation = wire::number(&receipt.recovery_generation, true)?;
-        let resolution = intent.command == "ResolveAccountClosure";
-        let historical = ((resolution && receipt.outcome == "COMMITTED")
-            || receipt.outcome == "REJECTED")
-            && decided_generation < current;
-        receipt.bind(
-            &intent,
-            if historical {
-                decided_generation
-            } else {
-                current
-            },
-        )?;
+        receipt.bind(&intent, decided_generation.min(current))?;
         if digest(&intent_raw) != intent_hash {
             return Err(Error::UnknownState);
         }
@@ -735,20 +726,8 @@ impl GameBoundary {
         let current = self.recovery(tx).await?;
         let (generation,operation):(i64,Uuid)=sqlx::query_as("SELECT w.generation,w.close_operation_id FROM plat3_closure_work w JOIN plat3_closure_lifecycle l ON l.account_id=w.account_id AND l.generation=w.generation WHERE w.termination_id=$1 AND w.account_id=$2 AND w.resolution IS NULL AND NOT w.invalid AND w.close_operation_id IS NOT NULL FOR UPDATE OF w,l")
             .bind(termination.id).bind(termination.account_id).fetch_optional(&mut **tx).await?.ok_or(Error::UnknownState)?;
-        let (intent_raw,receipt_raw,signature,hash):(Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>)=sqlx::query_as("SELECT c.intent,r.receipt,r.signature,r.receipt_sha256 FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id) WHERE c.operation_id=$1")
-            .bind(operation).fetch_optional(&mut **tx).await?.ok_or(Error::UnknownState)?;
-        if publication_digest(&receipt_raw) != signature.as_slice() {
-            return Err(Error::UnknownState);
-        }
-        let intent = Intent::parse(&intent_raw)?;
-        let receipt = Receipt::parse(&receipt_raw)?;
-        receipt.bind(&intent, current)?;
-        if receipt.source_authority != self.authority
-            || receipt.outcome != "COMMITTED"
-            || digest(&receipt_raw) != hash
-        {
-            return Err(Error::UnknownState);
-        }
+        let retained = reconcile::RetainedReceipt::load(tx, operation, termination.id).await?;
+        let (intent, receipt, historical) = retained.verify(&self.authority, current)?;
         if intent.command != "CloseAccount"
             || intent.operation_id != operation.to_string()
             || intent.account_id != termination.account_id.to_string()
@@ -768,9 +747,23 @@ impl GameBoundary {
         if invalid {
             return Err(Error::UnknownState);
         }
-        reconcile::require_matching_projection(&projection, &wm, &receipt, result, &hash)?;
-        self.require_detached_portfolio(tx, termination.account_id, &receipt, result, now)
-            .await
+        reconcile::require_matching_projection(
+            &projection,
+            &wm,
+            &receipt,
+            result,
+            &retained.receipt_sha256,
+            historical,
+        )?;
+        self.require_detached_portfolio(
+            tx,
+            termination.account_id,
+            &receipt,
+            result,
+            now,
+            historical,
+        )
+        .await
     }
 
     async fn require_detached_portfolio(
@@ -780,7 +773,11 @@ impl GameBoundary {
         receipt: &Receipt,
         result: &wire::ClosureResult,
         now: u64,
+        historical: bool,
     ) -> Result<()> {
+        if self.portfolio_authority.is_empty() {
+            return Err(Error::UnknownState);
+        }
         // LCFA is independently authenticated by its owning adapter. Lock both feed
         // and complete snapshot so a withdrawal cannot race the final commit.
         sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR UPDATE")
@@ -792,8 +789,8 @@ impl GameBoundary {
         .bind(account)
         .execute(&mut **tx)
         .await?;
-        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_character_feed f JOIN account_character_snapshots s ON s.account_id=$1 WHERE f.id=1 AND f.highest_epoch=$2 AND f.watermark_epoch=$2 AND s.projection_epoch=$2 AND s.projection_revision=$3 AND f.source_authority=$4 AND s.source_authority=$4 AND NOT s.invalid AND f.complete_through >= s.source_observed_at AND f.complete_through >= $5 AND f.complete_through <= $6+1 AND f.observed_at <= $6+1 AND f.observed_at >= f.complete_through AND $6+1-f.complete_through <= $7) AND NOT EXISTS(SELECT 1 FROM account_characters WHERE account_id=$1)")
-            .bind(account).bind(&result.projection_epoch).bind(&result.projection_revision).bind(&self.authority).bind(wire::time(&receipt.decided_at)?).bind(i64::try_from(now).map_err(|_| Error::UnknownState)?).bind(i64::try_from(self.limits.stale_seconds).map_err(|_|Error::InvalidInput)?).fetch_one(&mut **tx).await?;
+        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_character_feed f JOIN account_character_snapshots s ON s.account_id=$1 WHERE f.id=1 AND f.highest_epoch=f.watermark_epoch AND s.projection_epoch=f.highest_epoch AND (CASE WHEN $8 THEN f.highest_epoch::numeric>$2::text::numeric ELSE f.highest_epoch=$2 AND s.projection_revision=$3 END) AND f.source_authority=$4 AND s.source_authority=$4 AND NOT s.invalid AND f.complete_through >= s.source_observed_at AND f.complete_through >= $5 AND f.complete_through <= $6+1 AND f.observed_at <= $6+1 AND f.observed_at >= f.complete_through AND $6+1-f.complete_through <= $7) AND NOT EXISTS(SELECT 1 FROM account_characters WHERE account_id=$1)")
+            .bind(account).bind(&result.projection_epoch).bind(&result.projection_revision).bind(&self.portfolio_authority).bind(wire::time(&receipt.decided_at)?).bind(i64::try_from(now).map_err(|_| Error::UnknownState)?).bind(i64::try_from(self.limits.stale_seconds).map_err(|_|Error::InvalidInput)?).bind(historical).fetch_one(&mut **tx).await?;
         if !valid {
             return Err(Error::UnknownState);
         }

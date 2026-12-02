@@ -107,8 +107,33 @@ pub async fn credit_sale_in(
     gross: i64,
     net: i64,
 ) -> Result<(), Error> {
+    let debt = ledger::credit_deltas(db, capture, seller, net, 0).await?;
+    record_sale_allocations(db, capture, sale, seller, gross, net, debt).await
+}
+
+/// Complete a receipt-verified handoff with the capacity reserved for it.
+pub async fn credit_reserved_sale_in(
+    db: &mut PgConnection,
+    capture: Uuid,
+    sale: Uuid,
+    seller: Uuid,
+    gross: i64,
+    net: i64,
+) -> Result<(), Error> {
+    let debt = ledger::credit_reserved_payout(db, capture, sale, seller, net).await?;
+    record_sale_allocations(db, capture, sale, seller, gross, net, debt).await
+}
+
+async fn record_sale_allocations(
+    db: &mut PgConnection,
+    capture: Uuid,
+    sale: Uuid,
+    seller: Uuid,
+    gross: i64,
+    net: i64,
+    mut debt: i64,
+) -> Result<(), Error> {
     let as_of = clock(db).await?;
-    let mut debt = ledger::credit_deltas(db, capture, seller, net, 0).await?;
     let lots: Vec<(i64, Option<Uuid>, i64)> = sqlx::query_as(
         "SELECT a.position,CASE WHEN inherited.id IS NULL THEN a.purchase_id END,a.coins
          FROM wallet_lot_allocations a

@@ -88,10 +88,13 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
         }),
     };
     let cookie = format!("{}={raw}", session::COOKIE_NAME);
-    let disabled = router(Credentials {
-        enabled: false,
-        ..service.clone()
-    });
+    let disabled = router(
+        Credentials {
+            enabled: false,
+            ..service.clone()
+        },
+        false,
+    );
     for prefix in ["", "/pl", "/en"] {
         let path = format!("{prefix}/account/security/native-devices");
         for method in ["GET", "POST"] {
@@ -102,7 +105,7 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
         }
     }
-    let app = router(service.clone());
+    let app = router(service.clone(), false);
     let malformed = "/en/account/sudo?return_to=https%3A%2F%2Fexample.invalid";
     for method in ["GET", "POST"] {
         let response = app
@@ -229,7 +232,7 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
         StatusCode::TOO_MANY_REQUESTS
     );
     service.revoker = Arc::new(TestRevoker);
-    let success = router(service);
+    let success = router(service, false);
     // A breached new password is refused with its own message and changes nothing.
     let response = success.clone().oneshot(request("POST","/en/password/change",&rotated,&next_csrf,"current_password=test+password&password=breached+password&password_confirmation=breached+password")?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
@@ -328,7 +331,7 @@ async fn audit02_sudo_uses_one_connection_and_preserves_retry_after()
                 .map_err(|e| e.to_string())?,
         ),
     };
-    let app = router(service);
+    let app = router(service, false);
     let cookie = format!("{}={raw}", session::COOKIE_NAME);
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(3),
@@ -422,7 +425,7 @@ async fn audit02_sudo_succeeds_when_sixteen_requests_fill_pool()
                 .map_err(|e| e.to_string())?,
         ),
     };
-    let app = router(service);
+    let app = router(service, false);
     let password = oteryn_identity::password::hash("test password")?;
     let mut requests = Vec::new();
     for n in 1..=16 {
@@ -498,7 +501,7 @@ async fn audit3_sudo_trusted_proxy_shares_client_security_budget()
         .execute(&db.pool)
         .await?;
     sqlx::query("INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count) SELECT limiter_name,key_hash,window_start+interval '60 seconds',count FROM web_rate_limits ON CONFLICT DO NOTHING").execute(&db.pool).await?;
-    let app = router(service).layer(Extension(limiter));
+    let app = router(service, false).layer(Extension(limiter));
     for (method, path, body) in [
         ("POST", "/en/account/sudo", "current_password=wrong"),
         ("POST", "/en/password/change", "current_password=wrong"),

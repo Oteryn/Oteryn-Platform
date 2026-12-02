@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import { test, expect } from '../fixtures.mjs';
-import { login, register, submit, waitForWikiBudget } from '../helpers.mjs';
+import { login, register, submit, waitForLoginBudget, waitForWikiBudget } from '../helpers.mjs';
 import { enrollMfa, loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
 
 function expectDocumentPolicy(response, cacheControl) {
@@ -94,6 +94,7 @@ test('OAuth authorization rejects an unregistered callback without redirecting',
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     code_challenge_method: 'S256',
   });
+  await waitForLoginBudget(2);
   const request = `/oauth/authorize?${authorization}`;
   const registered = await page.request.get(request, { maxRedirects: 0 });
   expect(registered.status()).toBe(303);

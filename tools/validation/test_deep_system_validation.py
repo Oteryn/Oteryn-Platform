@@ -9,6 +9,7 @@ from deep_system_validation import (
     REQUIRED_LANES,
     ValidationError,
     parse_junit,
+    _classify_visual_browser_errors,
     validate_contract,
 )
 
@@ -79,7 +80,12 @@ class DeepSystemValidationTests(unittest.TestCase):
             if projects
             else ["testcase-a", "testcase-b"]
         )
-        cases = "".join(f'<testcase name="{name}"/>' for name in names)
+        outcomes = ["failure"] * failures + ["error"] * errors + ["skipped"] * skipped
+        cases = "".join(
+            f'<testcase name="{name}"><{outcomes[index]}/></testcase>'
+            if index < len(outcomes) else f'<testcase name="{name}"/>'
+            for index, name in enumerate(names)
+        )
         path.write_text(
             f'<testsuite tests="{len(names)}" failures="{failures}" '
             f'errors="{errors}" skipped="{skipped}">{cases}</testsuite>',
@@ -414,6 +420,22 @@ class DeepSystemValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValidationError, "unsupported JUnit root"):
             parse_junit(path)
 
+
+    def test_junit_rejects_unreported_case_outcomes(self):
+        path = self.root / "junit.xml"
+        for tag in ("failure", "error", "skipped"):
+            with self.subTest(tag=tag):
+                path.write_text(f'<testsuite tests="1"><testcase><{tag}/></testcase></testsuite>')
+                with self.assertRaisesRegex(ValidationError, f"testcase elements with {tag}"):
+                    parse_junit(path)
+
+    def test_visual_unmatched_console_counts_are_unexpected(self):
+        for errors in ([], ["first", "second"]):
+            with self.subTest(errors=errors):
+                finding = {"surface": "page/desktop", "consoleErrors": errors, "pageErrors": ["crash"]}
+                self.assertEqual(
+                    ([], [finding]), _classify_visual_browser_errors({"results": []}, [finding])
+                )
 
 if __name__ == "__main__":
     unittest.main()

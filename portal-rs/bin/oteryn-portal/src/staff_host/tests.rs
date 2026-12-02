@@ -310,7 +310,10 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             identity,
         ))
         .merge(crate::login_http::configured_router(pool.clone()))
-        .merge(crate::credentials_http::configured_router(pool.clone()))
+        .merge(crate::credentials_http::configured_router(
+            pool.clone(),
+            false,
+        ))
         .merge(oteryn_admin::console::access::configured_router(
             pool.clone(),
         )?);

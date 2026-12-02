@@ -2,7 +2,7 @@ use super::{Error, Postgres, Transaction, Uuid};
 
 /// Result ingestion takes the shared lock before locking an operation; the
 /// restore-notice owner takes it exclusively before changing any domain state.
-pub(super) async fn lock_restore(
+pub(crate) async fn lock_restore(
     tx: &mut Transaction<'_, Postgres>,
     exclusive: bool,
 ) -> Result<(), Error> {

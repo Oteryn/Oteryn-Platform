@@ -69,5 +69,13 @@ class GitHubActionsPinningTests(unittest.TestCase):
             self.assertEqual([], findings)
 
 
+    def test_flow_style_step_list_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "workflow.yml"
+            path.write_text("jobs:\n  job:\n    steps: [{uses: actions/checkout@v4}]\n")
+            _, findings = pinning.scan_files([path])
+        self.assertEqual(1, len(findings))
+        self.assertEqual(3, findings[0].line)
+
 if __name__ == "__main__":
     unittest.main()

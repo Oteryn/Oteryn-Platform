@@ -298,6 +298,50 @@ impl Db {
     }
 }
 #[tokio::test]
+async fn league_audit_retention_removes_oldest_batch_first() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Db::new().await?.ok_or("PostgreSQL required")?;
+    let league = frozen_league(
+        db.pool.clone(),
+        Trusted {
+            generation: 1,
+            complete: NOW,
+        },
+    );
+    let retention = runtime::Retention {
+        pool: db.pool.clone(),
+    };
+    for scheduled in [false, true] {
+        // Insert the oldest row last so heap order differs from expiry order.
+        sqlx::query(
+            "WITH receipts AS (
+                 INSERT INTO league_receipts(envelope_id,transaction_id,ordinal,event_count,fingerprint)
+                 SELECT uuidv7(),uuidv7(),n,257,repeat('0',64) FROM generate_series(1,257) n
+                 RETURNING envelope_id,transaction_id,ordinal
+             )
+             INSERT INTO league_audit(envelope_id,authority,family,world_id,subject_id,epoch,revision,
+                                      recovery_generation,wire,payload,signature,received_at,occurred_at_unix_ms)
+             SELECT envelope_id,'fixture','world_event_outcome',transaction_id,envelope_id,1,1,
+                    1,''::bytea,''::bytea,''::bytea,1,(258-ordinal)*1000
+             FROM receipts ORDER BY ordinal",
+        )
+        .execute(&db.pool)
+        .await?;
+        if scheduled {
+            retention.run().await?;
+        } else {
+            league.expire(NOW).await?;
+        }
+        let remaining: Vec<i64> =
+            sqlx::query_scalar("DELETE FROM league_audit RETURNING occurred_at_unix_ms")
+                .fetch_all(&db.pool)
+                .await?;
+        assert_eq!(remaining, [257_000], "scheduled: {scheduled}");
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn database_replay_correction_freeze_and_retention() -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let Some(db) = Db::new().await? else {

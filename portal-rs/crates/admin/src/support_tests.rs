@@ -489,18 +489,19 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
         .await
         .unwrap();
 
-    let app =
-        |enabled, outcome| {
-            web::configured_router_from(pool.clone(), TestBackend(false, outcome), &|key| match key
-            {
-                "OTERYN_ADMIN_PANEL" => Some("true".into()),
-                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
-                "OTERYN_MFA_KEY" => Some("12".repeat(32)),
-                "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED" if enabled => Some("true".into()),
-                _ => None,
-            })
-            .unwrap()
-        };
+    let lookup = |enabled, key: &str| match key {
+        "OTERYN_ADMIN_PANEL" => Some("true".into()),
+        "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+        "OTERYN_MFA_KEY" => Some("12".repeat(32)),
+        "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED" if enabled => Some("true".into()),
+        _ => None,
+    };
+    let app = |enabled, outcome| {
+        web::configured_router_from(pool.clone(), TestBackend(false, outcome), &|key| {
+            lookup(enabled, key)
+        })
+        .unwrap()
+    };
     let target = Uuid::now_v7();
     let character = Uuid::now_v7();
     let path = format!("/admin/moderation/enforcement/{}", Uuid::now_v7());
@@ -575,6 +576,21 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
                 .unwrap(),
         )
     };
+    let unsupported =
+        web::configured_router_from(pool.clone(), PendingSupport, &|key| lookup(true, key))
+            .unwrap();
+    let page = get(unsupported.clone(), "/admin/moderation/enforcement/create")
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(page.into_body(), 65536).await.unwrap();
+    let html = std::str::from_utf8(&bytes).unwrap();
+    assert!(html.contains("name=\"action\" value=\"sanction\""));
+    assert!(!html.contains("name=\"action\" value=\"character_sanction\""));
+    assert_eq!(
+        post(unsupported, &csrf, &form).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
     for flag in [false, true] {
         let page = get(app(flag, None), "/admin/moderation/enforcement/create")
             .await

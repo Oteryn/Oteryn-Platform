@@ -9,6 +9,7 @@ import re
 import subprocess
 import tarfile
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 
 OFFICIAL_SOURCE = "https://static.tibia.com/download/tibia.x64.tar.gz"
@@ -31,14 +32,6 @@ def sha256_stream(handle) -> tuple[str, int, bytes]:
         if len(prefix) < 4:
             prefix.extend(block[: 4 - len(prefix)])
     return digest.hexdigest(), total, bytes(prefix)
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def safe_member_name(name: str) -> str:
@@ -85,14 +78,17 @@ def inspect_archive(archive: Path, source_url: str) -> dict[str, object]:
     if not archive.is_file():
         raise ValueError("archive does not exist")
 
-    package_sha = sha256_file(archive)
-    package_size = archive.stat().st_size
     members: list[str] = []
     elfs: list[dict[str, object]] = []
     launcher_paths: list[str] = []
 
-    with tarfile.open(archive, mode="r:gz") as bundle, tempfile.TemporaryDirectory(prefix="tibia-identity-") as tmpdir:
-        temp_root = Path(tmpdir)
+    with ExitStack() as stack:
+        source = stack.enter_context(archive.open("rb"))
+        initial_stat = os.fstat(source.fileno())
+        package_sha, package_size, _ = sha256_stream(source)
+        source.seek(0)
+        bundle = stack.enter_context(tarfile.open(fileobj=source, mode="r:gz"))
+        temp_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="tibia-identity-")))
         for member in bundle.getmembers():
             safe_name = safe_member_name(member.name)
             members.append(safe_name)
@@ -129,6 +125,12 @@ def inspect_archive(archive: Path, source_url: str) -> dict[str, object]:
                     "version_tokens": version_tokens(temp_path),
                 }
             )
+
+        final_stat = os.fstat(source.fileno())
+        if (initial_stat.st_size, initial_stat.st_mtime_ns) != (
+            final_stat.st_size, final_stat.st_mtime_ns
+        ):
+            raise ValueError("archive changed while being inspected")
 
     return {
         "schema_version": 1,

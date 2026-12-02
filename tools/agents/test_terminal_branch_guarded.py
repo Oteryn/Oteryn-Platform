@@ -4,6 +4,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import branch_lifecycle
 from test_terminal_branch_guarded_legacy import *  # noqa: F401,F403
@@ -38,7 +39,11 @@ class BranchRefConsistencyTest(unittest.TestCase):
         client, sha = self.client()
         client._git_remote_ref_sha = lambda branch: "b" * 40  # type: ignore[method-assign]
         client.delete_branch("docs/merged", expected_sha=sha)
-        self.assertIsNotNone(client.get_ref("docs/merged"))
+        missing = branch_lifecycle.ApiError("GET", "ref", 404, "")
+        with mock.patch.object(client, "request", side_effect=missing) as request:
+            ref = client.get_ref("docs/merged")
+        self.assertEqual("b" * 40, ref["object"]["sha"])
+        request.assert_not_called()
 
 
 if __name__ == "__main__":

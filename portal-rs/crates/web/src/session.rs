@@ -364,6 +364,8 @@ pub enum PrivilegeChange {
     Sudo(OffsetDateTime),
     /// Replaces the identifier and CSRF token without changing the account.
     Reissue,
+    /// Rotates an anonymous session in place and clears its prior data.
+    ResetAnonymous,
 }
 /// Prepared durable rotation. Apply to request memory only after its transaction commits.
 pub struct CommittedRotation {
@@ -451,6 +453,9 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     }
     session.ensure(&mut inner).await?;
     let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
+    if matches!(change, PrivilegeChange::ResetAnonymous) && record.account_id.is_some() {
+        return Err(sqlx::Error::RowNotFound);
+    }
     let account = match change {
         PrivilegeChange::Login(id) | PrivilegeChange::AuthorizedLogin(id, _) => Some(id),
         _ => record.account_id,
@@ -488,6 +493,18 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     let result = if let PrivilegeChange::AuthorizedLogin(_, generation) = change {
         sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,account_id=$4,sudo_until=$5,authorization_generation=$6,updated_at=clock_timestamp() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
             .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).bind(generation).execute(&mut *tx).await?
+    } else if matches!(change, PrivilegeChange::ResetAnonymous) {
+        sqlx::query(
+            "UPDATE web_sessions SET id_hash=$2, csrf_token=$3, data='{}'::jsonb,
+                 sudo_until=NULL, authorization_generation=NULL, updated_at=clock_timestamp()
+             WHERE id_hash=$1 AND account_id IS NULL
+               AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()",
+        )
+        .bind(hash(&previous_id))
+        .bind(hash(&id))
+        .bind(&csrf)
+        .execute(&mut *tx)
+        .await?
     } else {
         sqlx::query("UPDATE web_sessions SET id_hash=$2, csrf_token=$3, account_id=$4, sudo_until=$5, updated_at=now() WHERE id_hash=$1 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
         .bind(hash(&previous_id)).bind(hash(&id)).bind(&csrf).bind(account).bind(sudo).execute(&mut *tx).await?

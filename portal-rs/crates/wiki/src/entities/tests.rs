@@ -371,6 +371,8 @@ async fn postgres_editorial_results_survive_cold_and_refused_catalogue_reads() {
             "wiki/items",
             "wiki/items/legacy",
             "wiki/search?kind=items&q=Harbor",
+            "wiki/search?category=tools&q=Harbor",
+            "wiki/search?classification=crafting&q=Harbor",
         ] {
             let (status, body) = db.get(&format!("/{lang}/{path}"), true).await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");

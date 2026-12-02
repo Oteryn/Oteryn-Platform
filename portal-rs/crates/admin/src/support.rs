@@ -403,6 +403,7 @@ pub trait Backend: Clone + Send + Sync + 'static {
         None
     }
 
+    /// Whether the backend can create a decision from a legacy character sanction form.
     fn character_sanction_creation(&self) -> bool {
         false
     }

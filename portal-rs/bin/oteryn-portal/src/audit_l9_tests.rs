@@ -270,7 +270,7 @@ fn app(pool: sqlx::PgPool) -> axum::Router {
         oteryn_web::AppState { db: pool.clone() },
         "static",
     ))
-    .merge(crate::credentials_http::configured_router(pool))
+    .merge(crate::credentials_http::configured_router(pool, false))
 }
 async fn account(pool: &sqlx::PgPool, email: &str) -> Result<uuid::Uuid> {
     Ok(sqlx::query_scalar("INSERT INTO accounts(email,password_hash,locale,status,email_verified_at,created_at) VALUES($1,$2,'en','active',now(),now()-interval '3 years') RETURNING id")

@@ -773,11 +773,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                     .await
                 {
                     Ok(_) => (),
-                    Err(
-                        crate::premium::Error::Invalid
-                        | crate::premium::Error::Unavailable
-                        | crate::premium::Error::Horizon,
-                    ) => {
+                    Err(crate::premium::Error::Invalid | crate::premium::Error::Horizon) => {
                         sqlx::query("ROLLBACK TO SAVEPOINT purchase_debit")
                             .execute(&mut *tx)
                             .await?;
@@ -866,6 +862,21 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                             "COIN_PACKAGE_REVERSAL"
                         } else {
                             "OPERATOR_ADJUSTMENT"
+                        }
+                    }
+                    "reserve" | "release" | "capture" => {
+                        let bazaar: bool = sqlx::query_scalar(
+                            "SELECT reason IS NOT DISTINCT FROM 'Bazaar authority v1'
+                             FROM wallet_operations WHERE id=$1",
+                        )
+                        .bind(entry.operation_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        match (bazaar, entry.kind.as_str()) {
+                            (true, "reserve") => "AUCTION_RESERVE",
+                            (true, "release") => "AUCTION_RELEASE",
+                            (true, "capture") => "AUCTION_SETTLE",
+                            _ => "OTHER",
                         }
                     }
                     _ => "OTHER",

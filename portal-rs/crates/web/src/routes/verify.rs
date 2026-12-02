@@ -16,11 +16,13 @@ use oteryn_identity::{
     AccountId,
     accounts::{address_available, claim_lock, normalize_email},
     consents::FeatureFlags,
+    login::{RETURN_KEY, authorize_return},
     password, reset, verify,
 };
 use serde::Deserialize;
 /// Pending referral code set by the community referral link (anonymous browsers).
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
+const OAUTH_RETURN: SessionKey<serde_json::Value> = SessionKey::new(RETURN_KEY);
 const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -179,17 +181,26 @@ async fn verification(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(id) = valid {
-        // Carry only the pending referral through to the next anonymous form.
-        if session
-            .account_id()
-            .await
-            .is_none_or(|account| account == id)
-        {
-            let referral = session
+        let actor = session.account_id().await;
+        if actor.is_none_or(|account| account == id) {
+            let mut carry = serde_json::Map::new();
+            if let Some(code) = session
                 .get(REFERRAL)
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            let carry = referral.map(|code| serde_json::json!({"referral.code": code}));
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            {
+                carry.insert("referral.code".to_owned(), serde_json::json!(code));
+            }
+            if actor.is_none()
+                && let Some(target) = session
+                    .get(OAUTH_RETURN)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    .filter(|target| target.as_str().is_some_and(authorize_return))
+            {
+                carry.insert(RETURN_KEY.to_owned(), target);
+            }
+            let carry = (!carry.is_empty()).then(|| serde_json::Value::Object(carry));
             session
                 .retire(carry)
                 .await

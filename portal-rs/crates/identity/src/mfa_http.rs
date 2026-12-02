@@ -804,10 +804,13 @@ async fn login(
         record_password_submission(&pool, source, None).await?;
     }
     if let Some(challenge) = challenge.map_err(unavailable)? {
-        // The logout rotation drops the session; the challenge session keeps
-        // a valid post-login target so `establish` can return to it.
+        // Preserve the staff-only destination across the challenge rotation.
+        // The current host target takes precedence over a retained one.
         let legacy_target = if let Some(staff) = staff.as_deref() {
-            Ok(staff.destination().map(str::to_owned))
+            match staff.destination() {
+                Some(target) => Ok(Some(target.to_owned())),
+                None => staff_host::pending_return(&session).await,
+            }
         } else {
             crate::login_http::pending_return(&session).await
         }
@@ -817,7 +820,7 @@ async fn login(
         } else {
             None
         };
-        session::rotate(&session, PrivilegeChange::Logout)
+        session::rotate(&session, PrivilegeChange::ResetAnonymous)
             .await
             .map_err(unavailable)?;
         if let Some(code) = referral {

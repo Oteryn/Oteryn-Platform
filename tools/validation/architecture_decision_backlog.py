@@ -145,8 +145,9 @@ def _record(root: Path, value: object, index: int, errors: list[str]) -> dict[st
     state = record.get("state")
     if state not in ACTIVE_STATES:
         errors.append(f"{context}.state: unsupported or terminal lifecycle value {state!r}")
-    if record.get("severity") not in SEVERITIES:
-        errors.append(f"{context}.severity: unsupported value {record.get('severity')!r}")
+    severity = record.get("severity")
+    if not isinstance(severity, str) or severity not in SEVERITIES:
+        errors.append(f"{context}.severity: unsupported value {severity!r}")
 
     owners = _texts(record.get("canonical_owners"), f"{context}.canonical_owners", errors, nonempty=True)
     if len(owners) != len(set(owners)):

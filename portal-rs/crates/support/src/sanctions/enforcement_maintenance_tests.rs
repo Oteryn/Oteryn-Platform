@@ -233,6 +233,8 @@ async fn expiry_processes_one_bounded_batch_per_run() -> TestResult {
     };
     db.migrate_maintenance().await?;
     db.migrate_version(20261202161600).await?;
+    db.migrate_version(20261207200220).await?;
+    db.migrate_version(20261207200221).await?;
     for _ in 0..101 {
         db.record(&timed(Profile::Mute)).await?;
     }
@@ -288,6 +290,8 @@ async fn overdue_alarm_at_five_minutes_for_resultless_operations_only() -> TestR
         }
     }
     db.migrate_version(20261202161600).await?;
+    db.migrate_version(20261207200220).await?;
+    db.migrate_version(20261207200221).await?;
     let missing = timed(Profile::Mute);
     db.record(&missing).await?;
     let published: OffsetDateTime = sqlx::query_scalar(

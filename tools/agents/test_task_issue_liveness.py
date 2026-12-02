@@ -136,5 +136,12 @@ class IssueLivenessTests(unittest.TestCase):
         client.return_value.get_issue.assert_not_called()
 
 
+    def test_duplicate_governing_issue_is_rejected_before_api_lookup(self):
+        self.write(task_text("99\n'governing_issue': 91"))
+        client = mock.Mock()
+        with self.assertRaisesRegex(live.IssueLivenessError, "duplicate governing Issue field"):
+            self.evaluate(client)
+        client.get_issue.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

@@ -137,50 +137,49 @@ async fn request_with_policy(
     };
     if !retry {
         let token = new_token()?;
+        // Lock the delivery witness against a worker claim. An unclaimed or
+        // cancelled delivery permits a fresh proof after the cooldown, while
+        // a valid proof with uncertain delivery keeps its one same-token retry.
         let issued = sqlx::query(
-            "INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
+            "WITH replaceable_delivery AS MATERIALIZED (
+                SELECT o.state,o.mail_cancelled_at IS NOT NULL AS cancelled
+                FROM outbox o JOIN account_password_resets r ON r.account_id=$1
+                WHERE $5 AND r.used_at IS NULL AND r.expires_at>clock_timestamp()
+                  AND o.kind='email.password-reset' AND o.payload->>'account_id'=$1::uuid::text
+                  AND o.mail_reset_issued_at=r.created_at
+                  AND ((o.state='pending' AND o.attempts=0)
+                    OR (o.state='dead' AND o.mail_cancelled_at IS NOT NULL AND o.attempts=0)
+                    OR (o.state='dead' AND o.mail_cancelled_at IS NULL
+                        AND o.last_error IN ($6,'reset delivery failed')))
+                FOR UPDATE OF o SKIP LOCKED
+             )
+             INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
              SELECT $1,$2,clock_timestamp()+interval '60 minutes',$3,$4
-             WHERE NOT EXISTS(
-                SELECT FROM account_password_resets r
-                JOIN accounts a ON a.id=r.account_id
+             WHERE NOT EXISTS (
+                SELECT FROM account_password_resets r JOIN accounts a ON a.id=r.account_id
                 WHERE r.account_id=$1 AND (
                     (r.created_at>clock_timestamp()-interval '60 seconds' AND NOT (
                         $5 AND r.used_at IS NULL AND r.expires_at>clock_timestamp() AND (
-                            ($4 IS NOT NULL AND r.backup_verified_at IS NULL
-                                AND coalesce(r.recovery_email,lower(a.email))<>$3)
+                            EXISTS(SELECT FROM replaceable_delivery WHERE state='dead' AND NOT cancelled)
+                            OR ($4 IS NOT NULL AND r.backup_verified_at IS NULL
+                                AND coalesce(r.recovery_email,lower(a.email))<>$3
+                                AND EXISTS(SELECT FROM replaceable_delivery WHERE NOT cancelled))
                             OR (r.backup_verified_at IS NOT NULL AND NOT EXISTS(
                                 SELECT FROM account_backup_emails b WHERE b.account_id=$1
                                   AND lower(b.email)=r.recovery_email AND b.verified_at=r.backup_verified_at
-                                  AND b.verified_at<=clock_timestamp()
-                            ))
-                            OR EXISTS(
-                                SELECT FROM outbox o
-                                WHERE o.kind='email.password-reset' AND o.state='dead'
-                                  AND o.mail_cancelled_at IS NULL
-                                  AND o.mail_reset_issued_at=r.created_at
-                                  AND o.payload->>'account_id'=$1::uuid::text
-                            )
+                                  AND b.verified_at<=clock_timestamp()))
                         )
                     ))
-                    OR (r.used_at IS NULL AND r.expires_at>clock_timestamp() AND (
-                        (NOT $5 AND (
+                    OR (r.used_at IS NULL AND r.expires_at>clock_timestamp()
+                        AND NOT EXISTS(SELECT FROM replaceable_delivery) AND (
                             (r.backup_verified_at IS NULL AND coalesce(r.recovery_email,lower(a.email))=lower(a.email))
                             OR EXISTS(
                                 SELECT FROM account_backup_emails b WHERE b.account_id=$1
                                   AND lower(b.email)=r.recovery_email AND b.verified_at=r.backup_verified_at
                                   AND b.verified_at<=clock_timestamp()
                             )
-                        ))
-                        OR (coalesce(r.recovery_email,lower(a.email))=$3
-                            AND r.backup_verified_at IS NOT DISTINCT FROM $4
-                            AND EXISTS(
-                                SELECT FROM outbox o
-                                WHERE o.kind='email.password-reset' AND o.state='running'
-                                  AND o.leased_until>clock_timestamp()
-                                  AND o.mail_reset_issued_at=r.created_at
-                                  AND o.payload->>'account_id'=$1::uuid::text
-                            ))
-                    ))
+                        )
+                    )
                 )
              )
              ON CONFLICT(account_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,expires_at=EXCLUDED.expires_at,
@@ -192,6 +191,7 @@ async fn request_with_policy(
         .bind(&email)
         .bind(verified_at)
         .bind(replace_live)
+        .bind(SMTP_REJECTED)
         .execute(&mut *tx)
         .await?;
         if issued.rows_affected() == 1 {

@@ -167,14 +167,15 @@ impl Dispatch {
         }
         let sandbox = CoinSettings::from_lookup(&lookup);
         if sandbox.enabled {
-            return Some(Self {
-                pool,
-                environment: sandbox.environment,
-                stripe: None,
-                post_enabled: true,
-            });
+            return Some(Self::for_checkout(pool, sandbox.environment, None));
         }
         Self::configured_stripe(pool, lookup)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_recovery_flags(mut self, lookup: impl Fn(&str) -> Option<String>) -> Self {
+        self.post_enabled = lookup("OTERYN_REFUNDS_ENABLED").as_deref() == Some("true");
+        self
     }
 
     /// Existing jobs can settle even when new voluntary refunds are disabled.
@@ -913,7 +914,7 @@ impl Dispatch {
         // Throttle recovery without resetting the ordinary delivery attempts.
         let job: Option<(Uuid, String, String, i32, outbox::OffsetDateTime)> = sqlx::query_as(
             "WITH due AS (
-                 SELECT j.id FROM outbox j
+                 SELECT j.id,o.id AS order_id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN payment_intents i ON i.id=o.payment_intent_id
                  WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
@@ -959,7 +960,11 @@ impl Dispatch {
             let attempt = provider_attempt_in(&mut tx, &refund).await?;
             tx.commit().await?;
             let tagged = attempt.is_none_or(|(_, tagged)| tagged);
-            if !settled && !self.recover_stripe(stripe, &refund, tagged, false).await? {
+            if !settled && allow_post && attempt.is_none() {
+                // This booking has never made a provider request. A dead job
+                // can issue its first POST using the same booking and budget.
+                self.dispatch_refund(&refund, true).await?;
+            } else if !settled && !self.recover_stripe(stripe, &refund, tagged, false).await? {
                 if let Some((remaining_ms, _)) = attempt
                     && remaining_ms <= 0
                 {

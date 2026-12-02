@@ -431,11 +431,9 @@ async fn listing(
     if let Err(status) = filters.validate() {
         return error(status, lang);
     }
-    let empty_search = search
-        && filters.q.is_empty()
-        && filters.kind.is_empty()
-        && filters.category.is_empty()
-        && filters.classification.is_empty();
+    let unrestricted =
+        filters.kind.is_empty() && filters.category.is_empty() && filters.classification.is_empty();
+    let empty_search = search && filters.q.is_empty() && unrestricted;
     let result = if empty_search {
         state
             .active_version_id()
@@ -449,7 +447,9 @@ async fn listing(
     };
     let (version, rows) = match result {
         Ok((version, rows)) => (Some(version), rows),
-        Err(StatusCode::SERVICE_UNAVAILABLE) if filters.kind.is_empty() => (None, Vec::new()),
+        // Editorial guides are independent of the game catalog. An entity
+        // filter still requires catalog evidence, even when no kind was named.
+        Err(StatusCode::SERVICE_UNAVAILABLE) if unrestricted => (None, Vec::new()),
         Err(s) => return error(s, lang),
     };
     let number = filters.page.unwrap_or(1);

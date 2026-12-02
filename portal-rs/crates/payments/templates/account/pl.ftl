@@ -56,6 +56,7 @@ sandbox-order = Zobacz zamówienie
 sandbox-reference = Numer zamówienia
 sandbox-review = To zamówienie wymaga sprawdzenia przez zespół.
 sandbox-pay = Dokończ płatność testową
+stripe-continue = Przejdź do Stripe
 sandbox-fail = Odrzuć płatność testową
 sandbox-return = Wróć do zamówień testowych
 awaiting_payment = Oczekuje na płatność

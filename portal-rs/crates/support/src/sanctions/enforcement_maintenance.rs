@@ -1,5 +1,6 @@
 //! Periodic maintenance for the Game enforcement journal.
 use super::enforcement::{Command, Error, Intent, Profile, Settings, record};
+use crate::enforcement_overdue::Scan;
 use oteryn_db::outbox::{Cleanup, CleanupFuture};
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -94,10 +95,7 @@ impl Maintenance {
         if !self.settings.reader_enabled {
             return Ok(0);
         }
-        let alarms = crate::enforcement_overdue::Scan::new(self.pool.clone())
-            .overdue_at(Some(now))
-            .await?;
-        Ok(alarms.len())
+        Ok(Scan::new(self.pool.clone()).overdue_at(now).await?.len())
     }
 }
 

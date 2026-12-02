@@ -195,6 +195,36 @@ async fn retry_then_dead_and_unknown_kind() -> TestResult {
 }
 
 #[tokio::test]
+async fn rollback_worker_preserves_new_producer_jobs_without_claiming_them() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let invite = db.enqueue("email.staff-invite", "invite", 5).await?;
+    let unknown = db.enqueue("unknown.rollback", "unknown", 5).await?;
+
+    let registry = configured(db.pool.clone()).await?;
+    registry.batch(&db.pool).await?;
+
+    let invite_state: (String, i32, bool) =
+        outbox::query_as("SELECT state, attempts, leased_until IS NULL FROM outbox WHERE id=$1")
+            .bind(invite)
+            .fetch_one(&db.pool)
+            .await?;
+    let unknown_state: (String, i32, String) =
+        outbox::query_as("SELECT state, attempts, last_error FROM outbox WHERE id=$1")
+            .bind(unknown)
+            .fetch_one(&db.pool)
+            .await?;
+    db.close().await?;
+    assert_eq!(invite_state, ("pending".into(), 0, true));
+    assert_eq!(
+        unknown_state,
+        ("dead".into(), 1, "unknown job kind: unknown.rollback".into())
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn lease_expiry_fences_old_owner_and_exhausts_final_attempt() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
@@ -461,6 +491,7 @@ async fn paid_topup_and_refund_scenario() -> TestResult {
             pool: db.pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         }),
     )?;
     registry.batch(&db.pool).await?;
@@ -499,6 +530,7 @@ async fn paid_topup_and_refund_scenario() -> TestResult {
         pool: db.pool.clone(),
         payments_enabled: true,
         wallet_enabled: true,
+        capacity_refunds_enabled: false,
     };
     let replay = Job {
         id: Uuid::now_v7(),
@@ -635,6 +667,7 @@ async fn paid_topup_survives_ten_deferrals_and_credits_once_after_unlock() -> Te
             pool: db.pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         }),
     )?;
 
@@ -840,6 +873,7 @@ async fn topup_refusals_are_audited_and_dead_lettered_without_credit() -> TestRe
                 pool: db.pool.clone(),
                 payments_enabled: case != "payments_off",
                 wallet_enabled: case != "wallet_off",
+                capacity_refunds_enabled: false,
             }),
         )?;
         registry.batch(&db.pool).await?;
@@ -905,6 +939,7 @@ fn topup_registry(db: &Database) -> Result<Registry, String> {
             pool: db.pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         }),
     )?;
     Ok(registry)
@@ -1052,6 +1087,7 @@ async fn sixteen_locked_topups_finish_after_heartbeat_with_exhausted_handler_poo
             pool: handlers.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         }),
     )?;
     let unlock = async {
@@ -1560,6 +1596,7 @@ async fn lock_order_topup_and_refund_prepare_account_before_intent() -> TestResu
                     pool,
                     payments_enabled: true,
                     wallet_enabled: true,
+                    capacity_refunds_enabled: false,
                 }
                 .run(&Job {
                     id: Uuid::now_v7(),
@@ -2182,17 +2219,22 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(alarms.clone()))?;
 
     let overdue = Uuid::now_v7();
-    for (position, operation_id, age, result) in [
-        (1i64, overdue, 300, None),
-        (2, Uuid::now_v7(), 240, None),
-        (3, Uuid::now_v7(), 240, Some(("APPLIED", "OK"))),
+    // More than a full journal page can precede the first due operation.
+    // These fresh publications must not consume the deadline scan's batch.
+    let late = Uuid::now_v7();
+    let recent = (1..=1024).map(|position| (position, Uuid::now_v7(), 0, None));
+    for (position, operation_id, age, result) in recent.chain([
+        (1025i64, overdue, 300, None),
+        (1026, Uuid::now_v7(), 240, None),
+        (1027, late, 360, Some(("APPLIED", "OK"))),
+        (1029, Uuid::now_v7(), 240, Some(("APPLIED", "OK"))),
         (
-            4,
+            1028,
             Uuid::now_v7(),
             240,
             Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),
         ),
-    ] {
+    ]) {
         let command = Command {
             operation_id,
             sanction_stream_id: Uuid::now_v7(),
@@ -2264,7 +2306,7 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     assert_eq!(state, "done");
     assert_eq!(
         *alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?,
-        [overdue.to_string()]
+        [late.to_string(), overdue.to_string()]
     );
     assert_eq!(journal().await?, before);
     db.close().await

@@ -23,7 +23,6 @@ DUPLICATE_ANCHOR_PREFIX = "DUPLICATE_HEAD_RETAINED_AS:"
 BASE_MAIN_PROOFS = {
     "ANCESTOR_OF_MAIN",
     "TREE_EQUAL_TO_MAIN",
-    "PATCH_EQUIVALENT_TO_MAIN",
 }
 
 
@@ -263,6 +262,34 @@ def verify_candidate_proof_live(
     raise ValidationError(f"unsupported cleanup proof for {branch}: {proof!r}")
 
 
+def retain_recovery_ref(client: GitHubClient, sha: str) -> str:
+    # The reviewed anchor can move after validation. Keep the commit under a
+    # create-only tag that branch cleanup leaves alone.
+    ref = f"refs/tags/historical-branch-recovery/{sha}"
+    path = f"/repos/{client.repo}/git/ref/{ref.removeprefix('refs/')}"
+
+    def read_ref() -> object:
+        try:
+            payload, _ = client.request("GET", path)
+        except ApiError as exc:
+            if exc.status != 404:
+                raise
+            return None
+        return payload
+
+    payload = read_ref()
+    if payload is None:
+        client.request(
+            "POST", f"/repos/{client.repo}/git/refs",
+            data={"ref": ref, "sha": sha}, expected=(201,),
+        )
+        payload = read_ref()
+    target = payload.get("object") if isinstance(payload, dict) and payload.get("ref") == ref else None
+    if not isinstance(target, dict) or target.get("type") != "commit" or target.get("sha") != sha:
+        raise ValidationError(f"historical recovery ref could not be verified: {ref}")
+    return ref
+
+
 def apply_reviewed_policy(
     client: GitHubClient,
     *,
@@ -333,10 +360,13 @@ def apply_reviewed_policy(
         if client.open_pulls_for_branch(branch):
             raise ValidationError(f"approved branch gained an open PR: {branch}")
 
+        deletion = {"branch": branch, "head_sha": sha}
+        if candidate["cleanup_proof"] not in BASE_MAIN_PROOFS:
+            deletion["recovery_ref"] = retain_recovery_ref(client, sha)
         client.delete_branch(branch, expected_sha=sha)
         if client.get_ref(branch) is not None:
             raise ValidationError(f"historical branch deletion could not be verified: {branch}")
-        deleted.append({"branch": branch, "head_sha": sha})
+        deleted.append(deletion)
 
     audit.assert_main_unchanged(client, default_branch, expected_main_sha)
     post_branches = {

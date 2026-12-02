@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Prove PostgreSQL PITR from the local spool and verify the corresponding R2 bytes."""
+"""Run PostgreSQL PITR checks on an isolated scratch database."""
+import argparse
 import datetime as dt
 import importlib.util
 import json
@@ -9,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
+import time
 import uuid
 
 spec = importlib.util.spec_from_file_location('offsite_backup', Path(__file__).with_name('offsite-backup.py'))
@@ -35,6 +38,7 @@ CONFIG = '''
 listen_addresses = ''
 unix_socket_directories = '/tmp'
 hba_file = '/var/lib/postgresql/drill-hba.conf'
+ident_file = '/var/lib/postgresql/drill-ident.conf'
 ssl = off
 archive_mode = off
 hot_standby = off
@@ -48,7 +52,7 @@ SETUP = backup.UNPACK_BASE + '''
 rm -f standby.signal postmaster.pid
 : > postgresql.auto.conf
 touch recovery.signal
-cp /input/drill.conf /input/drill-hba.conf /input/restore-wal.sh /var/lib/postgresql/
+cp /input/drill*.conf /input/restore-wal.sh /var/lib/postgresql/
 cp -r /input/wal /var/lib/postgresql/
 chown -R postgres:postgres /var/lib/postgresql/wal .
 chown postgres:postgres /var/lib/postgresql/drill*.conf /var/lib/postgresql/restore-wal.sh
@@ -122,10 +126,11 @@ def docker(*args, label, stdout=subprocess.DEVNULL):
     return backup.command(['docker', *args], label, stdout=stdout)
 
 
-def sql_check(container, cluster):
+def sql_check(container, cluster, database=None, role='postgres'):
     tables, sql = probes(cluster)
     raw = docker('exec', '--user', 'postgres', container, 'psql', '-XAt',
-                 '-v', 'ON_ERROR_STOP=1', '-h', '/tmp', '-d', 'oteryn_' + cluster, '-c', sql,
+                 '-v', 'ON_ERROR_STOP=1', '-h', '/tmp', '-U', role,
+                 '-d', database or 'oteryn_' + cluster, '-c', sql,
                  label=f'{cluster} SQL sanity queries', stdout=subprocess.PIPE)
     fields = raw.decode('ascii').strip().split('|')
     if (len(fields) != len(tables) + 2 or fields[0] != 'f'
@@ -136,10 +141,11 @@ def sql_check(container, cluster):
             'latest_migration': int(fields[-1])}
 
 
-def recover(cluster, source, target):
+def recover(cluster, source, target, database=None, role='postgres'):
     name = f'oteryn-restore-test-{uuid.uuid4().hex}'
     (source / 'drill.conf').write_text(CONFIG.format(target=target.isoformat()))
-    (source / 'drill-hba.conf').write_text('local all postgres peer\n')
+    (source / 'drill-hba.conf').write_text(f'local all {role} peer map=drill\n')
+    (source / 'drill-ident.conf').write_text(f'drill postgres {role}\n')
     (source / 'restore-wal.sh').write_text(RESTORE_WAL)
     try:
         docker('run', '-d', '--rm', '--network', 'none', '--log-driver', 'none', '--name', name,
@@ -155,7 +161,7 @@ def recover(cluster, source, target):
         # pg_ctl can report startup before the server finishes recovery.
         docker('exec', '--user', 'postgres', name, 'bash', '-ec', WAIT_PROMOTION,
                label=f'{cluster} PITR to target')
-        result = sql_check(name, cluster)
+        result = sql_check(name, cluster, database, role)
         raw = docker('exec', name, 'cat', '/var/lib/postgresql/replayed',
                      label=f'{cluster} WAL replay record', stdout=subprocess.PIPE)
         return result, sorted(set(raw.decode('ascii').splitlines()))
@@ -180,9 +186,7 @@ def drill(scratch, receipts, result):
         with backup.staged(group, scratch, plain) as source:
             wal = stage_wal(cluster, root, source.directory, start_wal(source))
             checks, replayed = recover(cluster, source.directory, target)
-            # History files alone cannot prove replay of archived WAL beyond the base.
-            if not any(re.fullmatch(r'[0-9A-F]{24}\.gz', name) for name in replayed):
-                raise backup.BackupError(f'{cluster} reached the target without archived WAL')
+            require_wal_replay(cluster, replayed)
             for name in replayed:
                 group_wal = wal[name]
                 item = receipts.verify(group_wal.identity, backup.fingerprint(group_wal), inventory)
@@ -190,5 +194,100 @@ def drill(scratch, receipts, result):
         clusters[cluster] = {'base': group.name, 'remote_wal_objects': len(replayed), **checks}
 
 
+def require_wal_replay(cluster, replayed):
+    # History files alone cannot prove replay of archived WAL beyond the base.
+    if not any(re.fullmatch(r'[0-9A-F]{24}\.gz', name) for name in replayed):
+        raise backup.BackupError(f'{cluster} reached the target without archived WAL')
+
+
+def restore_object(remote, item, identity_file, destination, scratch):
+    _, kind, name = item.identity.split('/')
+    names = (name, name + '.sha256') if kind == 'wal' else backup.PLATFORM_FILES[kind]
+    with tempfile.TemporaryDirectory(dir=scratch) as work:
+        work = Path(work)
+        encrypted = work / 'payload.tar.age'
+        archive = work / 'payload.tar'
+        remote.download(item, encrypted)
+        with archive.open('wb') as out:
+            backup.command(['age', '--decrypt', '-i', str(identity_file), str(encrypted)],
+                           f'age decryption for {item.identity}', stdout=out)
+        with tarfile.open(archive, 'r:') as tar:
+            members = tar.getmembers()
+            if ({member.name for member in members} != set(names)
+                    or len(members) != len(names) or not all(member.isfile() for member in members)):
+                raise backup.BackupError(f'unexpected archive members for {item.identity}')
+            for member in members:
+                with tar.extractfile(member) as source, (destination / member.name).open('xb') as out:
+                    shutil.copyfileobj(source, out)
+    group = backup.Group('platform', kind, name, item.stamp, destination, names)
+    if backup.fingerprint(group) != item.plain:
+        raise backup.BackupError(f'restored plaintext checksum mismatch for {item.identity}')
+    return group
+
+
+def drill_platform(scratch, receipts, result):
+    started = time.monotonic()
+    target = dt.datetime.fromisoformat(result['started_at']) - dt.timedelta(seconds=backup.PLATFORM_RPO_SECONDS)
+    result.update(target_time=target.isoformat(), rpo_seconds=backup.PLATFORM_RPO_SECONDS,
+                  rto_seconds=backup.PLATFORM_RTO_SECONDS)
+    identity = backup.platform_config_path('identity-file')
+    options = {'database': 'portal', 'role': 'oteryn_portal'}
+    for name in options:
+        if (backup.PLATFORM_CONFIG / name).exists():
+            options[name] = backup.config_value(name, backup.PLATFORM_CONFIG)
+            if not re.fullmatch(r'[a-zA-Z_][a-zA-Z0-9_]*', options[name]):
+                raise backup.BackupError(f'invalid Platform drill {name}')
+    remote = backup.PlatformRemote()
+    # Bind the drill to one receipt snapshot. The copy job may publish more
+    # objects before or during restore, or stop after recording a receipt.
+    snapshot = receipts.snapshot()
+    inventory = remote.inventory()
+    platform = [item for item in snapshot if item.identity.startswith('platform/')
+                and inventory.get(item.identity) == item]
+    bases = [item for item in platform if item.identity.startswith('platform/base/')
+             and backup.parse_stamp(item.stamp) < target]
+    dumps = [item for item in platform if item.identity.startswith('platform/dump/')]
+    if not bases or not dumps:
+        raise backup.BackupError('a completed Platform base before the target and a dump are required')
+    base = max(bases, key=lambda item: (item.stamp, item.identity))
+    dump = max(dumps, key=lambda item: (item.stamp, item.identity))
+    source = scratch / 'input'
+    source.mkdir()
+    group = restore_object(remote, base, identity, source, scratch)
+    first = start_wal(group)
+    wal = source / 'wal'
+    wal.mkdir()
+    for item in platform:
+        _, kind, name = item.identity.split('/')
+        if kind == 'wal' and (name.endswith('.history.gz') or name[8:24] >= first[8:]):
+            restore_object(remote, item, identity, wal, scratch)
+
+    # PostgreSQL fails recovery if the staged WAL cannot reach the configured target.
+    checks, replayed = recover('platform', source, target, **options)
+    require_wal_replay('platform', replayed)
+    dump_dir = scratch / 'dump'
+    dump_dir.mkdir()
+    restore_object(remote, dump, identity, dump_dir, scratch)
+    docker('run', '--rm', '--network', 'none', '--log-driver', 'none',
+           '--mount', f'type=bind,src={dump_dir},dst=/input,readonly',
+           '--entrypoint', 'pg_restore', backup.IMAGE, '--file=/dev/null',
+           '/input/oteryn_platform.dump', label='Platform logical dump validation')
+
+    elapsed = time.monotonic() - started
+    result['restore_seconds'] = round(elapsed, 3)
+    if elapsed > backup.PLATFORM_RTO_SECONDS:
+        raise backup.BackupError('Platform restore exceeded the RTO')
+    result['clusters'] = {'platform': {
+        'base': group.name, 'dump': dump.identity.rsplit('/', 1)[-1],
+        'remote_wal_objects': len(replayed), **checks,
+    }}
+
+
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--platform', action='store_true', help='recover the Platform copy from off-NAS')
+    args = parser.parse_args()
+    if args.platform:
+        sys.exit(backup.run_job('restore-test', drill_platform, state=backup.PLATFORM_STATE,
+                                lock_name='restore.lock'))
     sys.exit(backup.run_job('restore-test', drill))

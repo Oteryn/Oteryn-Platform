@@ -155,6 +155,7 @@ def run_synthetic_dry_run(*, repo_root: Path, evidence_root: Path) -> dict[str, 
     events: list[dict[str, object]] = []
     exit_status = -1
     cleanup_passed = False
+    completed_exchange = False
     try:
         process = subprocess.Popen(
             command,
@@ -186,11 +187,9 @@ def run_synthetic_dry_run(*, repo_root: Path, evidence_root: Path) -> dict[str, 
             failure = next((event for event in events if event["event"] == "fake_client_failure"), None)
             failure_class = failure.get("error_class", "unknown") if failure else "unknown"
             raise HarnessError(f"fake client failed with {failure_class}")
+        completed_exchange = True
     except subprocess.TimeoutExpired as error:
         raise HarnessError("fake client exceeded its bounded runtime") from error
-    except BaseException:
-        _remove_profile(profile)
-        raise
     finally:
         _wipe_bytearray(secret_payload)
         if process is not None and process.stdin is not None:
@@ -206,6 +205,8 @@ def run_synthetic_dry_run(*, repo_root: Path, evidence_root: Path) -> dict[str, 
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=2)
+        if not completed_exchange:
+            _remove_profile(profile)
 
     network_event = next((event for event in events if event["event"] == "network_denial"), None)
     windows = [event for event in events if event["event"] == "window_state"]
@@ -355,6 +356,34 @@ def run_synthetic_dry_run(*, repo_root: Path, evidence_root: Path) -> dict[str, 
     return manifest
 
 
+def _wait_for_official_client(
+    process: subprocess.Popen[bytes], executable: Path,
+) -> tuple[int, str, list[str]]:
+    host_namespace = os.readlink("/proc/self/ns/net")
+    deadline = time.monotonic() + 3
+    while process.poll() is None and time.monotonic() < deadline:
+        pending = [process.pid]
+        while pending:
+            pid = pending.pop()
+            proc = Path("/proc") / str(pid)
+            try:
+                if (proc / "exe").samefile(executable):
+                    namespace, interfaces = _network_metadata(pid)
+                    if namespace == host_namespace or any(name != "lo" for name in interfaces):
+                        raise HarnessError("official client process did not enter the denied network namespace")
+                    return pid, namespace, interfaces
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                # A privileged launcher can have an unreadable exe but visible children.
+                pass
+            children = proc / "task" / str(pid) / "children"
+            try:
+                pending.extend(int(child) for child in children.read_text().split())
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+        time.sleep(0.02)
+    raise HarnessError("official client did not start in the denied network namespace before the deadline")
+
+
 def run_official_component(
     *,
     repo_root: Path,
@@ -389,7 +418,8 @@ def run_official_component(
     (profile / "tmp").mkdir(mode=0o700)
     environment = sanitized_child_environment(profile)
     before_windows = window_ids()
-    command = [*preflight["network_prefix"], str(executable_path.resolve(strict=True))]
+    executable = executable_path.resolve(strict=True)
+    command = [*preflight["network_prefix"], str(executable)]
     started = utc_now()
     started_monotonic = time.monotonic_ns()
     process: subprocess.Popen[bytes] | None = None
@@ -399,25 +429,24 @@ def run_official_component(
     new_windows: set[int] = set()
     child_namespace = "unknown"
     child_interfaces: list[str] = []
+    observation_completed = False
     try:
         process = subprocess.Popen(
             command,
-            cwd=executable_path.resolve(strict=True).parent,
+            cwd=executable.parent,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=environment,
             start_new_session=True,
         )
-        arguments = read_proc_bytes(process.pid, "cmdline")
-        child_namespace, child_interfaces = _network_metadata(process.pid)
+        client_pid, child_namespace, child_interfaces = _wait_for_official_client(process, executable)
+        arguments = read_proc_bytes(client_pid, "cmdline")
         deadline = time.monotonic() + observation_seconds
         while time.monotonic() < deadline and process.poll() is None:
             new_windows |= window_ids() - before_windows
             time.sleep(0.1)
-    except BaseException:
-        _remove_profile(profile)
-        raise
+        observation_completed = True
     finally:
         if process is not None and process.poll() is None:
             os.killpg(process.pid, signal.SIGTERM)
@@ -428,12 +457,11 @@ def run_official_component(
                 stdout, stderr = process.communicate(timeout=3)
         elif process is not None:
             stdout, stderr = process.communicate(timeout=3)
+        if not observation_completed:
+            _remove_profile(profile)
     if process is None:
         _remove_profile(profile)
         raise HarnessError("official client process did not start")
-    if child_namespace == os.readlink("/proc/self/ns/net") or any(name != "lo" for name in child_interfaces):
-        _remove_profile(profile)
-        raise HarnessError("official client process did not enter the denied network namespace")
     combined_output = stdout + b"\n" + stderr
     if high_confidence_secret_present(combined_output):
         _remove_profile(profile)

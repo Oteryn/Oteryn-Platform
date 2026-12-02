@@ -403,11 +403,33 @@ impl Service {
         let confirmation = random_token()?;
         let revert = random_token()?;
         let id = Uuid::now_v7();
-        sqlx::query("INSERT INTO account_email_changes(id,account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,recovery_key_used_at,recovery_retry_until)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,now()+CASE WHEN $8 THEN interval '0' ELSE interval '7 days' END,
-                least(now()+interval '8 days',$9),now()+interval '30 days',$10,
-                CASE WHEN $10::timestamptz IS NOT NULL THEN coalesce($9,now()+interval '30 days') END)")
-            .bind(id).bind(account).bind(kind).bind(&old).bind(&new).bind(token_hash(&confirmation)).bind(token_hash(&revert)).bind(input.recovery || input.backup).bind(retry_deadline).bind(key_used_at).execute(&mut *tx).await?;
+        // Use the timestamp after taking the account lock, so rollback compares
+        // primary requests and backup confirmations in their serialized order.
+        sqlx::query(
+            "INSERT INTO account_email_changes
+                (id,account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,
+                 apply_after,expires_at,revert_until,recovery_key_used_at,recovery_retry_until,
+                 created_at,updated_at)
+             SELECT $1,$2,$3,$4,$5,$6,$7,$8,
+                    requested_at+CASE WHEN $8 THEN interval '0' ELSE interval '7 days' END,
+                    least(requested_at+interval '8 days',$9),requested_at+interval '30 days',$10,
+                    CASE WHEN $10::timestamptz IS NOT NULL
+                         THEN coalesce($9,requested_at+interval '30 days') END,
+                    requested_at,requested_at
+             FROM (SELECT clock_timestamp() AS requested_at) stamp",
+        )
+        .bind(id)
+        .bind(account)
+        .bind(kind)
+        .bind(&old)
+        .bind(&new)
+        .bind(token_hash(&confirmation))
+        .bind(token_hash(&revert))
+        .bind(input.recovery || input.backup)
+        .bind(retry_deadline)
+        .bind(key_used_at)
+        .execute(&mut *tx)
+        .await?;
         mail::enqueue(
             &mut tx,
             id,
