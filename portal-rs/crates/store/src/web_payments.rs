@@ -359,60 +359,58 @@ pub(super) fn router(pool: PgPool) -> axum::Router {
     router_for(pool, testing, enabled)
 }
 fn router_for(pool: PgPool, testing: bool, enabled: bool) -> axum::Router {
-    let topups = if testing && enabled {
-        // Missing/removed/invalid packages disable new creation, while durable
-        // operations can still resume using their persisted commercial terms.
-        let raw = std::env::var("OTERYN_SHOP_TOP_UP_PACKAGES").ok();
-        let packages = packages_for_creation(raw.as_deref());
-        std::env::var("OTERYN_SHOP_TEST_PAYMENT_KEY")
-            .ok()
-            .and_then(|key| {
-                let provider = TestProvider::new(key.as_bytes()).ok()?;
-                Some(Arc::new(PaymentTopUps {
-                    signer: provider.clone(),
-                    payments: Payments::new(
-                        pool.clone(),
-                        provider,
-                        Accounts(pool.clone()),
-                        PaymentFlags {
-                            enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref()
-                                == Ok("true"),
-                        },
-                    ),
-                    pool: pool.clone(),
-                    packages,
-                }) as Arc<dyn TopUps>)
-            })
-    } else {
-        None
-    };
-    let mut router = oteryn_store::web::configured_router_with_topups(pool.clone(), topups);
-    // An explicit ephemeral test key enables signed local-provider ingress only
-    // in testing. Production has no route, key or real-provider integration.
-    if testing
+    router_for_lookup(pool, testing, enabled, |name| std::env::var(name).ok())
+}
+
+fn router_for_lookup(
+    pool: PgPool,
+    testing: bool,
+    enabled: bool,
+    get: impl Fn(&str) -> Option<String>,
+) -> axum::Router {
+    let on = |name| get(name).as_deref() == Some("true");
+    let qualified = testing
         && enabled
-        && let Ok(key) = std::env::var("OTERYN_SHOP_TEST_PAYMENT_KEY")
-        && let Ok(provider) = TestProvider::new(key.as_bytes())
-    {
-        let payments = Arc::new(Payments::new(
+        && on("OTERYN_SHOP_ENABLED")
+        && on("OTERYN_SHOP_TOP_UPS_ENABLED")
+        && on("OTERYN_WALLET_ENABLED")
+        && on("OTERYN_PAYMENTS_ENABLED");
+    let provider = qualified
+        .then(|| get("OTERYN_SHOP_TEST_PAYMENT_KEY"))
+        .flatten()
+        .and_then(|key| TestProvider::new(key.as_bytes()).ok());
+    let Some(provider) = provider else {
+        return oteryn_store::web::configured_router_with_topups(pool, None);
+    };
+    // Missing packages disable creation. Existing checkout operations
+    // continue using their persisted commercial terms.
+    let raw = get("OTERYN_SHOP_TOP_UP_PACKAGES");
+    let topups = Arc::new(PaymentTopUps {
+        signer: provider.clone(),
+        payments: Payments::new(
             pool.clone(),
-            provider,
-            Accounts(pool),
-            PaymentFlags {
-                enabled: std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true"),
-            },
-        ));
-        router = router.merge(
-            axum::Router::new()
-                .route(
-                    "/__test/payments/webhook",
-                    axum::routing::post(test_webhook),
-                )
-                .layer(axum::extract::DefaultBodyLimit::max(65536))
-                .with_state(payments),
-        );
-    }
-    router
+            provider.clone(),
+            Accounts(pool.clone()),
+            PaymentFlags { enabled: true },
+        ),
+        pool: pool.clone(),
+        packages: packages_for_creation(raw.as_deref()),
+    });
+    let payments = Arc::new(Payments::new(
+        pool.clone(),
+        provider,
+        Accounts(pool.clone()),
+        PaymentFlags { enabled: true },
+    ));
+    oteryn_store::web::configured_router_with_topups(pool, Some(topups)).merge(
+        axum::Router::new()
+            .route(
+                "/__test/payments/webhook",
+                axum::routing::post(test_webhook),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(65536))
+            .with_state(payments),
+    )
 }
 
 async fn test_webhook(

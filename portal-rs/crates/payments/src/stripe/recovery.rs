@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use oteryn_db::outbox::{Cleanup, OffsetDateTime};
 use serde::Deserialize;
@@ -290,6 +290,10 @@ pub(super) async fn review(
 #[derive(Debug)]
 pub struct Recovery(pub(super) Service);
 
+// One merchant read and one idempotent POST, plus database acquire and bind.
+pub(super) const RECOVERY_BUDGET: Duration =
+    Duration::from_secs(2 * super::transport::DEADLINE.as_secs() + 8);
+
 impl Recovery {
     pub const JOB: &str = "stripe.checkout-recovery";
 
@@ -310,8 +314,19 @@ impl Recovery {
     }
 
     pub(super) async fn run(&self) -> Result<(), Error> {
+        let merchant = self.0.provider.merchant.as_deref().ok_or(Error::Disabled)?;
+        // Independent claims share the worker deadline. A slow create retry
+        // must leave the inbox its own full readback and apply budget.
+        let (checkout, event) = tokio::join!(
+            self.recover_checkout(merchant),
+            self.0.recover_event(merchant),
+        );
+        checkout?;
+        event
+    }
+
+    async fn recover_checkout(&self, merchant: &str) -> Result<(), Error> {
         let provider = &self.0.provider;
-        let merchant = provider.merchant.as_deref().ok_or(Error::Disabled)?;
         let order: Option<Uuid> = sqlx::query_scalar(
             "WITH due AS (
                 SELECT order_id FROM stripe_checkout_requests
@@ -327,12 +342,12 @@ impl Recovery {
         .await?;
         if let Some(order) = order {
             let recovery = provider.recover_checkout(merchant, order);
-            match sqlx::__rt::timeout(std::time::Duration::from_secs(12), recovery).await {
+            match sqlx::__rt::timeout(RECOVERY_BUDGET, recovery).await {
                 Ok(Ok(_) | Err(Error::InvalidInput | Error::Unavailable)) | Err(_) => {}
                 Ok(Err(error)) => return Err(error),
             }
         }
-        self.0.recover_event(merchant).await
+        Ok(())
     }
 }
 

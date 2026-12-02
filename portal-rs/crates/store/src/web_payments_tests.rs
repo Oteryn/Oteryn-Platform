@@ -1288,3 +1288,131 @@ async fn postgres_competing_checkout_decisions_conflict_and_winner_replays() -> 
     admin.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_signed_test_topup_requires_topups_and_wallet_to_settle() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use base64::Engine;
+    use tower::ServiceExt;
+
+    let (pool, admin, schema) = database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let payer = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                 VALUES($1,'flag-buyer@example.invalid',now(),'unused-test-hash','active','en')",
+    )
+    .bind(payer)
+    .execute(&pool)
+    .await?;
+    let key = "signed-fixture-key-32-bytes-long!";
+    let signer = TestProvider::new(key.as_bytes())?;
+    let topups = PaymentTopUps {
+        signer: signer.clone(),
+        pool: pool.clone(),
+        payments: Payments::new(
+            pool.clone(),
+            signer.clone(),
+            Accounts(pool.clone()),
+            PaymentFlags { enabled: true },
+        ),
+        packages: vec![Package {
+            key: "fixture".into(),
+            coins: 100,
+            minor_units: 250,
+            currency: "PLN".into(),
+        }],
+    };
+    let intent = topups
+        .create(payer, Uuid::now_v7(), "fixture".into())
+        .await
+        .map_err(|error| format!("fixture checkout refused: {error:?}"))?;
+    let reference: String =
+        sqlx::query_scalar("SELECT provider_reference FROM payment_intents WHERE id=$1")
+            .bind(intent)
+            .fetch_one(&pool)
+            .await?;
+    let event = oteryn_payments::PaymentEvent {
+        event_id: "settlement-qualified".into(),
+        intent_id: intent,
+        provider_reference: reference,
+        amount: Amount {
+            minor_units: 250,
+            currency: "PLN".into(),
+        },
+        state: oteryn_payments::IntentState::Succeeded,
+    };
+    let body = serde_json::to_vec(&event)?;
+    let request = |signature: Vec<u8>| {
+        Request::post("/__test/payments/webhook")
+            .header(
+                "x-test-payment-signature",
+                base64::engine::general_purpose::STANDARD.encode(signature),
+            )
+            .body(Body::from(body.clone()))
+    };
+    let app = |disabled| {
+        router_for_lookup(pool.clone(), true, true, |name| {
+            if disabled == Some(name) {
+                return None;
+            }
+            match name {
+                "OTERYN_SHOP_ENABLED"
+                | "OTERYN_SHOP_TOP_UPS_ENABLED"
+                | "OTERYN_WALLET_ENABLED"
+                | "OTERYN_PAYMENTS_ENABLED" => Some("true".into()),
+                "OTERYN_SHOP_TEST_PAYMENT_KEY" => Some(key.into()),
+                _ => None,
+            }
+        })
+    };
+    for flag in ["OTERYN_SHOP_TOP_UPS_ENABLED", "OTERYN_WALLET_ENABLED"] {
+        assert_eq!(
+            app(Some(flag))
+                .oneshot(request(signer.sign(&body)?)?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        app(None)
+            .oneshot(request(TestProvider::new(&[5; 32])?.sign(&body)?)?)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let effects = || async {
+        sqlx::query_as::<_, (String, i64, i64)>(
+            "SELECT state, (SELECT count(*) FROM invoices WHERE intent_id=$1),
+                           (SELECT count(*) FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1::uuid::text)
+             FROM payment_intents WHERE id=$1",
+        ).bind(intent).fetch_one(&pool).await
+    };
+    assert_eq!(effects().await?, ("pending".into(), 0, 0));
+    assert_eq!(
+        app(None)
+            .oneshot(request(signer.sign(&body)?)?)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app(Some("OTERYN_SHOP_TOP_UPS_ENABLED"))
+            .oneshot(request(signer.sign(&body)?)?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(effects().await?, ("succeeded".into(), 1, 1));
+
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}

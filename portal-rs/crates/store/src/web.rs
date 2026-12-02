@@ -18,7 +18,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 #[path = "web_backend.rs"]
-mod backend;
+pub(crate) mod backend;
 pub use backend::{Access, Backend, Buy, Domain, TopUps, configured as configured_backend};
 #[path = "web_history.rs"]
 mod history_view;
@@ -262,12 +262,11 @@ fn configured_router_from_lookup(
         transfers: enabled("OTERYN_SHOP_TRANSFERS_ENABLED"),
     };
     let origins = get("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
-    let purchases = settings.valid().then(|| {
-        Arc::new(crate::purchase::database(
-            pool.clone(),
-            settings,
-            enabled("OTERYN_PREMIUM_ENABLED"),
-        )) as Arc<dyn Buy>
+    let purchases = (settings.valid() && roster_authority.is_some()).then(|| {
+        Arc::new(
+            crate::purchase::database(pool.clone(), settings, enabled("OTERYN_PREMIUM_ENABLED"))
+                .with_browser_roster_authority(roster_authority.clone()),
+        ) as Arc<dyn Buy>
     });
     let routes = router(
         pool.clone(),
@@ -504,6 +503,7 @@ fn amount(value: &str) -> Result<i64, Error> {
 }
 
 struct OfferView {
+    purchasable: bool,
     offer_key: String,
     unit_price: String,
     max_quantity: u8,
@@ -551,7 +551,7 @@ struct PackageView {
 {% endif %}
 {% if let Some(label) = gift_codes %}<a href="/{{ lang }}/shop/codes">{{ label }}</a>{% endif %}
 {% for offer in offers %}<article class="op-card op-stack"><h2>{{ offer.offer_key }}</h2><p>{{ price }}: {{ offer.unit_price }}</p>
-{% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ offer.operation }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="offer" value="{{ offer.offer_key }}"><input type="hidden" name="price" value="{{ offer.unit_price }}"><label class="op-field">{{ quantity }}<input class="op-input" type="number" name="quantity" min="1" max="{{ offer.max_quantity }}" value="1" required></label><label class="op-field">{{ character }}<input class="op-input" name="character" required maxlength="36"></label><label class="op-field">{{ world }}<input class="op-input" name="world" required maxlength="36"></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_purchase %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}</article>{% endfor %}
+{% if offer.purchasable %}<form method="post" class="op-stack" action="/{{ lang }}/shop"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ offer.operation }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="offer" value="{{ offer.offer_key }}"><input type="hidden" name="price" value="{{ offer.unit_price }}"><label class="op-field">{{ quantity }}<input class="op-input" type="number" name="quantity" min="1" max="{{ offer.max_quantity }}" value="1" required></label><label class="op-field">{{ character }}<input class="op-input" name="character" required maxlength="36"></label><label class="op-field">{{ world }}<input class="op-input" name="world" required maxlength="36"></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_purchase %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}</article>{% endfor %}
 {% else if section == "transfer" %}
 <label class="op-field">{{ own_transfer_label }}<input class="op-input" value="{{ own_transfer_id }}" readonly aria-describedby="transfer-id-hint"></label><p id="transfer-id-hint">{{ transfer_hint }}</p>
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/transfer"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ operation }}"><label class="op-field">{{ recipient }}<input class="op-input" name="recipient" minlength="36" maxlength="36" pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" required></label><label class="op-field">{{ amount }}<input class="op-input" name="amount" inputmode="numeric" pattern="[1-9][0-9]*" required></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_transfer %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}
@@ -775,6 +775,7 @@ async fn offers(
                 .iter()
                 .filter(|offer| query.matches(offer))
                 .map(|o| OfferView {
+                    purchasable: s.flags.purchases && s.backend.accepts_offer(o),
                     offer_key: o.offer_key.clone(),
                     unit_price: o.unit_price.clone(),
                     max_quantity: o.max_quantity,
@@ -793,7 +794,6 @@ async fn offers(
         Err(e) => return failure(l, e),
     }
     p.offer_filter = Some(query.q);
-    p.enabled = s.flags.purchases;
     oteryn_web::render(&p)
 }
 async fn coins(

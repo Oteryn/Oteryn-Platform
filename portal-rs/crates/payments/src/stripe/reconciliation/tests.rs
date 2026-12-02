@@ -195,12 +195,8 @@ async fn fixture(pool: &PgPool, window: Window) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_replay() -> TestResult
-{
-    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
-    let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let root = PgPool::connect(&url).await?;
+async fn database(url: &str) -> TestResult<(PgPool, PgPool, String)> {
+    let root = PgPool::connect(url).await?;
     let schema = format!("stripe_reconciliation_{}", Uuid::now_v7().simple());
     sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&root)
@@ -216,9 +212,18 @@ async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_r
                 Ok(())
             })
         })
-        .connect(&url)
+        .connect(url)
         .await?;
     oteryn_db::migrate(&pool).await?;
+    Ok((pool, root, schema))
+}
+
+#[tokio::test]
+async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_replay() -> TestResult
+{
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, root, schema) = database(&url).await?;
     let end: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&pool)
         .await?;
@@ -359,6 +364,119 @@ async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_r
     .fetch_one(&pool)
     .await?;
     assert_eq!(prevented, "prevented");
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct BusyStripe {
+    first_charge_pages: AtomicUsize,
+    readbacks: AtomicUsize,
+    stop_once: AtomicBool,
+}
+
+impl Transport for BusyStripe {
+    fn send(&self, request: Request<String>) -> Reply<'_> {
+        Box::pin(async move {
+            let query: BTreeMap<_, _> =
+                form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes()).collect();
+            let path = request.uri().path();
+            let data = match path {
+                "/v1/account" => return Ok(serde_json::to_vec(&json!({"id":MERCHANT})).unwrap()),
+                "/v1/charges" => {
+                    let start = match query.get("starting_after") {
+                        Some(cursor) => {
+                            cursor
+                                .strip_prefix("ch_busy_")
+                                .unwrap()
+                                .parse::<usize>()
+                                .unwrap()
+                                + 1
+                        }
+                        None => {
+                            self.first_charge_pages.fetch_add(1, Ordering::Relaxed);
+                            0
+                        }
+                    };
+                    let end = (start + 50).min(1001);
+                    let rows: Vec<_> = (start..end)
+                        .map(|index| charge(&format!("busy_{index}"), 499, 0))
+                        .collect();
+                    json!({"data":rows,"has_more":end<1001})
+                }
+                "/v1/refunds" => {
+                    let rows: Vec<_> = (0..33).map(|index| json!({
+                        "id":format!("re_{index}"),"charge":format!("ch_old_{index}"),"status":"succeeded"
+                    })).collect();
+                    json!({"data":rows,"has_more":false})
+                }
+                "/v1/payouts" => {
+                    let rows: Vec<_> = (0..33).map(|index| json!({
+                        "id":format!("po_{index}"),"livemode":false,"amount":100,"currency":"pln",
+                        "status":"paid","automatic":false,"reconciliation_status":"not_applicable"
+                    })).collect();
+                    json!({"data":rows,"has_more":false})
+                }
+                "/v1/disputes" => json!({"data":[],"has_more":false}),
+                path if path.starts_with("/v1/charges/ch_old_") => {
+                    self.readbacks.fetch_add(1, Ordering::Relaxed);
+                    if path.ends_with("_2") && self.stop_once.swap(false, Ordering::Relaxed) {
+                        return Err(Error::Unavailable);
+                    }
+                    charge(path.trim_start_matches("/v1/charges/ch_"), 499, 100)
+                }
+                _ => return Err(Error::InvalidInput),
+            };
+            serde_json::to_vec(&data).map_err(|_| Error::Unavailable)
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_reconciliation_resumes_a_window_over_page_and_lookup_limits() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, root, schema) = database(&url).await?;
+    let mock = Arc::new(BusyStripe {
+        stop_once: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let job = Reconciliation(StripeProvider {
+        pool: pool.clone(),
+        environment: ENVIRONMENT.into(),
+        merchant: Some(MERCHANT.into()),
+        live: false,
+        origin: "https://example.test".into(),
+        key: "sk_test_fixture".into(),
+        webhook_secret: "whsec_fixture".into(),
+        transport: mock.clone(),
+    });
+
+    assert!(job.clean().await.is_err());
+    let first_readbacks = mock.readbacks.load(Ordering::Relaxed);
+    assert!(first_readbacks > 1);
+    assert_eq!(mock.first_charge_pages.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM payment_reconciliation_runs")
+            .fetch_one(&pool)
+            .await?,
+        0
+    );
+
+    job.clean().await?;
+    assert_eq!(mock.first_charge_pages.load(Ordering::Relaxed), 1);
+    assert_eq!(mock.readbacks.load(Ordering::Relaxed), 34);
+    let result: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE kind='charge'),count(*) FILTER (WHERE kind='refund'),
+          count(*) FILTER (WHERE kind='payout'),(SELECT count(*) FROM stripe_reconciliation_readbacks)
+         FROM payment_reconciliation_discrepancies",
+    ).fetch_one(&pool).await?;
+    assert_eq!(result, (1001, 33, 33, 0));
     pool.close().await;
     sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)

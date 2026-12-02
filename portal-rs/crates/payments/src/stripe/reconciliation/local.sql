@@ -64,4 +64,3 @@ SELECT 'dispute', d.dispute_id, d.minor_units, d.currency, d.capture_id, d.statu
                               WHERE detailed.order_id = d.order_id AND detailed.phase = 'lost'))
        ) END
 FROM disputes d
-LIMIT $8

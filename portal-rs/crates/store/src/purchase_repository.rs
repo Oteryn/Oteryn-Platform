@@ -36,6 +36,7 @@ pub struct Purchases<A, B, H, C> {
     own_use_wallet: Ledger<A, B, H>,
     coin_maturity: bool,
     native_wire: bool,
+    browser_roster_authority: Option<String>,
     accounts: C,
     premium: crate::premium::repository::Ledger,
 }
@@ -95,6 +96,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             wallet: wallet.with_adjustment_kind(AdjustmentKind::StorePurchase),
             own_use_wallet,
             coin_maturity,
+            browser_roster_authority: None,
             native_wire: false,
             accounts,
             premium,
@@ -106,6 +108,22 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         self.wallet = self.wallet.with_coin_maturity(self.coin_maturity);
         self.own_use_wallet = self.own_use_wallet.with_coin_maturity(self.coin_maturity);
         self
+    }
+
+    pub(crate) fn with_browser_roster_authority(mut self, authority: Option<String>) -> Self {
+        self.browser_roster_authority = authority;
+        self
+    }
+
+    pub(crate) fn accepts_offer_units(&self, offer: &Offer) -> bool {
+        offer.purchasable && !offer.units.is_empty() && self.enabled_units(offer)
+    }
+
+    fn enabled_units(&self, offer: &Offer) -> bool {
+        offer.units.iter().all(|unit| {
+            self.settings.enabled_unit_kinds.contains(&unit.unit_kind)
+                && (unit.unit_kind != "PREMIUM_TIME" || self.premium.enabled())
+        })
     }
 
     pub fn settings(&self) -> &Settings {
@@ -447,10 +465,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
         }
         // Only explicit unit-kind flags authorize a purchase; an import alone does not.
-        if offer.units.iter().any(|u| {
-            !self.settings.enabled_unit_kinds.contains(&u.unit_kind)
-                || (u.unit_kind == "PREMIUM_TIME" && !self.premium.enabled())
-        }) {
+        if !self.enabled_units(&offer) {
             return finish(tx, request, raw, "PURCHASE_DISABLED", vec![]).await;
         }
         if offer.currency != request.currency || offer.unit_price != request.unit_price {
@@ -503,6 +518,32 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         let pending: i64=sqlx::query_scalar("SELECT COUNT(*) FROM store_operations WHERE operation_kind='DELIVER' AND state IN ('PENDING','REOPENED')").fetch_one(&mut *tx).await?;
         if pending + units.len() as i64 > i64::from(self.settings.max_pending_operations) {
             return Err(Error::Unavailable.into());
+        }
+        if matches!(channel, PurchaseChannel::Browser)
+            && let Some(authority) = &self.browser_roster_authority
+        {
+            let character = uuid(&request.character_id)?;
+            // Character Authority takes this lock exclusively at command
+            // issuance and when it publishes a receipt changing ownership.
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
+                .execute(&mut *tx)
+                .await?;
+            // LCFA publishers lock the singleton through snapshot replacement.
+            sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")
+                .fetch_one(&mut *tx)
+                .await?;
+            if !crate::web::backend::roster_target(
+                &mut tx,
+                authority,
+                account,
+                character,
+                uuid(&request.world_id)?,
+            )
+            .await?
+                || !transfer_cut_allows(&mut tx, account, character).await?
+            {
+                return finish(tx, request, raw, "ACCOUNT_RESTRICTED", vec![]).await;
+            }
         }
         // A savepoint removes a first wallet row and idempotency claim on refusal.
         sqlx::query("SAVEPOINT purchase_debit")
@@ -874,6 +915,39 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         Ok(bytes)
     }
 }
+// The roster can still describe the previous owner after a transfer receipt
+// commits. Require the current recipient's snapshot to cover that receipt.
+async fn transfer_cut_allows(
+    tx: &mut PgConnection,
+    account: Uuid,
+    character: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH transfers AS MATERIALIZED (
+             SELECT state,receipt_json::jsonb AS receipt
+             FROM character_commands WHERE command='TransferCharacterOwnership'
+               AND binding_json::jsonb->>'character_id'=$2
+         ), latest AS (
+             SELECT receipt FROM transfers WHERE receipt->>'outcome'='COMMITTED'
+             ORDER BY (receipt->>'character_revision')::numeric DESC LIMIT 1
+         )
+         SELECT NOT EXISTS (SELECT FROM transfers WHERE state='PENDING')
+           AND NOT EXISTS (
+               SELECT FROM latest l WHERE NOT EXISTS (
+                   SELECT FROM account_character_snapshots s WHERE s.account_id=$1
+                     AND l.receipt->>'to_account_id'=$1::uuid::text
+                     AND (s.projection_epoch::numeric,s.projection_revision::numeric)
+                         >= ((l.receipt->>'projection_epoch')::numeric,
+                             (l.receipt->>'to_projection_revision')::numeric)
+               )
+           )",
+    )
+    .bind(account)
+    .bind(character.to_string())
+    .fetch_one(tx)
+    .await
+}
+
 // A stored decision is terminal. Authorize its read using the original proof
 // binding and the current OAuth family, independently of the first-effect clock.
 async fn can_read_decision(

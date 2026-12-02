@@ -15,7 +15,6 @@ use uuid::Uuid;
 use super::StripeProvider;
 use crate::{Error, coin::CoinSettings, coin_store::audit_order};
 
-const MAX_FACTS: usize = 4_000;
 type Key = (&'static str, String);
 
 #[derive(Clone, Copy)]
@@ -91,22 +90,45 @@ impl Reconciliation {
     }
 
     async fn run(&self) -> Result<(), Error> {
+        let merchant = self.0.merchant().ok_or(Error::Disabled)?;
         let end = sqlx::query_scalar(
-            "SELECT date_trunc('hour', clock_timestamp(), 'UTC') - interval '1 hour'",
+            "SELECT COALESCE(
+                 (SELECT min(window_end) FROM stripe_reconciliation_windows
+                  WHERE environment=$1 AND merchant=$2),
+                 date_trunc('hour', clock_timestamp(), 'UTC') - interval '1 hour'
+             )",
         )
+        .bind(&self.0.environment)
+        .bind(merchant)
         .fetch_one(&self.0.pool)
         .await?;
-        self.scan(Window {
+        let scan = self.scan(Window {
             start: end - Duration::days(3),
             end,
-        })
-        .await
+        });
+        // The outbox gives this handler 30 seconds. Every successful read
+        // survives a pause and the next invocation resumes this same window.
+        match sqlx::__rt::timeout(std::time::Duration::from_secs(25), scan).await {
+            Ok(result) => result,
+            Err(_) => Ok(()),
+        }
     }
 
     async fn scan(&self, window: Window) -> Result<(), Error> {
         let provider = &self.0;
         let pool = &provider.pool;
         let merchant = provider.merchant().ok_or(Error::Disabled)?;
+        // A transaction-scoped try-lock releases automatically on cancellation.
+        // Remote reads commit on separate connections as they complete.
+        let mut guard = pool.begin().await?;
+        let locked: bool =
+            sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 64602))")
+                .bind(format!("{}:{merchant}", provider.environment))
+                .fetch_one(&mut *guard)
+                .await?;
+        if !locked {
+            return Ok(());
+        }
         if sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT FROM payment_reconciliation_runs
              WHERE environment=$1 AND merchant=$2 AND window_end=$3)",
@@ -121,7 +143,17 @@ impl Reconciliation {
         }
 
         provider.verify_merchant(merchant).await?;
-        let mut remote = provider.list_facts(window).await?;
+        sqlx::query(
+            "INSERT INTO stripe_reconciliation_windows(environment,merchant,window_end)
+             VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+        )
+        .bind(&provider.environment)
+        .bind(merchant)
+        .bind(window.end)
+        .execute(pool)
+        .await?;
+        let scan = provider::Scan::load(provider, merchant, window).await?;
+        let mut remote = scan.list_facts().await?;
         let local = local_facts(pool, &provider.environment, merchant, window, &remote).await?;
         // An object can predate the window even though its local effect falls
         // inside it. Check its ID before asserting absence. Only a 404 (or an
@@ -130,11 +162,8 @@ impl Reconciliation {
             .keys()
             .filter(|key| !remote.contains_key(*key))
             .collect();
-        if absent.len() > provider::MAX_LOOKUPS {
-            return Err(Error::Unavailable);
-        }
         for key in absent {
-            if let Some(fact) = provider.lookup_fact(key).await? {
+            if let Some(fact) = scan.lookup_fact(key).await? {
                 remote.insert(key.clone(), fact);
             }
         }
@@ -189,7 +218,17 @@ impl Reconciliation {
             }),
         )
         .await?;
+        sqlx::query(
+            "DELETE FROM stripe_reconciliation_windows
+             WHERE environment=$1 AND merchant=$2 AND window_end=$3",
+        )
+        .bind(&provider.environment)
+        .bind(merchant)
+        .bind(window.end)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
+        guard.rollback().await?;
         Ok(())
     }
 }
@@ -222,12 +261,8 @@ async fn local_facts(
         .bind(references("charge"))
         .bind(references("refund"))
         .bind(references("dispute"))
-        .bind(MAX_FACTS as i64 + 1)
         .fetch_all(pool)
         .await?;
-    if rows.len() > MAX_FACTS {
-        return Err(Error::Unavailable);
-    }
     let mut local = BTreeMap::new();
     for row in rows {
         let kind = match row.kind.as_str() {
