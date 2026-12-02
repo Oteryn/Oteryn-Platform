@@ -667,10 +667,150 @@ async fn postgres_async_checkout_failures_expiry_and_refunds() -> TestResult {
     h.close().await
 }
 
-#[tokio::test]
-async fn player_checkout_dispatches_only_unspent_stripe_coins_once() -> TestResult {
+fn refund_session_fixture(h: &Harness) -> Router {
     use axum::{Extension, middleware, routing::get};
     use oteryn_web::session::{BrowserSession, PrivilegeChange, SessionLayer};
+
+    let payer = h.payer;
+    Router::new()
+        .route(
+            "/fixture-session",
+            get(
+                move |Extension(session): Extension<BrowserSession>| async move {
+                    oteryn_web::session::rotate(&session, PrivilegeChange::Login(payer))
+                        .await
+                        .map(|_| StatusCode::OK)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                },
+            ),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(h.pool.clone()),
+            oteryn_web::session::middleware,
+        ))
+}
+
+#[tokio::test]
+async fn player_refund_surfaces_and_booking_require_the_active_stripe_merchant() -> TestResult {
+    use crate::refund_policy::Dispatch;
+    use axum::Extension;
+
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "merchant_bound_capture",
+            webhook::now()?,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+
+    let router = |provider: &StripeProvider| -> TestResult<Router> {
+        let refunds = Dispatch::for_checkout(
+            h.pool.clone(),
+            provider.environment.clone(),
+            Some(provider.clone()),
+        );
+        Ok(
+            crate::coin_http::router(h.pool.clone(), Some(h.service(provider)?))
+                .merge(crate::account::panel_router(h.pool.clone(), Some(refunds)))
+                .merge(refund_session_fixture(&h))
+                .layer(Extension(oteryn_web::csrf::CsrfConfig {
+                    trusted_origins: vec![ORIGIN.into()],
+                    ..Default::default()
+                })),
+        )
+    };
+    let current = router(&provider)?;
+    let login = current
+        .clone()
+        .oneshot(Request::get("/fixture-session").body(Body::empty())?)
+        .await?;
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("cookie")?;
+    let path = checkout_path(order.order_id);
+    let get = async |app: &Router, path: &str| -> TestResult<String> {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("cookie", cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        Ok(String::from_utf8(
+            to_bytes(response.into_body(), 65536).await?.to_vec(),
+        )?)
+    };
+    assert!(get(&current, "/en/panel/payments").await?.contains(&path));
+    let checkout = get(&current, &path).await?;
+    assert!(checkout.contains("name=\"refund_request\""));
+    let csrf = checkout
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|tail| tail.split('"').next())
+        .ok_or("checkout CSRF")?;
+    let request_id = Uuid::now_v7();
+    let post = || {
+        Request::post(&path)
+            .header("host", "oteryn.example")
+            .header("origin", ORIGIN)
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&action=refund&coins=40&refund_request={request_id}"
+            )))
+    };
+
+    let mut rotated = provider.clone();
+    rotated.merchant = Some("acct_rotated".into());
+    let rotated = router(&rotated)?;
+    assert!(!get(&rotated, "/en/panel/payments").await?.contains(&path));
+    assert!(
+        !get(&rotated, &path)
+            .await?
+            .contains("name=\"refund_request\"")
+    );
+    assert_eq!(
+        rotated.oneshot(post()?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    let book: (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT FROM wallet_operations WHERE id=$1),
+                EXISTS(SELECT FROM outbox WHERE kind=$2 AND idempotency_key=$3)",
+    )
+    .bind(request_id)
+    .bind(crate::refund_policy::JOB_KIND)
+    .bind(order.order_id.to_string())
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(book, (false, false));
+
+    assert_eq!(
+        current.oneshot(post()?).await?.status(),
+        StatusCode::SEE_OTHER
+    );
+    let booked: i64 = sqlx::query_scalar("SELECT amount FROM wallet_operations WHERE id=$1")
+        .bind(request_id)
+        .fetch_one(&h.pool)
+        .await?;
+    assert_eq!(booked, -40);
+    h.close().await
+}
+
+#[tokio::test]
+async fn player_checkout_dispatches_only_unspent_stripe_coins_once() -> TestResult {
+    use axum::Extension;
 
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let h = Harness::new(0).await?;
@@ -695,25 +835,8 @@ async fn player_checkout_dispatches_only_unspent_stripe_coins_once() -> TestResu
         )
         .await?;
 
-    let payer = h.payer;
-    let session_fixture = Router::new()
-        .route(
-            "/fixture-session",
-            get(
-                move |Extension(session): Extension<BrowserSession>| async move {
-                    oteryn_web::session::rotate(&session, PrivilegeChange::Login(payer))
-                        .await
-                        .map(|_| StatusCode::OK)
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
-                },
-            ),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            SessionLayer::new(h.pool.clone()),
-            oteryn_web::session::middleware,
-        ));
     let app = crate::coin_http::router(h.pool.clone(), Some(h.coins.clone()))
-        .merge(session_fixture)
+        .merge(refund_session_fixture(&h))
         .layer(Extension(oteryn_web::csrf::CsrfConfig {
             trusted_origins: vec![ORIGIN.into()],
             ..Default::default()
@@ -1648,10 +1771,7 @@ async fn postgres_stripe_review_fences_wrong_merchant_and_dead_inbox_entries() -
     h.close().await
 }
 
-#[tokio::test]
-async fn postgres_stripe_dispute_history_rechecks_quote_time_trust_under_the_wallet_lock()
--> TestResult {
-    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+async fn seed_mature_trust_history(h: &Harness) -> TestResult {
     sqlx::query("UPDATE accounts SET created_at=clock_timestamp()-interval '100 days' WHERE id=$1")
         .bind(h.payer)
         .execute(&h.pool)
@@ -1682,6 +1802,82 @@ async fn postgres_stripe_dispute_history_rechecks_quote_time_trust_under_the_wal
         ).bind(key).bind(h.payer).bind(key.to_string()).execute(&mut *tx).await?;
         tx.commit().await?;
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_stripe_pending_dispute_rechecks_trust_for_another_purchase() -> TestResult {
+    let (h, _) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    seed_mature_trust_history(&h).await?;
+    let prior = h.new_order().await?;
+    let trusted = h.new_order().await?;
+    let held = h.new_order().await?;
+    let now = webhook::now()?;
+
+    let capture = async |order: &CoinOrder, name: &str| -> TestResult<i16> {
+        h.start(order).await?;
+        bind_qualified_order(&h, order, true).await?;
+        let snapshot: bool = sqlx::query_scalar(
+            "UPDATE coin_purchase_quotes q
+             SET maturity_policy=jsonb_set(q.maturity_policy,'{trust_methods}',$2)
+             FROM coin_purchase_orders o WHERE o.quote_id=q.id AND o.id=$1
+             RETURNING (q.maturity_policy->>'trusted_at_quote')::bool",
+        )
+        .bind(order.order_id)
+        .bind(json!(["stripe:card:pl:3ds_authenticated"]))
+        .fetch_one(&h.pool)
+        .await?;
+        assert!(snapshot);
+        h.deliver(
+            &charge_capture(order, name, now, authenticated_card()),
+            StatusCode::OK,
+        )
+        .await?;
+        Ok(
+            sqlx::query_scalar("SELECT hold_days FROM wallet_purchase_lots WHERE purchase_id=$1")
+                .bind(order.order_id)
+                .fetch_one(&h.pool)
+                .await?,
+        )
+    };
+    assert_eq!(capture(&prior, "pending_dispute_prior").await?, 0);
+
+    let mut notice = qualified_event(
+        dispute(&prior, "pending_wrong_capture", "created", "needs_response"),
+        now,
+    );
+    notice["data"]["object"]["reason"] = json!("fraudulent");
+    notice["data"]["object"]["charge"] = json!("ch_wrong");
+    // Shared reads remain possible while application cannot write a revision.
+    let mut stalled = h.pool.begin().await?;
+    sqlx::query("LOCK TABLE stripe_dispute_revisions IN SHARE MODE")
+        .execute(&mut *stalled)
+        .await?;
+    h.deliver(&notice, StatusCode::SERVICE_UNAVAILABLE).await?;
+    assert_eq!(
+        h.journal_status("evt_pending_wrong_capture").await?,
+        "pending"
+    );
+    assert_eq!(capture(&trusted, "pending_dispute_unbound").await?, 0);
+
+    notice["id"] = json!("evt_pending_bound_dispute");
+    notice["data"]["object"]["charge"] = json!(format!("ch_{}", prior.order_id.simple()));
+    h.deliver(&notice, StatusCode::SERVICE_UNAVAILABLE).await?;
+    assert_eq!(
+        h.journal_status("evt_pending_bound_dispute").await?,
+        "pending"
+    );
+    assert_eq!(capture(&held, "pending_dispute_other").await?, 30);
+    stalled.rollback().await?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_stripe_dispute_history_rechecks_quote_time_trust_under_the_wallet_lock()
+-> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    seed_mature_trust_history(&h).await?;
 
     let initial = h.new_order().await?;
     let next = h.new_order().await?;
@@ -2505,6 +2701,96 @@ async fn postgres_early_partial_stripe_reversals_credit_only_net_principal() -> 
         h.close().await?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_reconciliation_separates_refund_principal_from_dispute_loss() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    struct Statements {
+        charge: Value,
+        dispute: Value,
+    }
+
+    impl Transport for Statements {
+        fn send(&self, request: Request<String>) -> Reply<'_> {
+            Box::pin(async move {
+                assert_eq!(request.method(), "GET");
+                let list = |data| json!({"data": data, "has_more": false});
+                let reply = match request.uri().path() {
+                    "/v1/account" => json!({"id": MERCHANT}),
+                    "/v1/charges" => list(vec![self.charge.clone()]),
+                    "/v1/disputes" => list(vec![self.dispute.clone()]),
+                    "/v1/refunds" => list(vec![json!({
+                        "id":"re_residual", "charge":self.charge["id"], "status":"succeeded"
+                    })]),
+                    "/v1/payouts" => list(vec![]),
+                    _ => return Err(Error::InvalidInput),
+                };
+                serde_json::to_vec(&reply).map_err(|_| Error::InvalidInput)
+            })
+        }
+    }
+
+    let (h, mut provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    let timestamp = webhook::now()? - 7200;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    let mut loss = partial_reversal(&order, "early_proven_loss", true, timestamp, true);
+    loss["data"]["object"]["balance_transactions"] = json!([{
+        "id":"txn_early_loss","currency":"pln","reporting_category":"dispute",
+        "amount":-125,"fee":75,"net":-200
+    }]);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "after_early_proven_loss",
+            timestamp,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(
+        h.coins.reconcile(h.payer, order.request_id).await?.state,
+        OrderState::Paid
+    );
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+
+    let mut refund = partial_reversal(&order, "residual_cash_refund", false, timestamp + 1, true);
+    refund["data"]["object"]["amount_refunded"] = json!(374);
+    h.deliver(&refund, StatusCode::OK).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    let summary: (String, bool) =
+        sqlx::query_as("SELECT kind,partial FROM coin_purchase_reversals WHERE order_id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
+    assert_eq!(summary, ("refund".into(), false));
+
+    let charge = format!("ch_{}", order.order_id.simple());
+    let mut dispute = loss["data"]["object"].clone();
+    dispute["livemode"] = json!(true);
+    provider.transport = Arc::new(Statements {
+        charge: json!({
+            "id":charge, "payment_intent":pi(&order), "currency":"pln",
+            "status":"succeeded", "captured":true, "livemode":true,
+            "amount_captured":499, "amount_refunded":374
+        }),
+        dispute,
+    });
+    Reconciliation(provider).clean().await?;
+    let observations: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM payment_reconciliation_runs),
+                (SELECT count(*) FROM payment_reconciliation_discrepancies)",
+    )
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(observations, (1, 0));
+    h.close().await
 }
 
 #[tokio::test]

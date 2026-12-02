@@ -157,6 +157,43 @@ impl Dispatch {
         })
     }
 
+    pub(crate) async fn bound_orders<'e>(
+        &self,
+        db: impl sqlx::PgExecutor<'e>,
+        orders: &[Uuid],
+    ) -> Result<Vec<Uuid>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT o.id FROM coin_purchase_orders o
+             JOIN payment_intents i ON i.id=o.payment_intent_id AND i.account_id=o.payer_account_id
+             WHERE o.id=ANY($1) AND o.environment=$2 AND i.provider=$3
+               AND i.amount=o.minor_units AND i.currency=o.currency
+               AND ($3='test' OR EXISTS (
+                   SELECT FROM stripe_checkouts s
+                   WHERE s.order_id=o.id AND s.captured_at IS NOT NULL AND i.provider_reference=s.session_id
+                     AND ($4::text IS NULL OR EXISTS (
+                         SELECT FROM stripe_capture_evidence c JOIN stripe_checkout_requests q USING(order_id)
+                         WHERE c.order_id=o.id AND c.environment=o.environment AND c.merchant=$4
+                           AND q.environment=c.environment AND q.merchant=c.merchant AND q.request_key=i.id
+                           AND c.payment_intent=s.payment_intent AND c.minor_units=i.amount AND c.currency=i.currency
+                     ))
+               ))",
+        )
+        .bind(orders)
+        .bind(&self.environment)
+        .bind(self.provider_name())
+        .bind(self.stripe.as_ref().and_then(StripeProvider::merchant))
+        .fetch_all(db)
+        .await
+    }
+
+    fn provider_name(&self) -> &'static str {
+        if self.stripe.is_some() {
+            "stripe"
+        } else {
+            "test"
+        }
+    }
+
     /// Staff authorization and four-eyes approval belong to Commerce.
     pub async fn preview_in(
         &self,
@@ -234,18 +271,13 @@ impl Dispatch {
         coins: Option<i64>,
         payer: Option<Uuid>,
     ) -> Result<Refund, Refusal> {
-        let provider = if self.stripe.is_some() {
-            "stripe"
-        } else {
-            "test"
-        };
         let (state, account, captured_minor, captured_currency): (String, Uuid, i64, String) =
             sqlx::query_as(
                 "SELECT state,account_id,amount,currency FROM payment_intents
              WHERE id=$1 AND provider=$2 AND ($3::uuid IS NULL OR account_id=$3) FOR UPDATE",
             )
             .bind(intent)
-            .bind(provider)
+            .bind(self.provider_name())
             .bind(payer)
             .fetch_optional(&mut *tx)
             .await?
@@ -274,6 +306,13 @@ impl Dispatch {
             Some(_) => return Err(Refusal::AlreadyRequested),
             None => {
                 if state != "succeeded" || purchase.state != "paid" || purchase.review_required {
+                    return Err(Refusal::UnavailablePurchase);
+                }
+                if self
+                    .bound_orders(&mut *tx, &[purchase.id])
+                    .await?
+                    .is_empty()
+                {
                     return Err(Refusal::UnavailablePurchase);
                 }
                 check_in(tx, purchase.payer_account_id, purchase.id, coins).await?;
