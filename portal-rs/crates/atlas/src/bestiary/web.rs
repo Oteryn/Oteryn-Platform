@@ -89,7 +89,7 @@ pub fn configured_router(pool: sqlx::PgPool, wiki_places_enabled: bool) -> Route
             },
         ),
     };
-    router(pool, enabled(), Arc::new(Unavailable))
+    router_with_source(pool, enabled(), None)
         .layer(Extension(viewer))
         .layer(Extension(WikiPlacesLink(wiki_places_enabled)))
 }
@@ -97,14 +97,22 @@ pub fn configured_router(pool: sqlx::PgPool, wiki_places_enabled: bool) -> Route
 #[derive(Clone)]
 struct LandingState {
     pool: sqlx::PgPool,
-    enabled: bool,
+    source: Option<Arc<dyn Source>>,
 }
 
 /// Add a `crate::web::Viewer` request extension to enable the shared map.
 pub fn router(pool: sqlx::PgPool, enabled: bool, source: Arc<dyn Source>) -> Router {
+    router_with_source(pool, enabled, Some(source))
+}
+
+fn router_with_source(
+    pool: sqlx::PgPool,
+    enabled: bool,
+    source: Option<Arc<dyn Source>>,
+) -> Router {
     let state = LandingState {
         pool: pool.clone(),
-        enabled,
+        source: if enabled { source.clone() } else { None },
     };
     let mut routes = Router::new()
         .route("/{lang}/atlas/bestiary", get(landing))
@@ -113,7 +121,7 @@ pub fn router(pool: sqlx::PgPool, enabled: bool, source: Arc<dyn Source>) -> Rou
         routes = routes.merge(
             Router::new()
                 .route("/{lang}/atlas/bestiary/{character}", get(page))
-                .with_state(source),
+                .with_state(source.unwrap_or_else(|| Arc::new(Unavailable))),
         );
     }
     routes
@@ -128,7 +136,6 @@ enum LandingContent {
     SignIn,
     Characters(Vec<(Uuid, String)>),
     Unavailable,
-    JournalUnavailable,
 }
 
 #[derive(Template)]
@@ -143,9 +150,7 @@ struct Landing<'a> {
 fn landing_view(lang: &str, view: LandingContent, wiki_places_enabled: bool) -> Response {
     let code = match view {
         LandingContent::SignIn | LandingContent::Characters(_) => StatusCode::OK,
-        LandingContent::Unavailable | LandingContent::JournalUnavailable => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        LandingContent::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     };
     let result = Text::new(lang).and_then(|text| {
         Landing {
@@ -186,14 +191,43 @@ async fn landing(
         };
         return landing_view(&lang, view, wiki_places);
     };
-    if !state.enabled {
+    let Some(source) = state.source else {
         return landing_view(&lang, LandingContent::Unavailable, wiki_places);
-    }
+    };
+    let Ok(now) = now_ms() else {
+        return landing_view(&lang, LandingContent::Unavailable, wiki_places);
+    };
     let Ok(tx) = state.pool.begin().await else {
         return landing_view(&lang, LandingContent::Unavailable, wiki_places);
     };
     match CollectionEvidence::characters(tx, account).await {
-        Ok(characters) => landing_view(&lang, LandingContent::Characters(characters), wiki_places),
+        Ok(characters) => {
+            if characters.is_empty() {
+                return landing_view(&lang, LandingContent::Characters(characters), wiki_places);
+            }
+            let mut available = Vec::new();
+            for (character, name) in characters {
+                if load_map(
+                    source.as_ref(),
+                    account,
+                    character,
+                    &lang,
+                    &Filters::default(),
+                    now,
+                )
+                .await
+                .is_ok()
+                {
+                    available.push((character, name));
+                }
+            }
+            let view = if available.is_empty() {
+                LandingContent::Unavailable
+            } else {
+                LandingContent::Characters(available)
+            };
+            landing_view(&lang, view, wiki_places)
+        }
         Err(oteryn_playerdata::store::Error::Denied) => StatusCode::FORBIDDEN.into_response(),
         Err(_) => landing_view(&lang, LandingContent::Unavailable, wiki_places),
     }
@@ -218,6 +252,14 @@ fn status(e: Error) -> StatusCode {
         Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
+fn now_ms() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|v| u64::try_from(v.as_millis()).ok())
+        .ok_or(Error::Unavailable)
+}
+
 async fn page(
     State(source): State<Arc<dyn Source>>,
     Path((lang, character)): Path<(String, Uuid)>,
@@ -231,13 +273,8 @@ async fn page(
     let Some(account) = session.account_id().await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let now = match SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|v| u64::try_from(v.as_millis()).ok())
-    {
-        Some(now) => now,
-        None => return unavailable(&lang, wiki_places),
+    let Ok(now) = now_ms() else {
+        return unavailable(&lang, wiki_places);
     };
     match owner_page(
         source.as_ref(),
@@ -333,7 +370,7 @@ async fn owner_page(
 }
 
 fn unavailable(lang: &str, wiki_places: bool) -> Response {
-    landing_view(lang, LandingContent::JournalUnavailable, wiki_places)
+    landing_view(lang, LandingContent::Unavailable, wiki_places)
 }
 
 /// Reusable authenticated actor-to-result path; never accepts an account from a

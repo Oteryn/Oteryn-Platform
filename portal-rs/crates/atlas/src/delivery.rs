@@ -526,3 +526,20 @@ pub fn wiki_map_link(locale: &str, kind: &str, key: &str) -> Result<String, Erro
         encode(key)
     ))
 }
+
+/// The Wiki can use a different publication. Check against the delivery reader.
+pub async fn available_wiki_map_link(
+    pool: &sqlx::PgPool,
+    locale: &str,
+    kind: &str,
+    key: &str,
+) -> Option<String> {
+    let link = wiki_map_link(locale, kind, key).ok()?;
+    let store = WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true });
+    let family = if kind == "items" { "Item" } else { "Creature" };
+    store
+        .public_snapshot_contains(family, key)
+        .await
+        .ok()?
+        .then_some(link)
+}

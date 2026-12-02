@@ -123,6 +123,10 @@ impl PublicViews for View {
 #[derive(Clone, Default)]
 struct Ledger(Arc<AtomicBool>);
 impl PromotionLedger for Ledger {
+    fn available(&self) -> bool {
+        true
+    }
+
     async fn debit(
         &self,
         db: &mut PgConnection,
@@ -494,6 +498,17 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
         .fetch_one(&db.pool)
         .await
     };
+    let pending = web::router(
+        db.pool.clone(),
+        PendingIntegration,
+        PendingIntegration,
+        PendingIntegration,
+        Flags {
+            enabled: true,
+            public_profiles: true,
+            promotions: true,
+        },
+    );
     for lang in ["en", "pl"] {
         let listing = db.listing(owner).await;
         let quote = db
@@ -511,6 +526,28 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
                     quote.revision, quote.amount
                 )))
         };
+        let get = |cookie: &str| {
+            Request::get(&path)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+        };
+        let response = app.clone().oneshot(get(&owner_cookie)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = to_bytes(response.into_body(), 16384).await?;
+        assert!(std::str::from_utf8(&html)?.contains(&quote.revision.to_string()));
+        for request in [
+            get(&owner_cookie)?,
+            post(&owner_cookie, &owner_csrf, &path)?,
+        ] {
+            assert_eq!(
+                pending.clone().oneshot(request).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            app.clone().oneshot(get(&foreign_cookie)?).await?.status(),
+            StatusCode::FORBIDDEN
+        );
         let (promotions, debits) = effect_counts().await?;
         for request in [
             post(&foreign_cookie, &foreign_csrf, &path)?,

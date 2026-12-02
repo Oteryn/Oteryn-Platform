@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::{Error, Result, lock_account};
 
-const ACTION: &str = "action=journal-opt-out";
+pub const ACTION: &str = "action=journal-opt-out";
 
 type DispatchFuture = Pin<Box<dyn Future<Output = Response> + Send>>;
 type Dispatch =

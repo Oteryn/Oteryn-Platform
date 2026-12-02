@@ -5,3 +5,4 @@ language = Language
 save = Save preferences
 invalid = Check the privacy settings and select Polish or English.
 conflict = These settings changed since you opened the form. Review the current values and try again.
+journal = Portal journal settings

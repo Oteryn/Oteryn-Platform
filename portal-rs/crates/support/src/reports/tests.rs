@@ -155,6 +155,21 @@ impl Database {
         ))
         .execute(&pool)
         .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261105151225_t14_world_store.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261128132000_gap_atlas_2_atlas_annotation_versions.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261202160002_support_atlas_report_publication.sql"
+        ))
+        .execute(&pool)
+        .await?;
         Ok(Some(Self { root, pool, schema }))
     }
     async fn account(&self, status: &str) -> Result<Uuid, sqlx::Error> {
@@ -267,6 +282,7 @@ async fn postgres_atlas_history_retains_decisions_after_assignee_removal() -> Te
     );
     let report = reports.get(owner, id).await?;
     assert_eq!(report.public_outcome.as_deref(), Some("Trail updated"));
+    assert!(report.target_reference.contains("Unknown publication"));
     db.close().await
 }
 

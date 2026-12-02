@@ -1,14 +1,16 @@
 //! Public atlas viewer. Only active, successfully built world versions are served.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    future::Future,
     path::{Path as FsPath, PathBuf},
+    pin::Pin,
     sync::Arc,
 };
 
 use crate::tiles::{Manifest, NpcMarker};
 use askama::Template;
 use axum::{
-    Router,
+    Extension, Router,
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
     middleware::map_response,
@@ -20,6 +22,15 @@ use oteryn_world::{Entity, WorldOptions, WorldStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+/// Public Wiki detail resolver supplied by the portal composition.
+pub trait WikiLinks: Send + Sync {
+    fn visible_keys<'a>(
+        &'a self,
+        kind: &'a str,
+        keys: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = HashSet<String>> + Send + 'a>>;
+}
 
 #[derive(Debug, Clone)]
 pub struct Viewer {
@@ -159,6 +170,7 @@ struct MapData {
     publication: Uuid,
     manifests: Vec<Manifest>,
     markers: Vec<NpcMarker>,
+    wiki_npcs: HashSet<String>,
     x: u32,
     y: u32,
     floor: u8,
@@ -224,14 +236,16 @@ async fn page(
     State(v): State<Arc<Viewer>>,
     Path(lang): Path<String>,
     Query(coords): Query<Coordinates>,
+    wiki: Option<Extension<Arc<dyn WikiLinks>>>,
 ) -> Result<Response, StatusCode> {
-    render_page(&v, &lang, coords).await
+    render_page(&v, &lang, coords, wiki).await
 }
 
 async fn coordinate_page(
     State(v): State<Arc<Viewer>>,
     Path((lang, floor, x, y)): Path<(String, u8, u32, u32)>,
     Query(mut coords): Query<Coordinates>,
+    wiki: Option<Extension<Arc<dyn WikiLinks>>>,
 ) -> Result<Response, StatusCode> {
     if coords.x.is_some() || coords.y.is_some() || coords.z.is_some() {
         return Err(StatusCode::BAD_REQUEST);
@@ -239,10 +253,15 @@ async fn coordinate_page(
     coords.x = Some(x);
     coords.y = Some(y);
     coords.z = Some(floor);
-    render_page(&v, &lang, coords).await
+    render_page(&v, &lang, coords, wiki).await
 }
 
-async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Response, StatusCode> {
+async fn render_page(
+    v: &Viewer,
+    lang: &str,
+    coords: Coordinates,
+    wiki: Option<Extension<Arc<dyn WikiLinks>>>,
+) -> Result<Response, StatusCode> {
     if lang != "pl" && lang != "en" {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -294,7 +313,7 @@ async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Resp
     else {
         return unavailable(lang);
     };
-    if marker_version != id || active_world(&v.world).await.ok() != Some((id, version)) {
+    if marker_version != id {
         return unavailable(lang);
     }
     let npcs: HashMap<_, _> = entities
@@ -319,10 +338,24 @@ async fn render_page(v: &Viewer, lang: &str, coords: Coordinates) -> Result<Resp
     markers.sort_unstable_by(cell_order);
     markers.dedup_by(|a, b| cell_order(a, b).is_eq());
     let hits = rank_markers(query, lang, &markers, &npcs);
+    let wiki_npcs = if let Some(Extension(wiki)) = wiki {
+        let keys: HashSet<_> = markers
+            .iter()
+            .map(|marker| marker.entity_key.as_str())
+            .collect();
+        wiki.visible_keys("npcs", &keys.into_iter().collect::<Vec<_>>())
+            .await
+    } else {
+        HashSet::new()
+    };
+    if active_world(&v.world).await.ok() != Some((id, version)) {
+        return unavailable(lang);
+    }
     let data = serde_json::to_string(&MapData {
         publication: id,
         manifests,
         markers,
+        wiki_npcs,
         x,
         y,
         floor,

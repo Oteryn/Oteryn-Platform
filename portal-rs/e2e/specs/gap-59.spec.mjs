@@ -2,7 +2,7 @@ import { randomInt } from 'node:crypto';
 import { pool } from '../helpers.mjs';
 import { messages, withAtlasPublication } from '../public-depth-helpers.mjs';
 import { test, expect } from '../fixtures.mjs';
-import { action, seededAccount, seededLogin, seededStaff } from '../staff-rbac-helpers.mjs';
+import { action, query, seededAccount, seededLogin, seededStaff } from '../staff-rbac-helpers.mjs';
 
 test('Atlas reports appear in staff moderation and return decisions to their reporter', async ({ page, browser }, info) => withAtlasPublication(async version => {
   const lang = info.project.metadata.locale;
@@ -14,6 +14,7 @@ test('Atlas reports appear in staff moderation and return decisions to their rep
   };
   const staffContext = await browser.newContext(contextOptions);
   const otherContext = await browser.newContext(contextOptions);
+  let nextPublication;
   try {
     await seededLogin(page, lang, await seededAccount(lang));
     await page.goto(`/${lang}/`);
@@ -29,6 +30,11 @@ test('Atlas reports appear in staff moderation and return decisions to their rep
     expect((await page.request.post(intake, { headers, data: { ...report, text: 'a'.repeat(2001) } })).status()).toBe(422);
     expect((await page.request.post(intake, { headers, data: report })).status()).toBe(201);
 
+    [{ id: nextPublication }] = await query(
+      "INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('b',40),'ready') RETURNING id",
+    );
+    await query('UPDATE world_active_version SET version_id=$1 WHERE singleton AND version_id=$2', [nextPublication, version]);
+
     const staff = await staffContext.newPage();
     await seededStaff(staff, lang, 'platform_admin');
     expect((await staff.goto('/admin')).status()).toBe(200);
@@ -36,7 +42,7 @@ test('Atlas reports appear in staff moderation and return decisions to their rep
     await expect(queueLink).toHaveText(lang === 'pl' ? 'Moderacja zgłoszeń' : 'Report moderation');
     await queueLink.click();
     await expect(staff).toHaveURL(new URL(staffQueue, origin).href);
-    await staff.getByRole('link', { name: `Atlas · (${report.x}, ${report.y}, ${report.floor})`, exact: true }).click();
+    await staff.getByRole('link', { name: `Atlas · (${report.x}, ${report.y}, ${report.floor}) · ${version}`, exact: true }).click();
     const staffDetail = new URL(staff.url()).pathname;
     const id = staffDetail.split('/').at(-1);
     await expect(staff.locator('main')).toContainText(report.text);
@@ -65,8 +71,10 @@ test('Atlas reports appear in staff moderation and return decisions to their rep
     await expect(entry).toContainText(lang === 'pl' ? 'Błąd mapy' : 'Map error');
     await expect(entry).toContainText(lang === 'pl' ? 'Rozwiązane' : 'Resolved');
     await expect(entry).toContainText(outcome);
+    await expect(entry).toContainText(version);
     await entry.getByRole('link').click();
     await expect(page.locator('main')).toContainText(report.text);
+    await expect(page.locator('main')).toContainText(version);
     await expect(page.locator('main')).toContainText(outcome);
     await expect(page.locator('main')).not.toContainText(notes);
     for (const screen of [page, staff]) {
@@ -87,6 +95,9 @@ test('Atlas reports appear in staff moderation and return decisions to their rep
     await expect(staff.locator('main')).toContainText(outcome);
     await expect(staff.locator(moderation)).toHaveCount(0);
   } finally {
+    if (nextPublication) {
+      await query('UPDATE world_active_version SET version_id=$1 WHERE singleton AND version_id=$2', [version, nextPublication]);
+    }
     await Promise.all([staffContext.close(), otherContext.close()]);
   }
 }));

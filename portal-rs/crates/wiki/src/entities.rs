@@ -107,6 +107,44 @@ impl EntityState {
         }
     }
 }
+impl oteryn_atlas::web::WikiLinks for EntityState {
+    fn visible_keys<'a>(
+        &'a self,
+        kind: &'a str,
+        keys: &'a [&'a str],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::collections::HashSet<String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if !self.enabled || !KINDS.contains(&kind) {
+                return Default::default();
+            }
+            let keys: Vec<_> = keys
+                .iter()
+                .copied()
+                .filter(|key| valid_detail_key(key) && !matches!(*key, "." | ".."))
+                .collect();
+            if keys.is_empty() {
+                return Default::default();
+            }
+            let kind = world_kind(kind);
+            let entities = match &self.catalog {
+                Some(c) => c.get_entities(kind, &keys).await.unwrap_or_default(),
+                None => self
+                    .world
+                    .get_entities(kind, &keys)
+                    .await
+                    .unwrap_or_default(),
+            };
+            entities.into_iter().map(|entity| entity.key).collect()
+        })
+    }
+}
+
+fn valid_detail_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= WORLD_KEY_BYTES && !key.chars().any(char::is_control)
+}
+
 /// Mounts entity routes and extends the existing home/search without replacing T13 routes.
 pub fn mount(app: Router, state: EntityState) -> Router {
     let mut entities = Router::new()
@@ -643,11 +681,7 @@ async fn detail(
     }
     let kind = params.get("kind").map(String::as_str).unwrap_or_default();
     let key = params.get("key").map(String::as_str).unwrap_or_default();
-    if !KINDS.contains(&kind)
-        || key.is_empty()
-        || key.len() > WORLD_KEY_BYTES
-        || key.chars().any(char::is_control)
-    {
+    if !KINDS.contains(&kind) || !valid_detail_key(key) {
         return error(StatusCode::NOT_FOUND, lang);
     }
     let entity = match state.get_entity(world_kind(kind), key).await {
@@ -707,6 +741,13 @@ async fn detail(
         Ok([source]) => domain::render(source),
         _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
+    let map_link = if state.delivery {
+        oteryn_atlas::delivery::available_wiki_map_link(&state.pool, lang, kind, key)
+            .await
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     // Recheck after editorial I/O, so a world switch or visibility denial cannot mix versions.
     match state.get_entity(world_kind(kind), key).await {
         Ok(Some(current)) if current.version_id == entity.version_id => {}
@@ -721,11 +762,7 @@ async fn detail(
         key: key.into(),
         version: entity.version_id.to_string(),
         classification: scalar(body(&entity), "classification").into(),
-        map_link: if state.delivery {
-            oteryn_atlas::delivery::wiki_map_link(lang, kind, key).unwrap_or_default()
-        } else {
-            String::new()
-        },
+        map_link,
         facts,
         editorial,
     })

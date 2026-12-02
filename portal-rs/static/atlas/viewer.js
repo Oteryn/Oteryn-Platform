@@ -3,6 +3,7 @@
   const view = document.getElementById('atlas');
   if (!view) return;
   const data = JSON.parse(view.dataset.map);
+  const wikiNpcs = new Set(data.wiki_npcs);
   const atlasPath = `/${document.documentElement.lang}/atlas`;
   const pathCoordinates = location.pathname.split('/').length === 6;
   const canvas = view.querySelector('canvas'), ctx = canvas.getContext('2d');
@@ -60,10 +61,17 @@
       ctx.fillStyle = '#ffdc78'; ctx.beginPath();
       ctx.arc((marker.x-m.bounds.min_x)/scale-left,(marker.y-m.bounds.min_y)/scale-top,6,0,2*Math.PI); ctx.fill();
       if (updateMarkerList) {
-        const li = document.createElement('li'), link = document.createElement('a');
-        link.href = `/${document.documentElement.lang}/wiki/npcs/${encodeURIComponent(marker.entity_key)}`;
-        link.textContent = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
-        li.append(link); list.append(li);
+        const li = document.createElement('li');
+        const label = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
+        if (wikiNpcs.has(marker.entity_key)) {
+          const link = document.createElement('a');
+          link.href = `/${document.documentElement.lang}/wiki/npcs/${encodeURIComponent(marker.entity_key)}`;
+          link.textContent = label;
+          li.append(link);
+        } else {
+          li.textContent = label;
+        }
+        list.append(li);
       }
     }
     announce(status, status.dataset.position.replace(/%(x|y|floor|zoom)/g,
@@ -250,8 +258,8 @@ async function atlasSpawns(publication, redraw, install) {
       item.append(link(cell,`${text.monsters}: ${group.length}; ${text.sites}: ${new Set(group.map(p=>p.spawn)).size} (${cell.x}, ${cell.y}, ${cell.floor})`));
       const details=element('details'), summary=element('summary',text.spawns); details.append(summary);
       for(const point of group) {
-        const row=element('p'), wiki=element('a',point.creature);
-        wiki.href=`/${lang}/wiki/creatures/${encodeURIComponent(point.creature)}`;
+        const row=element('p'), wiki=element(point.wiki_link ? 'a' : 'span',point.creature);
+        if (point.wiki_link) wiki.href=`/${lang}/wiki/creatures/${encodeURIComponent(point.creature)}`;
         const respawn = point.respawn_ms == null
           ? text['no-ordinary-respawn']
           : `${text.respawn}: ${point.respawn_ms / 1000}`;
@@ -318,14 +326,21 @@ async function atlasSpawns(publication, redraw, install) {
     const form=element('form'), label=element('label',text[key]), input=element('textarea');
     input.required=true; input.minLength=min; input.maxLength=max; label.append(input);
     const send=element('button',text[submit]); send.type='submit'; form.append(label,send);
+    let attempt;
     form.onsubmit=async event=>{
       event.preventDefault();
       if (send.getAttribute('aria-disabled') === 'true') return;
       send.setAttribute('aria-disabled','true');
       announce(outcome, '');
       try {
-        const response = await mutate(url,'POST',{version:publication,x:state.x,y:state.y,floor:state.z,text:input.value});
+        const payload = {version:publication,x:state.x,y:state.y,floor:state.z,text:input.value};
+        const fingerprint = JSON.stringify(payload);
+        if (attempt?.fingerprint !== fingerprint) {
+          attempt = {fingerprint, id: crypto.randomUUID()};
+        }
+        const response = await mutate(url,'POST',{...payload,operation_id:attempt.id});
         if (onSaved) await onSaved(response);
+        attempt=undefined;
         input.value='';
         announce(outcome, text.saved);
       } catch { announce(outcome, text.failed); } finally { send.removeAttribute('aria-disabled'); }

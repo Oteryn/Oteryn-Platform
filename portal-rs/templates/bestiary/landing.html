@@ -28,9 +28,6 @@
     {% endif %}
   {% when LandingContent::Unavailable %}
   <p role="status">{{ text.get("unavailable")? }}</p>
-  {% when LandingContent::JournalUnavailable %}
-  <p role="status">{{ text.get("unavailable")? }}</p>
-  <p><a href="/{{ lang }}/atlas/bestiary">{{ text.get("characters")? }}</a></p>
   {% endmatch %}
   {% if wiki_places_enabled %}<p><a href="/{{ lang }}/wiki/places">{{ text.get("places")? }}</a></p>{% endif %}
 </main>
