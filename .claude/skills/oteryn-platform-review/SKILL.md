@@ -74,6 +74,40 @@ A head that fails the gate goes back to its author, not to review.
 - `Cargo.toml` / `Cargo.lock`: a new third-party crate is explained in the
   PR (maintenance and security, `CONTRIBUTING.md`).
 
+## 2a. Holistic and parallel, never diff-only (owner rule 2026-12-01)
+
+A review that only reads the diff finds only the patched line; the next
+round then finds the sibling case next to it, round after round. So:
+
+- Never tell a reviewer "stay inside this diff". The diff answers "is this
+  fix right"; the reviewer must also walk the whole flow the change belongs
+  to, end to end (route -> handler -> service -> SQL/migration -> worker ->
+  template/e2e inventory), as the real actor, and report every instance of
+  the fixed defect's class in that flow in the same pass.
+- Sibling cases to check on every flow: concurrent requests and races (two
+  tabs, two workers, retry while in flight); lost response, retry and
+  replay (idempotency); deploy, rollback and migrations over existing
+  production rows; leases, expiry and timeouts; flags off (nothing
+  reachable or linked, nothing else broken) and on; both locales pl/en;
+  signed-out, other-owner and staff roles; data already in an older state;
+  each step's output being valid input to the next step.
+- Run reviews in parallel, two kinds at once: one whole-class review per
+  fix branch, and one holistic sweep per area on the integrated branch
+  (not on a diff). Areas: sign-up/login/MFA/sessions/recovery; OAuth/game
+  login/tickets/admission/internal API; wallet/store/checkout/payments/
+  webhooks; refunds/chargebacks/recovery; profile/email change/
+  termination/erasure; staff host/admin/RBAC/invites/audit; support/
+  appeals/sanctions/enforcement; player data/reports/world/flags/
+  inventories. Areas do not overlap, so their findings do not duplicate;
+  a per-fix review gives one line for anything outside its class.
+- A fix packet fixes the whole class it was given, with a test per sibling
+  path it changed (`oteryn-platform-coding`, *Whole flow, flags and both
+  locales*), not only the reported line.
+- A review or fix result that says the workspace failed (no checkout,
+  connector failure) is not a result: resubmit it; never count it as
+  clean. A fix run that ends without a push is not done either. A
+  read-only review never pushes; its result is its verdict.
+
 ## 3. Check every item for every file
 
 - **Authorization:** every mutation checks the actor server-side; admin

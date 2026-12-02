@@ -39,6 +39,31 @@ the code itself. The Laravel app was removed; nothing is ported from it
   a `/internal/v1` or contract change goes to the Game S2 owner (the Server
   session) through the coordinator for review before code.
 
+## Whole flow, flags and both locales (owner rule 2026-12-01)
+
+The review rounds of 2026-11/12 found most P1 defects not in single
+functions but in flows nobody traced end to end. Every change, and every
+packet that delegates one, covers these before it is called done:
+
+- The real path: a test drives the actor's action through route -> handler
+  -> service -> SQL -> worker/outbox -> response or template, and asserts
+  the durable result (row, job, audit entry), not only a helper's return.
+- Flags off and on: off, the feature is not linked, offered or reachable
+  and nothing else breaks; on, the flow completes. Both are tested.
+- Both locales: pl and en pages, links and redirects (localized `href`,
+  return paths) work.
+- Other processes and time: a separate worker, a restart, a restore or
+  rollback, expiry timers and retries reach the same result; replays and
+  concurrent requests stay idempotent.
+- Existing data: legacy or older rows, records from before the migration,
+  and data written by the other host (staff vs public) are read correctly.
+- Every reader of the state you change: lists, details, exports, admin
+  panels, navigation links and reports agree with the new rule (use the
+  consumer map above).
+
+A fix for one caller that leaves another caller or reader on the old rule
+is not done.
+
 ## Every task has a check that goes red, then green
 
 Before production code, write or name the check that proves the task:
