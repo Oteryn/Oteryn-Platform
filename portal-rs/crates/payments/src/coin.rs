@@ -360,8 +360,7 @@ pub fn parse_packages(raw: &str) -> Option<Vec<PackageDef>> {
     let mut packages: Vec<PackageDef> = Vec::with_capacity(raw.len());
     for package in raw {
         let id = canonical_id(&package.id)?;
-        let title_chars = package.title.chars().count();
-        if !(1..=64).contains(&title_chars)
+        if !(1..=64).contains(&package.title.len())
             || package.title.chars().any(char::is_control)
             || !(1..=MAX_COINS).contains(&package.coins)
             || !package.price.valid()

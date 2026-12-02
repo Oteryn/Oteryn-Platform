@@ -35,6 +35,7 @@ checkout-pending = Choose a test payment result.
 checkout-succeeded = Payment accepted; funds will be credited after processing.
 checkout-failed = Payment rejected or cancelled. No coins were credited.
 checkout-refunded = Payment refunded.
+checkout-chargeback = Payment reversed by chargeback.
 checkout-credited = Payment accepted; coins have been credited.
 
 coins-label = Coins

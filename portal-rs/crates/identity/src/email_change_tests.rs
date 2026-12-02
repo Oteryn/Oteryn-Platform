@@ -721,6 +721,119 @@ async fn email_change_mail_quarantines_invalid_links_and_retries_other_origins()
 }
 
 #[tokio::test]
+async fn rollback_worker_delivers_pending_staff_email_notices() -> TestResult {
+    #[derive(Debug, Default)]
+    struct RecordingSender(std::sync::Mutex<Vec<(String, String)>>);
+
+    impl oteryn_notify::EmailSender for RecordingSender {
+        fn send<'a>(
+            &'a self,
+            email: &'a oteryn_notify::Email,
+        ) -> oteryn_notify::NotifyFuture<'a, ()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((email.recipient.clone(), email.text.clone()));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let Some(db) = database::Database::open().await? else {
+        return Ok(());
+    };
+    // A rolled-back worker may run against the schema left by the panels release.
+    sqlx::query(
+        "ALTER TABLE account_email_changes
+         ADD COLUMN initiated_by_staff boolean NOT NULL DEFAULT false,
+         ADD COLUMN owner_approved_at timestamptz CHECK (owner_approved_at IS NULL OR initiated_by_staff)",
+    )
+    .execute(&db.pool)
+    .await?;
+    let origin = "https://portal.example.invalid";
+    sqlx::query(
+        "WITH accounts_added AS (
+            INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+            VALUES ('en-old@example.invalid','!fixture','active','en',now()),
+                   ('pl-old@example.invalid','!fixture','active','pl',now()),
+                   ('expired-old@example.invalid','!fixture','active','en',now())
+            RETURNING id,email
+         ), proposals AS (
+            INSERT INTO account_email_changes(account_id,kind,old_email,new_email,
+                confirmation_hash,revert_hash,immediate,apply_after,expires_at,revert_until,
+                initiated_by_staff)
+            SELECT id,'primary',email,'new-' || email,sha256(convert_to(email,'UTF8')),
+                sha256(convert_to('revert-' || email,'UTF8')),false,
+                now()+interval '7 days',
+                CASE WHEN email LIKE 'expired-%' THEN now()-interval '1 day'
+                     ELSE now()+interval '8 days' END,
+                now()+interval '30 days',true
+            FROM accounts_added RETURNING id,old_email,new_email
+         )
+         INSERT INTO account_email_change_mail(change_id,recipient,subject,body)
+         SELECT id, CASE WHEN label='wrong recipient' THEN new_email ELSE old_email END, label,
+                concat('Staff notice', chr(10), chr(10), new_email, chr(10), chr(10), link)
+         FROM proposals JOIN (VALUES
+            ('en-old@example.invalid','en notice',$1 || '/en/account/security/email'),
+            ('pl-old@example.invalid','pl notice',$1 || '/pl/account/security/email'),
+            ('en-old@example.invalid','wrong recipient',$1 || '/en/account/security/email'),
+            ('en-old@example.invalid','wrong origin','https://other.example.invalid/en/account/security/email'),
+            ('en-old@example.invalid','wrong route',$1 || '/en/account/security/email?extra=1'),
+            ('en-old@example.invalid','token route',$1 || '/email-change/revert/' || repeat('a',64)),
+            ('expired-old@example.invalid','expired notice',$1 || '/en/account/security/email')
+         ) AS mail(address,label,link) ON address=old_email",
+    )
+    .bind(origin)
+    .execute(&db.pool)
+    .await?;
+
+    let sender = Arc::new(RecordingSender::default());
+    let worker = mail::Worker {
+        service: Service {
+            pool: db.pool.clone(),
+            enabled: true,
+            origin: origin.into(),
+            security: Arc::new(Authority),
+        },
+        sender: sender.clone(),
+    };
+    worker.tick().await?;
+    worker.tick().await?;
+    {
+        let mut sent = sender.0.lock().unwrap();
+        sent.sort();
+        assert_eq!(
+            *sent,
+            ["en", "pl"].map(|locale| (
+                format!("{locale}-old@example.invalid"),
+                format!("Staff notice\n\nnew-{locale}-old@example.invalid\n\n{origin}/{locale}/account/security/email"),
+            ))
+        );
+    }
+    let rows: Vec<(String, bool, bool, bool, i32)> = sqlx::query_as(
+        "SELECT subject,delivered_at IS NOT NULL,body='',next_attempt_at='infinity',delivery_attempts
+         FROM account_email_change_mail ORDER BY subject",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        rows,
+        [
+            ("en notice", true, true, false, 0),
+            ("expired notice", false, false, false, 0),
+            ("pl notice", true, true, false, 0),
+            ("token route", false, true, true, 0),
+            ("wrong origin", false, false, false, 1),
+            ("wrong recipient", false, false, false, 0),
+            ("wrong route", false, true, true, 0),
+        ]
+        .map(|(subject, delivered, erased, quarantined, attempts)| {
+            (subject.to_owned(), delivered, erased, quarantined, attempts)
+        })
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn bzb_failed_email_does_not_starve_later_delivery() -> TestResult {
     let started = std::time::Instant::now();
     let Some((db, service, account)) = setup().await? else {
@@ -1175,6 +1288,65 @@ async fn delayed_primary_revert_removes_backup_confirmed_during_wait() -> TestRe
     Ok(())
 }
 
+async fn wait_for_claim(pool: &PgPool, holder: i32) -> TestResult {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn primary_revert_preserves_backup_confirmed_before_request_acquired_lock() -> TestResult {
+    let (db, service, id) = setup().await?.ok_or("PostgreSQL required")?;
+    let mut backup = input(false, true);
+    backup.email = format!("backup-{}", backup.email);
+    backup.email_confirmation.clone_from(&backup.email);
+    assert_eq!(service.request(id, backup).await?, Outcome::Requested);
+    let (backup_confirmation, _) = tokens(&db.pool).await?;
+    sqlx::query("DELETE FROM account_email_change_mail")
+        .execute(&db.pool)
+        .await?;
+
+    let primary = input(false, false);
+    let mut claim = db.pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *claim)
+        .await?;
+    crate::accounts::claim_lock(&mut claim, &primary.email).await?;
+    let request = tokio::spawn({
+        let service = service.clone();
+        async move { service.request(id, primary).await }
+    });
+    wait_for_claim(&db.pool, holder).await?;
+    assert_eq!(
+        service.confirm(&backup_confirmation).await?,
+        Outcome::BackupConfirmed
+    );
+    claim.commit().await?;
+    assert_eq!(request.await??, Outcome::Requested);
+
+    let (confirmation, revert) = tokens(&db.pool).await?;
+    assert_eq!(service.confirm(&confirmation).await?, Outcome::Confirmed);
+    sqlx::query("UPDATE account_email_changes SET apply_after=clock_timestamp() WHERE account_id=$1 AND kind='primary'")
+        .bind(id).execute(&db.pool).await?;
+    assert_eq!(service.apply_due().await?, 1);
+    assert_eq!(service.revert(&revert).await?, Outcome::Reverted);
+    assert!(confirmed_backup(&db.pool, id).await?);
+    db.close().await
+}
+
 #[tokio::test]
 async fn primary_revert_removes_backup_confirmed_after_waiting_for_address_claim() -> TestResult {
     let (db, service, id) = setup().await?.ok_or("PostgreSQL required")?;
@@ -1197,21 +1369,7 @@ async fn primary_revert_removes_backup_confirmed_after_waiting_for_address_claim
         let service = service.clone();
         async move { service.confirm(&confirmation).await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
-            )
-            .bind(holder)
-            .fetch_one(&db.pool)
-            .await?;
-            if waiting {
-                return Ok::<_, sqlx::Error>(());
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await??;
+    wait_for_claim(&db.pool, holder).await?;
     assert_eq!(
         service.request(id, input(false, false)).await?,
         Outcome::Requested

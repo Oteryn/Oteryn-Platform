@@ -380,7 +380,11 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone()),
             );
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
-            let app = app.merge(credentials_http::configured_router(db.clone()));
+            let app = app.merge(credentials_http::configured_router(
+                db.clone(),
+                closure.terminations.accepts_requests()
+                    && oteryn_identity::navigation::game_closure_enabled(),
+            ));
             let app = app.merge(export_http::router(
                 db.clone(),
                 export::ExportConfig::configured(),
@@ -522,10 +526,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_minigames::collection_pvp::http::configured_router(
                 db.clone(),
             ));
-            // Puzzle and fixed-set publication lanes supply separate staff routers.
-            let app = operator_routes::mount(app, db.clone(), None, None, &|key| {
-                std::env::var(key).ok()
-            })?;
+            let app =
+                operator_routes::mount_configured(app, db.clone(), &|key| std::env::var(key).ok())?;
             let app = app.merge(oteryn_minigames::collection::configured_router(db.clone()));
             let app = app.merge(oteryn_admin::control_http::configured_router(db.clone())?);
             let app = app.merge(oteryn_atlas::bestiary::web::configured_router(db.clone()));
@@ -959,6 +961,18 @@ mod browser_configuration_tests {
                 .find("coin_listener_apps(app,")
                 .is_some_and(|at| at > configuration)
         );
+    }
+
+    #[test]
+    fn serve_mounts_staff_puzzle_publication_under_publish_wiki() -> Result<(), &'static str> {
+        let (_, serve) = include_str!("main.rs")
+            .split_once("async fn run(role: Role)")
+            .ok_or("missing serve composition")?;
+        let (serve, _) = serve
+            .split_once("\ntype ListenerCompletion")
+            .ok_or("missing listener boundary")?;
+        assert!(serve.contains("operator_routes::mount_configured(app, db.clone(),"));
+        Ok(())
     }
 }
 

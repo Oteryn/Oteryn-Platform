@@ -177,7 +177,7 @@ ruleset_summary() {
             --arg www "$WWW_HOST" \
             --arg gateway "$GATEWAY_HOST" \
             --arg legacy "$LEGACY_GATEWAY_HOST" '
-            def enabled_rules: [.result.rules[]? | select((.enabled // true) == true)];
+            def enabled_rules: [.result.rules[]? | select(if has("enabled") then .enabled == true else true end)];
             def quoted_host($host): ((.expression // "") | ascii_downcase | contains("\"" + ($host | ascii_downcase) + "\""));
             def canonical_ref: (quoted_host($www) or quoted_host($gateway));
             def retired_ref: quoted_host($legacy);
@@ -317,6 +317,11 @@ main() {
             audit_complete=false
         fi
     done
+
+    if ! jq -e '.state == "available"' <<<"$zone_rules" >/dev/null \
+        || ! jq -e '.state == "available"' <<<"$account_rules" >/dev/null; then
+        audit_complete=false
+    fi
 
     observed_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     output_json="$(jq -cn \

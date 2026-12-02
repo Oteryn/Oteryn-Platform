@@ -10,15 +10,6 @@ readonly GATEWAY_SERVICE="http://127.0.0.1:8080"
 readonly LEGACY_GATEWAY_HOST="login.oteryn.molehill.cloud"
 readonly APPLY_CONFIRMATION="APPLY-OTERYN-CLOUDFLARE"
 
-TEMP_FILES=()
-
-cleanup() {
-    if ((${#TEMP_FILES[@]} > 0)); then
-        rm -f -- "${TEMP_FILES[@]}"
-    fi
-}
-trap cleanup EXIT
-
 fail() {
     printf 'ERROR: %s\n' "$*" >&2
     return 1
@@ -57,15 +48,15 @@ api_error_summary() {
     fi
 }
 
-api_request() {
+api_request() (
     local method="$1"
     local path="$2"
     local body="${3:-}"
     local response_file http_code
     local -a args
 
-    response_file="$(mktemp)"
-    TEMP_FILES+=("$response_file")
+    response_file="$(mktemp)" || return 1
+    trap 'rm -f -- "$response_file"' EXIT
 
     args=(
         --silent
@@ -102,7 +93,7 @@ api_request() {
     fi
 
     cat "$response_file"
-}
+)
 
 validate_tunnel_config() {
     local config_json="$1"

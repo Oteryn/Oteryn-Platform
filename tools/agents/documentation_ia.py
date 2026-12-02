@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CATALOG = Path("docs/agents/DOCUMENTATION_IA_CATALOG.json")
+PROMPT_ROOT = "docs/agents/prompts"
+HANDOVER_ROOT = "docs/agents/handovers"
 REQUIRED_PROMPT_FIELDS = {
     "id", "path", "version", "classification", "status", "owner", "scope",
     "executable", "supersession", "provenance",
@@ -45,8 +47,8 @@ def _load(path: Path) -> dict[str, Any]:
 
 
 def _markdown_inventory(root: Path, repo_root: Path) -> set[str]:
-    if not root.exists():
-        raise DocumentationIAError(f"inventory root does not exist: {root}")
+    if not root.is_dir():
+        raise DocumentationIAError(f"inventory root is not a directory: {root}")
     return {
         path.relative_to(repo_root).as_posix()
         for path in sorted(root.glob("*.md"))
@@ -82,11 +84,9 @@ def validate_catalog(repo_root: Path, catalog_path: Path) -> list[str]:
     if not isinstance(scope, dict):
         errors.append("inventory_scope must be an object")
         return errors
-    prompt_root_rel = scope.get("prompt_root")
-    handover_root_rel = scope.get("handover_root")
-    if not _nonempty(prompt_root_rel) or not _nonempty(handover_root_rel):
-        errors.append("inventory_scope prompt_root/handover_root must be non-empty")
-        return errors
+    for key, expected_root in (("prompt_root", PROMPT_ROOT), ("handover_root", HANDOVER_ROOT)):
+        if scope.get(key) != expected_root:
+            errors.append(f"inventory_scope.{key} must be {expected_root}")
 
     prompts = catalog.get("prompts")
     handovers = catalog.get("handovers")
@@ -102,8 +102,8 @@ def validate_catalog(repo_root: Path, catalog_path: Path) -> list[str]:
     _unique(handovers, "id", "handover", errors)
     _unique(handovers, "path", "handover", errors)
 
-    prompt_root = repo_root / prompt_root_rel
-    handover_root = repo_root / handover_root_rel
+    prompt_root = repo_root / PROMPT_ROOT
+    handover_root = repo_root / HANDOVER_ROOT
     actual_prompts = _markdown_inventory(prompt_root, repo_root)
     actual_handovers = _markdown_inventory(handover_root, repo_root)
     catalog_prompts = {entry.get("path") for entry in prompts if _nonempty(entry.get("path"))}

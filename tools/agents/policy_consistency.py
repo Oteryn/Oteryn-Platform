@@ -229,24 +229,19 @@ def load_central_module(meta_root: Path, authority: dict[str, object]) -> Module
         raise PolicyConsistencyError("authenticated META checkout changed before code load")
     digests = authority.get("blob_sha256")
     module_relative = str(CENTRAL_MODULE_PATH)
-    if not isinstance(digests, dict) or digests.get(module_relative) != hashlib.sha256(
-        (meta_root / CENTRAL_MODULE_PATH).read_bytes()
-    ).hexdigest():
+    module_path = meta_root / CENTRAL_MODULE_PATH
+    source = module_path.read_bytes()
+    if not isinstance(digests, dict) or digests.get(module_relative) != hashlib.sha256(source).hexdigest():
         raise PolicyConsistencyError("central META validator bytes changed after authentication")
 
-    module_path = meta_root / CENTRAL_MODULE_PATH
     spec = importlib.util.spec_from_file_location("oteryn_central_agent_policy", module_path)
     if spec is None or spec.loader is None:
         raise PolicyConsistencyError(f"cannot load central META validator: {module_path}")
     module = importlib.util.module_from_spec(spec)
-    previous_bytecode_setting = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
     try:
-        spec.loader.exec_module(module)
+        exec(compile(source, str(module_path), "exec"), module.__dict__)
     except Exception as exc:  # pragma: no cover - defensive loader boundary
         raise PolicyConsistencyError(f"central META validator failed to load: {exc}") from exc
-    finally:
-        sys.dont_write_bytecode = previous_bytecode_setting
     for name in (
         "load_policy",
         "validate_meta_bundle",

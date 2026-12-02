@@ -181,6 +181,32 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
             .bind(id).bind(workflow_owner).bind(state).bind(title.trim_start_matches("Appeal ").parse::<i32>()?)
             .execute(&pool).await?;
     }
+    let typed = Uuid::now_v7();
+    let typed_wrong_owner = Uuid::now_v7();
+    for (id, workflow_owner) in [(typed, owner), (typed_wrong_owner, visitor)] {
+        sqlx::query(
+            "INSERT INTO support_enforcement_decisions
+                (id,account_id,character_id,profile,revision,local_only,revoked,
+                 effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason)
+             VALUES($1,$2,$3,'MUTE',1,true,false,
+                    extract(epoch FROM now()) * 1000,
+                    extract(epoch FROM now() + interval '1 hour') * 1000,1,1,'Typed appeal')",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(Uuid::now_v7())
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO support_appeal_workflows
+                (sanction_id,owner_id,status,message,typed_enforcement,created_at)
+             VALUES($1,$2,'requested','Player reason',true,now() - interval '1 minute')",
+        )
+        .bind(id)
+        .bind(workflow_owner)
+        .execute(&pool)
+        .await?;
+    }
     let (appeal_id, title) = rows
         .iter()
         .find(|(_, title)| title == "Appeal 31")
@@ -273,6 +299,16 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
         assert_eq!(beyond.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let refused = make_app(visitor).oneshot(get(path)?).await?;
         assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        let typed_link = format!("/admin/moderation/enforcement/{typed}");
+        let wrong_owner_link = format!("/admin/moderation/enforcement/{typed_wrong_owner}");
+        assert!(!first.contains(&typed_link));
+        assert!(
+            second.contains(&format!("href=\"{typed_link}\">MUTE · Typed appeal")),
+            "the second page must link the typed appeal alongside the legacy appeal"
+        );
+        assert!(!first.contains(&wrong_owner_link));
+        assert!(!second.contains(&wrong_owner_link));
         Ok::<_, Box<dyn std::error::Error>>(())
     }
     .await;

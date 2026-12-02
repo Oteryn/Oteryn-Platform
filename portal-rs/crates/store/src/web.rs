@@ -257,7 +257,10 @@ fn configured_router_from_lookup(
         .filter(|authority| enabled("OTERYN_LCFA_ENABLED") && !authority.is_empty());
     let flags = Flags {
         shop: enabled("OTERYN_SHOP_ENABLED"),
-        top_ups: topups.is_some() && enabled("OTERYN_SHOP_TOP_UPS_ENABLED"),
+        top_ups: topups.is_some()
+            && enabled("OTERYN_SHOP_TOP_UPS_ENABLED")
+            && enabled("OTERYN_PAYMENTS_ENABLED")
+            && enabled("OTERYN_WALLET_ENABLED"),
         purchases: settings.purchase_enabled,
         transfers: enabled("OTERYN_SHOP_TRANSFERS_ENABLED"),
     };
@@ -871,6 +874,8 @@ async fn transfer_page(
     p.authorize_transfer = op_auth::enabled();
     oteryn_web::render(&p)
 }
+const HISTORY_PAGE_SIZE: usize = 25;
+
 async fn history(
     State(s): State<Shop>,
     Extension(session): Extension<BrowserSession>,
@@ -887,11 +892,12 @@ async fn history(
     if query.before.is_some_and(|id| !uuid7(id)) {
         return failure(l, Error::Invalid);
     }
-    let entries = match s.backend.history(a, query.before).await {
+    let mut entries = match s.backend.history(a, query.before).await {
         Ok(e) => e,
         Err(e) => return failure(l, e),
     };
-    if entries.len() == 25 {
+    if entries.len() > HISTORY_PAGE_SIZE {
+        entries.truncate(HISTORY_PAGE_SIZE);
         p.before = entries.last().map(|e| e.id);
     }
     p.entries = match history_view::entries(&s.pool, l, a, entries).await {

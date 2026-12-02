@@ -1110,6 +1110,82 @@ fn receipt_at(generation: u64) -> String {
     )
 }
 
+#[tokio::test]
+async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_receipt() -> TestResult
+{
+    use crate::enforcement_overdue::Scan;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::raw_sql(concat!(
+        include_str!("../../../../migrations/20261105170000_t10_rbac_audit.sql"),
+        include_str!(
+            "../../../../migrations/20261128130600_gap_ctl_17_enforcement_maintenance.sql"
+        ),
+    ))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let command = apply();
+    let operation = command.operation_id;
+    let bytes = command.encode()?;
+    sqlx::query(
+        "INSERT INTO support_enforcement_commands
+            (position, operation_id, sanction_stream_id, decision_revision, intent, profile,
+             account_id, character_id, command, command_digest, created_at)
+         VALUES (1, $1, $2, $3, 'APPLY', 'MUTE', $4, $5, $6, $7, now() - interval '5 minutes')",
+    )
+    .bind(operation)
+    .bind(command.sanction_stream_id)
+    .bind(command.decision_revision)
+    .bind(command.account_id)
+    .bind(command.character_id)
+    .bind(&bytes)
+    .bind(digest(&bytes))
+    .execute(&db.pool)
+    .await?;
+    let put_receipt = async |generation| {
+        let body = receipt_at(generation);
+        let receipt = Receipt::decode(&canonical::decode(body.as_bytes(), 1024, 4)?)?;
+        Ok::<_, Box<dyn std::error::Error>>(ingest(&db.pool, &receipt, body.as_bytes()).await)
+    };
+    let reopen = async |restored, new| -> TestResult {
+        let mut tx = db.pool.begin().await?;
+        let event = Uuid::now_v7();
+        insert_restore_notice(&mut tx, event, restored, new).await?;
+        assert_eq!(reopen_in_tx(&mut tx, event, restored, new).await?, 1);
+        tx.commit().await?;
+        Ok(())
+    };
+
+    put_receipt(1).await??;
+    reopen(1, 2).await?;
+    // Upgrade data that already contains a reopen with only superseded evidence.
+    let mut tx = db.pool.begin().await?;
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/20261207200220_support_enforcement_alarm_epochs.sql"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    assert!(matches!(put_receipt(1).await?, Err(Error::Conflict)));
+    let scan = Scan::new(db.pool.clone());
+    assert_eq!(scan.overdue().await?, [operation]);
+    let restarted = Scan::new(db.pool.clone());
+    assert!(restarted.overdue().await?.is_empty());
+
+    put_receipt(2).await??;
+    reopen(2, 3).await?;
+    assert_eq!(db.count("support_enforcement_result_candidates").await?, 1);
+    put_receipt(3).await??;
+    assert_eq!(db.count("support_enforcement_result_candidates").await?, 0);
+    assert!(restarted.overdue().await?.is_empty());
+    assert_eq!(db.count("audit_log").await?, 1);
+    db.cleanup().await
+}
+
 async fn reconcile_items(app: &Router) -> TestResult<serde_json::Value> {
     let (code, bytes, _) = send(
         app,

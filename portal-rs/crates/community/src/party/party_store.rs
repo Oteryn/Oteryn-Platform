@@ -6,6 +6,9 @@ use std::collections::HashMap;
 
 pub(super) const REPORT_BATCH_SIZE: usize = 50;
 const DISCOVERY_PAGE_SIZE: usize = 100;
+// Sample after authorization and locking, with a stable bound the indexes can use.
+pub(super) const COUNT_ACTIVE_POSTS: &str = "SELECT count(*) FROM pd_party_posts WHERE account_id=$1 AND status='active' AND expires_at>statement_timestamp()";
+pub(super) const COUNT_RECENT_POSTS: &str = "SELECT count(*) FROM pd_party_posts WHERE account_id=$1 AND created_at>statement_timestamp()-interval '1 hour'";
 
 pub(super) struct Discovery {
     pub rows: Vec<Listing>,
@@ -210,10 +213,14 @@ impl Board {
         if !draft.valid(now) {
             return Err(Error::Invalid);
         }
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM pd_party_posts WHERE account_id=$1 AND status='active' AND expires_at>clock_timestamp()")
-            .bind(owner).fetch_one(&mut *tx).await?;
-        let recent: i64 = sqlx::query_scalar("SELECT count(*) FROM pd_party_posts WHERE account_id=$1 AND created_at>clock_timestamp()-interval '1 hour'")
-            .bind(owner).fetch_one(&mut *tx).await?;
+        let count: i64 = sqlx::query_scalar(COUNT_ACTIVE_POSTS)
+            .bind(owner)
+            .fetch_one(&mut *tx)
+            .await?;
+        let recent: i64 = sqlx::query_scalar(COUNT_RECENT_POSTS)
+            .bind(owner)
+            .fetch_one(&mut *tx)
+            .await?;
         if count >= 5 || recent >= 10 {
             return Err(Error::Limited);
         }

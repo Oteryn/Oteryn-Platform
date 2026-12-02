@@ -4,7 +4,7 @@ use oteryn_notify::money_events;
 use oteryn_playerdata::reports::{self, weekly};
 use oteryn_support::sanctions::enforcement::{self, Command, Intent, Profile, Profiles};
 use sqlx::Row;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 #[path = "observability_alerts.rs"]
@@ -68,15 +68,19 @@ struct EnforcementOverdue(oteryn_support::enforcement_overdue::Scan);
 impl Cleanup for EnforcementOverdue {
     fn clean(&self) -> HandlerFuture<'_> {
         Box::pin(async move {
-            for operation_ref in self
-                .0
-                .overdue()
-                .await
-                .map_err(|_| "enforcement overdue check failed".to_owned())?
-            {
-                tracing::warn!(name: ENFORCEMENT_OVERDUE_ALARM, %operation_ref, "{ENFORCEMENT_OVERDUE_ALARM}");
+            loop {
+                let operations = self
+                    .0
+                    .overdue()
+                    .await
+                    .map_err(|_| "enforcement overdue check failed".to_owned())?;
+                if operations.is_empty() {
+                    return Ok(());
+                }
+                for operation_ref in operations {
+                    tracing::warn!(name: ENFORCEMENT_OVERDUE_ALARM, %operation_ref, operation_id = %operation_ref, "{ENFORCEMENT_OVERDUE_ALARM}");
+                }
             }
-            Ok(())
         })
     }
 }
@@ -188,50 +192,6 @@ impl EnforcementExpiry {
 impl Cleanup for EnforcementExpiry {
     fn clean(&self) -> HandlerFuture<'_> {
         Box::pin(async move { self.expire().await.map_err(|error| error.to_string()) })
-    }
-}
-
-#[derive(Debug)]
-struct EnforcementResultAlarm {
-    pool: PgPool,
-    cursor: AtomicI64,
-}
-
-impl EnforcementResultAlarm {
-    async fn emit(&self) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        oteryn_db::mutation_budget(&mut tx).await?;
-        let after = self.cursor.load(Ordering::Relaxed);
-        let overdue: Vec<(i64, outbox::Uuid)> = sqlx::query_as(
-            "SELECT c.position, c.operation_id FROM support_enforcement_commands c
-             WHERE c.position > $1 AND c.created_at <= statement_timestamp() - interval '5 minutes'
-               AND NOT EXISTS (SELECT 1 FROM support_enforcement_results r
-                               WHERE r.operation_id = c.operation_id)
-             ORDER BY c.position LIMIT 64",
-        )
-        .bind(after)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        // Revisit unresolved operations after reaching the end of the journal.
-        let next = overdue.last().map_or(0, |&(position, _)| position);
-        let _ = self
-            .cursor
-            .compare_exchange(after, next, Ordering::Relaxed, Ordering::Relaxed);
-        for (_, operation_id) in overdue {
-            tracing::warn!(
-                name: "support.enforcement_result_overdue",
-                %operation_id,
-                "support.enforcement_result_overdue"
-            );
-        }
-        Ok(())
-    }
-}
-
-impl Cleanup for EnforcementResultAlarm {
-    fn clean(&self) -> HandlerFuture<'_> {
-        Box::pin(async move { self.emit().await.map_err(|error| error.to_string()) })
     }
 }
 
@@ -581,6 +541,7 @@ fn register_security_notifications(
     Ok(())
 }
 const STATS_WATCHES_JOB: &str = "stats.watches";
+const COMMERCE_REFUND_JOB: &str = "commerce.refund";
 
 pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::error::Error>> {
     let mut registry = Registry::default();
@@ -634,7 +595,8 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
     if std::env::var("OTERYN_PAYMENTS_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
     {
-        crate::wallet_topup::register(&mut registry, pool.clone())?;
+        let capacity_refunds_enabled = registry.handlers.contains_key(COMMERCE_REFUND_JOB);
+        crate::wallet_topup::register(&mut registry, pool.clone(), capacity_refunds_enabled)?;
     }
     if let Some(runtime) = oteryn_bazaar::game::runtime::Runtime::configured(pool.clone()).await? {
         registry.cleanup(
@@ -781,13 +743,10 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         std::env::var(key).ok()
     });
     if enforcement.reader_enabled {
-        registry.cleanup(
-            ENFORCEMENT_OVERDUE_JOB,
-            15,
-            Arc::new(EnforcementOverdue(
-                oteryn_support::enforcement_overdue::Scan::new(pool.clone()),
-            )),
-        )?;
+        let alarm = Arc::new(EnforcementOverdue(
+            oteryn_support::enforcement_overdue::Scan::new(pool.clone()),
+        ));
+        registry.cleanup(ENFORCEMENT_OVERDUE_JOB, 15, alarm.clone())?;
         registry.cleanup(
             ENFORCEMENT_EXPIRY_JOB,
             10,
@@ -796,14 +755,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
                 profiles: enforcement.profiles,
             }),
         )?;
-        registry.cleanup(
-            ENFORCEMENT_ALARM_JOB,
-            10,
-            Arc::new(EnforcementResultAlarm {
-                pool: pool.clone(),
-                cursor: AtomicI64::new(0),
-            }),
-        )?;
+        registry.cleanup(ENFORCEMENT_ALARM_JOB, 10, alarm)?;
     }
     if let Some(worker) = oteryn_identity::email_change::Worker::configured(pool.clone())? {
         registry.cleanup("identity.email-change", 60, Arc::new(worker))?;
@@ -838,7 +790,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
     // Known consumers without an enabled handler must keep their queued work.
     // Unknown kinds still reach execute() and are permanently refused.
     for kind in [
-        "commerce.refund",
+        COMMERCE_REFUND_JOB,
         oteryn_payments::order_expiry::JOB_KIND,
         oteryn_payments::refund_policy::JOB_KIND,
         oteryn_payments::refund_policy::RECOVERY_JOB,
@@ -849,6 +801,8 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "email.verify",
         "email.account_exists",
         oteryn_admin::rbac::staff::MAIL_JOB,
+        // Preserve mail queued by the integration-19 producer during rollback.
+        "email.staff-invite",
         oteryn_notify::EMAIL_JOB,
         money_events::SCAN_JOB,
         observability_alerts::ALERT_JOB,
@@ -917,7 +871,7 @@ impl Registry {
         &mut self,
         delivery: oteryn_admin::commerce::RefundDelivery,
     ) -> Result<(), String> {
-        self.register("commerce.refund", Arc::new(delivery))
+        self.register(COMMERCE_REFUND_JOB, Arc::new(delivery))
     }
 }
 

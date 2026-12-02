@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from unittest import mock
 
@@ -661,6 +662,25 @@ class BranchLifecycleTest(unittest.TestCase):
                 client.delete_branch("docs/merged", expected_sha=expected_sha)
         self.assertEqual(advanced_sha, state["sha"])
 
+
+    def test_pull_repository_identity_ignores_case(self):
+        self.assertTrue(branch_lifecycle._same_repo_pull(
+            {"head": {"repo": {"full_name": "Owner/Project"}}}, "owner/project",
+        ))
+
+    def test_verified_deletion_survives_later_entry_failure(self):
+        report = self.classify()
+        client, manifest = self.apply_fixture(report)
+        first = manifest["entries"][0]
+        second = {**first, "branch": "docs/later"}
+        legacy = branch_lifecycle.legacy
+        with mock.patch.object(legacy, "validate_manifest", return_value=[first, second]), mock.patch.object(
+            legacy, "revalidate_delete_entry", side_effect=[None, legacy.ValidationError("second entry drift")]
+        ):
+            with self.assertRaisesRegex(legacy.ValidationError, "second entry drift"):
+                self.apply(client, report, manifest)
+        evidence = json.loads((self.root / "evidence.json").read_text())
+        self.assertEqual([first], evidence["deleted"])
 
 if __name__ == "__main__":
     unittest.main()

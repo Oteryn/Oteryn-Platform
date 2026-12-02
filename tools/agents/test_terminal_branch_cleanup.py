@@ -189,5 +189,14 @@ class TerminalBranchCleanupTest(unittest.TestCase):
         self.assertFalse(entry["deletion_candidate"])
 
 
+    def test_terminal_inventory_keeps_open_pull_base(self):
+        snapshot = self.snapshot()
+        stacked = self.pull(16, "fork-work", "9" * 40, state="open")
+        stacked["base"] = {"ref": "closed/exact", "repo": {"full_name": snapshot["repository"]}}
+        snapshot["pulls"].append(stacked)
+        entry = next(item for item in self.classify(snapshot)["branches"] if item["branch"] == "closed/exact")
+        self.assertEqual("OPEN_PR", entry["classification"])
+        self.assertFalse(entry["deletion_candidate"])
+
 if __name__ == "__main__":
     unittest.main()

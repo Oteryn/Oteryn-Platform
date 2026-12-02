@@ -255,5 +255,11 @@ class ArchitectureDecisionBacklogTest(unittest.TestCase):
         self.assert_error("local path does not exist")
 
 
+    def test_unhashable_severity_reports_field_error(self):
+        self.data["records"][0]["severity"] = ["medium"]
+        self.write()
+        errors = validator.validate_repository(self.root)
+        self.assertTrue(any("records[0].severity: unsupported value" in error for error in errors))
+
 if __name__ == "__main__":
     unittest.main()

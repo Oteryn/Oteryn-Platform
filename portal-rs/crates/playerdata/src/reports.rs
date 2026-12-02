@@ -347,6 +347,9 @@ impl Reports {
     }
     pub async fn email_preference(&self, account: Uuid, enabled: bool) -> Result<()> {
         self.enabled()?;
+        if enabled && !self.flags.weekly_email {
+            return Err(Error::Disabled);
+        }
         sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,updated_at=now()")
             .bind(account).bind(enabled).execute(&self.pool).await?;
         Ok(())

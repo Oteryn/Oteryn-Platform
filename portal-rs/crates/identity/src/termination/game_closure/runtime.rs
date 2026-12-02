@@ -5,6 +5,7 @@ use super::*;
 pub struct Config {
     pub enabled: bool,
     pub authority: String,
+    pub portfolio_authority: String,
     pub key_id: String,
     pub public_key: Option<VerifyingKey>,
     pub recovery_generation: Option<u64>,
@@ -60,6 +61,7 @@ impl Config {
         Ok(Self {
             enabled,
             authority,
+            portfolio_authority: get("OTERYN_LCFA_SOURCE_AUTHORITY").unwrap_or_default(),
             key_id,
             public_key,
             recovery_generation,
@@ -78,7 +80,7 @@ impl Config {
         if !self.enabled || !termination_enabled {
             return Ok(None);
         }
-        let boundary = GameBoundary::new(
+        let mut boundary = GameBoundary::new(
             Settings {
                 enabled: true,
                 v2_qualified: true,
@@ -93,6 +95,9 @@ impl Config {
             self.public_key,
             self.authority.clone(),
         )?;
+        boundary
+            .portfolio_authority
+            .clone_from(&self.portfolio_authority);
         Ok(Some(Arc::new(
             boundary
                 .with_limits(self.limits)?
