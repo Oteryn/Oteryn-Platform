@@ -1,4 +1,4 @@
-use super::{Error, Preferences, Service};
+use super::{SaveConditions, Error, Preferences, Service};
 use askama::Template;
 use axum::{
     body::Bytes,
@@ -108,14 +108,14 @@ fn private(mut response: Response) -> Response {
     );
     response
 }
-fn preflight(account: Option<Uuid>, lang: &str) -> Result<Uuid, Box<Response>> {
+fn preflight<T>(browser: Option<T>, lang: &str) -> Result<T, Box<Response>> {
     if !matches!(lang, "pl" | "en") {
         return Err(Box::new(StatusCode::BAD_REQUEST.into_response()));
     }
     if std::env::var("OTERYN_CHARACTER_PROFILES_ENABLED").as_deref() != Ok("true") {
         return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
     }
-    account.ok_or_else(|| Box::new(Redirect::to(&format!("/{lang}/login")).into_response()))
+    browser.ok_or_else(|| Box::new(Redirect::to(&format!("/{lang}/login")).into_response()))
 }
 /// The mounting router supplies the session account and CSRF token, never form fields.
 pub async fn edit(
@@ -263,6 +263,7 @@ pub(super) async fn save_form(
     name: &str,
     body: &[u8],
     now: i64,
+    session_hash: &[u8],
 ) -> Result<(), Error> {
     let form = parse(body)?;
     let submitted = form.preferences.hide_all_characters;
@@ -275,9 +276,12 @@ pub(super) async fn save_form(
             account,
             name,
             form.preferences,
-            account_hide,
-            Some(form.baseline.as_deref().unwrap_or_default()),
             now,
+            SaveConditions {
+                account_hide,
+                baseline: Some(form.baseline.as_deref().unwrap_or_default()),
+                session_hash: Some(session_hash),
+            },
         )
         .await
 }
@@ -300,16 +304,16 @@ pub async fn authorize_update(
 /// The mounting router must enforce session CSRF before this browser mutation.
 pub async fn update(
     pool: &PgPool,
-    account: Option<Uuid>,
+    browser: Option<(Uuid, Vec<u8>)>,
     lang: &str,
     name: &str,
     body: Bytes,
     csrf: &str,
 ) -> Response {
     let result = async {
-        let account = preflight(account, lang).map_err(|r| *r)?;
+        let (account, hash) = preflight(browser, lang).map_err(|r| *r)?;
         let time = now().map_err(|e| failure(e, lang))?;
-        match save_form(&service(pool), account, name, &body, time).await {
+        match save_form(&service(pool), account, name, &body, time, &hash).await {
             Ok(()) => {}
             Err(Error::Conflict) => {
                 return Ok(edit_inner(pool, Some(account), lang, name, csrf, true).await);

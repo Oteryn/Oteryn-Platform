@@ -244,8 +244,10 @@ pub(crate) async fn create(
 
     let (created, expires): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
         "WITH issued AS (SELECT clock_timestamp() AS at)
-         INSERT INTO staff_invitations(id,inviter,email,role_id,locale,token_hash,created_at,expires_at)
-         SELECT $1,$2,$3,$4,$5,$6,at,at+($7 * interval '24 hours') FROM issued
+         INSERT INTO staff_invitations(id,inviter,email,role_id,locale,token_hash,created_at,expires_at,recipient_account_id)
+         SELECT $1,$2,$3,$4,$5,$6,at,at+($7 * interval '24 hours'),
+                platform_invitation_mailbox_owner($3,at)
+         FROM issued
          RETURNING created_at,expires_at")
         .bind(id).bind(actor.account).bind(email).bind(input.role).bind(input.locale)
         .bind(token_hash(&key.token(id))).bind(input.days).fetch_one(&mut *tx).await?;

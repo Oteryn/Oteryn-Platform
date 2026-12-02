@@ -209,31 +209,11 @@ impl BrowserSession {
             };
             (hash(&record.id), account)
         };
-        let generation: Option<i64> = sqlx::query_scalar(
-            "SELECT native_security_generation FROM accounts WHERE id=$1 FOR SHARE",
-        )
-        .bind(account)
-        .fetch_optional(&mut *connection)
-        .await?;
-        let Some(generation) = generation else {
-            return Ok(false);
-        };
-        // Evaluate the expiry against the locked row, including any time spent waiting.
-        sqlx::query_scalar(
-            "WITH locked AS MATERIALIZED (
-                 SELECT account_id, authorization_generation, idle_expires_at, absolute_expires_at
-                 FROM web_sessions WHERE id_hash=$1 FOR SHARE
-             )
-             SELECT EXISTS(SELECT 1 FROM locked WHERE account_id=$2
-                 AND authorization_generation=$3
-                 AND idle_expires_at>clock_timestamp()
-                 AND absolute_expires_at>clock_timestamp())",
-        )
-        .bind(hash)
-        .bind(account)
-        .bind(generation)
-        .fetch_one(connection)
-        .await
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+            .bind(account)
+            .execute(&mut *connection)
+            .await?;
+        oteryn_db::live_browser_session(connection, account, &hash).await
     }
     pub async fn get<T: DeserializeOwned>(
         &self,

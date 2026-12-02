@@ -68,6 +68,29 @@ pub async fn mutation_budget(connection: &mut PgConnection) -> Result<(), sqlx::
     Ok(())
 }
 
+/// Revalidate a browser session after locking its account. Hold the session
+/// lock through commit so revocation and the authorized write serialize.
+pub async fn live_browser_session(
+    connection: &mut PgConnection,
+    account: sqlx::types::Uuid,
+    hash: &[u8],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH locked AS MATERIALIZED (
+             SELECT account_id, authorization_generation, idle_expires_at, absolute_expires_at
+             FROM web_sessions WHERE id_hash=$1 FOR SHARE
+         )
+         SELECT EXISTS(SELECT 1 FROM locked s JOIN accounts a ON a.id=$2
+             WHERE s.account_id=a.id AND s.authorization_generation=a.native_security_generation
+             AND s.idle_expires_at>clock_timestamp()
+             AND s.absolute_expires_at>clock_timestamp())",
+    )
+    .bind(hash)
+    .bind(account)
+    .fetch_one(connection)
+    .await
+}
+
 /// Isolation for database-wide advisory locks in schema-based PostgreSQL tests.
 #[cfg(feature = "test-support")]
 pub mod test_support;

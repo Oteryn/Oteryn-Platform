@@ -1,6 +1,10 @@
 use super::authority::Authority;
 use super::*;
 
+fn test_session(account: Uuid) -> Vec<u8> {
+    account.as_bytes().repeat(2)
+}
+
 struct ProfileFixture {
     admin: PgPool,
     schema: String,
@@ -39,6 +43,10 @@ async fn profile_fixture() -> Result<Option<ProfileFixture>, Box<dyn std::error:
         .await?;
     for sql in [
         include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
+        include_str!(
+            "../../../../migrations/20261105220209_accounts_native_security_generation.sql"
+        ),
+        include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
         include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
         include_str!("../../../../migrations/20261105145653_t18_account_characters.sql"),
         include_str!("../../../../migrations/20261105231104_t45_profile_preferences.sql"),
@@ -47,12 +55,17 @@ async fn profile_fixture() -> Result<Option<ProfileFixture>, Box<dyn std::error:
     ] {
         sqlx::raw_sql(sql).execute(&pool).await?;
     }
+    sqlx::query("ALTER TABLE web_sessions ADD COLUMN authorization_generation bigint")
+        .execute(&pool)
+        .await?;
     let account = Uuid::now_v7();
     let other = Uuid::now_v7();
     let one = Uuid::now_v7();
     let two = Uuid::now_v7();
     for id in [account, other] {
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,$2,'test-hash','active','en')").bind(id).bind(format!("profile-{id}@example.invalid")).execute(&pool).await?;
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','fixture',repeat('a',64),1)")
+            .bind(test_session(id)).bind(id).execute(&pool).await?;
         sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'oteryn:character-authority:primary','1','1',1000,$2)").bind(id).bind(vec![0u8;32]).execute(&pool).await?;
     }
     sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='oteryn:character-authority:primary',complete_through=1000,observed_at=1000 WHERE id=1").execute(&pool).await?;
@@ -368,9 +381,16 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
         stale_form.baseline(),
         u8::from(stale_form.hide_all_characters)
     );
-    http::save_form(&service, account, "Belric", body.as_bytes(), 1000)
-        .await
-        .map_err(|error| format!("save Belric form: {error:?}"))?;
+    http::save_form(
+        &service,
+        account,
+        "Belric",
+        body.as_bytes(),
+        1000,
+        &test_session(account),
+    )
+    .await
+    .map_err(|error| format!("save Belric form: {error:?}"))?;
     let (_, saved) = service
         .edit(account, "Belric", 1000)
         .await
@@ -381,11 +401,11 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
         "stale character save cleared the account-wide hide"
     );
     assert_eq!(
-        http::save_form(&service, account, "Belric", b"comment=Legacy+form", 1000).await,
+        http::save_form(&service, account, "Belric", b"comment=Legacy+form", 1000, &test_session(account)).await,
         Err(Error::Conflict)
     );
     assert_eq!(
-        http::save_form(&service, account, "Belric", body.as_bytes(), 1000).await,
+        http::save_form(&service, account, "Belric", body.as_bytes(), 1000, &test_session(account)).await,
         Err(Error::Conflict),
         "a stale form cannot overwrite the character settings"
     );
@@ -398,9 +418,16 @@ async fn postgres_preferences_ownership_privacy_and_audit() -> Result<(), Box<dy
             .await
             .map_err(|error| format!("edit Belric: {error:?}"))?;
         let body = format!("baseline={}&{body}", latest.baseline());
-        http::save_form(&service, account, "Belric", body.as_bytes(), 1000)
-            .await
-            .map_err(|error| format!("save Belric form: {error:?}"))?;
+        http::save_form(
+            &service,
+            account,
+            "Belric",
+            body.as_bytes(),
+            1000,
+            &test_session(account),
+        )
+        .await
+        .map_err(|error| format!("save Belric form: {error:?}"))?;
         let (_, saved) = service
             .edit(account, "Belric", 1000)
             .await
@@ -523,7 +550,7 @@ async fn postgres_profile_takes_account_before_feed_like_termination()
                     };
                     let account_hide = Some(value.hide_all_characters);
                     service
-                        .save(account, "Aldric", value, account_hide, None, 1000)
+                        .save(account, "Aldric", value, 1000, SaveConditions { account_hide, ..SaveConditions::default() })
                         .await
                         .is_ok()
                 }
@@ -658,6 +685,19 @@ async fn wait_for_profile_lock(
     Ok(())
 }
 
+async fn profile_form(
+    service: &Service,
+    account: Uuid,
+    name: &str,
+    fields: &str,
+) -> Result<String, String> {
+    let (_, preferences) = service
+        .edit(account, name, 1000)
+        .await
+        .map_err(|error| format!("load profile form: {error:?}"))?;
+    Ok(format!("baseline={}&{fields}", preferences.baseline()))
+}
+
 #[tokio::test]
 async fn public_profile_waits_for_committed_transfer_projection()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -684,12 +724,14 @@ async fn public_profile_waits_for_committed_transfer_projection()
             .bind(character)
             .fetch_one(&pool)
             .await?;
+    let form = profile_form(&service, seller, "Aldric", "comment=Seller&show_guild=true").await?;
     http::save_form(
         &service,
         seller,
         "Aldric",
-        b"comment=Seller&show_guild=true",
+        form.as_bytes(),
         1000,
+        &test_session(seller),
     )
     .await
     .map_err(|e| format!("{e:?}"))?;
@@ -742,9 +784,17 @@ async fn public_profile_waits_for_committed_transfer_projection()
         .bind(character)
         .execute(&pool)
         .await?;
-    http::save_form(&service, buyer, "Aldric", b"comment=Buyer", 1000)
-        .await
-        .map_err(|e| format!("{e:?}"))?;
+    let form = profile_form(&service, buyer, "Aldric", "comment=Buyer").await?;
+    http::save_form(
+        &service,
+        buyer,
+        "Aldric",
+        form.as_bytes(),
+        1000,
+        &test_session(buyer),
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))?;
     assert!(
         authority
             .current(character, 1000)
@@ -798,9 +848,20 @@ async fn committed_transfer_blocks_profile_save() -> Result<(), Box<dyn std::err
     sqlx::query("LOCK TABLE character_profile_events IN SHARE MODE")
         .execute(&mut *audit_lock)
         .await?;
+    let form = profile_form(&service, account, "Belric", "comment=Original").await?;
     let initial = tokio::spawn({
         let service = service.clone();
-        async move { http::save_form(&service, account, "Belric", b"comment=Original", 1000).await }
+        async move {
+            http::save_form(
+                &service,
+                account,
+                "Belric",
+                form.as_bytes(),
+                1000,
+                &test_session(account),
+            )
+            .await
+        }
     });
     wait_for_profile_lock(&admin, holder).await?;
     let available: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
@@ -815,6 +876,7 @@ async fn committed_transfer_blocks_profile_save() -> Result<(), Box<dyn std::err
         "projection_epoch": "1",
         "from_projection_revision": "2"
     });
+    let form = profile_form(&service, account, "Belric", "comment=Changed&hidden=1").await?;
     let mut publication = pool.begin().await?;
     let publisher: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *publication)
@@ -829,8 +891,9 @@ async fn committed_transfer_blocks_profile_save() -> Result<(), Box<dyn std::err
             &service,
             account,
             "Belric",
-            b"comment=Changed&hidden=1",
+            form.as_bytes(),
             1000,
+            &test_session(account),
         )
         .await
     });
@@ -845,6 +908,62 @@ async fn committed_transfer_blocks_profile_save() -> Result<(), Box<dyn std::err
     .fetch_one(&pool)
     .await?;
     assert_eq!(stored, ("Original".to_owned(), false));
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_session_cannot_save_character_profile() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let ProfileFixture {
+        admin,
+        schema,
+        pool,
+        account,
+        settings,
+        ..
+    } = profile_fixture().await?.ok_or("PostgreSQL required")?;
+    let service = Service::new(pool.clone(), settings, true);
+    let hash = test_session(account);
+    let form = profile_form(&service, account, "Belric", "comment=Before").await?;
+    assert_eq!(
+        http::save_form(&service, account, "Belric", form.as_bytes(), 1000, &hash).await,
+        Ok(())
+    );
+    assert_eq!(
+        http::save_form(&service, account, "Belric", b"hidden=bad", 1000, &hash).await,
+        Err(Error::BadInput)
+    );
+    let form = profile_form(&service, account, "Belric", "comment=After").await?;
+    let mut lock = pool.begin().await?;
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock)
+        .await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(account)
+        .execute(&mut *lock)
+        .await?;
+    let save = tokio::spawn({
+        let service = service.clone();
+        let hash = hash.clone();
+        async move { http::save_form(&service, account, "Belric", form.as_bytes(), 1000, &hash).await }
+    });
+    wait_for_profile_lock(&admin, holder).await?;
+    sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+        .bind(hash)
+        .execute(&pool)
+        .await?;
+    lock.commit().await?;
+    assert_eq!(save.await?, Err(Error::NotFound));
+    let (_, saved) = service
+        .edit(account, "Belric", 1000)
+        .await
+        .map_err(|error| format!("read saved profile: {error:?}"))?;
+    assert_eq!(saved.comment, "Before");
+
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)

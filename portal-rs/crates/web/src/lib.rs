@@ -287,7 +287,8 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                 }
             }
             let csrf = session.existing_csrf_token().await.unwrap_or_default();
-            oteryn_characters::profile::update(&state.db, account, lang.code(), &name, body, &csrf)
+            let browser = account.zip(session.identity_hash().await);
+            oteryn_characters::profile::update(&state.db, browser, lang.code(), &name, body, &csrf)
                 .await
         },
     );
