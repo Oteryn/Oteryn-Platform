@@ -829,8 +829,8 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
     sqlx::query("INSERT INTO account_consents(account_id,document_kind,document_version,ip) VALUES($1,'play_session','v1','192.0.2.100')")
         .bind(account).execute(&db.pool).await?;
     let invitation: Uuid = sqlx::query_scalar(
-        "INSERT INTO referral_email_invitations(inviter_id,recipient,kind,created_at)
-         SELECT $2,email,'new',now()-interval '31 days' FROM accounts WHERE id=$1 RETURNING id",
+        "INSERT INTO referral_email_invitations(inviter_id,recipient,kind,created_at,recipient_account_id)
+         SELECT $2,email,'new',now()-interval '31 days',id FROM accounts WHERE id=$1 RETURNING id",
     )
     .bind(account)
     .bind(other)
@@ -1142,6 +1142,127 @@ async fn residual_signup_mail_survives_a_live_delivery_lease() -> TestResult {
             .bind(job)
             .fetch_one(&db.pool)
             .await?
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn disposal_preserves_previous_mailbox_owner_invitations_until_their_closure() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let former = db.account().await?;
+    let later = db.account().await?;
+    let inviter = db.account().await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let retention = retention::Retention(db.pool.clone());
+
+    // Legacy rows carry no explicit recipient ID. Re-create the transaction
+    // timestamp of the returning bind and the staff acceptance audit evidence.
+    let mut tx = db.pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO referral_campaign_invitations(inviter_id,invitee_id,kind,created_at)
+                 VALUES($1,$2,'returning',now()-interval '40 days')",
+    )
+    .bind(inviter)
+    .bind(former)
+    .execute(&mut *tx)
+    .await?;
+    let referral: Uuid = sqlx::query_scalar(
+        "INSERT INTO referral_email_invitations(inviter_id,recipient,kind,created_at)
+         SELECT $1,email,'returning',now()-interval '40 days' FROM accounts WHERE id=$2 RETURNING id",
+    )
+    .bind(inviter).bind(former).fetch_one(&mut *tx).await?;
+    sqlx::query("INSERT INTO referral_email_attempts(invitation_id,inviter_id) VALUES($1,$2)")
+        .bind(referral)
+        .bind(inviter)
+        .execute(&mut *tx)
+        .await?;
+    let staff: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,created_at,expires_at,accepted_at)
+         SELECT $1,email,(SELECT id FROM roles ORDER BY id LIMIT 1),'en',
+                sha256(convert_to(id::text,'UTF8')),now()-interval '40 days',
+                now()-interval '33 days',now()-interval '39 days'
+         FROM accounts WHERE id=$2 RETURNING id",
+    )
+    .bind(inviter).bind(former).fetch_one(&mut *tx).await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 VALUES($1,'rbac.invitation.accepted',$2,'null','{}',uuidv7())",
+    )
+    .bind(former)
+    .bind(staff.to_string())
+    .execute(&mut *tx)
+    .await?;
+
+    let mailbox: String = sqlx::query_scalar(
+        "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+             revert_hash,immediate,apply_after,expires_at,revert_until,confirmed_at,applied_at)
+         SELECT id,'primary',email,'former@example.test',sha256(convert_to('confirm','UTF8')),
+                sha256(convert_to('revert','UTF8')),true,now()-interval '39 days',now(),
+                now(),now()-interval '39 days',now()-interval '39 days'
+         FROM accounts WHERE id=$1 RETURNING old_email",
+    )
+    .bind(former)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE accounts SET email='former@example.test' WHERE id=$1")
+        .bind(former)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE accounts SET email=$2 WHERE id=$1")
+        .bind(later)
+        .bind(&mailbox)
+        .execute(&mut *tx)
+        .await?;
+    let later_invite: Uuid = sqlx::query_scalar(
+        "INSERT INTO referral_email_invitations(inviter_id,recipient,kind,created_at,recipient_account_id)
+         VALUES($1,$2,'new',now()-interval '32 days',$3) RETURNING id",
+    )
+    .bind(inviter).bind(&mailbox).bind(later).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+
+    let invitation_counts = || {
+        sqlx::query_as::<_, (i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM referral_email_invitations WHERE id=$1),
+                    (SELECT count(*) FROM referral_email_attempts WHERE invitation_id=$1),
+                    (SELECT count(*) FROM staff_invitations WHERE id=$2),
+                    (SELECT count(*) FROM referral_email_invitations WHERE id=$3)",
+        )
+        .bind(referral)
+        .bind(staff)
+        .bind(later_invite)
+        .fetch_one(&db.pool)
+    };
+    for (owner, expected) in [(later, (1, 1, 1, 0)), (former, (0, 0, 0, 0))] {
+        let closure = request(&service, owner).await?;
+        db.due(closure.id).await?;
+        assert_eq!(service.run_worker(10).await?.finalized, 1);
+        let before = invitation_counts().await?;
+        retention.run(10).await?;
+        assert_eq!(
+            invitation_counts().await?,
+            before,
+            "retention period still open"
+        );
+        sqlx::query(
+            "UPDATE account_terminations SET created_at=now()-interval '47 days',
+                     scheduled_for=now()-interval '32 days',finalized_at=now()-interval '31 days'
+                     WHERE id=$1",
+        )
+        .bind(closure.id)
+        .execute(&db.pool)
+        .await?;
+        retention.run(10).await?;
+        assert_eq!(invitation_counts().await?, expected);
+    }
+
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM audit_log WHERE actor=$1 AND target=$2)",
+        )
+        .bind(former)
+        .bind(staff.to_string())
+        .fetch_one(&db.pool)
+        .await?
     );
     db.close().await
 }

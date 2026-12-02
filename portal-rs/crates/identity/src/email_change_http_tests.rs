@@ -133,9 +133,9 @@ impl Security for Authority {
 }
 #[tokio::test]
 async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> TestResult {
-    let Some(db) = database::Database::open().await? else {
-        return Ok(());
-    };
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
     let id = Uuid::now_v7();
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'old@example.invalid',$2,'active','en',now())").bind(id).bind(oteryn_identity::password::hash("test-password")?).execute(&db.pool).await?;
     let service = Service {
@@ -169,8 +169,43 @@ async fn postgres_browser_confirmation_changes_address_and_rejects_replay() -> T
         .rsplit('/')
         .next()
         .ok_or("missing confirmation token")?;
-    let path = format!("/en/email-change/confirm/{token}");
-    let app = router(service, SessionLayer::new(db.pool.clone()), false);
+    let mailed_path = format!("/email-change/confirm/{token}");
+    let paused = router(
+        Service {
+            enabled: false,
+            ..service.clone()
+        },
+        SessionLayer::new(db.pool.clone()),
+        false,
+    )
+    .fallback(oteryn_web::redirects::redirect);
+    for prefix in ["", "/pl", "/en"] {
+        for action in ["confirm", "revert"] {
+            let link = format!("{prefix}/email-change/{action}/{token}");
+            for method in ["GET", "POST"] {
+                let response = paused.clone().oneshot(req(method, &link, "", "")?).await?;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                assert!(!response.headers().contains_key(header::LOCATION));
+            }
+        }
+    }
+    assert_eq!(
+        paused
+            .oneshot(req("GET", &format!("{mailed_path}/extra"), "", "")?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let path = format!("/en{mailed_path}");
+    let app = router(service, SessionLayer::new(db.pool.clone()), false)
+        .fallback(oteryn_web::redirects::redirect);
+    let resumed = app
+        .clone()
+        .oneshot(req("GET", &mailed_path, "", "")?)
+        .await?;
+    assert_eq!(resumed.status(), StatusCode::OK);
+    assert_eq!(resumed.headers()[header::CACHE_CONTROL], "no-store");
     let response = app.clone().oneshot(req("GET", &path, "", "")?).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let cookie = response

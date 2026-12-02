@@ -275,7 +275,7 @@ impl Service {
         now: i64,
     ) -> Result<(), Error> {
         let account_hide = Some(value.hide_all_characters);
-        self.update_with_account_hide(account, name, value, account_hide, now)
+        self.update_with_account_hide(account, name, value, account_hide, now, None)
             .await
     }
 
@@ -286,6 +286,7 @@ impl Service {
         value: Preferences,
         account_hide: Option<bool>,
         now: i64,
+        session_hash: Option<&[u8]>,
     ) -> Result<(), Error> {
         if value.comment.chars().count() > 500
             || value.comment.chars().any(|c| c.is_control() && c != '\n')
@@ -295,7 +296,14 @@ impl Service {
         // Retry only rolled-back serialization/deadlock failures, with bounded attempts.
         for attempt in 0..3 {
             match self
-                .save(account, name, value.clone(), account_hide, now)
+                .save(
+                    account,
+                    name,
+                    value.clone(),
+                    account_hide,
+                    now,
+                    session_hash,
+                )
                 .await
             {
                 Err(SaveError::Sql(e))
@@ -320,6 +328,7 @@ impl Service {
         value: Preferences,
         account_hide: Option<bool>,
         now: i64,
+        session_hash: Option<&[u8]>,
     ) -> Result<(), SaveError> {
         let mut tx = self.begin().await.map_err(SaveError::Domain)?;
         oteryn_db::mutation_budget(&mut tx).await?;
@@ -329,6 +338,11 @@ impl Service {
                 .fetch_optional(&mut *tx)
                 .await?;
         if status.as_deref() != Some("active") {
+            return Err(SaveError::Domain(Error::NotFound));
+        }
+        if let Some(hash) = session_hash
+            && !oteryn_db::live_browser_session(&mut tx, account, hash).await?
+        {
             return Err(SaveError::Domain(Error::NotFound));
         }
         // Serialize the ownership recheck through commit with receipt publication.

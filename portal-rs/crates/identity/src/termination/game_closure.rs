@@ -402,6 +402,45 @@ impl GameBoundary {
                 reconcile::archive_projection(&mut tx, account, &projection, raw).await?;
             }
             gap = invalid || missing_revision;
+            if !invalid {
+                // Archive the outgoing terminal record only on a transition
+                // to a different termination. A quarantined snapshot must
+                // never become historical proof.
+                let old = Projection::parse(&old)?;
+                if let Some(record) = old.closures.first()
+                    && matches!(record.closure_state.as_str(), "CANCELLED" | "FINALIZED")
+                    && projection
+                        .closures
+                        .first()
+                        .map(|entry| &entry.termination_id)
+                        != Some(&record.termination_id)
+                {
+                    sqlx::query(
+                        "INSERT INTO plat3_closure_terminal_projections(termination_id,epoch,record)
+                         SELECT w.termination_id,$2,$3::jsonb FROM plat3_closure_work w
+                         JOIN plat3_closure_commands c USING (termination_id)
+                         JOIN plat3_closure_receipts r USING (operation_id)
+                         CROSS JOIN LATERAL (
+                             SELECT convert_from(r.receipt,'UTF8')::jsonb AS receipt
+                         ) evidence
+                         WHERE w.termination_id=$1 AND w.account_id=$4 AND NOT w.invalid
+                           AND c.command='ResolveAccountClosure'
+                           AND c.operation_id::text=$3->>'operation_id'
+                           AND encode(r.receipt_sha256,'hex')=$3->>'receipt_digest'
+                           AND evidence.receipt->>'outcome'='COMMITTED'
+                           AND evidence.receipt->'result_data'->>'closure_state'=$3->>'closure_state'
+                           AND evidence.receipt->'result_data'->>'lifecycle_generation'=$3->>'lifecycle_generation'
+                           AND evidence.receipt->'result_data'->>'proof_sha256'=$3->>'proof_sha256'
+                         ON CONFLICT(termination_id) DO UPDATE SET epoch=EXCLUDED.epoch,record=EXCLUDED.record",
+                    )
+                    .bind(wire::id(&record.termination_id)?)
+                    .bind(&epoch)
+                    .bind(sqlx::types::Json(record))
+                    .bind(account)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
         }
         sqlx::query("INSERT INTO plat3_closure_snapshots(account_id,snapshot,signature,epoch,revision,invalid) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id) DO UPDATE SET snapshot=EXCLUDED.snapshot,signature=EXCLUDED.signature,epoch=EXCLUDED.epoch,revision=EXCLUDED.revision,invalid=EXCLUDED.invalid")
             .bind(account).bind(raw).bind(publication_digest(raw)).bind(&projection.projection_epoch).bind(&projection.projection_revision).bind(gap).execute(&mut *tx).await?;
