@@ -200,11 +200,13 @@ async fn verification(
             {
                 carry.insert(RETURN_KEY.to_owned(), target);
             }
-            let carry = (!carry.is_empty()).then(|| serde_json::Value::Object(carry));
-            session
-                .retire(carry)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let carry = (!carry.is_empty()).then_some(serde_json::Value::Object(carry));
+            if actor.is_none() {
+                session.replace_anonymous(carry).await
+            } else {
+                session.retire(carry).await
+            }
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
         message(language, &session, "verify-success", StatusCode::OK).await
     } else {

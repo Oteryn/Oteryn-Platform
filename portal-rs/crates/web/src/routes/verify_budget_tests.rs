@@ -141,16 +141,7 @@ async fn verify_legacy_oauth_return(
         )
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(!response.headers().contains_key("set-cookie"));
-    let form = app
-        .oneshot(
-            Request::get("/en/verify-email/resend")
-                .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
-                .body(Body::empty())?,
-        )
-        .await?;
-    assert_eq!(form.status(), StatusCode::OK);
-    let cookie = form.headers()["set-cookie"].to_str()?;
+    let cookie = response.headers()["set-cookie"].to_str()?;
     let fresh = cookie
         .strip_prefix(&format!("{}=", crate::session::COOKIE_NAME))
         .and_then(|rest| rest.split_once(';'))
@@ -174,6 +165,15 @@ async fn verify_legacy_oauth_return(
         .fetch_one(&db.pool)
         .await?
     );
+    let stale_form = app
+        .oneshot(
+            Request::get("/en/verify-email/resend")
+                .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(stale_form.status(), StatusCode::CONFLICT);
+    assert!(!stale_form.headers().contains_key("set-cookie"));
     db.close().await?;
     assert_eq!(
         data.get("oauth_return"),

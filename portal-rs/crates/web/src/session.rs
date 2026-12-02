@@ -191,6 +191,60 @@ impl BrowserSession {
         });
         Ok(())
     }
+
+    /// Replace the anonymous session only if its original token is still live.
+    /// A concurrent sign-in that changed the token keeps its session and cookie.
+    pub(crate) async fn replace_anonymous(
+        &self,
+        data: Option<serde_json::Value>,
+    ) -> Result<(), sqlx::Error> {
+        let mut inner = self.inner.lock().await;
+        let Some(record) = inner
+            .record
+            .as_ref()
+            .filter(|record| record.account_id.is_none())
+        else {
+            return Ok(());
+        };
+        let id = random_token()?;
+        let csrf = random_token()?;
+        let session_id = sqlx::query_scalar(
+            "WITH revoked AS (
+                DELETE FROM web_sessions WHERE id_hash=$1 AND account_id IS NULL
+                  AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+                RETURNING absolute_expires_at
+             ), replacement AS (
+                INSERT INTO web_sessions
+                    (id_hash,csrf_token,ip,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+                SELECT $2,$3,$4::text::inet,$5,now()+make_interval(secs=>$6),
+                       now()+make_interval(secs=>$7),COALESCE($8,'{}'::jsonb)
+                FROM revoked
+                RETURNING session_id
+             )
+             INSERT INTO web_session_cookie_history (id_hash,successor_id,expires_at)
+             SELECT $1,replacement.session_id,revoked.absolute_expires_at FROM replacement CROSS JOIN revoked
+             RETURNING successor_id",
+        )
+        .bind(hash(&record.id))
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(self.ip.map(|ip| ip.to_string()))
+        .bind(&self.agent)
+        .bind(f64::from(self.config.idle_seconds))
+        .bind(f64::from(self.config.absolute_seconds))
+        .bind(data)
+        .fetch_optional(&self.pool)
+        .await?;
+        inner.cookie = session_id.map(|_| cookie(&id));
+        inner.record = session_id.map(|session_id| Record {
+            session_id,
+            id,
+            csrf,
+            account_id: None,
+        });
+        Ok(())
+    }
+
     /// Revoke the exact request session without sending a cookie that could
     /// overwrite a later sign-in. Optional data is handed to the next form GET
     /// using the old cookie only as a lookup key, never as authorization.
