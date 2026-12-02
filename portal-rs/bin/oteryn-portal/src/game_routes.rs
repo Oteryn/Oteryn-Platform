@@ -228,7 +228,7 @@ pub async fn mount(
         &values,
         environment,
         registry,
-        Some(Arc::new(EnforcementRestore)),
+        Some(Arc::new(EnforcementRestore::configured(&values))),
     )
     .await;
     if !routes.identities_valid {
@@ -282,7 +282,20 @@ impl restore::StoreReconciliation for StoreRestore {
 }
 
 #[derive(Debug)]
-struct EnforcementRestore;
+struct EnforcementRestore {
+    exchange_enabled: bool,
+}
+
+impl EnforcementRestore {
+    fn configured(values: &Values) -> Self {
+        Self {
+            exchange_enabled: values
+                .get("PORTAL_GAME_ENFORCEMENT_ENABLED")
+                .map(String::as_str)
+                == Some("true"),
+        }
+    }
+}
 
 impl restore::EnforcementReconciliation for EnforcementRestore {
     fn reopen<'a>(
@@ -293,6 +306,18 @@ impl restore::EnforcementReconciliation for EnforcementRestore {
         generation: u64,
     ) -> restore::ReconciliationCountFuture<'a> {
         Box::pin(async move {
+            // Keep the global fence within the A3 range. A paused exchange can
+            // continue an older character recovery if no enforcement work is affected.
+            if i64::try_from(generation).is_err()
+                && (self.exchange_enabled
+                    || !sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS (SELECT FROM character_restore_reopens WHERE new_receipt_id IS NULL)",
+                    )
+                    .fetch_one(&mut **tx)
+                    .await?)
+            {
+                return Err(restore::Error::BadInput);
+            }
             let count = enforcement::reopen_in_tx(tx, event, restored, generation)
                 .await
                 .map_err(restore_error)?;
@@ -316,8 +341,6 @@ impl restore::EnforcementReconciliation for EnforcementRestore {
 
 fn restore_error(error: enforcement::Error) -> restore::Error {
     match error {
-        // A3 uses positive signed generations. Refuse an unrepresentable notice
-        // as input and roll it back even when there are no results to reopen.
         enforcement::Error::Invalid => restore::Error::BadInput,
         enforcement::Error::Conflict => restore::Error::Conflict,
         _ => restore::Error::Unavailable,
@@ -353,7 +376,7 @@ impl Routes {
             values,
             environment,
             bindings(values),
-            Some(Arc::new(EnforcementRestore)),
+            Some(Arc::new(EnforcementRestore::configured(values))),
         )
         .await
     }
@@ -854,7 +877,8 @@ async fn enforcement_results_require_a_qualified_restore_adapter()
         Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?.status())
     };
     use oteryn_core::Environment::{Production, Testing};
-    let adapter: Arc<dyn restore::EnforcementReconciliation> = Arc::new(EnforcementRestore);
+    let adapter: Arc<dyn restore::EnforcementReconciliation> =
+        Arc::new(EnforcementRestore::configured(&values));
     for (environment, adapter, expected) in [
         (Testing, Some(adapter.clone()), StatusCode::BAD_REQUEST),
         (
