@@ -756,20 +756,8 @@ impl GameBoundary {
         let current = self.recovery(tx).await?;
         let (generation,operation):(i64,Uuid)=sqlx::query_as("SELECT w.generation,w.close_operation_id FROM plat3_closure_work w JOIN plat3_closure_lifecycle l ON l.account_id=w.account_id AND l.generation=w.generation WHERE w.termination_id=$1 AND w.account_id=$2 AND w.resolution IS NULL AND NOT w.invalid AND w.close_operation_id IS NOT NULL FOR UPDATE OF w,l")
             .bind(termination.id).bind(termination.account_id).fetch_optional(&mut **tx).await?.ok_or(Error::UnknownState)?;
-        let (intent_raw,receipt_raw,signature,hash):(Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>)=sqlx::query_as("SELECT c.intent,r.receipt,r.signature,r.receipt_sha256 FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id) WHERE c.operation_id=$1")
-            .bind(operation).fetch_optional(&mut **tx).await?.ok_or(Error::UnknownState)?;
-        if publication_digest(&receipt_raw) != signature.as_slice() {
-            return Err(Error::UnknownState);
-        }
-        let intent = Intent::parse(&intent_raw)?;
-        let receipt = Receipt::parse(&receipt_raw)?;
-        let historical = reconcile::bind_retained_close_receipt(&receipt, &intent, current)?;
-        if receipt.source_authority != self.authority
-            || receipt.outcome != "COMMITTED"
-            || digest(&receipt_raw) != hash
-        {
-            return Err(Error::UnknownState);
-        }
+        let retained = reconcile::RetainedReceipt::load(tx, operation, termination.id).await?;
+        let (intent, receipt, historical) = retained.verify(&self.authority, current)?;
         if intent.command != "CloseAccount"
             || intent.operation_id != operation.to_string()
             || intent.account_id != termination.account_id.to_string()
@@ -794,7 +782,7 @@ impl GameBoundary {
             &wm,
             &receipt,
             result,
-            &hash,
+            &retained.receipt_sha256,
             historical,
         )?;
         self.require_detached_portfolio(

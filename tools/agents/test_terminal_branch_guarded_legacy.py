@@ -13,6 +13,9 @@ class FakeClient:
 
     def __init__(self, body: str):
         self.body = body
+        self.closed_at = "2026-08-01T00:00:00Z"
+        self.base_pulls = []
+        self.deleted = []
 
     def get_branch(self, branch: str):
         return {"commit": {"sha": "b" * 40}, "protected": False}
@@ -20,16 +23,26 @@ class FakeClient:
     def open_pulls_for_branch(self, branch: str):
         return []
 
+    def paginate(self, path: str):
+        return self.base_pulls
+
+    def delete_branch(self, branch: str, *, expected_sha: str):
+        self.deleted.append(branch)
+
     def get_issue_state(self, issue_number: int):
         return "closed"
 
     def get_ref(self, branch: str):
+        if branch in self.deleted:
+            return None
         sha = "a" * 40 if branch == "main" else "b" * 40
         return {"object": {"sha": sha}}
 
     def request(self, method: str, path: str, expected=(200,)):
         return (
             {
+                "number": 77,
+                "closed_at": self.closed_at,
                 "state": "closed",
                 "merged": False,
                 "merged_at": None,
@@ -173,6 +186,62 @@ class TerminalBranchRetentionGuardTest(unittest.TestCase):
         finally:
             temporary.cleanup()
 
+
+    def test_disposition_reason_cannot_come_from_next_line(self):
+        body = "Branch-Disposition: delete\nBranch-Disposition-Reason: \n## Unrelated"
+        for parse in (guarded._event_disposition, guarded.legacy._event_disposition):
+            with self.assertRaisesRegex(guarded.ValidationError, "requires Branch-Disposition-Reason"):
+                parse(body)
+
+    def test_live_open_base_pr_blocks_terminal_deletion(self):
+        temporary, root, policy = self.policy_and_root()
+        self.addCleanup(temporary.cleanup)
+        client = FakeClient("")
+        client.base_pulls = [{
+            "state": "open", "base": {"ref": "closed/exact", "repo": {"full_name": client.repo}},
+        }]
+        with self.assertRaisesRegex(guarded.ValidationError, "uses closed/exact as its base"):
+            self.apply_event(client, policy, root)
+
+    def apply_event(self, client, policy, root, *, event_closed_at="2026-08-01T00:00:00Z"):
+        report = {
+            **self.candidate_report(),
+            "default_branch": "main", "default_branch_sha": "a" * 40, "repository": client.repo,
+        }
+        pull, _ = client.request("GET", "fixture")
+        event = {"pull_request": {
+            **pull, "closed_at": event_closed_at,
+            "body": "Branch-Disposition: delete\nBranch-Disposition-Reason: completed",
+        }}
+        guarded.legacy.apply_closed_pr_event(
+            client, policy, report, event, root=root, evidence_path=root / "evidence.json"
+        )
+
+    def test_close_event_requires_current_delete_disposition(self):
+        temporary, root, policy = self.policy_and_root()
+        self.addCleanup(temporary.cleanup)
+        client = FakeClient("")
+        with self.assertRaisesRegex(guarded.ValidationError, "lacks explicit delete disposition"):
+            self.apply_event(client, policy, root)
+        self.assertEqual([], client.deleted)
+
+    def test_close_event_requires_exact_closure_timestamp(self):
+        temporary, root, policy = self.policy_and_root()
+        self.addCleanup(temporary.cleanup)
+        client = FakeClient("Branch-Disposition: delete\nBranch-Disposition-Reason: completed")
+        with self.assertRaisesRegex(guarded.ValidationError, "event/live evidence mismatch"):
+            self.apply_event(client, policy, root, event_closed_at="2026-07-31T00:00:00Z")
+        client.closed_at = "2026-08-02T00:00:00Z"
+        with self.assertRaisesRegex(guarded.ValidationError, "live closed-PR identity drift"):
+            self.apply_event(client, policy, root)
+        self.assertEqual([], client.deleted)
+
+    def test_matching_close_event_can_delete(self):
+        temporary, root, policy = self.policy_and_root()
+        self.addCleanup(temporary.cleanup)
+        client = FakeClient("Branch-Disposition: delete\nBranch-Disposition-Reason: completed")
+        self.apply_event(client, policy, root)
+        self.assertEqual(["closed/exact"], client.deleted)
 
 if __name__ == "__main__":
     unittest.main()

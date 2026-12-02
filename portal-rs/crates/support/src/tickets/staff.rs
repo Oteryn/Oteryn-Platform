@@ -246,7 +246,7 @@ impl GameSanctionIssuer for StaffSupport {
 }
 
 impl Backend for StaffSupport {
-    fn legacy_character_creation_available(&self) -> bool {
+    fn supports_character_sanction_creation(&self) -> bool {
         false
     }
 

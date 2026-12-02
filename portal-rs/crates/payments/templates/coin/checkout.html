@@ -25,7 +25,7 @@
     <button class="op-button" type="submit">{{ locale.text("sandbox-retry-credit") }}</button>
   </form>
   {% endif %}
-  {% if awaiting %}
+  {% if sandbox_actions %}
   <div class="op-row">
     <form method="post">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
@@ -39,7 +39,14 @@
     </form>
   </div>
   {% endif %}
-  {% if refundable_coins > 0 %}
+  {% if start_stripe %}
+  <form method="post">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="action" value="stripe">
+    <button class="op-button" type="submit">{{ locale.text("stripe-continue") }}</button>
+  </form>
+{% endif %}
+{% if refundable_coins > 0 %}
   <form class="op-stack" method="post">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="action" value="refund">

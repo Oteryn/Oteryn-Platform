@@ -23,7 +23,7 @@ class GitHubClient(legacy.GitHubClient):
 
     def _git_remote_ref_sha(self, branch: str) -> str | None:
         ref = f"refs/heads/{branch}"
-        remote = self._validated_git_remote()
+        remote = self._validated_git_remote(resolve_push_url=True)
         result = self._run_git(
             ["git", "ls-remote", "--refs", remote, ref],
             timeout=60,
@@ -69,7 +69,7 @@ class GitHubClient(legacy.GitHubClient):
             remote_sha = self._git_remote_ref_sha(branch)
             if remote_sha is None:
                 return None
-            self._deleted_refs().discard(branch)
+            return {"ref": f"refs/heads/{branch}", "object": {"sha": remote_sha}}
         return super().get_ref(branch)
 
 

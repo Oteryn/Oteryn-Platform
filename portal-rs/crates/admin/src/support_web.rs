@@ -362,10 +362,10 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
         return status(Error::Invalid);
     }
     let rows = sqlx::query_as::<_, QueueAppeal>(
-        "SELECT s.id, s.public_reason AS title, a.status
-         FROM support_staff_sanction_queue s
-         JOIN support_appeal_workflows a ON a.sanction_id=s.id AND a.owner_id=s.account_id
-         WHERE s.appeal_status IN ('requested','reviewing') AND s.status<>'pending'
+        "SELECT a.sanction_id AS id, s.public_reason AS title, a.status
+         FROM support_appeal_workflows a
+         JOIN support_staff_sanction_queue s ON s.id=a.sanction_id AND s.account_id=a.owner_id
+         WHERE a.status IN ('requested','reviewing') AND s.status<>'pending'
          ORDER BY a.created_at DESC, a.sanction_id DESC
          LIMIT $1 OFFSET $2",
     )
@@ -484,7 +484,7 @@ async fn create_page<A: AccountStateReader, B: Backend>(
         RecordView {
             create: true,
             character_enabled: config.character_enabled
-                && s.backend.legacy_character_creation_available(),
+                && s.backend.supports_character_sanction_creation(),
             ..Default::default()
         },
         s.game_profiles(),
@@ -876,7 +876,7 @@ async fn change<A: AccountStateReader, B: Backend>(
         return status(Error::Invalid);
     }
     if let Command::CharacterSanction { create, .. } = input.command
-        && (!character_enabled || (create && !s.backend.legacy_character_creation_available()))
+        && (!character_enabled || (create && !s.backend.supports_character_sanction_creation()))
     {
         return status(Error::NotFound);
     }

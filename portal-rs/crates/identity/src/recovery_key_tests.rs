@@ -1038,6 +1038,7 @@ async fn postgres_recovery_key_generation_starts_budget_after_crypto_queue() -> 
     let permits = ARGON2_SLOTS.acquire_many(2).await?;
     let generation = keys.generate(id, CURRENT);
     tokio::pin!(generation);
+    // Keep Argon2 queued past the database transaction deadline.
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(4), &mut generation)
             .await

@@ -87,6 +87,12 @@ def prove_network_denial() -> None:
         raise RuntimeError("dry-run network namespace is not isolated")
 
 
+STRUCTURE_NOTIFY_MASK = 1 << 17
+MAP_NOTIFY = 19
+# XEvent is a union whose ABI reserves 24 native longs.
+XEvent = ctypes.c_long * 24
+
+
 def _configure_x11(library: object) -> None:
     """Declare the libX11 ABI before passing 64-bit Display pointers through ctypes."""
     library.XOpenDisplay.argtypes = [ctypes.c_char_p]
@@ -109,6 +115,12 @@ def _configure_x11(library: object) -> None:
     library.XCreateSimpleWindow.restype = ctypes.c_ulong
     library.XStoreName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_char_p]
     library.XStoreName.restype = ctypes.c_int
+    library.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+    library.XSelectInput.restype = ctypes.c_int
+    library.XCheckTypedWindowEvent.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.POINTER(XEvent)
+    ]
+    library.XCheckTypedWindowEvent.restype = ctypes.c_int
     library.XMapWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
     library.XMapWindow.restype = ctypes.c_int
     library.XDestroyWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
@@ -130,8 +142,15 @@ def open_x11_window(duration: float) -> None:
         root = library.XRootWindow(display, screen)
         window = library.XCreateSimpleWindow(display, root, 20, 20, 320, 120, 1, 0, 0x202020)
         library.XStoreName(display, window, b"Oteryn synthetic no-network client")
+        library.XSelectInput(display, window, STRUCTURE_NOTIFY_MASK)
         library.XMapWindow(display, window)
         library.XFlush(display)
+        event = XEvent()
+        deadline = time.monotonic() + 2
+        while not library.XCheckTypedWindowEvent(display, window, MAP_NOTIFY, ctypes.byref(event)):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("X11 window did not map before the deadline")
+            time.sleep(0.02)
         emit("window_state", backend="x11", state="mapped")
         time.sleep(duration)
         library.XDestroyWindow(display, window)

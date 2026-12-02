@@ -132,6 +132,64 @@ pub(crate) fn configured_router_from(
         reporting.flags(),
     )
 }
+
+#[cfg(test)]
+mod configured_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn browser_moderation_routes_follow_the_feature_flag() -> Result<(), axum::http::Error> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let id = Uuid::now_v7();
+        for (enabled, promotions) in [(false, false), (false, true), (true, false), (true, true)] {
+            let app = router(
+                pool.clone(),
+                PendingIntegration,
+                PendingIntegration,
+                PendingIntegration,
+                Flags {
+                    enabled,
+                    public_profiles: false,
+                    promotions,
+                },
+            );
+            for lang in ["en", "pl"] {
+                for (action, action_enabled) in [("report", true), ("promote", promotions)] {
+                    for (method, enabled_status) in [
+                        ("GET", StatusCode::SEE_OTHER),
+                        ("POST", StatusCode::FORBIDDEN),
+                    ] {
+                        let request = axum::http::Request::builder()
+                            .method(method)
+                            .uri(format!("/{lang}/account/bazaar/{id}/{action}"))
+                            .body(axum::body::Body::empty())?;
+                        let Ok(response) = app.clone().oneshot(request).await;
+                        let expected = if enabled && action_enabled {
+                            enabled_status
+                        } else {
+                            StatusCode::NOT_FOUND
+                        };
+                        assert_eq!(
+                            response.status(),
+                            expected,
+                            "{method} {lang}/{action} with enabled={enabled}, promotions={promotions}"
+                        );
+                        if expected == StatusCode::SEE_OTHER {
+                            assert_eq!(
+                                response.headers()[header::LOCATION],
+                                format!("/{lang}/login")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn router<A: Accounts + 'static, V: PublicViews + 'static, L: PromotionLedger + 'static>(
     pool: PgPool,
     accounts: A,

@@ -78,6 +78,8 @@ def response_for(path):
             "result_info": {"total_pages": 1},
         }
     if path == f"/zones/{zone}/rulesets/zone-rule-1":
+        if os.environ.get("MOCK_RULESET_DETAIL_DENIED"):
+            return {"success": False, "errors": [{"code": 1000}]}
         return {
             "success": True,
             "result": {
@@ -86,7 +88,9 @@ def response_for(path):
                         "enabled": True,
                         "action": "managed_challenge",
                         "expression": '(http.host eq "oteryn.molehill.cloud")',
-                    }
+                    },
+                    {"enabled": False, "action": "block"},
+                    {"action": "log"},
                 ]
             },
         }
@@ -124,6 +128,8 @@ def main():
             handle.write(f"{method} {path}\n")
     response = response_for(path)
     status = "200" if response.get("success") else "404"
+    if os.environ.get("MOCK_RULESET_DETAIL_DENIED") and path.endswith("/rulesets/zone-rule-1"):
+        status = "403"
     with open(output, "w", encoding="utf-8") as handle:
         json.dump(response, handle)
     sys.stdout.write(status)

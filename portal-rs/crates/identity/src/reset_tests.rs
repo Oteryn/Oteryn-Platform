@@ -914,3 +914,60 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
     assert_eq!(jobs, 2);
     db.close().await
 }
+
+#[tokio::test]
+async fn forgot_password_replaces_cancelled_never_claimed_link()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = open().await?.ok_or("PostgreSQL required")?;
+    let p = &db.pool;
+    let id = account(p).await?;
+    let email = "reset@example.test";
+    let key = key();
+    request_with_replacement(p, email, &key).await?;
+    let original = token(p).await?;
+
+    // Match the mail-ops cancellation state for a delivery that was never claimed.
+    let cancelled = sqlx::query(
+        "UPDATE outbox SET state='dead',mail_cancelled_at=now()
+         WHERE kind='email.password-reset' AND state='pending' AND attempts=0",
+    )
+    .execute(p)
+    .await?;
+    assert_eq!(cancelled.rows_affected(), 1);
+    request_with_replacement(p, email, &key).await?;
+    assert!(token(p).await? == original, "replaced during the cooldown");
+
+    sqlx::query(
+        "WITH aged AS (
+            UPDATE account_password_resets SET created_at=clock_timestamp()-interval '61 seconds'
+            WHERE account_id=$1 RETURNING created_at
+         )
+         UPDATE outbox SET mail_reset_issued_at=aged.created_at
+         FROM aged WHERE kind='email.password-reset'",
+    )
+    .bind(id)
+    .execute(p)
+    .await?;
+
+    request_with_replacement(p, "invalid-email", &key).await?;
+    assert!(token(p).await? == original, "replaced for malformed input");
+    request_with_replacement(p, email, &key).await?;
+    let fresh = token(p).await?;
+    assert!(
+        fresh != original,
+        "expected a new queued reset after cooldown"
+    );
+    assert_eq!(
+        complete(p, input(email, &original)).await?,
+        Completion::Refused
+    );
+    assert_eq!(
+        complete(p, input(email, &fresh)).await?,
+        Completion::Completed
+    );
+    assert_eq!(
+        complete(p, input(email, &fresh)).await?,
+        Completion::Refused
+    );
+    db.close().await
+}

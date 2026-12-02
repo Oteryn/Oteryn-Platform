@@ -1,10 +1,11 @@
 //! Durable E7 operator alarms for commands missing a result in their current epoch.
 
+use crate::sanctions::enforcement::{Error, lock_restore};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-const PAGE_SIZE: i64 = 1024;
+const BATCH_SIZE: i64 = 100;
 
 #[derive(Debug)]
 pub struct Scan {
@@ -16,25 +17,20 @@ impl Scan {
         Self { pool }
     }
 
-    pub async fn overdue(&self) -> Result<Vec<Uuid>, sqlx::Error> {
+    pub async fn overdue(&self) -> Result<Vec<Uuid>, Error> {
         self.overdue_at(None).await
     }
 
     /// Claim due candidates in publication order. A receipt or alarm retires
     /// the candidate until a restore opens a new result epoch.
-    pub(crate) async fn overdue_at(
-        &self,
-        now: Option<OffsetDateTime>,
-    ) -> Result<Vec<Uuid>, sqlx::Error> {
+    pub(crate) async fn overdue_at(&self, now: Option<OffsetDateTime>) -> Result<Vec<Uuid>, Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         // Match the receipt lock order and hold the epoch steady until commit.
-        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
-            .fetch_one(&mut *tx)
-            .await?;
+        lock_restore(&mut tx, false).await?;
         let locked: Vec<Uuid> = sqlx::query_scalar(
             "WITH due AS MATERIALIZED (
                  SELECT operation_id FROM support_enforcement_result_candidates
@@ -48,7 +44,7 @@ impl Scan {
              ) locked",
         )
         .bind(now)
-        .bind(PAGE_SIZE)
+        .bind(BATCH_SIZE)
         .fetch_all(&mut *tx)
         .await?;
         if locked.is_empty() {

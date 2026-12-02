@@ -116,5 +116,14 @@ class DocumentationIATests(unittest.TestCase):
         self.assertTrue(any("absent override now exists" in item for item in errors))
 
 
+    def test_catalog_cannot_redirect_inventory(self):
+        value = base_catalog()
+        value["inventory_scope"]["prompt_root"] = "AGENTS.md"
+        value["prompts"] = []
+        self.write(value)
+        errors = ia.validate_catalog(self.root, self.catalog)
+        self.assertTrue(any("inventory_scope.prompt_root" in item for item in errors))
+        self.assertTrue(any("prompt inventory mismatch" in item for item in errors))
+
 if __name__ == "__main__":
     unittest.main()

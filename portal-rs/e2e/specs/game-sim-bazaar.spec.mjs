@@ -118,3 +118,26 @@ test('an eligible non-owner can report a visible listing', async ({browser}, inf
     for (const account of actors) await account.context.close();
   }
 });
+
+test('reporting documents unavailable moderation account authority without inventing Game facts',async({browser},info)=>{
+ test.setTimeout(240000);
+ const actors=[],lang=info.project.metadata.locale;
+ try{
+  const seller=await actor(browser,info,{mfa:true});actors.push(seller);
+  const reporter=await actor(browser,info);actors.push(reporter);
+  const lot=await listing(seller,reporter,lang);
+  expect((await reporter.page.goto(`/${lang}/account/bazaar/${lot.id}/report`)).status()).toBe(200);
+  const form=reporter.page.locator('main form');
+  await expect(form).toBeVisible();
+  const fields=await form.evaluate(f=>Object.fromEntries(new FormData(f)));
+  const hold = pool();
+  try {
+    // Revoke the account's moderation eligibility after it opens the form.
+    await hold.query("UPDATE accounts SET email_change_blocked_until=now()+interval '1 hour' WHERE id=$1", [reporter.id]);
+  } finally {
+    await hold.end();
+  }
+  expect((await post(reporter.page,new URL(reporter.page.url()).pathname,{...fields,category:'fraud',detail:'Synthetic report with sufficient evidence'})).status(),'PendingIntegration must refuse report authority').toBe(403);
+  const db=pool();try{expect((await db.query('SELECT id FROM bazaar_reports WHERE listing_id=$1',[lot.id])).rows).toEqual([]);}finally{await db.end();}
+ }finally{for(const a of actors)await a.context.close();}
+});

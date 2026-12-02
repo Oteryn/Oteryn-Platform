@@ -355,14 +355,20 @@ async function atlasSpawns(publication, redraw, install) {
   const atlas = document.getElementById('atlas');
   const lang = document.documentElement.lang;
   if (!atlas || !['pl', 'en'].includes(lang)) return;
-  fetch(`/${lang}/atlas/places`, { credentials: 'same-origin', cache: 'no-store', redirect: 'manual' })
+  fetch(`/${lang}/atlas/places`, {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    redirect: 'manual',
+    headers: { 'x-oteryn-atlas-layer': 'hunting-places' },
+  })
     .then(response => response.ok ? response.text() : null)
     .then(markup => {
       if (!markup) return;
       const page = new DOMParser().parseFromString(markup, 'text/html');
       const places = page.querySelector('main.journal-places');
-      const heading = places?.querySelector('h1');
-      const rows = places?.querySelector('ul.places');
+      if (!places) return;
+      const heading = places.querySelector(':scope > h1');
+      const rows = places.querySelector(':scope > ul.places');
       if (!heading || !rows) return;
       const link = document.createElement('a');
       link.href = `/${lang}/atlas/places`;

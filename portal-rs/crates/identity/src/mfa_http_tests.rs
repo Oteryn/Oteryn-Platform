@@ -65,6 +65,154 @@ async fn grant_write_failure_withholds_login() -> Result<(), Box<dyn std::error:
 }
 
 #[tokio::test]
+async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_identity::{login::RETURN_KEY, verify::token_hash};
+    use std::time::Duration;
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let (_, codes) = enroll_browser_account(&db, &mfa).await?;
+    let verification_pool = db
+        .pool
+        .options()
+        .clone()
+        .max_connections(2)
+        .connect_with((*db.pool.connect_options()).clone())
+        .await?;
+    let verification = oteryn_web::router(
+        oteryn_web::AppState {
+            db: verification_pool.clone(),
+        },
+        "static",
+    );
+    let app = compose(
+        Router::new(),
+        db.pool.clone(),
+        mfa,
+        SessionLayer::new(db.pool.clone()),
+    );
+    let old_token = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    let target = concat!(
+        "/oauth/challenge?client_id=native-test&challenge_id=019ad000-0000-7000-8000-000000000001",
+        "&redirect_uri=http%3A%2F%2F127.0.0.1%3A50123%2Fcallback&state=c2VsZWN0ZWQ",
+    );
+    let session_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO web_sessions(id_hash,csrf_token,data,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES($1,$2,jsonb_build_object($3::text,$4::text,'discard',true),'regression',
+                now()+interval '1 hour',now()+interval '1 day') RETURNING session_id",
+    )
+    .bind(token_hash(&old_token)).bind(&csrf).bind(RETURN_KEY).bind(target)
+    .fetch_one(&db.pool).await?;
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-mfa@example.test','unused','en') RETURNING id",
+    ).fetch_one(&db.pool).await?;
+    let email_token = "c".repeat(64);
+    sqlx::query(
+        "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+                 VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+    )
+    .bind(id)
+    .bind(token_hash(&email_token))
+    .execute(&db.pool)
+    .await?;
+    let old_cookie = format!("{}={old_token}", session::COOKIE_NAME);
+    let peer = ConnectInfo("192.0.2.81:1234".parse::<SocketAddr>()?);
+    let post = |path: &str, cookie: &str, token: &str| {
+        axum::http::Request::post(path)
+            .header(header::COOKIE, cookie)
+            .header("x-csrf-token", token)
+            .extension(peer)
+    };
+
+    // Hold verification after it resolves the old session and passes CSRF.
+    let mut blocker = verification_pool.begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(&mut *blocker)
+        .await?;
+    let verify_request = post(
+        &format!("/en/verify-email?token={email_token}"),
+        &old_cookie,
+        &csrf,
+    )
+    .body(axum::body::Body::empty())?;
+    let verifying = tokio::spawn(verification.oneshot(verify_request));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker_pid)
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+
+    let challenge = app
+        .clone()
+        .oneshot(
+            post("/en/login", &old_cookie, &csrf)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(
+                    "email=browser%40example.test&password=test+password",
+                ))?,
+        )
+        .await?;
+    blocker.rollback().await?;
+    let verified = tokio::time::timeout(Duration::from_secs(5), verifying).await???;
+    assert_eq!(challenge.status(), StatusCode::FOUND);
+    assert_eq!(challenge.headers()[header::LOCATION], "/en/mfa/challenge");
+    assert_eq!(verified.status(), StatusCode::OK);
+    assert!(
+        !verified.headers().contains_key(header::SET_COOKIE),
+        "verification resolved against the old token must not issue a guest cookie"
+    );
+    let challenge_cookie = challenge.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("challenge cookie")?;
+    assert_ne!(challenge_cookie, old_cookie);
+    let (current_id, rotated_csrf, discarded): (uuid::Uuid, String, bool) = sqlx::query_as(
+        "SELECT session_id,csrf_token,data ? 'discard' FROM web_sessions WHERE account_id IS NULL",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(current_id, session_id);
+    assert_ne!(rotated_csrf, csrf);
+    assert!(!discarded);
+
+    let answer = |cookie: &str, token: &str| {
+        post("/en/mfa/challenge", cookie, token)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(format!("code={}", codes[0])))
+    };
+    let refused = app.clone().oneshot(answer(&old_cookie, &csrf)?).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!refused.headers().contains_key(header::SET_COOKIE));
+    let accepted = app
+        .oneshot(answer(challenge_cookie, &rotated_csrf)?)
+        .await?;
+    assert_eq!(accepted.status(), StatusCode::FOUND);
+    assert_eq!(accepted.headers()[header::LOCATION], target);
+    assert!(accepted.headers().contains_key(header::SET_COOKIE));
+    verification_pool.close().await;
+    db.close().await
+}
+
+#[tokio::test]
 async fn r3_native_mfa_return_survives_concurrent_checkout()
 -> Result<(), Box<dyn std::error::Error>> {
     const CHILD: &str = "OTERYN_R3_MFA_CHECKOUT_CHILD";
@@ -488,6 +636,24 @@ async fn browser_flow(
         .await?;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     Ok(())
+}
+
+async fn enroll_browser_account(
+    db: &database::Database,
+    mfa: &Mfa,
+) -> Result<(uuid::Uuid, Vec<String>), Box<dyn std::error::Error>> {
+    let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('browser@example.test',$1,'active','en',now()) RETURNING id").bind(oteryn_identity::password::hash("test password")?).fetch_one(&db.pool).await?;
+    let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate(now);
+    let codes = mfa
+        .confirm(id, "test password", &code)
+        .await?
+        .ok_or("confirm")?;
+    Ok((id, codes))
 }
 
 #[tokio::test]

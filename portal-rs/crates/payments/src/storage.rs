@@ -167,6 +167,19 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             if cancelled == Some(true) {
                 return Err(Error::IllegalTransition);
             }
+            // A webhook or delivery worker can see the intent as soon as this
+            // transaction commits. Publish the browser checkout link with it.
+            sqlx::query(
+                "UPDATE store_web_topups SET payment_intent_id=$1,updated_at=now()
+                 WHERE intended_payment_intent_id=$1 AND payment_intent_id IS NULL
+                   AND account_id=$2 AND minor_units=$3 AND currency=$4",
+            )
+            .bind(id)
+            .bind(account_id)
+            .bind(amount.minor_units)
+            .bind(&amount.currency)
+            .execute(&mut *tx)
+            .await?;
             IntentState::Created.transition(IntentState::Pending)?;
             sqlx::query(
                 "UPDATE payment_intents SET state = 'pending', updated_at = now() WHERE id = $1",
@@ -983,16 +996,27 @@ mod tests {
             paused.checkout_status(intent.id, Uuid::now_v7()).await,
             Err(Error::NotFound)
         ));
+        let intent_id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,
-                 minor_units,currency,payment_intent_id) VALUES($1,$2,'test-package',25,$3,$4,$1)",
+                 minor_units,currency,intended_payment_intent_id) VALUES($1,$2,'test-package',25,$3,$4,$1)",
         )
-        .bind(intent.id)
+        .bind(intent_id)
         .bind(payer)
         .bind(amount.minor_units)
         .bind(&amount.currency)
         .execute(&pool)
         .await?;
+        let intent = payments
+            .ensure_intent(intent_id, payer, amount.clone())
+            .await?;
+        let linked: Option<Uuid> = sqlx::query_scalar(
+            "SELECT payment_intent_id FROM store_web_topups WHERE operation_id=$1",
+        )
+        .bind(intent_id)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(linked, Some(intent_id));
         let mut event = PaymentEvent {
             event_id: "test-credit".to_owned(),
             intent_id: intent.id,

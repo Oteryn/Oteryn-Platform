@@ -386,8 +386,8 @@ pub trait GameSanctionIssuer: Send + Sync {
 }
 
 pub trait Backend: Clone + Send + Sync + 'static {
-    fn legacy_character_creation_available(&self) -> bool {
-        true
+    fn supports_character_sanction_creation(&self) -> bool {
+        false
     }
 
     fn game_sanction_issuer(&self) -> Option<&dyn GameSanctionIssuer> {

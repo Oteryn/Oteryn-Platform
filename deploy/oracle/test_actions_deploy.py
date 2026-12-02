@@ -835,6 +835,30 @@ class LivePortalDeployment(unittest.TestCase):
         self.assertFalse({'static', 'migrations', 'bin', 'crates', 'templates'} & set(ignored))
 
 
+class GameWorldBundleBuild(unittest.TestCase):
+    def test_archive_index_includes_new_compiler_inputs(self):
+        dockerfile = Path(__file__).with_name('game.Dockerfile').read_text()
+        stage = dockerfile.split(' AS world-bundle-build\n', 1)[1].split('\nFROM ', 1)[0]
+        recipe = stage.replace('\\\n', '').split('RUN ', 1)[1].split('&& cargo build', 1)[0]
+        recipe = recipe.strip().removesuffix('&&')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            # The old allowlist can be staged successfully, but omits compiler inputs.
+            paths = ('content/world/index.json', 'content/houses/index.json',
+                     'content/creatures/definitions/index.json', 'content/items/definitions/index.json',
+                     'content/npcs/definitions/index.json', 'content/dialogues/definitions/index.json',
+                     'content/services/index.json', 'tools/world-bundle-compiler/Cargo.toml',
+                     'crates/world-bundle/Cargo.toml', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml')
+            layer = 'content/encounters/world-changes/layers.json'
+            for name in (*paths, layer, '.gitignore'):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(layer + '\n' if name == '.gitignore' else '{}\n')
+            subprocess.run(['sh', '-ec', recipe], cwd=root, check=True, capture_output=True)
+            tracked = subprocess.check_output(['git', 'ls-files'], cwd=root, text=True).splitlines()
+            self.assertIn(layer, tracked)
+
+
 class GameImageArtifact(unittest.TestCase):
     SHA = 'b' * 40
     TAG = 'oteryn-game:' + 'b' * 40 + '-arm64'

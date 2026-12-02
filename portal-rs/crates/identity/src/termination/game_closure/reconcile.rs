@@ -32,12 +32,52 @@ struct Work {
 }
 
 #[derive(sqlx::FromRow)]
-struct RetainedReceipt {
+pub(super) struct RetainedReceipt {
     intent: Vec<u8>,
     intent_sha256: Vec<u8>,
     receipt: Vec<u8>,
     signature: Vec<u8>,
-    receipt_sha256: Vec<u8>,
+    pub(super) receipt_sha256: Vec<u8>,
+}
+
+impl RetainedReceipt {
+    pub(super) async fn load(
+        tx: &mut Transaction<'_, Postgres>,
+        operation: Uuid,
+        termination: Uuid,
+    ) -> Result<Self> {
+        sqlx::query_as(
+            "SELECT c.intent,c.intent_sha256,r.receipt,r.signature,r.receipt_sha256
+             FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id)
+             WHERE c.operation_id=$1 AND c.termination_id=$2",
+        )
+        .bind(operation)
+        .bind(termination)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::UnknownState)
+    }
+
+    pub(super) fn verify(&self, authority: &str, current: u64) -> Result<(Intent, Receipt, bool)> {
+        if digest(&self.intent) != self.intent_sha256
+            || digest(&self.receipt) != self.receipt_sha256
+            || publication_digest(&self.receipt) != self.signature
+        {
+            return Err(Error::UnknownState);
+        }
+        let intent = Intent::parse(&self.intent)?;
+        let receipt = Receipt::parse(&self.receipt)?;
+        let historical = if intent.command == "CloseAccount" {
+            bind_retained_close_receipt(&receipt, &intent, current)?
+        } else {
+            receipt.bind(&intent, current)?;
+            false
+        };
+        if receipt.source_authority != authority || receipt.outcome != "COMMITTED" {
+            return Err(Error::UnknownState);
+        }
+        Ok((intent, receipt, historical))
+    }
 }
 
 impl GameBoundary {
@@ -175,37 +215,18 @@ impl GameBoundary {
         }
 
         let current = self.recovery(tx).await?;
-        let retained: RetainedReceipt = sqlx::query_as(
-            "SELECT c.intent,c.intent_sha256,r.receipt,r.signature,r.receipt_sha256
-             FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id)
-             WHERE c.operation_id=$1 AND c.termination_id=$2",
-        )
-        .bind(operation)
-        .bind(termination)
-        .fetch_optional(&mut **tx)
-        .await?
-        .ok_or(Error::UnknownState)?;
-        let intent = Intent::parse(&retained.intent)?;
-        let receipt = Receipt::parse(&retained.receipt)?;
-        let historical = if work.resolution.is_none() && receipt.outcome == "COMMITTED" {
-            bind_retained_close_receipt(&receipt, &intent, current)?
-        } else {
-            receipt.bind(&intent, current)?;
-            false
-        };
+        let retained = RetainedReceipt::load(tx, operation, termination).await?;
+        let (intent, receipt, historical) = retained.verify(&self.authority, current)?;
         let result = receipt.result_data.as_ref().ok_or(Error::UnknownState)?;
-        if digest(&retained.intent) != retained.intent_sha256
-            || digest(&retained.receipt) != retained.receipt_sha256
-            || publication_digest(&retained.receipt) != retained.signature
-            || intent.operation_id != operation.to_string()
+        if intent.operation_id != operation.to_string()
             || intent.termination_id != termination.to_string()
             || intent.account_id != work.account_id.to_string()
             || intent.lifecycle_generation != generation.to_string()
             || intent.scheduled_for != work.scheduled_for.unix_timestamp().to_string()
             || intent.decision != work.resolution
+            || (historical && work.resolution.is_some())
             || (work.resolution.is_some()
                 && intent.close_operation_id != work.close_operation_id.map(|id| id.to_string()))
-            || receipt.source_authority != self.authority
         {
             return Err(Error::UnknownState);
         }
@@ -307,6 +328,9 @@ pub(super) fn require_matching_projection(
     if projection.account_id != result.account_id
         || projection.source_authority != wm.source_authority
         || projection.projection_epoch != wm.projection_epoch
+        || (historical
+            && wire::number(&projection.projection_epoch, true)?
+                <= wire::number(&result.projection_epoch, true)?)
         || observed > wire::number(&wm.complete_through, false)?
         || observed < wire::number(&receipt.decided_at, false)?
         || record.termination_id != result.termination_id

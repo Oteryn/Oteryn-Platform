@@ -62,6 +62,12 @@ fn routes<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
                 post(payment_reconciliation::resolve::<A, E>),
             );
     }
+    if topup_recovery::enabled(service.flags) {
+        router = router.route(
+            "/admin/commerce/reconciliation/{id}/retry-top-up",
+            post(topup_recovery::requeue::<A, E>),
+        );
+    }
     router
         .route("/admin/commerce", get(page::<A, E>))
         .route("/admin/commerce/{action}", post(submit::<A, E>))
@@ -563,7 +569,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
         let (original, target, saved): (Uuid, Uuid, Value) = sqlx::query_as(
-            "SELECT actor_id,target_id,command FROM commerce_operations WHERE id=$1",
+            "SELECT actor_id,target_id,command FROM commerce_operations WHERE id=$1 AND actor_id IS NOT NULL",
         )
         .bind(id)
         .fetch_optional(&mut *tx)

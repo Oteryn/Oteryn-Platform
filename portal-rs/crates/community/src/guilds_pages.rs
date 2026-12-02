@@ -419,13 +419,17 @@ async fn page(
     State(state): State<Guilds>,
     OriginalUri(uri): OriginalUri,
     RawQuery(raw): RawQuery,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     if !state.config.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let en = uri.path().starts_with("/en/");
-    let lang = if en { "en" } else { "pl" };
-    let labels = labels(en);
+    let (prefix, lang) = match uri.path().split('/').nth(1) {
+        Some("en") => ("/en/guilds", "en"),
+        Some("pl") => ("/pl/guilds", "pl"),
+        _ => ("/guilds", oteryn_web::Language::negotiate(&headers).code()),
+    };
+    let labels = labels(lang == "en");
     let Ok(query) = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or("")) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -443,13 +447,6 @@ async fn page(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let search = search.trim().to_owned();
-    let prefix = if en {
-        "/en/guilds"
-    } else if uri.path().starts_with("/pl/") {
-        "/pl/guilds"
-    } else {
-        "/guilds"
-    };
     let detail = uri.path() != prefix;
     let name = if detail {
         let Some(raw) = uri.path().strip_prefix(&format!("{prefix}/")) else {
@@ -527,7 +524,7 @@ async fn page(
     } else {
         String::new()
     };
-    let other = if en { "pl" } else { "en" };
+    let other = if lang == "en" { "pl" } else { "en" };
     let suffix = name
         .as_deref()
         .map_or_else(String::new, |name| format!("/{}", encoded(name)));

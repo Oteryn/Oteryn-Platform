@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 #[path = "enforcement_restore.rs"]
 mod restore;
+pub(crate) use restore::lock_restore;
 pub use restore::{outstanding_count_in_tx, outstanding_in, reopen_in, reopen_in_tx};
 
 pub const STREAM_PATH: &str = "/internal/v1/support/enforcement-commands/stream/read";

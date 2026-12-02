@@ -139,6 +139,8 @@ def validate_repository(
     actual_names = [path.name for path in adr_files]
     files_by_prefix: dict[str, list[str]] = defaultdict(list)
 
+    successors: dict[str, str] = {}
+
     for path in adr_files:
         filename_match = ADR_FILENAME_PATTERN.fullmatch(path.name)
         if filename_match is None:
@@ -199,6 +201,20 @@ def validate_repository(
                 )
             elif target == path.name:
                 errors.append(f"{path.name}: cannot supersede itself")
+            elif status == "Superseded" and supersession_count == 1:
+                successors[path.name] = target
+
+    checked: set[str] = set()
+    for name in successors:
+        chain: set[str] = set()
+        current = name
+        while current in successors and current not in checked:
+            if current in chain:
+                errors.append(f"{current}: local supersession cycle")
+                break
+            chain.add(current)
+            current = successors[current]
+        checked.update(chain)
 
     inventory, inventory_errors = _inventory_entries(readme)
     errors.extend(inventory_errors)

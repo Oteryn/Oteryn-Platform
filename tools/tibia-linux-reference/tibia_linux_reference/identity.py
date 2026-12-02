@@ -39,7 +39,7 @@ class ApprovedIdentity:
             "elf_build_id",
             "package_source",
         }
-        if set(document) != required:
+        if not isinstance(document, dict) or set(document) != required:
             raise HarnessError("identity configuration must contain exactly the approved identity fields")
         values = {key: str(document[key]).strip() for key in required}
         if not SHA256_RE.fullmatch(values["package_sha256"]):

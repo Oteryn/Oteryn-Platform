@@ -177,6 +177,15 @@ def parse_junit(path: Path) -> JUnitSummary:
             f"{len(testcases)} testcase elements"
         )
 
+    for attribute, tag in (("failures", "failure"), ("errors", "error"), ("skipped", "skipped")):
+        observed = sum(testcase.find(tag) is not None for testcase in testcases)
+        declared = getattr(total, attribute)
+        if declared != observed:
+            raise ValidationError(
+                f"JUnit file {path} declared {declared} {attribute} but contains "
+                f"{observed} testcase elements with {tag}"
+            )
+
     projects = set()
     for testcase in testcases:
         match = PROJECT_PREFIX.match(testcase.attrib.get("name", ""))
@@ -259,8 +268,8 @@ def _classify_visual_browser_errors(
 
         expected_status = EXPECTED_VISUAL_NAVIGATION_ERRORS.get(surface)
         record = records.get(surface)
-        one_status_error = len(console_errors) == 1 and BROWSER_STATUS_ERROR.fullmatch(
-            console_errors[0]
+        one_status_error = (
+            BROWSER_STATUS_ERROR.fullmatch(console_errors[0]) if len(console_errors) == 1 else None
         )
         observed_status = (
             int(one_status_error.group(1)) if one_status_error is not None else None

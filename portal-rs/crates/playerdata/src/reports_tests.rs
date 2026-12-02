@@ -972,6 +972,61 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     assert_ne!(status, StatusCode::OK);
     assert!(!foreign.contains("item:ruby"));
 
+    let csrf = format!("_csrf={}", "c".repeat(64));
+    let optin = format!("{csrf}&enabled=true");
+    let invalid = format!("{csrf}&enabled=false");
+    let (service, _) = db.service();
+    for (lang, optout_label) in [
+        ("pl", "Wyłącz e-maile z raportem tygodniowym"),
+        ("en", "Stop weekly report emails"),
+    ] {
+        let page = format!("/{lang}/account/journal/reports?week={week}");
+        let email = format!("/{lang}/account/journal/reports/email");
+        assert_eq!(
+            journal_request(&app, &email, "a", Some(&optin)).await?.0,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{lang}: opt-in while weekly delivery is off"
+        );
+        assert!(!service.email_enabled(id(1)).await?);
+        let (status, html) = journal_request(&app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains("action=\"reports/email\""));
+
+        let (status, html) = journal_request(&smtp, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("name=\"enabled\" value=\"true\">"));
+        assert!(html.contains(&render::message(Locale::parse(lang)?, "optin")?));
+        assert_eq!(
+            journal_request(&smtp, &email, "a", Some(&optin)).await?.0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(service.email_enabled(id(1)).await?);
+
+        let (status, html) = journal_request(&app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("action=\"reports/email\""));
+        assert!(html.contains(optout_label));
+        assert!(!html.contains("name=\"enabled\""));
+        for (body, status) in [
+            ("_csrf=wrong", StatusCode::FORBIDDEN),
+            (invalid.as_str(), StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            assert_eq!(
+                journal_request(&app, &email, "a", Some(body)).await?.0,
+                status
+            );
+            assert!(service.email_enabled(id(1)).await?);
+        }
+        assert_eq!(
+            journal_request(&app, &email, "a", Some(&csrf)).await?.0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(!service.email_enabled(id(1)).await?);
+        let (status, html) = journal_request(&app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains("action=\"reports/email\""));
+    }
+
     let form = format!("_csrf={}&body=journal-note", "c".repeat(64));
     for note in [&session_note, &character_note] {
         assert_eq!(

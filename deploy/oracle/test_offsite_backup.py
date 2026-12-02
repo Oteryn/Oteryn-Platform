@@ -33,10 +33,16 @@ assert sys.argv[1] == '--config'
 cfg = Path(sys.argv[2])
 assert cfg.stat().st_mode & 0o777 == 0o600
 config = cfg.read_text()
-assert 'provider = Cloudflare' in config
-assert 'access_key_id = synthetic-access-key' in config
-assert 'secret_access_key = synthetic-secret-key' in config
-assert 'endpoint = https://synthetic-r2.invalid' in config
+if cfg.name == 'platform-rclone.conf':
+    assert config == '[drill]\ntype = local\n'
+    assert sys.argv[-1].startswith('drill:external-copy/oteryn-pg-v1')
+    root = home / 'external-copy'
+    root.mkdir(exist_ok=True)
+else:
+    assert 'provider = Cloudflare' in config
+    assert 'access_key_id = synthetic-access-key' in config
+    assert 'secret_access_key = synthetic-secret-key' in config
+    assert 'endpoint = https://synthetic-r2.invalid' in config
 with (home / 'argv').open('a') as log:
     print(json.dumps(sys.argv), file=log)
 args = sys.argv[3:]
@@ -63,8 +69,14 @@ AGE = r'''
 from pathlib import Path
 import sys
 
-assert sys.argv[1] == '-R' and Path(sys.argv[2]).name == 'age-recipient'
-sys.stdout.buffer.write(b'fake-age\n' + Path(sys.argv[3]).read_bytes())
+if sys.argv[1] == '--decrypt':
+    assert sys.argv[2] == '-i' and Path(sys.argv[3]).name == 'drill.agekey'
+    data = Path(sys.argv[4]).read_bytes()
+    assert data.startswith(b'fake-age\n')
+    sys.stdout.buffer.write(data.removeprefix(b'fake-age\n'))
+else:
+    assert sys.argv[1] == '-R' and Path(sys.argv[2]).name == 'age-recipient'
+    sys.stdout.buffer.write(b'fake-age\n' + Path(sys.argv[3]).read_bytes())
 '''
 
 
@@ -85,6 +97,24 @@ def fake_tools(root):
         file.write_text('#!/usr/bin/env python3\n' + script)
         file.chmod(0o700)
     return config, bindir
+
+
+def platform_config(root, legacy_config):
+    config = root / 'platform-config'
+    config.mkdir(mode=0o700)
+    transport = root / 'platform-rclone.conf'
+    identity = root / 'drill.agekey'
+    for file, value in {
+        transport: '[drill]\ntype = local',
+        identity: 'synthetic-drill-identity',
+        config / 'destination': 'drill:external-copy',
+        config / 'rclone-config-file': str(transport),
+        config / 'recipient-file': str(legacy_config / 'age-recipient'),
+        config / 'identity-file': str(identity),
+    }.items():
+        file.write_text(value + '\n')
+        file.chmod(0o600)
+    return config
 
 
 def sums(directory, destination, names):
@@ -268,6 +298,31 @@ class OffsiteBackup(unittest.TestCase):
     def test_rclone_failure_does_not_expose_credentials(self):
         (self.bin / 'fail').touch()
         self.assertEqual(self.run_sync(1)['error'], 'R2 inventory failed')
+
+    def test_platform_sync_uses_configured_destination_and_14_day_retention(self):
+        config = platform_config(self.root, backup.CONFIG)
+        state = self.root / 'platform-state'
+        platform = self.roots['platform']
+        old = (dt.datetime.now(backup.UTC) - dt.timedelta(days=15)).strftime(backup.FORMAT)
+        fixture_group(platform, 'platform', 'base', old)
+        fixture_group(platform, 'platform', 'dump', old)
+        with patch.object(backup, 'PLATFORM_CONFIG', config), \
+             patch.object(backup, 'platform_spool', return_value=platform):
+            with patch.object(backup, 'PLATFORM_RETENTION_DAYS', 16):
+                self.assertEqual(backup.run_job('offsite-backup', backup.sync_platform, state=state), 0)
+            self.assertTrue((self.bin / 'external-copy' / 'platform' / 'dump' / old).exists())
+            self.assertEqual(backup.run_job('offsite-backup', backup.sync_platform, state=state), 0)
+            status = json.loads((state / 'offsite-backup.json').read_text())
+        self.assertEqual(status['rpo_seconds'], 300)
+        self.assertEqual(status['uploaded'], {'platform': 0})
+        self.assertEqual(status['deleted'], 1)
+        dest = self.bin / 'external-copy'
+        self.assertEqual({path.parent.name for path in (dest / 'platform' / 'base').glob('*/*/*.age')},
+                         {old, self.stamp})
+        self.assertEqual(list((dest / 'platform' / 'dump' / old).rglob('*.age')), [])
+        self.assertFalse((dest / 'game').exists())
+        self.assertTrue(all(path.read_bytes().startswith(b'fake-age\n')
+                            for path in dest.rglob('*.age')))
 
     def test_retention_deletes_only_receipted_expired_objects_and_leaves_foreign_file(self):
         self.run_sync(0)

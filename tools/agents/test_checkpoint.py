@@ -134,5 +134,16 @@ class CheckpointValidatorTests(unittest.TestCase):
         self.assertTrue(any("checkpoint_version must be 1" in error for error in errors))
 
 
+    def test_inline_comments_preserve_hashes_inside_quotes(self):
+        block = VALID_BLOCK.replace("status: implementing", "status: implementing # review")
+        block = block.replace("conflicts: []", "conflicts: [] # none")
+        block = block.replace("marker: none", "marker: 'build #42' # stable")
+        self.assertEqual([], self.validate_text(task_text(block)))
+        self.assertEqual("build #42", checkpoint.parse_checkpoint_block(block)["first_failure"]["marker"])
+
+    def test_blank_status_is_rejected(self):
+        block = VALID_BLOCK.replace("status: implementing", "status: ")
+        self.assertTrue(any("unsupported checkpoint status" in error for error in self.validate_text(task_text(block))))
+
 if __name__ == "__main__":
     unittest.main()

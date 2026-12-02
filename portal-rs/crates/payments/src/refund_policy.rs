@@ -143,11 +143,7 @@ impl Dispatch {
         }
         let sandbox = CoinSettings::from_lookup(&lookup);
         if sandbox.enabled {
-            return Some(Self {
-                pool,
-                environment: sandbox.environment,
-                stripe: None,
-            });
+            return Some(Self::for_checkout(pool, sandbox.environment, None));
         }
         Self::configured_stripe(pool, lookup)
     }
@@ -1227,7 +1223,7 @@ impl Dispatch {
         // budget or use a new provider key after an exhausted delivery.
         let job: Option<(Uuid, String, String)> = sqlx::query_as(
             "WITH due AS (
-                 SELECT j.id FROM outbox j
+                 SELECT j.id,o.id AS order_id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
                  WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()

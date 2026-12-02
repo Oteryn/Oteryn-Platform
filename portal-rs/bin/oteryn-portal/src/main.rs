@@ -434,7 +434,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
             let app = app.merge(credentials_http::configured_router(
                 db.clone(),
-                oteryn_identity::navigation::closure_enabled(),
+                closure.terminations.accepts_requests()
+                    && oteryn_identity::navigation::closure_enabled(),
             ));
             let app = app.merge(account_export_router(
                 db.clone(),

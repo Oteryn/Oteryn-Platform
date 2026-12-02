@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Publish verified PostgreSQL spool artifacts as immutable age archives."""
+import argparse
 import contextlib
 import datetime as dt
 import fcntl
@@ -21,6 +22,11 @@ from urllib.parse import urlsplit
 
 CONFIG = Path('/etc/oteryn/offsite')
 STATE = Path('/opt/oteryn-oracle/state/offsite')
+PLATFORM_CONFIG = Path('/etc/oteryn/platform-offsite')
+PLATFORM_STATE = STATE.with_name('platform-offsite')
+PLATFORM_RETENTION_DAYS = 14
+PLATFORM_RPO_SECONDS = 300
+PLATFORM_RTO_SECONDS = 14400
 IMAGE = ('postgres:18.6@sha256:'
          'e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42')
 STAMP = r'[0-9]{8}T[0-9]{6}Z'
@@ -28,6 +34,10 @@ WAL = r'(?:[0-9A-F]{24}(?:\.partial|\.[0-9A-F]{8}\.backup)?|[0-9A-F]{8}\.history
 SHA = r'[0-9a-f]{64}'
 CLUSTERS = ('platform', 'game')
 PHYSICAL = ('base.tar.gz', 'pg_wal.tar.gz', 'backup_manifest')
+PLATFORM_FILES = {
+    'base': (*PHYSICAL, 'SHA256SUMS', 'backup.info'),
+    'dump': ('oteryn_platform.dump', 'oteryn_platform.toc', 'SHA256SUMS', 'dump.info'),
+}
 UTC = dt.timezone.utc
 FORMAT = '%Y%m%dT%H%M%SZ'
 PREFIX = 'oteryn-pg-v1'
@@ -89,17 +99,24 @@ def command(args, label, timeout=1800, *, stdout=subprocess.DEVNULL, **options):
     return result.stdout
 
 
-def config_value(name):
-    path = CONFIG / name
+def private_file(path, label):
     try:
-        directory = CONFIG.lstat()
-        if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid()
-                or directory.st_mode & 0o077):
-            raise BackupError('unsafe off-site configuration directory permissions')
         mode = path.lstat()
-        if not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.geteuid() or mode.st_mode & 0o077:
-            raise BackupError(f'unsafe config file permissions for {name}')
-        value = path.read_text().strip()
+    except OSError:
+        raise BackupError(f'cannot read {label}') from None
+    if (not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.geteuid() or mode.st_mode & 0o077):
+        raise BackupError(f'unsafe permissions for {label}')
+    return path
+
+
+def config_value(name, directory=None):
+    directory = CONFIG if directory is None else directory
+    try:
+        mode = directory.lstat()
+        if (not stat.S_ISDIR(mode.st_mode) or mode.st_uid != os.geteuid()
+                or mode.st_mode & 0o077):
+            raise BackupError('unsafe off-site configuration directory permissions')
+        value = private_file(directory / name, name).read_text().strip()
     except (OSError, UnicodeError):
         raise BackupError(f'cannot read config file {name}') from None
     if not value or any(ord(c) < 32 or ord(c) == 127 for c in value):
@@ -107,7 +124,55 @@ def config_value(name):
     return value
 
 
-class Remote:
+class RemoteObjects:
+    def inventory(self):
+        raw = self.run(f'{self.label} inventory', 'lsjson', '--recursive', '--files-only',
+                       '--no-mimetype', '--no-modtime', self.root, stdout=subprocess.PIPE)
+        objects = {}
+        for entry in json.loads(raw):
+            path = entry['Path']
+            match = re.fullmatch(
+                rf'(platform|game)/(base|dump|wal)/([^/]+)/({STAMP})/({SHA})-({SHA})\.tar\.age', path)
+            if not match:
+                continue
+            cluster, kind, name, stamp, plain, cipher = match.groups()
+            if not re.fullmatch(WAL if kind == 'wal' else STAMP, name):
+                continue
+            parse_stamp(stamp)
+            if kind == 'dump' and stamp != name:
+                continue
+            identity = '/'.join((cluster, kind, name))
+            if identity in objects:
+                raise BackupError(f'duplicate {self.label} backup identity {identity}')
+            objects[identity] = RemoteObject(identity, stamp, plain, cipher)
+        return objects
+
+    def upload(self, item, path):
+        self.run(f'{self.label} upload {item.identity}', 'copyto', '--immutable', str(path),
+                 f'{self.root}/{item.key}')
+
+    def download(self, item, path):
+        with path.open('wb') as out:
+            self.run(f'{self.label} download {item.identity}', 'cat',
+                     f'{self.root}/{item.key}', stdout=out)
+        if sha256(path) != item.cipher:
+            raise BackupError(f'{self.label} ciphertext checksum mismatch for {item.identity}')
+
+    def verify(self, item, scratch):
+        path = scratch / 'download.age'
+        try:
+            self.download(item, path)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def delete(self, item):
+        self.run(f'{self.label} retention delete {item.identity}', 'deletefile',
+                 f'{self.root}/{item.key}')
+
+
+class Remote(RemoteObjects):
+    label = 'R2'
+
     def __init__(self):
         if not shutil.which('rclone'):
             raise BackupError('rclone is required for R2 access')
@@ -144,44 +209,30 @@ class Remote:
             return command(['rclone', '--config', f'/proc/self/fd/{fd}', *args],
                            label, stdout=stdout, env=self.env, pass_fds=(fd,))
 
-    def inventory(self):
-        raw = self.run('R2 inventory', 'lsjson', '--recursive', '--files-only',
-                       '--no-mimetype', '--no-modtime', self.root, stdout=subprocess.PIPE)
-        objects = {}
-        for entry in json.loads(raw):
-            path = entry['Path']
-            match = re.fullmatch(
-                rf'(platform|game)/(base|dump|wal)/([^/]+)/({STAMP})/({SHA})-({SHA})\.tar\.age', path)
-            if not match:
-                continue
-            cluster, kind, name, stamp, plain, cipher = match.groups()
-            if not re.fullmatch(WAL if kind == 'wal' else STAMP, name):
-                continue
-            parse_stamp(stamp)
-            if kind == 'dump' and stamp != name:
-                continue
-            identity = '/'.join((cluster, kind, name))
-            if identity in objects:
-                raise BackupError(f'duplicate R2 backup identity {identity}')
-            objects[identity] = RemoteObject(identity, stamp, plain, cipher)
-        return objects
+def platform_config_path(name):
+    path = Path(config_value(name, PLATFORM_CONFIG))
+    if not path.is_absolute():
+        raise BackupError(f'{name} must name an absolute path')
+    return private_file(path, name)
 
-    def upload(self, item, path):
-        self.run(f'R2 upload {item.identity}', 'copyto', '--immutable', str(path),
-                 f'{self.root}/{item.key}')
 
-    def verify(self, item, scratch):
-        path = scratch / 'download.age'
-        try:
-            with path.open('wb') as out:
-                self.run(f'R2 download {item.identity}', 'cat', f'{self.root}/{item.key}', stdout=out)
-            if sha256(path) != item.cipher:
-                raise BackupError(f'R2 ciphertext checksum mismatch for {item.identity}')
-        finally:
-            path.unlink(missing_ok=True)
+class PlatformRemote(RemoteObjects):
+    label = 'off-NAS'
 
-    def delete(self, item):
-        self.run(f'R2 retention delete {item.identity}', 'deletefile', f'{self.root}/{item.key}')
+    def __init__(self):
+        destination = config_value('destination', PLATFORM_CONFIG)
+        alias, separator, path = destination.partition(':')
+        if (not separator or not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]*', alias)
+                or ':' in path or not path.strip('/')
+                or any(part in ('.', '..') for part in path.split('/'))):
+            raise BackupError('destination must name a configured rclone remote and dedicated path')
+        self.root = destination.rstrip('/') + '/' + PREFIX
+        self.config = platform_config_path('rclone-config-file')
+        self.env = {'PATH': os.environ.get('PATH', os.defpath), 'LANG': 'C'}
+
+    def run(self, label, *args, stdout=subprocess.DEVNULL):
+        return command(['rclone', '--config', str(self.config), *args],
+                       label, stdout=stdout, env=self.env)
 
 
 def spool(volume):
@@ -193,15 +244,19 @@ def spool(volume):
     return path
 
 
+def platform_spool(directory):
+    volume = 'oteryn-oracle_postgres_backup'
+    if (directory / 'platform-volume').exists():
+        volume = config_value('platform-volume', directory)
+        if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', volume):
+            raise BackupError('invalid Platform spool volume name')
+    return spool(volume)
+
+
 def cluster_spool(cluster):
     if cluster == 'game':
         return spool('oteryn-oracle-game_game_backup')
-    platform = 'oteryn-oracle_postgres_backup'
-    if (CONFIG / 'platform-volume').exists():
-        platform = config_value('platform-volume')
-        if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', platform):
-            raise BackupError('invalid Platform spool volume name')
-    return spool(platform)
+    return platform_spool(CONFIG)
 
 
 def spools():
@@ -234,8 +289,7 @@ def backup_groups(cluster, root, kind):
             marker = 'backup.info' if kind == 'base' else 'dump.info'
             if not (directory / marker).is_file():
                 continue
-            payload = PHYSICAL if kind == 'base' else ('oteryn_platform.dump', 'oteryn_platform.toc')
-            files = (*payload, 'SHA256SUMS', marker)
+            files = PLATFORM_FILES[kind]
         elif kind == 'base':
             directory /= 'physical'
             if not directory.is_dir() or directory.is_symlink():
@@ -326,7 +380,7 @@ def game_validate(group):
             f'Game backup validation for {group.identity}')
 
 
-def publish(group, plain, receipt, remote, scratch):
+def publish(group, plain, receipt, remote, scratch, recipient_path):
     with staged(group, scratch, plain) as copy:
         if group.cluster == 'game' and group.kind != 'wal':
             game_validate(copy)
@@ -336,7 +390,7 @@ def publish(group, plain, receipt, remote, scratch):
             for name in copy.names:
                 tar.add(copy.directory / name, arcname=name, recursive=False)
         with encrypted.open('wb') as out:
-            command(['age', '-R', str(CONFIG / 'age-recipient'), str(archive)],
+            command(['age', '-R', str(recipient_path), str(archive)],
                     f'age encryption for {group.identity}', stdout=out)
         item = RemoteObject(group.identity, group.stamp, plain, sha256(encrypted))
         # Record the binding before PUT so a crash after PUT still has a trusted receipt.
@@ -355,21 +409,26 @@ class Receipts:
         row = self.db.execute('SELECT * FROM receipts WHERE identity = ?', (identity,)).fetchone()
         return RemoteObject(*row) if row else None
 
+    def snapshot(self):
+        return [RemoteObject(*row) for row in
+                self.db.execute('SELECT identity, stamp, plain, cipher FROM receipts')]
+
     def record(self, item):
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO receipts VALUES (?, ?, ?, ?)', item)
 
-    def verify(self, identity, plain, inventory):
+    def verify(self, identity, plain, inventory, *, destination=None):
         item = inventory.get(identity)
         if item is None:
-            raise BackupError(f'backup is missing from R2: {identity}')
+            raise BackupError(f'backup is missing at destination: {identity}')
         if item.plain != plain or item != self.get(identity):
-            raise BackupError(f'R2 receipt or plaintext checksum mismatch for {identity}')
+            prefix = f'{destination} ' if destination else ''
+            raise BackupError(f'{prefix}receipt or plaintext checksum mismatch for {identity}')
         return item
 
 
-def retention(inventory, now):
-    cutoff = now - dt.timedelta(days=35)
+def retention(inventory, now, *, days=35, keep_monthly=True):
+    cutoff = now - dt.timedelta(days=days)
     # Compare calendar months, including year boundaries. Recent days are always kept.
     month_floor = now.year * 12 + now.month - 11
     for cluster in CLUSTERS:
@@ -383,7 +442,7 @@ def retention(inventory, now):
         for base in bases:
             when = parse_stamp(base.stamp)
             month = when.year * 12 + when.month
-            monthly = month >= month_floor and month not in months
+            monthly = keep_monthly and month >= month_floor and month not in months
             months.add(month)
             if when < cutoff and base != anchor and not monthly:
                 yield base
@@ -395,8 +454,7 @@ def retention(inventory, now):
                 yield item
 
 
-def local_groups(cluster, *, on_missing_checksum):
-    root = cluster_spool(cluster)
+def local_groups(cluster, root, *, on_missing_checksum):
     groups = {}
     for kind, candidates in (
         ('wal', wal_groups(cluster, root, on_missing_checksum=on_missing_checksum)),
@@ -412,19 +470,46 @@ def local_groups(cluster, *, on_missing_checksum):
 
 def sync(scratch, receipts, result):
     remote = Remote()
-    recipient = config_value('age-recipient')
+    validate_recipient(config_value('age-recipient'))
+    sync_spools(dict.fromkeys(CLUSTERS), remote, CONFIG / 'age-recipient', scratch, receipts, result)
+
+
+def sync_platform(scratch, receipts, result):
+    remote = PlatformRemote()
+    recipient = platform_config_path('recipient-file')
+    validate_recipient(recipient.read_text().strip())
+    roots = {'platform': platform_spool(PLATFORM_CONFIG)}
+    inventory = sync_spools(roots, remote, recipient, scratch, receipts, result,
+                            verify_local_existing=False,
+                            days=PLATFORM_RETENTION_DAYS, keep_monthly=False)
+    wal = [parse_stamp(item.stamp) for item in inventory.values()
+           if re.fullmatch(r'platform/wal/[0-9A-F]{24}\.gz', item.identity)]
+    if not wal:
+        raise BackupError('no completed Platform WAL segments at destination')
+    result['latest_archived_wal_at'] = max(wal).isoformat()
+    result['rpo_seconds'] = PLATFORM_RPO_SECONDS
+
+
+def validate_recipient(recipient):
     if not re.fullmatch(r'age1[023456789acdefghjklmnpqrstuvwxyz]{58}', recipient):
-        raise BackupError('age-recipient must contain one native age public key')
+        raise BackupError('recipient file must contain one native age public key')
     if not shutil.which('age'):
         raise BackupError('age is required to encrypt off-site backups')
-    inventory = remote.inventory()
+
+
+def sync_spools(roots, remote, recipient, scratch, receipts, result,
+                *, verify_local_existing=True, **retention_options):
+    inventory = {key: item for key, item in remote.inventory().items()
+                 if key.split('/', 1)[0] in roots}
     now = dt.datetime.now(UTC)
     groups = {}
     missing_checksums = set()
     inventory_errors = {}
-    for cluster in CLUSTERS:
+    for cluster, root in roots.items():
         try:
-            groups.update(local_groups(cluster, on_missing_checksum=missing_checksums.add))
+            if root is None:
+                root = cluster_spool(cluster)
+            groups.update(local_groups(cluster, root, on_missing_checksum=missing_checksums.add))
         except BackupError as error:
             inventory_errors[cluster] = str(error)
         except (OSError, ValueError, OverflowError) as error:
@@ -440,8 +525,9 @@ def sync(scratch, receipts, result):
         for identity, group in groups.items()
     }
     projected.update(inventory)
-    expired = {item.identity for item in retention(projected, now)}
-    uploads = result['uploaded'] = dict.fromkeys(CLUSTERS, 0)
+    expired = {item.identity for item in retention(projected, now, **retention_options)}
+    uploads = result['uploaded'] = {}
+    uploads.update(dict.fromkeys(roots, 0))
     for group in groups.values():
         if group.identity in expired:
             continue
@@ -453,40 +539,48 @@ def sync(scratch, receipts, result):
             item = receipts.verify(group.identity, previous.plain, inventory)
             remote.verify(item, scratch)
             continue
+        # Published spool groups are immutable. Avoid re-reading every base
+        # and dump on every minute's WAL copy. The drill checks recovered bytes.
+        if not verify_local_existing and previous and group.identity in inventory:
+            receipts.verify(group.identity, previous.plain, inventory)
+            continue
         plain = fingerprint(group)
         if previous and previous.plain != plain:
             raise BackupError(f'published plaintext changed for {group.identity}')
         if group.identity in inventory:
             receipts.verify(group.identity, plain, inventory)
         else:
-            inventory[group.identity] = publish(group, plain, receipts, remote, scratch)
+            inventory[group.identity] = publish(group, plain, receipts, remote, scratch, recipient)
             uploads[group.cluster] += 1
     # Keep remote retention fail-closed when any local inventory is incomplete.
     if inventory_errors:
         raise BackupError('; '.join(inventory_errors.values()))
-    deletions = list(retention(inventory, now))
+    deletions = list(retention(inventory, now, **retention_options))
     for item in deletions:
         receipts.verify(item.identity, item.plain, inventory)
     result['deleted'] = 0
     for item in deletions:
         remote.delete(item)
         result['deleted'] += 1
+        del inventory[item.identity]
+    return inventory
 
 
 def interrupted(_signal, _frame):
     raise BackupInterrupted('backup job interrupted')
 
 
-def run_job(name, operation):
+def run_job(name, operation, *, state=None, lock_name='lock'):
+    state = STATE if state is None else state
     os.umask(0o077)
     signal.signal(signal.SIGTERM, interrupted)
     result = {'ok': False, 'started_at': dt.datetime.now(UTC).isoformat()}
     try:
-        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with (STATE / 'lock').open('a') as lock:
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (state / lock_name).open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            with tempfile.TemporaryDirectory(prefix=name + '-', dir=STATE) as directory:
-                with contextlib.closing(sqlite3.connect(STATE / 'receipts.sqlite3')) as db:
+            with tempfile.TemporaryDirectory(prefix=name + '-', dir=state) as directory:
+                with contextlib.closing(sqlite3.connect(state / 'receipts.sqlite3')) as db:
                     operation(Path(directory), Receipts(db), result)
         result['ok'] = True
     except (BackupError, BackupInterrupted) as error:
@@ -495,12 +589,12 @@ def run_job(name, operation):
         result['error'] = f'job failed ({type(error).__name__})'
     result['finished_at'] = dt.datetime.now(UTC).isoformat()
     try:
-        with tempfile.NamedTemporaryFile(mode='w', dir=STATE, delete=False) as status:
+        with tempfile.NamedTemporaryFile(mode='w', dir=state, delete=False) as status:
             pending = Path(status.name)
             json.dump(result, status, indent=2)
             status.write('\n')
         try:
-            pending.replace(STATE / f'{name}.json')
+            pending.replace(state / f'{name}.json')
         finally:
             pending.unlink(missing_ok=True)
     except OSError:
@@ -514,4 +608,9 @@ def run_job(name, operation):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--platform', action='store_true', help='copy the configured Platform spool')
+    args = parser.parse_args()
+    if args.platform:
+        sys.exit(run_job('offsite-backup', sync_platform, state=PLATFORM_STATE))
     sys.exit(run_job('offsite-backup', sync))

@@ -230,6 +230,101 @@ pub(super) fn reason_digest(hex: &str) -> Result<[u8; 32], Error> {
 /// Outbox attempts for one refund job; after the last one the job is dead.
 pub const REFUND_MAX_ATTEMPTS: i32 = 10;
 pub const REFUND_CLAIM_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The delivery worker holds the intent and wallet locks and has rolled
+/// back an overflowing credit attempt. Only a verified, uncredited browser
+/// checkout can use this system entry into the existing refund worker.
+pub async fn queue_topup_capacity_refund_in(
+    tx: &mut Transaction<'_, Postgres>,
+    intent: Uuid,
+) -> Result<(), Error> {
+    let operation = oteryn_core::new_id();
+    let evidence: Option<(Uuid, i64, String)> = sqlx::query_as(
+        "SELECT i.account_id,i.amount,i.currency FROM payment_intents i
+         JOIN invoices v ON v.intent_id=i.id AND v.account_id=i.account_id
+            AND v.amount=i.amount AND v.currency=i.currency
+         JOIN store_web_topups t ON t.payment_intent_id=i.id AND t.account_id=i.account_id
+            AND t.minor_units=i.amount AND t.currency=i.currency
+         WHERE i.id=$1 AND i.provider='test' AND i.state='succeeded'
+           AND NOT EXISTS(SELECT FROM wallet_operations WHERE id=i.id)
+           AND NOT EXISTS(SELECT FROM commerce_refunds WHERE intent_id=i.id)",
+    )
+    .bind(intent)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let (account, amount, currency) = evidence.ok_or(Error::Conflict)?;
+    let reason = format!(
+        "{:x}",
+        Sha256::digest(b"paid browser top-up exceeds wallet capacity")
+    );
+    sqlx::query(
+        "INSERT INTO commerce_operations(id,target_id,command,reason_sha256,requires_approval,result)
+         VALUES($1,$2,'{\"kind\":\"topup_capacity_refund\"}',$3,false,
+                jsonb_build_object('intent',$2::uuid,'queued',true,'amount',$4::bigint,'currency',$5::text))",
+    )
+    .bind(operation)
+    .bind(intent)
+    .bind(reason)
+    .bind(amount)
+    .bind(&currency)
+    .execute(&mut **tx)
+    .await?;
+    queue_refund(tx, operation, intent, account, amount, &currency, "test").await?;
+    audit::append(
+        tx,
+        audit::Entry {
+            context: audit::AuditContext { actor: None, request_id: operation },
+            action: "wallet.top_up.capacity_refund_queued",
+            target: &intent.to_string(),
+            before: Value::Null,
+            after: json!({"reason":"wallet_capacity","account":account,"amount":amount,"currency":currency}),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn topup_capacity_refund_in(
+    db: &mut sqlx::PgConnection,
+    intent: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM commerce_refunds r JOIN commerce_operations o ON o.id=r.operation_id
+         WHERE r.intent_id=$1 AND o.actor_id IS NULL AND o.command->>'kind'='topup_capacity_refund'
+           AND (r.provider_reference IS NOT NULL OR o.result->>'refund_outcome' IS DISTINCT FROM 'refused'))",
+    )
+    .bind(intent)
+    .fetch_one(db)
+    .await
+}
+
+async fn queue_refund(
+    tx: &mut Transaction<'_, Postgres>,
+    operation: Uuid,
+    intent: Uuid,
+    account: Uuid,
+    amount: i64,
+    currency: &str,
+    provider: &str,
+) -> Result<(), Error> {
+    let inserted = sqlx::query("INSERT INTO commerce_refunds(operation_id,intent_id,account_id,amount,currency,provider) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
+        .bind(operation).bind(intent).bind(account).bind(amount).bind(currency).bind(provider)
+        .execute(&mut **tx).await?.rows_affected();
+    if inserted != 1 {
+        return Err(Error::Conflict);
+    }
+    oteryn_db::outbox::enqueue(
+        tx,
+        "commerce.refund",
+        &json!({"operation":operation}).to_string(),
+        &intent.to_string(),
+        oteryn_db::outbox::OffsetDateTime::now_utc(),
+        REFUND_MAX_ATTEMPTS,
+    )
+    .await?;
+    Ok(())
+}
+
 /// T31 has no reconciliation writer or transactional refund API. This narrow
 /// adapter uses its public intent reader and provider interface. Review only
 /// records staff evidence; refund dispatch never manufactures webhook truth.
@@ -324,7 +419,14 @@ impl TestPaymentAdapter {
     ) -> Result<Option<(Uuid, oteryn_payments::Intent)>, Error> {
         let mut tx = pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
-        let row = sqlx::query("SELECT r.intent_id,r.account_id,r.amount,r.currency,r.provider,r.provider_reference,o.result->>'refund_outcome' AS refund_outcome,r.state='refunding' AND r.claimed_at > now() - make_interval(secs => $2) AS claim_live FROM commerce_refunds r JOIN commerce_operations o ON o.id=r.operation_id WHERE r.operation_id=$1 AND o.approved_by IS NOT NULL AND o.result IS NOT NULL FOR UPDATE OF r,o")
+        let row = sqlx::query("SELECT r.intent_id,r.account_id,r.amount,r.currency,r.provider,r.provider_reference,
+                    o.result->>'refund_outcome' AS refund_outcome, o.actor_id IS NULL AS capacity_refund,
+                    r.state='refunding' AND r.claimed_at > now() - make_interval(secs => $2) AS claim_live
+             FROM commerce_refunds r JOIN commerce_operations o ON o.id=r.operation_id
+             WHERE r.operation_id=$1 AND o.result IS NOT NULL AND
+                 (o.approved_by IS NOT NULL OR (o.actor_id IS NULL
+                  AND o.command->>'kind'='topup_capacity_refund' AND o.target_id=r.intent_id))
+             FOR UPDATE OF r,o")
             .bind(operation).bind(REFUND_CLAIM_STALE_AFTER.as_secs_f64()).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
         if row
             .try_get::<Option<String>, _>("provider_reference")?
@@ -347,6 +449,16 @@ impl TestPaymentAdapter {
         if intent.account_id != row.try_get::<Uuid, _>("account_id")?
             || intent.amount.minor_units != row.try_get::<i64, _>("amount")?
             || intent.amount.currency != row.try_get::<String, _>("currency")?
+        {
+            return Err(Error::Conflict);
+        }
+        if row.try_get::<bool, _>("capacity_refund")?
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM wallet_operations WHERE id=$1)",
+            )
+            .bind(intent.id)
+            .fetch_one(&mut *tx)
+            .await?
         {
             return Err(Error::Conflict);
         }
@@ -425,12 +537,28 @@ async fn refuse_refund(
     if released != 1 {
         return Err(Error::Unavailable);
     }
-    sqlx::query("UPDATE commerce_operations SET result=result || jsonb_build_object('refund_outcome','refused'::text,'queued',false),updated_at=now() WHERE id=$1")
-        .bind(operation).execute(&mut *tx).await?;
-    // The original job can be dead or finishing its final attempt. A fresh
-    // delivery uses the same intent key in the wallet ledger.
-    sqlx::query("INSERT INTO outbox(kind,payload,idempotency_key,max_attempts) SELECT kind,payload,$2,max_attempts FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1 AND state<>'done' ON CONFLICT(kind,idempotency_key) DO NOTHING")
-        .bind(intent.to_string()).bind(format!("refund-refused:{operation}")).execute(&mut *tx).await?;
+    let capacity_refund: bool = sqlx::query_scalar(
+        "UPDATE commerce_operations SET result=result || jsonb_build_object('refund_outcome','refused'::text,'queued',false),updated_at=now()
+         WHERE id=$1
+         RETURNING actor_id IS NULL AND command->>'kind'='topup_capacity_refund' AND target_id=$2",
+    )
+    .bind(operation)
+    .bind(intent)
+    .fetch_one(&mut *tx)
+    .await?;
+    // Capacity refunds can own delivery after the original job completes.
+    // A fresh job uses the same intent key in the wallet ledger.
+    sqlx::query(
+        "INSERT INTO outbox(kind,payload,idempotency_key,max_attempts)
+         SELECT kind,payload,$2,max_attempts FROM outbox
+         WHERE kind='wallet.top_up' AND idempotency_key=$1 AND (state<>'done' OR $3)
+         ON CONFLICT(kind,idempotency_key) DO NOTHING",
+    )
+    .bind(intent.to_string())
+    .bind(format!("refund-refused:{operation}"))
+    .bind(capacity_refund)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -496,18 +624,14 @@ impl PaymentActions for TestPaymentAdapter {
                     .ensure_refundable_credit_in(tx, &intent)
                     .await
                     .map_err(payment_error)?;
-                let inserted = sqlx::query("INSERT INTO commerce_refunds(operation_id,intent_id,account_id,amount,currency,provider) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
-                    .bind(request.request_id).bind(intent.id).bind(intent.account_id).bind(intent.amount.minor_units).bind(&intent.amount.currency).bind(self.provider.name()).execute(&mut **tx).await?.rows_affected();
-                if inserted != 1 {
-                    return Err(Error::Conflict);
-                }
-                oteryn_db::outbox::enqueue(
+                queue_refund(
                     tx,
-                    "commerce.refund",
-                    &json!({"operation":request.request_id}).to_string(),
-                    &intent.id.to_string(),
-                    oteryn_db::outbox::OffsetDateTime::now_utc(),
-                    REFUND_MAX_ATTEMPTS,
+                    request.request_id,
+                    intent.id,
+                    intent.account_id,
+                    intent.amount.minor_units,
+                    &intent.amount.currency,
+                    self.provider.name(),
                 )
                 .await?;
                 Ok(

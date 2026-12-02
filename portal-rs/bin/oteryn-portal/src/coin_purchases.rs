@@ -323,6 +323,7 @@ impl FencedProjection {
         payer: Uuid,
         character: Uuid,
     ) -> Result<Ownership, sqlx::Error> {
+        // The quote or order transaction holds the Character Authority issuance fence.
         // LCFA publication and epoch changes lock this row exclusively. Read
         // freshness and the snapshot in a new statement after any lock wait.
         sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")
@@ -334,15 +335,15 @@ impl FencedProjection {
                        AND t.seconds-f.complete_through+$4<=$5, false),
                     NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$3,
                     EXISTS (SELECT FROM account_characters WHERE account_id=$1 AND character_id=$2)
-                    AND (last_transfer.target_account_id IS NULL OR last_transfer.target_account_id=$1),
+                    AND (last_transfer.target_account_id IS NULL
+                         OR (last_transfer.target_account_id=$1
+                             AND ((s.projection_epoch::numeric,s.projection_revision::numeric)
+                                  >= (last_transfer.epoch,last_transfer.revision)) IS TRUE)),
                     EXISTS (
                         SELECT FROM character_commands
                         WHERE command='TransferCharacterOwnership' AND state='PENDING'
                           AND binding_json::jsonb->>'character_id'=$2::uuid::text
-                    ) OR COALESCE(
-                        last_transfer.target_account_id=$1
-                        AND ((s.projection_epoch::numeric,s.projection_revision::numeric)
-                            >= (last_transfer.epoch,last_transfer.revision)) IS NOT TRUE, false)
+                    )
              FROM account_character_feed f
              LEFT JOIN account_character_snapshots s ON s.account_id=$1
              LEFT JOIN LATERAL (

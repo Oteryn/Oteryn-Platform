@@ -1,0 +1,13 @@
+[Unit]
+Description=Drill Platform PostgreSQL point-in-time recovery from the off-NAS copy
+Wants=network-online.target
+Requires=docker.service
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/oteryn-oracle/restore-test.py --platform
+TimeoutStartSec=4h
+KillMode=mixed

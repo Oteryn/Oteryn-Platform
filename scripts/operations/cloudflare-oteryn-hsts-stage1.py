@@ -15,6 +15,7 @@ from typing import Any
 BASE = os.getenv("CLOUDFLARE_API_BASE_URL", "https://api.cloudflare.com/client/v4").rstrip("/")
 TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "")
 ZONE = os.getenv("CLOUDFLARE_ZONE_ID", "")
+ACCOUNT = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
 OUT = Path(os.getenv("CLOUDFLARE_HSTS_STAGE1_OUT", "cloudflare-hsts-stage1"))
 CONFIRMATION = os.getenv("CLOUDFLARE_HSTS_CONFIRMATION", "")
 APPLY_CONFIRMATION = "APPLY-OTERYN-HSTS-STAGE1"
@@ -74,7 +75,11 @@ def api(method: str, path: str, body: dict[str, Any] | None = None) -> dict[str,
 
 
 def verify_token() -> None:
-    path = "/user/tokens/verify" if not TOKEN.startswith("cfat_") else "/tokens/verify"
+    path = "/user/tokens/verify"
+    if TOKEN.startswith("cfat_"):
+        if not re.fullmatch(r"[0-9a-fA-F]{32}", ACCOUNT):
+            raise HstsError("invalid CLOUDFLARE_ACCOUNT_ID for account-owned token")
+        path = f"/accounts/{ACCOUNT}/tokens/verify"
     result = api("GET", path).get("result")
     if not isinstance(result, dict) or result.get("status") != "active":
         raise HstsError("Cloudflare token is not proven active")

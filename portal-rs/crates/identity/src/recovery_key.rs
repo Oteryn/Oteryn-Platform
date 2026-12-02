@@ -140,10 +140,12 @@ impl RecoveryKeys {
         .fetch_optional(&self.pool)
         .await?;
         let hash = hash.ok_or(Error::Rejected)?;
-        let snapshot = hash.clone();
         let current = current.to_owned();
-        let verified = argon2
-            .run(move || password::verify(&current, &snapshot))
+        let (hash, verified) = argon2
+            .run(move || {
+                let verified = password::verify(&current, &hash);
+                (hash, verified)
+            })
             .await?;
         if verified {
             Ok(hash)
@@ -197,15 +199,17 @@ impl RecoveryKeys {
         validate_current(current)?;
         let argon2 = Argon2Slot::acquire().await?;
         let hash = self.verify_current(id, current, &argon2).await?;
-        let digest = key_digest(&self.pool, id, false).await?;
-        if !argon2.matches_digest(digest.clone(), raw).await? {
+        let digest = key_digest(&self.pool, id, false)
+            .await?
+            .ok_or(Error::Rejected)?;
+        if !argon2.matches_digest(Some(digest.clone()), raw).await? {
             return Err(Error::Rejected);
         }
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
         Self::authorize(&mut tx, actor, &hash).await?;
         Self::verified(&mut tx, id).await?;
 
-        if key_digest(&mut *tx, id, false).await? != digest {
+        if key_digest(&mut *tx, id, false).await?.as_deref() != Some(digest.as_str()) {
             return Err(Error::Rejected);
         }
         crate::reset::clear_key_reissue(&mut tx, id).await?;
@@ -276,8 +280,10 @@ impl RecoveryKeys {
             .fetch_optional(&self.pool)
             .await?;
         let id = id.ok_or(Error::Rejected)?;
-        let digest = key_digest(&self.pool, id, true).await?;
-        if !argon2.matches_digest(digest.clone(), raw).await? {
+        let digest = key_digest(&self.pool, id, true)
+            .await?
+            .ok_or(Error::Rejected)?;
+        if !argon2.matches_digest(Some(digest.clone()), raw).await? {
             return Err(Error::Rejected);
         }
         let mut tx = oteryn_db::transaction::begin_mutation(&self.pool).await?;
@@ -290,7 +296,7 @@ impl RecoveryKeys {
             return Err(Error::Rejected);
         }
         Self::locked(&mut tx, id).await?;
-        if key_digest(&mut *tx, id, true).await? != digest {
+        if key_digest(&mut *tx, id, true).await?.as_deref() != Some(digest.as_str()) {
             return Err(Error::Rejected);
         }
         reset_base(&mut tx, id).await?;

@@ -30,6 +30,9 @@ pub trait TopUps: Send + Sync {
     fn test_checkout(&self) -> bool {
         false
     }
+    fn checkout_status_available(&self) -> bool {
+        self.test_checkout()
+    }
     fn checkout(
         &self,
         _account: Uuid,
@@ -119,6 +122,9 @@ pub trait Backend: Send + Sync {
     fn test_checkout(&self) -> bool {
         false
     }
+    fn checkout_status_available(&self) -> bool {
+        self.test_checkout()
+    }
     fn checkout(
         &self,
         _account: Uuid,
@@ -184,7 +190,13 @@ where
     ) -> FutureResult<'_, Vec<oteryn_wallet::HistoryEntry>> {
         Box::pin(async move {
             self.wallet
-                .history(account, oteryn_wallet::HistoryPage { before, limit: 25 })
+                .history(
+                    account,
+                    oteryn_wallet::HistoryPage {
+                        before,
+                        limit: super::HISTORY_PAGE_SIZE as u16 + 1,
+                    },
+                )
                 .await
                 .map_err(Error::from)
         })
@@ -282,6 +294,11 @@ where
     }
     fn test_checkout(&self) -> bool {
         self.top_ups.as_ref().is_some_and(|t| t.test_checkout())
+    }
+    fn checkout_status_available(&self) -> bool {
+        self.top_ups
+            .as_ref()
+            .is_some_and(|top_ups| top_ups.checkout_status_available())
     }
     fn checkout(
         &self,

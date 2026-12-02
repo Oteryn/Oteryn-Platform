@@ -352,19 +352,17 @@ async fn postgres_operator_contributions_require_staff_guards()
             "OTERYN_WORLD_ENABLED" => Some("true".into()),
             _ => lookup(key),
         };
-        let publication_app = operator_routes::mount_configured(
-            Router::new(), pool.clone(), &publication_config,
-        )?;
-        let publish = async |app: Router, host: &str, token: &str, payload: String| {
-            let response = app.oneshot(Request::post("/admin/puzzles/publish")
+        let publication_app =
+            operator_routes::mount_configured(Router::new(), pool.clone(), &publication_config)?;
+        let publish = async |app: Router, host: &str, token: &str, payload: &str| {
+            let request = Request::post("/admin/puzzles/publish")
                 .header(header::HOST, host)
                 .header(header::ORIGIN, "https://staff.example.invalid")
                 .header(header::COOKIE, &cookie)
                 .header("x-csrf-token", token)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(payload))?)
-                .await?;
-            Ok::<_, Box<dyn std::error::Error>>(response)
+                .body(Body::from(payload.to_owned()))?;
+            Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?)
         };
         let world = uuid::Uuid::now_v7();
         sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES($1,$2,'ready')")
@@ -400,30 +398,71 @@ async fn postgres_operator_contributions_require_staff_guards()
                 ],
                 "correct_choice": 1
             }
-        }).to_string();
+        })
+        .to_string();
         let staff_host = "staff.example.invalid";
-        let off = |key: &str| if key == "OTERYN_DAILY_PUZZLES_ENABLED" {
-            None
-        } else {
-            publication_config(key)
+        let off = |key: &str| {
+            if key == "OTERYN_DAILY_PUZZLES_ENABLED" {
+                None
+            } else {
+                publication_config(key)
+            }
         };
         let disabled = operator_routes::mount_configured(Router::new(), pool.clone(), &off)?;
-        assert_eq!(publish(disabled, staff_host, &csrf, payload.clone()).await?.status(), StatusCode::NOT_FOUND);
-        assert_eq!(publish(publication_app.clone(), "public.example.invalid", &csrf, payload.clone()).await?.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            publish(disabled, staff_host, &csrf, &payload).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            publish(publication_app.clone(), "public.example.invalid", &csrf, &payload)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
         // The fixture continues to have only event/catalog grants here.
-        assert_eq!(publish(publication_app.clone(), staff_host, &csrf, payload.clone()).await?.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            publish(publication_app.clone(), staff_host, &csrf, &payload).await?.status(),
+            StatusCode::FORBIDDEN
+        );
         sqlx::query("INSERT INTO role_permissions (role_id,permission) VALUES ($1,$2)")
             .bind(role)
             .bind(Permission::PublishWiki.as_str())
             .execute(&pool)
             .await?;
-        assert_eq!(publish(publication_app.clone(), staff_host, "", payload.clone()).await?.status(), StatusCode::FORBIDDEN);
-        assert_eq!(publish(publication_app.clone(), staff_host, &csrf, payload.replace(&day.to_string(), "not-a-date")).await?.status(), StatusCode::BAD_REQUEST);
-        let response = publish(publication_app.clone(), staff_host, &csrf, payload.clone()).await?;
+        assert_eq!(
+            publish(publication_app.clone(), staff_host, "", &payload).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+        let invalid_date = payload.replace(&day.to_string(), "not-a-date");
+        assert_eq!(
+            publish(publication_app.clone(), staff_host, &csrf, &invalid_date).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+        // A failed publication audit must roll back the puzzle insert.
+        sqlx::query(
+            "ALTER TABLE audit_log ADD CONSTRAINT test_reject_puzzle_audit
+             CHECK (action <> 'puzzles.daily.published')",
+        )
+        .execute(&pool)
+        .await?;
+        assert_eq!(
+            publish(publication_app.clone(), staff_host, &csrf, &payload)
+                .await?
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT test_reject_puzzle_audit")
+            .execute(&pool)
+            .await?;
+        let response = publish(publication_app.clone(), staff_host, &csrf, &payload).await?;
         assert_eq!(response.status(), StatusCode::CREATED);
-        let json: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        let json: serde_json::Value = serde_json::from_slice(&body)?;
         let id: uuid::Uuid = serde_json::from_value(json["id"].clone())?;
-        assert_eq!(publish(publication_app, staff_host, &csrf, payload).await?.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            publish(publication_app, staff_host, &csrf, &payload).await?.status(),
+            StatusCode::CONFLICT
+        );
         let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM puzzles_daily")
             .fetch_all(&pool)
             .await?;
@@ -435,7 +474,10 @@ async fn postgres_operator_contributions_require_staff_guards()
         .fetch_one(&pool)
         .await?;
         assert_eq!(audit_actor, actor);
-        assert_eq!(fields, serde_json::json!({"day":day.to_string(),"kind":"quiz","world_version":world}));
+        assert_eq!(
+            fields,
+            serde_json::json!({"day": day.to_string(), "kind": "quiz", "world_version": world})
+        );
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;

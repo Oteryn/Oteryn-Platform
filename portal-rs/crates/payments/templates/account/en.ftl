@@ -57,6 +57,7 @@ sandbox-reference = Order reference
 sandbox-review = This order requires staff review.
 sandbox-retry-credit = Retry adding coins
 sandbox-pay = Complete test payment
+stripe-continue = Continue to Stripe
 sandbox-fail = Decline test payment
 sandbox-return = Back to sandbox orders
 awaiting_payment = Awaiting payment

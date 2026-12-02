@@ -16,6 +16,7 @@ from typing import Any
 BASE = os.getenv("CLOUDFLARE_API_BASE_URL", "https://api.cloudflare.com/client/v4").rstrip("/")
 TOKEN = os.getenv("CLOUDFLARE_API_TOKEN", "")
 ZONE = os.getenv("CLOUDFLARE_ZONE_ID", "")
+ACCOUNT = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
 OUT = Path(os.getenv("CLOUDFLARE_PUBLIC_EDGE_REPAIR_OUT", "cloudflare-public-edge-repair"))
 CONFIRMATION = os.getenv("CLOUDFLARE_EDGE_REPAIR_CONFIRMATION", "")
 WWW = "oteryn.molehill.cloud"
@@ -81,7 +82,11 @@ def api(method: str, path: str, body: dict[str, Any] | None = None) -> dict[str,
 
 
 def verify_token() -> None:
-    path = "/user/tokens/verify" if not TOKEN.startswith("cfat_") else "/tokens/verify"
+    path = "/user/tokens/verify"
+    if TOKEN.startswith("cfat_"):
+        if not re.fullmatch(r"[0-9a-fA-F]{32}", ACCOUNT):
+            raise RepairError("invalid CLOUDFLARE_ACCOUNT_ID for account-owned token")
+        path = f"/accounts/{ACCOUNT}/tokens/verify"
     result = api("GET", path).get("result")
     if not isinstance(result, dict) or result.get("status") != "active":
         raise RepairError("Cloudflare token is not proven active")
@@ -300,14 +305,20 @@ def rollback_partial(
     created_rule: bool,
     moved_rule: bool,
     original_next_id: str | None,
-    bot_changed: bool,
+    bot_write_attempted: bool,
     baseline: bool,
 ) -> list[str]:
     actions: list[str] = []
     errors: list[str] = []
-    if bot_changed:
+    if bot_write_attempted:
         try:
-            set_fight_mode(baseline)
+            try:
+                set_fight_mode(baseline)
+            except RepairError:
+                # A failed response can still follow a committed write.
+                pass
+            if get_bot()["fight_mode"] is not baseline:
+                raise RepairError("Bot Fight Mode baseline could not be verified")
             actions.append("bot_restored")
         except Exception as exc:  # pragma: no cover - emergency path
             errors.append(f"bot rollback failed: {type(exc).__name__}")
@@ -347,7 +358,7 @@ def apply() -> tuple[dict[str, Any], list[str]]:
     created_rule = False
     moved_rule = False
     original_next_id: str | None = None
-    bot_changed = False
+    bot_write_attempted = False
     mutations: list[str] = []
     try:
         if repair_absent_before:
@@ -381,8 +392,8 @@ def apply() -> tuple[dict[str, Any], list[str]]:
         if not state.get("repair_first"):
             raise RepairError("repair rule is not the first rule in the custom ruleset")
         if state["bot"].get("fight_mode") is True:
+            bot_write_attempted = True
             set_fight_mode(False)
-            bot_changed = True
             mutations.append("bot_fight_mode_disabled")
         final = inspect_state()
         if not final["desired_state"]:
@@ -393,7 +404,7 @@ def apply() -> tuple[dict[str, Any], list[str]]:
             created_rule,
             moved_rule,
             original_next_id,
-            bot_changed,
+            bot_write_attempted,
             baseline,
         )
         rollback_text = ",".join(rollback_actions) or "none"

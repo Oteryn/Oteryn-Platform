@@ -2,8 +2,9 @@
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{OriginalUri, Query, State},
+    extract::{OriginalUri, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -129,9 +130,26 @@ pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
             limiter,
             oteryn_web::ratelimit::supply,
         ))
-        .layer(tower_http::limit::RequestBodyLimitLayer::new(8192))
-        .with_state(service);
-    oteryn_web::ratelimit::finish_routes(routes)
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(8192));
+    let routes = if service.enabled {
+        routes
+    } else {
+        // Only closure requests may enter the session and form layers in this mode.
+        routes.route_layer(axum::middleware::from_fn(closure_sudo_only))
+    };
+    oteryn_web::ratelimit::finish_routes(routes.with_state(service))
+}
+
+async fn closure_sudo_only(
+    OriginalUri(uri): OriginalUri,
+    request: Request,
+    next: Next,
+) -> Response {
+    match sudo_target(&uri) {
+        Ok((SudoReturn::Closure, _, _)) => next.run(request).await,
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(status) => status.into_response(),
+    }
 }
 async fn security_landing(Extension(lang): Extension<Language>) -> Redirect {
     Redirect::to(&format!("/{}/password/change", lang.code()))

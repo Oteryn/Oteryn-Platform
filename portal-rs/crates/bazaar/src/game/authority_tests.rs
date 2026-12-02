@@ -1214,6 +1214,48 @@ async fn item_wallet_scenario(compensate: bool, suspended: bool, scenario: ItemS
             .await
             .unwrap();
     }
+    // A paid top-up accepted by an older binary can exceed the headroom left
+    // after this already-reserved sale. Its verified delivery still pays out.
+    savepoint(&mut tx, "SAVEPOINT legacy_topup").await;
+    let existing: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(sum(available_delta+reserved_delta),0)::bigint FROM wallet_entries WHERE account_id=$1",
+    ).bind(sale.seller).fetch_one(&mut *tx).await.unwrap();
+    let opening = oteryn_wallet::MAX_BALANCE - sale.seller_net - existing;
+    let opening_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount) VALUES($1,'adjustment',$2,$3)",
+    )
+    .bind(opening_id)
+    .bind(sale.seller)
+    .bind(opening)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta) VALUES(uuidv7(),$1,$2,$3,0)")
+        .bind(opening_id).bind(sale.seller).bind(opening).execute(&mut *tx).await.unwrap();
+    let intent = Uuid::now_v7();
+    sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                 VALUES($1,$2,'test',$1::uuid::text,1,'PLN','succeeded')")
+        .bind(intent).bind(sale.seller).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id)
+                 VALUES(uuidv7(),$1,'legacy',1,1,'PLN',$2)")
+        .bind(sale.seller).bind(intent).execute(&mut *tx).await.unwrap();
+    funds.handoff_capacity(&mut tx, &sale).await.unwrap();
+    funds.complete(&mut tx, &sale).await.unwrap();
+    funds.complete(&mut tx, &sale).await.unwrap();
+    let paid: i64 = sqlx::query_scalar(
+        "SELECT sum(available_delta+reserved_delta)::bigint FROM wallet_entries WHERE account_id=$1",
+    ).bind(sale.seller).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(paid, oteryn_wallet::MAX_BALANCE);
+    assert_eq!(
+        oteryn_wallet::incoming_capacity_in(&mut tx, sale.seller)
+            .await
+            .unwrap(),
+        1,
+        "only the refundable promise remains"
+    );
+    savepoint(&mut tx, "ROLLBACK TO SAVEPOINT legacy_topup").await;
+
     // Debts arising after the reservation cannot stop completion. The
     // seller's proceeds and any tracked excess returned to the buyer repay
     // their respective debts first.
@@ -6244,6 +6286,39 @@ async fn postgres_coin_bid_replays_share_listing_lock_and_recheck_policy() {
     assert!(a.is_ok() && b.is_ok(), "{a:?}, {b:?}");
     assert!(matches!(conflict, Err(Error::Conflict)));
     reader.rollback().await.unwrap();
+
+    let seller = uid("11");
+    sqlx::query(
+        "UPDATE accounts SET email_change_blocked_until=now()+interval '1 hour' WHERE id=$1",
+    )
+    .bind(seller)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        db.runtime
+            .bid(buyer, listing, 15000, destination, request)
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        db.runtime
+            .bid(buyer, listing, 16000, destination, Uuid::now_v7())
+            .await,
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        db.runtime
+            .bid(buyer, listing, 15000, Uuid::now_v7(), request)
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    sqlx::query("UPDATE accounts SET email_change_blocked_until=DEFAULT WHERE id=$1")
+        .bind(seller)
+        .execute(&db.pool)
+        .await
+        .unwrap();
 
     let mut suspension = db.pool.begin().await.unwrap();
     let suspension_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")

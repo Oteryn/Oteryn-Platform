@@ -169,5 +169,12 @@ class RatchetTest(unittest.TestCase):
         self.assertTrue(ratchet.is_excluded("docs/agents/tasks/archive/T.md", ratchet.DEFAULT_EXCLUSIONS))
 
 
+    def test_count_preserves_newline_in_filename(self):
+        self.add("docs/first\nsecond.md", f"{TOKEN}\n")
+        self.add("docs/third.md", f"{TOKEN}\n")
+        self.assertEqual(0, self.main("--write"))
+        group = self.baseline()["groups"]["docs"]
+        self.assertEqual((2, 2), (group["count"], group["files"]))
+
 if __name__ == "__main__":
     unittest.main()

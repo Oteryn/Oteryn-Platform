@@ -119,6 +119,20 @@ class RepositoryPolicyTest(unittest.TestCase):
 
         self.assertEqual([], drift)
 
+    def test_unexpected_pull_request_bypass_actors_are_drift(self):
+        policy = self.policy()
+        actual = repository_policy.branch_protection_payload(policy)
+        actual["required_pull_request_reviews"] = {
+            **actual["required_pull_request_reviews"],
+            "bypass_pull_request_allowances": {
+                "users": [{"login": "reviewer"}],
+                "teams": [{"slug": "review-team"}],
+                "apps": [{"slug": "review-app"}],
+            },
+        }
+        drift = repository_policy.branch_protection_drift(policy, actual)
+        self.assertEqual({"users", "teams", "apps"}, {item["path"].rsplit(".", 1)[-1] for item in drift})
+
     def test_environment_drift_normalizes_reviewer_response_shape(self) -> None:
         drift = repository_policy.environment_drift(
             "production",
