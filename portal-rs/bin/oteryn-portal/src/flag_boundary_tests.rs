@@ -2174,11 +2174,13 @@ mod flag_boundary {
             disabled_status: None,
         },
         RoutePrerequisites {
-            flags: &[
-                "OTERYN_SHOP_ENABLED",
-                "OTERYN_SHOP_TOP_UPS_ENABLED",
-                "OTERYN_SHOP_TEST_PAYMENTS_ENABLED",
-            ],
+            flags: &["OTERYN_SHOP_ENABLED", "OTERYN_SHOP_TOP_UPS_ENABLED"],
+            paths: &["/{lang}/shop/test-checkout"],
+            registration_removed: false,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["OTERYN_SHOP_TEST_PAYMENTS_ENABLED"],
             paths: &["/{lang}/shop/test-checkout"],
             registration_removed: true,
             disabled_status: None,
@@ -2193,6 +2195,20 @@ mod flag_boundary {
 
     async fn exercise_prerequisite(pool: &PgPool, flag: &str) -> TestResult {
         let (account, _) = seed_browser_accounts(pool).await?;
+        let checkout_paused = matches!(flag, "OTERYN_SHOP_ENABLED" | "OTERYN_SHOP_TOP_UPS_ENABLED");
+        if checkout_paused {
+            // Use the inventory probe UUID for the account's existing checkout.
+            sqlx::query(
+                "WITH intent AS (
+                    INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                    VALUES($1,$1,'test','boundary-checkout',250,'PLN','pending') RETURNING id
+                 ) INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id)
+                   SELECT uuidv7(),$1,'coins-100',100,250,'PLN',id FROM intent",
+            )
+            .bind(account)
+            .execute(pool)
+            .await?;
+        }
         sqlx::query(
             "INSERT INTO tickets(id,account_id,request_key,category,subject)
             VALUES($1,$1,uuidv7(),'other','route fixture')",
@@ -2259,6 +2275,12 @@ mod flag_boundary {
                     if flag == "OTERYN_REPORTS_ENABLED" {
                         assert!(registered, "forum report moderation must remain available");
                     }
+                    if checkout_paused {
+                        assert!(
+                            registered,
+                            "test checkout must remain reachable during the pause"
+                        );
+                    }
                     for probe in probes.iter().filter(|probe| {
                         probe.listener == *listener
                             && probe.method == *method
@@ -2266,7 +2288,17 @@ mod flag_boundary {
                     }) {
                         let response =
                             exchange(address, None, http_method(*method)?, &probe.path).await?;
-                        let status = if flag == "OTERYN_REPORTS_ENABLED"
+                        let status = if checkout_paused {
+                            if *method == 'G' {
+                                assert!(
+                                    !response.contains("value=\"pay\""),
+                                    "paused checkout offered payment"
+                                );
+                                200
+                            } else {
+                                503
+                            }
+                        } else if flag == "OTERYN_REPORTS_ENABLED"
                             && probe.path == "/admin/moderation/reports"
                         {
                             assert!(
@@ -2291,6 +2323,16 @@ mod flag_boundary {
                     "{flag} has no enabled production probes for {path}"
                 );
             }
+        }
+        if checkout_paused {
+            let state: String = sqlx::query_scalar("SELECT state FROM payment_intents WHERE id=$1")
+                .bind(account)
+                .fetch_one(pool)
+                .await?;
+            assert_eq!(
+                state, "pending",
+                "the paused checkout must preserve the payment intent"
+            );
         }
         eprintln!(
             "{flag}=false: checked {checks} enabled method/path pairs with other prerequisites on"
@@ -2699,6 +2741,8 @@ mod flag_boundary {
             "&body=flag-boundary"
         } else if path.ends_with("/journal/reports/email") {
             "&enabled=true"
+        } else if path.contains("/shop/test-checkout/") {
+            "&action=pay"
         } else {
             ""
         };

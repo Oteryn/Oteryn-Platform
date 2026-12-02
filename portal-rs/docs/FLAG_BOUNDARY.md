@@ -159,7 +159,10 @@ Browser and API 503 entries cover explicitly unavailable feature surfaces.
 The prerequisite sweep keeps the other gates on while disabling each gate
 independently for MFA and login, the admin panel and its feature surfaces,
 character creation, Atlas viewer and delivery surfaces, Game login history,
-the native login challenge page, and test checkout. It also checks that pausing termination intake keeps the
+the native login challenge page, and test checkout. Pausing shop or top-up intake
+keeps an existing test checkout readable by its owner and refuses payment
+submissions with 503. Disabling test payments removes both checkout methods.
+The sweep also checks that pausing termination intake keeps the
 Game proof listener available. While intake is paused, the deletion page
 remains available to authenticated holders of a pending request. They can
 cancel with a valid session, CSRF token, recent sudo proof and password.
