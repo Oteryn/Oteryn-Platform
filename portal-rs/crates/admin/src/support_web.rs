@@ -44,6 +44,7 @@ struct RecordView {
     character_cases: bool,
     character_enabled: bool,
     character: Option<CharacterEnforcement>,
+    retained_character_revocation: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -452,6 +453,7 @@ async fn show<A: AccountStateReader, B: Backend>(
             character_cases,
             character_enabled,
             character,
+            retained_character_revocation: s.backend.retained_character_revocation(),
             ..Default::default()
         },
         &[],
@@ -483,6 +485,7 @@ async fn create_page<A: AccountStateReader, B: Backend>(
         RecordView {
             create: true,
             character_enabled: config.character_enabled && s.backend.character_sanction_creation(),
+            retained_character_revocation: s.backend.retained_character_revocation(),
             ..Default::default()
         },
         s.game_profiles(),
@@ -502,7 +505,13 @@ async fn render_record(
         character_cases,
         character_enabled,
         character,
+        retained_character_revocation,
     } = view;
+    let retained_character = retained_character_revocation
+        && record
+            .enforcement
+            .as_ref()
+            .is_some_and(|details| matches!(details.category.as_str(), "MUTE" | "JAIL"));
     let csrf = match session.csrf_token().await {
         Ok(v) => v,
         Err(_) => return status(Error::Unavailable),
@@ -608,7 +617,7 @@ async fn render_record(
         Area::Reports => vec![("moderate", &["status", "public_outcome", "moderator_notes"])],
         Area::Enforcement => {
             let mut actions = Vec::new();
-            if !character.as_ref().is_some_and(|character| character.typed) {
+            if character.is_none() && !retained_character {
                 if record.status == "pending" {
                     actions.push(("approve_sanction", &[][..]));
                     actions.push(("withdraw_sanction", &[][..]));
@@ -622,6 +631,11 @@ async fn render_record(
                         && character.as_ref().is_some_and(|details| details.typed)))
             {
                 actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
+            }
+            if character_enabled {
+                if retained_character && matches!(record.status.as_str(), "active" | "expired") {
+                    actions.push(("revoke_character_sanction", &[][..]));
+                }
             }
             if record.status != "pending"
                 && record
@@ -865,9 +879,14 @@ async fn change<A: AccountStateReader, B: Backend>(
     if input.command.area() != area {
         return status(Error::Invalid);
     }
-    if matches!(input.command, Command::CharacterSanction { create, .. }
-        if !character_enabled || (create && !s.backend.character_sanction_creation()))
-    {
+    let retained = s.backend.retained_character_revocation();
+    if match input.command {
+        Command::CharacterSanction { create, .. } => {
+            !character_enabled || (create && !s.backend.character_sanction_creation())
+        },
+        Command::RevokeCharacterSanction => !character_enabled || !retained,
+        _ => false,
+    } {
         return status(Error::NotFound);
     }
     let destination = if let Command::IssueGameSanction(sanction) = &input.command {

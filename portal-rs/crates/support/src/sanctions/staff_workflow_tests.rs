@@ -266,8 +266,8 @@ async fn typed_appeals(
         (false, true, false),
         (true, true, true),
     ] {
-        let should_revoke = issue && enabled;
-        let backend = backend(pool, enabled)?;
+        let should_revoke = issue;
+        let configured = backend(pool, enabled)?;
         let stream = Uuid::now_v7();
         let character = Uuid::now_v7();
         let (kind, profile) = if direct {
@@ -336,10 +336,10 @@ async fn typed_appeals(
             .bind(stream).bind(owner).execute(&mut *tx).await?;
         tx.commit().await?;
 
-        let rows = backend.list(Area::Enforcement, 1).await?;
+        let rows = configured.list(Area::Enforcement, 1).await?;
         assert_eq!(rows.first().map(|row| row.id), Some(stream));
         assert_eq!(rows[0].appeal_status.as_deref(), Some("requested"));
-        let detail = backend.load(Area::Enforcement, stream, None).await?;
+        let detail = configured.load(Area::Enforcement, stream, None).await?;
         assert_eq!(detail.version, rows[0].version);
         let character_summary = format!("{} · {character}", profile.as_str());
         assert!(
@@ -359,6 +359,26 @@ async fn typed_appeals(
             expires_at: Some(ends / 1000),
         };
         let command = if direct { &revoke } else { &accept };
+        if issue && !enabled {
+            assert_eq!(
+                execute(
+                    pool,
+                    auth,
+                    &configured,
+                    context,
+                    stream,
+                    detail.version,
+                    command
+                )
+                .await,
+                Err(Error::Unavailable)
+            );
+            let unchanged = configured.load(Area::Enforcement, stream, None).await?;
+            assert_eq!(unchanged.version, detail.version);
+            assert_eq!(unchanged.status, "active");
+            assert_eq!(unchanged.appeal_status.as_deref(), Some("requested"));
+        }
+        let backend = backend(pool, issue || enabled)?;
         let (version, display_revision) = if should_revoke && !direct {
             let review = Command::Appeal {
                 appeal_status: "reviewing".into(),
@@ -382,8 +402,12 @@ async fn typed_appeals(
         };
         if should_revoke && !direct {
             // An outbox write failure rolls back the workflow, N009 and audit.
-            sqlx::query("ALTER TABLE support_enforcement_commands ADD CONSTRAINT fixture_reject_revoke CHECK (intent <> 'REVOKE')")
-                .execute(pool).await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE support_enforcement_commands ADD CONSTRAINT fixture_reject_revoke
+                 CHECK (sanction_stream_id <> '{stream}'::uuid OR intent <> 'REVOKE')"
+            )))
+            .execute(pool)
+            .await?;
             assert_eq!(
                 execute(pool, auth, &backend, context, stream, version, command).await,
                 Err(Error::Unavailable)

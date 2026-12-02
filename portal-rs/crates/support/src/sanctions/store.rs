@@ -637,7 +637,8 @@ impl Service {
         // Player acknowledgements/resubmissions advance only the workflow counter.
         let workflow: Option<(String,i64)> = sqlx::query_as("SELECT status,version FROM support_appeal_workflows WHERE sanction_id=$1 AND owner_id=$2 FOR UPDATE")
             .bind(id).bind(target).fetch_optional(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
-        if enforcement_decisions::enforcement_owner(tx, id)
+        if !matches!(command, Command::RevokeCharacterSanction)
+            && enforcement_decisions::enforcement_owner(tx, id)
             .await
             .map_err(super::staff_error)?
             .is_some()
@@ -670,6 +671,28 @@ impl Service {
             return Ok((before, after));
         }
         if current.is_none() && !matches!(command, Command::Sanction { create: true, .. }) {
+            if let Some(owner) = enforcement_decisions::enforcement_owner(tx, id)
+                .await
+                .map_err(super::staff_error)?
+            {
+                if owner != target {
+                    return Err(StaffError::NotFound);
+                }
+                if !matches!(command, Command::RevokeCharacterSanction) {
+                    return Err(StaffError::Conflict);
+                }
+                let (_, workflow_version) = workflow.ok_or(StaffError::NotFound)?;
+                let (before, after, reason) = self
+                    .staff_revoke_typed(tx, context, (id, version), workflow_version)
+                    .await
+                    .map_err(super::staff_error)?;
+                notify(tx, notifications, target, |locale| {
+                    let locale = crate::reports::web::Locale::from(locale);
+                    format!("{}: {reason}", locale.text("revoked"))
+                })
+                .await?;
+                return Ok((before, after));
+            }
             return self
                 .apply_character_sanction(
                     tx,
@@ -907,27 +930,33 @@ impl Service {
                     appeal_outcome.trim(),
                 )
             }
-            Command::Sanction {
-                create: false,
-                status,
-                target: submitted,
-                category,
-                public_reason,
-                moderator_notes,
-                effective_at,
-                expires_at,
-            } if status == "revoked" => {
+            Command::RevokeCharacterSanction | Command::Sanction { create: false, .. } => {
                 if row.revoked {
                     return Err(StaffError::Conflict);
                 }
-                if *submitted != target
-                    || category != "restriction"
-                    || public_reason.trim() != row.reason_text
-                    || !moderator_notes.trim().is_empty()
-                    || *effective_at != row.starts_at_ms / 1000
-                    || *expires_at != Some(row.ends_at_ms / 1000)
+                if let Command::Sanction {
+                    status,
+                    target: submitted,
+                    category,
+                    public_reason,
+                    moderator_notes,
+                    effective_at,
+                    expires_at,
+                    ..
+                } = command
                 {
-                    return Err(StaffError::Invalid);
+                    if status != "revoked" {
+                        return Err(StaffError::Conflict);
+                    }
+                    if *submitted != target
+                        || category != "restriction"
+                        || public_reason.trim() != row.reason_text
+                        || !moderator_notes.trim().is_empty()
+                        || *effective_at != row.starts_at_ms / 1000
+                        || *expires_at != Some(row.ends_at_ms / 1000)
+                    {
+                        return Err(StaffError::Invalid);
+                    }
                 }
                 sqlx::query("SELECT support_sanction_export_append($1,$2,$3,$4,$5,$6,$7,$8,true)")
                     .bind(id)
@@ -984,9 +1013,6 @@ impl Service {
             _ => return Err(StaffError::Conflict),
         };
         let settings = self.staff_enforcement;
-        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
-            return Ok(());
-        }
         // Display-only N009 revisions can advance independently of the Game
         // precondition. Use the last issued command and the new N009 revision.
         let prior: Option<(i64, i64)> = sqlx::query_as(
@@ -1001,6 +1027,9 @@ impl Service {
         let Some((prior_revision, policy_revision)) = prior else {
             return Ok(());
         };
+        if !settings.reader_enabled || !settings.profiles.enabled(profile) {
+            return Err(StaffError::Unavailable);
+        }
         let operation_id = Uuid::now_v7();
         let correlation_id = Uuid::now_v7();
         let audit_ref = audit::append(

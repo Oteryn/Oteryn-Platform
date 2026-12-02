@@ -505,6 +505,11 @@ impl Service {
         };
         let enabled = self.enforcement_profiles.enabled(profile);
         let prior = state.command_revision;
+        if intent.is_some() && prior.is_some() && !enabled {
+            // A previously dispatched decision still has a Game-side effect.
+            // Keep the current decision and workflow retryable until dispatch returns.
+            return Err(Error::Unavailable);
+        }
         let dispatch =
             intent.filter(|intent| enabled && (*intent == Intent::Apply || prior.is_some()));
         if intent.is_some() {
@@ -567,6 +572,38 @@ impl Service {
                 .ok_or(Error::Unavailable)?;
         }
         Ok(())
+    }
+
+    pub(super) async fn staff_revoke_typed(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        (id, version): (Uuid, i64),
+        workflow_version: i64,
+    ) -> Result<(Value, Value, String), Error> {
+        let mut state = Decision::lock(tx, id).await?;
+        if state.revoked || staff_version(state.revision, workflow_version)? != version {
+            return Err(Error::Conflict);
+        }
+        let before = state.audit();
+        state.revoked = true;
+        let decided_at_ms = decision_time(tx).await?;
+        self.record_enforcement(
+            tx,
+            &mut state,
+            AuditContext {
+                actor: Some(context.account),
+                request_id: Uuid::now_v7(),
+            },
+            before.clone(),
+            Some(Intent::Revoke),
+            decided_at_ms,
+        )
+        .await?;
+        let after = json!({
+            "decision": state.audit(), "lock_version": staff_version(state.revision, workflow_version)?
+        });
+        Ok((before, after, state.public_reason))
     }
 
     // The caller supplies the authenticated owner, just as the legacy appeal

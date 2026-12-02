@@ -123,6 +123,7 @@ pub enum Command {
         #[serde(deserialize_with = "form_integer")]
         expires_at: i64,
     },
+    RevokeCharacterSanction,
     ApproveSanction,
     WithdrawSanction,
     IssueGameSanction(GameSanction),
@@ -154,6 +155,7 @@ impl Command {
             | Self::WithdrawSanction
             | Self::IssueGameSanction(_)
             | Self::CharacterSanction { .. }
+            | Self::RevokeCharacterSanction
             | Self::Appeal { .. } => Area::Enforcement,
         }
     }
@@ -220,7 +222,7 @@ impl Command {
                     && expires_at > effective_at
                     && time::OffsetDateTime::from_unix_timestamp(*expires_at).is_ok()
             }
-            Self::ApproveSanction | Self::WithdrawSanction => true,
+            Self::ApproveSanction | Self::WithdrawSanction | Self::RevokeCharacterSanction => true,
             Self::IssueGameSanction(sanction) => sanction.valid(),
             Self::Appeal {
                 appeal_status,
@@ -249,6 +251,7 @@ impl Command {
             Self::Sanction { .. } | Self::CharacterSanction { .. } => {
                 matches!(current, "active" | "expired" | "revoked")
             }
+            Self::RevokeCharacterSanction => matches!(current, "active" | "expired"),
             Self::ApproveSanction | Self::WithdrawSanction => current == "pending",
             Self::IssueGameSanction(_) => current == "absent",
             Self::Appeal { .. } => matches!(current, "requested" | "reviewing"),
@@ -262,7 +265,9 @@ impl Command {
             Self::TicketStatus { .. } => "support.ticket_status_changed",
             Self::Moderate { .. } => "support.report_status_changed",
             Self::Sanction { create: true, .. } => "support.enforcement_created",
-            Self::Sanction { .. } | Self::CharacterSanction { create: false, .. } => {
+            Self::Sanction { .. }
+            | Self::CharacterSanction { create: false, .. }
+            | Self::RevokeCharacterSanction => {
                 "support.enforcement_updated"
             }
             Self::ApproveSanction => "support.enforcement_approved",
@@ -390,6 +395,12 @@ pub trait GameSanctionIssuer: Send + Sync {
 }
 
 pub trait Backend: Clone + Send + Sync + 'static {
+    /// Retained decisions use a version-bound, revoke-only form. The writer
+    /// reads the terms from the authoritative decision.
+    fn retained_character_revocation(&self) -> bool {
+        false
+    }
+
     fn game_sanction_issuer(&self) -> Option<&dyn GameSanctionIssuer> {
         None
     }
@@ -484,7 +495,10 @@ pub async fn execute<A: AccountStateReader, B: Backend>(
             Command::Sanction { create: true, .. }
                 | Command::CharacterSanction { create: true, .. }
         ) && version != 1)
-        || (matches!(command, Command::CharacterSanction { .. }) && !uuid_v7(id))
+        || (matches!(
+            command,
+            Command::CharacterSanction { .. } | Command::RevokeCharacterSanction
+        ) && !uuid_v7(id))
         || (matches!(command, Command::IssueGameSanction(_)) && (version != 1 || !game_id(id)))
     {
         return Err(Error::Invalid);

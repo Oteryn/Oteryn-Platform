@@ -26,27 +26,33 @@ pub(super) struct Sanction {
 
 const HISTORY: &str = "
     WITH decisions AS (
-        SELECT id, category, public_reason, effective_at, expires_at, status,
+        SELECT id, account_id, category, status, public_reason, effective_at, expires_at,
                acknowledged_at, lock_version, created_at, NULL::uuid AS character_id
         FROM sanctions
-        WHERE account_id = $1 AND status <> 'pending'
-          AND (expires_at IS NOT NULL OR approved_by IS NOT NULL)
+        WHERE account_id = $1 AND ($2::uuid IS NULL OR id = $2)
+          AND status <> 'pending' AND (expires_at IS NOT NULL OR approved_by IS NOT NULL)
         UNION ALL
-        SELECT id, profile, public_reason,
-               to_timestamp(effective_at_ms::double precision / 1000),
-               to_timestamp(expires_at_ms::double precision / 1000),
-               CASE WHEN revoked THEN 'revoked' ELSE 'active' END,
-               NULL::timestamptz, revision, created_at, character_id
+        SELECT id, account_id, profile, CASE WHEN revoked THEN 'revoked' ELSE 'active' END,
+               public_reason, to_timestamp(effective_at_ms / 1000.0),
+               to_timestamp(expires_at_ms / 1000.0), NULL, revision, created_at, character_id
         FROM support_enforcement_decisions
-        WHERE account_id = $1
+        WHERE account_id = $1 AND ($2::uuid IS NULL OR id = $2)
+          AND NOT EXISTS (SELECT 1 FROM sanctions WHERE id = support_enforcement_decisions.id)
         UNION ALL
-        SELECT q.id, q.profile, q.public_reason, to_timestamp(q.effective_at),
-               to_timestamp(q.expires_at), q.status, NULL::timestamptz,
-               q.lock_version - (a.version - 1), q.created_at, q.character_id
-        FROM support_staff_enforcement q
-        JOIN support_appeal_workflows a ON a.sanction_id = q.id AND a.owner_id = q.account_id
-        WHERE q.account_id = $1 AND q.character_id IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM support_enforcement_decisions d WHERE d.id = q.id)
+        SELECT a.sanction_id, a.owner_id, CASE d.kind WHEN 1 THEN 'MUTE' WHEN 2 THEN 'JAIL' END,
+               CASE WHEN d.revoked THEN 'revoked' ELSE 'active' END, d.reason_text,
+               to_timestamp(d.starts_at_ms / 1000.0), to_timestamp(d.ends_at_ms / 1000.0),
+               NULL, d.decision_revision, a.created_at, d.character_id
+        FROM support_appeal_workflows a
+        JOIN LATERAL (
+            SELECT account_id, character_id, kind, revoked, reason_text, starts_at_ms, ends_at_ms, decision_revision
+            FROM support_sanction_export_revisions
+            WHERE sanction_stream_id = a.sanction_id ORDER BY decision_revision DESC LIMIT 1
+        ) d ON d.account_id = a.owner_id AND d.kind IN (1, 2)
+        WHERE a.owner_id = $1 AND ($2::uuid IS NULL OR a.sanction_id = $2)
+          AND NOT a.typed_enforcement
+          AND NOT EXISTS (SELECT 1 FROM sanctions WHERE id = a.sanction_id)
+          AND NOT EXISTS (SELECT 1 FROM support_enforcement_decisions WHERE id = a.sanction_id)
     )
     SELECT s.id, s.category, s.character_id, s.public_reason, s.effective_at, s.expires_at,
         CASE
@@ -58,8 +64,7 @@ const HISTORY: &str = "
         COALESCE(a.status, 'none') AS appeal_status, a.message, a.outcome,
         s.lock_version + (COALESCE(a.version, 1) - 1) AS version
     FROM decisions s
-    LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id AND a.owner_id = $1
-    WHERE ($2::uuid IS NULL OR s.id = $2)
+    LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id AND a.owner_id = s.account_id
     ORDER BY s.created_at DESC, s.id DESC LIMIT $3 OFFSET $4";
 
 impl Sanction {
@@ -132,13 +137,18 @@ pub(super) async fn change(
     .bind(owner)
     .fetch_optional(&mut *tx)
     .await?;
-    let typed: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM support_enforcement_decisions WHERE id = $1 AND account_id = $2 FOR UPDATE",
-    )
-    .bind(id)
-    .bind(owner)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let typed: Option<Uuid> = if admission.is_none() {
+        sqlx::query_scalar(
+            "SELECT id FROM support_enforcement_decisions WHERE id = $1 AND account_id = $2
+             AND NOT EXISTS (SELECT 1 FROM sanctions WHERE id = $1) FOR UPDATE",
+        )
+        .bind(id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?
+    } else {
+        None
+    };
     if admission.is_some() || typed.is_some() {
         // Older decisions can exist without an appeal row. Initialize on first write.
         sqlx::query(
@@ -155,10 +165,11 @@ pub(super) async fn change(
     }
     let workflow_version: i64 = sqlx::query_scalar(
         "SELECT version FROM support_appeal_workflows
-         WHERE sanction_id = $1 AND owner_id = $2 FOR UPDATE",
+         WHERE sanction_id = $1 AND owner_id = $2 AND typed_enforcement = $3 FOR UPDATE",
     )
     .bind(id)
     .bind(owner)
+    .bind(typed_revision.is_some())
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;

@@ -180,6 +180,10 @@ impl Backend for StaffSupport {
         self.sanctions_enabled && self.policy_revision.is_some()
     }
 
+    fn retained_character_revocation(&self) -> bool {
+        true
+    }
+
     async fn prepare(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -498,7 +502,7 @@ impl StaffSupport {
                          THEN 'withdrawn' ELSE q.status END AS status,
                     q.message AS public_message,q.outcome AS public_outcome,
                     coalesce(d.moderator_notes,q.moderator_notes) AS private_message,
-                    q.account_id,q.category,q.effective_at,q.expires_at,q.appeal_status,
+                    q.account_id,coalesce(q.profile,q.category) AS category,q.effective_at,q.expires_at,q.appeal_status,
                     q.character_id,q.profile,d.id IS NOT NULL AS typed,d.command_revision,
                     c.operation_id,r.receipt_revision,decode(r.result_digest,'hex') AS result_digest,r.state AS result_state
                  FROM support_staff_sanction_queue q
