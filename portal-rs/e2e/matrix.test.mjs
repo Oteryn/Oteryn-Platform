@@ -34,8 +34,8 @@ test('qualification rejects missing route or navigation cases and mismatched evi
   const navigation = navigationCoverage(inventory, navEvidence);
   assert.deepEqual(navigation.filter(row => row.result === 'UNCOVERED').map(row => row.section),
     [missingSection]);
-  for (const section of ['atlas-bestiary', 'account-dashboard', 'item-journal',
-    'player-journal', 'wiki-places']) {
+  assert.ok(!navigation.some(row => row.section === 'atlas-bestiary'));
+  for (const section of ['account-dashboard', 'item-journal', 'player-journal', 'wiki-places']) {
     assert.ok(navigation.some(row => row.section === section && row.result === 'PASS'), section);
   }
   const navProbe = { section: missingSection };

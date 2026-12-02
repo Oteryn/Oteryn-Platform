@@ -197,6 +197,9 @@ pub(super) async fn prepare_admission(
         if account_lock? != Some(AccountState::Active) {
             return Err(Error::SecurityDenied.into());
         }
+        // A credential revocation can expire this attempt while it waits for the
+        // account lock. Report that terminal state before checking a live grant.
+        let valid_for_seconds = wire::replay_validity(expires, now(&mut tx).await?)?;
         let committed: Option<i64> = row
             .try_get("security_generation")
             .map_err(|_| Error::ReconciliationRequired)?;
@@ -211,7 +214,7 @@ pub(super) async fn prepare_admission(
         if committed.is_none() || committed != current {
             return Err(Error::SecurityDenied.into());
         }
-        let response = wire::replay(&body, expires, now(&mut tx).await?)?;
+        let response = wire::replay(&body, valid_for_seconds)?;
         authority.validate_replay(&mut tx, request, &body).await?;
         // A signed grant is stored as its signing input only (contract §6.1);
         // Ed25519 is deterministic, so re-signing returns the same token.
@@ -230,7 +233,7 @@ pub(super) async fn prepare_admission(
             .await
             .map_err(|_| Error::ReconciliationRequired)?;
         let at_ms = now(&mut tx).await?;
-        let response = wire::replay(&body, expires, at_ms)?;
+        let response = wire::replay(&body, wire::replay_validity(expires, at_ms)?)?;
         let at = at_ms / 1000;
         let token = signer
             .resign_async(

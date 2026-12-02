@@ -40,6 +40,7 @@ game-status = Game status
 game-unavailable = Temporarily unavailable.
 qualification-title = Payment qualification
 qualification-live = Live provider
+qualification-live-unavailable = Unavailable · Stripe production is not configured
 qualification-stripe-configured = Configured for Stripe
 qualification-checkout = Sandbox coin checkout
 qualification-webhook = Signed provider webhook

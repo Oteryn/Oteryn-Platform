@@ -109,6 +109,8 @@ function gameCertificate(name, dnsName){
 const commandIdentity='character-commands.e2e.oteryn.test';
 gameCertificate('character-commands', commandIdentity);
 env.PORTAL_CHARACTER_COMMAND_IDENTITIES=JSON.stringify({[commandIdentity]:[]});
+// Exercise a qualified Platform export without claiming live Game enforcement.
+env.PORTAL_SECURITY_REVOCATION_EXPORT_IDENTITY='security-revocation.e2e.oteryn.test';
 const character=gameCertificate('closure-character'),portfolio=gameCertificate('closure-portfolio');
 const gameProducer=createGameClosureProducer({baseURL:internalOrigin,ca:fs.readFileSync(`${scratch}/ca.pem`),character,portfolio});
 Object.assign(env,{

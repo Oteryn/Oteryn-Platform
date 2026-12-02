@@ -134,15 +134,31 @@ async fn publish_refuses_permission_revoked_while_waiting_on_guide() -> TestResu
         .bind(id)
         .execute(&mut *blocker)
         .await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
     let actor = db.actor;
     let task = tokio::spawn(async move { repo.transition(actor, id, 2, Action::Publish).await });
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND datid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND wait_event_type='Lock' AND query LIKE 'SELECT id,status,version,revision_version,entity_key FROM wiki_guides%')").bind(&db.schema).fetch_one(&db.pool).await?;
-            if waiting { return Ok::<_, sqlx::Error>(()); }
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM pg_stat_activity
+                    WHERE application_name=$1 AND datname=current_database()
+                      AND wait_event_type='Lock' AND $2=ANY(pg_blocking_pids(pid))
+                )",
+            )
+            .bind(&db.schema)
+            .bind(blocker_pid)
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
             tokio::task::yield_now().await;
         }
-    }).await??;
+    })
+    .await??;
     let manager = CheckContext {
         account: Uuid::now_v7(),
         ..db.actor

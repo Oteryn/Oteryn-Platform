@@ -499,6 +499,9 @@ async fn db_retained_attempt_denies_stale_generation_and_preserves_conflict() ->
     assert_eq!(admitted.0, StatusCode::OK);
     assert_eq!(retry.0, StatusCode::OK);
     assert!(wire::token(&admitted.1)? == wire::token(&retry.1)?);
+    let original_expiry: i64 = sqlx::query_scalar("SELECT expires_at_ms FROM native_admissions")
+        .fetch_one(&db.pool)
+        .await?;
     // Run the production trigger body against the reduced account fixture.
     sqlx::raw_sql("ALTER TABLE accounts ADD COLUMN password_hash text, ADD COLUMN status text, ADD COLUMN email text, ADD COLUMN login_mfa_required boolean")
         .execute(&db.pool).await?;
@@ -526,6 +529,19 @@ async fn db_retained_attempt_denies_stale_generation_and_preserves_conflict() ->
             Error::AttemptConflict.body(Some(ATTEMPT))
         )
     );
+    assert_eq!(
+        send(app.clone(), CURRENT, body()).await?,
+        (
+            StatusCode::CONFLICT,
+            Error::GrantExpired.body(Some(ATTEMPT))
+        )
+    );
+    // Even an attempt whose expiry was not cleared must pass the generation
+    // fence before the issuer re-signs its retained grant.
+    sqlx::query("UPDATE native_admissions SET expires_at_ms=$1")
+        .bind(original_expiry)
+        .execute(&db.pool)
+        .await?;
     let stale = send(app, CURRENT, body()).await?;
     assert_eq!(db.count().await?, 1);
     db.close().await?;

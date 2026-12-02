@@ -383,13 +383,18 @@ pub(super) fn scope(raw: &[u8]) -> Result<(Uuid, Uuid, Endpoint), Error> {
         serde_json::from_slice(raw).map_err(|_| Error::ReconciliationRequired)?;
     Ok((success.world_id, success.channel_id, success.endpoint))
 }
-pub(super) fn replay(raw: &[u8], expires: i64, now: i64) -> Result<Vec<u8>, Error> {
-    if expires - now < 1000 {
+pub(super) fn replay_validity(expires: i64, now: i64) -> Result<i64, Error> {
+    let seconds = expires.saturating_sub(now) / 1000;
+    if seconds < 1 {
         return Err(Error::GrantExpired);
     }
+    Ok(seconds)
+}
+
+pub(super) fn replay(raw: &[u8], valid_for_seconds: i64) -> Result<Vec<u8>, Error> {
     let mut success: Success =
         serde_json::from_slice(raw).map_err(|_| Error::ReconciliationRequired)?;
-    success.grant.valid_for_seconds = (expires - now) / 1000;
+    success.grant.valid_for_seconds = valid_for_seconds;
     encode_success(&success)
 }
 

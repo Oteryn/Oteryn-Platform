@@ -20,12 +20,20 @@ for(const section of inventory.sections) test(navigationCase(section),async({pag
  expect(response.status(),path).toBe(unavailable.has(section.section)?503:200);
  if(response.status()===503)expect(response.headers()['cache-control']).toContain('no-store');
  await assertShell(page);
- const currentLinks = page.locator(`header a[href="${path}"], #podglad-konta a[href="${path}"], footer.foot a[href="${path}"]`);
- expect(await currentLinks.count(), `published destination ${path}`).toBeGreaterThan(0);
- const labels = await currentLinks.allTextContents();
- expect(labels.every(text => text.trim().length > 0), 'each route has a readable label').toBe(true);
- const states = await currentLinks.evaluateAll(links => links.map(link => link.getAttribute('aria-current')));
- expect(states, 'an active link identifies the current route').toContain('page');
+ const destination = `a[href="${path}"]:not([hreflang])`;
+ const currentLinks = page.locator(`header ${destination}, #podglad-konta ${destination}, footer.foot ${destination}`);
+ if (section.section === 'wiki-places') {
+   // The local profile has no qualified Places source. The route stays
+   // addressable, and the published Wiki parent is the active destination.
+   await expect(currentLinks).toHaveCount(0);
+   await expect(page.locator(`header a[href="/${lang}/wiki"][aria-current="page"]`)).toHaveCount(1);
+ } else {
+   expect(await currentLinks.count(), `published destination ${path}`).toBeGreaterThan(0);
+   const labels = await currentLinks.allTextContents();
+   expect(labels.every(text => text.trim().length > 0), 'each route has a readable label').toBe(true);
+   const states = await currentLinks.evaluateAll(links => links.map(link => link.getAttribute('aria-current')));
+   expect(states, 'an active link identifies the current route').toContain('page');
+ }
  expect(errors).toEqual([]);
  await info.attach('navigation-coverage', {body: JSON.stringify({
    section: section.section, actor: 'player', profile: process.env.PORTAL_E2E_MATRIX_PROFILE,

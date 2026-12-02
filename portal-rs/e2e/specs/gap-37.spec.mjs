@@ -316,9 +316,11 @@ test('independent player pages hide links and resources for disabled features', 
     await expect(page.locator('main textarea[name=body]')).toBeVisible();
     expect((await page.request.get(route(reports))).status()).toBe(503);
     await csrfRejected(page, route(note), {body: 'Must not save'});
-    const token = await page.locator('main input[name=_csrf]').inputValue();
+    const fields = await page.locator('main form:has(textarea[name=body])').evaluate(
+      form => Object.fromEntries(new FormData(form)),
+    );
     const save = body => page.request.post(route(note), {
-      form: { _csrf: token, body }, headers: { origin: portal.origin }, maxRedirects: 0,
+      form: { ...fields, body }, headers: { origin: portal.origin }, maxRedirects: 0,
     });
     const invalid = await save('a'.repeat(4001));
     expect(invalid.status()).toBe(422);

@@ -48,7 +48,7 @@ impl Qualification {
             {
                 "qualification-stripe-configured"
             } else {
-                "unavailable"
+                "qualification-live-unavailable"
             },
         );
         let configured = |value| {

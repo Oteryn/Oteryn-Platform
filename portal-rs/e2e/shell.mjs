@@ -21,7 +21,9 @@ async function assertModuleNavigation(page) {
   const active = await page.locator(shellLinks).evaluateAll(nodes => nodes
     .filter(n => n.getAttribute('aria-current') === 'page' && !n.hasAttribute('hreflang'))
     .map(n => n.pathname));
-  const destinations = await page.locator(shellLinks).evaluateAll(nodes => nodes.map(n => n.pathname));
+  const destinations = await page.locator(shellLinks).evaluateAll(nodes => nodes
+    .filter(n => !n.hasAttribute('hreflang'))
+    .map(n => n.pathname));
   const available = new Set(destinations.map(pathKey));
   const current = pathKey(new URL(page.url()).pathname);
   const matches = [...registry.map(s => '/' + s.path.replace(/^\//, '')), ...additionalDestinations].map(pathKey)

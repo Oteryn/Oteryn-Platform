@@ -1606,8 +1606,27 @@ async fn lock_order_topup_and_refund_prepare_account_before_intent() -> TestResu
 #[tokio::test]
 async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestResult {
     use oteryn_admin::commerce::*;
-    // A child process supplies enabled configuration without racing global
-    // environment mutation against the rest of the test suite.
+    const RECEIVER: &str = "OTERYN_AUDIT3_REFUND_RECEIVER";
+    const TEST_KEY: &str = "audit3-only-browser-refund-key-012";
+    // The browser receiver must be qualified even while the refund consumer
+    // is paused. Isolate both configurations from parallel tests.
+    let test = "worker::tests::disabled_consumers_preserve_approved_refund_and_resume_once";
+    if std::env::var_os(RECEIVER).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(RECEIVER, "1")
+            .env("OTERYN_ENV", "testing")
+            .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
+            .env("OTERYN_SHOP_TEST_PAYMENT_KEY", TEST_KEY)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "paused refund fixture failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
     if let Ok(schema) = std::env::var("OTERYN_AUDIT3_REFUND_SCHEMA") {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let pool = outbox::PgPoolOptions::new()
@@ -1654,7 +1673,7 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
     let adapter = || -> Result<TestPaymentAdapter, Box<dyn std::error::Error>> {
         Ok(TestPaymentAdapter::new(
             db.pool.clone(),
-            oteryn_payments::TestProvider::new(&[7; 32])?,
+            oteryn_payments::TestProvider::new(TEST_KEY.as_bytes())?,
             oteryn_payments::PaymentFlags { enabled: true },
         ))
     };
@@ -1751,12 +1770,9 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
     assert_eq!(dead, 0);
     assert_eq!(outbox::counts(&db.pool).await?.dead, 1);
     let key_file = tempfile::NamedTempFile::new()?;
-    std::fs::write(key_file.path(), [7u8; 32])?;
+    std::fs::write(key_file.path(), TEST_KEY)?;
     let output = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "worker::tests::disabled_consumers_preserve_approved_refund_and_resume_once",
-        ])
+        .args(["--exact", test, "--nocapture"])
         .env("OTERYN_AUDIT3_REFUND_SCHEMA", &db.schema)
         .env("OTERYN_ADMIN_COMMERCE", "true")
         .env("OTERYN_REFUNDS_ENABLED", "true")
@@ -1782,7 +1798,7 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         crate::account_lifecycle_http::request_test_termination(&db.pool, buyer).await?,
         Err(oteryn_identity::termination::Error::UnknownState)
     ));
-    let provider = oteryn_payments::TestProvider::new(&[7; 32])?;
+    let provider = oteryn_payments::TestProvider::new(TEST_KEY.as_bytes())?;
     let payments = oteryn_payments::Payments::new(
         db.pool.clone(), provider.clone(), crate::shop_web::Accounts(db.pool.clone()),
         oteryn_payments::PaymentFlags { enabled: true },
