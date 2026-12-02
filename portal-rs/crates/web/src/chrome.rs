@@ -100,6 +100,19 @@ pub async fn with_chrome(
             || matches!(local, "pass" | "atlas/places"))
     {
         use axum::response::IntoResponse;
+        // The Atlas viewer can omit this optional layer when there is no session.
+        if local == "atlas/places"
+            && request
+                .headers()
+                .get("x-oteryn-atlas-layer")
+                .is_some_and(|value| value == "hunting-places")
+        {
+            return (
+                axum::http::StatusCode::NO_CONTENT,
+                [(header::CACHE_CONTROL, "private, no-store")],
+            )
+                .into_response();
+        }
         return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
     }
     let mut chrome = shell.registry.chrome(lang, &path, account);

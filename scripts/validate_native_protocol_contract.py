@@ -71,12 +71,12 @@ offer = parsed["gateway-offer.json"]["gameplay_offer"]["candidates"]
 native = [item for item in offer if item.get("family") == "oteryn"]
 if len(native) != 1 or native[0].get("native_protocol_version") != 1:
     fail("fixture offer must contain exactly one authorized native descriptor")
+native_identity = {"family": "oteryn", "native_protocol_version": 1, "transport": "tcp.tls13.protobuf.be32.v1"}
 selection = parsed["gateway-selection.json"]["gameplay_selection"]
-if selection.get("family") != "oteryn" or selection.get("native_protocol_version") != 1:
+if any(selection.get(field) != value for field, value in native_identity.items()):
     fail("fixture selection is not the authorized native tuple")
 manifest = parsed["manifest.json"]
-identity = manifest["native_identity"]
-if identity != {"family": "oteryn", "native_protocol_version": 1, "transport": "tcp.tls13.protobuf.be32.v1"}:
+if manifest["native_identity"] != native_identity:
     fail("native identity is not the single authorized tuple")
 if manifest["schema_revision"] != 2 or manifest["schema_sha256"] != schema_sha:
     fail("fixture manifest schema provenance mismatch")
