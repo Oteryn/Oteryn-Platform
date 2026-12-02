@@ -41,6 +41,10 @@ synchronizer CSRF token.
 - `DELETE /atlas/private-markers/{id}`: owner-scoped, 204 or 404.
 - `POST /atlas/map-reports`: same location shape, description 10–2000 characters,
   201 after durable insertion into `atlas_map_reports`.
+- Both POSTs accept an `operation_id` UUID. The browser reuses it when retrying
+  the same payload. An exact replay of a stored annotation returns the original
+  success before quota or current-publication checks. Reuse with changed fields
+  returns 409. Older clients without an operation ID retain single-attempt writes.
 
 Both POST routes require the current publication UUID as `version`. The
 transaction checks that publication remains active until insertion commits.

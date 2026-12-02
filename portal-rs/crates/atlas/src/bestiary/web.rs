@@ -86,20 +86,28 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
             },
         ),
     };
-    router(pool, enabled(), Arc::new(Unavailable)).layer(Extension(viewer))
+    router_with_source(pool, enabled(), None).layer(Extension(viewer))
 }
 
 #[derive(Clone)]
 struct LandingState {
     pool: sqlx::PgPool,
-    enabled: bool,
+    source: Option<Arc<dyn Source>>,
 }
 
 /// Add a `crate::web::Viewer` request extension to enable the shared map.
 pub fn router(pool: sqlx::PgPool, enabled: bool, source: Arc<dyn Source>) -> Router {
+    router_with_source(pool, enabled, Some(source))
+}
+
+fn router_with_source(
+    pool: sqlx::PgPool,
+    enabled: bool,
+    source: Option<Arc<dyn Source>>,
+) -> Router {
     let state = LandingState {
         pool: pool.clone(),
-        enabled,
+        source: if enabled { source.clone() } else { None },
     };
     let mut routes = Router::new()
         .route("/{lang}/atlas/bestiary", get(landing))
@@ -108,7 +116,7 @@ pub fn router(pool: sqlx::PgPool, enabled: bool, source: Arc<dyn Source>) -> Rou
         routes = routes.merge(
             Router::new()
                 .route("/{lang}/atlas/bestiary/{character}", get(page))
-                .with_state(source),
+                .with_state(source.unwrap_or_else(|| Arc::new(Unavailable))),
         );
     }
     routes
@@ -123,7 +131,6 @@ enum LandingContent {
     SignIn,
     Characters(Vec<(Uuid, String)>),
     Unavailable,
-    JournalUnavailable,
 }
 
 #[derive(Template)]
@@ -137,9 +144,7 @@ struct Landing<'a> {
 fn landing_view(lang: &str, view: LandingContent) -> Response {
     let code = match view {
         LandingContent::SignIn | LandingContent::Characters(_) => StatusCode::OK,
-        LandingContent::Unavailable | LandingContent::JournalUnavailable => {
-            StatusCode::SERVICE_UNAVAILABLE
-        }
+        LandingContent::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     };
     let result = Text::new(lang).and_then(|text| {
         Landing { lang, text, view }
@@ -173,14 +178,43 @@ async fn landing(
         };
         return landing_view(&lang, view);
     };
-    if !state.enabled {
+    let Some(source) = state.source else {
         return landing_view(&lang, LandingContent::Unavailable);
-    }
+    };
+    let Ok(now) = now_ms() else {
+        return landing_view(&lang, LandingContent::Unavailable);
+    };
     let Ok(tx) = state.pool.begin().await else {
         return landing_view(&lang, LandingContent::Unavailable);
     };
     match CollectionEvidence::characters(tx, account).await {
-        Ok(characters) => landing_view(&lang, LandingContent::Characters(characters)),
+        Ok(characters) => {
+            if characters.is_empty() {
+                return landing_view(&lang, LandingContent::Characters(characters));
+            }
+            let mut available = Vec::new();
+            for (character, name) in characters {
+                if load_map(
+                    source.as_ref(),
+                    account,
+                    character,
+                    &lang,
+                    &Filters::default(),
+                    now,
+                )
+                .await
+                .is_ok()
+                {
+                    available.push((character, name));
+                }
+            }
+            let view = if available.is_empty() {
+                LandingContent::Unavailable
+            } else {
+                LandingContent::Characters(available)
+            };
+            landing_view(&lang, view)
+        }
         Err(oteryn_playerdata::store::Error::Denied) => StatusCode::FORBIDDEN.into_response(),
         Err(_) => landing_view(&lang, LandingContent::Unavailable),
     }
@@ -205,6 +239,14 @@ fn status(e: Error) -> StatusCode {
         Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
+fn now_ms() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|v| u64::try_from(v.as_millis()).ok())
+        .ok_or(Error::Unavailable)
+}
+
 async fn page(
     State(source): State<Arc<dyn Source>>,
     Path((lang, character)): Path<(String, Uuid)>,
@@ -216,13 +258,8 @@ async fn page(
     let Some(account) = session.account_id().await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let now = match SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|v| u64::try_from(v.as_millis()).ok())
-    {
-        Some(now) => now,
-        None => return unavailable(&lang),
+    let Ok(now) = now_ms() else {
+        return unavailable(&lang);
     };
     match owner_page(
         source.as_ref(),
@@ -302,7 +339,7 @@ async fn owner_page(
 }
 
 fn unavailable(lang: &str) -> Response {
-    landing_view(lang, LandingContent::JournalUnavailable)
+    landing_view(lang, LandingContent::Unavailable)
 }
 
 /// Reusable authenticated actor-to-result path; never accepts an account from a

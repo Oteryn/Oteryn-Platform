@@ -4,6 +4,7 @@ import {test, expect} from '../fixtures.mjs';
 import {login, password, pool, submit} from '../helpers.mjs';
 import {action, isolatedAdmin, loginWithRecoveryCode, query} from '../staff-rbac-helpers.mjs';
 import {listing, uuid7} from '../game-sim-helpers.mjs';
+import {withAtlasPublication} from '../public-depth-helpers.mjs';
 
 const ownership = test.extend({
   players: [async ({browser}, use, info) => {
@@ -610,7 +611,7 @@ ownership('character service read, schedule, cancel and rename are owner-only', 
 });
 
 
-ownership('Atlas marker list and deletion enforce the marker owner', async ({players: {a, b}}) => {
+ownership('Atlas marker list and deletion enforce the marker owner', async ({players: {a, b}}) => withAtlasPublication(async version => {
   const path = '/atlas/private-markers';
   const label = `Private marker ${randomUUID()}`;
   const headers = (page, token) => ({
@@ -622,12 +623,16 @@ ownership('Atlas marker list and deletion enforce the marker owner', async ({pla
     return response.json();
   }
   const aToken = (await markers(a.page)).csrf_token;
+  const point = {x: 100, y: 200, floor: 7};
+  const authorized = headers(a.page, aToken);
+  const missingVersion = await a.page.request.post(path, {data: {...point, text: label}, headers: authorized});
+  expect(missingVersion.status()).toBe(422);
   const create = await a.page.request.post(path, {
-    data: {x: 100, y: 200, floor: 7, text: label}, headers: headers(a.page, aToken),
+    data: {version, ...point, text: label}, headers: authorized,
   });
   expect(create.status()).toBe(201);
   const {id} = await create.json();
-  expect((await markers(a.page)).markers).toContainEqual({id, x: 100, y: 200, floor: 7, label});
+  expect((await markers(a.page)).markers).toContainEqual({id, version, ...point, label});
   const foreign = await markers(b.page);
   expect(foreign.markers.some((marker) => marker.id === id || marker.label === label)).toBe(false);
   const snapshot = () => query('SELECT * FROM atlas_private_markers WHERE id=$1', [id]);
@@ -639,7 +644,7 @@ ownership('Atlas marker list and deletion enforce the marker owner', async ({pla
     headers: headers(a.page, aToken),
   })).status()).toBe(204);
   expect(await snapshot()).toEqual([]);
-});
+}));
 
 const nativeClient = '019a0000-0000-7000-8000-0000000c11e7';
 const callback = 'https://localhost:18443/__oauth/callback';
@@ -798,7 +803,7 @@ ownership('Atlas bestiary and Collection fail closed with only a verified roster
   await check(a.page, collection, {...options, status: 403});
 });
 
-ownership('Bazaar promotion form is scoped to the seller', async ({players: {a, b, lang}, operator, request}) => {
+ownership('Bazaar promotion refuses checkout while the configured adapters are pending', async ({players: {a, b, lang}, operator, request}) => {
   await view(operator, `/admin/${lang}/bazaar`);
   await submit(operator, 'form:has(input[value=fees])', {
     promotion_price: '50', reason: 'Disposable ownership promotion quote',
@@ -812,20 +817,18 @@ ownership('Bazaar promotion form is scoped to the seller', async ({players: {a, 
   const guest = await request.get(path, {maxRedirects: 0});
   expect(guest.status()).toBe(303);
   expect(guest.headers().location).toBe(`/${lang}/login`);
-  await view(a.page, path);
-  const form = await a.page.locator('main form').first().evaluate((node) => {
-    const {id, fee_revision, amount} = Object.fromEntries(new FormData(node));
-    return {id, fee_revision, amount};
-  });
-  expect(form.amount).toBe('50');
+  const {id: revision} = (await query('SELECT id FROM bazaar_fee_revisions ORDER BY created_at DESC,id DESC LIMIT 1'))[0];
+  const form = {id: randomUUID(), fee_revision: revision, amount: '50'};
   const snapshot = () => query(`
     SELECT (SELECT jsonb_agg(p ORDER BY p.id) FROM bazaar_promotions p WHERE listing_id=$1) AS promotions,
            (SELECT jsonb_agg(e ORDER BY e.id) FROM wallet_entries e WHERE operation_id=$2) AS debits
   `, [id, form.id]);
-  const options = {status: 403, privateValues: [form.fee_revision, id, form.id], snapshot};
-  await check(b.page, path, options);
-  const token = await csrf(b.page, `/${lang}/shop/coins`);
-  await check(b.page, path, {...options, method: 'POST', token, form});
+  const options = {status: 403, privateValues: [revision, id, form.id], snapshot};
+  for (const actor of [a, b]) {
+    await check(actor.page, path, options);
+    const token = await csrf(actor.page, `/${lang}/shop/coins`);
+    await check(actor.page, path, {...options, method: 'POST', token, form});
+  }
 });
 
 ownership('MFA trusted-device removal requires the device owner', async ({players: {a, b, lang}}) => {

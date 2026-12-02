@@ -336,13 +336,42 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         .await?,
         "rejected"
     );
+    let publication: Uuid = sqlx::query_scalar(
+        "INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id",
+    ).fetch_one(&pool).await?;
+    let replacement: Uuid = sqlx::query_scalar(
+        "INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('b',40),'ready') RETURNING id",
+    ).fetch_one(&pool).await?;
     let atlas_report: Uuid = sqlx::query_scalar(
-        "INSERT INTO atlas_map_reports(account_id,x,y,floor,description,created_at)
-         VALUES($1,123,456,7,'Correct the trail marker',now()-interval '35 days') RETURNING id",
+        "INSERT INTO atlas_map_reports(account_id,x,y,floor,description,created_at,world_version_id)
+         VALUES($1,123,456,7,'Correct the trail marker',now()-interval '35 days',$2) RETURNING id",
     )
     .bind(owner)
+    .bind(publication)
     .fetch_one(&pool)
     .await?;
+    sqlx::query("UPDATE world_active_version SET version_id=$1 WHERE singleton")
+        .bind(replacement)
+        .execute(&pool)
+        .await?;
+    for path in [
+        "/admin/moderation/reports".to_owned(),
+        format!("/admin/moderation/reports/{atlas_report}"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("host", &host)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+        assert!(html.contains(&publication.to_string()));
+        assert!(!html.contains(&replacement.to_string()));
+    }
     sqlx::query("UPDATE accounts SET locale='pl' WHERE id=$1")
         .bind(owner)
         .execute(&pool)
@@ -376,6 +405,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         .find(|row| row.id == atlas_report)
         .ok_or("recently decided Atlas report missing from history")?;
     assert_eq!(atlas.status, "rejected");
+    assert!(atlas.target_reference.contains(&publication.to_string()));
     assert_eq!(atlas.public_outcome.as_deref(), Some("Missing detail"));
     let notice: String = sqlx::query_scalar(
         "SELECT body FROM notifications WHERE account_id=$1 AND body LIKE '%Missing detail%'",

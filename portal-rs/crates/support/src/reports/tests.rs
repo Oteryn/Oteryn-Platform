@@ -267,6 +267,7 @@ async fn postgres_atlas_history_retains_decisions_after_assignee_removal() -> Te
     );
     let report = reports.get(owner, id).await?;
     assert_eq!(report.public_outcome.as_deref(), Some("Trail updated"));
+    assert!(report.target_reference.contains("Unknown publication"));
     db.close().await
 }
 

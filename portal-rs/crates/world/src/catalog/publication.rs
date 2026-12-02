@@ -475,12 +475,16 @@ impl CatalogStore {
         Ok(rows)
     }
     pub async fn get_entity(&self, kind: &str, key: &str) -> Result<Option<Entity>> {
+        Ok(self.get_entities(kind, &[key]).await?.pop())
+    }
+
+    pub async fn get_entities(&self, kind: &str, keys: &[&str]) -> Result<Vec<Entity>> {
         let version = self.selected_kind(kind).await?;
-        let entity = sqlx::query_as("SELECT e.version_id,e.kind,e.key,e.data FROM world_entities e JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed JOIN world_catalog_versions cv ON cv.version_id=e.version_id JOIN world_catalog_publication p ON p.snapshot_id=cv.snapshot_id WHERE p.singleton AND e.version_id=$1 AND e.kind=$2 AND e.key=$3 AND e.publishable")
-            .bind(version).bind(kind).bind(key).fetch_optional(&self.pool).await.map_err(|_|Error::Unavailable)?;
+        let entities = sqlx::query_as("SELECT e.version_id,e.kind,e.key,e.data FROM world_entities e JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed JOIN world_catalog_versions cv ON cv.version_id=e.version_id JOIN world_catalog_publication p ON p.snapshot_id=cv.snapshot_id WHERE p.singleton AND e.version_id=$1 AND e.kind=$2 AND e.key=ANY($3) AND e.publishable")
+            .bind(version).bind(kind).bind(keys).fetch_all(&self.pool).await.map_err(|_|Error::Unavailable)?;
         if self.active_version_id().await? != Some(version) {
             return Err(Error::Unavailable);
         }
-        Ok(entity)
+        Ok(entities)
     }
 }

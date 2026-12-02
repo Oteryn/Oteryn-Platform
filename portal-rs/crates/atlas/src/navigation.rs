@@ -20,12 +20,5 @@ pub fn register(registry: &mut Registry) {
         Group::World,
         false,
     );
-    registry.section(
-        true,
-        "atlas-bestiary",
-        "shell-atlas-bestiary",
-        "atlas/bestiary",
-        Group::World,
-        false,
-    );
+    // The configured Bestiary has no qualified owner-data source yet.
 }

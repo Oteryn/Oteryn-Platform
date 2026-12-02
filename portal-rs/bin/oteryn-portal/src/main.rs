@@ -322,7 +322,14 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             )?);
             let app = app.merge(oteryn_payments::account::configured_router(db.clone()));
             let app = app.merge(coin_purchases::configured_router(db.clone()));
-            let app = app.merge(oteryn_atlas::web::configured_router(db.clone()));
+            let wiki =
+                oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone());
+            let wiki_links: std::sync::Arc<dyn oteryn_atlas::web::WikiLinks> =
+                std::sync::Arc::new(wiki.clone());
+            let app = app.merge(
+                oteryn_atlas::web::configured_router(db.clone())
+                    .layer(axum::Extension(wiki_links.clone())),
+            );
             let app = app.merge(login_http::configured_router(db.clone()));
             let app = app.merge(oteryn_content::pages::configured_router(db.clone())?);
             let app = app.merge(oteryn_content::events::web::configured_router(db.clone())?);
@@ -375,10 +382,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_bazaar::history::router(db.clone(), &origin));
             let app = app.merge(reset_http::configured_router(db.clone()));
             let app = app.merge(passkeys_http::configured_router(db.clone())?);
-            let app = oteryn_wiki::entities::mount(
-                app,
-                oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone()),
-            );
+            let app = oteryn_wiki::entities::mount(app, wiki);
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
             let app = app.merge(credentials_http::configured_router(db.clone()));
             let app = app.merge(export_http::router(
@@ -417,7 +421,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_support::tickets::configured_staff_router(
                 db.clone(),
             )?);
-            let app = app.merge(oteryn_atlas::spawns::configured_router(db.clone()));
+            let app = app.merge(
+                oteryn_atlas::spawns::configured_router(db.clone())
+                    .layer(axum::Extension(wiki_links)),
+            );
             let app = app.layer(axum::middleware::from_fn(
                 oteryn_atlas::spawns::viewer_policy,
             ));
