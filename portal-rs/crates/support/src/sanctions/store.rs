@@ -545,7 +545,7 @@ impl Service {
         context: CheckContext,
         binding: (Uuid, i64),
         command: &Command,
-        notifications: &oteryn_notify::Notifications,
+        notifications: Option<&oteryn_notify::Notifications>,
     ) -> Result<(Value, Value), StaffError> {
         let actor = context.account;
         let (id, version) = binding;
@@ -834,7 +834,7 @@ impl Service {
         (id, target, version): (Uuid, Uuid, i64),
         workflow: Option<(String, i64)>,
         command: &Command,
-        notifications: &oteryn_notify::Notifications,
+        notifications: Option<&oteryn_notify::Notifications>,
     ) -> Result<(Value, Value), StaffError> {
         let workflow = workflow.ok_or(StaffError::NotFound)?;
         // Hold the N009 publication fence while checking the displayed version.

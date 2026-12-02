@@ -4,6 +4,7 @@ use oteryn_admin::support::{
     Area, Backend, Command, EnforcementDetails, Error as StaffError, Message as StaffMessage,
     Record,
 };
+use oteryn_notify::EmailTemplate;
 use sqlx::Row;
 
 #[derive(Debug, Clone)]
@@ -35,21 +36,31 @@ impl StaffSupport {
             && unjustified_limit > 0;
         let sanctions_enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
         let enforcement = crate::sanctions::enforcement::Settings::from_lookup(lookup);
-        let notifications = if tickets_enabled || reports_enabled || sanctions_enabled {
-            Some(Arc::new(Notifications {
-                pool: pool.clone(),
-                accounts: Arc::new(web::NotifyAccounts(pool.clone())),
-                unsubscribe: oteryn_notify::Unsubscribe::new(
-                    lookup("OTERYN_NOTIFY_UNSUBSCRIBE_KEY")
-                        .ok_or("missing unsubscribe key")?
-                        .into_bytes(),
-                    lookup("OTERYN_NOTIFY_UNSUBSCRIBE_URL").ok_or("missing unsubscribe url")?,
-                )
-                .map_err(|_| "invalid notification configuration")?,
-            }))
+        let notification_config = || {
+            oteryn_notify::Unsubscribe::new(
+                lookup("OTERYN_NOTIFY_UNSUBSCRIBE_KEY")
+                    .ok_or("missing unsubscribe key")?
+                    .into_bytes(),
+                lookup("OTERYN_NOTIFY_UNSUBSCRIBE_URL").ok_or("missing unsubscribe url")?,
+            )
+            .map_err(|_| "invalid notification configuration")
+        };
+        let unsubscribe = if tickets_enabled || reports_enabled {
+            Some(notification_config()?)
+        } else if sanctions_enabled {
+            // Enforcement reads and portal-only notices work without mail settings.
+            // A write that owes email still refuses inside its transaction.
+            notification_config().ok()
         } else {
             None
         };
+        let notifications = unsubscribe.map(|unsubscribe| {
+            Arc::new(Notifications {
+                pool: pool.clone(),
+                accounts: Arc::new(web::NotifyAccounts(pool.clone())),
+                unsubscribe,
+            })
+        });
         let tickets = if tickets_enabled {
             Some(Tickets {
                 pool: pool.clone(),
@@ -92,7 +103,9 @@ impl StaffSupport {
     fn available(&self, area: Area) -> std::result::Result<(), StaffError> {
         if match area {
             Area::Tickets => self.tickets.is_some(),
-            Area::Reports => self.notifications.is_some(),
+            Area::Reports => {
+                self.reports_enabled || self.sanctions_enabled || self.tickets.is_some()
+            }
             Area::Enforcement => self.sanctions_enabled,
         } {
             Ok(())
@@ -376,7 +389,7 @@ impl Backend for StaffSupport {
     ) -> std::result::Result<(serde_json::Value, serde_json::Value), StaffError> {
         let actor = context.account;
         self.available(command.area())?;
-        let notifications = self.notifications.as_ref().ok_or(StaffError::Unavailable)?;
+        let notifications = self.notifications.as_deref();
         match command {
             Command::Reply { body, .. } | Command::TicketStatus { status: body } => {
                 let tickets = self.tickets.as_ref().ok_or(StaffError::NotFound)?;
@@ -388,7 +401,14 @@ impl Backend for StaffSupport {
                     _ => Change::Status(body),
                 };
                 let (ticket, before_status) = tickets
-                    .change_in(tx, actor, Some(context), (id, version), change, false)
+                    .change_in(
+                        tx,
+                        (actor, Some(context)),
+                        (id, version),
+                        change,
+                        false,
+                        None,
+                    )
                     .await
                     .map_err(ticket_error)?;
                 Ok((
@@ -460,7 +480,7 @@ fn ticket_error(error: Error) -> StaffError {
 /// retain the notification service's email preferences and transactional outbox.
 pub(crate) async fn notify(
     tx: &mut Transaction<'_, Postgres>,
-    notifications: &Notifications,
+    notifications: Option<&Notifications>,
     recipient: Uuid,
     body: impl FnOnce(oteryn_notify::Locale) -> String,
 ) -> std::result::Result<(), StaffError> {
@@ -483,8 +503,20 @@ pub(crate) async fn notify(
         _ => return Err(StaffError::Denied),
     };
     let template = EmailTemplate::Support { body: body(locale) };
-    if !verified || status == "closed" {
-        let portal:bool=sqlx::query_scalar("SELECT coalesce((SELECT portal_enabled FROM account_notification_prefs WHERE account_id=$1 AND category='support'),true)").bind(recipient).fetch_one(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
+    let email_eligible = verified && status != "closed";
+    if !email_eligible || notifications.is_none() {
+        let (email, portal) = sqlx::query_as(
+            "SELECT email_enabled,portal_enabled FROM account_notification_prefs
+             WHERE account_id=$1 AND category='support'",
+        )
+        .bind(recipient)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?
+        .unwrap_or((false, true));
+        if email_eligible && email {
+            return Err(StaffError::Unavailable);
+        }
         if portal {
             let rendered = template
                 .render(locale)
@@ -492,6 +524,7 @@ pub(crate) async fn notify(
             sqlx::query("INSERT INTO notifications(account_id,category,subject,body) VALUES($1,'support',$2,$3)").bind(recipient).bind(rendered.subject).bind(rendered.text).execute(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
         }
     } else {
+        let notifications = notifications.ok_or(StaffError::Unavailable)?;
         let snapshot = Notifications {
             pool: notifications.pool.clone(),
             unsubscribe: notifications.unsubscribe.clone(),

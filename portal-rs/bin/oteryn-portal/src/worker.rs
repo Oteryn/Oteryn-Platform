@@ -4,7 +4,7 @@ use oteryn_notify::money_events;
 use oteryn_playerdata::reports::{self, weekly};
 use oteryn_support::sanctions::enforcement::{self, Command, Intent, Profile, Profiles};
 use sqlx::Row;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 #[path = "observability_alerts.rs"]
@@ -74,7 +74,10 @@ impl Cleanup for EnforcementOverdue {
                 .await
                 .map_err(|_| "enforcement overdue check failed".to_owned())?
             {
-                tracing::warn!(name: ENFORCEMENT_OVERDUE_ALARM, %operation_ref, "{ENFORCEMENT_OVERDUE_ALARM}");
+                tracing::warn!(
+                    name: ENFORCEMENT_OVERDUE_ALARM, %operation_ref,
+                    operation_id = %operation_ref, "{ENFORCEMENT_OVERDUE_ALARM}"
+                );
             }
             Ok(())
         })
@@ -188,50 +191,6 @@ impl EnforcementExpiry {
 impl Cleanup for EnforcementExpiry {
     fn clean(&self) -> HandlerFuture<'_> {
         Box::pin(async move { self.expire().await.map_err(|error| error.to_string()) })
-    }
-}
-
-#[derive(Debug)]
-struct EnforcementResultAlarm {
-    pool: PgPool,
-    cursor: AtomicI64,
-}
-
-impl EnforcementResultAlarm {
-    async fn emit(&self) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        oteryn_db::mutation_budget(&mut tx).await?;
-        let after = self.cursor.load(Ordering::Relaxed);
-        let overdue: Vec<(i64, outbox::Uuid)> = sqlx::query_as(
-            "SELECT c.position, c.operation_id FROM support_enforcement_commands c
-             WHERE c.position > $1 AND c.created_at <= statement_timestamp() - interval '5 minutes'
-               AND NOT EXISTS (SELECT 1 FROM support_enforcement_results r
-                               WHERE r.operation_id = c.operation_id)
-             ORDER BY c.position LIMIT 64",
-        )
-        .bind(after)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        // Revisit unresolved operations after reaching the end of the journal.
-        let next = overdue.last().map_or(0, |&(position, _)| position);
-        let _ = self
-            .cursor
-            .compare_exchange(after, next, Ordering::Relaxed, Ordering::Relaxed);
-        for (_, operation_id) in overdue {
-            tracing::warn!(
-                name: "support.enforcement_result_overdue",
-                %operation_id,
-                "support.enforcement_result_overdue"
-            );
-        }
-        Ok(())
-    }
-}
-
-impl Cleanup for EnforcementResultAlarm {
-    fn clean(&self) -> HandlerFuture<'_> {
-        Box::pin(async move { self.emit().await.map_err(|error| error.to_string()) })
     }
 }
 
@@ -781,13 +740,10 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         std::env::var(key).ok()
     });
     if enforcement.reader_enabled {
-        registry.cleanup(
-            ENFORCEMENT_OVERDUE_JOB,
-            15,
-            Arc::new(EnforcementOverdue(
-                oteryn_support::enforcement_overdue::Scan::new(pool.clone()),
-            )),
-        )?;
+        let alarm = Arc::new(EnforcementOverdue(
+            oteryn_support::enforcement_overdue::Scan::new(pool.clone()),
+        ));
+        registry.cleanup(ENFORCEMENT_OVERDUE_JOB, 15, alarm.clone())?;
         registry.cleanup(
             ENFORCEMENT_EXPIRY_JOB,
             10,
@@ -796,14 +752,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
                 profiles: enforcement.profiles,
             }),
         )?;
-        registry.cleanup(
-            ENFORCEMENT_ALARM_JOB,
-            10,
-            Arc::new(EnforcementResultAlarm {
-                pool: pool.clone(),
-                cursor: AtomicI64::new(0),
-            }),
-        )?;
+        registry.cleanup(ENFORCEMENT_ALARM_JOB, 10, alarm)?;
     }
     if let Some(worker) = oteryn_identity::email_change::Worker::configured(pool.clone())? {
         registry.cleanup("identity.email-change", 60, Arc::new(worker))?;
