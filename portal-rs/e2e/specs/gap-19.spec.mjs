@@ -83,7 +83,7 @@ test('the owner queues deletion and can follow its pending status from the accou
   expect(unavailable.status()).toBe(503);
   await expect(page.locator('main h1')).toHaveText(messages('crates/ui/i18n', lang)['error-503-title']);
   expect((await page.goto('/account')).status()).toBe(200);
-  expect((await page.request.get(operator)).status()).toBe(403);
+  expect((await page.request.get(operator)).status()).toBe(404);
 
   // Supply the existing read model with a local fixture. The request itself goes through the browser form.
   await sql(`

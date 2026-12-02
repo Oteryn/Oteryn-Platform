@@ -41,6 +41,7 @@ pub(super) async fn allowed<A: AccountStateReader>(
 struct ListPage {
     lang: &'static str,
     csrf: String,
+    request_key: Uuid,
     roles: Vec<(Uuid, String)>,
     pending: Vec<PendingInvitation>,
     can_create: bool,
@@ -108,6 +109,7 @@ pub(super) async fn list<I: StaffSession, A: AccountStateReader>(
     Ok(oteryn_web::render(&ListPage {
         lang,
         csrf,
+        request_key: Uuid::now_v7(),
         roles,
         pending,
         can_create,
@@ -119,6 +121,7 @@ pub(super) async fn list<I: StaffSession, A: AccountStateReader>(
 
 #[derive(Deserialize)]
 pub(super) struct CreateForm {
+    request_key: Option<Uuid>,
     email: String,
     role: Uuid,
     days: i32,
@@ -159,6 +162,7 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader>(
         );
     };
     let input = NewInvitation {
+        request_key: form.request_key,
         email: &form.email,
         role: form.role,
         days: form.days,
@@ -232,7 +236,10 @@ impl Notice {
     }
 }
 
-pub(super) fn acceptance_router(pool: PgPool) -> Router {
+pub(super) fn acceptance_router(pool: PgPool, config: super::PanelConfig) -> Router {
+    if !config.admin_panel {
+        return Router::new();
+    }
     let mut layer = SessionLayer::new(pool.clone());
     layer.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
@@ -247,6 +254,7 @@ pub(super) fn acceptance_router(pool: PgPool) -> Router {
             oteryn_web::session::middleware,
         ))
         .route_layer(Extension(csrf))
+        .route_layer(Extension(config.csrf_origin()))
         .route_layer(middleware::map_response(invitation_headers))
         .with_state(pool)
 }
@@ -367,6 +375,7 @@ async fn confirm(
 
 async fn accept(
     State(pool): State<PgPool>,
+    Extension(staff_origin): Extension<String>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
     source: ClientSource,
@@ -389,12 +398,7 @@ async fn accept(
     match staff::accept(&pool, account, &session_hash, &link.token).await {
         Ok(()) => {
             page.message = "invite-accepted";
-            let origin = super::config_from_env()
-                .ok()
-                .filter(|config| config.admin_panel)
-                .map(|config| config.csrf_origin())
-                .unwrap_or_default();
-            page.staff_login = format!("{origin}/{lang}/login");
+            page.staff_login = format!("{staff_origin}/{lang}/login");
             Ok(page.response(StatusCode::OK))
         }
         Err(error) => Ok(accept_error(page, error)),
