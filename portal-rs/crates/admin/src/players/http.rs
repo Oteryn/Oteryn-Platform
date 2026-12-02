@@ -30,7 +30,8 @@ pub(crate) fn configured_router_from(
         players: lookup("OTERYN_ADMIN_PLAYERS").is_some_and(|v| v == "true"),
         characters: lookup("OTERYN_ADMIN_PLAYER_CHARACTERS").is_some_and(|v| v == "true"),
         game_revocation_export: Settings::from_lookup(lookup).enabled,
-        coin_holds: oteryn_payments::coin::CoinSettings::from_lookup(lookup).enabled,
+        // Retained holds and their debt outlive checkout configuration.
+        coin_holds: true,
     };
     if !flags.players {
         return Ok(Router::new());

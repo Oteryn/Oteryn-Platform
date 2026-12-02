@@ -189,7 +189,11 @@ impl CoinPurchases {
         self
     }
 
-    pub(crate) async fn refund_bound(&self, order: Uuid) -> Result<bool, sqlx::Error> {
+    pub(crate) fn refund_dispatch_for_order(&self) -> Option<&crate::refund_policy::Dispatch> {
+        self.refunds.as_ref()
+    }
+
+    pub(crate) async fn can_serve_refund(&self, order: Uuid) -> Result<bool, CoinError> {
         match &self.refunds {
             Some(refunds) => Ok(!refunds.bound_orders(&self.pool, &[order]).await?.is_empty()),
             None => Ok(false),
@@ -354,12 +358,19 @@ impl CoinPurchases {
             Ok(voluntary) => voluntary,
             Err(Error::Unavailable)
                 if qualified
-                    && matches!(phase, CapturePhase::Refund)
-                    && (minor == order.minor_units || payout.is_some()) =>
+                    && (matches!(phase, CapturePhase::Lost(..))
+                        || (matches!(phase, CapturePhase::Refund)
+                            && (minor == order.minor_units || payout.is_some()))) =>
             {
                 let needs_dispute_proof = minor < order.minor_units
-                    && (1..order.minor_units).contains(&totals.disputed)
-                    && !totals.dispute_debit_proven;
+                    && !totals.dispute_debit_proven
+                    && match phase {
+                        CapturePhase::Refund => (1..order.minor_units).contains(&totals.disputed),
+                        CapturePhase::Lost(_, proved) => {
+                            !proved && (1..order.minor_units).contains(&totals.refunded)
+                        }
+                        _ => false,
+                    };
                 if needs_dispute_proof
                     || awaiting_game(tx, &order, &event.event_id).await?
                     || !crate::refund_policy::resolve_reversal_refund_in(
@@ -368,6 +379,7 @@ impl CoinPurchases {
                         event.intent_id,
                         &event.event_id,
                         payout,
+                        minor == order.minor_units,
                     )
                     .await?
                 {
@@ -522,7 +534,9 @@ impl CoinPurchases {
         .execute(&mut **tx)
         .await?;
 
-        if !before_credit && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..)) {
+        if (!before_credit || covered == order.minor_units)
+            && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..))
+        {
             let target = if disputed > 0 || order.intent_state == "chargeback" {
                 OrderState::Chargeback
             } else {

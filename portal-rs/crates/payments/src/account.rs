@@ -18,6 +18,8 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+use crate::coin_store::CoinPurchases;
+
 /// Implemented only by server-side session adapters, never from request parameters.
 pub trait CurrentAccount {
     fn current_account(&self) -> Pin<Box<dyn Future<Output = Option<Uuid>> + Send + '_>>;
@@ -374,11 +376,12 @@ async fn entries(
              WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
              ELSE p.state END AS state,p.created_at,i.id AS receipt,
         CASE WHEN o.state='paid' AND NOT o.review_required AND p.state='succeeded'
+                  AND o.code=$3
              THEN o.id END AS refund_order
         FROM payment_intents p
         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
         LEFT JOIN invoices i ON i.intent_id=p.id AND i.account_id=p.account_id AND i.amount=p.amount AND i.currency=p.currency AND p.state IN ('succeeded','refunded','chargeback') WHERE p.account_id=$1 ORDER BY p.created_at DESC,p.id DESC LIMIT 21 OFFSET $2")
-        .bind(account).bind(i64::from(page - 1) * 20).fetch_all(pool).await?;
+        .bind(account).bind(i64::from(page - 1) * 20).bind(crate::coin::OrderState::Paid.code()).fetch_all(pool).await?;
     let refund_orders = if let Some(refunds) = refunds {
         let candidates = rows
             .iter()
@@ -419,6 +422,7 @@ async fn entries(
 }
 async fn history(
     State(pool): State<PgPool>,
+    checkout: Option<Extension<Arc<CoinPurchases>>>,
     Extension(session): Extension<BrowserSession>,
     Extension(refunds): Extension<Option<Arc<crate::refund_policy::Dispatch>>>,
     Path(lang): Path<String>,
@@ -432,7 +436,11 @@ async fn history(
     let number = paging(query.as_deref())?;
     let mut page = Page::new(locale, "payments");
     page.sandbox_label = crate::coin_http::browser::enabled().then(|| locale.text("sandbox-title"));
-    page.rows = entries(&pool, account, number, locale, refunds.as_deref())
+    let refund_dispatch = match checkout.as_deref() {
+        Some(checkout) => checkout.refund_dispatch_for_order(),
+        None => refunds.as_deref(),
+    };
+    page.rows = entries(&pool, account, number, locale, refund_dispatch)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if page.rows.len() > 20 {

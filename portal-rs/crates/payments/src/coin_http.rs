@@ -65,6 +65,15 @@ pub fn router(pool: PgPool, service: Service) -> Router {
     api.merge(page).layer(middleware::from_fn(private))
 }
 
+/// Compose payment history with the checkout service that handles its links.
+pub fn router_with_account(pool: PgPool, service: Service, account: Router) -> Router {
+    let account = match &service {
+        Some(coins) => account.layer(Extension(coins.clone())),
+        None => account,
+    };
+    router(pool, service).merge(account)
+}
+
 async fn private(request: Request, next: Next) -> Response {
     let checkout_page = request.uri().path().starts_with(CHECKOUT_PATH)
         || request
@@ -324,9 +333,9 @@ async fn page(
         && order.code == OrderState::Paid.code()
         && !order.review_required
     {
-        match service.refund_bound(order.order_id).await {
-            Ok(bound) => bound,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        match service.can_serve_refund(order.order_id).await {
+            Ok(available) => available,
+            Err(error) => return refusal(error),
         }
     } else {
         false

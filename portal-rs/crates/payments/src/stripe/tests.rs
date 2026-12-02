@@ -1182,6 +1182,7 @@ struct QualifiedRemote {
     slow_recovery: AtomicBool,
     refund_conflict: bool,
     lose_first_refund_before_commit: bool,
+    charge_disputed: AtomicBool,
     lose_refund_response: bool,
     external_refunded: AtomicBool,
     external_refund_amount: Option<i64>,
@@ -1232,6 +1233,9 @@ impl Transport for QualifiedRemote {
                     let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
                     state.refunds.push((key, amount));
                     state.refund_bodies.push(request.body().clone());
+                    if self.charge_disputed.load(Ordering::SeqCst) {
+                        return Err(Error::StripeChargeDisputed);
+                    }
                     if self.refund_conflict
                         || (self.lose_first_refund_before_commit && state.refunds.len() == 1)
                     {
@@ -3768,4 +3772,310 @@ async fn postgres_verified_win_retires_only_the_matching_precredit_dispute_loss(
         h.close().await?;
     }
     Ok(())
+}
+
+fn proved_loss(order: &CoinOrder, name: &str, timestamp: i64, minor: i64) -> Value {
+    let mut loss = partial_reversal(order, name, true, timestamp, true);
+    loss["data"]["object"]["amount"] = json!(minor);
+    loss["data"]["object"]["balance_transactions"] = json!([{
+        "id":format!("txn_{name}"),"currency":"pln","reporting_category":"dispute",
+        "amount":-minor,"fee":75,"net":-minor-75
+    }]);
+    loss
+}
+
+#[tokio::test]
+async fn postgres_full_dispute_supersedes_undispatched_refund() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let remote = Arc::new(QualifiedRemote::default());
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    let timestamp = webhook::now()?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(&order, "reserved_capture", timestamp, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    let booking = h
+        .coins
+        .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+        .await?;
+    let mut wrong_capture = proved_loss(&order, "wrong_capture", timestamp, 499);
+    wrong_capture["data"]["object"]["charge"] = json!("ch_unrelated");
+    h.deliver(&wrong_capture, StatusCode::ACCEPTED).await?;
+    h.deliver(&wrong_capture, StatusCode::OK).await?;
+    h.assert_state(&order, OrderState::Paid, 60).await?;
+    let loss = proved_loss(&order, "reserved_loss", timestamp, 499);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.deliver(&loss, StatusCode::OK).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    assert_eq!(h.deliver(&loss, StatusCode::OK).await?["replay"], true);
+    let jobs = oteryn_db::outbox::claim(&h.pool, 5, 60).await?;
+    assert_eq!(jobs.len(), 1);
+    crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        provider.environment.clone(),
+        Some(provider),
+    )
+    .deliver(&jobs[0])
+    .await?;
+    let capacity: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$1)")
+            .bind(booking.request_id)
+            .fetch_one(&h.pool)
+            .await?;
+    assert!(!capacity);
+    assert!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote state")?
+            .refunds
+            .is_empty()
+    );
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_dispute_settles_attempted_refund_without_payout() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    for full in [true, false] {
+        let remote = Arc::new(QualifiedRemote {
+            refund_conflict: true,
+            ..Default::default()
+        });
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let order = h.new_order().await?;
+        let timestamp = webhook::now()?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        h.deliver(
+            &charge_capture(&order, "attempted_capture", timestamp, authenticated_card()),
+            StatusCode::OK,
+        )
+        .await?;
+        let booking = h
+            .coins
+            .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+            .await?;
+        let jobs = oteryn_db::outbox::claim(&h.pool, 5, 60).await?;
+        assert_eq!(jobs.len(), 1);
+        let dispatch = crate::refund_policy::Dispatch::for_checkout(
+            h.pool.clone(),
+            provider.environment.clone(),
+            Some(provider),
+        );
+        // A transient POST failure and an empty list alone cannot settle the booking.
+        assert!(matches!(
+            dispatch.deliver(&jobs[0]).await,
+            Err(Error::Unavailable)
+        ));
+        h.assert_state(&order, OrderState::Paid, 60).await?;
+        let loss = proved_loss(
+            &order,
+            "attempted_loss",
+            timestamp,
+            if full { 499 } else { 125 },
+        );
+        h.deliver(&loss, StatusCode::ACCEPTED).await?;
+        // For partial losses the empty list is still inconclusive. The retry
+        // must receive the explicit refusal before disposing of the booking.
+        if !full {
+            assert!(matches!(
+                dispatch.deliver(&jobs[0]).await,
+                Err(Error::Unavailable)
+            ));
+            h.assert_state(&order, OrderState::Paid, 60).await?;
+            remote.charge_disputed.store(true, Ordering::SeqCst);
+            sqlx::raw_sql(
+                "CREATE FUNCTION fixture_reject_loss() RETURNS trigger LANGUAGE plpgsql
+                 AS 'BEGIN RAISE EXCEPTION ''fixture journal failure''; END';
+                 CREATE TRIGGER fixture_reject_loss BEFORE INSERT ON coin_capture_reversals
+                 FOR EACH ROW EXECUTE FUNCTION fixture_reject_loss();",
+            )
+            .execute(&h.pool)
+            .await?;
+            assert!(matches!(
+                dispatch.deliver(&jobs[0]).await,
+                Err(Error::Database(_))
+            ));
+            h.assert_state(&order, OrderState::Paid, 60).await?;
+            sqlx::query("DROP TRIGGER fixture_reject_loss ON coin_capture_reversals")
+                .execute(&h.pool)
+                .await?;
+            // The signed replay uses the retained refusal without another POST.
+            h.deliver(&loss, StatusCode::OK).await?;
+        } else {
+            dispatch.deliver(&jobs[0]).await?;
+        }
+        let (state, balance, action, posts) = if full {
+            (
+                OrderState::Chargeback,
+                0,
+                "coin_purchase.refund_superseded",
+                1,
+            )
+        } else {
+            (OrderState::Paid, 75, "coin_purchase.refund_refused", 3)
+        };
+        h.assert_state(&order, state, balance).await?;
+        let disposition: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM audit_log WHERE request_id=$1 AND action=$2),
+                    (SELECT count(*) FROM wallet_incoming_capacity WHERE id=$1)",
+        )
+        .bind(booking.request_id)
+        .bind(action)
+        .fetch_one(&h.pool)
+        .await?;
+        assert_eq!(disposition, (1, 0));
+        assert_eq!(h.deliver(&loss, StatusCode::OK).await?["replay"], true);
+        dispatch.deliver(&jobs[0]).await?;
+        assert_eq!(
+            remote
+                .state
+                .lock()
+                .map_err(|_| "remote state")?
+                .refunds
+                .len(),
+            posts
+        );
+        h.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_combined_precredit_losses_terminalize_payment_intent() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (h, _) =
+        Harness::qualified_at(Arc::new(QualifiedRemote::default()), Some(20261201160000)).await?;
+    let order = h.new_order().await?;
+    let timestamp = webhook::now()?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    let refund = partial_reversal(&order, "mixed_refund", false, timestamp, true);
+    let loss = proved_loss(&order, "mixed_loss", timestamp, 374);
+    h.deliver(&refund, StatusCode::ACCEPTED).await?;
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.deliver(
+        &charge_capture(&order, "mixed_capture", timestamp, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    h.deliver(&refund, StatusCode::OK).await?;
+    h.deliver(&loss, StatusCode::OK).await?;
+    let state: String = sqlx::query_scalar(
+        "SELECT p.state FROM payment_intents p JOIN coin_purchase_orders o ON o.payment_intent_id=p.id WHERE o.id=$1",
+    ).bind(order.order_id).fetch_one(&h.pool).await?;
+    assert_eq!(state, "chargeback");
+    for notice in [&refund, &loss] {
+        assert_eq!(h.deliver(notice, StatusCode::OK).await?["replay"], true);
+    }
+    assert!(matches!(
+        h.coins.reconcile(h.payer, order.request_id).await,
+        Err(CoinError::Conflict)
+    ));
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+
+    // Reproduce the retained intent that the old runtime would have left.
+    sqlx::query("UPDATE payment_intents SET state='succeeded' WHERE provider_reference=$1")
+        .bind(format!("cs_{}", order.order_id.simple()))
+        .execute(&h.pool)
+        .await?;
+    oteryn_db::migrate(&h.pool).await?;
+    let repaired: String = sqlx::query_scalar(
+        "SELECT p.state FROM payment_intents p JOIN coin_purchase_orders o ON o.payment_intent_id=p.id WHERE o.id=$1",
+    ).bind(order.order_id).fetch_one(&h.pool).await?;
+    assert_eq!(repaired, "chargeback");
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_payment_history_links_only_to_matching_refund_checkout() -> TestResult {
+    use axum::{Extension, middleware, routing::get};
+    use oteryn_web::session::{BrowserSession, PrivilegeChange, SessionLayer};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "history_capture",
+            webhook::now()?,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    let payer = h.payer;
+    let login = Router::new()
+        .route(
+            "/fixture-session",
+            get(
+                move |Extension(session): Extension<BrowserSession>| async move {
+                    oteryn_web::session::rotate(&session, PrivilegeChange::Login(payer))
+                        .await
+                        .map(|_| StatusCode::OK)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+                },
+            ),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(h.pool.clone()),
+            oteryn_web::session::middleware,
+        ));
+    let response = login
+        .oneshot(Request::get("/fixture-session").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("session cookie")?;
+    let path = checkout_path(order.order_id);
+    let mut other = provider.clone();
+    other.environment = "stripe:preprod".into();
+    for (service, link, status) in [
+        (None, false, StatusCode::SERVICE_UNAVAILABLE),
+        (Some(h.service(&other)?), false, StatusCode::OK),
+        (Some(h.coins.clone()), true, StatusCode::OK),
+    ] {
+        let history = crate::account::router(
+            h.pool.clone(),
+            crate::account::Flags {
+                panel_premium_payments: true,
+            },
+        );
+        let app = crate::coin_http::router_with_account(h.pool.clone(), service, history);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/en/panel/payments")
+                    .header("cookie", cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert_eq!(html.contains(&path), link);
+        let response = app
+            .oneshot(
+                Request::get(&path)
+                    .header("cookie", cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), status);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert_eq!(html.contains("name=\"refund_request\""), link);
+    }
+    h.close().await
 }

@@ -413,7 +413,16 @@ impl PaymentProvider for StripeProvider {
     }
 
     async fn refund(&self, intent_id: Uuid, amount: &Amount) -> Result<String, Error> {
-        match self.refund_outcome(intent_id, amount, None).await? {
+        match self
+            .refund_outcome(intent_id, amount, None)
+            .await
+            .map_err(|error| {
+                if matches!(error, Error::StripeChargeDisputed) {
+                    Error::Unavailable
+                } else {
+                    error
+                }
+            })? {
             RefundOutcome::Paid(reference) => Ok(reference),
             RefundOutcome::Refused(_) | RefundOutcome::Superseded(_) => {
                 Err(Error::IllegalTransition)
@@ -522,6 +531,7 @@ impl StripeProvider {
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
+        no_payout_evidence: Option<&RefundOutcome>,
     ) -> Result<Option<(i64, RefundOutcome)>, Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
@@ -544,6 +554,7 @@ impl StripeProvider {
         let mut cursor: Option<String> = None;
         let mut seen = std::collections::HashSet::new();
         let mut ambiguous = false;
+        let mut all_terminal = true;
         for _ in 0..10 {
             let resource = {
                 let mut query = form_urlencoded::Serializer::new(String::new());
@@ -568,6 +579,7 @@ impl StripeProvider {
                 {
                     return Err(Error::Unavailable);
                 }
+                all_terminal &= matches!(row.status.as_str(), "succeeded" | "failed" | "canceled");
                 if entry.metadata.get("oteryn_refund") == Some(&request) {
                     if row.amount != refund.amount.minor_units || own.is_some() {
                         return Err(Error::Unavailable);
@@ -605,6 +617,10 @@ impl StripeProvider {
                         if succeeded > capture.principal - refund.amount.minor_units =>
                     {
                         RefundOutcome::Refused(reference)
+                    }
+                    (None, false, None) if succeeded == 0 && all_terminal => {
+                        let Some(outcome) = no_payout_evidence else { return Ok(None) };
+                        outcome.clone()
                     }
                     (None, false, _) => return Ok(None),
                     _ => return Err(Error::Unavailable),

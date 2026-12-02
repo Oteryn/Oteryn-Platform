@@ -13,6 +13,8 @@ pub enum Error {
     BadSignature,
     #[error("illegal payment transition")]
     IllegalTransition,
+    #[error("Stripe refused to refund a disputed charge")]
+    StripeChargeDisputed,
     #[error("payment not found")]
     NotFound,
     /// Account authority could not be read (timeout, storage error); retryable, never a denial.
