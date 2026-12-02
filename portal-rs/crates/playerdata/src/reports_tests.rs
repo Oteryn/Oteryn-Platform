@@ -730,8 +730,7 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let week = now - (now - 345600).rem_euclid(604800) - 604800;
+    let (week, now) = previous_closed_week();
     let report = format!("/en/account/journal/reports?week={week}");
     let session_note = format!(
         "/en/account/journal/reports/notes?kind=session&id={}",
@@ -742,41 +741,7 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         id(5)
     );
     let export = "/en/account/journal/reports/notes/export";
-    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='fixture',complete_through=$1,observed_at=$1 WHERE id=1")
-        .bind(now).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'fixture','1','1',$3,decode(repeat('00',32),'hex')),($2,'fixture','1','1',$3,decode(repeat('00',32),'hex'))")
-        .bind(id(1)).bind(id(2)).bind(now).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Report Fixture','AVAILABLE')")
-        .bind(id(1)).bind(id(5)).bind(id(6)).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at) VALUES($1,$2,$3,1,1,1,1,1,to_timestamp($4))")
-        .bind(id(5)).bind(id(1)).bind(id(6)).bind(week).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,highest_seen,stored_through,applied_through) VALUES('game.test',$1,$2,true,2,2,2)")
-        .bind(id(1)).bind(id(9)).execute(&db.pool).await?;
-    let contract = include_str!(
-        "../../../../docs/contracts/OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md"
-    );
-    use sha2::{Digest, Sha256};
-    for (idx, kind) in ["HUNT_SEGMENT", "RARE_DROP"].into_iter().enumerate() {
-        let bytes = contract
-            .lines()
-            .find(|line| {
-                line.starts_with('{') && line.contains(&format!("\"record_kind\":\"{kind}\""))
-            })
-            .ok_or("missing G-9 golden record")?
-            .replace(&id(2).to_string(), &id(1).to_string())
-            .replacen(&id(1).to_string(), &id(9).to_string(), 1)
-            .replace("1793836800", &(week + 10).to_string())
-            .replace("1793836830", &(week + 40).to_string())
-            .replace("1793836860", &(week + 70).to_string())
-            .into_bytes();
-        let envelope: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let business_id = if idx == 0 { id(4) } else { id(8) };
-        sqlx::query("INSERT INTO pd_g9_records(source_authority,account_id,stream_generation,source_revision,record_kind,session_id,segment_id,business_id,segment_index,character_id,digest,canonical_bytes,record,resolved,expires_at) VALUES('game.test',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,$13)")
-            .bind(id(1)).bind(id(9)).bind(idx as i64 + 1).bind(kind).bind(id(3)).bind(id(4))
-            .bind(business_id).bind((idx == 0).then_some(0_i32)).bind(id(5))
-            .bind(Sha256::digest(&bytes).to_vec()).bind(bytes).bind(&envelope["record"])
-            .bind(week + 70 + 90 * 86400).execute(&db.pool).await?;
-    }
+    seed_report_session(&db, week, now).await?;
 
     let disabled = http::configured_router_from(db.pool.clone(), |_| None);
     assert_eq!(
@@ -788,17 +753,11 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
         _ => None,
     });
-    for (format, expected) in [
-        ("html", None),
-        ("csv&dataset=drops", Some("item:ruby")),
-        ("json", Some("\"experience_gained\":\"100\"")),
-    ] {
+    for format in ["html", "csv&dataset=drops", "json"] {
         let (status, body) =
             journal_request(&app, &format!("{report}&format={format}"), "a", None).await?;
-        assert_eq!(status, StatusCode::OK, "qualified owner: {format}");
-        if let Some(expected) = expected {
-            assert!(body.contains(expected));
-        }
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{format}");
+        assert!(!body.contains("item:ruby"));
     }
     let (status, foreign) =
         journal_request(&app, &format!("{report}&format=json"), "b", None).await?;
@@ -900,6 +859,9 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     sqlx::query("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,acknowledged_at) VALUES($1,'{}','00000000000000000002',now())")
         .bind(id(10)).execute(&db.pool).await?;
     refuse().await?;
+    let (status, body) = journal_request(&app, &report, "a", None).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.contains(&format!("weekly-note?week={week}")));
     sqlx::query("DELETE FROM character_restore_notices")
         .execute(&db.pool)
         .await?;
@@ -962,6 +924,286 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         .execute(&db.pool)
         .await?;
     refuse().await?;
+    db.close().await
+}
+
+async fn seed_report_session(db: &Database, week: i64, now: i64) -> TestResult {
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='fixture',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'fixture','1','1',$3,decode(repeat('00',32),'hex')),($2,'fixture','1','1',$3,decode(repeat('00',32),'hex'))")
+        .bind(id(1)).bind(id(2)).bind(now).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Report Fixture','AVAILABLE')")
+        .bind(id(1)).bind(id(5)).bind(id(6)).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at) VALUES($1,$2,$3,1,1,1,1,1,to_timestamp($4))")
+        .bind(id(5)).bind(id(1)).bind(id(6)).bind(week).execute(&db.pool).await?;
+    sqlx::query("INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,highest_seen,stored_through,applied_through) VALUES('game.test',$1,$2,true,2,2,2)")
+        .bind(id(1)).bind(id(9)).execute(&db.pool).await?;
+    let contract = include_str!(
+        "../../../../docs/contracts/OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md"
+    );
+    use sha2::{Digest, Sha256};
+    for (idx, kind) in ["HUNT_SEGMENT", "RARE_DROP"].into_iter().enumerate() {
+        let bytes = contract
+            .lines()
+            .find(|line| {
+                line.starts_with('{') && line.contains(&format!("\"record_kind\":\"{kind}\""))
+            })
+            .ok_or("missing G-9 golden record")?
+            .replace(&id(2).to_string(), &id(1).to_string())
+            .replacen(&id(1).to_string(), &id(9).to_string(), 1)
+            .replace("1793836800", &(week + 10).to_string())
+            .replace("1793836830", &(week + 40).to_string())
+            .replace("1793836860", &(week + 70).to_string())
+            .into_bytes();
+        let envelope: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let business_id = if idx == 0 { id(4) } else { id(8) };
+        sqlx::query("INSERT INTO pd_g9_records(source_authority,account_id,stream_generation,source_revision,record_kind,session_id,segment_id,business_id,segment_index,character_id,digest,canonical_bytes,record,resolved,expires_at) VALUES('game.test',$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true,$13)")
+            .bind(id(1)).bind(id(9)).bind(idx as i64 + 1).bind(kind).bind(id(3)).bind(id(4))
+            .bind(business_id).bind((idx == 0).then_some(0_i32)).bind(id(5))
+            .bind(Sha256::digest(&bytes).to_vec()).bind(bytes).bind(&envelope["record"])
+            .bind(week + 70 + 90 * 86400).execute(&db.pool).await?;
+    }
+
+    Ok(())
+}
+
+fn configured_reports(db: &Database) -> Reports {
+    Reports::with_session_source(
+        db.pool.clone(),
+        Flags {
+            enabled: true,
+            weekly_email: true,
+        },
+        |key| (key == "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY").then(|| "game.test".into()),
+    )
+}
+
+fn previous_closed_week() -> (i64, i64) {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    (now - (now - 345600).rem_euclid(604800) - 604800, now)
+}
+
+#[tokio::test]
+async fn postgres_weekly_reports_missing_stream_shows_localized_notes_link() -> TestResult {
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let app = http::router(configured_reports(&db));
+    let (week, _) = previous_closed_week();
+    for locale in ["en", "pl"] {
+        let uri = format!("/{locale}/account/journal/reports?week={week}");
+        let (status, body) = journal_request(&app, &uri, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains(&format!("lang=\"{locale}\"")));
+        assert!(body.contains(&format!("weekly-note?week={week}")));
+    }
+    let target = format!(
+        "/en/account/journal/reports/notes?kind=session&id={}",
+        id(3)
+    );
+    let form = format!("_csrf={}&body=foreign", "c".repeat(64));
+    for body in [None, Some(form.as_str())] {
+        assert_eq!(
+            journal_request(&app, &target, "b", body).await?.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_reports_do_not_publish_or_schedule_a_g9_prefix() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let (week, now) = previous_closed_week();
+    seed_report_session(&db, week, now).await?;
+    let reports = configured_reports(&db);
+    enable_weekly_email(&reports).await?;
+    let worker = weekly_worker(
+        reports.clone(),
+        Arc::new(oteryn_notify::CaptureSender::default()),
+    )?;
+    worker.clean().await?;
+    assert_eq!(oteryn_db::outbox::counts(&db.pool).await?.pending, 0);
+
+    let app = http::router(reports);
+    for format in ["html", "json", "csv", "csv&dataset=drops"] {
+        let uri = format!("/en/account/journal/reports?week={week}&format={format}");
+        let (status, body) = journal_request(&app, &uri, "a", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{format}");
+        assert!(!body.contains("item:ruby"));
+    }
+    // The same HTTP route accepts a source that actually attests to the interval.
+    let (qualified, _) = db.service();
+    let app = http::router(qualified);
+    for (format, expected) in [
+        ("html", "weekly-note?week="),
+        ("json", "\"experience_gained\":\"9223372036854775807\""),
+        ("csv", "9223372036854775807"),
+        ("csv&dataset=drops", "item:ruby"),
+    ] {
+        let uri = format!("/en/account/journal/reports?week={week}&format={format}");
+        let (status, body) = journal_request(&app, &uri, "a", None).await?;
+        assert_eq!(status, StatusCode::OK, "{format}");
+        assert!(body.contains(expected), "{format}");
+    }
+    db.close().await
+}
+
+async fn enable_weekly_email(reports: &Reports) -> TestResult {
+    reports.email_preference(id(1), true).await?;
+    sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled) VALUES($1,'news',true)")
+        .bind(id(1)).execute(&reports.pool).await?;
+    Ok(())
+}
+
+fn weekly_worker(
+    reports: Reports,
+    sender: Arc<dyn oteryn_notify::EmailSender>,
+) -> std::result::Result<weekly::WeeklyEmail, Error> {
+    let origin = "https://portal.example.test";
+    let unsubscribe =
+        oteryn_notify::Unsubscribe::new(vec![42; 32], format!("{origin}/unsubscribe"))
+            .map_err(|_| Error::Invalid)?;
+    weekly::WeeklyEmail::new(reports, sender, unsubscribe, origin.into())
+}
+
+#[derive(Debug, Default)]
+struct LostSmtpAcknowledgement(oteryn_notify::CaptureSender);
+
+impl oteryn_notify::EmailSender for LostSmtpAcknowledgement {
+    fn send<'a>(&'a self, email: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            self.0.send(email).await?;
+            Err("SMTP accepted the message and the acknowledgement was lost".into())
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_weekly_email_expired_smtp_claim_is_never_sent_twice() -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let (reports, _) = db.service();
+    enable_weekly_email(&reports).await?;
+    let smtp = Arc::new(LostSmtpAcknowledgement::default());
+    let worker = weekly_worker(reports, smtp.clone())?;
+    worker.clean().await?;
+    let [job] = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "expected one claimed job")?;
+    assert_eq!(worker.deliver(&job).await, Err(Error::Unavailable));
+    assert_eq!(smtp.0.emails.lock().map_err(|e| e.to_string())?.len(), 1);
+    // The worker died before finishing the job. Force the lease boundary.
+    sqlx::query("UPDATE outbox SET leased_until=clock_timestamp()-interval '1 second' WHERE id=$1")
+        .bind(job.id)
+        .execute(&db.pool)
+        .await?;
+    let retry = outbox::claim(&db.pool, 1, 60).await?;
+    assert!(
+        retry.is_empty(),
+        "SMTP delivery was eligible for a second attempt"
+    );
+    assert_eq!(outbox::counts(&db.pool).await?.dead, 1);
+    db.close().await
+}
+
+#[derive(Debug)]
+struct ConsentProbe {
+    pool: PgPool,
+    captured: oteryn_notify::CaptureSender,
+}
+
+impl oteryn_notify::EmailSender for ConsentProbe {
+    fn send<'a>(&'a self, email: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            for statement in [
+                "SELECT id FROM accounts WHERE id=$1 FOR UPDATE NOWAIT",
+                "SELECT account_id FROM pd_report_preferences WHERE account_id=$1 FOR UPDATE NOWAIT",
+                "SELECT account_id FROM account_notification_prefs WHERE account_id=$1 AND category='news' FOR UPDATE NOWAIT",
+            ] {
+                let result = sqlx::query(statement)
+                    .bind(id(1))
+                    .fetch_one(&self.pool)
+                    .await;
+                assert_eq!(
+                    result
+                        .as_ref()
+                        .err()
+                        .and_then(sqlx::Error::as_database_error)
+                        .and_then(|e| e.code())
+                        .as_deref(),
+                    Some("55P03"),
+                    "{statement}"
+                );
+            }
+            self.captured.send(email).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_weekly_email_handoff_checks_live_claim_and_locks_address_and_consents()
+-> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let (reports, _) = db.service();
+    enable_weekly_email(&reports).await?;
+    let smtp = Arc::new(ConsentProbe {
+        pool: db.pool.clone(),
+        captured: Default::default(),
+    });
+    let worker = weekly_worker(reports.clone(), smtp.clone())?;
+    worker.clean().await?;
+    let [job] = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "expected one claimed job")?;
+    reports.email_preference(id(1), false).await?;
+    worker.deliver(&job).await?;
+    reports.email_preference(id(1), true).await?;
+    sqlx::query("UPDATE outbox SET leased_until=clock_timestamp()-interval '1 second' WHERE id=$1")
+        .bind(job.id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(worker.deliver(&job).await, Err(Error::Unavailable));
+    assert!(!outbox::renew(&db.pool, &job, 60).await?);
+    sqlx::query("UPDATE outbox SET leased_until=clock_timestamp()+interval '1 minute' WHERE id=$1")
+        .bind(job.id)
+        .execute(&db.pool)
+        .await?;
+    assert!(
+        smtp.captured
+            .emails
+            .lock()
+            .map_err(|e| e.to_string())?
+            .is_empty()
+    );
+
+    let mut malformed = job.clone();
+    malformed.payload = "{}".into();
+    assert_eq!(worker.deliver(&malformed).await, Err(Error::Invalid));
+    sqlx::query("UPDATE accounts SET email='updated@example.invalid' WHERE id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    worker.deliver(&job).await?;
+    assert!(outbox::finish(&db.pool, &job, None, false).await?);
+    {
+        let messages = smtp.captured.emails.lock().map_err(|e| e.to_string())?;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].recipient, "updated@example.invalid");
+    }
     db.close().await
 }
 

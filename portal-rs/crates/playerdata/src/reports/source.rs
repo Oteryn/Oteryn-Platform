@@ -1,50 +1,24 @@
-//! Read the retained, applied G-9 prefix under the journal's current fences.
+//! Authorize annotations against retained G-9 sessions under current fences.
 use super::{
     Drop, Error, JournalSource, Result, Session, Snapshot, SourceFuture, Target, TargetKind, Week,
     counter,
 };
 use crate::authority::{self, Ownership, OwnershipCut};
-use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
+use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 use std::collections::{HashMap, hash_map::Entry};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Debug)]
 pub(super) struct SessionSource {
-    pub pool: PgPool,
     pub authority: String,
 }
 
-#[derive(Clone, Copy)]
-enum Selection {
-    Week(Week),
-    Note(Target),
-}
-
-#[derive(Default)]
-struct Projection {
-    sessions: Vec<Session>,
-    drops: Vec<Drop>,
-    ownership_since: u64,
-}
-
 impl JournalSource for SessionSource {
-    fn snapshot(&self, account: Uuid, week: Week) -> SourceFuture<'_, Snapshot> {
-        Box::pin(async move {
-            let mut tx = self.pool.begin().await?;
-            let data = self.read(&mut tx, account, Selection::Week(week)).await?;
-            tx.commit().await?;
-            // The report is a view of the reconciled prefix at read time.
-            // A complete prefix with no visible sessions is still unproven for a week.
-            Ok(Snapshot {
-                account_id: account,
-                covered_start: week.start,
-                covered_end: week.end,
-                complete: true,
-                sessions: data.sessions,
-                drops: data.drops,
-            })
-        })
+    fn snapshot(&self, _: Uuid, _: Week) -> SourceFuture<'_, Snapshot> {
+        // G-9 attests to a revision prefix, with no time watermark or time
+        // ordering guarantee. Even a reconciled prefix cannot close a UTC week.
+        Box::pin(async { Err(Error::Unavailable) })
     }
 
     fn authorize<'a>(
@@ -54,8 +28,7 @@ impl JournalSource for SessionSource {
         target: Target,
     ) -> SourceFuture<'a, OffsetDateTime> {
         Box::pin(async move {
-            let data = self.read(tx, account, Selection::Note(target)).await?;
-            let character = data.sessions.first().ok_or(Error::Denied)?.character_id;
+            let (character, ownership_since) = self.read_target(tx, account, target).await?;
             let changed: Option<OffsetDateTime> = sqlx::query_scalar(
                 "SELECT GREATEST(
                     (SELECT max(acknowledged_at) FROM character_restore_notices),
@@ -69,7 +42,7 @@ impl JournalSource for SessionSource {
             .fetch_one(&mut **tx)
             .await?;
             let since = OffsetDateTime::from_unix_timestamp(
-                i64::try_from(data.ownership_since).map_err(|_| Error::Unavailable)?,
+                i64::try_from(ownership_since).map_err(|_| Error::Unavailable)?,
             )
             .map_err(|_| Error::Unavailable)?;
             Ok(changed.map_or(since, |at| at.max(since)))
@@ -81,21 +54,20 @@ impl SessionSource {
     // This transaction-bound read is the integration point for the shared G-9
     // reader. Ingest and erasure take the same account lock; the stream row and
     // authority fences cover generation changes, transfer, closure and restore.
-    async fn read(
+    async fn read_target(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         account: Uuid,
-        selection: Selection,
-    ) -> Result<Projection> {
+        target: Target,
+    ) -> Result<(Uuid, u64)> {
         if self.authority.is_empty() {
             return Err(Error::Unavailable);
         }
         crate::store::lock_account(tx, &account.to_string())
             .await
             .map_err(|_| Error::Unavailable)?;
-        let (generation, stream_recovery, contiguous): (Uuid, String, bool) = sqlx::query_as(
-            "SELECT stream_generation, recovery_generation::text,
-                    applied_through = stored_through AND stored_through = highest_seen
+        let (generation, stream_recovery): (Uuid, String) = sqlx::query_as(
+            "SELECT stream_generation, recovery_generation::text
              FROM pd_g9_streams WHERE source_authority=$1 AND account_id=$2 AND admitted
                AND NOT blocked AND NOT conflicted AND retention_floor<=applied_through FOR SHARE",
         )
@@ -125,25 +97,14 @@ impl SessionSource {
             .await
             .map_err(|_| Error::Unavailable)?;
 
-        let (week, session, character) = match selection {
-            Selection::Week(week) if contiguous => (Some(week), None, None),
-            Selection::Week(_) => return Err(Error::Unavailable),
-            Selection::Note(Target {
-                kind: TargetKind::Session,
-                id,
-            }) => (None, Some(id), None),
-            Selection::Note(Target {
-                kind: TargetKind::Character,
-                id,
-            }) => (None, None, Some(id)),
+        let (session, character) = match target.kind {
+            TargetKind::Session => (Some(target.id), None),
+            TargetKind::Character => (None, Some(target.id)),
         };
         let now: i64 =
             sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
                 .fetch_one(&mut **tx)
                 .await?;
-        if let Some(week) = week {
-            Week::new(week.start, now)?;
-        }
 
         // Read all members of selected sessions in one statement so expiry and
         // retention cannot produce a partial session between queries.
@@ -152,17 +113,15 @@ impl SessionSource {
                 SELECT session_id FROM pd_g9_records
                 WHERE source_authority=$1 AND account_id=$2 AND stream_generation=$3
                   AND record_kind='HUNT_SEGMENT' AND (record->>'final_segment')::boolean
-                  AND ($4::bigint IS NULL OR (record->>'ended_at')::bigint >= $4)
-                  AND ($5::bigint IS NULL OR (record->>'ended_at')::bigint < $5)
-                  AND ($6::uuid IS NULL OR session_id=$6)
-                  AND ($7::uuid IS NULL OR character_id=$7)
-                  AND (record->>'ended_at')::bigint <= $8
-                  AND expires_at>$8
+                  AND ($4::uuid IS NULL OR session_id=$4)
+                  AND ($5::uuid IS NULL OR character_id=$5)
+                  AND (record->>'ended_at')::bigint <= $6
+                  AND expires_at>$6
                 LIMIT 10001
             )
             SELECT r.session_id,r.segment_id,r.segment_index,r.character_id,r.business_id,
                    r.resolved AND r.source_revision>s.retention_floor
-                       AND r.source_revision<=s.applied_through AND r.expires_at>$8
+                       AND r.source_revision<=s.applied_through AND r.expires_at>$6
                        AND r.record IS NOT NULL AND r.purged_at IS NULL AS ready,
                    r.record->>'character_revision' AS revision,
                    (r.record->>'final_segment')::boolean AS final_segment,
@@ -186,8 +145,6 @@ impl SessionSource {
         .bind(&self.authority)
         .bind(account)
         .bind(generation)
-        .bind(week.map(|w| w.start))
-        .bind(week.map(|w| w.end))
         .bind(session)
         .bind(character)
         .bind(now)
@@ -197,7 +154,6 @@ impl SessionSource {
             return Err(Error::Unavailable);
         }
 
-        let mut projection = Projection::default();
         let mut owners = HashMap::new();
         let rows = rows
             .into_iter()
@@ -218,31 +174,12 @@ impl SessionSource {
                 return Err(Error::Unavailable);
             }
             match project(rows, first, cut) {
-                Ok(Some((session, drops))) => {
-                    projection.ownership_since = cut.decided_at;
-                    projection.sessions.push(session);
-                    projection.drops.extend(drops);
-                    if matches!(selection, Selection::Note(_)) {
-                        return Ok(projection);
-                    }
-                }
-                Ok(None) => {}
-                Err(Error::Denied) if matches!(selection, Selection::Note(_)) => {}
-                Err(Error::Denied) => return Err(Error::Unavailable),
+                Ok(Some((session, _))) => return Ok((session.character_id, cut.decided_at)),
+                Ok(None) | Err(Error::Denied) => {}
                 Err(error) => return Err(error),
             }
         }
-        // G-9 has no time watermark that can prove an empty week.
-        if projection.sessions.is_empty() {
-            return Err(match selection {
-                Selection::Week(_) => Error::Unavailable,
-                Selection::Note(_) => Error::Denied,
-            });
-        }
-        if projection.drops.len() > 50000 {
-            return Err(Error::Unavailable);
-        }
-        Ok(projection)
+        Err(Error::Denied)
     }
 }
 
