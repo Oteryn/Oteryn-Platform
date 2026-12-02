@@ -5,7 +5,7 @@ use crate::{
 };
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use oteryn_identity::{
-    reset::{DeliveryKey, audit},
+    reset::{DeliveryKey, SMTP_REJECTED, audit},
     verify::token_hash,
 };
 use oteryn_web::Language;
@@ -70,7 +70,7 @@ impl Handler for Mailer {
             let Some(message) = self.prepare(&payload).await? else {
                 return Ok(());
             };
-            let sent = self.smtp.send(message).await.is_ok();
+            let sent = self.smtp.send(message).await;
             let mut tx = self
                 .pool
                 .begin()
@@ -79,7 +79,7 @@ impl Handler for Mailer {
             audit(
                 &mut tx,
                 Some(payload.account_id),
-                if sent {
+                if sent.is_ok() {
                     "identity.password_reset_mail_sent"
                 } else {
                     "identity.password_reset_mail_failed"
@@ -88,11 +88,13 @@ impl Handler for Mailer {
             .await
             .map_err(|_| "reset audit unavailable")?;
             tx.commit().await.map_err(|_| "reset audit unavailable")?;
-            if sent {
-                Ok(())
-            } else {
-                Err("reset delivery failed".into())
-            }
+            sent.map(|_| ()).map_err(|error| {
+                if error.status().is_some() {
+                    SMTP_REJECTED.into()
+                } else {
+                    "reset delivery failed".into()
+                }
+            })
         })
     }
 }

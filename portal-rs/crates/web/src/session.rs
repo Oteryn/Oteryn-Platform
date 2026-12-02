@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -129,6 +129,7 @@ pub struct BrowserSession {
     config: SessionConfig,
     ip: Option<IpAddr>,
     agent: String,
+    presented_hash: Option<Vec<u8>>,
     inner: Arc<Mutex<Inner>>,
 }
 impl std::fmt::Debug for BrowserSession {
@@ -147,6 +148,7 @@ impl BrowserSession {
                 .filter(|c| !c.is_control())
                 .take(256)
                 .collect(),
+            presented_hash: None,
             inner: Arc::new(Mutex::new(Inner {
                 record: None,
                 cookie: None,
@@ -159,8 +161,27 @@ impl BrowserSession {
         }
         let id = random_token()?;
         let csrf = random_token()?;
-        let session_id = sqlx::query_scalar("INSERT INTO web_sessions (id_hash, csrf_token, ip, user_agent_summary, idle_expires_at, absolute_expires_at) VALUES ($1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),now()+make_interval(secs=>$6)) RETURNING session_id")
-            .bind(hash(&id)).bind(&csrf).bind(self.ip.map(|ip| ip.to_string())).bind(&self.agent).bind(f64::from(self.config.idle_seconds)).bind(f64::from(self.config.absolute_seconds)).fetch_one(&self.pool).await?;
+        let session_id = sqlx::query_scalar(
+            "WITH carried AS (
+                DELETE FROM web_session_cookie_history
+                WHERE id_hash=$7 AND data IS NOT NULL AND expires_at>clock_timestamp()
+                RETURNING data
+             )
+             INSERT INTO web_sessions
+                (id_hash,csrf_token,ip,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+             VALUES ($1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),
+                     now()+make_interval(secs=>$6),COALESCE((SELECT data FROM carried),'{}'::jsonb))
+             RETURNING session_id",
+        )
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(self.ip.map(|ip| ip.to_string()))
+        .bind(&self.agent)
+        .bind(f64::from(self.config.idle_seconds))
+        .bind(f64::from(self.config.absolute_seconds))
+        .bind(&self.presented_hash)
+        .fetch_one(&self.pool)
+        .await?;
         inner.cookie = Some(cookie(&id));
         inner.record = Some(Record {
             session_id,
@@ -170,6 +191,66 @@ impl BrowserSession {
         });
         Ok(())
     }
+    /// Revoke the exact request session without sending a cookie that could
+    /// overwrite a later sign-in. Optional data is handed to the next form GET
+    /// using the old cookie only as a lookup key, never as authorization.
+    pub async fn retire(&self, data: Option<serde_json::Value>) -> Result<(), sqlx::Error> {
+        let mut inner = self.inner.lock().await;
+        inner.cookie = None;
+        let Some(record) = inner.record.take() else {
+            return Ok(());
+        };
+        let id_hash = hash(&record.id);
+        let browser_hash = self.presented_hash.as_ref().unwrap_or(&id_hash);
+        sqlx::query(
+            "WITH revoked AS (DELETE FROM web_sessions WHERE id_hash=$1 RETURNING session_id)
+             INSERT INTO web_session_cookie_history (id_hash,data,expires_at)
+             SELECT $5,$3,clock_timestamp()+make_interval(secs=>$4)
+             WHERE $3::jsonb IS NOT NULL AND (EXISTS(SELECT FROM revoked) OR ($5=$1 AND NOT EXISTS(
+                 SELECT FROM web_sessions WHERE session_id=$2 AND id_hash<>$1
+             )))
+             ON CONFLICT (id_hash) DO UPDATE SET successor_id=NULL,data=EXCLUDED.data,expires_at=EXCLUDED.expires_at
+             WHERE web_session_cookie_history.successor_id=$2 AND EXISTS(SELECT FROM revoked)",
+        )
+        .bind(&id_hash)
+        .bind(record.session_id)
+        .bind(data)
+        .bind(f64::from(self.config.idle_seconds.min(self.config.absolute_seconds)))
+        .bind(browser_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn retire_with<T: Serialize>(
+        &self,
+        key: SessionKey<T>,
+        value: T,
+    ) -> Result<(), sqlx::Error> {
+        let mut data = serde_json::Map::new();
+        data.insert(
+            key.name.to_owned(),
+            serde_json::to_value(value).map_err(|error| sqlx::Error::Encode(Box::new(error)))?,
+        );
+        self.retire(Some(data.into())).await
+    }
+
+    async fn superseded(&self) -> Result<bool, sqlx::Error> {
+        let Some(presented_hash) = &self.presented_hash else {
+            return Ok(false);
+        };
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT FROM web_session_cookie_history h JOIN web_sessions s ON s.session_id=h.successor_id
+                WHERE h.id_hash=$1 AND h.expires_at>clock_timestamp()
+                  AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp()
+             )",
+        )
+        .bind(presented_hash)
+        .fetch_one(&self.pool)
+        .await
+    }
+
     /// Creates an anonymous session only when a form or pending state needs one.
     pub async fn csrf_token(&self) -> Result<String, sqlx::Error> {
         let mut inner = self.inner.lock().await;
@@ -523,16 +604,25 @@ async fn with_session(
         csrf,
         pool: layer.pool,
     };
-    let stale_cookie_must_not_rotate =
-        !refresh && matches!(cookie_id(request.headers()), Ok(Some(_)));
+    let form_read = matches!(*request.method(), Method::GET | Method::HEAD);
     match run(&layer, &mut request, refresh).await {
         Ok(session) => {
-            if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
-                return (
-                    StatusCode::NO_CONTENT,
-                    [(header::CACHE_CONTROL, "private, no-store")],
-                )
-                    .into_response();
+            if session.presented_hash.is_some() && session.existing_csrf_token().await.is_none() {
+                let status = if !refresh {
+                    Some(StatusCode::NO_CONTENT)
+                } else if form_read {
+                    match session.superseded().await {
+                        Ok(true) => Some(StatusCode::CONFLICT),
+                        Ok(false) => None,
+                        Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
+                    }
+                } else {
+                    None
+                };
+                if let Some(status) = status {
+                    return (status, [(header::CACHE_CONTROL, "private, no-store")])
+                        .into_response();
+                }
             }
             request.extensions_mut().insert(session.clone());
             if let Err(status) = crate::csrf::verify(&layer.csrf, &session, &mut request).await {
@@ -569,8 +659,9 @@ async fn run(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    let session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
+    let mut session = BrowserSession::new(layer.pool.clone(), layer.config, ip, agent);
     if let Some(id) = cookie_id(request.headers())? {
+        let id_hash = hash(id);
         let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
             sqlx::query_as(
                 "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
@@ -579,7 +670,7 @@ async fn run(
                 AND absolute_expires_at>clock_timestamp()
              RETURNING session_id,csrf_token,account_id",
             )
-            .bind(hash(id))
+            .bind(&id_hash)
             .bind(f64::from(layer.config.idle_seconds))
             .fetch_optional(&layer.pool)
             .await?
@@ -589,10 +680,11 @@ async fn run(
                  WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                  AND absolute_expires_at>clock_timestamp()",
             )
-            .bind(hash(id))
+            .bind(&id_hash)
             .fetch_optional(&layer.pool)
             .await?
         };
+        session.presented_hash = Some(id_hash);
         if let Some((session_id, csrf, account_id)) = row {
             session.inner.lock().await.record = Some(Record {
                 session_id,
@@ -719,6 +811,20 @@ impl SessionCleanup {
                      SELECT id_hash FROM web_sessions
                      WHERE idle_expires_at<=$1 OR absolute_expires_at<=$1
                      LIMIT 1000 FOR UPDATE SKIP LOCKED
+                 )",
+            )
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?;
+            if deleted.rows_affected() < 1000 {
+                break;
+            }
+        }
+        loop {
+            let deleted = sqlx::query(
+                "DELETE FROM web_session_cookie_history WHERE id_hash IN (
+                    SELECT id_hash FROM web_session_cookie_history WHERE expires_at<=$1
+                    LIMIT 1000 FOR UPDATE SKIP LOCKED
                  )",
             )
             .bind(cutoff)

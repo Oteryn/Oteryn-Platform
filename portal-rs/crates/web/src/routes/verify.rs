@@ -19,7 +19,6 @@ use oteryn_identity::{
     password, reset, verify,
 };
 use serde::Deserialize;
-const FLASH: SessionKey<String> = SessionKey::new("identity.verification_flash");
 /// Pending referral code set by the community referral link (anonymous browsers).
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
@@ -85,10 +84,14 @@ pub(crate) async fn message(
         key,
         authenticated: session.account_id().await.is_some(),
         correction_enabled: correction_enabled(),
-        csrf: session
-            .csrf_token()
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        csrf: if key == "verify-success" {
+            String::new()
+        } else {
+            session
+                .csrf_token()
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        },
     };
     let mut response = crate::render(&page);
     *response.status_mut() = status;
@@ -176,30 +179,22 @@ async fn verification(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(id) = valid {
-        // Start a fresh anonymous session after verification, including when
-        // registration left this browser anonymous. Preserve other live identities.
-        let current = session.account_id().await;
-        if current.is_some_and(|account| account != id) {
-            return message(language, &session, "verify-success", StatusCode::OK).await;
-        }
-        // The fresh anonymous session keeps only a pending referral code.
-        let referral = session
-            .get(REFERRAL)
+        // Carry only the pending referral through to the next anonymous form.
+        if session
+            .account_id()
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        crate::session::rotate(&session, crate::session::PrivilegeChange::Logout)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if let Some(code) = referral {
+            .is_none_or(|account| account == id)
+        {
+            let referral = session
+                .get(REFERRAL)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let carry = referral.map(|code| serde_json::json!({"referral.code": code}));
             session
-                .set(REFERRAL, &code)
+                .retire(carry)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
-        session
-            .set(FLASH, &language.text("verify-success"))
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         message(language, &session, "verify-success", StatusCode::OK).await
     } else {
         message(

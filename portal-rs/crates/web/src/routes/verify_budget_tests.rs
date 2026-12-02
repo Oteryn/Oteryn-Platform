@@ -149,7 +149,7 @@ async fn verify_session_ownership(rotated: bool) -> Result<(), Box<dyn std::erro
             assert!(!response.headers().contains_key("set-cookie"));
         } else {
             assert!(!survives, "own verification must revoke the old session");
-            assert!(response.headers().contains_key("set-cookie"));
+            assert!(!response.headers().contains_key("set-cookie"));
         }
     }
     db.close().await

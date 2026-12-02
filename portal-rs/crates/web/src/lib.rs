@@ -407,14 +407,10 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                                     let flash_key = flash_key.clone();
                                     Box::pin(async move {
                                         if recovered.is_some() && (account.is_none() || account == recovered) {
-                                            session::rotate(
-                                                &session,
-                                                session::PrivilegeChange::Logout,
-                                            )
-                                            .await
-                                            .map_err(
-                                                |_| StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                                            )?;
+                                            return session
+                                                .retire_with(flash_key, key.to_owned())
+                                                .await
+                                                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response());
                                         }
                                         session
                                             .set(flash_key.clone(), &key.to_owned())

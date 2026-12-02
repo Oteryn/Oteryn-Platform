@@ -313,7 +313,6 @@ async fn end_register(
 ) -> Result<serde_json::Value, Error> {
     let account = session.account_id().await.ok_or(Error::Refused)?;
     service.finish_registration(binding, account, input).await?;
-    session::rotate(session, PrivilegeChange::Logout).await?;
     let lang = path.get("lang").ok_or(Error::Refused)?;
     Ok(serde_json::json!({"ok":true, "location":format!("/{lang}/login")}))
 }
@@ -358,7 +357,7 @@ async fn end_authenticate(
     .await?;
     let valid = service.authentication_current(&proof).await;
     if !matches!(valid, Ok(true)) {
-        session::rotate(session, PrivilegeChange::Logout).await?;
+        session.retire(None).await?;
         valid?;
         return Err(Error::Refused);
     }
@@ -416,7 +415,6 @@ async fn remove(
         let binding = session.csrf_token().await?;
         let account = confirm(&service, &session, input).await?;
         service.remove_authorized(&binding, account, id).await?;
-        session::rotate(&session, PrivilegeChange::Logout).await?;
         Ok(serde_json::json!({"ok":true}))
     }
     .await;

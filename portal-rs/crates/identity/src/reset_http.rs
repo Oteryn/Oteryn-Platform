@@ -46,7 +46,12 @@ pub fn configured_router(pool: PgPool) -> Router {
     let reissue = Enabled(std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true"));
     router(pool, key, sessions, reissue)
 }
-fn router(pool: PgPool, key: DeliveryKey, sessions: SessionLayer, reissue: Enabled) -> Router {
+pub(crate) fn router(
+    pool: PgPool,
+    key: DeliveryKey,
+    sessions: SessionLayer,
+    reissue: Enabled,
+) -> Router {
     let limiter = RateLimiter::new(pool.clone());
     let mut routes = Router::new();
     routes = routes
@@ -412,9 +417,7 @@ async fn submit_reset(
     };
     match reset::complete(&pool, input).await.map_err(unavailable)? {
         reset::Completion::Completed => {
-            session::rotate(&session, session::PrivilegeChange::Logout)
-                .await
-                .map_err(unavailable)?;
+            session.retire(None).await.map_err(unavailable)?;
             return Ok(redirect(language, "login"));
         }
         reset::Completion::Refused => {}

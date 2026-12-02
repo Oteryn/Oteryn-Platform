@@ -58,9 +58,10 @@ fn state_key(state: &str) -> &str {
 
 fn error_key(error: &str) -> &str {
     match error {
-        "email delivery failed" | "verification delivery failed" | "reset delivery failed" => {
-            "mail-error-delivery"
-        }
+        "email delivery failed"
+        | "verification delivery failed"
+        | "reset delivery failed"
+        | oteryn_identity::reset::SMTP_REJECTED => "mail-error-delivery",
         "invalid verification payload"
         | "invalid account-exists payload"
         | "invalid reset payload"

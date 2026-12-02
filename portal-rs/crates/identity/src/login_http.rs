@@ -40,7 +40,7 @@ pub fn configured_router(pool: PgPool) -> Router {
     }
     router(pool, enabled, sessions)
 }
-fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
+pub(crate) fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
     if !enabled {
         return Router::new();
     }
@@ -68,6 +68,26 @@ fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
         .with_state(pool);
     oteryn_web::ratelimit::finish_routes(routes)
 }
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RecoveryLinks {
+    pub password: bool,
+    pub email: bool,
+    pub key: bool,
+}
+
+impl RecoveryLinks {
+    pub(crate) fn for_login(
+        configured: Option<Extension<Self>>,
+        flags: Option<&oteryn_identity::recovery_key::FeatureFlags>,
+        staff: bool,
+    ) -> Self {
+        let mut links = configured.map(|Extension(links)| links).unwrap_or_default();
+        links.email &= !staff;
+        links.key = crate::mfa_http::recovery_enabled(flags);
+        links
+    }
+}
+
 #[derive(Template)]
 #[template(
     path = "identity/login.html",
@@ -80,6 +100,7 @@ struct LoginPage {
     csrf: String,
     failed: bool,
     passkeys_enabled: bool,
+    recovery_links: RecoveryLinks,
     recovery_notice: String,
     turnstile: Widget,
 }
@@ -126,6 +147,7 @@ async fn page(
     failed: bool,
     passkeys_enabled: bool,
     staff: bool,
+    recovery_links: RecoveryLinks,
     turnstile: Widget,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
@@ -138,6 +160,7 @@ async fn page(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         failed,
         passkeys_enabled,
+        recovery_links,
         recovery_notice: if turnstile.error.is_empty() {
             take_recovery_notice(session, language).await?
         } else {
@@ -181,6 +204,10 @@ async fn show(
     Extension(nonce): Extension<CspNonce>,
     verifier: Option<Extension<Verifier>>,
     staff: Option<Extension<StaffHost>>,
+    (links, flags): (
+        Option<Extension<RecoveryLinks>>,
+        Option<Extension<oteryn_identity::recovery_key::FeatureFlags>>,
+    ),
 ) -> Result<Response, StatusCode> {
     if let Some(staff) = &staff {
         staff.remember_return(&session).await?;
@@ -191,6 +218,10 @@ async fn show(
         }
         return Ok(redirect(&format!("/{}/", language.code())));
     }
+    session
+        .csrf_token()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let failed = session
         .get(LOGIN_FAILED)
         .await
@@ -208,6 +239,7 @@ async fn show(
         failed,
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
         staff.is_some(),
+        RecoveryLinks::for_login(links, flags.as_deref(), staff.is_some()),
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
     )
     .await
@@ -236,6 +268,10 @@ async fn submit(
         Option<Extension<TurnstileAdmission>>,
     ),
     staff: Option<Extension<StaffHost>>,
+    (links, flags): (
+        Option<Extension<RecoveryLinks>>,
+        Option<Extension<oteryn_identity::recovery_key::FeatureFlags>>,
+    ),
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     if rejection.is_some() {
@@ -245,6 +281,7 @@ async fn submit(
             false,
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
             staff.is_some(),
+            RecoveryLinks::for_login(links, flags.as_deref(), staff.is_some()),
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
         )
         .await;
@@ -428,13 +465,18 @@ async fn establish(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let valid = proof.current(pool).await;
     if !matches!(valid, Ok(true)) {
-        session::rotate(session, PrivilegeChange::Logout)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if valid.is_err() {
+            session
+                .retire(None)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        return refuse(language, session).await;
+        session
+            .retire_with(LOGIN_FAILED, true)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        return Ok(redirect(&format!("/{}/login", language.code())));
     }
     crate::sessions_http::complete_login(pool, session, id).await?;
     if staff {

@@ -451,3 +451,7 @@ shell-referrals = Polecenia
 
 shell-atlas-bestiary = Mój bestiariusz i bossowie
 shell-wiki-places = Miejsca polowań
+
+identity-forgot-password = Nie pamiętasz hasła?
+identity-recover-with-key = Odzyskaj konto za pomocą klucza odzyskiwania
+identity-recover-email = Odzyskaj adres e-mail

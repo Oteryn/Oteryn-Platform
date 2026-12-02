@@ -18,7 +18,7 @@ use oteryn_identity::{
 use oteryn_web::{
     Language,
     ratelimit::{Keys, NamedPolicy, RateLimiter},
-    session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
+    session::{self, BrowserSession, SessionKey, SessionLayer},
 };
 use sha2::{Digest, Sha256};
 use std::{net::IpAddr, sync::Arc};
@@ -375,12 +375,7 @@ async fn change(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        Outcome::Changed => {
-            session::rotate(&session, PrivilegeChange::Logout)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            Ok(redirect("/login"))
-        }
+        Outcome::Changed => Ok(redirect("/login")),
         Outcome::Refused | Outcome::Invalid => refuse(lang, &session, "password/change").await,
         Outcome::Breached => {
             session
