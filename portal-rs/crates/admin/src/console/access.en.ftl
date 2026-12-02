@@ -80,6 +80,7 @@ sanctions-permanent = Permanent
 sanctions-apply-pending = Apply review pending
 sanctions-apply-requested = Apply review requested
 sanctions-apply-approved = Apply review approved
+sanctions-lift-expired = Lift approval window expired
 sanctions-lift-pending = Lift review pending
 sanctions-lift-approved = Lift review approved
 sanctions-expired = Review window or proposed term expired

@@ -4,7 +4,7 @@ The portal records revocations when credentials change, access is recovered, acc
 
 ## Platform operator checks
 
-1. Open **Admin → Players**. The Game session revocations panel shows the export flag and the Game consumer status. Flag state describes configuration. Qualify transport separately on the private listener.
+1. Open **Admin → Players**. The Game session revocations panel shows whether Platform export is configured with an enabled flag, a valid dedicated reader identity and a private mTLS listener. It also shows the Game consumer status. Qualify transport separately on the private listener.
 2. Open a player by account ID from the existing search. The player detail shows the latest ten committed revocations in stream order with their cause, UTC publication time and native security generation. The player can see their own recent causes and times under **Account → Web sessions**. Staff reasons remain in the staff audit.
 3. In an isolated environment with the required authority, enable `PORTAL_SECURITY_REVOCATION_EXPORT_ENABLED=true` and configure `PORTAL_SECURITY_REVOCATION_EXPORT_IDENTITY` with a dedicated DNS SAN on the private mTLS listener. The flag defaults to off. It gates export and the staff sign-out action. Ordinary account security actions continue to record their revocations while export is off.
 4. Use an MFA-confirmed staff account with `account.security.kick` to request Game sign-out for a UUIDv7 account. Verify the latest Platform record and the matching `players.kick` audit row. Use the dedicated mTLS identity to check that cursor replay returns the same records and malformed cursors are refused.

@@ -611,7 +611,8 @@ async fn render_record(
             if character.is_none() {
                 if record.status == "pending" {
                     actions.push(("approve_sanction", &[][..]));
-                } else {
+                    actions.push(("withdraw_sanction", &[][..]));
+                } else if record.status != "withdrawn" {
                     actions.push(("sanction", SANCTION_FIELDS));
                 }
             }

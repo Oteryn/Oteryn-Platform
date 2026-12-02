@@ -41,7 +41,7 @@ pub enum Error {
 pub struct Flags {
     pub players: bool,
     pub characters: bool,
-    /// The existing default-off Game revocation export flag.
+    /// Qualified availability of the Game revocation export.
     pub game_revocation_export: bool,
     /// The coin-native purchase flag; coin purchase holds exist only with it.
     pub coin_holds: bool,
@@ -301,7 +301,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     /// The kick view for staff who may only kick: it proves the target exists
     /// and discloses nothing else about the account or its tickets.
     pub async fn kick_view(&self, context: CheckContext, id: Uuid) -> Result<(), Error> {
-        self.check(context, Permission::KickAccountSessions).await?;
+        self.check_kick(context, id).await?;
         self.target(id).await?;
         self.record(context, "players.kick.view", id).await
     }
@@ -436,9 +436,20 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     /// cause 4 on the security revocation stream; device sessions are revoked by
     /// the existing trigger). No status, sanction or credential changes. The
     /// audit row (actor, target, time, reason) commits in the same transaction.
-    pub async fn kick(&self, context: CheckContext, id: Uuid, reason: &str) -> Result<i64, Error> {
+    pub async fn kick(
+        &self,
+        context: CheckContext,
+        id: Uuid,
+        request: Option<Uuid>,
+        reason: &str,
+    ) -> Result<i64, Error> {
         self.check_kick(context, id).await?;
         valid_text(reason, 500)?;
+        let request = request
+            .filter(|key| key.get_version_num() == 7 && key.get_variant() == uuid::Variant::RFC4122)
+            .ok_or(Error::BadInput)?;
+        use sha2::{Digest, Sha256};
+        let reason_hash = Sha256::digest(reason.trim().as_bytes());
         self.target(id).await?;
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
@@ -452,6 +463,22 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         .await?;
         self.check_in(&mut tx, context, Permission::KickAccountSessions)
             .await?;
+        // The ordered account locks serialize submissions for the same target.
+        if let Some((actor, target, stored_reason, generation)) =
+            sqlx::query_as::<_, (Uuid, Uuid, Vec<u8>, i64)>(
+                "SELECT actor_id, target_id, reason_hash, generation
+                 FROM admin_player_kick_requests WHERE id=$1",
+            )
+            .bind(request)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            if actor != context.account || target != id || stored_reason != reason_hash[..] {
+                return Err(Error::Conflict);
+            }
+            tx.commit().await?;
+            return Ok(generation);
+        }
         // A self-kick intentionally advances the generation in the retained proof.
         let expiry = if id == context.account {
             Some(crate::rbac::SessionExpiry::capture(&mut tx, context).await?)
@@ -471,6 +498,20 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         if expiry.is_none() {
             self.check_in(&mut tx, context, Permission::KickAccountSessions)
                 .await?;
+        }
+        let saved = sqlx::query(
+            "INSERT INTO admin_player_kick_requests (id, actor_id, target_id, reason_hash, generation)
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(request)
+        .bind(context.account)
+        .bind(id)
+        .bind(&reason_hash[..])
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
+        if saved.rows_affected() != 1 {
+            return Err(Error::Conflict);
         }
         append(
             &mut tx,

@@ -10,26 +10,32 @@ use axum::{
     routing::get,
 };
 use oteryn_identity::{
-    security_revocations::{RecentRevocation, Settings},
+    security_revocations::{RecentRevocation, export_available},
     staff_account::Field,
 };
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use std::sync::Arc;
 
-pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    configured_router_from(pool, &|key| std::env::var(key).ok())
+pub fn configured_router(
+    pool: PgPool,
+    internal_listener_configured: bool,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    configured_router_from(pool, internal_listener_configured, &|key| {
+        std::env::var(key).ok()
+    })
 }
 
 /// [`configured_router`] reading its configuration through `lookup`.
 pub(crate) fn configured_router_from(
     pool: PgPool,
+    internal_listener_configured: bool,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let flags = Flags {
         players: lookup("OTERYN_ADMIN_PLAYERS").is_some_and(|v| v == "true"),
         characters: lookup("OTERYN_ADMIN_PLAYER_CHARACTERS").is_some_and(|v| v == "true"),
-        game_revocation_export: Settings::from_lookup(lookup).enabled,
+        game_revocation_export: internal_listener_configured && export_available(lookup),
         coin_holds: oteryn_payments::coin::CoinSettings::from_lookup(lookup).enabled,
     };
     if !flags.players {
@@ -163,6 +169,7 @@ struct Page {
     /// `Some(id)` when the viewer may only kick that account.
     kick_target: Option<String>,
     can_kick: bool,
+    kick_request: Uuid,
     revocation_export: Option<bool>,
     game_revocations: Option<Vec<RecentRevocation>>,
 }
@@ -261,6 +268,7 @@ impl Page {
             coin_hold: None,
             kick_target: None,
             can_kick: false,
+            kick_request: Uuid::now_v7(),
             revocation_export: None,
             game_revocations: None,
         }
@@ -338,7 +346,7 @@ async fn detail<A: AccountStateReader, I: Accounts>(
         Err(Error::Authorization(crate::rbac::Error::Denied)) => {
             s.kick_view(context, id).await?;
             page.kick_target = Some(id.to_string());
-            page.can_kick = s.can_kick(context, id).await?;
+            page.can_kick = true;
             page.csrf = session.csrf_token().await?;
             return Ok(oteryn_web::render(&page));
         }
@@ -456,7 +464,7 @@ async fn change<A: AccountStateReader, I: Accounts>(
         "note" => s.note(context, id, &form.body).await?,
         "logout" => s.logout_all(context, id, &form.reason).await?,
         "kick" => {
-            s.kick(context, id, &form.reason).await?;
+            s.kick(context, id, form.request, &form.reason).await?;
             location.push_str("#game-revocations");
         }
         "release-coin-hold" => {
