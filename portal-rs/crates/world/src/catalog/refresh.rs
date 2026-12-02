@@ -65,7 +65,21 @@ async fn read_observed(
     publish: bool,
     observed: &mut Option<review::Cut>,
 ) -> Result<String> {
-    if publish {
+    if publish && observed.is_none() {
+        *observed = Some(
+            review::cut(db, false)
+                .await
+                .map_err(|_| Error::Unavailable)?,
+        );
+    }
+    let pin = review::Pin::from(source);
+    let authorized = match observed.as_ref() {
+        Some(cut) => review::is_authorized(db, &pin, cut)
+            .await
+            .map_err(|_| Error::Unavailable)?,
+        None => false,
+    };
+    if publish && !authorized {
         // Match CatalogStore's publication and source fences in the same read
         // that selects the retained bytes.
         let fence = &source.fence;
@@ -107,20 +121,6 @@ async fn read_observed(
             .map_err(|_| Error::Unavailable)?;
         }
     }
-    if publish && observed.is_none() {
-        *observed = Some(
-            review::cut(db, false)
-                .await
-                .map_err(|_| Error::Unavailable)?,
-        );
-    }
-    let pin = review::Pin::from(source);
-    let authorized = match observed.as_ref() {
-        Some(cut) => review::is_authorized(db, &pin, cut)
-            .await
-            .map_err(|_| Error::Unavailable)?,
-        None => false,
-    };
     let candidate = if authorized {
         source.read_persisted(db).await?
     } else {
