@@ -80,6 +80,7 @@ pub struct Dispatch {
     pool: PgPool,
     environment: String,
     stripe: Option<StripeProvider>,
+    recover_live_queue: bool,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -113,6 +114,7 @@ impl Dispatch {
             pool,
             environment,
             stripe,
+            recover_live_queue: false,
         }
     }
 
@@ -126,6 +128,7 @@ impl Dispatch {
                 pool,
                 environment: sandbox.environment,
                 stripe: None,
+                recover_live_queue: false,
             });
         }
         Self::configured_stripe(pool, lookup)
@@ -140,7 +143,13 @@ impl Dispatch {
         if CoinSettings::from_lookup(&lookup).enabled {
             return None;
         }
-        Self::configured_stripe(pool, lookup)
+        let recover_live_queue = lookup("OTERYN_REFUNDS_ENABLED").as_deref() != Some("true");
+        Some(Self::configured_stripe(pool, lookup)?.with_recovery_queue(recover_live_queue))
+    }
+
+    pub(crate) fn with_recovery_queue(mut self, recover_live_queue: bool) -> Self {
+        self.recover_live_queue = recover_live_queue;
+        self
     }
 
     fn configured_stripe(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
@@ -149,6 +158,7 @@ impl Dispatch {
             pool,
             environment: settings.environment,
             stripe: Some(stripe),
+            recover_live_queue: false,
         })
     }
 
@@ -662,38 +672,47 @@ pub(crate) async fn resolve_reversal_refund_in(
 
 impl outbox::Cleanup for Dispatch {
     fn clean(&self) -> outbox::CleanupFuture<'_> {
-        Box::pin(async { self.recover_dead().await.map_err(|error| error.to_string()) })
+        Box::pin(async {
+            self.recover_queued()
+                .await
+                .map_err(|error| error.to_string())
+        })
     }
 }
 
 impl Dispatch {
-    async fn recover_dead(&self) -> Result<(), Error> {
+    async fn recover_queued(&self) -> Result<(), Error> {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
         // Claim a bounded read-only recovery attempt. Never reset the POST
         // budget or use a new provider key after an exhausted delivery.
-        let job: Option<(Uuid, String)> = sqlx::query_as(
+        let job: Option<(Uuid, String, i32, outbox::OffsetDateTime)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
-                 WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
+                 WHERE j.kind=$1 AND j.run_after<=clock_timestamp()
+                   AND j.payload->>'order'=o.id::text
+                   AND (j.state='dead' OR ($4 AND (
+                       j.state='pending' OR (j.state='running' AND j.leased_until<=clock_timestamp())
+                   )))
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
-                   AND EXISTS (SELECT FROM wallet_incoming_capacity w
-                               WHERE w.id::text=j.payload->>'request_id'
-                                 AND w.account_id=o.payer_account_id)
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
-             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
-             FROM due WHERE j.id=due.id RETURNING j.id,j.payload::text",
+             UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes',
+                 state=CASE WHEN j.attempts>=j.max_attempts THEN 'dead'
+                            WHEN j.state='running' THEN 'pending' ELSE j.state END,
+                 leased_until=NULL,updated_at=now()
+             FROM due WHERE j.id=due.id RETURNING j.id,j.payload::text,j.attempts,j.run_after",
         )
         .bind(JOB_KIND)
         .bind(&self.environment)
         .bind(stripe.merchant())
+        .bind(self.recover_live_queue)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((job, payload)) = job else {
+        let Some((job, payload, attempts, run_after)) = job else {
             return Ok(());
         };
         let refund: Refund = serde_json::from_str(&payload).map_err(|_| Error::InvalidInput)?;
@@ -713,8 +732,15 @@ impl Dispatch {
         if !settled {
             self.recover_stripe(stripe, &refund, tagged).await?;
         }
-        sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")
-            .bind(job).execute(&self.pool).await?;
+        sqlx::query(
+            "UPDATE outbox SET state='done',last_error=NULL,updated_at=now()
+             WHERE id=$1 AND state IN ('dead','pending') AND attempts=$2 AND run_after=$3",
+        )
+        .bind(job)
+        .bind(attempts)
+        .bind(run_after)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }
