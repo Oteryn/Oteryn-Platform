@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use oteryn_wallet::{AccountStateReader, AuditHook, Ledger, TransferBlockCheck};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{Error, FutureResult, Package, PurchaseForm};
@@ -39,6 +39,7 @@ pub trait TopUps: Send + Sync {
 pub trait Buy: Send + Sync {
     fn buy(&self, bytes: Vec<u8>) -> FutureResult<'_, Vec<u8>>;
     fn authority(&self) -> &str;
+    fn accepts_offer(&self, offer: &crate::catalog::Offer) -> bool;
 }
 impl<A, B, H, C> Buy for purchase::Purchases<A, B, H, C>
 where
@@ -53,12 +54,18 @@ where
     fn authority(&self) -> &str {
         &self.settings().source_authority
     }
+    fn accepts_offer(&self, offer: &crate::catalog::Offer) -> bool {
+        self.accepts_offer_units(offer)
+    }
 }
 
 /// Object-safe boundary for HTTP tests and composition without cyclic crate dependencies.
 pub trait Backend: Send + Sync {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool>;
     fn catalog(&self) -> FutureResult<'_, Option<Catalog>>;
+    fn accepts_offer(&self, _offer: &crate::catalog::Offer) -> bool {
+        true
+    }
     fn balance(&self, account: Uuid) -> FutureResult<'_, oteryn_wallet::Balance>;
     fn maturity_balance(
         &self,
@@ -227,6 +234,11 @@ where
             Ok(Some((total, format!("{:x}", Sha256::digest(bytes)))))
         })
     }
+    fn accepts_offer(&self, offer: &crate::catalog::Offer) -> bool {
+        self.purchases
+            .as_ref()
+            .is_some_and(|buy| buy.accepts_offer(offer))
+    }
     fn purchase(&self, account: Uuid, form: PurchaseForm) -> FutureResult<'_, ()> {
         Box::pin(async move {
             if !self
@@ -364,7 +376,21 @@ impl Access for ReadAccounts {
             let Some(authority) = self.roster_authority.as_deref() else {
                 return Ok(false);
             };
-            sqlx::query_scalar(
+            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unavailable)?;
+            roster_target(&mut connection, authority, account, character, world)
+                .await
+                .map_err(|_| Error::Unavailable)
+        })
+    }
+}
+pub(crate) async fn roster_target(
+    connection: &mut PgConnection,
+    authority: &str,
+    account: Uuid,
+    character: Uuid,
+    world: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
                 "SELECT EXISTS (
                     SELECT FROM account_characters c
                     JOIN account_character_snapshots s USING (account_id)
@@ -389,11 +415,8 @@ impl Access for ReadAccounts {
             .bind(character)
             .bind(world)
             .bind(authority)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|_| Error::Unavailable)
-        })
-    }
+    .fetch_one(connection)
+    .await
 }
 async fn active(pool: &PgPool, account: Uuid) -> Result<bool, Error> {
     let mut tx = pool.begin().await.map_err(|_| Error::Unavailable)?;

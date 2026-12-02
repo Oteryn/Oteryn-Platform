@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -6,16 +9,14 @@ use super::{Fact, Key, PayoutStatement, Remote, StripeProvider, Window, evidence
 use crate::{Error, stripe::webhook::stripe_id};
 
 const PAGE_SIZE: usize = 50;
-const MAX_PAGES: usize = 20;
-pub(super) const MAX_LOOKUPS: usize = 32;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct List<T> {
     data: Vec<T>,
     has_more: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Charge {
     id: String,
     livemode: bool,
@@ -27,14 +28,14 @@ struct Charge {
     currency: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Refund {
     id: String,
     charge: Option<String>,
     status: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Dispute {
     id: String,
     livemode: bool,
@@ -44,7 +45,7 @@ struct Dispute {
     status: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Payout {
     id: String,
     livemode: bool,
@@ -66,18 +67,87 @@ struct BalanceTransaction {
     source: Option<String>,
 }
 
-impl StripeProvider {
-    async fn paged<T: DeserializeOwned>(
+pub(super) struct Scan<'a> {
+    provider: &'a StripeProvider,
+    merchant: &'a str,
+    window: Window,
+    readbacks: Mutex<BTreeMap<String, serde_json::Value>>,
+}
+
+impl<'a> Scan<'a> {
+    pub(super) async fn load(
+        provider: &'a StripeProvider,
+        merchant: &'a str,
+        window: Window,
+    ) -> Result<Self, Error> {
+        let saved: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT resource,evidence FROM stripe_reconciliation_readbacks
+             WHERE environment=$1 AND merchant=$2 AND window_end=$3",
+        )
+        .bind(&provider.environment)
+        .bind(merchant)
+        .bind(window.end)
+        .fetch_all(&provider.pool)
+        .await?;
+        Ok(Self {
+            provider,
+            merchant,
+            window,
+            readbacks: Mutex::new(saved.into_iter().collect()),
+        })
+    }
+
+    async fn read<T: DeserializeOwned + Serialize>(
+        &self,
+        resource: &str,
+        validate: impl FnOnce(&Option<T>) -> Result<(), Error> + Send,
+    ) -> Result<Option<T>, Error> {
+        let provider = self.provider;
+        let saved = self
+            .readbacks
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .get(resource)
+            .cloned();
+        if let Some(saved) = saved {
+            let result = serde_json::from_value(saved).map_err(|_| Error::Unavailable)?;
+            validate(&result)?;
+            return Ok(result);
+        }
+        let result = match provider
+            .request_with_status("GET", resource, None, String::new())
+            .await
+        {
+            Ok(record) => Some(record),
+            Err(Error::NotFound) => None,
+            Err(error) => return Err(error),
+        };
+        validate(&result)?;
+        let evidence = serde_json::to_value(&result).map_err(|_| Error::Unavailable)?;
+        sqlx::query(
+            "INSERT INTO stripe_reconciliation_readbacks(environment,merchant,window_end,resource,evidence)
+             VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+        )
+        .bind(&provider.environment).bind(self.merchant).bind(self.window.end).bind(resource)
+        .bind(&evidence).execute(&provider.pool).await?;
+        self.readbacks
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .insert(resource.to_owned(), evidence);
+        Ok(result)
+    }
+
+    async fn paged<T: DeserializeOwned + Serialize>(
         &self,
         endpoint: &str,
         params: &[(&str, &str)],
-        id: impl Fn(&T) -> &str,
+        id: impl Fn(&T) -> &str + Sync,
         prefix: &str,
     ) -> Result<Vec<T>, Error> {
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
         let mut cursor: Option<String> = None;
-        for _ in 0..MAX_PAGES {
+        loop {
             let query = {
                 let mut form = form_urlencoded::Serializer::new(String::new());
                 form.extend_pairs(params.iter().copied());
@@ -87,28 +157,33 @@ impl StripeProvider {
                 }
                 form.finish()
             };
-            let page: List<T> = self.get(&format!("{endpoint}?{query}")).await?;
-            if page.data.len() > PAGE_SIZE || (page.has_more && page.data.is_empty()) {
-                return Err(Error::Unavailable);
-            }
-            for item in &page.data {
-                let reference = id(item);
-                if !stripe_id(reference, prefix) || !seen.insert(reference.to_owned()) {
-                    return Err(Error::Unavailable);
-                }
-            }
+            let page: List<T> = self
+                .read(&format!("{endpoint}?{query}"), |page: &Option<List<T>>| {
+                    let page = page.as_ref().ok_or(Error::Unavailable)?;
+                    if page.data.len() > PAGE_SIZE || (page.has_more && page.data.is_empty()) {
+                        return Err(Error::Unavailable);
+                    }
+                    for item in &page.data {
+                        let reference = id(item);
+                        if !stripe_id(reference, prefix) || !seen.insert(reference.to_owned()) {
+                            return Err(Error::Unavailable);
+                        }
+                    }
+                    Ok(())
+                })
+                .await?
+                .ok_or(Error::Unavailable)?;
             cursor = page.data.last().map(|item| id(item).to_owned());
             rows.extend(page.data);
             if !page.has_more {
                 return Ok(rows);
             }
         }
-        Err(Error::Unavailable)
     }
 
-    pub(super) async fn list_facts(&self, window: Window) -> Result<BTreeMap<Key, Remote>, Error> {
-        let start = window.start.unix_timestamp().to_string();
-        let end = window.end.unix_timestamp().to_string();
+    pub(super) async fn list_facts(&self) -> Result<BTreeMap<Key, Remote>, Error> {
+        let start = self.window.start.unix_timestamp().to_string();
+        let end = self.window.end.unix_timestamp().to_string();
         let created = [
             ("created[gte]", start.as_str()),
             ("created[lt]", end.as_str()),
@@ -146,9 +221,6 @@ impl StripeProvider {
                 facts.insert(("refund", charge.id.clone()), fact);
             }
         }
-        if refund_charges.len() > MAX_LOOKUPS || payouts.len() > MAX_LOOKUPS {
-            return Err(Error::Unavailable);
-        }
         // The ledger records cumulative refunded principal per charge. A refund
         // in the window selects its charge even when the capture is older.
         for charge in refund_charges {
@@ -166,40 +238,38 @@ impl StripeProvider {
         Ok(facts)
     }
 
-    async fn lookup<T: DeserializeOwned>(
-        &self,
-        endpoint: &str,
-        id: &str,
-    ) -> Result<Option<T>, Error> {
-        match self
-            .request_with_status("GET", &format!("{endpoint}/{id}"), None, String::new())
-            .await
-        {
-            Ok(record) => Ok(Some(record)),
-            Err(Error::NotFound) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
     pub(super) async fn lookup_fact(&self, key: &Key) -> Result<Option<Remote>, Error> {
         let (kind, id) = key;
         match *kind {
             "charge" | "refund" if stripe_id(id, "ch_") => {
-                let Some(charge) = self.lookup::<Charge>("charges", id).await? else {
+                let Some(charge) = self
+                    .read(&format!("charges/{id}"), |charge: &Option<Charge>| {
+                        if let Some(charge) = charge {
+                            if &charge.id != id {
+                                return Err(Error::Unavailable);
+                            }
+                            self.charge_fact(charge, kind)?;
+                        }
+                        Ok(())
+                    })
+                    .await?
+                else {
                     return Ok(None);
                 };
-                if &charge.id != id {
-                    return Err(Error::Unavailable);
-                }
                 self.charge_fact(&charge, kind)
             }
             "dispute" if stripe_id(id, "dp_") => {
-                let Some(dispute) = self.lookup::<Dispute>("disputes", id).await? else {
+                let Some(dispute) = self
+                    .read(&format!("disputes/{id}"), |dispute: &Option<Dispute>| {
+                        if dispute.as_ref().is_some_and(|dispute| &dispute.id != id) {
+                            return Err(Error::Unavailable);
+                        }
+                        Ok(())
+                    })
+                    .await?
+                else {
                     return Ok(None);
                 };
-                if &dispute.id != id {
-                    return Err(Error::Unavailable);
-                }
                 Ok(Some(self.dispute_fact(dispute)?))
             }
             _ => Err(Error::InvalidInput),
@@ -207,7 +277,7 @@ impl StripeProvider {
     }
 
     fn charge_fact(&self, charge: &Charge, kind: &str) -> Result<Option<Remote>, Error> {
-        if charge.livemode != self.live || charge.amount_refunded < 0 {
+        if charge.livemode != self.provider.live || charge.amount_refunded < 0 {
             return Err(Error::Unavailable);
         }
         let fact = if kind == "charge" {
@@ -232,7 +302,7 @@ impl StripeProvider {
     }
 
     fn dispute_fact(&self, dispute: Dispute) -> Result<Remote, Error> {
-        if dispute.livemode != self.live || !stripe_id(&dispute.charge, "ch_") {
+        if dispute.livemode != self.provider.live || !stripe_id(&dispute.charge, "ch_") {
             return Err(Error::Unavailable);
         }
         let status =
@@ -249,7 +319,7 @@ impl StripeProvider {
     }
 
     async fn payout_fact(&self, payout: Payout) -> Result<Remote, Error> {
-        if payout.livemode != self.live || payout.status != "paid" {
+        if payout.livemode != self.provider.live || payout.status != "paid" {
             return Err(Error::Unavailable);
         }
         let status = match (payout.automatic, payout.reconciliation_status.as_str()) {

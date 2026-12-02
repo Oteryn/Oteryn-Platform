@@ -1010,6 +1010,7 @@ struct QualifiedRemote {
     sandbox: bool,
     merchant: Option<&'static str>,
     fail_first: Option<Timeout>,
+    slow_recovery: AtomicBool,
     refund_conflict: bool,
     lose_refund_response: bool,
     external_refunded: AtomicBool,
@@ -1034,6 +1035,13 @@ struct RemoteState {
 impl Transport for QualifiedRemote {
     fn send(&self, request: Request<String>) -> Reply<'_> {
         Box::pin(async move {
+            if self.slow_recovery.load(Ordering::Relaxed)
+                && (request.uri().path() == "/v1/account"
+                    || (request.uri().path() == "/v1/checkout/sessions"
+                        && request.method() == "POST"))
+            {
+                tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+            }
             let reply = match request.uri().path() {
                 "/v1/account" => json!({"id": self.merchant.unwrap_or(MERCHANT)}),
                 "/v1/refunds" if request.method() == "POST" => {
@@ -1379,10 +1387,13 @@ async fn postgres_stripe_recovery_replays_original_checkout_after_both_timeout_b
             usize::from(matches!(failure, Timeout::AfterCommit)),
         );
         provider.origin = "https://new-origin.example".into();
+        remote
+            .slow_recovery
+            .store(matches!(failure, Timeout::AfterCommit), Ordering::Relaxed);
         let (left, right) = tokio::join!(h.run_recovery(&provider), h.run_recovery(&provider));
         left?;
         right?;
-        h.start(&order).await?;
+        remote.slow_recovery.store(false, Ordering::Relaxed);
         let binding: (String, String, String) = sqlx::query_as(
             "SELECT r.status,s.session_id,i.provider_reference FROM stripe_checkout_requests r
              JOIN stripe_checkouts s USING(order_id) JOIN payment_intents i ON i.id=r.request_key
@@ -1393,6 +1404,7 @@ async fn postgres_stripe_recovery_replays_original_checkout_after_both_timeout_b
         .await?;
         let reference = format!("cs_{}", order.order_id.simple());
         assert_eq!(binding, ("bound".into(), reference.clone(), reference));
+        h.start(&order).await?;
         {
             let state = remote.state.lock().map_err(|_| "remote fixture lock")?;
             assert_eq!(state.sessions.len(), 1);
@@ -3050,5 +3062,111 @@ async fn bind_qualified_order(h: &Harness, order: &CoinOrder, live: bool) -> Tes
     );
     binding["livemode"] = json!(live);
     h.deliver(&binding, StatusCode::OK).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_expired_creation_key_closes_original_session_from_signed_expiry() -> TestResult {
+    let remote = Arc::new(QualifiedRemote {
+        fail_first: Some(Timeout::AfterCommit),
+        ..Default::default()
+    });
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    assert!(matches!(
+        h.coins.checkout(h.payer, order.order_id).await,
+        Err(CoinError::Unavailable)
+    ));
+    sqlx::query("UPDATE stripe_checkout_requests SET created_at=now()-interval '25 hours'")
+        .execute(&h.pool)
+        .await?;
+    sqlx::query("UPDATE coin_purchase_orders SET created_at=now()-interval '25 hours'")
+        .execute(&h.pool)
+        .await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    let expiry = qualified_event(
+        session(&order, "lost_session_expired", "expired", "unpaid"),
+        webhook::now()?,
+    );
+    let mut wrong = expiry.clone();
+    wrong["id"] = json!("evt_wrong_unbound_expiry");
+    wrong["data"]["object"]["amount_total"] = json!(498);
+    h.deliver(&wrong, StatusCode::UNPROCESSABLE_ENTITY).await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    assert_eq!(
+        h.deliver(&expiry, StatusCode::OK).await?["outcome"],
+        "applied"
+    );
+    assert_eq!(h.deliver(&expiry, StatusCode::OK).await?["replay"], true);
+    h.assert_state(&order, OrderState::Failed, 0).await?;
+    let cancelled = h.coins.checkout(h.payer, order.order_id).await?;
+    assert_eq!(cancelled.display_state(), "cancelled");
+    assert_eq!(cancelled.checkout_url, None);
+    assert!(!cancelled.review_required);
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "fixture lock")?
+            .requests
+            .len(),
+        1
+    );
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_verified_win_retires_only_the_matching_precredit_dispute_loss() -> TestResult {
+    for minor in [499, 125] {
+        let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+        let order = h.new_order().await?;
+        let timestamp = webhook::now()? - 10;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        let mut loss = partial_reversal(&order, "held_dispute_lost", true, timestamp + 1, true);
+        loss["data"]["object"]["amount"] = json!(minor);
+        let mut opened = loss.clone();
+        opened["id"] = json!("evt_held_dispute_opened");
+        opened["type"] = json!("charge.dispute.created");
+        opened["created"] = json!(timestamp - 1);
+        opened["data"]["object"]["status"] = json!("needs_response");
+        h.deliver(&opened, StatusCode::OK).await?;
+        h.deliver(
+            &charge_capture(
+                &order,
+                "held_dispute_capture",
+                timestamp,
+                authenticated_card(),
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        h.assert_state(&order, OrderState::Processing, 0).await?;
+        h.deliver(&loss, StatusCode::ACCEPTED).await?;
+        h.run_recovery(&provider).await?;
+        assert_eq!(h.journal_status("evt_held_dispute_lost").await?, "applied");
+        h.assert_state(&order, OrderState::Processing, 0).await?;
+
+        let mut win = loss.clone();
+        win["id"] = json!("evt_held_dispute_won");
+        win["type"] = json!("charge.dispute.funds_reinstated");
+        win["created"] = json!(timestamp + 2);
+        win["data"]["object"]["status"] = json!("won");
+        let mut wrong = win.clone();
+        wrong["id"] = json!("evt_wrong_dispute_won");
+        wrong["data"]["object"]["charge"] = json!("ch_wrong");
+        h.deliver(&wrong, StatusCode::UNPROCESSABLE_ENTITY).await?;
+        h.assert_state(&order, OrderState::Processing, 0).await?;
+
+        assert_eq!(h.deliver(&win, StatusCode::OK).await?["outcome"], "applied");
+        assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+        assert_eq!(
+            h.coins.reconcile(h.payer, order.request_id).await?.state,
+            OrderState::Paid
+        );
+        h.assert_state(&order, OrderState::Paid, 100).await?;
+        h.close().await?;
+    }
     Ok(())
 }

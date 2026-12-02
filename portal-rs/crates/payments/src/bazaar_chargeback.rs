@@ -341,7 +341,8 @@ impl CoinPurchases {
                     max(minor_units) FILTER (WHERE phase='open') AS opened,
                     max(minor_units) FILTER (WHERE phase IN ('won','lost')) AS closed_amount,
                     COALESCE(bool_or(dispute_debit_proven),false) AS dispute_debit_proven
-             FROM coin_capture_reversals WHERE order_id=$1",
+             FROM coin_capture_reversals r WHERE order_id=$1
+               AND NOT EXISTS (SELECT FROM stripe_dispute_reinstatements w WHERE w.reversal_id=r.id)",
         )
         .bind(order.id)
         .fetch_one(&mut **tx)
@@ -718,7 +719,8 @@ pub(crate) async fn withheld_capture_coins(
         "SELECT COALESCE(max(minor_units) FILTER (WHERE phase='refund'),0),
                 COALESCE(max(minor_units) FILTER (WHERE phase='lost'),0),
                 COALESCE(bool_or(dispute_debit_proven),false)
-         FROM coin_capture_reversals WHERE order_id=$1",
+         FROM coin_capture_reversals r WHERE order_id=$1
+               AND NOT EXISTS (SELECT FROM stripe_dispute_reinstatements w WHERE w.reversal_id=r.id)",
     )
     .bind(order)
     .fetch_one(db)

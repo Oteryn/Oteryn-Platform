@@ -153,6 +153,29 @@ pub(crate) async fn cancel_in(
     now: OffsetDateTime,
     started: bool,
 ) -> Result<bool, Error> {
+    cancel_order_in(tx, order, intent, environment, now, started, false).await
+}
+
+/// Only called for an authenticated unpaid expiry of an unbound Stripe request.
+pub(crate) async fn cancel_reviewed_stripe_in(
+    tx: &mut PgConnection,
+    order: Uuid,
+    intent: Uuid,
+    environment: &str,
+    now: OffsetDateTime,
+) -> Result<bool, Error> {
+    cancel_order_in(tx, order, intent, environment, now, true, true).await
+}
+
+async fn cancel_order_in(
+    tx: &mut PgConnection,
+    order: Uuid,
+    intent: Uuid,
+    environment: &str,
+    now: OffsetDateTime,
+    started: bool,
+    reviewed: bool,
+) -> Result<bool, Error> {
     let state: Option<String> =
         sqlx::query_scalar("SELECT state FROM payment_intents WHERE id=$1 FOR UPDATE")
             .bind(intent)
@@ -166,11 +189,12 @@ pub(crate) async fn cancel_in(
     }
     let changed = sqlx::query(
         "UPDATE coin_purchase_orders SET state='failed',checkout_url=NULL,code=$5,
-             cancelled_at=$4,revision=revision+1,updated_at=now()
+             cancelled_at=$4,review_required=false,revision=revision+1,updated_at=now()
          WHERE id=$1 AND payment_intent_id=$2 AND environment=$3
            AND created_at <= $4::timestamptz - interval '24 hours'
-           AND state='awaiting_payment' AND NOT review_required
-           AND (stripe_checkout_started_at IS NOT NULL)=$6",
+           AND ((state='awaiting_payment' AND NOT review_required)
+                OR ($7 AND state='processing' AND review_required AND code=$8))
+           AND receipt_id IS NULL AND (stripe_checkout_started_at IS NOT NULL)=$6",
     )
     .bind(order)
     .bind(intent)
@@ -178,6 +202,8 @@ pub(crate) async fn cancel_in(
     .bind(now)
     .bind(CANCELLED_CODE)
     .bind(started)
+    .bind(reviewed)
+    .bind(crate::coin::REVIEW_CODE)
     .execute(&mut *tx)
     .await?
     .rows_affected();

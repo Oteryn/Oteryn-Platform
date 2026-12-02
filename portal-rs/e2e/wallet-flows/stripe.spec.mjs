@@ -11,6 +11,8 @@ const environment = 'stripe:testing';
 const now = () => Math.floor(Date.now() / 1000);
 const checkoutState = page => page.locator('[data-payment-state]');
 const pending = { pl: 'Oczekuje na płatność', en: 'Awaiting payment' };
+const processing = { pl: 'W trakcie przetwarzania', en: 'Processing' };
+const review = { pl: 'To zamówienie wymaga sprawdzenia przez zespół.', en: 'This order requires staff review.' };
 const paid = { pl: 'Opłacona', en: 'Paid' };
 const returnPath = (order, lang) => `/native-account/coin-checkout/${order}?lang=${lang}&stripe_return=success`;
 
@@ -154,8 +156,12 @@ test('Stripe checkout recovery sends an expired provider creation key to staff r
     "SELECT after FROM audit_log WHERE action='stripe.payment_review' AND target=$1", [purchase.order],
   )).toEqual([{ after: { reason: 'provider_key_expiring' } }]);
   await login(page, lang, player);
-  await page.goto(returnPath(purchase.order, lang));
-  await expect(checkoutState(page)).toHaveText(pending[lang]);
+  const checkout = `/native-account/coin-checkout/${purchase.order}?lang=${lang}`;
+  await page.goto(checkout);
+  await expect(page).toHaveURL(url => url.pathname + url.search === checkout);
+  await expect(checkoutState(page)).toHaveText(processing[lang]);
+  await expect(page.getByText(review[lang], { exact: true })).toBeVisible();
+  await expect(page.locator('a[href*="checkout.stripe.com"], form[method="post"]')).toHaveCount(0);
   expect(await query('SELECT operation_id FROM wallet_entries WHERE account_id=$1', [player.id])).toEqual([]);
 });
 
