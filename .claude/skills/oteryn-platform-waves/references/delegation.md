@@ -85,6 +85,45 @@ files instead of pasting them. Repository subagents use the definitions in
 `docs/agents/CONTEXT_ROUTING.md`, and the model for a tier comes only from
 `docs/agents/META_AGENT_POLICY_BINDING.json`.
 
+## Model tiers (owner rule 2026-12-01)
+
+Set `model` explicitly on every subagent, workflow agent and child session;
+never rely on the default.
+
+- haiku: mechanical work (lookups, listings, renames, log and check-run
+  reads, regenerating files).
+- sonnet: the default, including security and integrity audits, which run
+  as read-only Claude subagents and never in Codex Cloud.
+- opus: only risk-class design or contracts, a root cause sonnet did not
+  settle, a logic conflict, a final P0/P1 verdict, or a deep audit.
+
+Escalate one tier only after a concrete miss.
+
+## Codex Cloud (owner rules 2026-12-01)
+
+**Light checks only.** Paste this line into every Codex Cloud packet:
+
+> Codex Cloud runs light checks only: `cargo fmt`, `cargo check`, Clippy of
+> the changed crate and the named unit tests of the changed crate. No full
+> workspace build, no full nextest, no PostgreSQL tests, no node boot, no
+> heavy suite; those run only in GitHub CI.
+
+For a Codex Cloud packet this replaces the PostgreSQL step of the limits
+below: the worker reports `PG: NOT_RUN (Codex Cloud)` and names the PG tests
+that cover the change, and those tests run in GitHub CI.
+
+**Watch every Codex Cloud task every 5 minutes** with `poll <thread>` and the
+age of the branch head on GitHub (`git ls-remote`).
+
+- Real progress for an implementation task is a new commit or a new diff,
+  never `IN_PROGRESS` or a step count. A read-only review task cannot
+  commit: its progress is a growing step count in `poll`.
+- No progress for 30 minutes, or 0 steps after 15 minutes, means stalled:
+  report it and relaunch from the same packet.
+- Read a finished task at once.
+- An `IN_PROGRESS` turn has no verdict, even when the prompt text contains
+  "APPROVE".
+
 ## Limits to paste into every packet
 
 The receiving agent cannot see this skill, so paste these lines verbatim:
@@ -111,6 +150,13 @@ The receiving agent cannot see this skill, so paste these lines verbatim:
   `oteryn-platform-review` §3 at high effort.
 - Tests derive expected values from the data, goldens or the constant
   under test; no new hard-coded counts or versions.
+- Prove the whole flow (`oteryn-platform-coding`, *Whole flow, flags and
+  both locales*): a test through the real caller to the durable result;
+  flag off (not linked, not reachable, nothing else broken) and on; pl and
+  en; separate worker, restart, restore, retry and replay; existing older
+  rows; every list, detail, export, panel and link that reads the changed
+  state. List each in the final report as covered with a test name or
+  `NOT_APPLICABLE` with the reason.
 
 ## Taking the result back
 
@@ -118,9 +164,10 @@ Before a returned diff goes onto a branch:
 
 0. Check the report carries the consumer map, the literal sweep and either
    the PostgreSQL test names that reached assertions or `PG: NOT_RUN (no
-   route)` / `PG: NOT_APPLICABLE` with a reason; a report without them goes
-   back to the worker. On `NOT_RUN (no route)` the coordinator runs the PG
-   tests itself; it never bounces that back.
+   route)` / `PG: NOT_RUN (Codex Cloud)` / `PG: NOT_APPLICABLE` with a
+   reason; a report without them goes back to the worker. On `NOT_RUN (no
+   route)` the coordinator runs the PG tests itself; on `NOT_RUN (Codex
+   Cloud)` the named PG tests run in GitHub CI; neither is bounced back.
 1. Check it applies on the packet's base, then against current `main` with
    `git merge-tree --write-tree origin/main HEAD`; merge only on a conflict.
 2. Read the full diff. Reject or trim: files outside the allowed paths,
