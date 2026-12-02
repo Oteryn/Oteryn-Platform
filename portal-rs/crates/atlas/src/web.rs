@@ -49,8 +49,19 @@ pub(crate) fn configured_directory() -> PathBuf {
         .unwrap_or_default()
 }
 
+pub fn configured_viewer_mounted() -> bool {
+    viewer_mounted(
+        crate::config::Flags::configured().viewer,
+        &configured_directory(),
+    )
+}
+
+fn viewer_mounted(enabled: bool, directory: &FsPath) -> bool {
+    enabled && !directory.as_os_str().is_empty()
+}
+
 pub fn router(viewer: Viewer) -> Router {
-    if !viewer.enabled || viewer.directory.as_os_str().is_empty() {
+    if !viewer_mounted(viewer.enabled, &viewer.directory) {
         return Router::new();
     }
     Router::new()

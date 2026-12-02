@@ -169,6 +169,7 @@ struct WeeklyNote<'a> {
     lang: &'static str,
     title: String,
     reports: String,
+    reports_enabled: bool,
     label: String,
     hint: String,
     save: String,
@@ -193,6 +194,7 @@ pub fn weekly_note(
     csrf: &str,
     body: &str,
     invalid: bool,
+    reports_enabled: bool,
 ) -> Result<String> {
     let date = |seconds| {
         time::OffsetDateTime::from_unix_timestamp(seconds)
@@ -203,6 +205,7 @@ pub fn weekly_note(
         lang: locale.code(),
         title: message(locale, "weekly-notes")?,
         reports: message(locale, "title")?,
+        reports_enabled,
         label: message(locale, "notes")?,
         hint: message(locale, "hint")?,
         save: message(locale, "save")?,

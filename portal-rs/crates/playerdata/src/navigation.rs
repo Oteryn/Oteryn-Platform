@@ -21,8 +21,10 @@ pub fn register(registry: &mut Registry) {
         false,
     );
     registry.section(
-        on("OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED")
-            && on("OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED"),
+        crate::logins::Logins::history_enabled(
+            on("OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED"),
+            on("OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED"),
+        ),
         "logins",
         "shell-logins",
         "account/game-logins",

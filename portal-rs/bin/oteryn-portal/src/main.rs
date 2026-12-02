@@ -443,7 +443,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 oteryn_web::search::SearchState {
                     pool: db.clone(),
                     characters: oteryn_community::profiles::configured_search(db.clone()),
-                    world: Some(std::sync::Arc::new({
+                    world: (std::env::var("PORTAL_WIKI_ENTITIES_ENABLED").as_deref() == Ok("true"))
+                        .then::<oteryn_web::search::Provider, _>(|| std::sync::Arc::new({
                         let pool = db.clone();
                         let catalog = oteryn_world::catalog::publication_enabled().then(||
                             oteryn_world::catalog::CatalogStore::configured(pool.clone(), catalog_ready.clone()));
@@ -451,11 +452,6 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                             let pool = pool.clone();
                             let catalog = catalog.clone();
                             Box::pin(async move {
-                                if std::env::var("PORTAL_WIKI_ENTITIES_ENABLED").as_deref()
-                                    != Ok("true")
-                                {
-                                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
-                                }
                                 let world = oteryn_world::WorldStore::new(
                                     pool.clone(),
                                     oteryn_world::WorldOptions { enabled: true },
@@ -512,7 +508,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 db.clone(),
             ));
             let app = app.merge(oteryn_admin::bazaar::configured_router(db.clone())?);
-            let app = app.merge(oteryn_playerdata::places::configured_router(db.clone()));
+            let app = app.merge(oteryn_playerdata::places::configured_router(
+                db.clone(),
+                oteryn_atlas::web::configured_viewer_mounted(),
+            ));
             let app = app.merge(oteryn_playerdata::reports::http::configured_router(
                 db.clone(),
             ));
@@ -528,7 +527,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             })?;
             let app = app.merge(oteryn_minigames::collection::configured_router(db.clone()));
             let app = app.merge(oteryn_admin::control_http::configured_router(db.clone())?);
-            let app = app.merge(oteryn_atlas::bestiary::web::configured_router(db.clone()));
+            let app = app.merge(oteryn_atlas::bestiary::web::configured_router(
+                db.clone(),
+                oteryn_wiki::places::enabled(),
+            ));
             let listener = tokio::net::TcpListener::bind(config.bind).await?;
             tracing::info!(bind = %config.bind, environment = ?config.environment, "serving");
             let app = app.merge(oteryn_atlas::delivery::configured_router(db.clone()));

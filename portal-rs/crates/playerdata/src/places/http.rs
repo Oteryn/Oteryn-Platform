@@ -14,7 +14,10 @@ use oteryn_web::session::{BrowserSession, SessionLayer};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub fn configured_router(pool: sqlx::PgPool) -> Router {
+#[derive(Clone, Copy)]
+struct AtlasLink(bool);
+
+pub fn configured_router(pool: sqlx::PgPool, atlas_viewer_mounted: bool) -> Router {
     router(PlacesStore::new(
         pool,
         Flags {
@@ -23,6 +26,7 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
         },
         Arc::new(UnresolvedSource),
     ))
+    .layer(Extension(AtlasLink(atlas_viewer_mounted)))
     .layer(Extension(oteryn_web::csrf::CsrfConfig {
         trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
             .ok()
@@ -132,6 +136,7 @@ struct Page {
     count: String,
     empty: String,
     back: String,
+    atlas_viewer_mounted: bool,
     participation: String,
     provenance: String,
     world: String,
@@ -197,6 +202,7 @@ async fn page(
     Path(lang): Path<String>,
     RawQuery(query): RawQuery,
     Extension(session): Extension<BrowserSession>,
+    atlas_link: Option<Extension<AtlasLink>>,
 ) -> Result<(StatusCode, Html<String>), StatusCode> {
     let locale = Locale::parse(&lang)?;
     no_filters(query)?;
@@ -236,6 +242,7 @@ async fn page(
         count: locale.text("count"),
         empty: locale.text("empty"),
         back: locale.text("back"),
+        atlas_viewer_mounted: atlas_link.is_some_and(|Extension(link)| link.0),
         participation: locale.text("participation"),
         provenance: locale.text("provenance"),
         world: locale.text("world"),
