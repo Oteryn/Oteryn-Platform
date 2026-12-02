@@ -818,7 +818,7 @@ ownership('Bazaar promotion refuses checkout while the configured adapters are p
   expect(guest.status()).toBe(303);
   expect(guest.headers().location).toBe(`/${lang}/login`);
   const {id: revision} = (await query('SELECT id FROM bazaar_fee_revisions ORDER BY created_at DESC,id DESC LIMIT 1'))[0];
-  const form = {id: randomUUID(), fee_revision: revision, amount: '50'};
+  const form = {id: uuid7(), fee_revision: revision, amount: '50'};
   const snapshot = () => query(`
     SELECT (SELECT jsonb_agg(p ORDER BY p.id) FROM bazaar_promotions p WHERE listing_id=$1) AS promotions,
            (SELECT jsonb_agg(e ORDER BY e.id) FROM wallet_entries e WHERE operation_id=$2) AS debits
