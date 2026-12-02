@@ -1293,7 +1293,6 @@ struct QualifiedRemote {
     lose_first_refund_before_commit: bool,
     charge_disputed: AtomicBool,
     lose_refund_response: bool,
-    empty_refund_list: bool,
     external_refunded: AtomicBool,
     external_refund_amount: Option<i64>,
     refund_account_unavailable: AtomicBool,
@@ -3222,10 +3221,7 @@ async fn postgres_independent_full_refund_disposes_of_undispatched_partial_booki
 async fn postgres_stripe_exhausted_undispatched_refund_settles_original_booking() -> TestResult {
     use oteryn_db::outbox::{self, Cleanup};
 
-    let remote = Arc::new(QualifiedRemote {
-        empty_refund_list: true,
-        ..Default::default()
-    });
+    let remote = Arc::new(QualifiedRemote::default());
     let (h, provider) = Harness::qualified(remote.clone()).await?;
     let order = h.new_order().await?;
     h.start(&order).await?;
