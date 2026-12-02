@@ -31,18 +31,24 @@ struct LoginQuery {
 pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Error>> {
     let config = PanelConfig::configured()?;
     let public = std::env::var("OTERYN_PUBLIC_ORIGIN").ok();
-    if shares_public_host(&config.host, public.as_deref()) {
+    if shares_public_host(&config, public.as_deref()) {
         // The panel on the public host is not a dedicated staff host.
         return Ok(app);
     }
     Ok(layer(app, config))
 }
 
-fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
+fn shares_public_host(config: &PanelConfig, public_origin: Option<&str>) -> bool {
     public_origin
         .and_then(|origin| origin.split_once("://"))
-        .map(|(_, authority)| authority.trim_end_matches('/'))
-        .is_some_and(|authority| !host.is_empty() && authority.eq_ignore_ascii_case(host))
+        .is_some_and(|(scheme, authority)| {
+            let authority = authority.trim_end_matches('/');
+            if scheme.eq_ignore_ascii_case("https") {
+                config.matches_authority(authority)
+            } else {
+                !config.host.is_empty() && authority.eq_ignore_ascii_case(&config.host)
+            }
+        })
 }
 
 fn layer(app: Router, config: PanelConfig) -> Router {
@@ -63,18 +69,11 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
         return Redirect::to("/admin").into_response();
     }
     if auth_path(path) {
-        let destination = if login_path(path) && request.method() == Method::GET {
-            request.uri().query().map(|query| {
-                serde_urlencoded::from_str::<LoginQuery>(query)
-                    .ok()
-                    .and_then(|input| {
-                        oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| "/admin".to_owned())
-            })
-        } else {
-            None
-        };
+        let destination = login_path(path)
+            .then(|| request.uri().query())
+            .flatten()
+            .and_then(|query| serde_urlencoded::from_str::<LoginQuery>(query).ok())
+            .and_then(|input| oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned));
         request.extensions_mut().insert(StaffHost {
             origin: config.csrf_origin(),
             destination,
@@ -144,15 +143,28 @@ pub(crate) async fn shell(
 }
 
 impl StaffHost {
-    pub(crate) async fn remember_return(&self, session: &BrowserSession) -> Result<(), StatusCode> {
-        if self.destination.is_some() {
-            session
-                .set(RETURN, &self.destination)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    pub(crate) fn login_url(language: Language, staff: Option<&Self>) -> String {
+        let path = format!("/{}/login", language.code());
+        if let Some(target) = staff.and_then(Self::destination)
+            && let Ok(query) = serde_urlencoded::to_string([("next", target)])
+        {
+            return format!("{path}?{query}");
         }
-        Ok(())
+        path
     }
+
+    pub(crate) fn destination(&self) -> Option<&str> {
+        self.destination.as_deref()
+    }
+}
+
+pub(crate) fn redirect_to_admin(target: Option<&str>) -> Response {
+    Redirect::to(
+        target
+            .and_then(oteryn_admin::web::admin_return_path)
+            .unwrap_or("/admin"),
+    )
+    .into_response()
 }
 
 /// Carry the staff-only target across the rotation that starts an MFA challenge.
@@ -182,13 +194,7 @@ pub(crate) async fn return_after_login(session: &BrowserSession) -> Result<Respo
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     }
-    Ok(Redirect::to(
-        target
-            .as_deref()
-            .and_then(oteryn_admin::web::admin_return_path)
-            .unwrap_or("/admin"),
-    )
-    .into_response())
+    Ok(redirect_to_admin(target.as_deref()))
 }
 
 pub(crate) fn title(language: Language) -> String {

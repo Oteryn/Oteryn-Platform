@@ -1,6 +1,8 @@
 <article id="post-{{ p.id }}" class="op-panel op-stack forum-post">
   <header class="op-row forum-between">
-    {% if let Some(name) = p.author %}<a class="forum-author" href="/{{ lang }}/forum/profiles/{{ name }}">{{ name }}</a>
+    {% if let Some(name) = p.author %}
+    {% if let Some(origin) = profile_origin %}<a class="forum-author" href="{{ origin }}/{{ lang }}/forum/profiles/{{ name }}">{{ name }}</a>
+    {% else %}<span class="forum-author">{{ name }}</span>{% endif %}
     {% else %}<span>{{ self.tr("unknown-author") }}</span>{% endif %}
     <a href="{{ base }}/posts/{{ p.id }}{{ self.query() }}"><time datetime="{{ self.iso(p.created_at) }}">{{ self.when(p.created_at) }}</time></a>
     {% if let Some(edited) = p.edited_at %}<span class="op-badge">{{ self.tr("edited") }} <time datetime="{{ self.iso(edited) }}">{{ self.when(edited) }}</time></span>{% endif %}

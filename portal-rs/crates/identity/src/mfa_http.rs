@@ -91,10 +91,7 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
             .route(&format!("{prefix}/mfa/confirm"), post(confirm))
             .route(&format!("{prefix}/mfa/devices"), post(remove_device));
     }
-    let admin_host = std::env::var("OTERYN_ADMIN_HOST").ok().filter(|host| {
-        std::env::var("OTERYN_ADMIN_PANEL").is_ok_and(|flag| flag == "true")
-            && host.parse::<axum::http::uri::Authority>().is_ok()
-    });
+    let panel = oteryn_admin::web::PanelConfig::configured().unwrap_or_default();
     let routes = routes
         .route_layer(axum::middleware::from_fn_with_state(
             context.mfa.pool(),
@@ -105,7 +102,7 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
             audit_account_refusal,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
-            (sessions, admin_host),
+            (sessions, panel),
             mfa_session,
         ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
@@ -122,22 +119,14 @@ fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLayer) -> Route
         .layer(axum::middleware::from_fn(rewrite_login))
 }
 async fn mfa_session(
-    State((layer, admin_host)): State<(SessionLayer, Option<String>)>,
+    State((layer, panel)): State<(SessionLayer, oteryn_admin::web::PanelConfig)>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let mut hosts = request.headers().get_all(header::HOST).iter();
-    if let Some(host) = admin_host
-        && hosts
-            .next()
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case(&host))
-        && hosts.next().is_none()
-    {
-        // The outer router can supply its public CSRF policy via an extension.
-        // Keep its other settings while selecting the dedicated host's origin.
+    if panel.matches_host(request.headers()) {
+        // Keep the shared CSRF policy's other settings.
         let csrf = request.extensions_mut().get_or_insert(layer.csrf.clone());
-        csrf.trusted_origins = vec![format!("https://{}", host.to_ascii_lowercase())];
+        csrf.trusted_origins = vec![panel.csrf_origin()];
     }
     session::middleware(State(layer), request, next).await
 }
@@ -243,6 +232,7 @@ struct Page {
     lang: &'static str,
     language: Language,
     staff: bool,
+    login_url: String,
     csrf: String,
     mode: &'static str,
     failed: bool,
@@ -260,6 +250,7 @@ impl Page {
             lang: language.code(),
             language,
             staff,
+            login_url: StaffHost::login_url(language, None),
             csrf: String::new(),
             mode,
             failed: false,
@@ -347,14 +338,15 @@ async fn show_login(
     staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
     let rejected = rejection.is_some();
-    if !rejected && let Some(staff) = &staff {
-        staff.remember_return(&session).await?;
-        if session.account_id().await.is_some() {
-            return staff_host::return_after_login(&session).await;
-        }
+    if !rejected
+        && let Some(staff) = staff.as_deref()
+        && session.account_id().await.is_some()
+    {
+        return Ok(staff_host::redirect_to_admin(staff.destination()));
     }
     render_page(
         Page {
+            login_url: StaffHost::login_url(language, staff.as_deref()),
             recovery_notice: if rejected {
                 String::new()
             } else {
@@ -374,6 +366,16 @@ async fn show_login(
         &session,
     )
     .await
+}
+async fn refuse_login(
+    language: Language,
+    session: &BrowserSession,
+    staff: Option<&StaffHost>,
+) -> Result<Response, StatusCode> {
+    session.set(FAILED, &true).await.map_err(unavailable)?;
+    let mut response = Redirect::to(&StaffHost::login_url(language, staff)).into_response();
+    *response.status_mut() = StatusCode::FOUND;
+    Ok(response)
 }
 async fn refusal(
     language: Language,
@@ -637,14 +639,14 @@ async fn login(
     }
     if session.account_id().await.is_some() {
         record_password_submission(&pool, source, None).await?;
-        if staff.is_some() {
-            return staff_host::return_after_login(&session).await;
+        if let Some(staff) = staff.as_deref() {
+            return Ok(staff_host::redirect_to_admin(staff.destination()));
         }
         return Ok(redirect(language, "/"));
     }
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
-        return refusal(language, &session, "/login").await;
+        return refuse_login(language, &session, staff.as_deref()).await;
     };
     let email = oteryn_identity::accounts::normalize_email(&input.email);
     keys.email = Some(email.clone());
@@ -659,8 +661,8 @@ async fn login(
     if let Some(challenge) = challenge.map_err(unavailable)? {
         // The logout rotation drops the session; the challenge session keeps
         // a valid post-login target so `establish` can return to it.
-        let target = if staff.is_some() {
-            staff_host::pending_return(&session).await
+        let target = if let Some(staff) = staff.as_deref() {
+            Ok(staff.destination().map(str::to_owned))
         } else {
             crate::login_http::pending_return(&session).await
         }
@@ -725,12 +727,12 @@ async fn login(
         .map_err(unavailable)?;
         validate_rotated_session(&context, &session, &authorization).await?;
         crate::sessions_http::complete_login(&context.mfa.pool(), &session, account).await?;
-        if staff.is_some() {
-            return staff_host::return_after_login(&session).await;
+        if let Some(staff) = staff.as_deref() {
+            return Ok(staff_host::redirect_to_admin(staff.destination()));
         }
         return home_or_return(language, &session).await;
     }
-    refusal(language, &session, "/login").await
+    refuse_login(language, &session, staff.as_deref()).await
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]

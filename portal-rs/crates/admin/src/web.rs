@@ -153,13 +153,39 @@ impl PanelConfig {
             && hosts
                 .next()
                 .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.eq_ignore_ascii_case(&self.host))
+                .is_some_and(|value| self.matches_authority(value))
             && hosts.next().is_none()
     }
 
-    pub fn csrf_origin(&self) -> String {
-        format!("https://{}", self.host.to_ascii_lowercase())
+    pub fn matches_authority(&self, authority: &str) -> bool {
+        https_authority(&self.host)
+            .zip(https_authority(authority))
+            .is_some_and(|((expected, expected_port), (host, port))| {
+                expected_port == port && expected.eq_ignore_ascii_case(host)
+            })
     }
+
+    pub fn csrf_origin(&self) -> String {
+        match https_authority(&self.host) {
+            Some((host, 443)) => format!("https://{}", host.to_ascii_lowercase()),
+            Some((host, port)) => format!("https://{}:{port}", host.to_ascii_lowercase()),
+            None => String::new(),
+        }
+    }
+}
+
+fn https_authority(value: &str) -> Option<(&str, u16)> {
+    let authority = value.parse::<axum::http::uri::Authority>().ok()?;
+    let (host, suffix) = value.split_at(authority.host().len());
+    if value.contains('@') || host.is_empty() {
+        return None;
+    }
+    let port = if suffix.is_empty() {
+        443
+    } else {
+        authority.port_u16()?
+    };
+    Some((host, port))
 }
 
 pub(crate) struct Panel<I, A> {
@@ -181,7 +207,7 @@ pub(crate) fn config_from(
 ) -> Result<PanelConfig, Box<dyn std::error::Error>> {
     let enabled = lookup("OTERYN_ADMIN_PANEL").is_some_and(|v| v == "true");
     let host = lookup("OTERYN_ADMIN_HOST").unwrap_or_default();
-    if enabled && (host.is_empty() || host.parse::<axum::http::uri::Authority>().is_err()) {
+    if enabled && https_authority(&host).is_none() {
         return Err("invalid admin host".into());
     }
     Ok(PanelConfig {
@@ -215,6 +241,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         PortalIdentity::configured(pool.clone()),
         PortalIdentity::configured(pool.clone()),
         std::env::var("OTERYN_ADMIN_PLAYERS").is_ok_and(|value| value == "true"),
+        std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true"),
     );
     let router = router.merge(invitations::acceptance_router(pool.clone()));
     let router = router.merge(crate::errors::configured_router(pool.clone())?);
@@ -350,15 +377,16 @@ pub fn router<I: StaffSession, A: AccountStateReader + 'static>(
     identity: I,
     accounts: A,
 ) -> Router {
-    panel_router(pool, config, identity, accounts, false)
+    panel_router(pool, config, identity, accounts, false, false)
 }
 
-fn panel_router<I: StaffSession, A: AccountStateReader + 'static>(
+pub(crate) fn panel_router<I: StaffSession, A: AccountStateReader + 'static>(
     pool: PgPool,
     config: PanelConfig,
     identity: I,
     accounts: A,
     players_enabled: bool,
+    console_enabled: bool,
 ) -> Router {
     let mut session = SessionLayer::new(pool.clone());
     session.csrf.trusted_origins = vec![config.csrf_origin()];
@@ -368,7 +396,12 @@ fn panel_router<I: StaffSession, A: AccountStateReader + 'static>(
         required: Vec::new(),
         players_enabled,
         identity,
-        auth: Arc::new(Authorizer::new(pool.clone(), accounts)),
+        auth: Arc::new(Authorizer::new(pool.clone(), accounts).with_game_flags(
+            crate::rbac::GamePermissionFlags {
+                enabled: console_enabled,
+                deploy: false,
+            },
+        )),
         pool: pool.clone(),
     });
     Router::new()

@@ -84,6 +84,7 @@ impl From<rbac::Error> for Error {
 pub(super) struct Search {
     case_id: Option<Uuid>,
     receipt: Option<Uuid>,
+    assign_case_id: Option<Uuid>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -226,6 +227,7 @@ impl Create {
 #[derive(Deserialize)]
 pub(super) struct Assign {
     case_id: Uuid,
+    revision: i64,
     investigator: Uuid,
 }
 
@@ -282,6 +284,7 @@ struct Page {
     cases: Vec<CaseSummary>,
     detail: Option<(Case, Window)>,
     receipt: Option<Uuid>,
+    assignment: Option<(Uuid, i64)>,
     events: Vec<Event>,
     next: Option<String>,
     more: bool,
@@ -298,6 +301,7 @@ impl Page {
             cases: Vec::new(),
             detail: None,
             receipt: None,
+            assignment: None,
             events: Vec::new(),
             next: None,
             more: false,
@@ -387,6 +391,19 @@ pub(super) async fn index<I: StaffSession, A: AccountStateReader + 'static>(
         &[Permission::Access, Permission::ViewAudit],
     )
     .await?;
+    let assignment = if let Some(id) = query.assign_case_id {
+        rbac::MutationCheck::check(&auth, &mut tx, context, Permission::ManageRoles).await?;
+        let id = case_id(id)?;
+        let revision =
+            sqlx::query_scalar("SELECT assignment_revision FROM admin_incident_cases WHERE id=$1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(Error::Missing)?;
+        Some((id, revision))
+    } else {
+        None
+    };
     let receipt = if let Some(id) = query.receipt {
         let id = case_id(id)?;
         let recorded: bool = sqlx::query_scalar(
@@ -416,6 +433,7 @@ pub(super) async fn index<I: StaffSession, A: AccountStateReader + 'static>(
     let mut page = Page::new(&headers)?;
     page.csrf = csrf;
     page.receipt = receipt;
+    page.assignment = assignment;
     page.more = cases.len() > CASE_LIMIT;
     cases.truncate(CASE_LIMIT);
     page.cases = cases;
@@ -623,7 +641,7 @@ pub(super) async fn assign<I: StaffSession, A: AccountStateReader + 'static>(
 ) -> Result<Redirect, Error> {
     charge(&state.pool, context.account, Quota::Change).await?;
     let id = case_id(form.case_id)?;
-    if form.investigator.is_nil() {
+    if form.investigator.is_nil() || form.revision < 1 {
         return Err(Error::Invalid);
     }
     let mut tx = state.pool.begin().await?;
@@ -646,20 +664,24 @@ pub(super) async fn assign<I: StaffSession, A: AccountStateReader + 'static>(
     )
     .await?;
     eligible(&mut tx, &state.auth, form.investigator).await?;
-    let previous: Uuid =
-        sqlx::query_scalar("SELECT investigator FROM admin_incident_cases WHERE id=$1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error::Missing)?;
-    if previous == form.investigator {
+    let (previous, revision): (Uuid, i64) = sqlx::query_as(
+        "SELECT investigator, assignment_revision FROM admin_incident_cases WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::Missing)?;
+    if revision != form.revision || previous == form.investigator {
         return Err(Error::Conflict);
     }
-    sqlx::query("UPDATE admin_incident_cases SET investigator=$2 WHERE id=$1")
-        .bind(id)
-        .bind(form.investigator)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE admin_incident_cases
+         SET investigator=$2, assignment_revision=assignment_revision+1 WHERE id=$1",
+    )
+    .bind(id)
+    .bind(form.investigator)
+    .execute(&mut *tx)
+    .await?;
     record(
         &mut tx,
         context.account,

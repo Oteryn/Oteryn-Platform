@@ -6,7 +6,7 @@
 {% if reply.open %}
   {% if let Some(slug) = reply.slug %}
   {% if let Some(title) = reply.article %}
-  <p><a href="/en/news/{{ slug }}/discussion">{{ title }}</a></p>
+  <p><a href="{{ public_origin }}/en/news/{{ slug }}/discussion">{{ title }}</a></p>
   {% endif %}
   {% endif %}
 {% else %}

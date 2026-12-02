@@ -232,7 +232,11 @@ fn public_router_at(pool: PgPool, origin: &str) -> Router {
         .layer(axum::middleware::from_fn(headers))
 }
 pub fn admin_router(pool: PgPool) -> Router {
-    let discussions = discussion::staff_routes(pool.clone());
+    admin_router_at(pool, "http://localhost:3000")
+}
+
+fn admin_router_at(pool: PgPool, public_origin: &str) -> Router {
+    let discussions = discussion::staff_routes(pool.clone(), public_origin);
     Router::new()
         .route("/admin/news", get(admin_index).post(create))
         .route("/admin/news/create", get(new))
@@ -253,7 +257,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     oteryn_web::seo::Seo::new(&origin, false)?;
     Ok(
         public_router_at(pool.clone(), &origin).merge(oteryn_admin::web::configured_guard(
-            admin_router(pool.clone()),
+            admin_router_at(pool.clone(), &origin),
             pool,
             Permission::ManageNews,
         )?),

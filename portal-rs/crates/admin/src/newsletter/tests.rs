@@ -132,6 +132,21 @@ async fn exercise(pool: &PgPool) -> TestResult {
     .bind(BATCH_SIZE as i32 + 1)
     .execute(pool)
     .await?;
+    crate::test_staff::expire_grants_after_insert(pool, "email_outbox").await?;
+    assert!(matches!(
+        service.send(&staff, id, password.into()).await,
+        Err(Error::Authorization(rbac::Error::Denied))
+    ));
+    let refused = Newsletters::load(&mut *pool.acquire().await?, id, false).await?;
+    assert!(refused.tested);
+    assert_eq!(refused.state(), "draft");
+    assert_eq!(refused.queued_count, 0);
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM email_outbox")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(queued, 1);
+    crate::test_staff::remove_grant_expiry_trigger(pool, "email_outbox").await?;
+
     let approval = service.authorize_send(&staff, password.into()).await?;
     assert!(!service.batch(&staff, id, &approval).await?);
     let pending = Newsletters::load(&mut *pool.acquire().await?, id, false).await?;

@@ -30,13 +30,15 @@ pub fn configured_router(pool: PgPool) -> Router {
         .ok()
         .into_iter()
         .collect();
-    if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST")
-        && let Ok(authority) = host.parse::<axum::http::uri::Authority>()
-    {
-        sessions
-            .csrf
-            .trusted_origins
-            .push(format!("https://{authority}"));
+    if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST") {
+        let origin = oteryn_admin::web::PanelConfig {
+            admin_panel: true,
+            host,
+        }
+        .csrf_origin();
+        if !origin.is_empty() {
+            sessions.csrf.trusted_origins.push(origin);
+        }
     }
     router(pool, enabled, sessions)
 }
@@ -79,6 +81,7 @@ struct LoginPage {
     lang: &'static str,
     language: Language,
     staff: bool,
+    login_url: String,
     csrf: String,
     failed: bool,
     passkeys_enabled: bool,
@@ -127,13 +130,14 @@ async fn page(
     session: &BrowserSession,
     failed: bool,
     passkeys_enabled: bool,
-    staff: bool,
+    staff: Option<&StaffHost>,
     turnstile: Widget,
 ) -> Result<Response, StatusCode> {
     let page = LoginPage {
         lang: language.code(),
         language,
-        staff,
+        staff: staff.is_some(),
+        login_url: StaffHost::login_url(language, staff),
         csrf: session
             .csrf_token()
             .await
@@ -184,12 +188,9 @@ async fn show(
     verifier: Option<Extension<Verifier>>,
     staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
-    if let Some(staff) = &staff {
-        staff.remember_return(&session).await?;
-    }
     if session.account_id().await.is_some() {
-        if staff.is_some() {
-            return staff_host::return_after_login(&session).await;
+        if let Some(staff) = staff.as_deref() {
+            return Ok(staff_host::redirect_to_admin(staff.destination()));
         }
         return Ok(redirect(&format!("/{}/", language.code())));
     }
@@ -209,7 +210,7 @@ async fn show(
         &session,
         failed,
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
-        staff.is_some(),
+        staff.as_deref(),
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
     )
     .await
@@ -246,7 +247,7 @@ async fn submit(
             &session,
             false,
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
-            staff.is_some(),
+            staff.as_deref(),
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
         )
         .await;
@@ -266,7 +267,7 @@ async fn submit(
     }
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
-        return refuse(language, &session).await;
+        return refuse(language, &session, staff.as_deref()).await;
     };
     keys.email = Some(oteryn_identity::accounts::normalize_email(&input.email));
     if let Err(e) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
@@ -275,8 +276,8 @@ async fn submit(
     }
     if session.account_id().await.is_some() {
         record_password_submission(&pool, source, None).await?;
-        if staff.is_some() {
-            return staff_host::return_after_login(&session).await;
+        if let Some(staff) = staff.as_deref() {
+            return Ok(staff_host::redirect_to_admin(staff.destination()));
         }
         return Ok(redirect(&format!("/{}/", language.code())));
     }
@@ -290,10 +291,10 @@ async fn submit(
     .await?;
     let account = account.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if let Some(proof) = account {
-        establish(&pool, language, &session, proof, staff.is_some()).await
+        establish(&pool, language, &session, proof, staff.as_deref()).await
     } else {
         record_failure(&pool).await;
-        refuse(language, &session).await
+        refuse(language, &session, staff.as_deref()).await
     }
 }
 
@@ -415,7 +416,7 @@ async fn establish(
     language: Language,
     session: &BrowserSession,
     proof: login::Authorization,
-    staff: bool,
+    staff: Option<&StaffHost>,
 ) -> Result<Response, StatusCode> {
     let id = proof.account;
     session
@@ -436,11 +437,11 @@ async fn establish(
         if valid.is_err() {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        return refuse(language, session).await;
+        return refuse(language, session, staff).await;
     }
     crate::sessions_http::complete_login(pool, session, id).await?;
-    if staff {
-        return staff_host::return_after_login(session).await;
+    if let Some(staff) = staff {
+        return Ok(staff_host::redirect_to_admin(staff.destination()));
     }
     let target = take_return(session)
         .await
@@ -455,13 +456,13 @@ async fn logout(
     staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_none() {
-        return Ok(redirect(&format!("/{}/login", language.code())));
+        return Ok(redirect(&StaffHost::login_url(language, None)));
     }
     session::rotate(&session, PrivilegeChange::LogoutUnlessRotated)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if staff.is_some() {
-        return Ok(redirect(&format!("/{}/login", language.code())));
+        return Ok(redirect(&StaffHost::login_url(language, None)));
     }
     Ok(redirect(&format!("/{}/", language.code())))
 }
@@ -508,10 +509,14 @@ fn redirect(path: &str) -> Response {
     *response.status_mut() = StatusCode::FOUND;
     response
 }
-async fn refuse(language: Language, session: &BrowserSession) -> Result<Response, StatusCode> {
+async fn refuse(
+    language: Language,
+    session: &BrowserSession,
+    staff: Option<&StaffHost>,
+) -> Result<Response, StatusCode> {
     session
         .set(LOGIN_FAILED, &true)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(redirect(&format!("/{}/login", language.code())))
+    Ok(redirect(&StaffHost::login_url(language, staff)))
 }

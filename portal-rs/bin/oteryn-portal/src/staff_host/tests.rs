@@ -89,7 +89,12 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
             .await?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
-    for path in ["/favicon.ico", "/static/css/tokens.css"] {
+    for path in [
+        "/favicon.ico",
+        "/static/css/tokens.css",
+        "/static/css/forum.css",
+        "/static/css/events-calendar.css",
+    ] {
         let response = app
             .clone()
             .oneshot(browser_request(path, STAFF).body(Body::empty())?)
@@ -153,7 +158,7 @@ async fn finish_mfa(
         .oneshot(browser_request(sign_in, host).body(Body::empty())?)
         .await?;
     let (cookie, csrf, html) = form_page(response).await?;
-    if host == STAFF {
+    if host != PUBLIC {
         assert_staff_layout(&html, "Admin panel sign-in");
     } else {
         assert!(html.contains("<title>Sign in · Oteryn</title>"));
@@ -166,14 +171,38 @@ async fn finish_mfa(
         browser_request(path, host)
             .method(Method::POST)
             .header(header::COOKIE, cookie)
-            .header(header::ORIGIN, format!("https://{host}"))
+            .header(
+                header::ORIGIN,
+                format!(
+                    "https://{}",
+                    host.strip_suffix(":443")
+                        .unwrap_or(host)
+                        .to_ascii_lowercase()
+                ),
+            )
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(data))
     };
+    let action = html
+        .split_once("method=\"post\" action=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .ok_or("missing login form action")?
+        .0;
+    if host != PUBLIC {
+        let other_tab = app
+            .clone()
+            .oneshot(
+                browser_request("/en/login?next=%2Fadmin%2Fsystem", host)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(other_tab.status(), StatusCode::OK);
+    }
     let response = app
         .clone()
         .oneshot(post(
-            "/en/login",
+            action,
             &cookie,
             format!("_csrf={csrf}&email=operator%40example.test&password=test+password"),
         )?)
@@ -192,7 +221,7 @@ async fn finish_mfa(
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
-    if host == STAFF {
+    if host != PUBLIC {
         assert_staff_layout(&html, "Admin panel sign-in");
     } else {
         assert!(html.contains("<title>Account security · Oteryn</title>"));
@@ -206,7 +235,7 @@ async fn finish_mfa(
         .await?;
     assert_eq!(
         response.status(),
-        if host == STAFF {
+        if host != PUBLIC {
             StatusCode::SEE_OTHER
         } else {
             StatusCode::FOUND
@@ -266,6 +295,10 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let identity = PortalIdentity::configured(pool.clone());
     let app = public_routes(pool.clone())
         .merge(oteryn_content::news::configured_router(pool.clone())?)
+        .merge(oteryn_forum::router(
+            pool.clone(),
+            &mut oteryn_ui::Registry::default(),
+        )?)
         .merge(oteryn_admin::web::router(
             pool.clone(),
             panel(true),
@@ -303,11 +336,12 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .clone()
         .oneshot(
             browser_request("/admin", STAFF)
-                .header(header::COOKIE, cookie)
+                .header(header::COOKIE, &cookie)
                 .body(Body::empty())?,
         )
         .await?;
     assert_eq!(admin.status(), StatusCode::OK);
+    staff_links_use_public_origin(&app, pool, account, &cookie).await?;
 
     let path = "/admin/roles?view=active";
     let response = app
@@ -316,7 +350,14 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[header::LOCATION].to_str()?;
-    finish_mfa(&app, STAFF, location, codes.next().ok_or("code")?, path).await?;
+    finish_mfa(
+        &app,
+        "STAFF.example.test:443",
+        location,
+        codes.next().ok_or("code")?,
+        path,
+    )
+    .await?;
     for rejected in ["/en/news", "https://outside.example.test/admin"] {
         let query = serde_urlencoded::to_string([("next", rejected)])?;
         finish_mfa(
@@ -338,6 +379,16 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     .await?;
     for (host, admin, news) in [
         (STAFF, StatusCode::SEE_OTHER, StatusCode::NOT_FOUND),
+        (
+            "staff.example.test:443",
+            StatusCode::SEE_OTHER,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "staff.example.test:444",
+            StatusCode::NOT_FOUND,
+            StatusCode::OK,
+        ),
         (PUBLIC, StatusCode::NOT_FOUND, StatusCode::OK),
     ] {
         for (path, status) in [("/admin", admin), ("/en/news", news)] {
@@ -352,20 +403,98 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     Ok(())
 }
 
+async fn staff_links_use_public_origin(
+    app: &Router,
+    pool: &PgPool,
+    account: uuid::Uuid,
+    cookie: &str,
+) -> TestResult {
+    let reply: uuid::Uuid = sqlx::query_scalar(
+        "WITH article AS (
+            INSERT INTO news(slug,title,body,published_at)
+            VALUES('staff-link-example','Publication','Body',now()) RETURNING id
+         )
+         INSERT INTO news_discussion_replies(news_id,author_id,body)
+         SELECT id,$1,'Discussion reply' FROM article RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query("INSERT INTO forum_profiles(account_id,public_handle) VALUES($1,'ExampleAuthor')")
+        .bind(account)
+        .execute(pool)
+        .await?;
+    let thread: uuid::Uuid = sqlx::query_scalar(
+        "WITH board AS (
+            INSERT INTO forum_boards(name_pl,name_en,position,visibility)
+            VALUES('Ogólne','General',1,'public') RETURNING id
+         )
+         INSERT INTO forum_threads(board_id,author_id,title,last_position)
+         SELECT id,$1,'Example thread',1 FROM board RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO forum_posts(thread_id,author_id,position,body) VALUES($1,$2,1,'Example post')",
+    )
+    .bind(thread)
+    .bind(account)
+    .execute(pool)
+    .await?;
+    for (staff_url, public_path) in [
+        (
+            format!("/admin/news/discussions/{reply}"),
+            "/en/news/staff-link-example/discussion",
+        ),
+        (
+            format!("/admin/forum/threads/{thread}?lang=en"),
+            "/en/forum/profiles/ExampleAuthor",
+        ),
+    ] {
+        let page = app
+            .clone()
+            .oneshot(
+                browser_request(&staff_url, STAFF)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(page.status(), StatusCode::OK, "{staff_url}");
+        let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(
+            html.contains(&format!("href=\"https://{PUBLIC}{public_path}\"")),
+            "{staff_url}"
+        );
+        let visitor = app
+            .clone()
+            .oneshot(browser_request(public_path, PUBLIC).body(Body::empty())?)
+            .await?;
+        assert_eq!(visitor.status(), StatusCode::OK);
+        let blocked = app
+            .clone()
+            .oneshot(browser_request(public_path, STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
+    }
+    Ok(())
+}
+
 #[test]
 fn the_public_host_is_not_a_dedicated_staff_host() {
-    assert!(shares_public_host(
-        "localhost:18443",
-        Some("https://localhost:18443")
-    ));
-    assert!(shares_public_host(
-        "Portal.Example",
-        Some("https://portal.example/")
-    ));
-    assert!(!shares_public_host(
-        "staff.example",
-        Some("https://portal.example")
-    ));
-    assert!(!shares_public_host("staff.example", None));
-    assert!(!shares_public_host("", Some("https://portal.example")));
+    let shares = |host: &str, origin| {
+        shares_public_host(
+            &PanelConfig {
+                host: host.to_owned(),
+                ..panel(true)
+            },
+            origin,
+        )
+    };
+    assert!(shares("localhost:18443", Some("https://localhost:18443")));
+    assert!(shares("Portal.Example", Some("https://portal.example/")));
+    assert!(shares("portal.example:443", Some("https://Portal.example")));
+    assert!(!shares("staff.example", Some("https://portal.example")));
+    assert!(!shares("staff.example", None));
+    assert!(!shares("", Some("https://portal.example")));
 }

@@ -11,6 +11,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             lang: language.code(),
             language,
             staff: false,
+            login_url: StaffHost::login_url(language, None),
             csrf: String::new(),
             mode: "challenge",
             failed: true,
@@ -647,7 +648,7 @@ async fn r9_admin_origin_login_reaches_challenge() -> Result<(), Box<dyn std::er
         .oneshot(
             axum::http::Request::builder()
                 .uri("/login")
-                .header(header::HOST, "admin.example.test")
+                .header(header::HOST, "admin.example.test:443")
                 .body(axum::body::Body::empty())?,
         )
         .await?;
@@ -673,7 +674,7 @@ async fn r9_admin_origin_login_reaches_challenge() -> Result<(), Box<dyn std::er
         Ok(axum::http::Request::builder()
             .method("POST")
             .uri("/login")
-            .header(header::HOST, "admin.example.test")
+            .header(header::HOST, "admin.example.test:443")
             .header(header::COOKIE, &cookie)
             .header(header::ORIGIN, "https://admin.example.test")
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
