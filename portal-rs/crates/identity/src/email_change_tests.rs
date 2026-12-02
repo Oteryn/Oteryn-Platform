@@ -1528,9 +1528,19 @@ impl oteryn_notify::EmailSender for RejectDelivery {
     }
 }
 
-#[tokio::test]
-async fn failed_recovery_delivery_can_retry_with_the_same_key_once_per_live_attempt() -> TestResult
-{
+const RECOVERY_RETRY_TARGET: &str = "unreachable@example.invalid";
+
+fn recovery_request(address: &str, proof: &str) -> RecoveryRequest {
+    RecoveryRequest {
+        current_email: "old@example.invalid".into(),
+        email: address.into(),
+        email_confirmation: address.into(),
+        proof: proof.into(),
+    }
+}
+
+async fn start_recovery_attempt()
+-> Result<(database::Database, Service, Uuid, String), Box<dyn std::error::Error>> {
     let (db, mut service, account) = setup().await?.ok_or("PostgreSQL required")?;
     service.security = Arc::new(TransactionalSecurity(crate::mfa::Mfa::new(
         db.pool.clone(),
@@ -1547,19 +1557,27 @@ async fn failed_recovery_delivery_can_retry_with_the_same_key_once_per_live_atte
     .bind(digest)
     .execute(&db.pool)
     .await?;
-    let input = |address: &str, proof: &str| RecoveryRequest {
-        current_email: "old@example.invalid".into(),
-        email: address.into(),
-        email_confirmation: address.into(),
-        proof: proof.into(),
-    };
-    let first = "unreachable@example.invalid";
-    let second = "reachable@example.invalid";
     assert_eq!(
-        service.recover(input(first, &key)).await?,
+        service
+            .recover(recovery_request(RECOVERY_RETRY_TARGET, &key))
+            .await?,
         Outcome::Requested
     );
+    Ok((db, service, account, key))
+}
+
+#[tokio::test]
+async fn failed_recovery_delivery_can_retry_with_the_same_key_once_per_live_attempt() -> TestResult
+{
+    let (db, service, account, key) = start_recovery_attempt().await?;
     let (expired, _) = latest_tokens(&db.pool).await?;
+    let (deadline, has_thirty_day_cap): (OffsetDateTime, bool) = sqlx::query_as(
+        "SELECT recovery_retry_until,recovery_retry_until=created_at+interval '30 days'
+         FROM account_email_changes",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(has_thirty_day_cap);
     let worker = Worker {
         service: service.clone(),
         sender: Arc::new(RejectDelivery),
@@ -1568,30 +1586,48 @@ async fn failed_recovery_delivery_can_retry_with_the_same_key_once_per_live_atte
     let failures: i32 = sqlx::query_scalar(
         "SELECT delivery_attempts FROM account_email_change_mail WHERE recipient=$1",
     )
-    .bind(first)
+    .bind(RECOVERY_RETRY_TARGET)
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(failures, 1);
     assert_eq!(
-        service.recover(input(second, &key)).await?,
+        service
+            .recover(recovery_request(RECOVERY_RETRY_TARGET, &key))
+            .await?,
         Outcome::Refused
     );
     sqlx::query("UPDATE account_email_changes SET expires_at=clock_timestamp()")
         .execute(&db.pool)
         .await?;
     assert_eq!(
-        service.recover(input(second, "bad key")).await?,
+        service
+            .recover(recovery_request(RECOVERY_RETRY_TARGET, "bad key"))
+            .await?,
         Outcome::Refused
     );
     assert_eq!(
-        service.recover(input(second, &key)).await?,
+        service
+            .recover(recovery_request(" UNREACHABLE@example.invalid ", &key))
+            .await?,
         Outcome::Requested
     );
+    let (mailbox, retry_deadline): (String, OffsetDateTime) = sqlx::query_as(
+        "SELECT new_email,recovery_retry_until FROM account_email_changes WHERE cancelled_at IS NULL",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(mailbox, RECOVERY_RETRY_TARGET);
+    assert_eq!(retry_deadline, deadline);
     assert_eq!(service.confirm(&expired).await?, Outcome::Refused);
     let (active, _) = latest_tokens(&db.pool).await?;
     assert_eq!(service.confirm(&active).await?, Outcome::Changed);
     assert_eq!(service.confirm(&active).await?, Outcome::Refused);
-    assert_eq!(service.recover(input(first, &key)).await?, Outcome::Refused);
+    assert_eq!(
+        service
+            .recover(recovery_request(RECOVERY_RETRY_TARGET, &key))
+            .await?,
+        Outcome::Refused
+    );
     let uses: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM account_recovery_key_events WHERE account_id=$1 AND kind='used'",
     )
@@ -1599,6 +1635,56 @@ async fn failed_recovery_delivery_can_retry_with_the_same_key_once_per_live_atte
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(uses, 1);
+    db.close().await
+}
+
+async fn assert_no_recovery_retry_side_effects(pool: &PgPool, account: Uuid) -> TestResult {
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM account_email_changes WHERE account_id=$1),
+                (SELECT count(*) FROM account_email_change_mail m
+                    JOIN account_email_changes c ON c.id=m.change_id WHERE c.account_id=$1),
+                (SELECT count(*) FROM account_recovery_key_events WHERE account_id=$1 AND kind='used')",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        counts,
+        (1, 2, 1),
+        "only the original attempt, mail and key use"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_retry_with_used_key_refuses_a_different_mailbox() -> TestResult {
+    let (db, service, account, key) = start_recovery_attempt().await?;
+    sqlx::query("UPDATE account_email_changes SET expires_at=clock_timestamp()")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        service
+            .recover(recovery_request("reachable@example.invalid", &key))
+            .await?,
+        Outcome::Refused
+    );
+    assert_no_recovery_retry_side_effects(&db.pool, account).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn recovery_retry_after_retry_window_is_refused() -> TestResult {
+    let (db, service, account, key) = start_recovery_attempt().await?;
+    sqlx::query("UPDATE account_email_changes SET expires_at=clock_timestamp(), recovery_retry_until=clock_timestamp()")
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        service
+            .recover(recovery_request(RECOVERY_RETRY_TARGET, &key))
+            .await?,
+        Outcome::Refused
+    );
+    assert_no_recovery_retry_side_effects(&db.pool, account).await?;
     db.close().await
 }
 

@@ -79,13 +79,24 @@ impl ConfiguredPayments {
         legacy: Option<TestPaymentAdapter>,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Self {
+        let on = |key| lookup(key).as_deref() == Some("true");
         Self {
             legacy,
-            browser_receiver: TestProvider::configured_browser(&lookup).is_some(),
+            browser_receiver: on("OTERYN_SHOP_ENABLED")
+                && on("OTERYN_SHOP_TOP_UPS_ENABLED")
+                && on("OTERYN_WALLET_ENABLED")
+                && on("OTERYN_PAYMENTS_ENABLED")
+                && TestProvider::configured_browser(&lookup).is_some(),
             native_receiver: CoinSettings::from_lookup(&lookup).enabled
                 && WebhookSettings::from_lookup(&lookup).is_some(),
             coin_refunds: oteryn_payments::refund_policy::Dispatch::configured(pool, lookup),
         }
+    }
+
+    fn browser_refund_route(&self) -> Result<RefundRoute, Error> {
+        self.browser_receiver
+            .then_some(RefundRoute::Legacy)
+            .ok_or(Error::Unavailable)
     }
 
     async fn refund_route_in(
@@ -140,10 +151,7 @@ impl ConfiguredPayments {
                 if !browser_bound {
                     return Err(Error::Conflict);
                 }
-                if !self.browser_receiver {
-                    return Err(Error::Unavailable);
-                }
-                RefundRoute::Legacy
+                self.browser_refund_route()?
             }
         })
     }
@@ -299,5 +307,58 @@ pub fn domain_effects(
             flags.premium,
         ),
         payments: ConfiguredPayments::new(pool, payments, |key| std::env::var(key).ok()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn browser_refunds_require_mounted_webhook_receiver() -> Result<(), sqlx::Error> {
+        let pool = oteryn_db::lazy_pool("postgres://unused@127.0.0.1:1/unused")?;
+        let configure = |disabled| {
+            ConfiguredPayments::new(pool.clone(), None, |key| {
+                Some(
+                    match key {
+                        "OTERYN_ENV" => "testing",
+                        "OTERYN_SHOP_TEST_PAYMENT_KEY" => "browser-payment-test-key-fixture",
+                        "OTERYN_SHOP_TEST_PAYMENTS_ENABLED"
+                        | "OTERYN_SHOP_ENABLED"
+                        | "OTERYN_SHOP_TOP_UPS_ENABLED"
+                        | "OTERYN_WALLET_ENABLED"
+                        | "OTERYN_PAYMENTS_ENABLED" => {
+                            if Some(key) == disabled {
+                                "false"
+                            } else {
+                                "true"
+                            }
+                        }
+                        _ => return None,
+                    }
+                    .to_owned(),
+                )
+            })
+        };
+        assert!(matches!(
+            configure(None).browser_refund_route(),
+            Ok(RefundRoute::Legacy)
+        ));
+        for flag in [
+            "OTERYN_SHOP_TEST_PAYMENTS_ENABLED",
+            "OTERYN_SHOP_ENABLED",
+            "OTERYN_SHOP_TOP_UPS_ENABLED",
+            "OTERYN_WALLET_ENABLED",
+            "OTERYN_PAYMENTS_ENABLED",
+        ] {
+            assert!(
+                matches!(
+                    configure(Some(flag)).browser_refund_route(),
+                    Err(Error::Unavailable)
+                ),
+                "{flag}"
+            );
+        }
+        Ok(())
     }
 }

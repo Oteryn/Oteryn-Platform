@@ -344,19 +344,19 @@ impl Service {
         .fetch_one(&mut *tx)
         .await?;
         let kind = if input.backup { "backup" } else { "primary" };
-        // A consumed key can replace an expired, unconfirmed attempt within its
-        // original retry window. Legacy requests used the same transaction stamp
-        // for the key use and row creation. General recovery stays one-time.
+        // A consumed key can replace an expired, unconfirmed attempt for the
+        // same mailbox within its original retry window. Legacy requests used
+        // the same transaction stamp for the key use and row creation.
         let retry: Option<(OffsetDateTime, OffsetDateTime)> = if input.recovery {
             sqlx::query_as("SELECT k.used_at,coalesce(c.recovery_retry_until,c.revert_until) FROM account_email_changes c
                 JOIN account_recovery_keys k ON k.account_id=c.account_id
                   AND k.used_at=coalesce(c.recovery_key_used_at,c.created_at)
-                WHERE c.account_id=$1 AND c.kind=$2 AND c.old_email=$3 AND c.immediate
+                WHERE c.account_id=$1 AND c.kind=$2 AND c.old_email=$3 AND c.new_email=$4 AND c.immediate
                   AND k.confirmed_at IS NOT NULL AND k.revoked_at IS NULL
                   AND c.applied_at IS NULL AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
                   AND c.confirmed_at IS NULL AND c.expires_at<=clock_timestamp()
                   AND coalesce(c.recovery_retry_until,c.revert_until)>clock_timestamp()")
-                .bind(account).bind(kind).bind(&old).fetch_optional(&mut *tx).await?
+                .bind(account).bind(kind).bind(&old).bind(&new).fetch_optional(&mut *tx).await?
         } else {
             None
         };
