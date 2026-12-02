@@ -1614,7 +1614,10 @@ async fn r2_email_recovery_waits_for_crypto_outside_writer() -> TestResult {
         db.pool.clone(),
         [42; 32],
     )));
-    let (raw, digest) = crate::recovery_key::generate_candidate().await?;
+    let (raw, digest) = crate::recovery_key::Argon2Slot::acquire()
+        .await?
+        .generate_candidate()
+        .await?;
     sqlx::query("INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,clock_timestamp())")
         .bind(account).bind(&digest).execute(&db.pool).await?;
     let recovery = |proof: String| RecoveryRequest {
@@ -1649,7 +1652,10 @@ async fn signed_out_email_recovery_retries_only_expired_unapplied_proposal() -> 
         db.pool.clone(),
         [42; 32],
     )));
-    let (raw, digest) = crate::recovery_key::generate_candidate().await?;
+    let (raw, digest) = crate::recovery_key::Argon2Slot::acquire()
+        .await?
+        .generate_candidate()
+        .await?;
     sqlx::query("INSERT INTO account_recovery_keys(account_id,key_hash,confirmed_at) VALUES($1,$2,clock_timestamp())")
         .bind(account).bind(&digest).execute(&db.pool).await?;
     let recovery = |email: &str, proof: &str| RecoveryRequest {

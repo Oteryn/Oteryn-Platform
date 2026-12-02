@@ -3,7 +3,7 @@ use crate::{
     AccountId,
     accounts::{claim_lock, normalize_email},
     password,
-    recovery_key::{self, Enabled, Error},
+    recovery_key::{self, Argon2Slot, Enabled, Error},
     verify::token_hash,
 };
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, aead::Aead};
@@ -153,6 +153,7 @@ async fn request_with_policy(
         let token = new_token()?;
         // Lock the delivery witness against a worker claim. A live link can
         // be replaced before a claim, or after definitive rejection of every attempt.
+        // An unattempted cancellation permits replacement after the cooldown.
         // SMTP acceptance can outlive
         // both the worker's acknowledgement and a subsequent terminal failure.
         // In that case, resend the same message to its original eligible recipient.
@@ -184,7 +185,7 @@ async fn request_with_policy(
                   )
                 FOR UPDATE OF o SKIP LOCKED
             ), replaceable_delivery AS (
-                SELECT d.state, d.attempts FROM delivery d
+                SELECT d.state, d.mail_cancelled_at IS NOT NULL AS cancelled FROM delivery d
                 WHERE ((d.attempts=0 AND
                          (d.state='pending' OR (d.state='dead' AND d.mail_cancelled_at IS NOT NULL)))
                         OR (d.state='dead' AND d.mail_cancelled_at IS NULL AND d.attempts>0
@@ -203,11 +204,14 @@ async fn request_with_policy(
                     WHERE r.account_id=$1 AND (
                         r.key_reissue_expires_at>clock_timestamp()
                         OR (r.created_at>clock_timestamp()-interval '60 seconds' AND NOT (
-                            EXISTS(SELECT FROM replaceable_delivery WHERE state='dead' AND attempts>0)
-                            OR (
-                            eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
-                            AND r.recovery_email IS DISTINCT FROM $3
-                            AND EXISTS(SELECT FROM replaceable_delivery))
+                            EXISTS(
+                                SELECT FROM replaceable_delivery d
+                                WHERE NOT d.cancelled AND (
+                                    d.state='dead'
+                                    OR (eligible.verified_at IS NOT NULL AND r.backup_verified_at IS NULL
+                                        AND r.recovery_email IS DISTINCT FROM $3)
+                                )
+                            )
                         ))
                         OR (r.used_at IS NULL AND r.expires_at>clock_timestamp()
                             AND NOT EXISTS(SELECT FROM replaceable_delivery) AND (
@@ -404,20 +408,21 @@ pub async fn issue_key_reissue(
         return Err(Error::InvalidInput);
     }
     let email = normalize_email(email);
-    let token_hash = token_hash(token);
-    let preview: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT token_hash FROM account_password_resets
-         WHERE recovery_email=$1 AND backup_verified_at IS NOT NULL
-           AND used_at IS NULL AND expires_at>clock_timestamp() AND token_hash=$2",
+    let token = token_hash(token);
+    let has_candidate: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_password_resets
+         WHERE recovery_email=$1 AND token_hash=$2 AND backup_verified_at IS NOT NULL
+           AND used_at IS NULL AND expires_at>clock_timestamp())",
     )
     .bind(&email)
-    .bind(&token_hash)
-    .fetch_optional(pool)
+    .bind(&token)
+    .fetch_one(pool)
     .await?;
-    if preview.is_none() {
+    if !has_candidate {
         return Err(Error::Rejected);
     }
-    let (recovery_key, digest) = recovery_key::generate_candidate().await?;
+    let argon2 = Argon2Slot::acquire().await?;
+    let (recovery_key, digest) = argon2.generate_candidate().await?;
     let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     claim_lock(&mut tx, &email).await?;
     let id = lock_reset_owner(&mut tx, &email)
@@ -433,7 +438,7 @@ pub async fn issue_key_reissue(
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
-    if !stored.is_some_and(|stored| bool::from(stored.ct_eq(&token_hash))) {
+    if !stored.is_some_and(|stored| bool::from(stored.ct_eq(&token))) {
         return Err(Error::Rejected);
     }
     let grant = new_token()?;
@@ -472,15 +477,17 @@ pub async fn confirm_key_reissue(
     }
     recovery_key::validate_key(raw)?;
     let hash = reissue_grant_hash(grant, browser);
-    let owner: Option<(AccountId, String, String)> = sqlx::query_as(
+    let candidate: Option<(AccountId, String, String)> = sqlx::query_as(
         "SELECT account_id,recovery_email,key_reissue_key_hash FROM account_password_resets
-         WHERE key_reissue_grant_hash=$1 AND key_reissue_expires_at>clock_timestamp()",
+         WHERE key_reissue_grant_hash=$1 AND key_reissue_expires_at>clock_timestamp()
+           AND key_reissue_key_hash IS NOT NULL",
     )
     .bind(&hash)
     .fetch_optional(pool)
     .await?;
-    let (id, email, digest) = owner.ok_or(Error::Rejected)?;
-    if !recovery_key::matches_digest(Some(digest.clone()), raw).await? {
+    let (id, email, digest) = candidate.ok_or(Error::Rejected)?;
+    let argon2 = Argon2Slot::acquire().await?;
+    if !argon2.matches_digest(Some(digest.clone()), raw).await? {
         return Err(Error::Rejected);
     }
     let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;

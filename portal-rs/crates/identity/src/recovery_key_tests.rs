@@ -80,16 +80,12 @@ impl Database {
         Ok(key)
     }
     fn app(&self) -> Router {
-        self.app_with_login(true)
-    }
-    fn app_with_login(&self, login: bool) -> Router {
         oteryn_web::router(
             oteryn_web::AppState {
                 db: self.pool.clone(),
             },
             "static",
         )
-        .layer(axum::Extension(crate::login::BrowserLogin(login)))
         .layer(axum::Extension(FeatureFlags::from([FEATURE.to_owned()])))
         .layer(axum::Extension(axum::extract::ConnectInfo(
             std::net::SocketAddr::from(([127, 0, 0, 1], 4321)),
@@ -114,6 +110,16 @@ impl Database {
             tokio::time::sleep(std::time::Duration::from_secs_f64(left)).await;
         }
     }
+    async fn wait_for_account_lock(&self) -> Result {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid WHERE a.datname=current_database() AND a.wait_event_type='Lock' AND l.relation='accounts'::regclass AND a.query LIKE 'SELECT * FROM accounts WHERE id=%FOR UPDATE%')").fetch_one(&self.pool).await?;
+                if waiting { break Ok::<(), sqlx::Error>(()); }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await??;
+        Ok(())
+    }
     async fn close(self) -> Result {
         self.pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -126,6 +132,30 @@ impl Database {
         Ok(())
     }
 }
+
+fn run_with_browser_login(test: &str, enabled: bool) -> Result<bool> {
+    const CHILD: &str = "PORTAL_RECOVERY_KEY_BROWSER_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return Ok(false);
+    }
+    // The web router links its own identity library and reads the actual login
+    // flag. Set it in a child process so parallel tests keep their own settings.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test)
+        .env(
+            "OTERYN_ACCOUNT_LOGIN",
+            if enabled { "true" } else { "false" },
+        )
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
+    Ok(true)
+}
 #[tokio::test]
 async fn normalization_and_input() -> Result {
     assert_eq!(normalize(" oteryn-ab cd_12! "), "OTERYNABCD12");
@@ -135,7 +165,12 @@ async fn normalization_and_input() -> Result {
         Err(Error::InvalidInput)
     ));
     assert!(matches!(validate_key("---"), Err(Error::Rejected)));
-    assert!(!matches_digest(None, "anything").await?);
+    assert!(
+        !Argon2Slot::acquire()
+            .await?
+            .matches_digest(None, "anything")
+            .await?
+    );
     Ok(())
 }
 #[tokio::test]
@@ -156,6 +191,22 @@ async fn disabled_by_default() -> Result {
         .oneshot(Request::get("/en/recovery-key").body(Body::empty())?)
         .await?;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    Ok(())
+}
+#[tokio::test]
+async fn generation_waits_for_argon2_before_opening_transaction() -> Result {
+    use std::{future::poll_fn, pin::pin, task::Poll};
+
+    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+    pool.close().await;
+    let mut keys = RecoveryKeys::new(pool);
+    keys.enabled = Enabled(true);
+    let slots = ARGON2_SLOTS.acquire_many(ARGON2_CONCURRENCY).await?;
+    let mut request = pin!(keys.generate(uuid::Uuid::now_v7(), CURRENT));
+    // Opening a transaction on a closed pool would immediately return Unavailable.
+    assert!(poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx).is_pending())).await);
+    drop(slots);
+    assert!(matches!(request.await, Err(Error::Unavailable)));
     Ok(())
 }
 #[tokio::test]
@@ -505,6 +556,12 @@ async fn postgres_browser_csrf_authorization_locales_and_rate_limit() -> Result 
 }
 #[tokio::test]
 async fn postgres_browser_recovery_success_bad_input_and_no_secret_echo() -> Result {
+    if run_with_browser_login(
+        "recovery_key::tests::postgres_browser_recovery_success_bad_input_and_no_secret_echo",
+        true,
+    )? {
+        return Ok(());
+    }
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -544,6 +601,12 @@ async fn postgres_browser_recovery_success_bad_input_and_no_secret_echo() -> Res
 
 #[tokio::test]
 async fn recovery_preserves_other_account_session() -> Result {
+    if run_with_browser_login(
+        "recovery_key::tests::recovery_preserves_other_account_session",
+        true,
+    )? {
+        return Ok(());
+    }
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let id = db.account().await?;
     let key = db.key(id).await?;
@@ -679,18 +742,27 @@ async fn recovery_argon2_keeps_single_worker_heartbeat_alive() -> Result {
     });
     let raw = "OTERYN-12345678-12345678-12345678-12345678-12345678";
     let normalized = normalize(raw);
-    let digest = expensive(move || password::hash(&normalized)).await??;
+    let digest = Argon2Slot::acquire()
+        .await?
+        .run(move || password::hash(&normalized))
+        .await??;
+    let verify = async |digest| {
+        Argon2Slot::acquire()
+            .await?
+            .matches_digest(digest, raw)
+            .await
+    };
     let before = ticks.load(Ordering::SeqCst);
     assert!(before > 2, "hashing blocked executor heartbeat");
-    assert!(matches_digest(Some(digest.clone()), raw).await?);
+    assert!(verify(Some(digest.clone())).await?);
     assert!(
         ticks.load(Ordering::SeqCst) > before + 2,
         "verification blocked executor heartbeat"
     );
     let (a, b, c) = tokio::join!(
-        matches_digest(Some(digest.clone()), raw),
-        matches_digest(Some(digest.clone()), raw),
-        matches_digest(Some(digest), raw)
+        verify(Some(digest.clone())),
+        verify(Some(digest.clone())),
+        verify(Some(digest))
     );
     assert!(a? && b? && c?);
     heartbeat.abort();
@@ -707,7 +779,10 @@ async fn pg_recovery_requests_keep_single_worker_timers_responsive() -> Result {
     let db = Database::new()
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL required")?;
-    let hash = expensive(|| password::hash(CURRENT)).await??;
+    let hash = Argon2Slot::acquire()
+        .await?
+        .run(|| password::hash(CURRENT))
+        .await??;
     let mut ids = Vec::new();
     for index in 0..3 {
         let mut conn = db.pool.acquire().await?;
@@ -796,13 +871,7 @@ async fn audit3_revoked_session_cannot_confirm_after_account_lock() -> Result {
     let request = post("/en/account/recovery-key/confirm", &cookie, &form)?;
     let dispatched = tokio::spawn(async move { app.oneshot(request).await });
     // Observe the dispatched SQL actually waiting on our account lock.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid WHERE a.datname=current_database() AND a.wait_event_type='Lock' AND l.relation='accounts'::regclass AND a.query LIKE 'SELECT * FROM accounts WHERE id=%FOR UPDATE%')").fetch_one(&db.pool).await?;
-            if waiting { break Ok::<(), sqlx::Error>(()); }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    }).await??;
+    db.wait_for_account_lock().await?;
     sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
         .bind(id)
         .execute(&mut *lock)
@@ -826,6 +895,79 @@ async fn audit3_revoked_session_cannot_confirm_after_account_lock() -> Result {
         started.elapsed()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn password_changed_before_account_lock_refuses_key_generation() -> Result {
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let id = db.account().await?;
+    let hash = password::hash(NEW)?;
+    let mut lock = db.pool.begin().await?;
+    sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+        .bind(id)
+        .bind(hash)
+        .execute(&mut *lock)
+        .await?;
+
+    let keys = db.keys();
+    let request = tokio::spawn(async move { keys.generate(id, CURRENT).await });
+    db.wait_for_account_lock().await?;
+    lock.commit().await?;
+    assert!(matches!(request.await?, Err(Error::Rejected)));
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_recovery_keys WHERE account_id=$1)",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!exists);
+    db.close().await
+}
+
+#[tokio::test]
+async fn backup_reset_reissues_a_usable_key_once() -> Result {
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let id = db.account().await?;
+    let backup = "backup@example.test";
+    let token = "a".repeat(64);
+    sqlx::query(
+        "WITH backup AS (
+             INSERT INTO account_backup_emails(account_id,email,verified_at)
+             VALUES ($1,$2,clock_timestamp()) RETURNING verified_at
+         )
+         INSERT INTO account_password_resets(account_id,recovery_email,token_hash,expires_at,backup_verified_at)
+         SELECT $1,$2,$3,now()+interval '1 hour',verified_at FROM backup",
+    )
+    .bind(id)
+    .bind(backup)
+    .bind(token_hash(&token))
+    .execute(&db.pool)
+    .await?;
+    let browser = b"test browser";
+    let reissue =
+        crate::reset::issue_key_reissue(&db.pool, Enabled(true), backup, &token, browser).await?;
+    let confirm = || {
+        crate::reset::confirm_key_reissue(
+            &db.pool,
+            Enabled(true),
+            &reissue.grant,
+            &reissue.recovery_key,
+            browser,
+        )
+    };
+    confirm().await?;
+    assert!(matches!(confirm().await, Err(Error::Rejected)));
+    assert_eq!(
+        db.keys()
+            .recover("owner@example.test", &reissue.recovery_key, NEW, NEW)
+            .await?,
+        id
+    );
+    db.close().await
 }
 
 /// Review 5: a pending account may belong to whoever registered the address,
@@ -913,6 +1055,12 @@ async fn postgres_recovery_key_generation_starts_budget_after_crypto_queue() -> 
 
 #[tokio::test]
 async fn browser_recovery_completes_with_login_disabled() -> Result {
+    if run_with_browser_login(
+        "recovery_key::tests::browser_recovery_completes_with_login_disabled",
+        false,
+    )? {
+        return Ok(());
+    }
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let id = db.account().await?;
     let key = db.key(id).await?;
@@ -926,7 +1074,7 @@ async fn browser_recovery_completes_with_login_disabled() -> Result {
             ("password_confirmation", NEW.into()),
         ])
     };
-    let app = db.app_with_login(false);
+    let app = db.app();
     let denied = app
         .clone()
         .oneshot(post("/pl/recovery-key", &cookie, &form("wrong key")?)?)

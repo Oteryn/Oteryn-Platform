@@ -184,3 +184,38 @@ async fn devices_m2_tls_listener_marks_verified() {
         .unwrap();
     assert!(!String::from_utf8_lossy(&bytes).contains("verified"));
 }
+
+#[tokio::test]
+async fn devices_m2_tls_listener_closes_incomplete_headers_at_deadline() {
+    let server = Harness::new(Router::new()).await;
+    let tcp = tokio::net::TcpStream::connect(server.address)
+        .await
+        .unwrap();
+    let mut stream = server
+        .connector
+        .connect(
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+            tcp,
+        )
+        .await
+        .unwrap();
+    stream
+        .write_all(b"GET /probe HTTP/1.1\r\nHost: localhost")
+        .await
+        .unwrap();
+
+    let disconnected = tokio::time::timeout(Duration::from_secs(6), async {
+        let mut bytes = [0; 1024];
+        loop {
+            match stream.read(&mut bytes).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        disconnected.is_ok(),
+        "incomplete headers remained connected past the header deadline"
+    );
+}
