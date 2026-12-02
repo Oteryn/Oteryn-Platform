@@ -1128,14 +1128,20 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
 }
 /// A hold on `db.target` for a synthetic processing order (no wallet effect).
 async fn coin_hold_fixture(db: &Db) -> Uuid {
+    coin_hold_fixture_with_first_reversal(db, false).await
+}
+
+async fn coin_hold_fixture_with_first_reversal(db: &Db, first_debited: bool) -> Uuid {
     let quote = Uuid::now_v7();
     let order = Uuid::now_v7();
     sqlx::query("INSERT INTO coin_purchase_quotes(id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at,consumed_at) VALUES($1,$2,$3,500,499,'EUR',2,'testing',now(),now())")
         .bind(quote).bind(db.target).bind(Uuid::now_v7()).execute(&db.pool).await.unwrap();
     sqlx::query("INSERT INTO coin_purchase_orders(id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,environment,payment_intent_id,state,review_required,code) VALUES($1,$2,$3,$4,$5,500,499,'EUR',2,'testing',$6,'processing',true,'COIN_ORDER_REVERSAL_REVIEW_REQUIRED')")
         .bind(order).bind(db.target).bind(Uuid::now_v7()).bind(quote).bind(Uuid::now_v7()).bind(Uuid::now_v7()).execute(&db.pool).await.unwrap();
-    sqlx::query("INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome) VALUES($1,$2,$3,'chargeback','testing','evt-hold',500,0,'held')")
-        .bind(Uuid::now_v7()).bind(order).bind(db.target).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO coin_purchase_reversals(id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome) VALUES($1,$2,$3,'chargeback','testing','evt-hold',$4,$5,$6)")
+        .bind(Uuid::now_v7()).bind(order).bind(db.target)
+        .bind(if first_debited { 100_i64 } else { 500 }).bind(if first_debited { 100_i64 } else { 0 })
+        .bind(if first_debited { "debited" } else { "held" }).execute(&db.pool).await.unwrap();
     sqlx::query("INSERT INTO coin_purchase_holds(account_id,order_id,reason) VALUES($1,$2,'reversal_insufficient_balance')")
         .bind(db.target).bind(order).execute(&db.pool).await.unwrap();
     order
@@ -1339,6 +1345,75 @@ async fn postgres_coin_hold_release_permission_reason_audit_and_idempotent() {
     assert_eq!(coin_hold_state(&db).await, (1, 1, 1));
     db.close().await;
 }
+#[tokio::test]
+async fn postgres_coin_hold_release_includes_incremental_order_debt() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PORTAL_TEST_DATABASE_URL required");
+    let order = coin_hold_fixture_with_first_reversal(&db, true).await;
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+        .bind(db.target)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for (event, minor, coins, debited) in [
+        ("evt_increment_1", 200_i64, 100_i64, 30_i64),
+        ("evt_increment_2", 250, 50, 40),
+    ] {
+        sqlx::query(
+            "INSERT INTO stripe_events(event_id,body_sha256,outcome)
+                     VALUES($1,$2,'applied')",
+        )
+        .bind(event)
+        .bind(vec![0_u8; 32])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO coin_capture_reversals
+                      (id,order_id,event_id,payer,phase,minor_units,coins,allocated,debited,dispute_debit_proven)
+                     VALUES($1,$2,$3,$4,'refund',$5,$6,0,$7,false)")
+            .bind(Uuid::now_v7()).bind(order).bind(event).bind(db.target)
+            .bind(minor).bind(coins).bind(debited).execute(&db.pool).await.unwrap();
+    }
+    let service = db.service();
+    let staff = context(db.approver);
+    let hold_id = hold_identity(&db).await;
+    assert!(
+        service
+            .release_coin_hold(context(db.support), db.target, hold_id, "Reviewed")
+            .await
+            .is_err()
+    );
+    assert_eq!(service.coin_debt(staff, db.target).await.unwrap(), 80);
+    assert_eq!(
+        service
+            .coin_hold(staff, db.target)
+            .await
+            .unwrap()
+            .unwrap()
+            .debt_coins,
+        80
+    );
+    assert_eq!(
+        service
+            .release_coin_hold(staff, db.target, hold_id, "Reviewed")
+            .await
+            .unwrap(),
+        Some(order)
+    );
+    let (receipt, audit): (i64, i64) = sqlx::query_as(
+        "SELECT r.debt_coins,(a.after->>'debt_coins')::bigint FROM coin_purchase_hold_releases r
+         JOIN audit_log a ON a.target=r.account_id::text AND a.action='players.coin_hold.released'
+         WHERE r.hold_id=$1",
+    )
+    .bind(hold_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((receipt, audit), (80, 80));
+    assert_eq!(service.coin_debt(staff, db.target).await.unwrap(), 80);
+    db.close().await;
+}
+
 #[tokio::test]
 async fn postgres_coin_hold_release_audit_failure_keeps_the_hold() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();

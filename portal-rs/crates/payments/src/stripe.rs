@@ -414,7 +414,7 @@ impl PaymentProvider for StripeProvider {
 
     async fn refund(&self, intent_id: Uuid, amount: &Amount) -> Result<String, Error> {
         match self
-            .refund_outcome(intent_id, amount, None)
+            .refund_outcome(intent_id, amount, None, None)
             .await
             .map_err(|error| {
                 if matches!(error, Error::StripeChargeDisputed) {
@@ -439,11 +439,38 @@ pub(crate) enum RefundOutcome {
 }
 
 impl StripeProvider {
+    pub(crate) async fn refund_capture_in(
+        &self,
+        db: &mut sqlx::PgConnection,
+        order: Uuid,
+        intent: Uuid,
+    ) -> Result<Option<RefundReadback>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT c.capture_id,c.payment_intent,c.minor_units AS principal
+             FROM stripe_capture_evidence c
+             JOIN stripe_checkouts s USING(order_id)
+             JOIN coin_purchase_orders o ON o.id=c.order_id
+             JOIN payment_intents i ON i.id=o.payment_intent_id
+             WHERE c.order_id=$1 AND i.id=$2 AND i.provider='stripe'
+               AND i.provider_reference=s.session_id AND c.payment_intent=s.payment_intent
+               AND s.captured_at IS NOT NULL
+               AND c.environment=$3 AND o.environment=$3 AND c.merchant=$4
+               AND i.currency=c.currency AND i.amount=c.minor_units",
+        )
+        .bind(order)
+        .bind(intent)
+        .bind(&self.environment)
+        .bind(self.merchant())
+        .fetch_optional(db)
+        .await
+    }
+
     pub(crate) async fn refund_outcome(
         &self,
         intent_id: Uuid,
         amount: &Amount,
         request: Option<Uuid>,
+        post_before: Option<std::time::Instant>,
     ) -> Result<RefundOutcome, Error> {
         amount.validate()?;
         let intent: String = sqlx::query_scalar(
@@ -460,6 +487,7 @@ impl StripeProvider {
                    SELECT 1 FROM stripe_capture_evidence c WHERE c.order_id=o.id
                        AND c.environment=$4 AND c.merchant=$5 AND c.payment_intent=s.payment_intent
                        AND c.minor_units=i.amount AND c.currency=i.currency
+                       AND i.provider_reference=s.session_id
                ))",
         )
         .bind(intent_id)
@@ -483,6 +511,9 @@ impl StripeProvider {
             }
             fields.finish()
         };
+        if post_before.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(Error::Unavailable);
+        }
         let refund: Refund = self
             .post("refunds", &format!("refund:{intent_id}"), body)
             .await?;
@@ -526,13 +557,14 @@ impl StripeProvider {
     /// Read the authenticated refund list for the captured charge. An
     /// untagged historical request is attributable only by its original
     /// idempotent POST, so a matching amount leaves that booking unresolved.
+    /// A complete list with no attributable disposition returns `None`.
     pub(crate) async fn read_refund(
         &self,
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
         no_payout_evidence: Option<&RefundOutcome>,
-    ) -> Result<Option<(i64, RefundOutcome)>, Error> {
+    ) -> Result<(i64, Option<RefundOutcome>), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
         #[derive(Deserialize)]
@@ -609,23 +641,24 @@ impl StripeProvider {
                 let full = succeeded == capture.principal;
                 let outcome = match (own, ambiguous, last_success) {
                     (Some(RefundOutcome::Refused(reference)), _, _) if full => {
-                        RefundOutcome::Superseded(reference)
+                        Some(RefundOutcome::Superseded(reference))
                     }
-                    (Some(outcome), _, _) => outcome,
-                    (None, false, Some(reference)) if full => RefundOutcome::Superseded(reference),
+                    (Some(outcome), _, _) => Some(outcome),
+                    (None, false, Some(reference)) if full => {
+                        Some(RefundOutcome::Superseded(reference))
+                    }
                     (None, false, Some(reference))
                         if succeeded > capture.principal - refund.amount.minor_units =>
                     {
-                        RefundOutcome::Refused(reference)
+                        Some(RefundOutcome::Refused(reference))
                     }
                     (None, false, None) if succeeded == 0 && all_terminal => {
-                        let Some(outcome) = no_payout_evidence else { return Ok(None) };
-                        outcome.clone()
+                        no_payout_evidence.cloned()
                     }
-                    (None, false, _) => return Ok(None),
+                    (None, false, _) => None,
                     _ => return Err(Error::Unavailable),
                 };
-                return Ok(Some((succeeded, outcome)));
+                return Ok((succeeded, outcome));
             }
             if cursor.is_none() {
                 return Err(Error::Unavailable);
