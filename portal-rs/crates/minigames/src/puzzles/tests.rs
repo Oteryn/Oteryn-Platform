@@ -644,16 +644,16 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
         app.clone().oneshot(no_csrf).await?.status(),
         StatusCode::FORBIDDEN
     );
-    // The world resolves both aliases to the same visible entity.
-    sqlx::query("INSERT INTO world_entities (version_id,kind,key,data,publishable) VALUES ($1,'Creature','fox','{}',true)")
-        .bind(db.version)
-        .execute(&db.pool)
-        .await?;
-    db.world.allow("Creature", "fox").await?;
-    let mut duplicates = definition(db.version, Kind::Quiz);
-    duplicates.choices[0].source.kind = "Creature".into();
-    duplicates.choices[1].source.kind = "creatures".into();
-    duplicates.choices[1].source.key = "fox".into();
+    // Both publication attempts share the same canonical creature rows.
+    let mut quiz = definition(db.version, Kind::Quiz);
+    for (choice, family) in quiz.choices.iter_mut().zip(["Creature", "creatures"]) {
+        choice.source.kind = family.into();
+        sqlx::query("INSERT INTO world_entities (version_id,kind,key,data,publishable) VALUES ($1,'Creature',$2,'{}',true)")
+            .bind(db.version).bind(&choice.source.key).execute(&db.pool).await?;
+        db.world.allow(family, &choice.source.key).await?;
+    }
+    let mut duplicates = quiz.clone();
+    duplicates.choices[1].source.key = duplicates.choices[0].source.key.clone();
     let duplicate = serde_json::json!({ "day": db.today.to_string(), "definition": duplicates });
     assert_eq!(
         submit(Some(editor), duplicate).await?.status(),
@@ -735,13 +735,6 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
             })
         )]
     );
-    let mut quiz = definition(db.version, Kind::Quiz);
-    for (choice, family) in quiz.choices.iter_mut().zip(["Creature", "creatures"]) {
-        choice.source.kind = family.into();
-        sqlx::query("INSERT INTO world_entities (version_id,kind,key,data,publishable) VALUES ($1,'Creature',$2,'{}',true)")
-            .bind(db.version).bind(&choice.source.key).execute(&db.pool).await?;
-        db.world.allow(family, &choice.source.key).await?;
-    }
     let mut duplicate = quiz.clone();
     duplicate.choices[1].source.key = duplicate.choices[0].source.key.clone();
     let quiz_payload = |definition| {

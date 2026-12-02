@@ -187,7 +187,10 @@ fn authenticate(tokens: Option<&ServiceTokens>, headers: &HeaderMap) -> Result<(
 }
 
 fn authenticated_release(routes: Router, tokens: Option<ServiceTokens>) -> Router {
-    routes.layer(middleware::from_fn(move |request: Request, next: Next| {
+    if !routes.has_routes() {
+        return routes;
+    }
+    routes.route_layer(middleware::from_fn(move |request: Request, next: Next| {
         let authenticated = authenticate(tokens.as_ref(), request.headers());
         async move {
             if let Err(refused) = authenticated {
@@ -472,6 +475,11 @@ mod tests {
             Some(tokens),
         );
         for path in ["/release/health", "/release-protocol3/health"] {
+            let absent = authenticated_release(Router::new(), None)
+                .oneshot(axum::http::Request::get(path).body(Body::empty())?)
+                .await;
+            let Ok(absent) = absent;
+            assert_eq!(absent.status(), StatusCode::NOT_FOUND, "{path}");
             for (credentials, expected) in [
                 (&["Bearer current-test-token"][..], StatusCode::OK),
                 (&["Bearer previous-test-token"][..], StatusCode::OK),

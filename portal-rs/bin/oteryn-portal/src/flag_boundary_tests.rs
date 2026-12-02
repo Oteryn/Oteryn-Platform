@@ -2876,7 +2876,24 @@ mod flag_boundary {
             let address = std::env::var(probe.listener.bind_key())?.parse()?;
             let connector =
                 matches!(probe.listener, Listener::Internal | Listener::Native).then_some(&tls);
-            let response = exchange(address, connector, method, path).await?;
+            let target = if method == "POST"
+                && path.ends_with("/account/sudo")
+                && matches!(probe.listener, Listener::Public | Listener::Native)
+            {
+                // With credentials off, ordinary sudo stops before form parsing.
+                let ordinary = exchange(address, connector, method, path).await?;
+                if !ordinary.starts_with("HTTP/1.1 404 ") {
+                    failures.push(format!(
+                        "{:?} {method} {path}: expected HTTP 404, received {ordinary}",
+                        probe.listener
+                    ));
+                }
+                // The closure form remains registered and rejects a missing password.
+                format!("{path}?return_to=closure")
+            } else {
+                path.clone()
+            };
+            let response = exchange(address, connector, method, &target).await?;
             let status = response
                 .split_ascii_whitespace()
                 .nth(1)
@@ -2895,7 +2912,7 @@ mod flag_boundary {
                 || !protocol_matches
             {
                 failures.push(format!(
-                    "{:?} {method} {path}: expected HTTP {}, received {status}",
+                    "{:?} {method} {target}: expected HTTP {}, received {status}",
                     probe.listener, probe.status
                 ));
             }

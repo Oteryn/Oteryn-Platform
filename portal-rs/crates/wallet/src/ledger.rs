@@ -1159,13 +1159,33 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         self.active(tx, account).await?;
         lock(tx, account).await?;
         // Replays keep their original binding across an issuance flag change.
-        let own_use = sqlx::query_scalar(
+        let prior_own_use: Option<bool> = sqlx::query_scalar(
             "SELECT COALESCE(reason='same-account-service',false) FROM wallet_operations WHERE id=$1",
         )
         .bind(key)
         .fetch_optional(&mut **tx)
-        .await?
-        .unwrap_or(self.coin_maturity);
+        .await?;
+        let as_of = if prior_own_use.is_none() {
+            maturity::clock_if(tx, self.coin_maturity).await?
+        } else {
+            None
+        };
+        let own_use = match (prior_own_use, self.coin_maturity, as_of) {
+            (Some(retained), _, _) => retained,
+            (None, true, _) => true,
+            // Rollback keeps pending lots usable for the account that owns them.
+            (None, false, Some(as_of)) => {
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM wallet_purchase_lots
+                     WHERE account_id=$1 AND remaining>0 AND matures_at>$2)",
+                )
+                .bind(account)
+                .bind(as_of)
+                .fetch_one(&mut **tx)
+                .await?
+            }
+            (None, false, None) => false,
+        };
         let operation = Operation {
             key,
             kind: "reserve",
@@ -1181,13 +1201,16 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook> Ledger<A, B, H>
         let spend = if own_use {
             market_inventory::check_account(tx, account).await?;
             crate::debt::check_spendable_balance_in(tx, account).await?;
-            outgoing::check_provider_loss(tx, account).await?;
+            if self.coin_maturity {
+                outgoing::check_provider_loss(tx, account).await?;
+            } else {
+                outgoing::check_rollback_own_use(tx, account).await?;
+            }
             Spend::OwnUse
         } else {
             crate::debt::check_payer_in(tx, account).await?;
             Spend::Eligible
         };
-        let as_of = maturity::clock_if(tx, self.coin_maturity).await?;
         maturity::allocate(tx, key, account, amount, spend, as_of).await?;
         entry(tx, key, account, -amount, amount).await?;
         sqlx::query("INSERT INTO wallet_reservations (id, account_id, amount) VALUES ($1,$2,$3)")

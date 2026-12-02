@@ -4,6 +4,22 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub(crate) async fn check(connection: &mut PgConnection, account: Uuid) -> Result<(), Error> {
+    check_with_recovery_hold(connection, account, true).await
+}
+
+/// Retained own-use reservations during rollback still respect staff freezes.
+pub(crate) async fn check_rollback_own_use(
+    connection: &mut PgConnection,
+    account: Uuid,
+) -> Result<(), Error> {
+    check_with_recovery_hold(connection, account, false).await
+}
+
+async fn check_with_recovery_hold(
+    connection: &mut PgConnection,
+    account: Uuid,
+    enforce_recovery_hold: bool,
+) -> Result<(), Error> {
     let (frozen, until, now): (bool, Option<OffsetDateTime>, OffsetDateTime) = sqlx::query_as(
         "SELECT COALESCE(g.frozen_at IS NOT NULL AND g.unfrozen_at IS NULL, false),
                 wallet_recovery_hold_deadline($1), clock_timestamp()
@@ -15,7 +31,7 @@ pub(crate) async fn check(connection: &mut PgConnection, account: Uuid) -> Resul
     if frozen {
         return Err(Refusal::OutgoingFrozen.into());
     }
-    if let Some(until) = until.filter(|until| *until > now) {
+    if enforce_recovery_hold && let Some(until) = until.filter(|until| *until > now) {
         return Err(Refusal::SensitiveHold { until }.into());
     }
     check_provider_loss(connection, account).await

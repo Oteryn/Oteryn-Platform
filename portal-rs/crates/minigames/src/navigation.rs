@@ -55,6 +55,7 @@ fn register_from(registry: &mut Registry, lookup: &dyn Fn(&str) -> Option<String
 mod tests {
     use super::*;
     use axum::{
+        Extension,
         body::Body,
         http::{Request, StatusCode},
     };
@@ -78,13 +79,16 @@ mod tests {
                 "PORTAL_WORLD_ENABLED" => legacy.map(str::to_owned),
                 _ => None,
             };
+            // Anonymous puzzle links require the login route to be mounted.
             let mut registry = Registry::default();
+            registry.login = true;
             register_from(&mut registry, &lookup);
             for lang in ["en", "pl"] {
                 let path = format!("/{lang}/puzzles");
                 let chrome = registry.chrome(lang, &path, oteryn_ui::Account::Anonymous);
                 assert_eq!(chrome.entries.iter().any(|link| link.url == path), enabled);
                 let response = crate::puzzles::configured_router_from(pool.clone(), &lookup)
+                    .layer(Extension(chrome))
                     .oneshot(Request::get(&path).body(Body::empty())?)
                     .await?;
                 assert_eq!(

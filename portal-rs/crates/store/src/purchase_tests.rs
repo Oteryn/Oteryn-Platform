@@ -2209,7 +2209,6 @@ async fn package_credit_and_provider_reversal_history() {
     .unwrap();
     sqlx::query("INSERT INTO browser_topup_reversals(id,intent_id,receipt_id,payer,coins,debited) VALUES($1,$2,$3,$4,30,15)")
         .bind(browser_reversal).bind(browser_credit).bind(browser_invoice).bind(account).execute(&mut *tx).await.unwrap();
-    let capture = Uuid::now_v7();
     let legacy_seller_debit = Uuid::now_v7();
     let capture_seller_debit = Uuid::now_v7();
     let refund = Uuid::now_v7();
@@ -2219,9 +2218,8 @@ async fn package_credit_and_provider_reversal_history() {
     db.account(&seller.to_string(), "active").await;
     for (operation, owner, delta) in [
         (Uuid::now_v7(), seller, 20),
-        (capture, account, -2),
         (legacy_seller_debit, seller, -2),
-        (capture_seller_debit, seller, -3),
+        (capture_seller_debit, seller, -1),
         (unrelated_debit, seller, -1),
     ] {
         db.wallet()
@@ -2229,19 +2227,6 @@ async fn package_credit_and_provider_reversal_history() {
             .await
             .unwrap();
     }
-    sqlx::query(
-        "INSERT INTO stripe_events(event_id,body_sha256,outcome)
-                 VALUES($1,decode(repeat('00',32),'hex'),'applied')",
-    )
-    .bind(capture.to_string())
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    sqlx::query("INSERT INTO coin_capture_reversals(id,order_id,event_id,payer,phase,minor_units,coins,allocated,debited,dispute_debit_proven)
-                 VALUES($1,$2,$3,$4,'refund',5,5,3,2,false)")
-        .bind(capture).bind(partial_order).bind(capture.to_string()).bind(account)
-        .execute(&mut *tx).await.unwrap();
-
     let listing = Uuid::now_v7();
     let sale = Uuid::now_v7();
     let allocation = Uuid::now_v7();
@@ -2266,9 +2251,10 @@ async fn package_credit_and_provider_reversal_history() {
                  VALUES(uuidv7(),$1,$2,$3,2,2,0,2,$4)")
         .bind(reversal).bind(allocation).bind(seller).bind(legacy_seller_debit)
         .execute(&mut *tx).await.unwrap();
+    // The later capture refund allocates one coin here and two to the next sale.
     sqlx::query("INSERT INTO bazaar_capture_reversal_allocations(id,reversal_id,sale_allocation_id,seller,gross,net,debited,debit_operation_id)
-                 VALUES(uuidv7(),$1,$2,$3,3,3,3,$4)")
-        .bind(capture).bind(allocation).bind(seller).bind(capture_seller_debit)
+                 VALUES(uuidv7(),$1,$2,$3,1,1,1,$4)")
+        .bind(later_refund).bind(allocation).bind(seller).bind(capture_seller_debit)
         .execute(&mut *tx).await.unwrap();
 
     sqlx::query("INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
@@ -2425,7 +2411,7 @@ async fn package_credit_and_provider_reversal_history() {
     sqlx::query(
         "INSERT INTO bazaar_capture_reversal_allocations
                      (id,reversal_id,sale_allocation_id,seller,gross,net,debited,debit_operation_id)
-                 VALUES(uuidv7(),$1,$2,$3,3,2,2,$4)",
+                 VALUES(uuidv7(),$1,$2,$3,2,2,2,$4)",
     )
     .bind(later_refund)
     .bind(allocation)

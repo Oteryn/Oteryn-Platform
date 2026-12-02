@@ -203,7 +203,7 @@ test('character creation follows the receipt and the refreshed account roster', 
     await expect(page.locator('main [role=status]')).toContainText(langIsPl ? 'jest już na liście' : 'now in the account roster');
     await rosterLink.click();
     await expect(rosterEntry).toHaveCount(0);
-    await expect(page.locator('main section[aria-labelledby=characters]').getByText(name, { exact: true }))
+    await expect(page.locator('main section[aria-labelledby=characters]').getByRole('heading', { name, exact: true }))
       .toBeVisible();
 
     // The owner roster can list the name before the public directory has a
