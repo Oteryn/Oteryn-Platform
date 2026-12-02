@@ -98,6 +98,8 @@ pub async fn serve(listener: tokio::net::TcpListener, config: rustls::ServerConf
             let service = hyper_util::service::TowerToHyperService::new(scoped);
             let connection = hyper::server::conn::http1::Builder::new()
                 .max_buf_size(65536)
+                .header_read_timeout(Duration::from_secs(5))
+                .timer(hyper_util::rt::TokioTimer::new())
                 .serve_connection(hyper_util::rt::TokioIo::new(stream), service);
             let _ = tokio::time::timeout(Duration::from_secs(60), connection).await;
         });
