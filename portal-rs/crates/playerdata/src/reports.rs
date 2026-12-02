@@ -1,7 +1,7 @@
 //! T82 owner-private weekly reports, annotations and downloads.
 //!
 //! The source rechecks privacy, retention, ownership, restore and completeness
-//! on every call. G-9 sessions are selected by durable logout.
+//! on every call. Weekly reports require authoritative interval coverage.
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -286,7 +286,6 @@ impl Reports {
         get: impl Fn(&str) -> Option<String>,
     ) -> Self {
         let source = Arc::new(source::SessionSource {
-            pool: pool.clone(),
             authority: crate::sessions::Settings::from_lookup(get).source,
         });
         Self {
