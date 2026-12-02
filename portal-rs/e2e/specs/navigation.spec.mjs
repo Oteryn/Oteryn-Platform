@@ -1,16 +1,16 @@
 import {test,expect} from '../fixtures.mjs';
-import fs from 'node:fs';
+import {loadInventory, navigationCase} from '../matrix.mjs';
 import {register,login} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
-const inventory=JSON.parse(fs.readFileSync(new URL('../inventory.json',import.meta.url),'utf8'));
+const inventory=loadInventory();
 let cookies;
 test.beforeAll(async({browser},info)=>{
  const context=await browser.newContext({ignoreHTTPSErrors:true,baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',locale:info.project.metadata.locale,viewport:info.project.use.viewport});
  const page=await context.newPage();const account=await register(page,info.project.metadata.locale);await login(page,info.project.metadata.locale,account);cookies=await context.cookies();await context.close();
 });
 test.beforeEach(async({context})=>context.addCookies(cookies));
-const unavailable=new Set(['online','rankings','guilds','houses','deaths','wiki','creatures','atlas','delivery','guild-stats','growth-rankings','reports','logins','pass']);
-for(const section of inventory.sections) test(`registry ${section.section}: destination and shared shell`,async({page},info)=>{
+const unavailable=new Set(['online','rankings','guilds','houses','deaths','wiki','creatures','atlas','delivery','guild-stats','growth-rankings','reports','logins','pass','atlas-bestiary','wiki-places','account-dashboard']);
+for(const section of inventory.sections) test(navigationCase(section),async({page},info)=>{
  const lang=info.project.metadata.locale;
  const path=section.path.startsWith('/')?section.path:`/${lang}/${section.path}`;
  const errors=[];
@@ -27,6 +27,9 @@ for(const section of inventory.sections) test(`registry ${section.section}: dest
  const states = await currentLinks.evaluateAll(links => links.map(link => link.getAttribute('aria-current')));
  expect(states, 'an active link identifies the current route').toContain('page');
  expect(errors).toEqual([]);
+ await info.attach('navigation-coverage', {body: JSON.stringify({
+   section: section.section, actor: 'player', profile: process.env.PORTAL_E2E_MATRIX_PROFILE,
+ }), contentType: 'application/json'});
 });
 
 test('module navigation opens every enabled group by keyboard and touch', async ({page, browser}, info) => {
