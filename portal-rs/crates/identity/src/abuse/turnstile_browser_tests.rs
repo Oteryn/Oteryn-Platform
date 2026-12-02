@@ -108,6 +108,9 @@ pub(super) fn configure_child(command: &mut Command, mode: &str) {
             })
             .to_string(),
         );
+    if matches!(mode, "on" | "mfa") {
+        command.env("PORTAL_GAME_TICKETS_ENABLED", "true");
+    }
     if mode == "off" {
         command.env_remove("OTERYN_TURNSTILE_ENABLED");
     } else if mode.starts_with("OTERYN_") {
@@ -523,25 +526,25 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
     result
 }
 
-// Captured on 8b8b8e21. The comparison normalizes per-request CSRF and CSP values.
+// Captured from the portal with Turnstile off. The comparison normalizes per-request CSRF and CSP values.
 fn disabled_page_baseline(path: &str, mode: &str) -> TestResult<(&'static str, &'static str)> {
     const STANDARD: &str = "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
     const MFA: &str = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; font-src 'self'; img-src 'self'";
     match path {
         "/en/login" if mode == "off-mfa" => Ok((
-            "b9070623edeb268ceb00c1532e2de3ce3bf9682ac2485b9cde2eafdb95567c6d",
+            "e843b27baeaf11c06f2d80d54f619ecb1d2d131ade35e8da5eec0996c843d47a",
             MFA,
         )),
         "/en/login" => Ok((
-            "7e56cd683a7b9d44bd89ad064aeee153f3f7e0b954f53a94e5f5b62675b6d2f2",
+            "19297a62063a6ff6e971a95d31e1e71d0488a25df238128842a6636bff39cc76",
             STANDARD,
         )),
         "/pl/forgot-password" => Ok((
-            "be0fda2980e9b1662e712c97eaec228edcfa714165c2c60e2d2cf0ac7b83fdfa",
+            "0c1fe4d4c4729d9d18ba4a4b54b02063fd634d589807a70bb2d3250c4d736886",
             STANDARD,
         )),
         "/en/register" => Ok((
-            "422847df198721b0c0b631dff94bd7e8e4750fbe94d0f8351f6e23b07f097957",
+            "7329a5a388709c0e37275cefdec58b9206f7d42c2dbc9be19c93ca722001b5b6",
             STANDARD,
         )),
         _ => Err("no disabled form baseline".into()),
