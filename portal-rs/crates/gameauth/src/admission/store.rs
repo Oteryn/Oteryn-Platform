@@ -188,7 +188,6 @@ pub(super) async fn prepare_admission(
         let expires = row
             .try_get("expires_at_ms")
             .map_err(|_| Error::ReconciliationRequired)?;
-        let response = wire::replay(&body, expires, now(&mut tx).await?)?;
         let account: Uuid = row
             .try_get("account_id")
             .map_err(|_| Error::ReconciliationRequired)?;
@@ -212,6 +211,7 @@ pub(super) async fn prepare_admission(
         if committed.is_none() || committed != current {
             return Err(Error::SecurityDenied.into());
         }
+        let response = wire::replay(&body, expires, now(&mut tx).await?)?;
         authority.validate_replay(&mut tx, request, &body).await?;
         // A signed grant is stored as its signing input only (contract §6.1);
         // Ed25519 is deterministic, so re-signing returns the same token.

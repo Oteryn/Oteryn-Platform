@@ -106,6 +106,7 @@ fn language(lang: &str) -> Result<Language, StatusCode> {
 struct Page {
     lang: &'static str,
     csrf: String,
+    oauth_query: String,
     account: bool,
     ids: Vec<Uuid>,
 }
@@ -151,9 +152,16 @@ async fn page(
     State(service): State<Passkeys>,
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
+    uri: Uri,
 ) -> Result<Response, StatusCode> {
     let lang = language(&lang)?;
     let account = session.account_id().await;
+    let target = crate::login_http::oauth_return(&uri);
+    if account.is_some()
+        && let Some(target) = &target
+    {
+        return Ok(Redirect::to(target).into_response());
+    }
     let ids = if let Some(id) = account {
         service.list(id).await.map_err(|error| match error {
             Error::Refused => StatusCode::FORBIDDEN,
@@ -168,6 +176,7 @@ async fn page(
             .csrf_token()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+        oauth_query: crate::login_http::oauth_query(target.as_deref()),
         account: account.is_some(),
         ids,
     };
@@ -270,6 +279,7 @@ macro_rules! endpoint {
             Extension(limiter): Extension<RateLimiter>,
             peer: Option<Extension<ConnectInfo<SocketAddr>>>,
             headers: HeaderMap,
+            uri: Uri,
             payload: Result<Json<$payload>, axum::extract::rejection::JsonRejection>,
         ) -> Response {
             let Ok(lang) = language(path.get("lang").map_or("", String::as_str)) else {
@@ -282,7 +292,7 @@ macro_rules! endpoint {
             let result = async {
                 let Json(input) = payload.map_err(|_| Error::Refused)?;
                 let binding = session.csrf_token().await?;
-                $body(&service, &session, &binding, input, &path).await
+                $body(&service, &session, &binding, input, &path, &uri).await
             }
             .await;
             refused(&service, &session, result).await
@@ -295,6 +305,7 @@ async fn begin_register(
     binding: &str,
     input: Password,
     _: &std::collections::HashMap<String, String>,
+    _: &Uri,
 ) -> Result<serde_json::Value, Error> {
     let account = confirm(service, session, input).await?;
     serde_json::to_value(
@@ -310,6 +321,7 @@ async fn end_register(
     binding: &str,
     input: Completion,
     path: &std::collections::HashMap<String, String>,
+    _: &Uri,
 ) -> Result<serde_json::Value, Error> {
     let account = session.account_id().await.ok_or(Error::Refused)?;
     service.finish_registration(binding, account, input).await?;
@@ -323,6 +335,7 @@ async fn begin_authenticate(
     binding: &str,
     _: Empty,
     _: &std::collections::HashMap<String, String>,
+    _: &Uri,
 ) -> Result<serde_json::Value, Error> {
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
@@ -335,6 +348,7 @@ async fn end_authenticate(
     binding: &str,
     input: Completion,
     _: &std::collections::HashMap<String, String>,
+    uri: &Uri,
 ) -> Result<serde_json::Value, Error> {
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
@@ -366,7 +380,9 @@ async fn end_authenticate(
         .await
         .map_err(|_| Error::Refused)?;
     let mut result = serde_json::json!({"ok":true});
-    if let Some(target) = crate::login_http::take_return(session).await? {
+    if let Some(target) =
+        crate::login_http::return_after_login(session, crate::login_http::oauth_return(uri)).await?
+    {
         result["location"] = target.into();
     }
     Ok(result)

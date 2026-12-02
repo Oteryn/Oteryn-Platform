@@ -7,7 +7,7 @@
 //!
 //! Input keys: `worldId`, `name`, `region` (default `local`), `channelId`,
 //! `host`, `port`, `tlsServerName`, `version`, `nativeLoginEnabled`
-//! (default true). The route rules are the `seed route` rules: the revision is
+//! (default true), and optional Registry-issued `channelKey`. The route rules are the `seed route` rules: the revision is
 //! computed, never taken from input; a higher `version` rotates the record;
 //! the same version with other values, or a lower one, is a conflict.
 //!
@@ -104,6 +104,7 @@ pub async fn execute(pool: &PgPool, actor: Uuid, input: &Value) -> Result<Value,
         "name",
         "region",
         "channelId",
+        "channelKey",
         "host",
         "port",
         "tlsServerName",

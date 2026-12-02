@@ -684,6 +684,9 @@ async fn flags_transport_and_peer_provenance_fail_closed_without_database() {
                 "PORTAL_GAME_COINS_IDENTITIES".into(),
                 "{\"coins.test.invalid\":[]}".into()
             ),
+            ("OTERYN_ENV".into(), "testing".into()),
+            ("PORTAL_NATIVE_PROTOCOL3_ENABLED".into(), "true".into()),
+            ("PORTAL_NATIVE_RECOVERY_ENABLED".into(), "true".into()),
             (
                 "GAME_AUTH_NATIVE_RECOVERY_LOCATOR_IDENTITIES".into(),
                 "{\"coins.test.invalid\":[]}".into()

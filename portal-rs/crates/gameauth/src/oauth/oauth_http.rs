@@ -133,7 +133,7 @@ async fn refused(state: &HttpState, account: Option<Uuid>, error: Error) -> Resp
     path = "oauth/consent.html",
     config = "../../templates/oauth/askama.toml"
 )]
-struct ConsentPage {
+struct ConsentPage<'a> {
     lang: String,
     title: String,
     description: String,
@@ -141,7 +141,7 @@ struct ConsentPage {
     deny: String,
     csrf: String,
     skip: String,
-    request: Authorization,
+    request: &'a Authorization,
 }
 fn texts(language: &str, scope: &str) -> Result<[String; 5], Error> {
     let source = if language == "en" {
@@ -186,14 +186,33 @@ fn texts(language: &str, scope: &str) -> Result<[String; 5], Error> {
     }
     output.try_into().map_err(|_| Error::Unavailable)
 }
-/// The existing sign-in page; the language is one of the two fixed site prefixes.
-fn sign_in(language: &str) -> Response {
-    let path = if language == "en" {
-        "/en/login"
-    } else {
-        "/pl/login"
-    };
-    no_store(Redirect::to(path).into_response())
+const RETURN_PARAMETER: &str = "oauth_return";
+
+/// Carry the already-validated request in this tab's identity flow.
+fn sign_in(language: &str, step_up: bool, target: &str) -> Response {
+    if target.len() > 8192 {
+        return response(Error::InvalidRequest);
+    }
+    let prefix = if language == "en" { "/en" } else { "/pl" };
+    let route = if step_up { "/mfa/oauth" } else { "/login" };
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair(RETURN_PARAMETER, target);
+    let query = query.finish();
+    no_store(Redirect::to(&format!("{prefix}{route}?{query}")).into_response())
+}
+fn authorize_sign_in(language: &str, step_up: bool, request: &Authorization) -> Response {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.extend_pairs([
+        ("response_type", &request.response_type),
+        ("client_id", &request.client_id),
+        ("redirect_uri", &request.redirect_uri),
+        ("scope", &request.scope),
+        ("state", &request.state),
+        ("code_challenge", &request.code_challenge),
+        ("code_challenge_method", &request.code_challenge_method),
+    ]);
+    let query = query.finish();
+    sign_in(language, step_up, &format!("/oauth/authorize?{query}"))
 }
 /// True only for a server-supplied proof bound to the same account.
 fn mfa_proven(mfa: Option<Extension<MfaSession>>, account: Uuid) -> bool {
@@ -215,7 +234,7 @@ async fn show(
         return refused(&state, browser.account, Error::InvalidRequest).await;
     }
     let Some(account) = browser.account else {
-        return sign_in(&browser.language);
+        return authorize_sign_in(&browser.language, false, &request);
     };
     let mfa = mfa_proven(mfa, account);
     let language = browser.language.clone();
@@ -240,7 +259,7 @@ async fn show(
             deny,
             csrf: browser.csrf,
             skip,
-            request,
+            request: &request,
         };
         let mut response = Html(page.render().map_err(|_| Error::Unavailable)?).into_response();
         response.extensions_mut().insert(ConsentOrigin(origin));
@@ -249,7 +268,7 @@ async fn show(
     .await;
     match result {
         Ok(Some(response)) => no_store(response),
-        Ok(None) => sign_in(&language),
+        Ok(None) => authorize_sign_in(&language, true, &request),
         Err(e) => refused(&state, Some(account), e).await,
     }
 }
@@ -305,7 +324,7 @@ async fn consent(
             return refused(&state, Some(account), Error::InvalidGrant).await;
         };
         match approve_browser(&state.pool, &state.config, account, &proof, &request).await {
-            Ok(None) => return sign_in(&browser.language),
+            Ok(None) => return authorize_sign_in(&browser.language, true, &request),
             Ok(Some(code)) => {
                 redirect
                     .query_pairs_mut()
@@ -555,7 +574,18 @@ async fn show_challenge(
         return refused(&state, browser.account, Error::InvalidRequest).await;
     };
     let Some(account) = browser.account else {
-        return sign_in(&browser.language);
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.extend_pairs([
+            ("client_id", &attempt.client_id),
+            ("challenge_id", &attempt.challenge_id),
+            ("redirect_uri", &attempt.redirect_uri),
+            ("state", &attempt.state),
+        ]);
+        return sign_in(
+            &browser.language,
+            false,
+            &format!("/oauth/challenge?{}", query.finish()),
+        );
     };
     let Some(Extension(proof)) = proof else {
         return refused(&state, Some(account), Error::InvalidRequest).await;

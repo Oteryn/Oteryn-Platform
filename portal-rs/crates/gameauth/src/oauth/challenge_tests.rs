@@ -421,6 +421,64 @@ async fn flag_off_challenge_page_is_not_routed_and_touches_no_database() -> Test
 // ---------- PostgreSQL ----------
 
 #[tokio::test]
+async fn token_only_binds_a_challenge_for_a_usable_callback() -> TestResult {
+    let db = Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let (account, _) = db.account().await?;
+    let mut policy = policy();
+    policy.source_attempts = 2;
+    for (redirect, callback, status) in [
+        ("https://example.test/callback", None, StatusCode::OK),
+        (
+            "https://example.test/callback",
+            None,
+            StatusCode::BAD_REQUEST,
+        ),
+        ("http://[::1]:41000/callback", None, StatusCode::BAD_REQUEST),
+        (REDIRECT, None, StatusCode::FORBIDDEN),
+        ("http://127.0.0.1/callback", None, StatusCode::FORBIDDEN),
+        (
+            "https://example.test/callback",
+            Some(REDIRECT),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let mut oauth = oauth();
+        oauth.clients[0].redirect_uris = [Some(redirect), callback]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect();
+        let mut authorization = authorization();
+        authorization.redirect_uri = redirect.to_owned();
+        let input = TokenRequest {
+            grant_type: "authorization_code".into(),
+            client_id: "native-test".into(),
+            redirect_uri: redirect.into(),
+            code_verifier: VERIFIER.into(),
+            code: authorize(&db.pool, &oauth, account, &authorization).await?,
+            ..Default::default()
+        };
+        let app = token_routes_with(db.pool.clone(), oauth, policy.clone())
+            .layer(Extension(ConnectInfo(SocketAddr::new(source(4), 40000))));
+        let response = post_token(&app, form(&input)).await?;
+        assert_eq!(response.0, status, "{redirect}, {callback:?}");
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(response.1, include_bytes!("../../../../../docs/contracts/fixtures/native-oauth-ticket-v1/token-invalid-grant.json").trim_ascii_end());
+        }
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM native_login_challenges WHERE code_hash=$1)",
+        )
+        .bind(hash(&input.code))
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(exists, status == StatusCode::FORBIDDEN);
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_identity_threshold_n_minus_one_and_n() -> TestResult {
     let Some(db) = Database::open().await? else {
         return Ok(());
@@ -1091,7 +1149,18 @@ async fn postgres_challenge_page_validates_binding_identity_and_csrf() -> TestRe
         )
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert_eq!(r.headers()["location"], "/en/login");
+    let (path, query) = r.headers()["location"]
+        .to_str()?
+        .split_once('?')
+        .ok_or("OAuth return")?;
+    assert_eq!(path, "/en/login");
+    assert_eq!(
+        url::form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>(),
+        [(
+            "oauth_return".into(),
+            format!("/oauth/challenge?{}", attempt_query(&id, RETURN, STATE)).into()
+        )]
+    );
     // Only an IPv4 loopback URI registered for the client is a return target.
     for redirect in [
         "http://[::1]:50123/callback",

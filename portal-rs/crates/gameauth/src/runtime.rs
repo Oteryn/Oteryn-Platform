@@ -711,6 +711,11 @@ pub(crate) fn purpose_isolated(lookup: &impl Fn(&str) -> Option<String>) -> Opti
         ),
         (crate::locator::IDENTITIES, "native-recovery-locators"),
     ] {
+        if key == crate::locator::IDENTITIES
+            && !oteryn_internal_api::identity_config::locator_enabled(lookup)
+        {
+            continue;
+        }
         if let Some(raw) = lookup(key) {
             bindings.extend(scoped_identities(&raw)?.into_iter().map(|p| Binding {
                 identity: p.identity,
@@ -768,11 +773,8 @@ pub(crate) fn configuration(lookup: impl Fn(&str) -> Option<String>) -> Option<C
     }
     // §19.6.1: one locator certificate per node host, never a runtime-status,
     // evidence or other purpose identity (the shared map refuses an overlap).
-    let environment = lookup("OTERYN_ENV").unwrap_or_default();
     let mut locator = crate::locator::Settings {
-        enabled: lookup(crate::admission::PROTOCOL3_ENABLED).as_deref() == Some("true")
-            && lookup(crate::admission::RECOVERY_ENABLED).as_deref() == Some("true")
-            && matches!(environment.as_str(), "testing" | "preprod"),
+        enabled: oteryn_internal_api::identity_config::locator_enabled(&lookup),
         projection_authority: if lookup("OTERYN_LCFA_ENABLED").as_deref() == Some("true") {
             lookup("OTERYN_LCFA_SOURCE_AUTHORITY").unwrap_or_default()
         } else {
@@ -782,7 +784,9 @@ pub(crate) fn configuration(lookup: impl Fn(&str) -> Option<String>) -> Option<C
         requests_per_minute: runtime.requests_per_minute,
         ..crate::locator::Settings::default()
     };
-    if let Some(raw) = lookup(crate::locator::IDENTITIES) {
+    if locator.enabled
+        && let Some(raw) = lookup(crate::locator::IDENTITIES)
+    {
         for peer in scoped_identities(&raw)? {
             bindings.push(Binding {
                 identity: peer.identity.clone(),
@@ -791,7 +795,9 @@ pub(crate) fn configuration(lookup: impl Fn(&str) -> Option<String>) -> Option<C
             locator.peers.push(peer);
         }
     }
-    if let Some(raw) = lookup(crate::locator::NODES) {
+    if locator.enabled
+        && let Some(raw) = lookup(crate::locator::NODES)
+    {
         locator.nodes = node_identities(&raw)?;
     }
     let peer_identity = lookup("GAME_AUTH_NATIVE_EVIDENCE_MTLS_CLIENT_IDENTITY")

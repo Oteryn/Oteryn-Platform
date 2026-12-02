@@ -71,6 +71,9 @@ async fn sanction_export_disabled_503() -> TestResult {
                 "PORTAL_SANCTION_EXPORT_IDENTITY".into(),
                 "peer.example".into(),
             ),
+            ("OTERYN_ENV".into(), "testing".into()),
+            ("PORTAL_NATIVE_PROTOCOL3_ENABLED".into(), "true".into()),
+            ("PORTAL_NATIVE_RECOVERY_ENABLED".into(), "true".into()),
             (
                 "GAME_AUTH_NATIVE_RECOVERY_LOCATOR_IDENTITIES".into(),
                 r#"{"peer.example":[]}"#.into(),

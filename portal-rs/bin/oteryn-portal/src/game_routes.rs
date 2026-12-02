@@ -601,9 +601,12 @@ impl Routes {
 /// and participate in overlap checks without reaching any route here.
 fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
     let mut bindings = Vec::new();
+    use oteryn_internal_api::identity_config;
+    let locator_enabled =
+        identity_config::locator_enabled(|name| values.get(name).map(String::as_str));
     for (key, raw) in values {
-        if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Map)
+        if identity_config::shape(key.as_str(), locator_enabled)
+            == Some(identity_config::Shape::Map)
         {
             let Value::Object(members) =
                 canonical::decode(raw.as_bytes(), 131072, 4).map_err(|_| ConfigError)?
@@ -625,8 +628,8 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
                     },
                 });
             }
-        } else if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Single)
+        } else if identity_config::shape(key.as_str(), locator_enabled)
+            == Some(identity_config::Shape::Single)
         {
             let group = match key.as_str() {
                 RESTORE_IDENTITY => restore::GROUP,

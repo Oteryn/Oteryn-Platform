@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 pub const PATH: &str = "/internal/v1/game-auth/native-recovery-locators";
 /// Locator identities and their scopes, the runtime-status JSON shape (§19.6.1).
-pub const IDENTITIES: &str = "GAME_AUTH_NATIVE_RECOVERY_LOCATOR_IDENTITIES";
+pub use oteryn_internal_api::identity_config::LOCATOR_IDENTITIES as IDENTITIES;
 pub(crate) const GROUP: &str = "native-recovery-locator";
 /// §19.6.3 rule 1: a JSON object mapping each locator certificate SAN to the
 /// `node_identity` its assignments name, strictly one to one.
