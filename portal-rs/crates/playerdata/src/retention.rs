@@ -44,6 +44,7 @@ impl Retention {
             sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
                 .fetch_one(&mut *tx)
                 .await?;
+        expire_session_notes(&mut tx, now / 1000).await?;
         // A pending character job may need the segment's revision to identify a session note.
         sqlx::query("UPDATE pd_g9_records SET canonical_bytes=NULL,record=NULL,expires_at=0,purged_at=COALESCE(purged_at,$1) WHERE ctid IN (SELECT d.ctid FROM pd_g9_records d WHERE d.expires_at<=$1 AND (d.canonical_bytes IS NOT NULL OR (d.purged_at IS NOT NULL AND d.expires_at<>0))
             AND (d.record_kind<>'RARE_DROP' OR NOT EXISTS (SELECT 1 FROM pd_g9_records s
@@ -190,12 +191,23 @@ impl Retention {
                     .await
             }
             .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+            // Account-owned notes and planner goals are independent of Game
+            // journal collection. Account closure still erases them.
+            let closing_account = character_id.is_none()
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT status='closed' FROM accounts WHERE id=$1",
+                )
+                .bind(account_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or(true);
             let derived_done = erase_derived_views(
                 &mut tx,
                 account_id,
                 character_id,
                 closed_revision.as_deref(),
                 batch_size,
+                closing_account,
             )
             .await?;
             let items_done = crate::items::store::erase_scope(
@@ -217,7 +229,7 @@ impl Retention {
             .await?;
             let removed = sqlx::query("DELETE FROM pd_game_logins WHERE ctid IN (SELECT ctid FROM pd_game_logins WHERE account_id=$1 AND ($2::uuid IS NULL OR character_id=$2) AND ($4::text IS NULL OR character_revision IS NULL OR character_revision <= $4::text::numeric) LIMIT $3 FOR UPDATE)")
                 .bind(account_id).bind(character_id).bind(limit).bind(closed_revision.as_deref()).execute(&mut *tx).await?.rows_affected();
-            let notes_done = if character_id.is_none() {
+            let notes_done = if closing_account {
                 sqlx::query(
                     "DELETE FROM pd_weekly_notes WHERE id IN (
                        SELECT id FROM pd_weekly_notes WHERE account_id=$1
@@ -249,6 +261,47 @@ impl Retention {
         }
         Ok(())
     }
+}
+
+// Use the same account fence as source authorization before deleting the
+// selected notes. Recheck expiry in a fresh snapshot after acquiring the fence.
+async fn expire_session_notes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    now: i64,
+) -> Result<(), sqlx::Error> {
+    let candidates: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT account_id,target_id FROM pd_expired_report_session_notes($1)
+         ORDER BY account_id,target_id LIMIT 512",
+    )
+    .bind(now)
+    .fetch_all(&mut **tx)
+    .await?;
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let (accounts, targets): (Vec<_>, Vec<_>) = candidates.into_iter().unzip();
+    let locked: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT account_id FROM (SELECT DISTINCT unnest($1::uuid[]) AS account_id) candidates
+         WHERE pg_try_advisory_xact_lock(hashtextextended(account_id::text,73))",
+    )
+    .bind(&accounts)
+    .fetch_all(&mut **tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM pd_report_notes n
+         USING unnest($2::uuid[],$3::uuid[]) candidate(account_id,target_id)
+         WHERE n.target_kind='session' AND n.account_id=ANY($4)
+           AND n.account_id=candidate.account_id AND n.target_id=candidate.target_id
+           AND EXISTS (SELECT 1 FROM pd_expired_report_session_notes($1) e
+                       WHERE e.account_id=n.account_id AND e.target_id=n.target_id)",
+    )
+    .bind(now)
+    .bind(&accounts)
+    .bind(&targets)
+    .bind(&locked)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 // Session notes carry only a target ID. Match their source before purging it.
@@ -320,6 +373,7 @@ async fn erase_derived_views(
     character: Option<Uuid>,
     closed_revision: Option<&str>,
     limit: i64,
+    closing_account: bool,
 ) -> Result<bool, sqlx::Error> {
     // Hunt access rows cascade with their session.
     let hunts = sqlx::query(
@@ -370,7 +424,7 @@ async fn erase_derived_views(
     .execute(&mut **tx)
     .await?
     .rows_affected();
-    let planner_goals = if character.is_none() {
+    let planner_goals = if closing_account {
         sqlx::query(
             "DELETE FROM pd_journal_goals WHERE ctid IN (
                 SELECT ctid FROM pd_journal_goals WHERE account_id=$1

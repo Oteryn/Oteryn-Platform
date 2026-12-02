@@ -150,7 +150,7 @@ pub fn weekly(locale: Locale, report: &Report, email_settings: &str) -> Result<S
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><label for=\"note\">{{ title }}</label><p id=\"hint\">{{ hint }}</p><textarea class=\"op-input\" id=\"note\" name=\"body\" rows=\"8\" cols=\"24\" maxlength=\"4000\" aria-describedby=\"hint\">{{ body }}</textarea><button class=\"op-button\">{{ save }}</button></form></main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"revision\" value=\"{{ revision }}\"><label for=\"note\">{{ title }}</label><p id=\"hint\">{{ hint }}</p><textarea class=\"op-input\" id=\"note\" name=\"body\" rows=\"8\" cols=\"24\" maxlength=\"4000\" aria-describedby=\"hint\">{{ body }}</textarea><button class=\"op-button\">{{ save }}</button></form></main></body></html>",
     ext = "html"
 )]
 struct Note<'a> {
@@ -160,8 +160,9 @@ struct Note<'a> {
     save: String,
     csrf: &'a str,
     body: &'a str,
+    revision: i64,
 }
-pub fn note(locale: Locale, csrf: &str, body: &str) -> Result<String> {
+pub fn note(locale: Locale, csrf: &str, revision: i64, body: &str) -> Result<String> {
     Note {
         lang: locale.code(),
         title: message(locale, "notes")?,
@@ -169,6 +170,7 @@ pub fn note(locale: Locale, csrf: &str, body: &str) -> Result<String> {
         save: message(locale, "save")?,
         csrf,
         body,
+        revision,
     }
     .render()
     .map_err(|_| Error::Unavailable)
@@ -209,8 +211,7 @@ pub fn unavailable(locale: Locale, week: i64, email_settings: &str) -> Result<St
 struct WeeklyNote<'a> {
     lang: &'static str,
     title: String,
-    reports: String,
-    reports_enabled: bool,
+    reports: Option<String>,
     label: String,
     hint: String,
     save: String,
@@ -225,6 +226,7 @@ struct WeeklyNote<'a> {
     next: Option<i64>,
     csrf: &'a str,
     body: &'a str,
+    revision: i64,
     error: Option<String>,
 }
 
@@ -233,9 +235,9 @@ pub fn weekly_note(
     week: Week,
     clock: i64,
     csrf: &str,
-    body: &str,
-    invalid: bool,
+    (revision, body): (i64, &str),
     reports_enabled: bool,
+    invalid: bool,
 ) -> Result<String> {
     let date = |seconds| {
         time::OffsetDateTime::from_unix_timestamp(seconds)
@@ -245,8 +247,9 @@ pub fn weekly_note(
     WeeklyNote {
         lang: locale.code(),
         title: message(locale, "weekly-notes")?,
-        reports: message(locale, "title")?,
-        reports_enabled,
+        reports: reports_enabled
+            .then(|| message(locale, "title"))
+            .transpose()?,
         label: message(locale, "notes")?,
         hint: message(locale, "hint")?,
         save: message(locale, "save")?,
@@ -263,6 +266,7 @@ pub fn weekly_note(
         next: Week::closed(week.end, clock).ok().map(|value| value.start),
         csrf,
         body,
+        revision,
         error: invalid
             .then(|| message(locale, "weekly-note-invalid"))
             .transpose()?,

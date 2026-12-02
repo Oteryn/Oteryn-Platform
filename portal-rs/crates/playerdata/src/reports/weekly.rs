@@ -138,9 +138,8 @@ impl WeeklyEmail {
             &payload,
             &key,
             OffsetDateTime::now_utc(),
-            // As with operational mail, SMTP acknowledgement can be lost.
-            // A single claim prevents automatic resends after an uncertain handoff.
-            1,
+            // Retry source and lease failures until an SMTP handoff starts.
+            5,
         )
         .await?;
         tx.commit().await?;
@@ -156,18 +155,39 @@ impl WeeklyEmail {
         }
         let reference: Reference =
             serde_json::from_str(&job.payload).map_err(|_| Error::Invalid)?;
-        if job.attempts != 1 {
-            return Ok(());
-        }
         let now = OffsetDateTime::now_utc().unix_timestamp();
-        if self
-            .reports
-            .weekly(reference.account_id, reference.week_start, now)
-            .await
-            .is_err()
-        {
+        match Week::new(reference.week_start, now) {
+            Ok(_) => {}
+            Err(Error::Denied) => return Ok(()), // The week aged out of retention.
+            Err(error) => return Err(error),
+        }
+        let handoff: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT handoff_started_at IS NOT NULL,handoff_confirmed_at IS NOT NULL
+             FROM pd_report_deliveries WHERE account_id=$1 AND week_start=$2",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .fetch_optional(&self.reports.pool)
+        .await?;
+        match handoff {
+            None | Some((_, true)) => return Ok(()),
+            Some((true, false)) => return Err(Error::UnconfirmedHandoff),
+            Some((false, false)) => {}
+        }
+        // Avoid report I/O for a recipient who already withdrew consent.
+        let mut preflight = self.reports.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut preflight).await?;
+        let eligible = recipient(&mut preflight, reference.account_id, Some(reference.week_start))
+            .await?
+            .is_some();
+        preflight.commit().await?;
+        if !eligible {
             return Ok(());
         }
+        self.reports
+            .weekly(reference.account_id, reference.week_start, now)
+            .await?;
+
         // Hold the account and consent locks from recipient resolution through SMTP.
         let mut tx = self.reports.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
@@ -196,23 +216,36 @@ impl WeeklyEmail {
             .unsubscribe
             .link(reference.account_id, Category::News, now)
             .map_err(|_| Error::Unavailable)?;
-        // Outbox heartbeats must be able to update the row independently.
-        // Require enough live lease for the entire bounded SMTP call.
-        let live: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM outbox WHERE id=$1 AND attempts=$2 AND kind=$3
-                  AND state='running' AND max_attempts=1 AND payload=$4::text::jsonb
-                  AND leased_until>clock_timestamp()+make_interval(secs => $5)
-             )",
+        // Commit the SMTP fence separately while the account and consents remain
+        // locked. Close the retry window atomically with the persisted handoff.
+        let started: bool = sqlx::query_scalar(
+            "WITH own_claim AS (
+                 SELECT id FROM outbox WHERE id=$3 AND attempts=$4 AND kind=$5
+                   AND state='running' AND payload=$6::text::jsonb
+                   AND leased_until>clock_timestamp()+make_interval(secs => $7)
+                 FOR UPDATE
+             ), handoff AS (
+                 UPDATE pd_report_deliveries SET handoff_started_at=clock_timestamp()
+                 WHERE account_id=$1 AND week_start=$2 AND handoff_started_at IS NULL
+                   AND EXISTS (SELECT 1 FROM own_claim)
+                 RETURNING account_id
+             ), fenced AS (
+                 UPDATE outbox SET max_attempts=attempts WHERE id IN (SELECT id FROM own_claim)
+                   AND EXISTS (SELECT 1 FROM handoff)
+                 RETURNING id
+             )
+             SELECT EXISTS (SELECT 1 FROM fenced)",
         )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
         .bind(job.id)
         .bind(job.attempts)
         .bind(DELIVERY_JOB)
         .bind(&job.payload)
         .bind(HANDOFF_TIMEOUT.as_secs_f64())
-        .fetch_one(&mut *tx)
+        .fetch_one(&self.reports.pool)
         .await?;
-        if !live {
+        if !started {
             return Err(Error::Unavailable);
         }
         let email = Email {
@@ -225,8 +258,17 @@ impl WeeklyEmail {
         };
         tokio::time::timeout(HANDOFF_TIMEOUT, self.sender.send(&email))
             .await
-            .map_err(|_| Error::Unavailable)?
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|_| Error::UnconfirmedHandoff)?
+            .map_err(|_| Error::UnconfirmedHandoff)?;
+
+        sqlx::query(
+            "UPDATE pd_report_deliveries SET handoff_confirmed_at=clock_timestamp()
+             WHERE account_id=$1 AND week_start=$2",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }

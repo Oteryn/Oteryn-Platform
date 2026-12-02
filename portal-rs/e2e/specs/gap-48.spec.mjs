@@ -77,14 +77,14 @@ test('Atlas keeps participation controls usable when cohort evidence is unavaila
   await visit(page, places, 200, { message: messages('crates/playerdata/src/places', lang).unavailable });
   await assertShell(page);
   const form = page.locator('main form');
-  let revision = 0;
   for (const participating of [true, false]) {
+    const revision = Number(await form.locator('input[name=revision]').inputValue());
     await form.locator(`input[name=participating][value="${participating}"]`).check();
     await form.locator('button[type=submit]').click();
     await expect(form.locator(`input[name=participating][value="${participating}"]`)).toBeChecked();
     const state = await page.request.get(`${places}/participation`);
     expect(state.status()).toBe(200);
-    expect(await state.json()).toEqual({ participating, revision: ++revision });
+    expect(await state.json()).toEqual({ participating, revision: revision + 1 });
     await expect(page.locator('main .places li')).toHaveCount(0);
   }
 });

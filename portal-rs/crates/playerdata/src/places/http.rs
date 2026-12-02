@@ -166,7 +166,7 @@ async fn preference(
     Locale::parse(&lang)?;
     no_filters(query)?;
     let account = owner(&session).await?;
-    let (participating, revision) = store.preference_state(account, account).await?;
+    let (participating, revision) = store.preference_editor(account, account).await?;
     Ok(Json(Preference {
         participating,
         revision,
@@ -198,7 +198,7 @@ async fn update(
         .charge(store.pool(), account)
         .await?;
     store
-        .update_preference(account, account, participating, Some(form.revision))
+        .set_preference(account, account, form.revision, participating)
         .await?;
     Ok(Redirect::to(&format!("/{lang}/atlas/places")))
 }
@@ -212,7 +212,7 @@ async fn page(
     let locale = Locale::parse(&lang)?;
     no_filters(query)?;
     let account = owner(&session).await?;
-    let (participating, revision) = store.preference_state(account, account).await?;
+    let (participating, revision) = store.preference_editor(account, account).await?;
     Action::PlacesRead.charge(store.pool(), account).await?;
     let (status, available, rows) = match store.daily(account).await {
         Ok(rows) => (StatusCode::OK, true, rows),

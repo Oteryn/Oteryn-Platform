@@ -88,14 +88,15 @@ for(const row of rows)test(routeCase(row),async({page,context},info)=>{
    const db=pool();
    try {
      const enabled=async()=>(await db.query('SELECT p.email_enabled FROM pd_report_preferences p JOIN accounts a ON a.id=p.account_id WHERE a.email=$1',[account.email])).rows[0]?.email_enabled;
+     const revision=async()=>String((await db.query('SELECT pd_report_email_revision FROM accounts WHERE email=$1',[account.email])).rows[0].pd_report_email_revision);
      const update=fields=>page.request.post(target,{form:{_csrf:token,...fields},headers:{origin:'https://localhost:18443'},maxRedirects:0});
      const delivery=process.env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY==='smtp';
-     const subscribe={enabled:'true',revision:'0'};
+     const subscribe={enabled:'true',revision:await revision()};
      expect((await update(subscribe)).status()).toBe(delivery?204:503);
      expect(await enabled()).toBe(delivery?true:undefined);
-     await csrfRejected(page,target,{revision:delivery?'1':'0'});
+     await csrfRejected(page,target,{revision:await revision()});
      expect(await enabled(),'missing token cannot change the stored preference').toBe(delivery?true:undefined);
-     expect((await update({revision:delivery?'1':'0'})).status()).toBe(204);
+     expect((await update({revision:await revision()})).status()).toBe(204);
      expect(await enabled()).toBe(false);
      expect((await update(subscribe)).status()).toBe(delivery?409:503);
      expect(await enabled()).toBe(false);
