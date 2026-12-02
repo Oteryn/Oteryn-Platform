@@ -73,9 +73,12 @@ pub(super) fn identity_map(
     let mut bindings = Vec::new();
     // Match the internal identity configuration forms, including the coins SAN
     // map. Reuse across separately mounted route groups must also fail closed.
+    use oteryn_internal_api::identity_config;
+    let locator_enabled =
+        identity_config::locator_enabled(|name| values.get(name).map(String::as_str));
     for (key, raw) in values {
-        if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Map)
+        if identity_config::shape(key.as_str(), locator_enabled)
+            == Some(identity_config::Shape::Map)
         {
             let Value::Object(members) =
                 oteryn_internal_api::canonical::decode(raw.as_bytes(), 131072, 4)
@@ -94,8 +97,8 @@ pub(super) fn identity_map(
                     group: key.clone(),
                 });
             }
-        } else if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Single)
+        } else if identity_config::shape(key.as_str(), locator_enabled)
+            == Some(identity_config::Shape::Single)
         {
             bindings.push(guard::Binding {
                 identity: guard::Identity::san(raw)?,

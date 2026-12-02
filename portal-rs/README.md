@@ -53,7 +53,7 @@ Gateway login contract §19 (N4P-4) runs only behind these default-off flags. Pr
 | `PORTAL_NATIVE_RECOVERY_KEY_WRAPPING_KEY_FILE` | issuer | unset | 32-byte owner-only wrapping key of the recovery custody, distinct from the admission one. |
 | `PORTAL_NATIVE_RECOVERY_REQUIRE_DEVICE_BINDING` | issuer | `true` | §19.15 binding. `false` is accepted only in `testing`; with binding on, a ticket without a live keyed device family gets `"recovery": null`. With binding on and `OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED` not `true`, protocol 3 logins still succeed with `"recovery": null` and no handle, and `native-recoveries` refuses as for an unknown handle. |
 | `GAME_AUTH_NATIVE_RECOVERY_LOCATOR_IDENTITIES` | issuer | unset | §19.6.3 `POST /internal/v1/game-auth/native-recovery-locators` on the internal mTLS surface: a JSON object `{"<SAN>":["<world_id>/<channel_id>",...]}`, its SANs distinct from the runtime-status and evidence identities. Served only with `PORTAL_NATIVE_PROTOCOL3_ENABLED` and `PORTAL_NATIVE_RECOVERY_ENABLED` in `testing` or `preprod`. |
-| `PORTAL_NATIVE_RECOVERY_LOCATOR_IDENTITIES` | issuer | unset | §19.6.3 rule 1: a JSON object `{"<locator SAN>":"<node_identity>",...}` mapping each locator certificate to the `node_identity` its scope assignments name, strictly one to one. A duplicate SAN or `node_identity`, or anything but that flat object, refuses the internal route configuration. A locator SAN without an entry gets `401`; a report is accepted only when the mapped `node_identity` equals the assignment's. |
+| `PORTAL_NATIVE_RECOVERY_LOCATOR_IDENTITIES` | issuer | unset | §19.6.3 rule 1: a JSON object `{"<locator SAN>":"<node_identity>",...}` mapping each locator certificate to the `node_identity` its scope assignments name, strictly one to one. Parsed only when the locator route is enabled. A duplicate SAN or `node_identity`, or anything but that flat object, refuses the internal route configuration. A locator SAN without an entry gets `401`; a report is accepted only when the mapped `node_identity` equals the assignment's. |
 
 ## Rules for every task
 
@@ -80,6 +80,12 @@ Ownership comes from the character projection and a receipt chain: the committed
 Operators can run `oteryn-portal catalog import <file> --actor <account-uuid>` (prints the revision), then `oteryn-portal catalog activate <catalog_revision> --actor <account-uuid>`. The active account needs `store.catalog.import` or `store.catalog.activate`, respectively; the explicit command enables catalog operations and audits changes.
 
 Operators can run `oteryn-portal game-route publish --actor <account-uuid> '<json>'` to publish a world, one channel in it and that channel's native route record (gateway contract §7.3) in any environment, for example as a one-off `docker compose run` on the host. The JSON keys are `worldId`, `name`, `region`, `channelId`, `host`, `port`, `tlsServerName`, `version` and `nativeLoginEnabled`. The command is idempotent: an identical rerun changes nothing. A higher `version` rotates the route; the same version with other values is a conflict. Each change is audited as `game.route.published`. The active account needs `game.world.admin`.
+
+Both `game-route publish` and `seed route` accept the optional Registry-issued
+`channelKey` for protocol 3. Supply it when publishing a channel or when
+republishing an unchanged legacy route whose key is unset. Omitting the key
+preserves the stored value. The key is unique within the World and cannot be
+replaced through route publication.
 
 `oteryn-portal seed signing-custody` provisions grant signing custody in
 `OTERYN_ENV=testing` or `OTERYN_ENV=preprod`. All other seed entities require

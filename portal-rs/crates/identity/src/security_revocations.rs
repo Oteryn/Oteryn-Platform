@@ -44,9 +44,15 @@ impl Settings {
 pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::ConfigError> {
     let mut bindings = Vec::new();
     let mut own = false;
+    use oteryn_internal_api::identity_config;
+    let locator_enabled = identity_config::locator_enabled(|name| {
+        vars.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, raw)| raw.as_str())
+    });
     for (key, raw) in vars {
-        if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Map)
+        if identity_config::shape(key.as_str(), locator_enabled)
+            == Some(identity_config::Shape::Map)
         {
             let Value::Object(members) =
                 canonical::decode(raw.as_bytes(), 131072, 4).map_err(|_| guard::ConfigError)?
@@ -59,8 +65,8 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
                     group: key.clone(),
                 });
             }
-        } else if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Single)
+        } else if identity_config::shape(key.as_str(), locator_enabled)
+            == Some(identity_config::Shape::Single)
         {
             let dedicated = key == IDENTITY_KEY;
             own |= dedicated;

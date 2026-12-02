@@ -81,7 +81,7 @@ async fn get_directory(
     }
     match directory.response(&headers).await {
         Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
-        Err(error) => failure(error, false),
+        Err(error) => failure(error),
     }
 }
 

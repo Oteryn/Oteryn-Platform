@@ -1,13 +1,14 @@
 //! Composition adapter, compiled by the binary to keep identity independent of web.
 use crate::login_http::{
-    RecoveryLinks, TurnstileAdmission, TurnstileForm, record_password_submission, submission_source,
+    RecoveryLinks, TurnstileAdmission, TurnstileForm, oauth_query, oauth_return, record_password_submission,
+    submission_source,
 };
 use crate::staff_host::{self, StaffHost};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{ConnectInfo, OriginalUri, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -33,6 +34,7 @@ const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const FAILED: SessionKey<bool> = SessionKey::new("mfa_failed");
 const CHALLENGE_FAILED: SessionKey<bool> = SessionKey::new("mfa_challenge_failed");
 const CHALLENGE_PATH: &str = "/mfa/challenge";
+const OAUTH_PATH: &str = "/mfa/oauth";
 const DISABLE_PATH: &str = "/mfa/disable";
 const DISABLE_FAILED: SessionKey<bool> = SessionKey::new("mfa_disable_failed");
 pub(crate) const GRANT: SessionKey<String> =
@@ -74,6 +76,7 @@ pub(crate) fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLaye
         limiter: RateLimiter::new(pool),
     };
     let mut routes = Router::new();
+    let oauth_enabled = oteryn_gameauth::oauth::Config::from_env().enabled;
     for prefix in ["", "/pl", "/en"] {
         routes = routes
             .route(&format!("{prefix}/mfa/login"), get(show_login).post(login))
@@ -90,6 +93,12 @@ pub(crate) fn compose(app: Router, pool: PgPool, mfa: Mfa, sessions: SessionLaye
             .route(&format!("{prefix}/mfa/enroll"), post(enroll))
             .route(&format!("{prefix}/mfa/confirm"), post(confirm))
             .route(&format!("{prefix}/mfa/devices"), post(remove_device));
+        if oauth_enabled {
+            routes = routes.route(
+                &format!("{prefix}{OAUTH_PATH}"),
+                get(show_oauth_step_up).post(oauth_step_up),
+            );
+        }
     }
     let panel = oteryn_admin::web::PanelConfig::configured().unwrap_or_default();
     let routes = routes
@@ -158,9 +167,7 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     {
         // The MFA password entry is an alias of the protected browser login.
         let mut login = path.replace("/mfa/login", "/login");
-        if request.extensions().get::<StaffHost>().is_some()
-            && let Some(query) = request.uri().query()
-        {
+        if let Some(query) = request.uri().query() {
             login.push('?');
             login.push_str(query);
         }
@@ -169,7 +176,11 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     let recovery_off = matches!(path, DISABLE_PATH | "/pl/mfa/disable" | "/en/mfa/disable")
         && !recovery_enabled(request.extensions().get::<FeatureFlags>());
     if ["/login", "/pl/login", "/en/login"].contains(&path) {
-        let replacement = path.replace("/login", "/mfa/login");
+        let mut replacement = path.replace("/login", "/mfa/login");
+        if let Some(query) = request.uri().query() {
+            replacement.push('?');
+            replacement.push_str(query);
+        }
         if let Ok(uri) = replacement.parse() {
             *request.uri_mut() = uri;
         }
@@ -198,7 +209,17 @@ async fn rewrite_login(mut request: Request, next: Next) -> Response {
     response
 }
 fn redirect(language: Language, path: &str) -> Response {
-    let mut response = Redirect::to(&format!("/{}{path}", language.code())).into_response();
+    redirect_with_return(language, path, None)
+}
+fn redirect_with_return(language: Language, path: &str, target: Option<&str>) -> Response {
+    return_to(&format!(
+        "/{}{path}{}",
+        language.code(),
+        oauth_query(target)
+    ))
+}
+fn return_to(target: &str) -> Response {
+    let mut response = Redirect::to(target).into_response();
     *response.status_mut() = StatusCode::FOUND;
     response
 }
@@ -207,16 +228,13 @@ fn redirect(language: Language, path: &str) -> Response {
 async fn home_or_return(
     language: Language,
     session: &BrowserSession,
+    target: Option<String>,
 ) -> Result<Response, StatusCode> {
-    match crate::login_http::take_return(session)
+    match crate::login_http::return_after_login(session, target)
         .await
         .map_err(unavailable)?
     {
-        Some(target) => {
-            let mut response = Redirect::to(&target).into_response();
-            *response.status_mut() = StatusCode::FOUND;
-            Ok(response)
-        }
+        Some(target) => Ok(return_to(&target)),
         None => Ok(redirect(language, "/")),
     }
 }
@@ -234,6 +252,7 @@ struct Page {
     staff: bool,
     login_url: String,
     csrf: String,
+    oauth_query: String,
     mode: &'static str,
     failed: bool,
     recovery_notice: String,
@@ -252,6 +271,7 @@ impl Page {
             staff,
             login_url: StaffHost::login_url(language, None),
             csrf: String::new(),
+            oauth_query: String::new(),
             mode,
             failed: false,
             recovery_notice: String::new(),
@@ -344,7 +364,14 @@ async fn show_login(
     (Extension(nonce), verifier, rejection): TurnstileForm,
     staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
+    let target = staff.is_none().then(|| oauth_return(&uri)).flatten();
     let rejected = rejection.is_some();
+    if !rejected
+        && let Some(target) = &target
+        && session.account_id().await.is_some()
+    {
+        return Ok(return_to(target));
+    }
     if !rejected
         && let Some(staff) = staff.as_deref()
         && session.account_id().await.is_some()
@@ -354,6 +381,7 @@ async fn show_login(
     render_page(
         Page {
             login_url: StaffHost::login_url(language, staff.as_deref()),
+            oauth_query: oauth_query(target.as_deref()),
             passkeys_enabled: staff.is_none()
                 && crate::passkeys_http::sign_in_available(&uri, &headers),
             recovery_links: RecoveryLinks::for_login(links, flags.as_deref(), staff.is_some()),
@@ -373,9 +401,11 @@ async fn refuse_login(
     language: Language,
     session: &BrowserSession,
     staff: Option<&StaffHost>,
+    target: Option<&str>,
 ) -> Result<Response, StatusCode> {
     session.set(FAILED, &true).await.map_err(unavailable)?;
-    let mut response = Redirect::to(&StaffHost::login_url(language, staff)).into_response();
+    let location = crate::login_http::login_location(language, staff, target);
+    let mut response = Redirect::to(&location).into_response();
     *response.status_mut() = StatusCode::FOUND;
     Ok(response)
 }
@@ -383,6 +413,7 @@ async fn refusal(
     language: Language,
     session: &BrowserSession,
     path: &str,
+    target: Option<&str>,
 ) -> Result<Response, StatusCode> {
     let failed_key = match path {
         CHALLENGE_PATH => CHALLENGE_FAILED,
@@ -390,7 +421,7 @@ async fn refusal(
         _ => FAILED,
     };
     session.set(failed_key, &true).await.map_err(unavailable)?;
-    Ok(redirect(language, path))
+    Ok(redirect_with_return(language, path, target))
 }
 pub(crate) fn recovery_enabled(flags: Option<&FeatureFlags>) -> bool {
     std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true")
@@ -443,7 +474,7 @@ async fn disable(
         return Ok(*response);
     }
     let Ok(Form(input)) = form else {
-        return refusal(language, &session, DISABLE_PATH).await;
+        return refusal(language, &session, DISABLE_PATH, None).await;
     };
     if context
         .mfa
@@ -453,7 +484,7 @@ async fn disable(
     {
         Ok(redirect(language, "/login"))
     } else {
-        refusal(language, &session, DISABLE_PATH).await
+        refusal(language, &session, DISABLE_PATH, None).await
     }
 }
 
@@ -477,16 +508,120 @@ async fn show_challenge(
     State(context): State<Context>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
+    uri: Uri,
     staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
+    let target = staff.is_none().then(|| oauth_return(&uri)).flatten();
     if session.account_id().await.is_some() {
-        return Ok(redirect(language, "/"));
+        return Ok(target
+            .as_deref()
+            .map_or_else(|| redirect(language, "/"), return_to));
     }
     if pending(&context, &session).await?.is_none() {
-        return Ok(redirect(language, "/login"));
+        return Ok(redirect_with_return(language, "/login", target.as_deref()));
     }
-    render_page(Page::new(language, "challenge", staff.is_some()), &session).await
+    render_page(
+        Page {
+            oauth_query: oauth_query(target.as_deref()),
+            ..Page::new(language, "challenge", staff.is_some())
+        },
+        &session,
+    )
+    .await
 }
+fn oauth_step_up_target(
+    uri: &Uri,
+    staff: Option<Extension<StaffHost>>,
+) -> Result<String, StatusCode> {
+    if staff.is_some() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    oauth_return(uri)
+        .filter(|target| target.starts_with("/oauth/authorize?"))
+        .ok_or(StatusCode::BAD_REQUEST)
+}
+async fn show_oauth_step_up(
+    State(context): State<Context>,
+    Extension(language): Extension<Language>,
+    Extension(session): Extension<BrowserSession>,
+    uri: Uri,
+    staff: Option<Extension<StaffHost>>,
+) -> Result<Response, StatusCode> {
+    let target = oauth_step_up_target(&uri, staff)?;
+    if session.account_id().await.is_none() {
+        return Ok(redirect_with_return(language, "/login", Some(&target)));
+    }
+    if session_satisfied(&context.mfa, &session).await {
+        return Ok(return_to(&target));
+    }
+    oauth_step_up_page(language, &session, &target, false).await
+}
+async fn oauth_step_up_page(
+    language: Language,
+    session: &BrowserSession,
+    target: &str,
+    failed: bool,
+) -> Result<Response, StatusCode> {
+    let mut response = render_page(
+        Page {
+            oauth_query: oauth_query(Some(target)),
+            failed,
+            ..Page::new(language, "oauth", false)
+        },
+        session,
+    )
+    .await?;
+    if failed && response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    Ok(response)
+}
+async fn oauth_step_up(
+    State(context): State<Context>,
+    Extension(language): Extension<Language>,
+    Extension(session): Extension<BrowserSession>,
+    (peer, supplied): (
+        Option<Extension<ConnectInfo<SocketAddr>>>,
+        Option<Extension<RateLimiter>>,
+    ),
+    (headers, uri, staff): (HeaderMap, Uri, Option<Extension<StaffHost>>),
+    form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
+) -> Result<Response, StatusCode> {
+    let target = oauth_step_up_target(&uri, staff)?;
+    let account = session.account_id().await.ok_or(StatusCode::UNAUTHORIZED)?;
+    let limiter = supplied.as_deref().unwrap_or(&context.limiter);
+    if let Err(response) = charge(
+        limiter,
+        peer,
+        &headers,
+        language,
+        (None, Some(account.to_string()), None),
+        &[
+            NamedPolicy::IdentityMfaChallengeSource,
+            NamedPolicy::IdentityMfaChallenge,
+            NamedPolicy::IdentityMfaChallengeIdentity,
+        ],
+    )
+    .await
+    {
+        return Ok(*response);
+    }
+    let input = form.map(|form| form.0).unwrap_or_default();
+    let Some(grant) = context
+        .mfa
+        .refresh_browser_grant(account, &input.code)
+        .await
+        .map_err(unavailable)?
+    else {
+        return oauth_step_up_page(language, &session, &target, true).await;
+    };
+    session::rotate(&session, PrivilegeChange::Reissue)
+        .await
+        .map_err(unavailable)?;
+    session.set(GRANT, &grant).await.map_err(unavailable)?;
+    Ok(return_to(&target))
+}
+
 async fn charge(
     limiter: &RateLimiter,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -553,6 +688,7 @@ async fn establish(
     session: &BrowserSession,
     auth: Authenticated,
     staff: bool,
+    target: Option<String>,
 ) -> Result<Response, StatusCode> {
     let authorization = context
         .mfa
@@ -579,7 +715,7 @@ async fn establish(
     let mut response = if staff {
         staff_host::return_after_login(session).await?
     } else {
-        home_or_return(language, session).await?
+        home_or_return(language, session, target).await?
     };
     if let Some(device) = auth.trusted {
         let value = HeaderValue::from_str(&format!(
@@ -623,6 +759,7 @@ async fn login(
         )
         .await;
     }
+    let target = staff.is_none().then(|| oauth_return(&uri.0)).flatten();
     let limiter = supplied
         .map(|v| v.0)
         .unwrap_or_else(|| context.limiter.clone());
@@ -645,11 +782,13 @@ async fn login(
         if let Some(staff) = staff.as_deref() {
             return Ok(staff_host::redirect_to_admin(staff.destination()));
         }
-        return Ok(redirect(language, "/"));
+        return Ok(target
+            .as_deref()
+            .map_or_else(|| redirect(language, "/"), return_to));
     }
     let Some(Form(input)) = form.ok().filter(|Form(input)| input.valid()) else {
         record_password_submission(&pool, source, None).await?;
-        return refuse_login(language, &session, staff.as_deref()).await;
+        return refuse_login(language, &session, staff.as_deref(), target.as_deref()).await;
     };
     let email = oteryn_identity::accounts::normalize_email(&input.email);
     keys.email = Some(email.clone());
@@ -664,7 +803,7 @@ async fn login(
     if let Some(challenge) = challenge.map_err(unavailable)? {
         // The logout rotation drops the session; the challenge session keeps
         // a valid post-login target so `establish` can return to it.
-        let target = if let Some(staff) = staff.as_deref() {
+        let legacy_target = if let Some(staff) = staff.as_deref() {
             Ok(staff.destination().map(str::to_owned))
         } else {
             crate::login_http::pending_return(&session).await
@@ -682,9 +821,9 @@ async fn login(
             session.set(REFERRAL, &code).await.map_err(unavailable)?;
         }
         if staff.is_some() {
-            staff_host::keep_return(&session, target).await
+            staff_host::keep_return(&session, legacy_target).await
         } else {
-            crate::login_http::keep_return(&session, target).await
+            crate::login_http::keep_return(&session, legacy_target).await
         }
         .map_err(unavailable)?;
         session
@@ -702,9 +841,13 @@ async fn login(
                 .await
                 .map_err(unavailable)?
         {
-            return establish(&context, language, &session, auth, staff.is_some()).await;
+            return establish(&context, language, &session, auth, staff.is_some(), target).await;
         }
-        return Ok(redirect(language, CHALLENGE_PATH));
+        return Ok(redirect_with_return(
+            language,
+            CHALLENGE_PATH,
+            target.as_deref(),
+        ));
     }
     let authorization = context.mfa.password_session(input).await;
     let refused = matches!(authorization, Ok(None));
@@ -733,9 +876,9 @@ async fn login(
         if let Some(staff) = staff.as_deref() {
             return Ok(staff_host::redirect_to_admin(staff.destination()));
         }
-        return home_or_return(language, &session).await;
+        return home_or_return(language, &session, target).await;
     }
-    refuse_login(language, &session, staff.as_deref()).await
+    refuse_login(language, &session, staff.as_deref(), target.as_deref()).await
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -754,11 +897,14 @@ async fn challenge(
         Option<Extension<StaffHost>>,
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
-    headers: HeaderMap,
+    (headers, uri): (HeaderMap, Uri),
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
+    let target = staff.is_none().then(|| oauth_return(&uri)).flatten();
     if session.account_id().await.is_some() {
-        return Ok(redirect(language, "/"));
+        return Ok(target
+            .as_deref()
+            .map_or_else(|| redirect(language, "/"), return_to));
     }
     let limiter = supplied
         .map(|v| v.0)
@@ -776,7 +922,7 @@ async fn challenge(
         return Ok(*r);
     }
     let Some(token) = pending(&context, &session).await? else {
-        return Ok(redirect(language, "/login"));
+        return Ok(redirect_with_return(language, "/login", target.as_deref()));
     };
     let id = context
         .mfa
@@ -810,10 +956,10 @@ async fn challenge(
         .await
         .map_err(unavailable)?
     {
-        return establish(&context, language, &session, auth, staff.is_some()).await;
+        return establish(&context, language, &session, auth, staff.is_some(), target).await;
     }
     crate::login_http::record_failure(&context.mfa.pool()).await;
-    refusal(language, &session, CHALLENGE_PATH).await
+    refusal(language, &session, CHALLENGE_PATH, target.as_deref()).await
 }
 async fn email(
     State(context): State<Context>,
@@ -822,9 +968,14 @@ async fn email(
     Extension(session): Extension<BrowserSession>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
+    uri: Uri,
+    staff: Option<Extension<StaffHost>>,
 ) -> Result<Response, StatusCode> {
+    let target = staff.is_none().then(|| oauth_return(&uri)).flatten();
     if session.account_id().await.is_some() {
-        return Ok(redirect(language, "/"));
+        return Ok(target
+            .as_deref()
+            .map_or_else(|| redirect(language, "/"), return_to));
     }
     let limiter = supplied
         .map(|v| v.0)
@@ -842,7 +993,7 @@ async fn email(
         return Ok(*r);
     }
     let Some(token) = pending(&context, &session).await? else {
-        return Ok(redirect(language, "/login"));
+        return Ok(redirect_with_return(language, "/login", target.as_deref()));
     };
     let id = context
         .mfa
@@ -870,7 +1021,7 @@ async fn email(
     let from = std::env::var("OTERYN_MAIL_FROM").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let Some((to, code, deadline)) = context.mfa.email_code(&token).await.map_err(unavailable)?
     else {
-        return Ok(redirect(language, "/login"));
+        return Ok(redirect_with_return(language, "/login", target.as_deref()));
     };
     let text = Page::new(language, "", false);
     let subject = text.text("mfa-email-subject");
@@ -896,7 +1047,11 @@ async fn email(
         .email_delivered(&token, &code)
         .await
         .map_err(unavailable)?;
-    Ok(redirect(language, CHALLENGE_PATH))
+    Ok(redirect_with_return(
+        language,
+        CHALLENGE_PATH,
+        target.as_deref(),
+    ))
 }
 
 pub(crate) async fn send_email(
@@ -1014,7 +1169,7 @@ async fn enroll(
         )
         .await;
     }
-    refusal(language, &session, "/mfa").await
+    refusal(language, &session, "/mfa", None).await
 }
 async fn confirm(
     State(context): State<Context>,
@@ -1070,7 +1225,7 @@ async fn confirm(
             ..Page::new(language, "codes", staff.is_some())
         }));
     }
-    refusal(language, &session, "/mfa").await
+    refusal(language, &session, "/mfa", None).await
 }
 async fn remove_device(
     State(context): State<Context>,
@@ -1118,7 +1273,7 @@ async fn remove_device(
         .await
         .map_err(unavailable)?;
     if !removed {
-        return refusal(language, &session, "/mfa#remembered-devices").await;
+        return refusal(language, &session, "/mfa#remembered-devices", None).await;
     }
     Ok(redirect(language, "/mfa#remembered-devices"))
 }

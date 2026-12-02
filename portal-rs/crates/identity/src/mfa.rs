@@ -757,26 +757,54 @@ impl Mfa {
     /// Recovery/email/device proofs are deliberately not accepted for staff elevation.
     pub async fn verify_totp(&self, id: AccountId, code: &str) -> Result<bool, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        let active = Self::lock(&mut tx, id).await?.is_some();
-        let state = Self::state(&mut tx, id).await?;
-        let step = match state.as_ref() {
-            Some(state) if active && state.confirmed => self.step(id, state, code, now()?)?,
-            _ => None,
-        };
-        let Some(step) = step else {
+        if self.consume_totp(&mut tx, id, code).await?.is_none() {
             Self::refuse(tx, Some(id)).await?;
             return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Refresh the browser MFA proof with a fresh TOTP on the signed-in account.
+    pub async fn refresh_browser_grant(
+        &self,
+        id: AccountId,
+        code: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let Some((hash, state)) = self.consume_totp(&mut tx, id, code).await? else {
+            Self::refuse(tx, Some(id)).await?;
+            return Ok(None);
+        };
+        let grant = Self::token(&mut tx, id, &state, &hash, "grant", None, 86400).await?;
+        tx.commit().await?;
+        Ok(Some(grant))
+    }
+
+    async fn consume_totp(
+        &self,
+        tx: &mut Tx<'_>,
+        id: AccountId,
+        code: &str,
+    ) -> Result<Option<(String, State)>, sqlx::Error> {
+        let Some(hash) = Self::lock(tx, id).await? else {
+            return Ok(None);
+        };
+        let Some(state) = Self::state(tx, id).await?.filter(|state| state.confirmed) else {
+            return Ok(None);
+        };
+        let Some(step) = self.step(id, &state, code, now()?)? else {
+            return Ok(None);
         };
         sqlx::query(
             "UPDATE account_mfa_totp SET last_step=$2,updated_at=now() WHERE account_id=$1",
         )
         .bind(id)
         .bind(step)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        Self::audit(&mut tx, Some(id), "mfa.step_up.totp").await?;
-        tx.commit().await?;
-        Ok(true)
+        Self::audit(tx, Some(id), "mfa.step_up.totp").await?;
+        Ok(Some((hash, state)))
     }
     /// Consume an account-bound TOTP proof under the caller's account lock.
     pub async fn verify_totp_in_connection(

@@ -429,6 +429,24 @@ pub(crate) async fn exchange(
             } else {
                 return redeem_code(tx, input, code).await.map(Outcome::Tokens);
             };
+            // A challenged code can only be redeemed with proof from a
+            // registered IPv4 callback. Refuse without binding an impossible
+            // challenge or letting the exchange bypass the threshold.
+            if !oauth.clients.iter().any(|client| {
+                client.client_id == input.client_id
+                    && client.redirect_uris.iter().any(|uri| {
+                        loopback_parts(uri).is_some_and(|(host, path)| {
+                            host == "127.0.0.1"
+                                && callback_valid(
+                                    oauth,
+                                    &input.client_id,
+                                    &format!("http://127.0.0.1:49152{path}"),
+                                )
+                        })
+                    })
+            }) {
+                return Err(Error::InvalidGrant);
+            }
             let id = Uuid::now_v7();
             // Never later than the code itself; the code row is not touched.
             // A whole second, so the signed `exp` is the exact redemption end.
@@ -587,24 +605,24 @@ impl Attempt {
     /// The return URI is a new IPv4 loopback URI registered for the client,
     /// with an explicit, nonzero port the client is listening on.
     pub(crate) fn valid(&self, oauth: &Config) -> Option<Uuid> {
-        let loopback =
-            loopback_parts(&self.redirect_uri).is_some_and(|(host, _)| host == "127.0.0.1");
-        let port = self
-            .redirect_uri
-            .strip_prefix("http://127.0.0.1:")
-            .and_then(|rest| rest.split('/').next())
-            .and_then(|port| port.parse::<u16>().ok())
-            .is_some_and(|port| port != 0);
-        (loopback
-            && port
+        (callback_valid(oauth, &self.client_id, &self.redirect_uri)
             && self.state.len() >= 16
             && self.state.len() <= 1024
-            && self.state.bytes().all(|b| b.is_ascii_graphic())
-            && oauth.redirect(&self.client_id, &self.redirect_uri, registered_redirect))
+            && self.state.bytes().all(|b| b.is_ascii_graphic()))
         .then(|| challenge_id(&self.challenge_id))
         .flatten()
     }
 }
+fn callback_valid(oauth: &Config, client: &str, redirect: &str) -> bool {
+    loopback_parts(redirect).is_some_and(|(host, _)| host == "127.0.0.1")
+        && redirect
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|port| port.parse::<u16>().ok())
+            .is_some_and(|port| port != 0)
+        && oauth.redirect(client, redirect, registered_redirect)
+}
+
 /// What the page shows: the one-time code to type back.
 pub(crate) struct Prompt {
     pub(crate) code: String,

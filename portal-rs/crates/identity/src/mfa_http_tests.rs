@@ -13,6 +13,7 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
             staff: false,
             login_url: StaffHost::login_url(language, None),
             csrf: String::new(),
+            oauth_query: String::new(),
             mode: "challenge",
             failed: true,
             recovery_notice: String::new(),
@@ -1198,4 +1199,358 @@ async fn mfa_login_displays_recovery_confirmation_once() -> Result<(), Box<dyn s
         assert!(html.contains("name=\"password\""));
     }
     db.close().await
+}
+
+type OAuthTestResult = Result<(), Box<dyn std::error::Error>>;
+const OAUTH_CHILD: &str = "PORTAL_TEST_OAUTH_BROWSER_CHILD";
+const OAUTH_CALLBACK: &str = "http://127.0.0.1:43210/callback";
+const OAUTH_PASSWORD: &str = "test password";
+const OAUTH_EMAIL: &str = "oauth-browser@example.test";
+
+fn oauth_test_child(test: &str) -> OAuthTestResult {
+    let binary = std::env::current_exe()?;
+    let output = std::process::Command::new(binary)
+        .args([
+            "--exact",
+            &format!("mfa_http::tests::{test}"),
+            "--nocapture",
+        ])
+        .env(OAUTH_CHILD, test)
+        .env("OTERYN_ACCOUNT_LOGIN", "true")
+        .env("OTERYN_ACCOUNT_MFA", "true")
+        .env("OTERYN_MFA_KEY", "07".repeat(32))
+        .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+        .env(
+            "PORTAL_OAUTH_CONFIG",
+            serde_json::json!({
+                "enabled": true,
+                "clients": [{"client_id": "native-test", "redirect_uris": [OAUTH_CALLBACK]}]
+            })
+            .to_string(),
+        )
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
+    Ok(())
+}
+
+fn oauth_query_for(state: &str) -> Result<String, serde_urlencoded::ser::Error> {
+    serde_urlencoded::to_string([
+        ("response_type", "code"),
+        ("client_id", "native-test"),
+        ("redirect_uri", OAUTH_CALLBACK),
+        ("scope", "game:ticket"),
+        ("state", state),
+        (
+            "code_challenge",
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        ),
+        ("code_challenge_method", "S256"),
+    ])
+}
+fn oauth_request(
+    method: &str,
+    path: &str,
+    cookie: &str,
+    body: String,
+) -> axum::http::Request<axum::body::Body> {
+    axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::COOKIE, cookie)
+        .header(header::ACCEPT_LANGUAGE, "en")
+        .header(header::ORIGIN, "https://portal.example.test")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 8080))))
+        .body(axum::body::Body::from(body))
+        .expect("OAuth browser test request")
+}
+fn oauth_cookie(response: &Response) -> Result<&str, Box<dyn std::error::Error>> {
+    Ok(response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .rfind(|value| value.starts_with("__Host-oteryn_session=") && !value.contains("Max-Age=0"))
+        .ok_or("session cookie")?
+        .split(';')
+        .next()
+        .ok_or("cookie pair")?)
+}
+
+async fn oauth_form(response: Response) -> Result<(String, String), Box<dyn std::error::Error>> {
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 65536)
+            .await?
+            .to_vec(),
+    )?;
+    let field = |prefix| {
+        html.split_once(prefix)
+            .and_then(|(_, rest)| rest.split('"').next())
+    };
+    let action = field("method=\"post\" action=\"").ok_or("form action")?;
+    let csrf = field("name=\"_csrf\" value=\"").ok_or("CSRF field")?;
+    Ok((action.into(), csrf.into()))
+}
+
+async fn oauth_account(db: &database::Database) -> Result<uuid::Uuid, Box<dyn std::error::Error>> {
+    Ok(sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active','en',now()) RETURNING id")
+        .bind(OAUTH_EMAIL).bind(oteryn_identity::password::hash(OAUTH_PASSWORD)?).fetch_one(&db.pool).await?)
+}
+
+fn oauth_browser(db: &database::Database) -> Router {
+    oteryn_web::router(
+        oteryn_web::AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .merge(crate::login_http::configured_router(db.pool.clone()))
+}
+
+#[tokio::test]
+async fn oauth_tabs_resume_their_own_authorize_attempt() -> OAuthTestResult {
+    let name = "oauth_tabs_resume_their_own_authorize_attempt";
+    if std::env::var(OAUTH_CHILD).as_deref() != Ok(name) {
+        return oauth_test_child(name);
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    oauth_account(&db).await?;
+    let app = oauth_browser(&db);
+    let first = format!(
+        "/oauth/authorize?{}",
+        oauth_query_for("state-from-first-browser-tab")?
+    );
+    let second = format!(
+        "/oauth/authorize?{}",
+        oauth_query_for("state-from-second-browser-tab")?
+    );
+    let r = app
+        .clone()
+        .oneshot(oauth_request("GET", &first, "", String::new()))
+        .await?;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let guest = oauth_cookie(&r)?.to_owned();
+    let login_first = r.headers()[header::LOCATION].to_str()?.to_owned();
+    let r = app
+        .clone()
+        .oneshot(oauth_request("GET", &second, &guest, String::new()))
+        .await?;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let login_second = r.headers()[header::LOCATION].to_str()?.to_owned();
+    let r = app
+        .clone()
+        .oneshot(oauth_request(
+            "GET",
+            "/oauth/authorize?unrecognized=1",
+            &guest,
+            String::new(),
+        ))
+        .await?;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert!(!r.headers().contains_key(header::LOCATION));
+
+    let (action, csrf) = oauth_form(
+        app.clone()
+            .oneshot(oauth_request("GET", &login_first, &guest, String::new()))
+            .await?,
+    )
+    .await?;
+    assert_eq!(action, login_first);
+    let bad = app
+        .clone()
+        .oneshot(oauth_request(
+            "POST",
+            &action,
+            &guest,
+            format!("_csrf={csrf}&email={OAUTH_EMAIL}&password=bad"),
+        ))
+        .await?;
+    assert_eq!(bad.status(), StatusCode::FOUND);
+    assert_eq!(bad.headers()[header::LOCATION], login_first);
+    let good = app
+        .clone()
+        .oneshot(oauth_request(
+            "POST",
+            &action,
+            &guest,
+            format!("_csrf={csrf}&email={OAUTH_EMAIL}&password=test+password"),
+        ))
+        .await?;
+    assert_eq!(good.status(), StatusCode::FOUND);
+    assert_eq!(good.headers()[header::LOCATION], first);
+    let signed_in = oauth_cookie(&good)?;
+    let other = app
+        .clone()
+        .oneshot(oauth_request(
+            "GET",
+            &login_second,
+            signed_in,
+            String::new(),
+        ))
+        .await?;
+    assert_eq!(other.status(), StatusCode::FOUND);
+    assert_eq!(other.headers()[header::LOCATION], second);
+    for target in [&first, &second] {
+        assert_eq!(
+            app.clone()
+                .oneshot(oauth_request("GET", target, signed_in, String::new()))
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let external = app
+        .oneshot(oauth_request(
+            "GET",
+            "/en/login?oauth_return=https%3A%2F%2Felsewhere.example",
+            signed_in,
+            String::new(),
+        ))
+        .await?;
+    assert_eq!(external.headers()[header::LOCATION], "/en/");
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
+    let name = "oauth_signed_in_step_up_returns_to_consent";
+    if std::env::var(OAUTH_CHILD).as_deref() != Ok(name) {
+        return oauth_test_child(name);
+    }
+    let db = database::Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let id = oauth_account(&db).await?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let enrollment = mfa.enroll(id, OAUTH_PASSWORD).await?.ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?;
+    let code = totp.generate_current()?;
+    mfa.confirm(id, OAUTH_PASSWORD, &code)
+        .await?
+        .ok_or("confirmation")?;
+    // Isolate the step-up from enrollment's consumption of the same time step.
+    sqlx::query("UPDATE account_mfa_totp SET last_step=-1 WHERE account_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    let app = configured(oauth_browser(&db), db.pool.clone())?;
+    let fields = oauth_query_for("state-from-step-up")?;
+    let target = format!("/oauth/authorize?{fields}");
+    let guest = app
+        .clone()
+        .oneshot(oauth_request("GET", &target, "", String::new()))
+        .await?;
+    let cookie = oauth_cookie(&guest)?.to_owned();
+    let csrf: String = sqlx::query_scalar(
+        "UPDATE web_sessions SET account_id=$1 WHERE account_id IS NULL RETURNING csrf_token",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    let approval = format!("{fields}&decision=approve&_csrf={csrf}");
+    let mut location = None;
+    for (method, path, body) in [
+        ("GET", target.as_str(), String::new()),
+        ("POST", "/oauth/authorize", approval.clone()),
+    ] {
+        let r = app
+            .clone()
+            .oneshot(oauth_request(method, path, &cookie, body))
+            .await?;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let returned = r.headers()[header::LOCATION].to_str()?.to_owned();
+        assert_eq!(
+            returned,
+            format!("/en/mfa/oauth{}", oauth_query(Some(&target)))
+        );
+        location = Some(returned);
+    }
+    let location = location.ok_or("step-up URL")?;
+    let (action, form_csrf) = oauth_form(
+        app.clone()
+            .oneshot(oauth_request("GET", &location, &cookie, String::new()))
+            .await?,
+    )
+    .await?;
+    assert_eq!(action, location);
+    assert_eq!(form_csrf, csrf);
+    for (body, status) in [
+        (format!("code={code}"), StatusCode::FORBIDDEN),
+        (
+            format!("_csrf={csrf}&code=bad"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let refused = app
+            .clone()
+            .oneshot(oauth_request("POST", &action, &cookie, body))
+            .await?;
+        assert_eq!(refused.status(), status);
+    }
+    let good = app
+        .clone()
+        .oneshot(oauth_request(
+            "POST",
+            &action,
+            &cookie,
+            format!("_csrf={csrf}&code={code}"),
+        ))
+        .await?;
+    assert_eq!(good.status(), StatusCode::FOUND);
+    assert_eq!(good.headers()[header::LOCATION], target);
+    let elevated = oauth_cookie(&good)?;
+    assert_ne!(cookie, elevated);
+    let elevated_csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+    let replay = app
+        .clone()
+        .oneshot(oauth_request(
+            "POST",
+            &action,
+            elevated,
+            format!("_csrf={elevated_csrf}&code={code}"),
+        ))
+        .await?;
+    assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        app.clone()
+            .oneshot(oauth_request("GET", &target, elevated, String::new()))
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(oauth_request("GET", &target, &cookie, String::new()))
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let approved = app
+        .oneshot(oauth_request(
+            "POST",
+            "/oauth/authorize",
+            elevated,
+            format!("{fields}&decision=approve&_csrf={elevated_csrf}"),
+        ))
+        .await?;
+    assert_eq!(approved.status(), StatusCode::FOUND);
+    let callback = approved.headers()[header::LOCATION].to_str()?;
+    assert!(callback.starts_with(&format!("{OAUTH_CALLBACK}?code=")));
+    assert!(callback.ends_with("&state=state-from-step-up"));
+    db.close().await?;
+    Ok(())
 }

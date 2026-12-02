@@ -621,7 +621,7 @@ async fn postgres_http_consent_and_oauth_envelopes() -> TestResult {
         .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert_eq!(r.headers()["location"], "/en/login");
+    assert_return(&r, "/en/login", &format!("/oauth/authorize?{fields}"))?;
     let r = anonymous
         .oneshot(
             Request::post("/oauth/authorize")
@@ -871,6 +871,19 @@ async fn postgres_mfa_session_authorizes_exchanges_refreshes_and_verifies() -> T
     db.close().await
 }
 
+fn assert_return(r: &axum::response::Response, path: &str, target: &str) -> TestResult {
+    let (actual, query) = r.headers()["location"]
+        .to_str()?
+        .split_once('?')
+        .ok_or("OAuth return")?;
+    assert_eq!(actual, path);
+    assert_eq!(
+        url::form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>(),
+        [("oauth_return".into(), target.into())]
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_mfa_account_without_mfa_session_steps_up_without_a_code() -> TestResult {
     let Some(db) = Database::open().await? else {
@@ -880,9 +893,9 @@ async fn postgres_mfa_account_without_mfa_session_steps_up_without_a_code() -> T
     let other = db.account().await?;
     let fields = authorize_query();
     for (language, mfa, expected) in [
-        ("en", None, "/en/login"),
-        ("pl", Some(other), "/pl/login"),
-        ("//evil.example/x", None, "/pl/login"),
+        ("en", None, "/en/mfa/oauth"),
+        ("pl", Some(other), "/pl/mfa/oauth"),
+        ("//evil.example/x", None, "/pl/mfa/oauth"),
     ] {
         let app = browser_app(&db, account, language, mfa).await?;
         let r = app
@@ -890,11 +903,11 @@ async fn postgres_mfa_account_without_mfa_session_steps_up_without_a_code() -> T
             .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
             .await?;
         assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
-        assert_eq!(r.headers()["location"], expected);
+        assert_return(&r, expected, &format!("/oauth/authorize?{fields}"))?;
         assert_eq!(r.headers()["cache-control"], "no-store");
         let r = approve_post(&app, &fields).await?;
         assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
-        assert_eq!(r.headers()["location"], expected);
+        assert_return(&r, expected, &format!("/oauth/authorize?{fields}"))?;
     }
     // A client-supplied MFA or return claim is never accepted.
     let app = browser_app(&db, account, "en", None).await?;

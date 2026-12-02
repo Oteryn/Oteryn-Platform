@@ -1044,24 +1044,86 @@ async fn production_vetoes_family_and_stats_ingest_with_testing_app_env() -> Tes
 async fn recovery_locator_metadata_preserves_unrelated_purpose_admission() -> TestResult {
     let mut values = enabled();
     values.remove("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
+    values.insert("PORTAL_NATIVE_PROTOCOL3_ENABLED".into(), "true".into());
+    values.insert("PORTAL_NATIVE_RECOVERY_ENABLED".into(), "false".into());
+    let locator = oteryn_gameauth::locator::IDENTITIES;
+    let nodes = oteryn_gameauth::locator::NODES;
+    let runtime = "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES";
+    let peer = values[PREMIUM_IDENTITY].clone();
+    let scopes = r#"["019c0000-0000-7000-8000-000000000001/019c0000-0000-7000-8000-000000000002"]"#;
+    values.insert(locator.into(), format!(r#"{{"{peer}":{scopes}}}"#));
+    values.insert(nodes.into(), "invalid locator metadata".into());
     values.insert(
-        "GAME_AUTH_NATIVE_RECOVERY_LOCATOR_IDENTITIES".into(),
-        r#"{"locator.oteryn.internal":["019c0000-0000-7000-8000-000000000001/019c0000-0000-7000-8000-000000000002"]}"#.into(),
+        runtime.into(),
+        format!(r#"{{"reports.example.test":{scopes}}}"#),
     );
     values.insert(
-        "PORTAL_NATIVE_RECOVERY_LOCATOR_IDENTITIES".into(),
+        "GAME_AUTH_NATIVE_RUNTIME_STATUS_ENABLED".into(),
+        "true".into(),
+    );
+
+    // A stale SAN overlaps premium, then a malformed identity map also remains inert.
+    for bad in [false, true] {
+        if bad {
+            values.insert(locator.into(), "invalid locator identities".into());
+        }
+        let app = app_without_lcfa(&values).await?;
+        for (path, identity, _, expected) in surfaces() {
+            if path != RESTORE_PATH {
+                assert_eq!(status(&app, identity, path).await?, expected, "{path}");
+            }
+        }
+        let runtime: Router =
+            oteryn_gameauth::runtime::configured_routes(pool()?, |k| values.get(k).cloned());
+        assert_eq!(
+            status(
+                &runtime,
+                STRANGER,
+                "/internal/v1/game-auth/native-runtime-status"
+            )
+            .await?,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    values.insert("PORTAL_NATIVE_RECOVERY_ENABLED".into(), "true".into());
+    values.insert(
+        locator.into(),
+        format!(r#"{{"locator.oteryn.internal":{scopes}}}"#),
+    );
+    values.insert(
+        nodes.into(),
         r#"{"locator.oteryn.internal":"game-node-1"}"#.into(),
     );
     let app = app_without_lcfa(&values).await?;
     for (path, identity, _, expected) in surfaces() {
-        if path == RESTORE_PATH {
-            continue;
+        if path != RESTORE_PATH {
+            assert_eq!(status(&app, identity, path).await?, expected, "{path}");
         }
-        assert_eq!(status(&app, identity, path).await?, expected, "{path}");
     }
-    // Authentication scopes still participate in cross-purpose overlap rejection.
-    values.insert(PREMIUM_IDENTITY.into(), "locator.oteryn.internal".into());
-    assert!(bindings(&values).is_err());
+    values.insert(locator.into(), format!(r#"{{"{peer}":{scopes}}}"#));
+    assert!(bindings(&values).is_err()); // Enabled SAN overlap with premium.
+    values.insert(
+        locator.into(),
+        format!(r#"{{"reports.example.test":{scopes}}}"#),
+    );
+    let runtime: Router =
+        oteryn_gameauth::runtime::configured_routes(pool()?, |k| values.get(k).cloned());
+    assert_eq!(
+        status(
+            &runtime,
+            STRANGER,
+            "/internal/v1/game-auth/native-runtime-status"
+        )
+        .await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    values.insert(
+        locator.into(),
+        format!(r#"{{"locator.oteryn.internal":{scopes}}}"#),
+    );
+    values.insert(nodes.into(), "invalid locator metadata".into());
+    assert!(!oteryn_gameauth::runtime::configured_settings(|k| values.get(k).cloned()).enabled);
     Ok(())
 }
 

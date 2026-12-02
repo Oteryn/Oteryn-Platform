@@ -436,10 +436,8 @@ async fn postgres_login_returns_to_stored_authorize_target_once() -> TestResult 
     Ok(())
 }
 
-/// The native login challenge page (OTERYN_NATIVE_LOGIN_CHALLENGE_V1) is a
-/// return target too: a real login, with its session rotation, returns to
-/// the exact path and query the signed-out page stored
-/// (`oauth_mfa_web_tests` stores it through the full router).
+/// A session created before tab-specific OAuth returns still resumes
+/// its stored native challenge path and query through a real login rotation.
 #[tokio::test]
 async fn postgres_login_returns_to_the_stored_challenge_page() -> TestResult {
     let Some(database) = database::Database::open().await? else {
@@ -552,7 +550,7 @@ async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_g
                 let pool = pool.clone();
                 async move {
                     let proof = proof.lock().await.take().ok_or(StatusCode::UNAUTHORIZED)?;
-                    establish(&pool, Language::En, &session, proof, None).await
+                    establish(&pool, Language::En, &session, proof, None, None).await
                 }
             }),
         )
