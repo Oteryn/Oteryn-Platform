@@ -218,12 +218,11 @@ impl Configuration {
     }
 }
 
-pub async fn mount(
-    app: Router,
+pub async fn build(
     pool: PgPool,
     environment: oteryn_core::Environment,
     configuration: Configuration,
-) -> Router {
+) -> Routes {
     let Configuration { values, registry } = configuration;
     let routes = Routes::with_registry(
         pool,
@@ -238,7 +237,7 @@ pub async fn mount(
             "internal identity configuration is invalid or reuses an identity; game routes unavailable"
         );
     }
-    routes.mount(app)
+    routes
 }
 
 fn store_settings(
@@ -369,6 +368,7 @@ pub struct Routes {
     routes: Router,
     diverted: Diverted,
     identities_valid: bool,
+    pub enforcement_exchange_available: bool,
 }
 #[derive(Clone)]
 struct Diverted {
@@ -588,6 +588,9 @@ impl Routes {
 
         let enforcement =
             enforcement::router(pool.clone(), enforcement_settings, identities.clone());
+        let enforcement_exchange_available =
+            guarded_route_configured(&enforcement, enforcement::COMMAND_PATH).await
+                && guarded_route_configured(&enforcement, enforcement::RESULTS_PATH).await;
         // G-4 character families: ingest only on this listener; the T24
         // prerequisite and APP_ENV are checked in `ingest_config`.
         let mut g4 = families::ingest_config(get);
@@ -650,6 +653,7 @@ impl Routes {
                 community: oteryn_community::v2_watermark::configured_router(pool.clone()),
             },
             identities_valid: valid,
+            enforcement_exchange_available,
         }
     }
 

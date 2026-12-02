@@ -904,13 +904,9 @@ async fn db_preprod_core_environment_accepts_purchase() {
     })
     .unwrap();
     let configuration = Configuration::new(values).unwrap();
-    let app = mount(
-        Router::new(),
-        db.pool.clone(),
-        config.environment,
-        configuration,
-    )
-    .await;
+    let app = build(db.pool.clone(), config.environment, configuration)
+        .await
+        .mount(Router::new());
     let (status, bytes) = call(&app, STORE, PURCHASE, &request(&db.revision, None)).await;
     assert_eq!(
         (status, result(&bytes).as_str()),

@@ -11,7 +11,7 @@ use native::CoinProvider;
 
 use crate::{
     Error, PaymentProvider, TestProvider, WebhookOutcome,
-    coin::{CoinEvent, CoinSettings, EventState, OrderState, REVERSAL_REVIEW_CODE},
+    coin::{CoinEvent, CoinSettings, EventState, OrderState, REVERSAL_REVIEW_CODE, REVIEW_CODE},
     provider_webhook::Outcome,
 };
 use serde_json::{Value, json};
@@ -347,6 +347,13 @@ impl CoinPurchases {
         let qualified = self.provider.merchant().is_some();
         if !self.enabled || (!qualified && !self.capture_reversals_enabled()) {
             return Err(Error::Disabled);
+        }
+        if matches!(phase, CapturePhase::Won(_))
+            && let CoinProvider::Stripe(provider) = &self.provider
+            && qualified
+            && !provider.dispute_reinstatement_enabled
+        {
+            return Ok(Some(Outcome::Ignored));
         }
         lock_gate(tx).await?;
         let provider = self.provider.name();
@@ -1021,6 +1028,7 @@ async fn reinstate_dispute(
     let code = match (target, order.receipt_id) {
         (Some(OrderState::Refunded), None) => Some("COIN_ORDER_REFUNDED_BEFORE_CREDIT"),
         (Some(OrderState::Chargeback), None) => Some("COIN_ORDER_CHARGEBACK_BEFORE_CREDIT"),
+        (Some(OrderState::Processing), None) => Some(REVIEW_CODE),
         (target, _) => target.map(OrderState::code),
     };
     if target == Some(OrderState::Refunded) {
@@ -1044,10 +1052,11 @@ async fn reinstate_dispute(
              )) AS required FROM coin_purchase_orders o WHERE o.id=$1
          )
          UPDATE coin_purchase_orders o SET state=COALESCE($3,state),
-                code=CASE WHEN review.required THEN o.code
+                code=CASE WHEN $3='processing' THEN $4
+                          WHEN review.required THEN o.code
                           WHEN $4 IS NOT NULL THEN $4
                           WHEN o.code=$2 THEN 'COIN_ORDER_PAID' ELSE o.code END,
-                review_required=review.required,revision=revision+1,updated_at=now()
+                review_required=COALESCE($3='processing',false) OR review.required,revision=revision+1,updated_at=now()
          FROM review WHERE o.id=$1",
     )
     .bind(order.id)

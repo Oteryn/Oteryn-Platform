@@ -35,6 +35,7 @@ pub struct StripeProvider {
     origin: String,
     live: bool,
     merchant: Option<String>,
+    pub(super) dispute_reinstatement_enabled: bool,
     key: String,
     webhook_secret: String,
     transport: Arc<dyn Transport>,
@@ -162,6 +163,11 @@ impl StripeProvider {
                 environment,
                 live,
                 merchant: Some(merchant),
+                dispute_reinstatement_enabled: lookup(
+                    "OTERYN_STRIPE_DISPUTE_REINSTATEMENT_ENABLED",
+                )
+                .as_deref()
+                    == Some("true"),
                 key,
                 webhook_secret,
                 transport: Arc::new(HttpTransport::new().ok()?),

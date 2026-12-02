@@ -1051,7 +1051,7 @@ async fn production_suspended_report_notification() -> Result {
         .execute(&db.pool)
         .await?;
     let report:uuid::Uuid=sqlx::query_scalar("INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,target_reference) VALUES($1,$2,'player','conduct','Reported player') RETURNING id").bind(owner).bind(uuid::Uuid::now_v7()).fetch_one(&db.pool).await?;
-    let app = oteryn_support::tickets::configured_staff_router(db.pool.clone())?;
+    let app = oteryn_support::tickets::configured_staff_router(db.pool.clone(), false)?;
     let mut request = request(
         "POST",
         &format!("/admin/moderation/reports/{report}"),

@@ -161,8 +161,8 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.test/unsubscribe".to_owned()),
         _ => None,
     };
-    let app =
-        configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
+    let app = configured_staff_router_from(pool.clone(), &lookup, scenario == Some("typed"))
+        .map_err(|error| error.to_string())?;
     if matches!(
         scenario,
         Some("notes" | "typed" | "report-review" | "suspended-ticket")
@@ -172,16 +172,31 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
                 report_closure_notes(&pool, app, &host, &cookie, &csrf, owner, report).await?
             }
             Some("typed") => {
-                typed_issuance_and_appeals(&pool, app, &host, &cookie, &csrf, staff, owner).await?
+                let unavailable = configured_staff_router_from(pool.clone(), &lookup, false)
+                    .map_err(|error| error.to_string())?;
+                typed_issuance_and_appeals(
+                    &pool,
+                    (app, unavailable),
+                    &host,
+                    &cookie,
+                    &csrf,
+                    staff,
+                    owner,
+                )
+                .await?
             }
             Some("report-review") => {
-                let disabled = configured_staff_router_from(pool.clone(), &|key| {
-                    if key == "OTERYN_REPORTS_ENABLED" {
-                        None
-                    } else {
-                        lookup(key)
-                    }
-                })
+                let disabled = configured_staff_router_from(
+                    pool.clone(),
+                    &|key| {
+                        if key == "OTERYN_REPORTS_ENABLED" {
+                            None
+                        } else {
+                            lookup(key)
+                        }
+                    },
+                    false,
+                )
                 .map_err(|error| error.to_string())?;
                 report_review(&pool, app, disabled, (&host, &cookie, &csrf), owner, report).await?;
             }
@@ -204,7 +219,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
                 Ok(())
             })
         }).connect(&url).await?;
-        let concurrent_app = configured_staff_router_from(concurrent_pool.clone(), &lookup)
+        let concurrent_app = configured_staff_router_from(concurrent_pool.clone(), &lookup, false)
             .map_err(|e| e.to_string())?;
         for enforcement in [false, true] {
             let mut fence = concurrent_pool.begin().await?;
@@ -954,7 +969,7 @@ async fn report_closure_notes(
 
 async fn typed_issuance_and_appeals(
     pool: &PgPool,
-    app: Router,
+    (app, unavailable): (Router, Router),
     host: &str,
     cookie: &str,
     csrf: &str,
@@ -1029,6 +1044,37 @@ async fn typed_issuance_and_appeals(
         StatusCode::FORBIDDEN
     );
     let valid = form("MUTE", character);
+    let page = unavailable
+        .clone()
+        .oneshot(
+            Request::get("/admin/moderation/enforcement/create")
+                .header("host", host)
+                .header("cookie", cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = String::from_utf8(to_bytes(page.into_body(), 100000).await?.to_vec())?;
+    assert!(!page.contains("value=\"issue_game_sanction\""));
+    assert_eq!(
+        staff_post(
+            unavailable,
+            host,
+            cookie,
+            csrf,
+            "moderation/enforcement",
+            request,
+            &valid,
+        )
+        .await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM support_enforcement_commands")
+            .fetch_one(pool)
+            .await?,
+        0
+    );
     let legacy = format!(
         "lock_version=1&action=character_sanction&create=true&profile=MUTE&target={owner}&character_id={character}&status=active&public_reason=Legacy&moderator_notes=&effective_at={now}&expires_at={}",
         now + 3600

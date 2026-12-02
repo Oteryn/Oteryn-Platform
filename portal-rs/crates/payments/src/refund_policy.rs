@@ -102,6 +102,7 @@ struct Purchase {
     currency: String,
     state: String,
     review_required: bool,
+    receipt_id: Option<Uuid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,7 +340,7 @@ impl Dispatch {
             .await?
             .ok_or(Refusal::UnavailablePurchase)?;
         let purchase: Purchase = sqlx::query_as(
-            "SELECT id,payer_account_id,coins,minor_units,currency,state,review_required
+            "SELECT id,payer_account_id,coins,minor_units,currency,state,review_required,receipt_id
              FROM coin_purchase_orders WHERE payment_intent_id=$1 AND environment=$2 FOR UPDATE",
         )
         .bind(intent)
@@ -736,7 +737,7 @@ async fn lock_delivery_in(
     .await?
     .ok_or(Error::InvalidInput)?;
     let purchase: Purchase = sqlx::query_as(
-        "SELECT id,payer_account_id,coins,minor_units,currency,state,review_required
+        "SELECT id,payer_account_id,coins,minor_units,currency,state,review_required,receipt_id
          FROM coin_purchase_orders WHERE id=$1 AND payment_intent_id=$2 AND environment=$3 FOR UPDATE",
     ).bind(refund.order).bind(intent).bind(environment).fetch_optional(&mut *tx).await?.ok_or(Error::InvalidInput)?;
     let expected_minor = if refund.coins == 0 {
@@ -838,8 +839,16 @@ async fn verified_pre_credit(
                AND NOT EXISTS (SELECT FROM coin_purchase_reversals WHERE order_id=o.id)
                AND NOT EXISTS (SELECT FROM coin_capture_reversals
                                WHERE order_id=o.id AND phase IN ('refund','open','lost'))
-               AND NOT EXISTS (SELECT FROM stripe_dispute_revisions
-                               WHERE order_id=o.id AND status IN ('open','inquiry','lost'))
+               AND NOT EXISTS (
+                   SELECT FROM (
+                       SELECT DISTINCT ON (dispute_id) status
+                       FROM stripe_dispute_revisions
+                       WHERE order_id=o.id AND capture_id=c.capture_id
+                         AND environment=c.environment AND merchant=c.merchant
+                       ORDER BY dispute_id,provider_time DESC,
+                                (status IN ('won','lost','withdrawn','prevented')) DESC,event_id
+                   ) latest WHERE status IN ('open','inquiry','lost')
+               )
          )",
     )
     .bind(order)
@@ -861,7 +870,11 @@ async fn settle_pre_credit_in(
             (reference, "superseded", "coin_purchase.refund_superseded")
         }
     };
-    if disposition != "refused" {
+    if disposition != "refused" && purchase.receipt_id.is_some() {
+        return Err(Error::IllegalTransition);
+    }
+    // A signed reversal can close the order before the booking's payout is known.
+    if disposition != "refused" && purchase.state != "refunded" {
         let updated = sqlx::query(
             "UPDATE coin_purchase_orders SET state='refunded',review_required=false,
                  code='COIN_ORDER_REFUNDED_BEFORE_CREDIT',revision=revision+1,updated_at=now()
@@ -894,7 +907,7 @@ async fn settle_pre_credit_in(
         .bind(purchase.coins)
         .execute(&mut *tx)
         .await?;
-    } else {
+    } else if disposition == "refused" {
         sqlx::query(
             "UPDATE coin_purchase_orders SET code=$2,revision=revision+1,updated_at=now()
              WHERE id=$1 AND code=$3",
@@ -1278,7 +1291,12 @@ impl Dispatch {
                 Some(tagged) => tagged,
                 None => booking_uses_tag(&mut tx, &refund).await?,
             };
-            if allow_initial_post && refund.coins > 0 && attempt.is_none() && !dispute_open {
+            if allow_initial_post
+                && attempt.is_none()
+                && !dispute_open
+                && (refund.coins > 0
+                    || verified_pre_credit(&mut tx, refund.order, merchant).await?)
+            {
                 tx.commit().await?;
                 self.deliver_refund(&refund, StripePosting::FirstAttempt)
                     .await?;

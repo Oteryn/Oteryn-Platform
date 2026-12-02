@@ -963,13 +963,13 @@ async fn blank_analytics_san_does_not_block_game_routes_when_ingest_is_off() -> 
         oteryn_admin::analytics::Config::default(),
         Arc::new(IdentityMap::default()),
     );
-    let app = mount(
-        analytics,
+    let app = build(
         pool()?,
         environment(&values),
         Configuration::new(values.clone())?,
     )
-    .await;
+    .await
+    .mount(analytics);
     assert_eq!(
         status(&app, PREMIUM, PREMIUM_PATH).await?,
         StatusCode::BAD_REQUEST
@@ -989,13 +989,9 @@ async fn blank_analytics_san_does_not_block_game_routes_when_ingest_is_off() -> 
     );
 
     values.insert("OTERYN_ADMIN_ANALYTICS_INGEST".into(), "true".into());
-    let app = mount(
-        Router::new(),
-        pool()?,
-        environment(&values),
-        Configuration::new(values)?,
-    )
-    .await;
+    let app = build(pool()?, environment(&values), Configuration::new(values)?)
+        .await
+        .mount(Router::new());
     assert_eq!(
         status(&app, PREMIUM, PREMIUM_PATH).await?,
         StatusCode::SERVICE_UNAVAILABLE
@@ -1040,13 +1036,9 @@ async fn global_registry_refuses_analytics_and_public_before_dispatch() -> TestR
         "the independent analytics guard would accept this overlapping identity"
     );
     let configuration = Configuration::new(values)?;
-    let app = mount(
-        analytics,
-        pool()?,
-        oteryn_core::Environment::Testing,
-        configuration,
-    )
-    .await;
+    let app = build(pool()?, oteryn_core::Environment::Testing, configuration)
+        .await
+        .mount(analytics);
     for path in [
         "/internal/v1/admin-analytics/page",
         ONLINE_SESSION_PATH,

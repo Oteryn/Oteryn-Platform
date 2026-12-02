@@ -146,6 +146,7 @@ fn provider(pool: PgPool, transport: Arc<dyn Transport>, sandbox: bool) -> Strip
         origin: ORIGIN.into(),
         live: !sandbox,
         merchant: None,
+        dispute_reinstatement_enabled: false,
         key: KEY.into(),
         webhook_secret: SECRET.into(),
         transport,
@@ -258,6 +259,14 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
         StripeProvider::configured(pool.clone(), |name| vars.get(name).cloned())
             .ok_or("valid Stripe settings")?;
     assert!(settings.enabled && stripe.live);
+    assert!(!stripe.dispute_reinstatement_enabled);
+    for (value, enabled) in [("TRUE", false), ("false", false), ("true", true)] {
+        vars.insert("OTERYN_STRIPE_DISPUTE_REINSTATEMENT_ENABLED", value.into());
+        let (_, stripe) =
+            StripeProvider::configured_settlement(pool.clone(), |key| vars.get(key).cloned())
+                .ok_or("Stripe settlement settings")?;
+        assert_eq!(stripe.dispute_reinstatement_enabled, enabled);
+    }
     assert_eq!(settings.environment, "stripe:production");
     assert!(!format!("{stripe:?}").contains(SECRET));
     assert!(!format!("{stripe:?}").contains(KEY));
@@ -1427,6 +1436,13 @@ impl Harness {
         harness.coins = harness.service(&provider)?;
         harness.app = stripe_router(harness.coins.clone(), provider.clone());
         Ok((harness, provider))
+    }
+
+    fn enable_dispute_reinstatement(&mut self, provider: &mut StripeProvider) -> TestResult {
+        provider.dispute_reinstatement_enabled = true;
+        self.coins = self.service(provider)?;
+        self.app = stripe_router(self.coins.clone(), provider.clone());
+        Ok(())
     }
 
     fn service(&self, provider: &StripeProvider) -> TestResult<Arc<CoinPurchases>> {
@@ -3673,6 +3689,17 @@ async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit(
         provider.environment.clone(),
         Some(provider),
     );
+    let now = webhook::now()?;
+    let open = qualified_dispute(&order, "staff_open_dispute", "needs_response", now - 2);
+    h.deliver(&open, StatusCode::OK).await?;
+    let mut tx = h.pool.begin().await?;
+    assert!(matches!(
+        dispatch.preview_in(&mut tx, intent, None).await,
+        Err(crate::refund_policy::Refusal::UnavailablePurchase)
+    ));
+    tx.rollback().await?;
+    let win = qualified_dispute(&order, "staff_won_dispute", "won", now - 1);
+    h.deliver(&win, StatusCode::OK).await?;
     let mut tx = h.pool.begin().await?;
     let request = Uuid::now_v7();
     let actor = Uuid::now_v7();
@@ -3726,6 +3753,115 @@ async fn postgres_staff_dispatch_refunds_verified_stripe_capture_without_credit(
         1
     );
     h.close().await
+}
+
+#[tokio::test]
+async fn postgres_exhausted_pre_credit_refund_recovers_first_attempt_or_existing_refund()
+-> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    for already_refunded in [false, true] {
+        let remote = Arc::new(QualifiedRemote {
+            external_refunded: AtomicBool::new(already_refunded),
+            ..Default::default()
+        });
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let order = h.new_order().await?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+            .bind(h.payer)
+            .execute(&h.pool)
+            .await?;
+        h.deliver(
+            &charge_capture(
+                &order,
+                "exhausted_pre_credit",
+                webhook::now()?,
+                authenticated_card(),
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        let intent: Uuid =
+            sqlx::query_scalar("SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1")
+                .bind(order.order_id)
+                .fetch_one(&h.pool)
+                .await?;
+        let dispatch = crate::refund_policy::Dispatch::for_checkout(
+            h.pool.clone(),
+            provider.environment.clone(),
+            Some(provider),
+        );
+        let mut tx = h.pool.begin().await?;
+        let booking = dispatch
+            .queue_in(&mut tx, intent, Uuid::now_v7(), None, Uuid::now_v7(), None)
+            .await?;
+        assert_eq!(booking.coins, 0);
+        let job: Uuid = sqlx::query_scalar(
+            "UPDATE outbox SET state='dead',attempts=max_attempts WHERE idempotency_key=$1 RETURNING id",
+        )
+        .bind(order.order_id.to_string())
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if already_refunded {
+            // An independent cumulative Stripe refund closes the uncredited
+            // order while the original booking is still waiting for recovery.
+            let now = webhook::now()?;
+            let partial = partial_reversal(&order, "pre_credit_external_partial", false, now, true);
+            h.deliver(&partial, StatusCode::OK).await?;
+            let mut full = partial_reversal(&order, "pre_credit_external_full", false, now, true);
+            full["data"]["object"]["amount_refunded"] = json!(499);
+            h.deliver(&full, StatusCode::OK).await?;
+        }
+        let before = h.coins.order(h.payer, order.request_id).await?;
+        if already_refunded {
+            assert_eq!(before.state, OrderState::Refunded);
+        }
+        if !already_refunded {
+            // Without permission to start a first POST, readback alone leaves it dead.
+            assert!(dispatch.clone().recovery(false).clean().await.is_err());
+            sqlx::query("UPDATE outbox SET run_after=now() WHERE id=$1")
+                .bind(job)
+                .execute(&h.pool)
+                .await?;
+        }
+        dispatch.recovery(true).clean().await?;
+        sqlx::query("UPDATE accounts SET status='active' WHERE id=$1")
+            .bind(h.payer)
+            .execute(&h.pool)
+            .await?;
+        h.assert_state(&order, OrderState::Refunded, 0).await?;
+        let saved: (String, bool, String) = sqlx::query_as(
+            "SELECT j.state,j.attempts=j.max_attempts,p.outcome
+             FROM outbox j JOIN stripe_pre_credit_refunds p ON p.order_id::text=j.idempotency_key
+             WHERE j.id=$1",
+        )
+        .bind(job)
+        .fetch_one(&h.pool)
+        .await?;
+        let disposition = if already_refunded {
+            "superseded"
+        } else {
+            "paid"
+        };
+        assert_eq!(saved, ("done".into(), true, disposition.into()));
+        if already_refunded {
+            assert_eq!(h.coins.order(h.payer, order.request_id).await?, before);
+        }
+        assert_eq!(
+            remote
+                .state
+                .lock()
+                .map_err(|_| "remote fixture lock")?
+                .refunds
+                .len(),
+            usize::from(!already_refunded),
+        );
+        h.close().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -4598,11 +4734,12 @@ async fn postgres_round_three_fx_adjusted_dispute_recovers_only_captured_princip
 #[tokio::test]
 async fn postgres_round_three_mixed_pre_credit_reversal_is_terminal_without_an_invoice()
 -> TestResult {
-    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let (mut h, mut provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    h.enable_dispute_reinstatement(&mut provider)?;
     let order = h.new_order().await?;
     h.start(&order).await?;
     bind_qualified_order(&h, &order, true).await?;
-    let timestamp = webhook::now()?;
+    let timestamp = webhook::now()? - 10;
     let refund = partial_reversal(&order, "held_partial_refund", false, timestamp, true);
     h.deliver(&refund, StatusCode::ACCEPTED).await?;
     let capture = charge_capture(&order, "held_capture", timestamp, authenticated_card());
@@ -4646,6 +4783,28 @@ async fn postgres_round_three_mixed_pre_credit_reversal_is_terminal_without_an_i
         h.coins.reconcile(h.payer, order.request_id).await,
         Err(CoinError::Conflict)
     ));
+    // A win removes only the dispute. Payer retry must remain available for
+    // the cleared capture, with the independent partial refund still withheld.
+    let now = webhook::now()?;
+    let mut win = qualified_dispute(&order, "held_win", "won", now - 1);
+    win["data"]["object"]["amount"] = json!(374);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    let reopened = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(reopened.state, OrderState::Processing);
+    assert!(reopened.review_required);
+    // The earlier unproved loss gets its scheduled retry after the win and
+    // becomes terminal without changing the reopened order.
+    sqlx::query(
+        "UPDATE stripe_verified_events SET retry_at=now() WHERE event_id='evt_held_partial_loss'",
+    )
+    .execute(&h.pool)
+    .await?;
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.journal_status("evt_held_partial_loss").await?, "ignored");
+    let credited = h.coins.reconcile(h.payer, order.request_id).await?;
+    assert_eq!(credited.state, OrderState::Paid);
+    h.assert_state(&order, OrderState::Paid, 75).await?;
     h.close().await
 }
 
@@ -4662,9 +4821,71 @@ fn qualified_dispute(order: &CoinOrder, id: &str, status: &str, timestamp: i64) 
 }
 
 #[tokio::test]
+async fn postgres_dispute_win_defaults_off_and_acknowledges_without_reinstatement() -> TestResult {
+    let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    let now = webhook::now()?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "disabled_win_capture",
+            now - 10,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    let mut tx = h.pool.begin().await?;
+    TestCoinHost(h.pool.clone())
+        .ledger()
+        .adjust_in(
+            &mut tx,
+            Uuid::now_v7(),
+            h.payer,
+            -70,
+            h.payer,
+            "fixture coin use",
+        )
+        .await?;
+    tx.commit().await?;
+    let loss = qualified_dispute(&order, "disabled_win_loss", "lost", now - 4);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    let before = h.coins.order(h.payer, order.request_id).await?;
+    assert!(before.review_required);
+    let win = qualified_dispute(&order, "disabled_win", "won", now - 1);
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["outcome"], "ignored");
+    h.run_recovery(&provider).await?;
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    h.assert_state(&order, OrderState::Chargeback, 0).await?;
+    let after = h.coins.order(h.payer, order.request_id).await?;
+    assert_eq!(after, before);
+    let mut conn = h.pool.acquire().await?;
+    assert_eq!(
+        oteryn_wallet::outstanding_debt(&mut conn, h.payer).await?,
+        70
+    );
+    let evidence: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM stripe_dispute_revisions WHERE order_id=$1 AND status='won'),
+                (SELECT count(*) FROM stripe_dispute_reinstatements WHERE order_id=$1)",
+    )
+    .bind(order.order_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    assert_eq!(evidence, (1, 0));
+    drop(conn);
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_late_win_restores_wallet_debit_and_waives_only_its_debt() -> TestResult {
     for (spent, refunded) in [(0_i64, 0), (70, 0), (0, 25)] {
-        let (h, provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+        let (mut h, mut provider) =
+            Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+        h.enable_dispute_reinstatement(&mut provider)?;
         let order = h.new_order().await?;
         h.start(&order).await?;
         bind_qualified_order(&h, &order, true).await?;

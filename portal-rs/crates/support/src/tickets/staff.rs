@@ -29,6 +29,14 @@ impl StaffSupport {
         pool: PgPool,
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        Self::configured_for_exchange(pool, lookup, false)
+    }
+
+    fn configured_for_exchange(
+        pool: PgPool,
+        lookup: &dyn Fn(&str) -> Option<String>,
+        game_exchange_available: bool,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let tickets_enabled = lookup("OTERYN_SUPPORT_TICKETS").as_deref() == Some("true");
         let pending_limit =
             lookup("OTERYN_REPORTS_PENDING_LIMIT").map_or(5, |v| v.parse().unwrap_or(0));
@@ -43,7 +51,12 @@ impl StaffSupport {
             .and_then(|value| value.parse::<i64>().ok())
             .filter(|revision| *revision > 0);
         let mut game_profiles = Vec::new();
-        if sanctions_enabled && enforcement.reader_enabled && game_policy_revision.is_some() {
+        if sanctions_enabled
+            && game_exchange_available
+            && enforcement.reader_enabled
+            && enforcement.results_enabled
+            && game_policy_revision.is_some()
+        {
             use crate::sanctions::enforcement::Profile;
             for (profile, form_profile) in [
                 (Profile::Mute, GameSanctionProfile::Mute),
@@ -125,17 +138,23 @@ impl StaffSupport {
 /// The same composition used by the portal binary; admin supplies guards, support supplies services.
 pub fn configured_staff_router(
     pool: PgPool,
+    game_exchange_available: bool,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
-    configured_staff_router_from(pool, &|key| std::env::var(key).ok())
+    configured_staff_router_from(
+        pool,
+        &|key| std::env::var(key).ok(),
+        game_exchange_available,
+    )
 }
 /// [`configured_staff_router`] reading its configuration through `lookup`.
 pub fn configured_staff_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
+    game_exchange_available: bool,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
     oteryn_admin::support::web::configured_router_from(
         pool.clone(),
-        StaffSupport::configured_from(pool, lookup)?,
+        StaffSupport::configured_for_exchange(pool, lookup, game_exchange_available)?,
         lookup,
     )
 }

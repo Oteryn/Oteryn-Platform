@@ -457,10 +457,9 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(account_lifecycle_http::configured_operator_router(
                 db.clone(),
             )?);
-            let store_settings = internal_configuration.browser_store_settings(
-                config.environment,
-                internal_tls::Config::from_env()?.is_some(),
-            );
+            let internal_listener_configured = internal_tls::Config::from_env()?.is_some();
+            let store_settings = internal_configuration
+                .browser_store_settings(config.environment, internal_listener_configured);
             let app = app.merge(shop_web::router(db.clone(), store_settings));
             let account_oauth = oteryn_gameauth::oauth::Config::from_env();
             let account_reads = oteryn_admin::web::AccountReadStatus {
@@ -473,8 +472,11 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .merge(oteryn_playerdata::dashboard::configured_router(db.clone()))
                 .layer(axum::Extension(account_reads));
+            let game_routes =
+                game_routes::build(db.clone(), config.environment, internal_configuration).await;
             let app = app.merge(oteryn_support::tickets::configured_staff_router(
                 db.clone(),
+                internal_listener_configured && game_routes.enforcement_exchange_available,
             )?);
             let app = app.merge(oteryn_atlas::spawns::configured_router(
                 db.clone(),
@@ -655,9 +657,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             };
             // Game-facing internal routes, each behind its own default-off flag
             // and client identity; composition and variables in game_routes.rs.
-            let app =
-                game_routes::mount(app, db.clone(), config.environment, internal_configuration)
-                    .await;
+            let app = game_routes.mount(app);
             #[cfg(test)]
             record_route_registrations("internal", &app)?;
             let public_app = public_app.merge(readiness::worker_route(db.clone()));

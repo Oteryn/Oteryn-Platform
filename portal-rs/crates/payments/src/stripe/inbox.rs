@@ -444,7 +444,7 @@ impl Service {
                                  AND (e.effect->'action'->'Refund'->>'charge_amount')::bigint=c.minor_units)
                              OR (e.outcome <> 'ignored' AND e.effect->'action'->'Dispute'->>'capture'=c.capture_id
                                  AND e.effect->'action'->'Dispute'->>'status'='lost')
-                             OR (e.effect->'action'->'Dispute'->>'capture'=c.capture_id
+                             OR ($3 AND e.effect->'action'->'Dispute'->>'capture'=c.capture_id
                                  AND e.effect->'action'->'Dispute'->>'status'='won'
                                  AND EXISTS (
                                      SELECT FROM coin_capture_reversals r
@@ -472,6 +472,7 @@ impl Service {
              RETURNING e.event_id",
         )
         .bind(&self.provider.environment).bind(merchant)
+        .bind(self.provider.dispute_reinstatement_enabled)
         .fetch_optional(&self.provider.pool).await?;
         if let Some(event) = event {
             let binding = self.recover_binding(merchant, &event);
@@ -733,7 +734,7 @@ impl Service {
                 EventState::Succeeded
             }
             Action::Dispute(dispute) => {
-                if dispute.status == "won" {
+                if dispute.status == "won" && self.provider.dispute_reinstatement_enabled {
                     let valid: Option<bool> = sqlx::query_scalar(
                         "SELECT capture_id=$4 AND currency=$5 AND NOT EXISTS (
                              SELECT FROM coin_capture_reversals loss
@@ -1002,6 +1003,9 @@ impl Service {
             }
         }
         if dispute.status == "won" {
+            if !self.provider.dispute_reinstatement_enabled {
+                return Ok(Some(false));
+            }
             let eligible: bool = sqlx::query_scalar(
                 "SELECT EXISTS (
                      SELECT FROM coin_capture_reversals WHERE order_id=$1 AND dispute_id=$2 AND phase='lost'
