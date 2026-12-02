@@ -448,6 +448,9 @@ fn admission_with_readiness(app: axum::Router, ready: bool) -> axum::Router {
                         | "/verify-email/resend"
                         | "/pl/verify-email/resend"
                         | "/en/verify-email/resend"
+                        | "/verify-email/correct"
+                        | "/pl/verify-email/correct"
+                        | "/en/verify-email/correct"
                 )
             {
                 return (

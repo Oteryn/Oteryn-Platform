@@ -41,17 +41,19 @@ pub fn configured_router(pool: PgPool) -> Router {
     router(pool, enabled, sessions)
 }
 fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
-    if !enabled {
-        return Router::new();
-    }
     let limiter = RateLimiter::new(pool.clone());
-    let routes = Router::new()
-        .route("/login", get(show).post(submit))
-        .route("/pl/login", get(show).post(submit))
-        .route("/en/login", get(show).post(submit))
+    // Existing sessions must be able to sign out across sign-in flag changes.
+    let mut routes = Router::new()
         .route("/logout", post(logout))
         .route("/pl/logout", post(logout))
-        .route("/en/logout", post(logout))
+        .route("/en/logout", post(logout));
+    if enabled {
+        routes = routes
+            .route("/login", get(show).post(submit))
+            .route("/pl/login", get(show).post(submit))
+            .route("/en/login", get(show).post(submit));
+    }
+    let routes = routes
         .route_layer(axum::middleware::from_fn_with_state(
             pool.clone(),
             turnstile_submission,

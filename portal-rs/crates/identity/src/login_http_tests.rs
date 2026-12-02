@@ -918,3 +918,60 @@ async fn login_displays_recovery_confirmation_once() -> TestResult {
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn existing_browser_session_can_sign_out_with_password_login_disabled() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES ('logout@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let app = router(db.pool.clone(), false, SessionLayer::new(db.pool.clone()));
+    let raw = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    let cookie = format!("{}={raw}", session::COOKIE_NAME);
+    sqlx::query(
+        "INSERT INTO web_sessions
+            (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES (sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(raw.as_bytes())
+    .bind(id)
+    .bind(&csrf)
+    .execute(&db.pool)
+    .await?;
+    let remaining = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(request("POST", "/en/logout", &cookie, "_csrf=wrong")?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(remaining().await?, 1);
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/en/logout",
+            &cookie,
+            &format!("_csrf={csrf}"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .contains("Max-Age=0")
+    );
+    assert_eq!(remaining().await?, 0);
+    db.close().await
+}

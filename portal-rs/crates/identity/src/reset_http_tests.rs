@@ -12,6 +12,7 @@ async fn browser_forms_csrf_and_limits() -> Result<(), Box<dyn std::error::Error
         DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?,
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
+        true,
     )
     .layer(Extension(ConnectInfo(
         "127.0.0.1:1234".parse::<SocketAddr>()?,
@@ -127,6 +128,7 @@ async fn browser_reset_success_and_bad_input() -> TestResult {
         key.clone(),
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
+        true,
     )
     .layer(Extension(ConnectInfo(
         "127.0.0.2:2345".parse::<SocketAddr>()?,
@@ -262,6 +264,7 @@ async fn missing_source_and_cross_origin_deny() -> TestResult {
         DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?,
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
+        true,
     );
     let response = app
         .clone()
@@ -322,6 +325,7 @@ async fn reset_and_source_limits_and_authenticated_refusal() -> TestResult {
         DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?,
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
+        true,
     );
     for (source, path, limit) in [
         ("127.0.0.3:1234", "/en/reset-password", 5),
@@ -433,6 +437,7 @@ async fn r9_bare_forgot_password_redirects() -> Result<(), Box<dyn std::error::E
         DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?,
         SessionLayer::new(db.pool.clone()),
         Enabled(false),
+        true,
     )
     .fallback(oteryn_web::redirects::redirect);
     let response = app
@@ -497,6 +502,7 @@ async fn browser_backup_key_reissue() -> TestResult {
             key,
             SessionLayer::new(db.pool.clone()),
             Enabled(case != "disabled"),
+            true,
         )
         .layer(Extension(ConnectInfo(
             "127.0.0.2:2345".parse::<SocketAddr>()?,
@@ -707,6 +713,7 @@ impl ForgotBrowser {
             key,
             SessionLayer::new(pool.clone()),
             Enabled(false),
+            true,
         )
         .layer(Extension(ConnectInfo(
             "127.0.0.2:2345".parse::<SocketAddr>()?,
