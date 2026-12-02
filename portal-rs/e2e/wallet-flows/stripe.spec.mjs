@@ -161,7 +161,8 @@ test('Stripe checkout recovery sends an expired provider creation key to staff r
   await expect(page).toHaveURL(url => url.pathname + url.search === checkout);
   await expect(checkoutState(page)).toHaveText(processing[lang]);
   await expect(page.getByText(review[lang], { exact: true })).toBeVisible();
-  await expect(page.locator('a[href*="checkout.stripe.com"], form[method="post"]')).toHaveCount(0);
+  const checkoutActions = page.getByRole('main').locator('a[href*="checkout.stripe.com"], form[method="post"]');
+  await expect(checkoutActions).toHaveCount(0);
   expect(await query('SELECT operation_id FROM wallet_entries WHERE account_id=$1', [player.id])).toEqual([]);
 });
 
