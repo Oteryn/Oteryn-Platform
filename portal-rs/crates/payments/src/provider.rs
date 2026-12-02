@@ -60,6 +60,17 @@ impl TestProvider {
         })
     }
 
+    /// The signed browser top-up receiver exists only with this testing configuration.
+    pub fn configured_browser(lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        if lookup("OTERYN_ENV").as_deref() != Some("testing")
+            || lookup("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() != Some("true")
+        {
+            return None;
+        }
+        let key = lookup("OTERYN_SHOP_TEST_PAYMENT_KEY")?;
+        Self::new(key.as_bytes()).ok()
+    }
+
     fn mac(&self) -> Result<Hmac<Sha256>, Error> {
         Hmac::<Sha256>::new_from_slice(&self.secret).map_err(|_| Error::InvalidInput)
     }

@@ -354,7 +354,7 @@ async fn entries(
     page: u32,
     locale: Locale,
 ) -> Result<Vec<Entry>, sqlx::Error> {
-    let show_refunds = std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true");
+    let show_refunds = crate::refund_policy::booking_enabled(|key| std::env::var(key).ok());
     let rows = sqlx::query("SELECT p.id,p.amount,p.currency,
         CASE WHEN o.cancelled_at IS NOT NULL THEN 'cancelled'
              WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'coin-refund-queued'

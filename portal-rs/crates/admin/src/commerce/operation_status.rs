@@ -201,6 +201,9 @@ pub(super) async fn page<A: rbac::AccountStateReader, E: Effects>(
     filter: Result<Query<Filter>, QueryRejection>,
 ) -> Response {
     let locale = Locale::from_headers(&headers);
+    if let Err(error) = super::Command::Reconcile.validate(service.flags) {
+        return failure(locale, error);
+    }
     if let Err(error) = service.authorize(context, &super::Command::Reconcile).await {
         return failure(locale, error);
     }

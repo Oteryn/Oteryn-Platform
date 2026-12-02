@@ -69,6 +69,11 @@ pub async fn check_in(
     Ok(())
 }
 
+pub(crate) fn booking_enabled(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    lookup("OTERYN_PAYMENTS_ENABLED").as_deref() == Some("true")
+        && lookup("OTERYN_REFUNDS_ENABLED").as_deref() == Some("true")
+}
+
 pub const JOB_KIND: &str = "payments.coin_refund";
 pub const RECOVERY_JOB: &str = "payments.coin_refund_recovery";
 pub(crate) const QUEUED_CODE: &str = "COIN_ORDER_REFUND_QUEUED";
@@ -117,6 +122,17 @@ impl Dispatch {
     }
 
     pub fn configured(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        if !booking_enabled(&lookup) {
+            return None;
+        }
+        Self::configured_delivery(pool, lookup)
+    }
+
+    /// Dispatch already booked jobs independently of the new-booking fence.
+    pub fn configured_delivery(
+        pool: PgPool,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
         if lookup("OTERYN_REFUNDS_ENABLED").as_deref() != Some("true") {
             return None;
         }
