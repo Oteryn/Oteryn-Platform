@@ -6,7 +6,7 @@ use aes_gcm::{
     aead::{Aead, Payload},
 };
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, Transaction, types::time::OffsetDateTime};
 use subtle::ConstantTimeEq;
 use totp_rs::{Algorithm, TOTP};
 use uuid::Uuid;
@@ -458,11 +458,10 @@ impl Mfa {
         state: &State,
         hash: &str,
         purpose: &str,
-        parent: Option<&str>,
         seconds: i32,
     ) -> Result<String, sqlx::Error> {
         let token = random_token()?;
-        sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at,created_at) VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(secs=>$7),clock_timestamp())").bind(digest(&token)).bind(id).bind(state.generation).bind(digest(hash)).bind(purpose).bind(parent.map(digest)).bind(f64::from(seconds)).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at,created_at) VALUES($1,$2,$3,$4,$5,now()+make_interval(secs=>$6),clock_timestamp())").bind(digest(&token)).bind(id).bind(state.generation).bind(digest(hash)).bind(purpose).bind(f64::from(seconds)).execute(&mut **tx).await?;
         Ok(token)
     }
     /// Password validation never creates an authenticated session. Unknown accounts do equal-cost hashing.
@@ -501,7 +500,7 @@ impl Mfa {
             Self::refuse(tx, None).await?;
             return Ok(None);
         };
-        let token = Self::token(&mut tx, account.id, &state, &hash, "challenge", None, 300).await?;
+        let token = Self::token(&mut tx, account.id, &state, &hash, "challenge", 300).await?;
         Self::audit(&mut tx, Some(account.id), "mfa.challenge_started").await?;
         tx.commit().await?;
         Ok(Some(Challenge {
@@ -543,29 +542,59 @@ impl Mfa {
     pub async fn email_code(
         &self,
         challenge: &str,
-    ) -> Result<Option<(String, String)>, sqlx::Error> {
+    ) -> Result<Option<(String, String, OffsetDateTime)>, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         let Some((id, state, hash)) = Self::valid(&mut tx, challenge, "challenge").await? else {
             Self::refuse(tx, None).await?;
             return Ok(None);
         };
-        let token = Self::token(&mut tx, id, &state, &hash, "email", Some(challenge), 300).await?;
+        let token = random_token()?;
+        let deadline: Option<OffsetDateTime> = sqlx::query_scalar(
+            "INSERT INTO account_mfa_tokens
+                (token_hash,account_id,generation,credential_hash,purpose,parent_hash,expires_at,created_at)
+             SELECT $1,$2,$3,$4,'email',token_hash,expires_at,clock_timestamp()
+             FROM account_mfa_tokens
+             WHERE token_hash=$5 AND purpose='challenge' AND expires_at>clock_timestamp()
+             RETURNING expires_at",
+        )
+        .bind(digest(&token))
+        .bind(id)
+        .bind(state.generation)
+        .bind(digest(&hash))
+        .bind(digest(challenge))
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(deadline) = deadline else {
+            Self::refuse(tx, Some(id)).await?;
+            return Ok(None);
+        };
         let email: String = sqlx::query_scalar("SELECT email FROM accounts WHERE id=$1")
             .bind(id)
             .fetch_one(&mut *tx)
             .await?;
         Self::audit(&mut tx, Some(id), "mfa.email_issued").await?;
         tx.commit().await?;
-        Ok(Some((email, token)))
+        Ok(Some((email, token, deadline)))
     }
-    /// Retire older codes for this challenge once the mail transport accepts
-    /// the replacement. Delayed acknowledgements leave newer codes alone.
+    /// Retire older deliveries only if they were acknowledged before this
+    /// replacement was issued. Concurrent sends can arrive in either order.
     pub async fn email_delivered(&self, challenge: &str, code: &str) -> Result<(), sqlx::Error> {
         sqlx::query(
-            "DELETE FROM account_mfa_tokens old USING account_mfa_tokens sent
-             WHERE sent.token_hash=$1 AND sent.parent_hash=$2 AND sent.purpose='email'
-               AND old.account_id=sent.account_id AND old.parent_hash=sent.parent_hash
-               AND old.purpose='email' AND old.created_at<sent.created_at",
+            "WITH owner AS (
+                SELECT a.id FROM accounts a JOIN account_mfa_tokens t ON t.account_id=a.id
+                WHERE t.token_hash=$1 AND t.parent_hash=$2 AND t.purpose='email'
+                FOR UPDATE OF a
+             ), sent AS (
+                UPDATE account_mfa_tokens t SET delivered_at=clock_timestamp()
+                FROM owner
+                WHERE t.account_id=owner.id AND t.token_hash=$1 AND t.parent_hash=$2
+                  AND t.purpose='email' AND t.delivered_at IS NULL
+                RETURNING t.account_id,t.parent_hash,t.created_at
+             )
+             DELETE FROM account_mfa_tokens old USING sent
+             WHERE old.account_id=sent.account_id AND old.parent_hash=sent.parent_hash
+               AND old.purpose='email' AND old.created_at<sent.created_at
+               AND old.delivered_at<sent.created_at",
         )
         .bind(digest(code))
         .bind(digest(challenge))
@@ -618,13 +647,22 @@ impl Mfa {
             Self::refuse(tx, Some(id)).await?;
             return Ok(None);
         }
-        sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1 OR (purpose='email' AND parent_hash=$1)")
+        let consumed = sqlx::query(
+            "DELETE FROM account_mfa_tokens WHERE token_hash=$1 AND expires_at>clock_timestamp()",
+        )
+        .bind(digest(challenge))
+        .execute(&mut *tx)
+        .await?;
+        if consumed.rows_affected() != 1 {
+            return Ok(None);
+        }
+        sqlx::query("DELETE FROM account_mfa_tokens WHERE purpose='email' AND parent_hash=$1")
             .bind(digest(challenge))
             .execute(&mut *tx)
             .await?;
-        let grant = Self::token(&mut tx, id, &state, &hash, "grant", None, 86400).await?;
+        let grant = Self::token(&mut tx, id, &state, &hash, "grant", 86400).await?;
         let trusted = if remember {
-            Some(Self::token(&mut tx, id, &state, &hash, "trusted", None, 30 * 86400).await?)
+            Some(Self::token(&mut tx, id, &state, &hash, "trusted", 30 * 86400).await?)
         } else {
             None
         };
@@ -684,7 +722,7 @@ impl Mfa {
             .execute(&mut *tx)
             .await?;
         let trusted = Some(rotated);
-        let grant = Self::token(&mut tx, id, &state, &hash, "grant", None, 86400).await?;
+        let grant = Self::token(&mut tx, id, &state, &hash, "grant", 86400).await?;
         Self::audit(&mut tx, Some(id), "mfa.login.trusted").await?;
         tx.commit().await?;
         Ok(Some(Authenticated {

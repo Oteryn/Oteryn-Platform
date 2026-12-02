@@ -29,33 +29,43 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
     }
     let key = DeliveryKey::parse(&std::env::var("OTERYN_RESET_DELIVERY_KEY")?)
         .ok_or("invalid reset delivery key")?;
-    let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
-    let uri: axum::http::Uri = origin.parse()?;
-    if uri.scheme_str() != Some("https")
-        || uri.authority().is_none()
-        || uri.path() != "/"
-        || uri.query().is_some()
-    {
-        return Err("reset origin must be an HTTPS origin".into());
-    }
-    let smtp = oteryn_notify::smtp::transport(
-        &std::env::var("OTERYN_SMTP_HOST")?,
-        std::env::var("OTERYN_SMTP_USERNAME")?,
-        std::env::var("OTERYN_SMTP_PASSWORD")?,
-    )
-    .map_err(|_| "SMTP configuration invalid")?;
-    let from = std::env::var("OTERYN_MAIL_FROM")?.parse()?;
     registry.register(
         "email.password-reset",
-        Arc::new(Mailer {
+        Arc::new(Mailer::configured(pool, key)?),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn ready(pool: PgPool, key: DeliveryKey) -> bool {
+    Mailer::configured(pool, key).is_ok()
+}
+
+impl Mailer {
+    fn configured(pool: PgPool, key: DeliveryKey) -> Result<Self, Box<dyn std::error::Error>> {
+        let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
+        let uri: axum::http::Uri = origin.parse()?;
+        if uri.scheme_str() != Some("https")
+            || uri.authority().is_none()
+            || uri.path() != "/"
+            || uri.query().is_some()
+        {
+            return Err("reset origin must be an HTTPS origin".into());
+        }
+        let smtp = oteryn_notify::smtp::transport(
+            &std::env::var("OTERYN_SMTP_HOST")?,
+            std::env::var("OTERYN_SMTP_USERNAME")?,
+            std::env::var("OTERYN_SMTP_PASSWORD")?,
+        )
+        .map_err(|_| "SMTP configuration invalid")?;
+        let from = std::env::var("OTERYN_MAIL_FROM")?.parse()?;
+        Ok(Self {
             pool,
             key,
             smtp,
             from,
             origin: origin.trim_end_matches('/').into(),
-        }),
-    )?;
-    Ok(())
+        })
+    }
 }
 #[derive(serde::Deserialize)]
 struct Payload {

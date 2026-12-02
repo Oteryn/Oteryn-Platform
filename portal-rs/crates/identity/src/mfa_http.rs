@@ -863,13 +863,29 @@ async fn email(
     // SMTP must be configured before creating a fallback code; no browser response contains it.
     let host = std::env::var("OTERYN_SMTP_HOST").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let from = std::env::var("OTERYN_MAIL_FROM").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let Some((to, code)) = context.mfa.email_code(&token).await.map_err(unavailable)? else {
+    let Some((to, code, deadline)) = context.mfa.email_code(&token).await.map_err(unavailable)?
+    else {
         return Ok(redirect(language, "/login"));
     };
     let text = Page::new(language, "", false);
     let subject = text.text("mfa-email-subject");
-    let body = format!("{}\n\n{code}", text.text("mfa-email-body"));
-    send_email(&host, &from, &to, subject, body).await?;
+    let deadline = deadline.to_offset(sqlx::types::time::UtcOffset::UTC);
+    let remaining =
+        std::time::Duration::try_from(deadline - sqlx::types::time::OffsetDateTime::now_utc())
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let body = format!(
+        "{}\n{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC\n\n{code}",
+        text.text("mfa-email-body"),
+        deadline.year(),
+        u8::from(deadline.month()),
+        deadline.day(),
+        deadline.hour(),
+        deadline.minute(),
+        deadline.second(),
+    );
+    tokio::time::timeout(remaining, send_email(&host, &from, &to, subject, body))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
     context
         .mfa
         .email_delivered(&token, &code)

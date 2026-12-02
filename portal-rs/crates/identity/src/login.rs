@@ -59,6 +59,22 @@ pub async fn authenticate_authorized(
     pool: &PgPool,
     input: Credentials,
 ) -> Result<Option<Authorization>, sqlx::Error> {
+    verify_authorized(pool, input, true).await
+}
+
+/// Confirm an existing session owner's password without changing account credentials.
+pub(crate) async fn confirm_authorized(
+    pool: &PgPool,
+    input: Credentials,
+) -> Result<Option<Authorization>, sqlx::Error> {
+    verify_authorized(pool, input, false).await
+}
+
+async fn verify_authorized(
+    pool: &PgPool,
+    input: Credentials,
+    upgrade_hash: bool,
+) -> Result<Option<Authorization>, sqlx::Error> {
     if !input.valid() {
         return Ok(None);
     }
@@ -74,7 +90,7 @@ pub async fn authenticate_authorized(
     // perform the same policy-cost verification; CPU work never blocks the async executor.
     let (verified, replacement) = tokio::task::spawn_blocking(move || {
         let verified = password::verify(&input.password, &hash);
-        let replacement = if verified && password::needs_rehash(&hash) {
+        let replacement = if upgrade_hash && verified && password::needs_rehash(&hash) {
             Some(password::hash(&input.password))
         } else {
             None
@@ -89,8 +105,13 @@ pub async fn authenticate_authorized(
     let replacement = replacement.transpose().map_err(sqlx::Error::Protocol)?;
     // Compare-and-swap prevents a concurrent password change from being overwritten.
     // Recheck authorization after hashing, including the explicit MFA import guard.
-    let row: Option<(AccountId, i64)> = sqlx::query_as("UPDATE accounts SET password_hash=COALESCE($3,password_hash), updated_at=CASE WHEN $3::text IS NULL THEN updated_at ELSE now() END WHERE id=$1 AND password_hash=$2 AND native_security_generation=$4 AND status='active' AND email_verified_at IS NOT NULL AND login_mfa_required=false RETURNING id,native_security_generation")
-        .bind(account.id).bind(original).bind(replacement).bind(account.native_security_generation).fetch_optional(pool).await?;
+    let row: Option<(AccountId, i64)> = if upgrade_hash {
+        sqlx::query_as("UPDATE accounts SET password_hash=COALESCE($3,password_hash), updated_at=CASE WHEN $3::text IS NULL THEN updated_at ELSE now() END WHERE id=$1 AND password_hash=$2 AND native_security_generation=$4 AND status='active' AND email_verified_at IS NOT NULL AND login_mfa_required=false RETURNING id,native_security_generation")
+        .bind(account.id).bind(original).bind(replacement).bind(account.native_security_generation).fetch_optional(pool).await?
+    } else {
+        sqlx::query_as("SELECT id,native_security_generation FROM accounts WHERE id=$1 AND password_hash=$2 AND native_security_generation=$3 AND status='active' AND email_verified_at IS NOT NULL AND login_mfa_required=false")
+            .bind(account.id).bind(original).bind(account.native_security_generation).fetch_optional(pool).await?
+    };
     Ok(row.map(|(account, generation)| Authorization {
         account,
         generation,
