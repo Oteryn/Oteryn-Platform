@@ -800,6 +800,7 @@ async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellat
             for (method, path, body) in [
                 ("GET", closure_path, ""),
                 ("GET", sudo_path, ""),
+                ("POST", sudo_path, ""),
                 ("POST", sudo_path, "current_password=test+password"),
             ] {
                 let response = app
@@ -852,6 +853,13 @@ async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellat
                 csrf.as_str(),
                 "current_password=test+password",
                 StatusCode::NOT_FOUND,
+            ),
+            (
+                "POST",
+                sudo_path,
+                csrf.as_str(),
+                "",
+                StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (
                 "POST",

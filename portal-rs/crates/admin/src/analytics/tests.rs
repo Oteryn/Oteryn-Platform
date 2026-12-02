@@ -154,10 +154,10 @@ async fn wrong_purpose_transport_and_bounds() {
     }
 }
 async fn database() -> Option<(PgPool, PgPool, String)> {
-    database_at(i64::MAX).await
+    database_at(None).await
 }
 
-async fn database_at(version: i64) -> Option<(PgPool, PgPool, String)> {
+async fn database_at(version: Option<i64>) -> Option<(PgPool, PgPool, String)> {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL").ok()?;
     let root = PgPool::connect(&url).await.unwrap();
     let name = format!("analytics_test_{}", Uuid::now_v7().simple());
@@ -171,17 +171,10 @@ async fn database_at(version: i64) -> Option<(PgPool, PgPool, String)> {
         .connect_with(options.database(&name))
         .await
         .unwrap();
-    for migration in oteryn_db::MIGRATOR
-        .iter()
-        .take_while(|migration| migration.version <= version)
-    {
-        if migration.migration_type.is_down_migration() {
-            continue;
-        }
-        sqlx::raw_sql(AssertSqlSafe(migration.sql.as_ref()))
-            .execute(&pool)
-            .await
-            .unwrap();
+    if let Some(version) = version {
+        oteryn_db::MIGRATOR.run_to(version, &pool).await.unwrap();
+    } else {
+        oteryn_db::migrate(&pool).await.unwrap();
     }
     Some((pool, root, name))
 }
@@ -1021,7 +1014,7 @@ async fn postgres_refused_messages_preserve_epoch_and_active_generation() {
 #[tokio::test]
 async fn postgres_reversible_analytics_migration_preserves_role_catalog() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let Some((pool, root, name)) = database_at(20261107140001).await else {
+    let Some((pool, root, name)) = database_at(Some(20261107140001)).await else {
         eprintln!("PORTAL_TEST_DATABASE_URL unset");
         return;
     };

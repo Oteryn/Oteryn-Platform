@@ -2,8 +2,9 @@
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{OriginalUri, Query, State},
+    extract::{OriginalUri, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -105,6 +106,18 @@ struct ClosureOnly {
 }
 
 impl ClosureOnly {
+    async fn guard(
+        State((pool, closure)): State<(sqlx::PgPool, Self)>,
+        Extension(session): Extension<BrowserSession>,
+        request: Request,
+        next: Next,
+    ) -> Result<Response, StatusCode> {
+        let (return_to, _, _) = sudo_target(request.uri())?;
+        let account = session.account_id().await.ok_or(StatusCode::NOT_FOUND)?;
+        closure.authorize(&pool, return_to, account).await?;
+        Ok(next.run(request).await)
+    }
+
     async fn authorize<'a>(
         self,
         db: impl sqlx::PgExecutor<'a>,
@@ -165,9 +178,15 @@ pub(super) fn router(service: Credentials, closure_intake: bool) -> Router {
             );
     }
     if !service.enabled {
-        routes = routes.layer(Extension(ClosureOnly {
+        let closure = ClosureOnly {
             intake_enabled: closure_intake,
-        }));
+        };
+        routes = routes
+            .layer(middleware::from_fn_with_state(
+                (service.pool.clone(), closure),
+                ClosureOnly::guard,
+            ))
+            .layer(Extension(closure));
     }
     rate_limited(
         routes.route_layer(axum::middleware::from_fn_with_state(
@@ -335,18 +354,11 @@ impl SudoQuery {
 }
 
 async fn show_sudo(
-    State(service): State<Credentials>,
-    closure: Option<Extension<ClosureOnly>>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, StatusCode> {
     let (return_to, _, before) = sudo_target(&uri)?;
-    if !service.enabled {
-        let Extension(closure) = closure.ok_or(StatusCode::NOT_FOUND)?;
-        let account = session.account_id().await.ok_or(StatusCode::NOT_FOUND)?;
-        closure.authorize(&service.pool, return_to, account).await?;
-    }
     page(lang, session, false, return_to, before).await
 }
 
@@ -515,6 +527,7 @@ async fn sudo(
     };
     if !service.enabled {
         let Extension(closure) = closure.ok_or(StatusCode::NOT_FOUND)?;
+        // Recheck at the write boundary in case the pending closure changed.
         closure.authorize(&mut *tx, return_to, id).await?;
     }
     if !credentials::verify(input.current_password, password)
