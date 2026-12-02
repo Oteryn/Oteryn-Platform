@@ -143,6 +143,29 @@ impl StripeProvider {
         self.merchant.as_deref()
     }
 
+    /// Read only the verified inbox for this provider's configured merchant and mode.
+    pub async fn verified_event(
+        &self,
+        event: &str,
+    ) -> Result<Option<(String, String, Option<Uuid>)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT e.kind,e.outcome,i.id
+             FROM stripe_verified_events e
+             LEFT JOIN stripe_checkouts s ON s.payment_intent=e.effect->>'payment_intent'
+             LEFT JOIN stripe_checkout_requests r ON r.order_id=s.order_id
+                  AND r.environment=e.environment AND r.merchant=e.merchant AND r.status='bound'
+             LEFT JOIN coin_purchase_orders o ON o.id=r.order_id AND o.environment=e.environment
+             LEFT JOIN payment_intents i ON i.id=o.payment_intent_id AND i.provider='stripe'
+                  AND i.account_id=o.payer_account_id AND i.provider_reference=s.session_id
+             WHERE e.environment=$1 AND e.merchant=$2 AND e.event_id=$3",
+        )
+        .bind(&self.environment)
+        .bind(self.merchant())
+        .bind(event)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
     async fn create_session(
         &self,
         operation: Uuid,

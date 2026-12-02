@@ -314,17 +314,22 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     let locale = Locale::from_headers(&headers);
     let intent = filter.intent.as_deref().filter(|id| !id.is_empty());
     let event = filter.event.as_deref().filter(|id| !id.is_empty());
-    let qualification = match s
-        .auth
-        .check(context, rbac::Permission::ReconcilePayments)
-        .await
-    {
-        Ok(()) => match qualification::Qualification::load(&s.pool, locale, intent, event).await {
-            Ok(value) => Some(value),
+    if !s.flags.payments && (intent.is_some() || event.is_some()) {
+        return failure(locale, Error::Disabled);
+    }
+    let qualification = if s.flags.payments {
+        match s.authorize(context, &Command::Reconcile).await {
+            Ok(()) => {
+                match qualification::Qualification::load(&s.pool, locale, intent, event).await {
+                    Ok(value) => Some(value),
+                    Err(error) => return failure(locale, error),
+                }
+            }
+            Err(Error::Denied) if intent.is_none() && event.is_none() => None,
             Err(error) => return failure(locale, error),
-        },
-        Err(rbac::Error::Denied) if intent.is_none() && event.is_none() => None,
-        Err(error) => return failure(locale, error.into()),
+        }
+    } else {
+        None
     };
     let mut actions = vec![];
     for (key, command) in [
@@ -380,11 +385,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     } else {
         None
     };
-    let operation_status = match s.authorize(context, &Command::Reconcile).await {
-        Ok(()) => Some(locale.text("status-title")),
-        Err(Error::Denied) => None,
-        Err(error) => return failure(locale, error),
-    };
+    let operation_status = qualification.as_ref().map(|_| locale.text("status-title"));
     // Apply permission predicates in SQL before exposing any queue entries.
     let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind'='adjust' AND $1) OR (command->>'kind' IN ('refund','refund_coins') AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
         .bind(actions.iter().any(|a| a.key=="adjust")).bind(actions.iter().any(|a| a.key=="refund")).bind(filter.after).bind(actions.iter().any(|a| a.key=="grant")).fetch_all(&s.pool).await;
@@ -444,7 +445,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     };
     oteryn_web::render(&Page {
         locale,
-        reconciliation: s.flags.payments && qualification.is_some(),
+        reconciliation: qualification.is_some(),
         qualification,
         lang: locale.0,
         title: locale.text("title"),

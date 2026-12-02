@@ -152,7 +152,7 @@ impl CoinPurchases {
             pool: pool.clone(),
             provider: provider.clone(),
             refunds: (settings.enabled
-                && std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true"))
+                && crate::refund_policy::booking_enabled(|key| std::env::var(key).ok()))
             .then(|| Self::refund_dispatch(pool.clone(), settings.environment.clone(), &provider)),
             enabled: settings.enabled,
             bazaar_reversals: oteryn_wallet::coin_maturity_enabled()

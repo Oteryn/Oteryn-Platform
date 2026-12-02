@@ -811,9 +811,35 @@ async fn player_refund_surfaces_and_booking_require_the_active_stripe_merchant()
 #[tokio::test]
 async fn player_checkout_dispatches_only_unspent_stripe_coins_once() -> TestResult {
     use axum::Extension;
+    const CHILD: &str = "OTERYN_TEST_CHECKOUT_REFUND_FLAGS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "stripe::tests::player_checkout_dispatches_only_unspent_stripe_coins_once",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_PAYMENTS_ENABLED", "false")
+            .env("OTERYN_REFUNDS_ENABLED", "true")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
 
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
-    let h = Harness::new(0).await?;
+    let mut h = Harness::new(0).await?;
+    let stripe = provider(h.pool.clone(), h.mock.clone(), false);
+    let payments_off = Arc::new(
+        CoinPurchases::with_stripe(
+            h.pool.clone(),
+            settings(&stripe)?,
+            stripe.clone(),
+            Arc::new(TestCoinHost(h.pool.clone())),
+        )
+        .with_test_maturity(),
+    );
+    h.app = stripe_router(payments_off.clone(), stripe.clone());
     let order = h.new_order().await?;
     h.start(&order).await?;
     h.deliver(
@@ -886,6 +912,18 @@ async fn player_checkout_dispatches_only_unspent_stripe_coins_once() -> TestResu
         app.clone().oneshot(post(40, "wrong")?).await?.status(),
         StatusCode::FORBIDDEN
     );
+    let off = crate::coin_http::router(h.pool.clone(), Some(payments_off)).layer(Extension(
+        oteryn_web::csrf::CsrfConfig {
+            trusted_origins: vec![ORIGIN.into()],
+            ..Default::default()
+        },
+    ));
+    assert_eq!(
+        off.oneshot(post(40, csrf)?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(oteryn_db::outbox::claim(&h.pool, 5, 60).await?.is_empty());
+
     let refused = app.clone().oneshot(post(41, csrf)?).await?;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     let refusal = String::from_utf8(to_bytes(refused.into_body(), 4096).await?.to_vec())?;
@@ -899,7 +937,6 @@ async fn player_checkout_dispatches_only_unspent_stripe_coins_once() -> TestResu
     let jobs = oteryn_db::outbox::claim(&h.pool, 5, 60).await?;
     assert_eq!(jobs.len(), 1);
 
-    let stripe = provider(h.pool.clone(), h.mock.clone(), false);
     let dispatch = crate::refund_policy::Dispatch::for_checkout(
         h.pool.clone(),
         stripe.environment.clone(),

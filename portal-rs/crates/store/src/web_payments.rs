@@ -376,9 +376,14 @@ fn router_for_lookup(
         && on("OTERYN_WALLET_ENABLED")
         && on("OTERYN_PAYMENTS_ENABLED");
     let provider = qualified
-        .then(|| get("OTERYN_SHOP_TEST_PAYMENT_KEY"))
-        .flatten()
-        .and_then(|key| TestProvider::new(key.as_bytes()).ok());
+        .then(|| {
+            TestProvider::configured_browser(|key| match key {
+                "OTERYN_ENV" => Some("testing".to_owned()),
+                "OTERYN_SHOP_TEST_PAYMENTS_ENABLED" => Some("true".to_owned()),
+                _ => get(key),
+            })
+        })
+        .flatten();
     let Some(provider) = provider else {
         return oteryn_store::web::configured_router_with_topups(pool, None);
     };
