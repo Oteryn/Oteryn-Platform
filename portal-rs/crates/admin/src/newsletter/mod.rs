@@ -55,6 +55,7 @@ enum Error {
 struct Draft {
     #[serde(rename = "_csrf")]
     _csrf: String,
+    request_key: Option<Uuid>,
     audience: Audience,
     subject_pl: String,
     body_pl: String,
@@ -182,18 +183,41 @@ impl Newsletters {
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         staff.check(&mut tx, Permission::NewsletterCompose).await?;
-        let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO newsletter_campaigns
-                (created_by, audience_locale, subject_pl, body_pl, subject_en, body_en)
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        let id = match crate::create_receipt::reserve(
+            &mut tx,
+            "newsletter",
+            staff.context.account,
+            draft.request_key,
+            json!([
+                draft.audience.locale(),
+                pl.subject(),
+                draft.body_pl,
+                en.subject(),
+                draft.body_en
+            ]),
         )
+        .await
+        .map_err(|error| match error {
+            crate::create_receipt::Error::Invalid => Error::Invalid,
+            crate::create_receipt::Error::Conflict => Error::State,
+            crate::create_receipt::Error::Storage(error) => error.into(),
+        })? {
+            crate::create_receipt::Receipt::Fresh(id) => id,
+            crate::create_receipt::Receipt::Replay(id) => return Ok(id),
+        };
+        sqlx::query(
+            "INSERT INTO newsletter_campaigns
+                (id, created_by, audience_locale, subject_pl, body_pl, subject_en, body_en)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(id)
         .bind(staff.context.account)
         .bind(draft.audience.locale())
         .bind(pl.subject())
         .bind(&draft.body_pl)
         .bind(en.subject())
         .bind(&draft.body_en)
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
         .await?;
         staff
             .audit(

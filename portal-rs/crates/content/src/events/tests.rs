@@ -1115,3 +1115,86 @@ async fn postgres_admin_events_list_localizes_titles_with_english_fallback() {
         assert!(!html.contains("<script>"));
     }
 }
+
+#[tokio::test]
+async fn postgres_event_create_replays_same_form() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let (actor, _, identity) = db.author().await;
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'events-editor@example.invalid','fixture','active','en',now())")
+        .bind(actor).execute(&db.pool).await.unwrap();
+    let app = staff(db.pool.clone(), identity);
+    let form = request(app.clone(), "/admin/events/create").await;
+    assert_eq!(form.status(), StatusCode::OK);
+    let cookie = form.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html =
+        String::from_utf8(to_bytes(form.into_body(), 100_000).await.unwrap().to_vec()).unwrap();
+    let field = |name: &str| {
+        html.split(&format!("name=\"{name}\" value=\""))
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+    };
+    let mutation = |csrf: &str, key: &str, title: &str| {
+        Request::post("/admin/events")
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("_csrf={csrf}&request_key={key}&reason=Test&starts_at=2026-12-04T10%3A00&ends_at=2026-12-04T11%3A00&en_title={title}&en_slug=event-replay&en_summary=Summary&en_body=Body")))
+            .unwrap()
+    };
+    let key = field("request_key");
+    let csrf = field("_csrf");
+    let rejected = app
+        .clone()
+        .oneshot(mutation("bad", key, "Event"))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    let created = app
+        .clone()
+        .oneshot(mutation(csrf, key, "Event"))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::SEE_OTHER);
+    let replay = app
+        .clone()
+        .oneshot(mutation(csrf, key, "Event"))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::SEE_OTHER);
+    assert_eq!(created.headers()["location"], replay.headers()["location"]);
+    for (key, title, status) in [
+        (key, "Changed", StatusCode::CONFLICT),
+        (
+            &Uuid::now_v7().to_string(),
+            "Event",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let rejected = app
+            .clone()
+            .oneshot(mutation(csrf, key, title))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), status);
+    }
+    let audit_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='events.event_created'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_count, 1);
+    db.close().await;
+}

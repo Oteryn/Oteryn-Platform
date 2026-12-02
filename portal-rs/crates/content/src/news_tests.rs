@@ -605,7 +605,14 @@ async fn postgres_news_lifecycle() {
     crate::test_staff::browser(&pool, context.account, &cookie)
         .await
         .unwrap();
-    let mutation = |token: &str| {
+    let request_key = body
+        .split("name=\"request_key\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let mutation = |token: &str, key: &str, title: &str| {
         Request::builder()
             .method("POST")
             .uri("/admin/news")
@@ -614,22 +621,58 @@ async fn postgres_news_lifecycle() {
             .header("cookie", &cookie)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(format!(
-                "_csrf={token}&slug=browser-news&title=Browser&body=Body&published_at="
+                "_csrf={token}&request_key={key}&slug=browser-news&title={title}&body=Body&published_at="
             )))
             .unwrap()
     };
     assert_eq!(
-        guarded().oneshot(mutation("bad")).await.unwrap().status(),
+        guarded()
+            .oneshot(mutation("bad", request_key, "Browser"))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::FORBIDDEN
     );
-    assert_eq!(
-        guarded().oneshot(mutation(token)).await.unwrap().status(),
-        StatusCode::FOUND
-    );
+    let created = guarded()
+        .oneshot(mutation(token, request_key, "Browser"))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::FOUND);
+    let replay = guarded()
+        .oneshot(mutation(token, request_key, "Browser"))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::FOUND);
+    assert_eq!(created.headers()["location"], replay.headers()["location"]);
+    for (key, title, status) in [
+        (request_key, "Modified", StatusCode::CONFLICT),
+        (
+            &Uuid::now_v7().to_string(),
+            "Browser",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(
+            guarded()
+                .oneshot(mutation(token, key, title))
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
     let browser_id: Uuid = sqlx::query_scalar("SELECT id FROM news WHERE slug='browser-news'")
         .fetch_one(&pool)
         .await
         .unwrap();
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='cms.news_created' AND target=$1",
+    )
+    .bind(browser_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1);
     let edit_path = format!("/admin/news/{browser_id}/edit");
     let update_path = format!("/admin/news/{browser_id}");
     let stale = browser_news_revision(guarded(), &cookie, &edit_path).await;

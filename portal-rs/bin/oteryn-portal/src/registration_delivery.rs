@@ -64,7 +64,9 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
         origin: origin.trim_end_matches('/').into(),
     });
     registry.register("email.verify", mailer.clone())?;
-    if InvitationKey::configured().is_some() {
+    if std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true")
+        && InvitationKey::configured().is_some()
+    {
         registry.register(staff::MAIL_JOB, mailer.clone())?;
     }
     registry.register("email.account_exists", mailer)?;

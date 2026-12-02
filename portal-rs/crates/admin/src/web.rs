@@ -11,7 +11,7 @@ use crate::{
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{OriginalUri, Query, Request, State},
+    extract::{OriginalUri, Path, Query, Request, State},
     http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -235,15 +235,17 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         })
         && std::env::var("OTERYN_REPORTS_UNJUSTIFIED_LIMIT")
             .map_or(true, |v| v.parse::<u8>().is_ok_and(|n| n > 0));
+    let config = config_from_env()?;
     let router = panel_router(
         pool.clone(),
-        config_from_env()?,
+        config.clone(),
         PortalIdentity::configured(pool.clone()),
         PortalIdentity::configured(pool.clone()),
         std::env::var("OTERYN_ADMIN_PLAYERS").is_ok_and(|value| value == "true"),
         std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true"),
     );
-    let router = router.merge(invitations::acceptance_router(pool.clone()));
+    let router = router.merge(invitations::acceptance_router(pool.clone(), config.clone()));
+    let router = router.merge(character_services_router(pool.clone(), config));
     let router = router.merge(crate::errors::configured_router(pool.clone())?);
     let router = router.merge(crate::newsletter::configured_router(pool)?);
     let router = if std::env::var("OTERYN_ADMIN_PRIVILEGED_GRANTS").as_deref() == Ok("true") {
@@ -257,6 +259,36 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         tickets_enabled: std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
         commerce_enabled: std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true"),
     })))
+}
+
+fn character_services_router(pool: PgPool, config: PanelConfig) -> Router {
+    Router::new()
+        .route(
+            "/{lang}/admin/character-services",
+            get(character_services_status),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(pool.clone()),
+            oteryn_web::session::middleware,
+        ))
+        .route_layer(middleware::from_fn_with_state((config, true), host_guard))
+        .with_state(pool)
+}
+
+async fn character_services_status(
+    State(pool): State<PgPool>,
+    Path(lang): Path<String>,
+    Extension(session): Extension<BrowserSession>,
+) -> Response {
+    let grant = session
+        .get(oteryn_web::session::SessionKey::<String>::new(
+            oteryn_identity::mfa::SESSION_GRANT_KEY,
+        ))
+        .await
+        .ok()
+        .flatten();
+    oteryn_characters::services::operator_status(&pool, session.account_id().await, grant, &lang)
+        .await
 }
 
 /// [`guarded`] with the panel's environment configuration and the server-side
@@ -812,6 +844,7 @@ struct Page {
     editorial_links: Vec<(&'static str, String)>,
     section_links: Vec<(&'static str, String)>,
     privileged_grants: Option<Vec<PendingGrant>>,
+    request_key: Uuid,
     grant_viewer: Uuid,
     next_grant: Option<Uuid>,
     enforcement_link: Option<String>,
@@ -1154,6 +1187,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     oteryn_web::render(&Page {
         section_links,
         privileged_grants,
+        request_key: Uuid::now_v7(),
         grant_viewer: context.account,
         next_grant,
         pages_link,
@@ -1270,6 +1304,7 @@ async fn section_links<A: AccountStateReader>(
 
 #[derive(Deserialize)]
 struct RoleForm {
+    request_key: Option<Uuid>,
     #[serde(default)]
     account: Uuid,
     #[serde(default)]
@@ -1296,7 +1331,7 @@ async fn change<I: StaffSession, A: AccountStateReader>(
         }
         "request-grant" => {
             s.auth
-                .request_privileged_grant(context, form.account, form.role)
+                .request_privileged_grant(context, form.account, form.role, form.request_key)
                 .await
         }
         "approve-grant" => {
@@ -1458,6 +1493,9 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
     Ok(())
 }
 
+#[cfg(test)]
+#[path = "staff_review_tests.rs"]
+mod staff_review_tests;
 #[cfg(test)]
 #[path = "web_tests.rs"]
 mod web_tests;
