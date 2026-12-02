@@ -1,4 +1,5 @@
 import { randomInt } from 'node:crypto';
+import { pool } from '../helpers.mjs';
 import { messages, withAtlasPublication } from '../public-depth-helpers.mjs';
 import { test, expect } from '../fixtures.mjs';
 import { action, seededAccount, seededLogin, seededStaff } from '../staff-rbac-helpers.mjs';
@@ -102,4 +103,37 @@ test('i18n-parity for the reports page', () => {
       expect(pl[key]).toBeTruthy();
     }
   }
+});
+
+test('Atlas pins copied coordinates to the displayed publication', async ({ page }, info) => {
+  await withAtlasPublication(async version => {
+    const lang = info.project.metadata.locale;
+    const atlas = `/${lang}/atlas`;
+    const shares = [];
+    for (const target of [atlas, `${atlas}/7/100/120`]) {
+      expect((await page.goto(target)).status()).toBe(200);
+      await page.locator('#east').click();
+      const place = page.locator('.spawn-panel nav a');
+      await expect(place).toHaveAttribute('href', new RegExp(`[?&]version=${version}(?:&|$)`));
+      await expect(page).toHaveURL(await place.getAttribute('href'));
+      shares.push(page.url());
+    }
+    const db = pool();
+    const {rows: [replacement]} = await db.query(
+      "INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id",
+    );
+    try {
+      await db.query('UPDATE world_active_version SET version_id=$1 WHERE version_id=$2', [replacement.id, version]);
+      for (const saved of shares) {
+        expect((await page.request.get(saved)).status()).toBe(503);
+        const current = new URL(saved);
+        current.searchParams.delete('version');
+        expect((await page.request.get(current.href)).status()).toBe(200);
+      }
+    } finally {
+      await db.query('UPDATE world_active_version SET version_id=$1 WHERE version_id=$2', [version, replacement.id]);
+      await db.query('DELETE FROM world_versions WHERE id=$1', [replacement.id]);
+      await db.end();
+    }
+  });
 });

@@ -72,6 +72,7 @@
     const url = new URL(location.href);
     if (pathCoordinates) url.pathname = `${atlasPath}/${z}/${x}/${y}`;
     else for (const [key,value] of Object.entries({x,y,z})) url.searchParams.set(key,value);
+    url.searchParams.set('version', data.publication);
     url.searchParams.set('zoom',zoom);
     shareUrl = url.href;
     if (historyTimer === undefined && shareUrl !== location.href) {
