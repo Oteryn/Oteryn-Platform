@@ -22,6 +22,7 @@ use uuid::Uuid;
 pub struct Web {
     pub pool: PgPool,
     pub mail: Origins,
+    public_origin: Option<String>,
     reports: oteryn_support::reports::Reports,
 }
 
@@ -55,9 +56,14 @@ pub fn configured_router(
             unjustified_limit: limit("OTERYN_REPORTS_UNJUSTIFIED_LIMIT", 3, u8::MAX),
         },
     );
+    let public_origin = origin
+        .as_deref()
+        .filter(|value| oteryn_web::seo::Seo::new(value, false).is_ok())
+        .map(|value| value.trim_end_matches('/').to_owned());
     let state = Web {
         pool: pool.clone(),
         mail,
+        public_origin,
         reports,
     };
     let mut sessions = SessionLayer::new(pool);
@@ -79,7 +85,7 @@ pub fn configured_router(
             get(|| async {
                 (
                     [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("forum.css"),
+                    include_str!("../../../static/css/forum.css"),
                 )
             }),
         )
@@ -183,6 +189,9 @@ impl Reader {
             audience.staff(),
             screen,
         );
+        if page.staff {
+            page.profile_origin = state.public_origin.clone();
+        }
         if let Some(account) = audience.account() {
             page.signed_in = true;
             page.csrf = session.csrf_token().await?;

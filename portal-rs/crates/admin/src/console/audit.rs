@@ -115,6 +115,7 @@ pub(crate) struct Entry {
 #[template(path = "audit.html", config = "src/console/templates/askama.toml")]
 struct AuditPage {
     page: Page,
+    ledger_scope: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -130,7 +131,12 @@ struct Event {
     after: Value,
 }
 
-async fn platform_rows(pool: &PgPool, filter: &Filter, lang: &str) -> Result<Rows, Error> {
+async fn platform_rows(
+    pool: &PgPool,
+    filter: &Filter,
+    lang: &str,
+    binding_alarms: bool,
+) -> Result<Rows, Error> {
     let mut query = QueryBuilder::<Postgres>::new(
         "SELECT id, request_id, COALESCE(actor::text, actor_source, '') AS admin,
                 action, COALESCE(operation, action) AS operation, ",
@@ -138,6 +144,11 @@ async fn platform_rows(pool: &PgPool, filter: &Filter, lang: &str) -> Result<Row
     query
         .push(TARGET)
         .push(" AS target, created_at, before, after FROM audit_log WHERE TRUE");
+    if !binding_alarms {
+        query
+            .push(" AND action <> ")
+            .push_bind(crate::audit::BINDING_ALARM_ACTION);
+    }
     if let Some(request) = filter.request_id {
         query.push(" AND request_id = ").push_bind(request);
     }
@@ -341,7 +352,11 @@ pub(crate) async fn page<B: Backend>(
     let lang = super::locale::select(filter.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
     let mut page = Page::new(lang, "audit");
     if platform {
-        page.audit_rows = Some(platform_rows(&state.pool, &filter, lang).await?);
+        let binding_alarms = state
+            .check(actor, crate::audit::BINDING_ALARM_PERMISSION.as_str())
+            .await
+            .is_ok();
+        page.audit_rows = Some(platform_rows(&state.pool, &filter, lang, binding_alarms).await?);
     }
     let ledger = if game && state.backend.advertised("admin.ledger.query").await {
         state
@@ -362,6 +377,7 @@ pub(crate) async fn page<B: Backend>(
         )
         .await?;
     }
+    let ledger_scope = ledger.as_ref().map(|_| tr(lang, "audit-game-page-scope"));
     page.section(
         "game-source",
         ledger.map(|snapshot| {
@@ -405,7 +421,7 @@ pub(crate) async fn page<B: Backend>(
         },
     );
     page.audit_filter = Some(filter);
-    let html = AuditPage { page }
+    let html = AuditPage { page, ledger_scope }
         .render()
         .map_err(|_| Error::Unavailable)?;
     Ok((

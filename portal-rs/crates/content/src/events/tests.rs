@@ -348,6 +348,7 @@ async fn postgres_http_public_visibility_staff_form_and_csrf() {
     let html = String::from_utf8(to_bytes(r.into_body(), 100_000).await.unwrap().to_vec()).unwrap();
     assert!(html.contains("lang=\"en\""));
     assert!(html.contains(&crate::preview::notice("en")));
+    assert!(html.contains("href=\"/static/css/events-calendar.css\""));
     assert!(!html.contains("href=\"/en/events/event\""));
     assert!(html.contains("&#60;script&#62;"));
     assert!(!html.contains("<script>"));

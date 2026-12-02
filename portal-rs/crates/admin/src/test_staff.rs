@@ -100,3 +100,38 @@ where
     writer.commit().await?;
     Ok(tokio::time::timeout(std::time::Duration::from_secs(3), task).await??)
 }
+
+/// Fixture-only: advance grant expiry at a durable write without relying on timing.
+pub async fn expire_grants_after_insert(
+    pool: &PgPool,
+    table: &'static str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION fixture_expire_grants() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             UPDATE account_mfa_tokens SET expires_at=clock_timestamp() WHERE purpose='grant';
+             RETURN NULL;
+         END $$",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER fixture_expire_grants AFTER INSERT ON {table}
+         FOR EACH STATEMENT EXECUTE FUNCTION fixture_expire_grants()"
+    )))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn remove_grant_expiry_trigger(
+    pool: &PgPool,
+    table: &'static str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER fixture_expire_grants ON {table}"
+    )))
+    .execute(pool)
+    .await?;
+    Ok(())
+}

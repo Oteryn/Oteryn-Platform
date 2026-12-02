@@ -140,6 +140,15 @@ impl Staff {
         Ok(())
     }
 
+    async fn recheck(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        permission: Permission,
+    ) -> Result<(), Error> {
+        rbac::MutationCheck::check(&self.authorization, tx, self.context, permission).await?;
+        Ok(())
+    }
+
     async fn audit(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -194,6 +203,9 @@ impl Newsletters {
                 json!(null),
                 json!({"audience_locale": draft.audience.locale()}),
             )
+            .await?;
+        staff
+            .recheck(&mut tx, Permission::NewsletterCompose)
             .await?;
         tx.commit().await?;
         Ok(id)
@@ -280,6 +292,7 @@ impl Newsletters {
                 json!({"locale": language.code()}),
             )
             .await?;
+        staff.recheck(&mut tx, Permission::NewsletterTest).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -296,6 +309,7 @@ impl Newsletters {
         if actor != staff.context.account || !credentials::verify(password, hash).await? {
             return Err(Error::RecentAuth);
         }
+        staff.recheck(&mut tx, Permission::NewsletterSend).await?;
         tx.commit().await?;
         Ok(SendApproval(Instant::now()))
     }
@@ -403,6 +417,8 @@ impl Newsletters {
             json!({"state": campaign.state(), "queued_count": campaign.queued_count}),
             json!({"state": if done {"queued"} else {"queuing"}, "eligible_count": eligible, "queued_count": queued})
         ).await?;
+        staff.recheck(&mut tx, Permission::NewsletterSend).await?;
+        approval.ensure_recent()?;
         tx.commit().await?;
         Ok(done)
     }
