@@ -140,3 +140,14 @@ trusted. In this mode a request uses `CF-Connecting-IP` only if its TCP peer
 matches and exactly one header contains a single IP address. All other
 requests use the socket peer's IP. The portal ignores `X-Forwarded-For` in
 tunnel mode.
+
+## Staff character enforcement
+
+Set `PORTAL_STAFF_ENFORCEMENT_POLICY_REVISION` to the positive integer revision
+of the active moderation policy to enable character sanction creation. The
+Game issuance form also requires the qualified internal exchange and at least
+one profile in `PORTAL_GAME_ENFORCEMENT_PROFILES`. Staff entry of a reason code
+binds the decision to that policy revision. The separate
+`PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED` flag enables the character
+decision form and edits. A decision for a profile without an enabled exchange
+is Platform-local.

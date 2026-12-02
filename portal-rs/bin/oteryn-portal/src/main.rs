@@ -414,8 +414,14 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 ))
                 .merge(oteryn_playerdata::dashboard::configured_router(db.clone()))
                 .layer(axum::Extension(account_reads));
-            let app = app.merge(oteryn_support::tickets::configured_staff_router(
+            let staff_game_enforcement =
+                internal_configuration.staff_enforcement_enabled(config.environment);
+            let app = app.merge(oteryn_support::tickets::configured_staff_router_from(
                 db.clone(),
+                &|key| match key {
+                    "PORTAL_GAME_ENFORCEMENT_ENABLED" if !staff_game_enforcement => None,
+                    _ => std::env::var(key).ok(),
+                },
             )?);
             let app = app.merge(oteryn_atlas::spawns::configured_router(db.clone()));
             let app = app.layer(axum::middleware::from_fn(

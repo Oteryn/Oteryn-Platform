@@ -630,6 +630,38 @@ impl Service {
         // Player acknowledgements/resubmissions advance only the workflow counter.
         let workflow: Option<(String,i64)> = sqlx::query_as("SELECT status,version FROM support_appeal_workflows WHERE sanction_id=$1 AND owner_id=$2 FOR UPDATE")
             .bind(id).bind(target).fetch_optional(&mut **tx).await.map_err(|_|StaffError::Unavailable)?;
+        if enforcement_decisions::enforcement_owner(tx, id)
+            .await
+            .map_err(super::staff_error)?
+            .is_some()
+        {
+            if matches!(command, Command::Sanction { create: true, .. }) {
+                return Err(StaffError::Conflict);
+            }
+            let (before, after) = self
+                .staff_update_typed(
+                    tx,
+                    context,
+                    binding,
+                    workflow.as_ref().map_or(1, |w| w.1),
+                    command,
+                )
+                .await
+                .map_err(super::staff_error)?;
+            if let Command::CharacterSanction {
+                status,
+                public_reason,
+                ..
+            } = command
+            {
+                notify(tx, notifications, target, |locale| {
+                    let locale = crate::reports::web::Locale::from(locale);
+                    format!("{}: {}", locale.text(status), public_reason.trim())
+                })
+                .await?;
+            }
+            return Ok((before, after));
+        }
         if current.is_none() && !matches!(command, Command::Sanction { create: true, .. }) {
             return self
                 .apply_character_sanction(
@@ -684,10 +716,6 @@ impl Service {
                 decision.validate().map_err(|_| StaffError::Invalid)?;
                 if *create {
                     if current.is_some()
-                        || enforcement_decisions::enforcement_owner(tx, id)
-                            .await
-                            .map_err(|_| StaffError::Unavailable)?
-                            .is_some()
                         || sqlx::query_scalar::<_, bool>(
                             "SELECT EXISTS(SELECT 1 FROM support_sanction_export_revisions WHERE sanction_stream_id=$1)",
                         )

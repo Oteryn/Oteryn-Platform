@@ -1152,6 +1152,16 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
             "\"restored_generation\":\"3\"",
             "\"restored_generation\":\"1\"",
         );
+    let mut disabled = enforcement_on(true);
+    disabled.remove("PORTAL_GAME_ENFORCEMENT_ENABLED");
+    let disabled_app = Routes::configured(pool.clone(), &disabled, environment(&disabled))
+        .await
+        .mount(Router::new());
+    assert_eq!(
+        call(&disabled_app, RESTORE, RESTORE_PATH, &notice).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
     let values = enforcement_on(true);
     let app = Routes::with_registry(
         pool.clone(),
@@ -1249,6 +1259,88 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
     let response = call(&app, RESTORE, RESTORE_PATH, &notice).await?;
     assert_eq!(response, (StatusCode::OK, expected));
     assert_eq!(call(&app, RESTORE, RESTORE_PATH, &notice).await?, response);
+
+    // The next notice loses a character receipt, but no enforcement evidence.
+    let intent =
+        include_str!("../../../crates/characters/src/commands/fixtures/create-intent.json");
+    let intent_fields: serde_json::Value = serde_json::from_str(intent)?;
+    let field_id = |key: &str| -> Result<Uuid, Box<dyn std::error::Error>> {
+        Ok(intent_fields[key]
+            .as_str()
+            .ok_or("character intent ID")?
+            .parse()?)
+    };
+    let character_operation = field_id("operation_id")?;
+    sqlx::query(
+        "INSERT INTO character_commands
+        (id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+        VALUES($1,$2,'restore-with-enforcement-off','CreateCharacter',$3,'{}',$4)",
+    )
+    .bind(character_operation)
+    .bind(field_id("issuer_decision_id")?)
+    .bind(field_id("account_id")?)
+    .bind(intent)
+    .execute(&pool)
+    .await?;
+    let receipt =
+        include_str!("../../../crates/characters/src/commands/fixtures/create-receipt.json")
+            .replace(
+                "\"recovery_generation\":\"3\"",
+                "\"recovery_generation\":\"5\"",
+            );
+    sqlx::query("UPDATE character_commands SET state='TERMINAL',receipt_json=$2 WHERE id=$1")
+        .bind(character_operation)
+        .bind(receipt)
+        .execute(&pool)
+        .await?;
+
+    // Preserve the canonical field order and byte format of the notice.
+    let old: serde_json::Value = serde_json::from_str(&notice)?;
+    let old_id = old["restore_event_id"].as_str().ok_or("restore event ID")?;
+    let new_id = Uuid::now_v7().to_string();
+    let later_notice = notice
+        .replace(old_id, &new_id)
+        .replace(
+            "\"restored_generation\":\"1\"",
+            "\"restored_generation\":\"5\"",
+        )
+        .replace(
+            "\"new_recovery_generation\":\"4\"",
+            "\"new_recovery_generation\":\"6\"",
+        );
+    let response = call(&disabled_app, RESTORE, RESTORE_PATH, &later_notice).await?;
+    assert_eq!(response.0, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&response.1)?;
+    assert_eq!(body["status"], "RECONCILING");
+    assert_eq!(body["reopened"], 1);
+    assert_eq!(body["outstanding"], 1);
+    let command_state: String =
+        sqlx::query_scalar("SELECT state FROM character_commands WHERE id=$1")
+            .bind(character_operation)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(command_state, "PENDING");
+    assert_eq!(
+        call(&disabled_app, RESTORE, RESTORE_PATH, &later_notice).await?,
+        response
+    );
+
+    let wide_notice = later_notice
+        .replace(&new_id, &Uuid::now_v7().to_string())
+        .replace(
+            "\"restored_generation\":\"5\"",
+            "\"restored_generation\":\"9223372036854775808\"",
+        )
+        .replace(
+            "\"new_recovery_generation\":\"6\"",
+            "\"new_recovery_generation\":\"9223372036854775809\"",
+        );
+    assert_eq!(
+        call(&disabled_app, RESTORE, RESTORE_PATH, &wide_notice)
+            .await?
+            .0,
+        StatusCode::OK
+    );
 
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))

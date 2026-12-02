@@ -827,7 +827,8 @@ async fn postgres_kick_permission_mfa_bad_input_audit_and_stream() {
     let s = db.service();
     // Support staff lack the dedicated permission.
     assert!(matches!(
-        s.kick(context(db.support), db.target, "Reason").await,
+        s.kick(context(db.support), db.target, Uuid::now_v7(), "Reason")
+            .await,
         Err(Error::Authorization(crate::rbac::Error::Denied))
     ));
     // Confirmed staff MFA is mandatory even outside HTTP.
@@ -841,7 +842,8 @@ async fn postgres_kick_permission_mfa_bad_input_audit_and_stream() {
         },
     ] {
         assert!(matches!(
-            s.kick(unverified, db.target, "Reason").await,
+            s.kick(unverified, db.target, Uuid::now_v7(), "Reason")
+                .await,
             Err(Error::Denied)
         ));
     }
@@ -856,12 +858,14 @@ async fn postgres_kick_permission_mfa_bad_input_audit_and_stream() {
         ),
     ] {
         assert!(matches!(
-            s.kick(context(kicker), target, reason).await,
+            s.kick(context(kicker), target, Uuid::now_v7(), reason)
+                .await,
             Err(Error::BadInput)
         ));
     }
     assert!(matches!(
-        s.kick(context(kicker), Uuid::now_v7(), "Reason").await,
+        s.kick(context(kicker), Uuid::now_v7(), Uuid::now_v7(), "Reason")
+            .await,
         Err(Error::NotFound)
     ));
     assert_eq!(
@@ -869,9 +873,14 @@ async fn postgres_kick_permission_mfa_bad_input_audit_and_stream() {
         (1, "active".into(), "synthetic-hash".into(), 0)
     );
     assert_eq!(
-        s.kick(context(kicker), db.target, " Abusive session ")
-            .await
-            .unwrap(),
+        s.kick(
+            context(kicker),
+            db.target,
+            Uuid::now_v7(),
+            " Abusive session "
+        )
+        .await
+        .unwrap(),
         2
     );
     // Only the generation advanced; one cause-4 record carries the new value.
@@ -919,7 +928,7 @@ async fn postgres_kick_audit_failure_rolls_back_generation_and_stream() {
     sqlx::query("CREATE TRIGGER reject_test_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION reject_test_audit()").execute(&db.pool).await.unwrap();
     assert!(
         db.service()
-            .kick(context(kicker), db.target, "Reason")
+            .kick(context(kicker), db.target, Uuid::now_v7(), "Reason")
             .await
             .is_err()
     );
@@ -942,7 +951,7 @@ impl StaffSession for KickBrowser {
         })
     }
 }
-async fn kick_session(app: axum::Router, path: &str) -> (String, String) {
+async fn kick_session(app: axum::Router, path: &str) -> (String, String, Option<Uuid>) {
     let response = app
         .oneshot(
             Request::get(path)
@@ -975,7 +984,11 @@ async fn kick_session(app: axum::Router, path: &str) -> (String, String) {
         .next()
         .unwrap()
         .to_owned();
-    (cookie, csrf)
+    let request = body
+        .split("name=\"request\" value=\"")
+        .nth(1)
+        .and_then(|part| part.split('"').next()?.parse::<Uuid>().ok());
+    (cookie, csrf, request)
 }
 async fn kick_post(app: axum::Router, path: &str, cookie: &str, body: String) -> StatusCode {
     app.oneshot(
@@ -1018,25 +1031,27 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
         )
     };
     // Support staff reach the page but lack the kick permission.
-    let (cookie, csrf) = kick_session(app(db.support, true, true), &path).await;
+    let (cookie, csrf, _) = kick_session(app(db.support, true, true), &path).await;
+    let request = Uuid::now_v7();
     assert_eq!(
         kick_post(
             app(db.support, true, true),
             &path,
             &cookie,
-            format!("_csrf={csrf}&action=kick&reason=Reason")
+            format!("_csrf={csrf}&action=kick&request={request}&reason=Reason")
         )
         .await,
         StatusCode::FORBIDDEN
     );
-    let (cookie, csrf) = kick_session(app(kicker, true, true), &path).await;
+    let (cookie, csrf, request) = kick_session(app(kicker, true, true), &path).await;
+    let request = request.expect("kick form contains a request key");
     for (body, status) in [
         (
-            "_csrf=wrong&action=kick&reason=Reason".to_owned(),
+            format!("_csrf=wrong&action=kick&request={request}&reason=Reason"),
             StatusCode::FORBIDDEN,
         ),
         (
-            format!("_csrf={csrf}&action=kick&reason="),
+            format!("_csrf={csrf}&action=kick&request={request}&reason="),
             StatusCode::BAD_REQUEST,
         ),
     ] {
@@ -1051,7 +1066,7 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
             app(kicker, false, true),
             &path,
             &cookie,
-            format!("_csrf={csrf}&action=kick&reason=Reason")
+            format!("_csrf={csrf}&action=kick&request={request}&reason=Reason")
         )
         .await,
         StatusCode::FORBIDDEN
@@ -1061,7 +1076,7 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
             app(kicker, true, false),
             &path,
             &cookie,
-            format!("_csrf={csrf}&action=kick&reason=Reason")
+            format!("_csrf={csrf}&action=kick&request={request}&reason=Reason")
         )
         .await,
         StatusCode::SERVICE_UNAVAILABLE
@@ -1075,7 +1090,7 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
             app(kicker, true, true),
             &path,
             &cookie,
-            format!("_csrf={csrf}&action=kick&reason=Abusive+session")
+            format!("_csrf={csrf}&action=kick&request={request}&reason=Abusive+session")
         )
         .await,
         StatusCode::SEE_OTHER
@@ -1084,6 +1099,31 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
         kick_state(&db).await,
         (2, "active".into(), "synthetic-hash".into(), 1)
     );
+    for (reason, expected) in [
+        ("Abusive+session", StatusCode::SEE_OTHER),
+        ("Different+reason", StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            kick_post(
+                app(kicker, true, true),
+                &path,
+                &cookie,
+                format!("_csrf={csrf}&action=kick&request={request}&reason={reason}"),
+            )
+            .await,
+            expected,
+        );
+    }
+    assert_eq!(
+        kick_state(&db).await,
+        (2, "active".into(), "synthetic-hash".into(), 1)
+    );
+    let audit_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='players.kick'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_count, 1);
     db.close().await;
 }
 /// A hold on `db.target` for a synthetic processing order (no wallet effect).
@@ -1407,7 +1447,7 @@ async fn postgres_http_coin_hold_release_csrf_permission_mfa_and_result() {
     assert!(held.contains("for=\"coin-hold-reason\""));
     assert!(held.contains(&order.to_string()));
     assert!(held.contains("Zaległy dług w monetach (spłacany najpierw z każdego zasilenia): 500"));
-    let (cookie, csrf) = kick_session(app(db.support, true), &path).await;
+    let (cookie, csrf, _) = kick_session(app(db.support, true), &path).await;
     assert_eq!(
         coin_hold_post(
             app(db.support, true),
@@ -1419,7 +1459,7 @@ async fn postgres_http_coin_hold_release_csrf_permission_mfa_and_result() {
         .0,
         StatusCode::FORBIDDEN
     );
-    let (cookie, csrf) = kick_session(app(db.approver, true), &path).await;
+    let (cookie, csrf, _) = kick_session(app(db.approver, true), &path).await;
     for (body, status) in [
         (release("wrong", "Reviewed"), StatusCode::FORBIDDEN),
         (
@@ -2001,7 +2041,7 @@ async fn postgres_stale_hold_form_preserves_replacement_and_receipt() {
         Staff,
         Backend { id: db.target },
     );
-    let (cookie, csrf) = kick_session(app.clone(), &path).await;
+    let (cookie, csrf, _) = kick_session(app.clone(), &path).await;
     let reviewed_form =
         format!("_csrf={csrf}&action=release-coin-hold&hold={old}&reason=Reviewed+H1");
     assert_eq!(
@@ -2061,7 +2101,11 @@ async fn drc_kick_rechecks_grant_after_revocation_counter_wait() {
     sqlx::query("UPDATE account_mfa_tokens SET expires_at=clock_timestamp()+interval '1500 milliseconds' WHERE account_id=$1").bind(kicker).execute(&db.pool).await.unwrap();
     let service = db.service();
     let target = db.target;
-    let task = tokio::spawn(async move { service.kick(context, target, "counter wait").await });
+    let task = tokio::spawn(async move {
+        service
+            .kick(context, target, Uuid::now_v7(), "counter wait")
+            .await
+    });
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))").bind(pid).fetch_one(&db.pool).await.unwrap();
@@ -2202,6 +2246,13 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
         .next()
         .unwrap()
         .to_owned();
+    let request = body
+        .split("name=\"request\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
     // Support data and actions stay refused for the moderator.
     let search = app(moderator)
         .oneshot(
@@ -2237,7 +2288,7 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
             app(moderator),
             &path,
             &cookie,
-            format!("_csrf={csrf}&action=kick&reason=Abusive+session")
+            format!("_csrf={csrf}&action=kick&request={request}&reason=Abusive+session")
         )
         .await,
         StatusCode::SEE_OTHER
@@ -2298,7 +2349,7 @@ async fn self_kick_commits_with_live_session() {
     let before = kick_state(&db).await.0;
     let result = db
         .service()
-        .kick(actor, db.target, "Own native sessions")
+        .kick(actor, db.target, Uuid::now_v7(), "Own native sessions")
         .await;
     assert_eq!(result.expect("authorized self kick"), before + 1);
     assert_eq!(kick_state(&db).await.0, before + 1);
