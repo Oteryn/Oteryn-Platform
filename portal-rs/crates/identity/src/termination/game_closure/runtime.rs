@@ -60,9 +60,8 @@ impl Config {
         .validate()?;
         Ok(Self {
             enabled,
-            portfolio_authority: get("OTERYN_LCFA_SOURCE_AUTHORITY")
-                .unwrap_or_else(|| authority.clone()),
             authority,
+            portfolio_authority: get("OTERYN_LCFA_SOURCE_AUTHORITY").unwrap_or_default(),
             key_id,
             public_key,
             recovery_generation,

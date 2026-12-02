@@ -413,11 +413,16 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
         if generation == 2 {
             // Apply the fix to a database that already has a restored epoch.
             let mut tx = db.pool.begin().await?;
-            sqlx::raw_sql(include_str!(
-                "../../../../migrations/20261207100660_enforcement_alarm_epochs.sql"
-            ))
-            .execute(&mut *tx)
-            .await?;
+            for migration in [
+                include_str!(
+                    "../../../../migrations/20261207200220_support_enforcement_alarm_epochs.sql"
+                ),
+                include_str!(
+                    "../../../../migrations/20261207200221_enforcement_alarm_epoch_cleanup.sql"
+                ),
+            ] {
+                sqlx::raw_sql(migration).execute(&mut *tx).await?;
+            }
             tx.commit().await?;
         }
 

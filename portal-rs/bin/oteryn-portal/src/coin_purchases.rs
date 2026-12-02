@@ -314,17 +314,40 @@ impl FencedProjection {
         payer: Uuid,
         character: Uuid,
     ) -> Result<Ownership, sqlx::Error> {
+        // The quote or order transaction holds the Character Authority issuance fence.
         // LCFA publication and epoch changes lock this row exclusively. Read
         // freshness and the snapshot in a new statement after any lock wait.
         sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")
             .fetch_one(&mut *connection)
             .await?;
-        let evidence: Option<(bool, Option<bool>, bool)> = sqlx::query_as(
+        let evidence: Option<(bool, bool, Option<bool>, bool)> = sqlx::query_as(
             "SELECT coalesce(f.highest_epoch=f.watermark_epoch AND f.source_authority=$3
                        AND f.complete_through<=t.seconds+$4
                        AND t.seconds-f.complete_through+$4<=$5, false),
+                    EXISTS (
+                        SELECT FROM character_commands
+                        WHERE command='TransferCharacterOwnership' AND state='PENDING'
+                          AND binding_json::jsonb->>'character_id'=$2::uuid::text
+                    ),
                     NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$3,
                     EXISTS (SELECT FROM account_characters WHERE account_id=$1 AND character_id=$2)
+                    AND NOT EXISTS (
+                        SELECT FROM (
+                            SELECT target_account_id,
+                                   (receipt_json::jsonb->>'projection_epoch')::numeric AS epoch,
+                                   (receipt_json::jsonb->>'to_projection_revision')::numeric AS revision
+                            FROM character_commands
+                            WHERE command='TransferCharacterOwnership' AND state='TERMINAL'
+                              AND binding_json::jsonb->>'character_id'=$2::uuid::text
+                              AND receipt_json::jsonb->>'outcome'='COMMITTED'
+                            ORDER BY epoch DESC,
+                                     (receipt_json::jsonb->>'character_revision')::numeric DESC
+                            LIMIT 1
+                        ) transfer
+                        WHERE transfer.target_account_id IS DISTINCT FROM $1
+                           OR ((s.projection_epoch::numeric,s.projection_revision::numeric)
+                               >= (transfer.epoch,transfer.revision)) IS NOT TRUE
+                    )
              FROM account_character_feed f
              LEFT JOIN account_character_snapshots s ON s.account_id=$1
              CROSS JOIN (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS seconds) t
@@ -338,8 +361,8 @@ impl FencedProjection {
         .fetch_optional(connection)
         .await?;
         Ok(match evidence {
-            Some((true, Some(true), true)) => Ownership::Owned,
-            Some((true, Some(true), false) | (true, None, _)) => Ownership::NotOwned,
+            Some((true, false, Some(true), true)) => Ownership::Owned,
+            Some((true, false, Some(true), false) | (true, false, None, _)) => Ownership::NotOwned,
             _ => Ownership::Unavailable,
         })
     }

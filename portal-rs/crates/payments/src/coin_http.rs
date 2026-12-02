@@ -22,7 +22,7 @@ use crate::account::Locale;
 use crate::coin::{
     CHECKOUT_PATH, CoinOrderRequest, MAX_REQUEST_BYTES, OrderState, canonical_id, checkout_path,
 };
-use crate::coin_store::{CoinError, CoinPurchases};
+use crate::coin_store::{CheckoutStatus, CoinError, CoinPurchases};
 
 pub(crate) mod browser;
 
@@ -33,7 +33,11 @@ type Service = Option<Arc<CoinPurchases>>;
 
 pub fn router(pool: PgPool, service: Service) -> Router {
     let api = Router::new()
-        .route(&format!("{API}/catalogue"), get(catalogue))
+        .route(
+            &format!("{API}/catalogue"),
+            get(catalogue)
+                .head(|| async { (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]) }),
+        )
         .route(&format!("{API}/balance"), get(balance))
         .route(&format!("{API}/orders"), post(create))
         .route(&format!("{API}/requests/{{request_id}}"), get(status))
@@ -247,8 +251,9 @@ struct CheckoutPage {
     coins: i64,
     price: String,
     state: String,
-    awaiting: bool,
+    sandbox_actions: bool,
     sandbox: bool,
+    start_stripe: bool,
     refundable: bool,
     refund_request: Uuid,
 }
@@ -313,30 +318,20 @@ async fn page(
         return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
             .into_response();
     };
-    let stripe = !service.sandbox_enabled();
-    let returned = stripe && matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
-    let result = if returned {
-        // A browser return only displays the local state. Stripe's signed
-        // webhook is the authority for both payment and failure.
-        service.checkout_status(account, order).await
-    } else {
-        service.checkout(account, order).await
-    };
-    let order = match result {
-        Ok(order) => order,
+    let CheckoutStatus {
+        order,
+        bound,
+        sandbox_actions,
+    } = match service.checkout_status(account, order).await {
+        Ok(status) => status,
         Err(error) => return refusal(error),
     };
-    if stripe
-        && !returned
-        && let Some(url) = &order.checkout_url
-    {
-        // checkout() returns a validated Stripe URL only for an awaiting order.
-        return Redirect::to(url).into_response();
-    }
     let Ok(csrf) = session.csrf_token().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let sandbox = !stripe && order.sandbox;
+    let sandbox = bound && order.sandbox;
+    let awaiting = order.state == OrderState::AwaitingPayment;
+    let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
     CheckoutPage {
         locale,
         browser: sandbox && order.character_id.is_none(),
@@ -346,7 +341,8 @@ async fn page(
         coins: order.coins,
         price: order.price.display(),
         state: locale.text(order.display_state()),
-        awaiting: sandbox && order.state == OrderState::AwaitingPayment,
+        sandbox_actions,
+        start_stripe: bound && !sandbox && awaiting && !returned,
         refundable: service.refunds_enabled()
             && order.state == OrderState::Paid
             && order.code == OrderState::Paid.code()
@@ -403,6 +399,18 @@ async fn act(
     let Some(order) = canonical_id(&order) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if decision.action == "stripe" {
+        return match service.start_stripe_checkout(account, order).await {
+            Ok(ready) if ready.state == OrderState::AwaitingPayment => {
+                ready.checkout_url.as_deref().map_or_else(
+                    || refusal(CoinError::Unavailable),
+                    |url| Redirect::to(url).into_response(),
+                )
+            }
+            Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
+            Err(error) => refusal(error),
+        };
+    }
     if decision.action == "refund" {
         let (Some(request_id), Some(coins)) = (decision.refund_request, decision.coins) else {
             return StatusCode::BAD_REQUEST.into_response();
@@ -446,6 +454,26 @@ fn refund_refusal(locale: Locale, error: crate::refund_policy::Refusal) -> Respo
 mod tests {
     use super::*;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn catalogue_head_never_enters_quote_issuance() -> Result<(), axum::http::Error> {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(sqlx::postgres::PgConnectOptions::new());
+        let app = router(pool, None);
+        for (method, status) in [
+            ("HEAD", StatusCode::METHOD_NOT_ALLOWED),
+            ("GET", StatusCode::SERVICE_UNAVAILABLE),
+            ("POST", StatusCode::METHOD_NOT_ALLOWED),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri(format!("{API}/catalogue"))
+                .body(Body::empty())?;
+            let Ok(response) = app.clone().oneshot(request).await;
+            assert_eq!(response.status(), status);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn checkout_form_retains_the_same_origin_for_csrf() -> Result<(), axum::http::Error> {

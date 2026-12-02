@@ -41,6 +41,59 @@ async function huntingPlacesRejectsRedirectAndUnexpectedHtml(browser, origin) {
   }
 }
 
+async function huntingPlacesLayer(browser, page, origin) {
+  const atlas = `${origin}/en/atlas?x=100&y=200&z=7&zoom=0`;
+  const placesUrl = `${origin}/en/atlas/places`;
+  const places = '**/en/atlas/places';
+  const anonymous = await browser.newPage();
+  try {
+    let loginRequests = 0;
+    anonymous.on('request', request => {
+      if (new URL(request.url()).pathname === '/en/login') loginRequests++;
+    });
+    const placesRequest = anonymous.waitForRequest(placesUrl);
+    await anonymous.goto(atlas, {waitUntil:'networkidle'});
+    await placesRequest;
+    const response = await anonymous.request.get(placesUrl, {maxRedirects:0});
+    assert.equal(response.status(), 303);
+    assert.equal(response.headers().location, '/en/login');
+    assert.equal(await anonymous.locator('.hunting-places-layer').count(), 0, 'anonymous atlas must not mount the login heading');
+    assert.equal(loginRequests, 0, 'the viewer must not follow the login redirect');
+  } finally {
+    await anonymous.close();
+  }
+
+  const layer = page.locator('.hunting-places-layer');
+  let placesFetches = 0;
+  await page.route(places, async route => {
+    placesFetches++;
+    await route.fulfill({
+      contentType:'text/html',
+      body:'<main class="journal-places"><h1>Hunting places</h1><p>Daily results</p><ul class="places"><li>Test place</li></ul></main>',
+    });
+  });
+  await page.goto(atlas);
+  await layer.waitFor();
+  assert.equal(placesFetches, 1);
+  assert.equal(await layer.count(), 1);
+  assert.equal(await layer.locator('summary').textContent(), 'Hunting places');
+  assert.equal(await layer.locator('a').getAttribute('href'), '/en/atlas/places');
+  assert.equal(await layer.locator('p').textContent(), 'Daily results');
+  assert.equal(await layer.locator('ul.places > li').textContent(), 'Test place');
+  await page.unroute(places);
+
+  await page.route(places, route => route.fulfill({
+    contentType:'text/html',
+    body:'<main><h1>Sign in</h1></main>',
+  }));
+  const unexpectedHtml = page.waitForResponse(placesUrl);
+  await page.goto(atlas, {waitUntil:'networkidle'});
+  assert.equal((await unexpectedHtml).status(), 200);
+  assert.equal(await layer.count(), 0, 'a successful response with unrelated HTML must not mount a hunting-places layer');
+  await page.unroute(places);
+  console.log('Browser: huntingPlacesLayer passed');
+}
+
 (async()=>{
   const browser=await chromium.launch({headless:true,executablePath:process.env.PORTAL_ATLAS_CHROMIUM});
   try {
@@ -50,21 +103,7 @@ async function huntingPlacesRejectsRedirectAndUnexpectedHtml(browser, origin) {
     await context.addCookies([{name:'__Host-oteryn_session',value:token,domain:new URL(origin).hostname,path:'/',secure:true,httpOnly:true,sameSite:'Lax'}]);
     const page=await context.newPage(), errors=[];
     page.on('pageerror',error=>errors.push(error.message));
-    let placesFetches = 0;
-    await page.route('**/en/atlas/places', async route => {
-      placesFetches++;
-      await route.fulfill({
-        contentType:'text/html',
-        body:'<main class="journal-places"><h1>Hunting places</h1><ul class="places"><li>Test place</li></ul></main>',
-      });
-    });
-    await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
-    await page.locator('.hunting-places-layer').waitFor();
-    assert.equal(placesFetches, 1);
-    assert.equal(await page.locator('.hunting-places-layer').count(), 1);
-    assert.equal(await page.locator('.hunting-places-layer summary').textContent(), 'Hunting places');
-    assert.equal(await page.locator('.hunting-places-layer ul.places li').textContent(), 'Test place');
-    await page.unroute('**/en/atlas/places');
+    await huntingPlacesLayer(browser, page, origin);
     const coordinates = await page.goto(`${origin}/en/atlas/7/100/200?zoom=0`);
     assert.equal(coordinates.status(), 200);
     assert.match(coordinates.headers()['content-security-policy'], /connect-src 'self'/);

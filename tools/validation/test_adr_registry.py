@@ -247,5 +247,14 @@ class AdrRegistryValidatorTest(unittest.TestCase):
         self.assert_error_contains(errors, "invalid ADR filename")
 
 
+    def test_rejects_local_supersession_cycle(self):
+        files = ["0001-alpha.md", "0002-beta.md"]
+        for filename, target in zip(files, reversed(files)):
+            self.write_adr(filename, status="Superseded", extra=f"- Superseded by: `{target}`")
+        self.write_inventory(files)
+        self.assert_error_contains(
+            adr_registry.validate_repository(self.root, legacy_duplicates={}), "local supersession cycle"
+        )
+
 if __name__ == "__main__":
     unittest.main()

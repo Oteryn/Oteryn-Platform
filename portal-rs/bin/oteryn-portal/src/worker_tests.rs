@@ -340,25 +340,31 @@ async fn retry_then_dead_and_unknown_kind() -> TestResult {
 #[tokio::test]
 async fn rollback_worker_preserves_new_producer_jobs_without_claiming_them() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
-    let invite = db.enqueue("email.staff-invite", "from-new-producer", 5).await?;
-    let unknown = db.enqueue("unknown.rollback-test", "unrelated", 5).await?;
-    assert_eq!(Registry::default().batch(&db.pool).await?, 1);
     let state = |id| {
-        outbox::query_as::<_, (String, i32, Option<String>)>(
-            "SELECT state,attempts,last_error FROM outbox WHERE id=$1",
+        outbox::query_as::<_, (String, i32, Option<String>, bool)>(
+            "SELECT state,attempts,last_error,leased_until IS NULL FROM outbox WHERE id=$1",
         )
         .bind(id)
         .fetch_one(&db.pool)
     };
-    assert_eq!(state(invite).await?, ("pending".into(), 0, None));
-    assert_eq!(
-        state(unknown).await?,
-        (
-            "dead".into(),
-            1,
-            Some("unknown job kind: unknown.rollback-test".into())
-        )
-    );
+    for (key, registry) in [
+        ("default", Registry::default()),
+        ("configured", configured(db.pool.clone()).await?),
+    ] {
+        let invite = db.enqueue("email.staff-invite", key, 5).await?;
+        let unknown = db.enqueue("unknown.rollback-test", key, 5).await?;
+        assert_eq!(registry.batch(&db.pool).await?, 1);
+        assert_eq!(state(invite).await?, ("pending".into(), 0, None, true));
+        assert_eq!(
+            state(unknown).await?,
+            (
+                "dead".into(),
+                1,
+                Some("unknown job kind: unknown.rollback-test".into()),
+                true
+            )
+        );
+    }
     db.close().await
 }
 
@@ -629,6 +635,7 @@ async fn paid_topup_and_refund_scenario() -> TestResult {
             pool: db.pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         }),
     )?;
     registry.batch(&db.pool).await?;
@@ -667,6 +674,7 @@ async fn paid_topup_and_refund_scenario() -> TestResult {
         pool: db.pool.clone(),
         payments_enabled: true,
         wallet_enabled: true,
+        capacity_refunds_enabled: false,
     };
     let replay = Job {
         id: Uuid::now_v7(),
@@ -803,6 +811,7 @@ async fn paid_topup_survives_ten_deferrals_and_credits_once_after_unlock() -> Te
             pool: db.pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         }),
     )?;
 
@@ -1008,6 +1017,7 @@ async fn topup_refusals_are_audited_and_dead_lettered_without_credit() -> TestRe
                 pool: db.pool.clone(),
                 payments_enabled: case != "payments_off",
                 wallet_enabled: case != "wallet_off",
+                capacity_refunds_enabled: false,
             }),
         )?;
         registry.batch(&db.pool).await?;
@@ -1073,6 +1083,7 @@ fn topup_registry(db: &Database) -> Result<Registry, String> {
             pool: db.pool.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         }),
     )?;
     Ok(registry)
@@ -1221,6 +1232,7 @@ async fn sixteen_locked_topups_finish_after_heartbeat_with_exhausted_handler_poo
             pool: handlers.clone(),
             payments_enabled: true,
             wallet_enabled: true,
+            capacity_refunds_enabled: false,
         }),
     )?;
     let unlock = async {
@@ -1729,6 +1741,7 @@ async fn lock_order_topup_and_refund_prepare_account_before_intent() -> TestResu
                     pool,
                     payments_enabled: true,
                     wallet_enabled: true,
+                    capacity_refunds_enabled: false,
                 }
                 .run(&Job {
                     id: Uuid::now_v7(),
@@ -2364,13 +2377,14 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     // should delay an alarm when all due candidates fit in one batch.
     let settled_history =
         (1i64..=1024).map(|position| (position, Uuid::now_v7(), 900, Some(("APPLIED", "OK"))));
-    let older_due = (1025..=1088).zip(older_due).map(|(position, id)| (position, id, 600, None));
-    for (position, operation_id, age, result) in settled_history.chain(older_due).chain([
-        (1089, overdue, 300, None),
-        (1090, Uuid::now_v7(), 240, None),
-        (1091, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
+    let recent = (1025..=2048).map(|position| (position, Uuid::now_v7(), 0, None));
+    let older_due = (2049..=2112).zip(older_due).map(|(position, id)| (position, id, 600, None));
+    for (position, operation_id, age, result) in settled_history.chain(recent).chain(older_due).chain([
+        (2113, overdue, 300, None),
+        (2114, Uuid::now_v7(), 240, None),
+        (2115, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
         (
-            1092,
+            2116,
             Uuid::now_v7(),
             300,
             Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),

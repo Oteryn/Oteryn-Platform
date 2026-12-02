@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -18,9 +19,8 @@ SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
 CONFIRMATION = "DELETE_REVIEWED_TERMINAL_CLOSED_UNMERGED_BRANCHES_ISSUE_1050"
 DEFAULT_MANIFEST_PATH = Path("docs/agents/TERMINAL_BRANCH_DELETION_APPROVAL.json")
-DELETE_DISPOSITION_RE = re.compile(r"^\s*Branch-Disposition:\s*delete\s*$", re.I | re.M)
-RETAIN_DISPOSITION_RE = re.compile(r"^\s*Branch-Disposition:\s*retain\s*$", re.I | re.M)
-REASON_RE = re.compile(r"^\s*Branch-Disposition-Reason:\s*(\S.*)\s*$", re.I | re.M)
+DISPOSITION_RE = re.compile(r"^[ \t]*Branch-Disposition:[ \t]*(delete|retain)[ \t]*\r?$", re.I | re.M)
+REASON_RE = re.compile(r"^[ \t]*Branch-Disposition-Reason:[ \t]*([^\r\n]*)\r?$", re.I | re.M)
 
 
 ValidationError = branch_lifecycle.ValidationError
@@ -60,6 +60,18 @@ def _exact_closed_unmerged_prs(
     return result
 
 
+def _open_pull_base(pull: dict[str, Any], repo: str) -> str | None:
+    base = pull.get("base")
+    if pull.get("state") != "open" or not isinstance(base, dict):
+        return None
+    base_repo = base.get("repo")
+    name = base_repo.get("full_name") if isinstance(base_repo, dict) else None
+    ref = base.get("ref")
+    if isinstance(name, str) and name.casefold() == repo.casefold() and isinstance(ref, str):
+        return ref
+    return None
+
+
 def classify_snapshot(
     policy: dict[str, Any], snapshot: dict[str, Any], *, root: Path
 ) -> dict[str, Any]:
@@ -70,11 +82,15 @@ def classify_snapshot(
     pulls = [item for item in pulls_raw if isinstance(item, dict)]
     repo = str(base["repository"])
 
+    open_bases = {_open_pull_base(pull, repo) for pull in pulls}
     output: list[dict[str, Any]] = []
     for raw in base["branches"]:
         item = dict(raw)
         item["deletion_candidate"] = False
         item["closed_unmerged_pr"] = None
+        if item["classification"] == "UNMERGED_ORPHAN" and item["branch"] in open_bases:
+            item["classification"] = "OPEN_PR"
+            item["evidence"] = ["branch is the base of an open pull request"]
         if item["classification"] == "UNMERGED_ORPHAN":
             exact = _exact_closed_unmerged_prs(
                 pulls, repo, item["branch"], item["head_sha"]
@@ -232,6 +248,9 @@ def _revalidate_delete_entry(
         raise ValidationError(f"terminal delete protected/ambiguous branch refused: {branch}")
     if client.open_pulls_for_branch(branch):
         raise ValidationError(f"terminal delete open pull request appeared for {branch}")
+    query = urllib.parse.urlencode({"state": "open", "base": branch, "per_page": 100})
+    if client.paginate(f"/repos/{client.repo}/pulls?{query}"):
+        raise ValidationError(f"terminal delete open pull request uses {branch} as its base")
     if branch in branch_lifecycle.active_task_branches(root):
         raise ValidationError(f"terminal delete active task claim appeared for {branch}")
 
@@ -247,6 +266,39 @@ def _revalidate_delete_entry(
         raise ValidationError("terminal delete default branch drift detected")
     if branch_lifecycle._ref_sha(client.get_ref(branch)) != expected_sha:
         raise ValidationError(f"terminal delete final SHA drift for {branch}")
+
+    pr_number = entry.get("closed_pr_number")
+    if not isinstance(pr_number, int) or isinstance(pr_number, bool):
+        raise ValidationError(f"terminal delete {branch}: closed_pr_number must be integer")
+
+    pull, _ = client.request(
+        "GET", f"/repos/{client.repo}/pulls/{pr_number}", expected=(200,)
+    )
+    if not isinstance(pull, dict):
+        raise ValidationError(f"terminal delete {branch}: pull request response is not an object")
+    if (
+        _pull_number(pull) != pr_number
+        or _closed_at(pull) is None
+        or _closed_at(pull) != entry.get("closed_at")
+        or pull.get("state") != "closed"
+        or pull.get("merged") is True
+        or pull.get("merged_at") is not None
+        or not branch_lifecycle._same_repo_pull(pull, report["repository"])
+        or branch_lifecycle._pull_branch(pull) != branch
+        or branch_lifecycle._pull_sha(pull) != expected_sha
+    ):
+        raise ValidationError(
+            f"terminal delete {branch}: live closed-PR identity drift detected"
+        )
+
+    body = pull.get("body") if isinstance(pull.get("body"), str) else ""
+    disposition, _ = _event_disposition(body)
+    if disposition == "retain":
+        raise ValidationError(
+            f"terminal delete {branch}: live pull request now explicitly retains the branch"
+        )
+    if entry.get("require_explicit_delete") is True and disposition != "delete":
+        raise ValidationError(f"terminal delete {branch}: live pull request lacks explicit delete disposition")
 
 
 def apply_manifest(
@@ -308,22 +360,32 @@ def recovery_test(client: GitHubClient, default_sha: str, run_id: str, evidence_
     }), encoding="utf-8")
 
 
+def parse_disposition_metadata(body: str) -> tuple[str | None, str | None, str | None]:
+    dispositions = [value.casefold() for value in DISPOSITION_RE.findall(body)]
+    reasons = [value.strip() for value in REASON_RE.findall(body)]
+
+    if not dispositions and not reasons:
+        return None, None, None
+    if len(dispositions) != 1:
+        if set(dispositions) == {"delete", "retain"}:
+            return None, None, "conflicting Branch-Disposition markers"
+        return None, None, "expected exactly one Branch-Disposition marker"
+    if len(reasons) != 1 or not reasons[0]:
+        if not reasons or reasons == [""]:
+            return (
+                None,
+                None,
+                f"Branch-Disposition: {dispositions[0]} requires Branch-Disposition-Reason",
+            )
+        return None, None, "expected exactly one non-empty Branch-Disposition-Reason"
+    return dispositions[0], reasons[0], None
+
+
 def _event_disposition(body: str) -> tuple[str | None, str | None]:
-    delete = bool(DELETE_DISPOSITION_RE.search(body))
-    retain = bool(RETAIN_DISPOSITION_RE.search(body))
-    if delete and retain:
-        raise ValidationError("pull request has conflicting Branch-Disposition markers")
-    reason_match = REASON_RE.search(body)
-    reason = reason_match.group(1).strip() if reason_match else None
-    if delete:
-        if not reason:
-            raise ValidationError("Branch-Disposition: delete requires Branch-Disposition-Reason")
-        return "delete", reason
-    if retain:
-        if not reason:
-            raise ValidationError("Branch-Disposition: retain requires Branch-Disposition-Reason")
-        return "retain", reason
-    return None, None
+    disposition, reason, error = parse_disposition_metadata(body)
+    if error is not None:
+        raise ValidationError(error)
+    return disposition, reason
 
 
 def apply_closed_pr_event(
@@ -369,13 +431,21 @@ def apply_closed_pr_event(
     if not isinstance(current, dict) or current["classification"] != "TERMINAL_CLOSED_UNMERGED":
         raise ValidationError(f"closed-PR cleanup branch is not safely terminal: {branch}")
     pr = current["closed_unmerged_pr"]
-    if current["head_sha"] != sha or not isinstance(pr, dict) or pr["number"] != number:
+    closed_at = _closed_at(pull)
+    if (
+        current["head_sha"] != sha
+        or not isinstance(pr, dict)
+        or pr["number"] != number
+        or closed_at is None
+        or pr["closed_at"] != closed_at
+    ):
         raise ValidationError("closed-PR cleanup exact event/live evidence mismatch")
     entry = {
         "branch": branch,
-        "closed_at": pr["closed_at"],
+        "closed_at": closed_at,
         "closed_pr_number": number,
         "head_sha": sha,
+        "require_explicit_delete": True,
     }
     _revalidate_delete_entry(client, policy, report, entry, root=root)
     client.delete_branch(branch, expected_sha=sha)

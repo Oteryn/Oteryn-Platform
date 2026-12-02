@@ -209,30 +209,26 @@ async fn verification(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(id) = valid {
-        // Start a fresh anonymous session after verification, including when
-        // registration left this browser anonymous. Preserve other live identities.
-        let current = session.account_id().await;
-        if current.is_some_and(|account| account != id) {
-            return message(language, &session, "verify-success", StatusCode::OK).await;
-        }
-        // Carry the legacy return only from this browser's anonymous session.
-        let target = if current.is_none() {
-            session
-                .get(RETURN)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .filter(|value| value.as_str().is_some_and(valid_return))
-        } else {
-            None
-        };
         let referral = session
             .get(REFERRAL)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        crate::session::rotate(&session, crate::session::PrivilegeChange::Logout)
+        let oauth_return = if session.account_id().await.is_none() {
+            session
+                .get(RETURN)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .filter(|target| target.as_str().is_some_and(valid_return))
+        } else {
+            None
+        };
+        if !crate::session::logout_for_verification(&session, id)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if let Some(target) = target {
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            return message(language, &session, "verify-success", StatusCode::OK).await;
+        }
+        if let Some(target) = oauth_return {
             session
                 .set(RETURN, &target)
                 .await

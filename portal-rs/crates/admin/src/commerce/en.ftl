@@ -189,6 +189,13 @@ reconciliation-reversal = Recorded reversal
 reconciliation-net = Payout statement net (minor currency units)
 reconciliation-transactions = Statement transactions
 
+reconciliation-topups = Exhausted browser top-ups
+reconciliation-topups-empty = No browser top-ups available for retry.
+reconciliation-topup-checkout = Checkout operation
+reconciliation-topup-attempts = Delivery attempts
+reconciliation-topup-note = Reason for retry
+reconciliation-topup-retry = Retry wallet delivery
+
 reason-choice = Reason
 reason-refund-requested = Refund requested
 reason-verified = Verified for approval

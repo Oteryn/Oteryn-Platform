@@ -148,6 +148,8 @@ fn origins_and_packages_are_validated() {
     let one = format!(
         r#"[{{"id":"{PACKAGE}","title":"500 coins","coins":500,"price":{{"minor_units":499,"currency":"EUR","exponent":2}},"valid_for_seconds":120}}]"#
     );
+    assert!(parse_packages(&one.replace("500 coins", &"é".repeat(32))).is_some());
+    assert!(parse_packages(&one.replace("500 coins", &"é".repeat(33))).is_none());
     let packages = parse_packages(&one).unwrap();
     assert_eq!(packages[0].price.display(), "4.99 EUR");
     for bad in [

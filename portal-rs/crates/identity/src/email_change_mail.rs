@@ -127,15 +127,19 @@ impl Worker {
             .begin()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
+        // Read the staff markers by name so this worker can run before the
+        // panels migration and after a rollback that leaves its columns in place.
         let row: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
-            "SELECT m.id,m.recipient,m.subject,m.body,
-                    c.initiated_by_staff AND c.owner_approved_at IS NULL
-             FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
-             WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
-               AND c.revert_until>now() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
-               AND (NOT c.initiated_by_staff OR c.owner_approved_at IS NOT NULL
-                    OR (c.expires_at>clock_timestamp() AND m.recipient=c.old_email))
-             ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED",
+            r#"SELECT m.id,m.recipient,m.subject,m.body,proposal.pending
+               FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
+               CROSS JOIN LATERAL (
+                   SELECT to_jsonb(c) @> '{"initiated_by_staff":true,"owner_approved_at":null}'
+                       AS pending
+               ) proposal
+               WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
+                 AND c.revert_until>now() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+                 AND (NOT proposal.pending OR (c.expires_at>clock_timestamp() AND m.recipient=c.old_email))
+               ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED"#,
         )
         .fetch_optional(&mut *tx)
         .await
@@ -287,6 +291,18 @@ mod tests {
             "https://portal.example.invalid/de/account/security/email",
         ] {
             assert_eq!(owner_notice_origin(invalid), None);
+        }
+        for invalid in [
+            "https://portal.example.invalid/en/account/security/email/",
+            "https://portal.example.invalid/pl/account/security/%65mail",
+            "https://portal.example.invalid/extra/../en/account/security/email",
+        ] {
+            assert_eq!(owner_notice_origin(invalid), None, "{invalid}");
+        }
+        for action in ["confirm", "revert"] {
+            let url = format!("{origin}/email-change/{action}/{}", "a".repeat(64));
+            assert_eq!(owner_notice_origin(&url), None);
+            assert_eq!(link_origin(&url), Some(origin));
         }
     }
 }

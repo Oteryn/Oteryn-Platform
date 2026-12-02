@@ -166,10 +166,13 @@ def measure(
     groups = sorted({g for _, g in rules} | {OTHER_GROUP, HISTORY_GROUP})
     result = {g: {"count": 0, "files": 0} for g in groups}
     out = git(root, "grep", "-I", "-i", "-c", "-z", "-e", PATTERN)
-    for record in out.split(b"\n"):
-        if not record:
-            continue
-        raw_path, _, raw_count = record.rpartition(b"\0")
+    start = 0
+    while start < len(out):
+        separator = out.index(b"\0", start)
+        end = out.index(b"\n", separator + 1)
+        raw_path = out[start:separator]
+        raw_count = out[separator + 1:end]
+        start = end + 1
         path, count = raw_path.decode("utf-8", "surrogateescape"), int(raw_count)
         count -= exempt_lines(root, path)
         if count <= 0:

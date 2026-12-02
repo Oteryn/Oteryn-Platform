@@ -189,6 +189,13 @@ reconciliation-reversal = Zarejestrowane odwrócenie płatności
 reconciliation-net = Suma netto wypłaty (najmniejsze jednostki waluty)
 reconciliation-transactions = Transakcje w zestawieniu
 
+reconciliation-topups = Doładowania z wyczerpanym limitem prób
+reconciliation-topups-empty = Brak doładowań do ponowienia.
+reconciliation-topup-checkout = Operacja zakupu
+reconciliation-topup-attempts = Próby dostarczenia
+reconciliation-topup-note = Powód ponowienia
+reconciliation-topup-retry = Ponów dostarczenie do portfela
+
 reason-choice = Powód
 reason-refund-requested = Wniosek o zwrot
 reason-verified = Zweryfikowano do zatwierdzenia

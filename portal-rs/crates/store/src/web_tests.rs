@@ -326,6 +326,27 @@ async fn postgres_pages_authentication_flags_and_pagination() -> TestResult {
             assert!(html.contains("width=device-width"));
         }
     }
+    let ledger = domain(db.pool.clone()).wallet;
+    let history = |path: String| {
+        app.clone().oneshot(
+            HttpRequest::get(path)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    for i in 0..=HISTORY_PAGE_SIZE {
+        ledger
+            .adjust(Uuid::now_v7(), account, 1, account, "test credit")
+            .await?;
+        if i + 1 >= HISTORY_PAGE_SIZE {
+            let html = body(history("/en/shop/history".into()).await?).await?;
+            assert_eq!(
+                html.contains("/en/shop/history?before="),
+                i == HISTORY_PAGE_SIZE
+            );
+        }
+    }
     let browser = app.layer(axum::middleware::from_fn_with_state(
         oteryn_web::chrome::Shell {
             registry: Default::default(),
@@ -1414,18 +1435,18 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
     let status = format!("/en/shop/coins?checkout={intent}");
 
     for (payments, wallet) in [(true, false), (false, true), (true, true)] {
-        let enabled = payments && wallet;
         let app = configured_router_from_lookup(
             db.pool.clone(),
             Some(Arc::new(QuotedCheckout(CheckoutTransferability::Immediate))),
             |key| match key {
                 "OTERYN_SHOP_ENABLED" | "OTERYN_SHOP_TOP_UPS_ENABLED" => Some("true".into()),
-                "OTERYN_PAYMENTS_ENABLED" => Some(payments.to_string()),
-                "OTERYN_WALLET_ENABLED" => Some(wallet.to_string()),
+                "OTERYN_PAYMENTS_ENABLED" if payments => Some("true".into()),
+                "OTERYN_WALLET_ENABLED" if wallet => Some("true".into()),
                 "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.test".into()),
                 _ => None,
             },
         );
+        let enabled = payments && wallet;
         let pay = app
             .clone()
             .oneshot(post_request(
@@ -1434,7 +1455,27 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
                 format!("_csrf={csrf}&action=pay"),
             )?)
             .await?;
-        let page = app
+        if enabled {
+            assert_eq!(pay.status(), StatusCode::SEE_OTHER);
+            assert_eq!(pay.headers()[header::LOCATION], status.as_str());
+            let invalid = app
+                .clone()
+                .oneshot(post_request(
+                    &checkout,
+                    &cookie,
+                    format!("_csrf={csrf}&action=invalid"),
+                )?)
+                .await?;
+            assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        } else {
+            assert_eq!(
+                pay.status(),
+                StatusCode::NOT_FOUND,
+                "payments={payments}, wallet={wallet}"
+            );
+        }
+
+        let checkout_page = app
             .clone()
             .oneshot(
                 HttpRequest::get(&checkout)
@@ -1443,22 +1484,10 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
             )
             .await?;
         if enabled {
-            assert_eq!(pay.status(), StatusCode::SEE_OTHER);
-            assert_eq!(pay.headers()[header::LOCATION], status);
-            assert_eq!(page.status(), StatusCode::OK);
-            assert!(body(page).await?.contains("value=\"pay\""));
-            let invalid = app
-                .clone()
-                .oneshot(post_request(
-                    &checkout,
-                    &cookie,
-                    format!("_csrf={csrf}&action=unknown"),
-                )?)
-                .await?;
-            assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(checkout_page.status(), StatusCode::OK);
+            assert!(body(checkout_page).await?.contains("value=\"pay\""));
         } else {
-            assert_eq!(pay.status(), StatusCode::NOT_FOUND);
-            assert_eq!(page.status(), StatusCode::NOT_FOUND);
+            assert_eq!(checkout_page.status(), StatusCode::NOT_FOUND);
         }
         let status_page = app
             .oneshot(
@@ -1468,11 +1497,9 @@ async fn postgres_sandbox_topup_requires_payments_and_wallet_and_keeps_checkout_
             )
             .await?;
         assert_eq!(status_page.status(), StatusCode::OK);
-        assert!(
-            body(status_page)
-                .await?
-                .contains("Choose a test payment result.")
-        );
+        let html = body(status_page).await?;
+        assert!(html.contains("Choose a test payment result."));
+        assert!(!html.contains("/shop/test-checkout/"));
     }
     db.close().await
 }

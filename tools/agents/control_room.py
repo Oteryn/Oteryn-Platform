@@ -13,6 +13,8 @@ import re
 import sys
 import typing
 
+import checkpoint
+
 ACTIVE_RAW = {
     "active",
     "in_progress",
@@ -64,7 +66,7 @@ class Task:
     heavy_validation_runs: int
     stale_takeover_count: int
     human_interruptions: int
-    schema_valid: bool = True
+    schema_valid: bool = False
     live_valid: bool | None = None
     live_state: str = "NOT_CHECKED"
     live_findings: tuple[str, ...] = ()
@@ -291,6 +293,7 @@ def task_from_file(
     default_lane: str,
     now: datetime.datetime,
     stale_after: int,
+    contract: checkpoint.GovernanceContract,
 ) -> Task:
     text = path.read_text(encoding="utf-8")
     values = scalar_map(text)
@@ -335,6 +338,7 @@ def task_from_file(
         heavy_validation_runs=non_negative_int(values, "heavy_validation_runs"),
         stale_takeover_count=non_negative_int(values, "stale_takeover_count"),
         human_interruptions=non_negative_int(values, "human_interruptions"),
+        schema_valid=not checkpoint.validate_task(path, contract, require_checkpoint=True),
     )
 
 
@@ -353,8 +357,9 @@ def load_tasks(
     for pattern in task_globs:
         paths.update(pathlib.Path.cwd().glob(pattern))
 
+    contract = checkpoint.load_contract()
     return [
-        task_from_file(path, lanes, default_lane, now, stale_after)
+        task_from_file(path, lanes, default_lane, now, stale_after, contract)
         for path in sorted(paths)
         if path.name not in IGNORED_FILENAMES and "/archive/" not in path.as_posix()
     ]

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
+import py_compile
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,9 @@ import subprocess
 import tempfile
 import unittest
 from urllib.parse import urlparse
+from unittest import mock
+
+import policy_consistency
 
 from policy_consistency import (
     BINDING_PATH,
@@ -894,6 +899,30 @@ class PolicyConsistencyTests(unittest.TestCase):
         path.write_text(json.dumps(catalog), encoding="utf-8")
         self.assertIn("duplicate prompt path", self._findings(root))
 
+
+class AuthenticatedSourceLoaderTests(unittest.TestCase):
+    def test_authenticated_source_is_used_even_with_existing_bytecode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            relative = policy_consistency.CENTRAL_MODULE_PATH
+            path = root / relative
+            path.parent.mkdir(parents=True)
+            functions = (
+                "load_policy", "validate_meta_bundle", "validate_provider_binding",
+                "validate_provider_overlay", "validate_task_prompt_text",
+            )
+            cached = "".join(f"def {name}(): return 'cached'\n" for name in functions)
+            path.write_text(cached)
+            py_compile.compile(str(path), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+            source = cached.replace("'cached'", "'source'").encode()
+            path.write_bytes(source)
+            commit = "a" * 40
+            authority = {
+                "commit": commit, "blob_sha256": {str(relative): hashlib.sha256(source).hexdigest()},
+            }
+            with mock.patch.object(policy_consistency, "_git", side_effect=[commit, ""]):
+                module = policy_consistency.load_central_module(root, authority)
+        self.assertEqual("source", module.load_policy())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

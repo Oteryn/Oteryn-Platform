@@ -1600,6 +1600,16 @@ async fn db_wallet_upgrade_preserves_existing_rows_and_uuid_history() {
     .execute(&pool)
     .await
     .unwrap();
+    for migration in [
+        include_str!("../../../migrations/20261105153000_t31_payments.sql"),
+        include_str!("../../../migrations/20261105220232_t32_topups.sql"),
+        include_str!("../../../migrations/20261115110008_fix_08_checkout_and_publication.sql")
+            .split("-- Publication progress")
+            .next()
+            .unwrap(),
+    ] {
+        sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    }
     sqlx::raw_sql("CREATE TABLE purchase_test_accounts(id uuid PRIMARY KEY,state text NOT NULL);CREATE TABLE purchase_test_audit(id uuid PRIMARY KEY)").execute(&pool).await.unwrap();
     sqlx::raw_sql(crate::codes::tests::NO_COIN_DEBT_STUB)
         .execute(&pool)
@@ -2040,6 +2050,50 @@ async fn r9_purchase_respects_reserved_intent_id() {
 }
 
 #[tokio::test]
+async fn store_wire_history_distinguishes_bazaar_coin_operations() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::new().await.expect("real PostgreSQL required");
+    let account = uuid(ACCOUNT).unwrap();
+    db.fund(ACCOUNT, 100).await;
+    let mut tx = db.pool.begin().await.unwrap();
+    for (kind, reason, available, reserved) in [
+        ("reserve", "Bazaar authority v1", -50, 50),
+        ("release", "Bazaar authority v1", 10, -10),
+        ("capture", "Bazaar authority v1", 0, -40),
+        ("reserve", "gold-price:5", -5, 5),
+    ] {
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason) VALUES($1,$2,$3,$4,$5,$6)")
+            .bind(id).bind(kind).bind(account).bind(i64::abs(reserved)).bind(Uuid::now_v7()).bind(reason).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta) VALUES($1,$2,$3,$4,$5)")
+            .bind(Uuid::now_v7()).bind(id).bind(account).bind(available).bind(reserved).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let service = db.service(settings());
+    let response = value(
+        &service
+            .read(&read_request(true, ACCOUNT, "0", 32), true)
+            .await
+            .unwrap(),
+    );
+    let kinds: Vec<_> = array(&response, "entries")
+        .iter()
+        .map(|entry| string(entry, "kind"))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "OTHER",
+            "AUCTION_SETTLE",
+            "AUCTION_RELEASE",
+            "AUCTION_RESERVE",
+            "OPERATOR_ADJUSTMENT"
+        ]
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn package_credit_and_provider_reversal_history() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::new().await.expect("real PostgreSQL required");
@@ -2147,6 +2201,19 @@ async fn premium_time_checkout_grants_extends_replays_and_enforces_limits() {
     );
     assert_eq!(db.wallet().balance(actor).await.unwrap().available, 50000);
     let service = db.service(enabled);
+    sqlx::query("INSERT INTO premium_authority(account_id,last_issued_at) VALUES($1,clock_timestamp()+interval '1 hour')")
+        .bind(actor).execute(&db.pool).await.unwrap();
+    assert!(matches!(
+        service.purchase(&raw).await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(db.wallet().balance(actor).await.unwrap().available, 50000);
+    assert_eq!(db.count("premium_ledger").await, 0);
+    sqlx::query("UPDATE premium_authority SET last_issued_at=NULL WHERE account_id=$1")
+        .bind(actor)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let first = service.purchase(&raw).await.unwrap();
     assert_eq!(string(&value(&first), "result"), "ACCEPTED");
     assert_eq!(service.purchase(&raw).await.unwrap(), first);

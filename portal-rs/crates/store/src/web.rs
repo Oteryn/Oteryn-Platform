@@ -875,6 +875,8 @@ async fn transfer_page(
     p.authorize_transfer = op_auth::enabled();
     oteryn_web::render(&p)
 }
+const HISTORY_PAGE_SIZE: usize = 25;
+
 async fn history(
     State(s): State<Shop>,
     Extension(session): Extension<BrowserSession>,
@@ -896,11 +898,12 @@ async fn history(
     if query.before.is_some_and(|id| !uuid7(id)) {
         return invalid_cursor();
     }
-    let entries = match s.backend.history(a, query.before).await {
+    let mut entries = match s.backend.history(a, query.before).await {
         Ok(e) => e,
         Err(e) => return failure(l, e),
     };
-    if entries.len() == 25 {
+    if entries.len() > HISTORY_PAGE_SIZE {
+        entries.truncate(HISTORY_PAGE_SIZE);
         p.before = entries.last().map(|e| e.id);
     }
     p.entries = match history_view::entries(&s.pool, l, a, entries).await {

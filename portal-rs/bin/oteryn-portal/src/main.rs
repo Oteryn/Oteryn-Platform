@@ -1169,6 +1169,18 @@ mod browser_configuration_tests {
                 .is_some_and(|at| at > configuration)
         );
     }
+
+    #[test]
+    fn serve_mounts_staff_puzzle_publication_under_publish_wiki() -> Result<(), &'static str> {
+        let (_, serve) = include_str!("main.rs")
+            .split_once("async fn run(role: Role)")
+            .ok_or("missing serve composition")?;
+        let (serve, _) = serve
+            .split_once("\ntype ListenerCompletion")
+            .ok_or("missing listener boundary")?;
+        assert!(serve.contains("operator_routes::mount_configured(app, db.clone(),"));
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@
     <dt>{{ locale.text("status") }}</dt><dd data-payment-state>{{ state }}</dd>
   </dl>
   {% if review %}<p>{{ locale.text("sandbox-review") }}</p>{% endif %}
-  {% if awaiting %}
+  {% if sandbox_actions %}
   <div class="op-row">
     <form method="post">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
@@ -31,6 +31,13 @@
       <button class="op-button op-button--secondary" type="submit">{{ locale.text("sandbox-fail") }}</button>
     </form>
   </div>
+  {% endif %}
+  {% if start_stripe %}
+  <form method="post">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="action" value="stripe">
+    <button class="op-button" type="submit">{{ locale.text("stripe-continue") }}</button>
+  </form>
   {% endif %}
   {% if refundable %}
   <form class="op-stack" method="post">

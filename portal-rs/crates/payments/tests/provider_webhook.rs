@@ -88,6 +88,14 @@ impl CoinHost for Host {
     fn ownership(&self, _: Uuid, _: Uuid) -> HostFuture<'_, Ownership> {
         Box::pin(async { Ownership::Owned })
     }
+    fn ownership_in<'a>(
+        &'a self,
+        _: &'a mut PgConnection,
+        payer: Uuid,
+        character: Uuid,
+    ) -> HostFuture<'a, Ownership> {
+        self.ownership(payer, character)
+    }
     fn restriction_in<'a>(
         &'a self,
         _: &'a mut PgConnection,

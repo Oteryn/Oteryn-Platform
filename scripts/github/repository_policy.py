@@ -169,6 +169,22 @@ def branch_protection_drift(
             actual_reviews.get(key),
         )
 
+    allowance_key = "bypass_pull_request_allowances"
+    expected_allowances = expected_reviews.get(allowance_key) or {}
+    actual_allowances = actual_reviews.get(allowance_key) or {}
+    for actor, identity in (("users", "login"), ("teams", "slug"), ("apps", "slug")):
+        expected_actors = expected_allowances.get(actor, [])
+        actual_actors = [
+            item.get(identity) if isinstance(item, dict) else item
+            for item in actual_allowances.get(actor, [])
+        ]
+        append_drift(
+            drift,
+            f"branch_protection.required_pull_request_reviews.{allowance_key}.{actor}",
+            sorted(expected_actors),
+            sorted(actual_actors, key=str),
+        )
+
     for key in (
         "required_linear_history",
         "allow_force_pushes",

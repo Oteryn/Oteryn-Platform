@@ -174,10 +174,6 @@ pub(super) fn compose_support_router(
 }
 
 impl Backend for StaffSupport {
-    fn legacy_character_creation_available(&self) -> bool {
-        false
-    }
-
     fn game_sanction_issuer(&self) -> Option<&dyn GameSanctionIssuer> {
         self.issuer
             .as_ref()

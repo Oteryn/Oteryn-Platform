@@ -442,6 +442,22 @@ async fn postgres_operator_contributions_require_staff_guards()
             StatusCode::SERVICE_UNAVAILABLE
         );
         held.rollback().await?;
+        // A failed publication audit must roll back the puzzle insert.
+        sqlx::query(
+            "ALTER TABLE audit_log ADD CONSTRAINT test_reject_puzzle_audit
+             CHECK (action <> 'puzzles.daily.published')",
+        )
+        .execute(&pool)
+        .await?;
+        assert_eq!(
+            submit(&csrf, payload.clone())
+                .await?
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT test_reject_puzzle_audit")
+            .execute(&pool)
+            .await?;
         let response = submit(&csrf, payload.clone()).await?;
         assert_eq!(response.status(), StatusCode::CREATED);
         let json: serde_json::Value =
@@ -459,9 +475,10 @@ async fn postgres_operator_contributions_require_staff_guards()
         .fetch_one(&pool)
         .await?;
         assert_eq!(audit_actor, actor);
-        assert_eq!(fields, serde_json::json!({
-            "day": day.to_string(), "kind": "quiz", "world_version": world,
-        }));
+        assert_eq!(
+            fields,
+            serde_json::json!({"day": day.to_string(), "kind": "quiz", "world_version": world})
+        );
         Ok::<(), Box<dyn std::error::Error>>(())
     }
     .await;

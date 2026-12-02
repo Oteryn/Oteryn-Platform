@@ -692,7 +692,7 @@ impl Dispatch {
         // Recover either state without resetting the POST budget.
         let job: Option<(Uuid, String, String)> = sqlx::query_as(
             "WITH due AS (
-                 SELECT j.id FROM outbox j
+                 SELECT j.id,o.id AS order_id FROM outbox j
                  JOIN coin_purchase_orders o ON o.id::text=j.idempotency_key
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
                  WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
@@ -724,6 +724,9 @@ impl Dispatch {
         let Some((job, order_key, payload)) = job else {
             return Ok(());
         };
+        if payload.len() > 1024 {
+            return Err(Error::InvalidInput);
+        }
         let refund: Refund = serde_json::from_str(&payload).map_err(|_| Error::InvalidInput)?;
         if refund.order.to_string() != order_key {
             return Err(Error::InvalidInput);

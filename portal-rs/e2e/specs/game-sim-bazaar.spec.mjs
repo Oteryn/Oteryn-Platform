@@ -91,8 +91,9 @@ test('reporting documents unavailable moderation account authority without inven
   const lot=await listing(seller,reporter,lang);
   // moderation_web::configured_router injects PendingIntegration for Accounts
   // and PublicViews. Bazaar transport does not implement those adapters.
-  await reporter.page.goto(`/${lang}/account/bazaar/${lot.id}/report`);
+  expect((await reporter.page.goto(`/${lang}/account/bazaar/${lot.id}/report`)).status()).toBe(200);
   const form=reporter.page.locator('main form');
+  await expect(form).toBeVisible();
   const fields=await form.evaluate(f=>Object.fromEntries(new FormData(f)));
   expect((await post(reporter.page,new URL(reporter.page.url()).pathname,{...fields,category:'fraud',detail:'Synthetic report with sufficient evidence'})).status(),'PendingIntegration must refuse report authority').toBe(403);
   const db=pool();try{expect((await db.query('SELECT id FROM bazaar_reports WHERE listing_id=$1',[lot.id])).rows).toEqual([]);}finally{await db.end();}

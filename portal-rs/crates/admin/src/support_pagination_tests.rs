@@ -465,7 +465,9 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
         let typed_link = format!("/admin/moderation/enforcement/{typed_appeal}");
         let foreign_typed_link = format!("/admin/moderation/enforcement/{foreign_typed_appeal}");
         assert!(!first.contains(&typed_link));
-        assert!(second.contains(&typed_link));
+        assert!(second.contains(&format!(
+            r#"href="{typed_link}">MUTE · Typed appeal reason"#
+        )));
         assert!(!first.contains(&foreign_typed_link));
         assert!(!second.contains(&foreign_typed_link));
         assert!(second.contains("Appeal under review"));

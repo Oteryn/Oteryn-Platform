@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -118,7 +119,7 @@ def validate_closeout_text(text: str, *, source: Path | None = None) -> list[str
         )
 
     for field in ("source_branch_reason", "source_branch_evidence"):
-        value = values.get(field, "").strip()
+        value = checkpoint._scalar(values.get(field, ""))
         if _is_placeholder(value):
             errors.append(f"{location}: {field} must contain non-pending terminal evidence")
     return errors
@@ -167,6 +168,7 @@ def changed_archive_files(
             "git",
             "diff",
             "--name-only",
+            "-z",
             "--diff-filter=AMR",
             base_sha,
             "HEAD",
@@ -174,18 +176,17 @@ def changed_archive_files(
             archive_rel.as_posix(),
         ],
         cwd=repo,
-        text=True,
         capture_output=True,
         check=False,
     )
     if process.returncode != 0:
         raise SourceBranchCloseoutError(
-            f"git diff for changed archive tasks failed: {process.stderr.strip()}"
+            f"git diff for changed archive tasks failed: {os.fsdecode(process.stderr).strip()}"
         )
     result: list[Path] = []
-    for raw in process.stdout.splitlines():
-        rel = Path(raw.strip())
-        if not raw.strip() or rel.suffix != ".md" or rel.name.casefold() == "readme.md":
+    for raw in process.stdout.split(b"\0"):
+        rel = Path(os.fsdecode(raw))
+        if not raw or rel.suffix != ".md" or rel.name.casefold() == "readme.md":
             continue
         path = (repo / rel).resolve()
         try:

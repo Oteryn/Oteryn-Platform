@@ -32,6 +32,7 @@ use uuid::Uuid;
 
 #[path = "enforcement_restore.rs"]
 mod restore;
+pub(crate) use restore::lock_restore;
 pub use restore::{
     lock_expiry_publication, outstanding_count_in_tx, outstanding_in, reopen_in, reopen_in_tx,
 };

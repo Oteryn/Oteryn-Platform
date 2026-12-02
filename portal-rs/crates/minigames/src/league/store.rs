@@ -366,7 +366,7 @@ impl<A: Authority> League<A> {
         )
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM league_audit WHERE ctid IN (SELECT ctid FROM league_audit WHERE occurred_at_unix_ms / 1000 <= $1 LIMIT 256)")
+        sqlx::query("DELETE FROM league_audit WHERE ctid IN (SELECT ctid FROM league_audit WHERE occurred_at_unix_ms / 1000 <= $1 ORDER BY occurred_at_unix_ms / 1000 LIMIT 256)")
             .bind(cutoff)
             .execute(&mut *tx)
             .await?;

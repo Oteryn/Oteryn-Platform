@@ -114,8 +114,14 @@ pub async fn with_chrome(
     language: Option<crate::surface::Language>,
     customize: impl Fn(&mut oteryn_ui::Chrome),
 ) -> Response {
+    let path_language = crate::surface::path_language(request.uri().path());
+    // ServeDir keeps file bytes intact. Localized shop fallback pages are
+    // rendered dynamically under /static and still need the browser shell.
+    if request.uri().path().starts_with("/static/") && path_language.is_none() {
+        return next.run(request).await;
+    }
     let lang = language
-        .or_else(|| crate::surface::path_language(request.uri().path()))
+        .or(path_language)
         .unwrap_or_else(|| crate::surface::negotiate(request.headers()))
         .code();
     let (account, account_id) = if request.method() == axum::http::Method::POST
@@ -156,6 +162,19 @@ pub async fn with_chrome(
             && crate::session::cookie_id(request.headers()).is_err()
         {
             return axum::http::StatusCode::BAD_REQUEST.into_response();
+        }
+        // The Atlas viewer can omit this optional layer when there is no session.
+        if local == "atlas/places"
+            && request
+                .headers()
+                .get("x-oteryn-atlas-layer")
+                .is_some_and(|value| value == "hunting-places")
+        {
+            return (
+                axum::http::StatusCode::NO_CONTENT,
+                [(header::CACHE_CONTROL, "private, no-store")],
+            )
+                .into_response();
         }
         return axum::response::Redirect::to(&format!("/{lang}/login")).into_response();
     }
@@ -771,6 +790,51 @@ mod response_tests {
         assert_eq!(
             axum::body::to_bytes(response.into_body(), 100_000).await?,
             PAGE
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn static_html_uses_the_same_representation_for_full_and_range_requests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = "/static/design/index.html";
+        let static_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../static");
+        let raw = include_bytes!("../../../static/design/index.html");
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let app = Router::new()
+            .nest_service("/static", tower_http::services::ServeDir::new(static_dir))
+            .layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry: Registry::default(),
+                    sessions: SessionLayer::new(pool),
+                },
+                middleware,
+            ));
+        let full = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(full.status(), StatusCode::OK);
+        let range = app
+            .oneshot(
+                Request::get(path)
+                    .header(header::RANGE, "bytes=0-63")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(range.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range.headers()[header::CONTENT_RANGE],
+            format!("bytes 0-63/{}", raw.len())
+        );
+        let full = axum::body::to_bytes(full.into_body(), 100_000).await?;
+        assert!(
+            full.as_ref() == raw,
+            "full HTML must preserve the file bytes"
+        );
+        assert_eq!(
+            axum::body::to_bytes(range.into_body(), 64).await?.as_ref(),
+            &raw[..64]
         );
         Ok(())
     }

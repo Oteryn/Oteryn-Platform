@@ -68,6 +68,37 @@ struct Database {
     trusted: Arc<Trusted>,
     board: Board,
 }
+
+#[tokio::test]
+async fn posting_limits_use_account_and_time_index_ranges() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let mut tx = db.pool.begin().await.unwrap();
+    // The fixture is small. Compare the usable index bounds independently of cost.
+    sqlx::query("SET LOCAL enable_seqscan=off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for (query, column) in [
+        (party_store::COUNT_ACTIVE_POSTS, "expires_at"),
+        (party_store::COUNT_RECENT_POSTS, "created_at"),
+    ] {
+        let plan: Vec<String> =
+            sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN (COSTS OFF) {query}")))
+                .bind(db.trusted.owner)
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        assert!(
+            plan.iter().any(|line| line.contains("Index Cond:")
+                && line.contains("account_id")
+                && line.contains(&format!("{column} >"))),
+            "{plan:#?}"
+        );
+    }
+    tx.rollback().await.unwrap();
+    db.close().await;
+}
+
 impl Database {
     async fn open() -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {

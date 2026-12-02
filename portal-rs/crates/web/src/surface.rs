@@ -524,9 +524,20 @@ mod tests {
 
     #[tokio::test]
     async fn shop_fallback_serves_a_complete_localized_document() -> TestResult {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let mut registry = oteryn_ui::Registry::default();
+        registry.login = true;
+        let app = crate::router(AppState { db: pool.clone() }, "../../static").layer(
+            middleware::from_fn_with_state(
+                crate::chrome::Shell {
+                    registry,
+                    sessions: crate::session::SessionLayer::new(pool),
+                },
+                crate::chrome::middleware,
+            ),
+        );
         for lang in ["pl", "en"] {
             let path = format!("/static/thais/shop-{lang}.html");
-            let app = app()?;
             let response = app
                 .clone()
                 .oneshot(HttpRequest::get(&path).body(Body::empty())?)
@@ -540,8 +551,13 @@ mod tests {
             assert!(body.contains(&format!("<h1>{title}</h1>")));
             assert!(body.contains("id=\"portal-header\""));
             assert!(body.contains("role=\"status\""));
+            assert!(body.contains(&format!(
+                "href=\"/{lang}/login\">{}</a>",
+                oteryn_ui::text(lang, "shell-login")
+            )));
 
             let response = app
+                .clone()
                 .oneshot(HttpRequest::head(&path).body(Body::empty())?)
                 .await?;
             assert_eq!(response.status(), StatusCode::OK);

@@ -869,6 +869,7 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         let (status, html) = journal_request(&smtp, &page, "a", None).await?;
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains(opt_in_label));
+        assert!(html.contains(r#"name="enabled" value="true">"#));
         for (body, status) in [
             ("_csrf=wrong&enabled=true", StatusCode::FORBIDDEN),
             (malformed.as_str(), StatusCode::UNPROCESSABLE_ENTITY),
@@ -898,10 +899,20 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         );
         assert!(service.email_enabled(id(1)).await?);
         assert_eq!(
+            journal_request(&app, &email, "a", Some(&format!("{csrf}&enabled=false")))
+                .await?
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert!(service.email_enabled(id(1)).await?);
+        assert_eq!(
             journal_request(&app, &email, "a", Some(&csrf)).await?.0,
             StatusCode::NO_CONTENT
         );
         assert!(!service.email_enabled(id(1)).await?);
+        let (status, html) = journal_request(&app, &page, "a", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!html.contains(r#"action="reports/email""#));
     }
 
     let form = format!("_csrf={}&body=journal-note", "c".repeat(64));

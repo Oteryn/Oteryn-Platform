@@ -528,19 +528,72 @@ async fn postgres_close_proof_requery_finalize_and_atomic_audit() -> TestResult 
     db.close().await
 }
 #[tokio::test]
-async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio() -> TestResult {
+async fn postgres_retained_close_finalizes_only_after_fresh_restore_projections() -> TestResult {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let recovery = Arc::new(Recovery(AtomicU64::new(3)));
-    let b = Arc::new(
-        GameBoundary::new(
-            settings(),
-            Arc::new(Local),
-            recovery.clone(),
-            seed().verifying_key(),
-            "oteryn:character-authority:primary".into(),
-        )?
-        .with_portfolio_authority("oteryn:portfolio-authority".into()),
-    );
+    let b = boundary(settings(), recovery.clone());
+    let s = service(&db, b.clone());
+    let account = db.account().await?;
+    let (_, intent) = issue(&db, &s, account).await;
+    let (receipt, mut projection) = publish(&db, &b, &intent, true).await;
+
+    recovery.0.store(5, Ordering::SeqCst);
+    b.ingest_receipt(&db.pool, &receipt, &seed().sign(&receipt).to_bytes())
+        .await?;
+    assert_eq!(s.run_worker(100).await?.blocked, 1);
+
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    let (_, _, mut watermark) = publications(&intent, now, &b.authority);
+    projection.projection_epoch = "4".into();
+    projection.source_observed_at = now.to_string();
+    let snapshot = serde_json::to_vec(&projection)?;
+    b.ingest_projection(&db.pool, &snapshot, &seed().sign(&snapshot).to_bytes())
+        .await?;
+    watermark.projection_epoch = projection.projection_epoch;
+    let watermark = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &watermark, &seed().sign(&watermark).to_bytes())
+        .await?;
+    assert_eq!(s.run_worker(100).await?.blocked, 1);
+
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
+        .bind(account).bind(now).execute(&db.pool).await?;
+    assert_eq!(s.run_worker(100).await?.finalized, 1);
+
+    let receipts: Vec<Vec<u8>> = sqlx::query_scalar("SELECT receipt FROM plat3_closure_receipts")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(receipts, vec![receipt]);
+    let resolve: Vec<u8> = sqlx::query_scalar(
+        "SELECT intent FROM plat3_closure_commands WHERE command='ResolveAccountClosure'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(Intent::parse(&resolve)?.expected_recovery_generation, "5");
+    db.close().await
+}
+
+#[tokio::test]
+async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let portfolio_authority = "oteryn:portfolio-authority";
+    let boundary_at = |generation: &str| -> Result<Arc<GameBoundary>> {
+        runtime::Config::load(|key| match key {
+            "PORTAL_ACCOUNT_CLOSURE_ENABLED" => Some("true".into()),
+            "PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION" => Some(generation.into()),
+            "PORTAL_ACCOUNT_CLOSURE_PUBLIC_KEY_HEX" => {
+                Some(wire::hex(seed().verifying_key().as_bytes()))
+            }
+            "OTERYN_LCFA_SOURCE_AUTHORITY" => Some(portfolio_authority.into()),
+            _ => None,
+        })?
+        .boundary(Arc::new(Local), true)?
+        .ok_or(Error::Disabled)
+    };
+    let b = boundary_at("3")?;
     let s = service(&db, b.clone());
     let account = db.account().await?;
     let (_, intent) = issue(&db, &s, account).await;
@@ -550,17 +603,18 @@ async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio(
     let (receipt, mut projection, mut watermark) = publications(&intent, now, &b.authority);
     publish_empty_portfolio(&db, &b, &intent, now).await;
 
-    recovery.0.store(5, Ordering::SeqCst);
+    let b = boundary_at("5")?;
+    let s = service(&db, b.clone());
     assert!(matches!(
         b.ingest_receipt(&db.pool, &receipt, &[0; 64]).await,
         Err(Error::Unauthorized)
     ));
-    for incorrect_generation in ["4", "6"] {
-        let mut invalid = Receipt::parse(&receipt)?;
-        invalid.recovery_generation = incorrect_generation.into();
-        let invalid = serde_json::to_vec(&invalid)?;
+    for generation in ["4", "6"] {
+        let mut wrong_generation = Receipt::parse(&receipt)?;
+        wrong_generation.recovery_generation = generation.into();
+        let raw = serde_json::to_vec(&wrong_generation)?;
         assert!(matches!(
-            b.ingest_receipt(&db.pool, &invalid, &seed().sign(&invalid).to_bytes())
+            b.ingest_receipt(&db.pool, &raw, &seed().sign(&raw).to_bytes())
                 .await,
             Err(Error::Conflict)
         ));
@@ -690,7 +744,7 @@ async fn r2_operator_releases_historical_close_only_with_fresh_matching_proof() 
     assert!(matches!(
         b.reconcile_quarantine(&db.pool, actor, termination.id, &digest(&archived))
             .await,
-        Err(Error::UnknownState | Error::Conflict)
+        Err(Error::UnknownState)
     ));
     assert!(
         b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
@@ -2499,5 +2553,109 @@ async fn postgres_operator_reconciles_only_matching_current_closure_evidence() -
     assert!(b.inspect_quarantine(&db.pool, actor, t.id).await?.is_none());
     assert!(s.finalize(account).await?);
     assert!(!s.finalize(account).await?);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_operator_reconciles_retained_close_only_with_fresh_restore_projections()
+-> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+    let b = boundary(settings(), recovery.clone());
+    let s = service(&db, b.clone());
+    let actor = db.account().await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(actor).execute(&db.pool).await?;
+    let account = db.account().await?;
+    let (termination, intent) = issue(&db, &s, account).await;
+    let (_, mut projection) = publish(&db, &b, &intent, true).await;
+
+    let mut conflicting = projection.clone();
+    conflicting.closures.clear();
+    let raw = serde_json::to_vec(&conflicting)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+            .await,
+        Err(Error::Conflict)
+    ));
+    recovery.0.store(5, Ordering::SeqCst);
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    let (_, _, mut watermark) = publications(&intent, now, &b.authority);
+    projection.source_observed_at = now.to_string();
+    projection.projection_revision =
+        (wire::number(&projection.projection_revision, true)? + 1).to_string();
+    let same_epoch = serde_json::to_vec(&projection)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &same_epoch, &seed().sign(&same_epoch).to_bytes())
+            .await,
+        Err(Error::UnknownState)
+    ));
+    let raw = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &raw, &seed().sign(&raw).to_bytes())
+        .await?;
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
+        .bind(account).bind(now).execute(&db.pool).await?;
+    // A fresh roster cannot make a same-epoch closure projection usable after restore.
+    let hash = digest(&same_epoch);
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+            .await,
+        Err(Error::UnknownState | Error::Conflict)
+    ));
+
+    projection.projection_epoch = "4".into();
+    projection.projection_revision = "1".into();
+    let fresh = serde_json::to_vec(&projection)?;
+    assert!(matches!(
+        b.ingest_projection(&db.pool, &fresh, &seed().sign(&fresh).to_bytes())
+            .await,
+        Err(Error::UnknownState)
+    ));
+    watermark.projection_epoch = projection.projection_epoch;
+    let watermark = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &watermark, &seed().sign(&watermark).to_bytes())
+        .await?;
+    // An epoch advance withdraws the roster cut until its snapshot catches up.
+    sqlx::query(
+        "UPDATE account_character_feed SET highest_epoch='5',watermark_epoch='5' WHERE id=1",
+    )
+    .execute(&db.pool)
+    .await?;
+    let hash = digest(&fresh);
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+            .await,
+        Err(Error::UnknownState | Error::Conflict)
+    ));
+
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='5' WHERE account_id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash[..31])
+            .await,
+        Err(Error::InvalidInput)
+    ));
+    assert!(
+        b.inspect_quarantine(&db.pool, actor, termination.id)
+            .await?
+            .ok_or("quarantine cleared without both fresh projections")?
+            .projection_quarantined
+    );
+    assert!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+            .await?
+    );
+    assert!(
+        b.inspect_quarantine(&db.pool, actor, termination.id)
+            .await?
+            .is_none()
+    );
+    assert_eq!(s.run_worker(100).await?.finalized, 1);
     db.close().await
 }

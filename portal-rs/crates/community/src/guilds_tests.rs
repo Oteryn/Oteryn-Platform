@@ -229,17 +229,23 @@ async fn postgres_guild_ingest_privacy_replay_and_fence() -> TestResult {
     assert_eq!(status, StatusCode::OK);
     assert!(roster.contains("Aldric"));
     assert!(!roster.contains("Hidden Member"));
-    for (path, marker) in [
-        ("/guilds", "/en/guilds/Red%20Rose"),
-        ("/guilds/Red%20Rose", "Aldric"),
+    for (path, markers) in [
+        ("/guilds", ["Red Rose", "/en/guilds/Red%20Rose"].as_slice()),
+        ("/guilds/Red%20Rose", ["Aldric"].as_slice()),
     ] {
         let (status, html) = legacy_english(pages(), path).await;
         assert_eq!(status, StatusCode::OK, "{path}");
         assert!(html.contains("<html lang=\"en\">"));
-        assert!(html.contains(marker));
+        for &marker in markers {
+            assert!(html.contains(marker), "{path}");
+        }
     }
     assert_eq!(
         legacy_english(pages(), "/guilds/Red%00Rose").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        legacy_english(pages(), "/guilds/Red%2FRose").await.0,
         StatusCode::BAD_REQUEST
     );
     for name in ["Red%20Rose", "Missing"] {

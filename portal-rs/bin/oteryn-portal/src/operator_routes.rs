@@ -78,12 +78,11 @@ pub(crate) fn mount_configured(
             .filter(|value| !value.is_empty())
             .map(Into::into)
     };
-    let world = lookup("OTERYN_WORLD_ENABLED");
-    let legacy_world = lookup("PORTAL_WORLD_ENABLED");
-    let world_enabled = (world.is_some() || legacy_world.is_some())
-        && world.as_deref().is_none_or(|value| value == "true")
-        && legacy_world.as_deref().is_none_or(|value| value == "1");
-    let puzzles = (enabled("OTERYN_DAILY_PUZZLES_ENABLED") && world_enabled).then(|| {
+    let puzzle_flags = puzzles::Flags {
+        daily_puzzles: enabled("OTERYN_DAILY_PUZZLES_ENABLED")
+            && oteryn_world::configured_world_enabled_from(lookup),
+    };
+    let puzzles = puzzle_flags.daily_puzzles.then(|| {
         let world = oteryn_world::WorldStore::new(
             pool.clone(),
             oteryn_world::WorldOptions { enabled: true },
@@ -92,9 +91,7 @@ pub(crate) fn mount_configured(
             puzzles::publication_router(
                 pool.clone(),
                 world,
-                puzzles::Flags {
-                    daily_puzzles: true,
-                },
+                puzzle_flags,
                 PublicationDirectories {
                     atlas: directory("OTERYN_ATLAS_DIRECTORY"),
                     sprites: directory("OTERYN_PUZZLE_SPRITES_DIRECTORY"),
@@ -139,4 +136,43 @@ pub(crate) fn mount(
         }
     }
     Ok(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn configured_staff_puzzle_route_requires_effective_world()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        for (primary, legacy, expected) in [
+            (Some("true"), Some("0"), StatusCode::NOT_FOUND),
+            (None, None, StatusCode::NOT_FOUND),
+            // The enabled route still refuses an unauthenticated POST without CSRF.
+            (None, Some("1"), StatusCode::FORBIDDEN),
+        ] {
+            let app = mount_configured(Router::new(), pool.clone(), &|key| match key {
+                "OTERYN_ADMIN_PANEL" | "OTERYN_DAILY_PUZZLES_ENABLED" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_WORLD_ENABLED" => primary.map(str::to_owned),
+                "PORTAL_WORLD_ENABLED" => legacy.map(str::to_owned),
+                _ => None,
+            })?;
+            let response = app
+                .oneshot(
+                    Request::post("/admin/puzzles/publish")
+                        .header("host", "staff.test")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected);
+        }
+        Ok(())
+    }
 }

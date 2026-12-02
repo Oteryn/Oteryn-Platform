@@ -139,7 +139,7 @@ impl CoinReservations {
         }
         let total: i64 = sqlx::query_scalar("SELECT COALESCE(sum(available_delta::numeric+reserved_delta),0)::bigint FROM wallet_entries WHERE account_id=$1")
             .bind(s.seller).fetch_one(&mut *db).await?;
-        let incoming = oteryn_wallet::incoming_capacity_in(db, s.seller)
+        let incoming = oteryn_wallet::reserved_incoming_capacity_in(db, s.seller)
             .await
             .map_err(wallet_error)?;
         if total
@@ -600,14 +600,8 @@ impl Reservations for CoinReservations {
         } else {
             Self::entry(db, op, s.buyer, excess, -held).await?;
         }
-        // Consume only our promise under both wallet locks, in the payout
-        // transaction; every other pending sale retains its capacity.
-        sqlx::query("DELETE FROM wallet_incoming_capacity WHERE id=$1 AND account_id=$2")
-            .bind(s.id)
-            .bind(s.seller)
-            .execute(&mut *db)
-            .await?;
-        // Proceeds are a credit: they repay the seller's coin debt first.
+        // Consume only this verified payout's promise under both wallet locks.
+        // Proceeds repay the seller's coin debt first.
         let character: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM bazaar_listings WHERE id=$1 AND kind='character')",
         )
@@ -615,7 +609,7 @@ impl Reservations for CoinReservations {
         .fetch_one(&mut *db)
         .await?;
         if tracked && character {
-            oteryn_wallet::bazaar_funding::credit_sale_in(
+            oteryn_wallet::bazaar_funding::credit_reserved_sale_in(
                 db,
                 op,
                 s.id,
@@ -626,7 +620,7 @@ impl Reservations for CoinReservations {
             .await
             .map_err(wallet_error)?;
         } else {
-            oteryn_wallet::credit_in(db, op, s.seller, s.seller_net)
+            oteryn_wallet::credit_reserved_payout_in(db, op, s.id, s.seller, s.seller_net)
                 .await
                 .map_err(wallet_error)?;
         }

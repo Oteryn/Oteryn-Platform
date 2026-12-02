@@ -108,6 +108,12 @@ impl Database {
             include_str!("../../../migrations/20261105160000_t27_premium_ledger.sql"),
             include_str!("../../../migrations/20261105155204_t55_codes.sql"),
             NO_COIN_DEBT_STUB,
+            include_str!("../../../migrations/20261105153000_t31_payments.sql"),
+            include_str!("../../../migrations/20261105220232_t32_topups.sql"),
+            include_str!("../../../migrations/20261115110008_fix_08_checkout_and_publication.sql")
+                .split("-- Publication progress")
+                .next()
+                .unwrap(),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.unwrap();
         }
@@ -1017,6 +1023,71 @@ async fn r8_distinct_issuance_requests_create_two_batches() {
             .await
             .unwrap(),
         2
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn premium_redemption_uses_its_own_grant_key() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Database::create().await else {
+        return;
+    };
+    let staff = staff();
+    let service = db.service();
+    let generated = service
+        .generate(&staff, &batch(Kind::PremiumDays), 1)
+        .await
+        .unwrap();
+    let req = request(&generated.codes[0]);
+    let mut tx = db.pool.begin().await.unwrap();
+    db.premium()
+        .mutate_in(
+            &mut tx,
+            &premium::Operator {
+                actor: staff.actor,
+                confirmed_mfa: true,
+                permission: "products.premium.manage".into(),
+            },
+            &premium::Mutation {
+                account: req.account,
+                request: req.key,
+                change: premium::Change::Grant(7),
+                reason: "Gift code redemption".into(),
+            },
+        )
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let receipt = service.redeem(&req).await.unwrap();
+    assert_eq!(service.redeem(&req).await.unwrap(), receipt);
+    assert_eq!(db.count("premium_ledger").await, 2);
+    assert_eq!(db.count("code_redemptions").await, 1);
+    let days: i32 =
+        sqlx::query_scalar("SELECT duration_days FROM premium_ledger WHERE request_id=$1")
+            .bind(receipt.redemption_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(days, 7);
+    assert_eq!(
+        service
+            .redeem(&Redemption {
+                account: account(),
+                ..req.clone()
+            })
+            .await,
+        Err(Error::Conflict)
+    );
+    assert_eq!(
+        service
+            .redeem(&Redemption {
+                key: Uuid::nil(),
+                ..req
+            })
+            .await,
+        Err(Error::Invalid)
     );
     db.close().await;
 }

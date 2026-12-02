@@ -836,7 +836,7 @@ impl Retention {
                 .fetch_one(&mut *tx)
                 .await?;
         schema::ensure(clock > 0)?;
-        sqlx::query("DELETE FROM league_audit WHERE ctid IN (SELECT ctid FROM league_audit WHERE occurred_at_unix_ms/1000 <= $1 LIMIT 256)")
+        sqlx::query("DELETE FROM league_audit WHERE ctid IN (SELECT ctid FROM league_audit WHERE occurred_at_unix_ms / 1000 <= $1 ORDER BY occurred_at_unix_ms / 1000 LIMIT 256)")
             .bind(clock.saturating_sub(90 * 86400))
             .execute(&mut *tx)
             .await?;

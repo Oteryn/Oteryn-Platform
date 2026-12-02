@@ -1,5 +1,6 @@
 //! Durable E7 operator alarms for published commands without current receipts.
 
+use crate::sanctions::enforcement::{Error, lock_restore};
 use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -16,32 +17,32 @@ impl Scan {
         Self { pool }
     }
 
-    pub async fn overdue(&self) -> Result<Vec<Uuid>, sqlx::Error> {
+    /// Record one batch of due alarms using the database clock.
+    pub async fn overdue(&self) -> Result<Vec<Uuid>, Error> {
         let now = sqlx::query_scalar("SELECT statement_timestamp()")
             .fetch_one(&self.pool)
             .await?;
         self.overdue_at(now).await
     }
 
-    pub(crate) async fn overdue_at(&self, now: OffsetDateTime) -> Result<Vec<Uuid>, sqlx::Error> {
+    pub(crate) async fn overdue_at(&self, now: OffsetDateTime) -> Result<Vec<Uuid>, Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-
-        // Match receipt admission's lock order. A restore must not re-arm an
-        // operation between checking its active epoch and consuming its candidate.
-        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE")
-            .fetch_one(&mut *tx)
-            .await?;
-
+        // Match receipt admission's lock order. Exclude restores until after
+        // committing the alarms and skip any receipt currently being written.
+        lock_restore(&mut tx, false).await?;
         let operations: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT candidate.operation_id FROM support_enforcement_result_candidates candidate
-             JOIN support_enforcement_commands command USING (operation_id)
-             WHERE candidate.published_at <= $1::timestamptz - interval '5 minutes'
-             ORDER BY candidate.published_at, candidate.operation_id
-             LIMIT $2 FOR UPDATE OF command SKIP LOCKED",
+            "SELECT locked.operation_id
+             FROM support_enforcement_result_candidates due
+             CROSS JOIN LATERAL (
+                 SELECT operation_id FROM support_enforcement_commands
+                 WHERE operation_id = due.operation_id FOR UPDATE SKIP LOCKED
+             ) locked
+             WHERE due.published_at <= $1::timestamptz - interval '5 minutes'
+             ORDER BY due.published_at, due.operation_id LIMIT $2",
         )
         .bind(now)
         .bind(BATCH_SIZE)
@@ -65,9 +66,9 @@ impl Scan {
                  SELECT 'support.enforcement_result_overdue', operation_id::text, 'null'::jsonb,
                         jsonb_build_object('published_at', published_at), uuidv7(), $2
                  FROM resultless
-                 RETURNING id, target
+                 RETURNING id, target::uuid AS operation_id
              )
-             SELECT target::uuid, pg_notify('oteryn_operator_alerts', id::text) FROM alarms",
+             SELECT operation_id, pg_notify('oteryn_operator_alerts', id::text) FROM alarms",
         )
         .bind(&operations)
         .bind(now)

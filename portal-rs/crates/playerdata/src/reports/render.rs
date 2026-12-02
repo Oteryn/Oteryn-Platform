@@ -48,7 +48,7 @@ pub fn message(locale: Locale, key: &str) -> Result<String> {
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><p>{{ start_date }} – {{ end_date }} UTC</p><p><a href=\"reports/weekly-note?week={{ start }}\">{{ weekly_notes }}</a></p><dl><dt>{{ sessions }}</dt><dd>{{ count }}</dd><dt>{{ duration }}</dt><dd>{{ seconds }}</dd><dt>{{ gained }}</dt><dd>{{ gain }}</dd><dt>{{ lost }}</dt><dd>{{ loss }}</dd></dl><nav aria-label=\"{{ title }}\"><a href=\"?week={{ start }}&amp;format=json\">JSON</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=sessions\">CSV ({{ sessions }})</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=drops\">CSV ({{ drops }})</a></nav><ul>{% for session in report.sessions %}<li>{{ session.id }} <a href=\"reports/notes?kind=session&amp;id={{ session.id }}\">{{ note_label }}</a> <a href=\"reports/notes?kind=character&amp;id={{ session.character_id }}\">{{ character_note }}</a></li>{% endfor %}</ul>{% if weekly_email || email_enabled %}<form class=\"op-stack\" method=\"post\" action=\"reports/email\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\">{% if weekly_email %}<label><input type=\"checkbox\" name=\"enabled\" value=\"true\"{% if email_enabled %} checked{% endif %}>{{ optin }}</label><button class=\"op-button\">{{ preferences }}</button>{% else %}<button class=\"op-button\">{{ optout }}</button>{% endif %}</form>{% endif %}</main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/app.css\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><body class=\"op-theme\"><main class=\"op-stack\"><h1>{{ title }}</h1><p>{{ start_date }} – {{ end_date }} UTC</p><p><a href=\"reports/weekly-note?week={{ start }}\">{{ weekly_notes }}</a></p><dl><dt>{{ sessions }}</dt><dd>{{ count }}</dd><dt>{{ duration }}</dt><dd>{{ seconds }}</dd><dt>{{ gained }}</dt><dd>{{ gain }}</dd><dt>{{ lost }}</dt><dd>{{ loss }}</dd></dl><nav aria-label=\"{{ title }}\"><a href=\"?week={{ start }}&amp;format=json\">JSON</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=sessions\">CSV ({{ sessions }})</a> <a href=\"?week={{ start }}&amp;format=csv&amp;dataset=drops\">CSV ({{ drops }})</a></nav><ul>{% for session in report.sessions %}<li>{{ session.id }} <a href=\"reports/notes?kind=session&amp;id={{ session.id }}\">{{ note_label }}</a> <a href=\"reports/notes?kind=character&amp;id={{ session.character_id }}\">{{ character_note }}</a></li>{% endfor %}</ul>{% if weekly_email || email_enabled %}<form class=\"op-stack\" method=\"post\" action=\"reports/email\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\">{% if weekly_email %}<label><input type=\"checkbox\" name=\"enabled\" value=\"true\"{% if email_enabled %} checked{% endif %}>{{ optin }}</label>{% endif %}<button class=\"op-button\">{{ email_button }}</button></form>{% endif %}</main></body></html>",
     ext = "html"
 )]
 struct Weekly<'a> {
@@ -74,8 +74,7 @@ struct Weekly<'a> {
     loss: &'a str,
     csrf: &'a str,
     optin: String,
-    preferences: String,
-    optout: String,
+    email_button: String,
 }
 pub fn weekly(
     locale: Locale,
@@ -113,8 +112,14 @@ pub fn weekly(
         loss: &report.experience_lost,
         csrf,
         optin: message(locale, "optin")?,
-        preferences: message(locale, "preferences")?,
-        optout: message(locale, "optout")?,
+        email_button: message(
+            locale,
+            if weekly_email {
+                "preferences"
+            } else {
+                "optout"
+            },
+        )?,
     }
     .render()
     .map_err(|_| Error::Unavailable)
