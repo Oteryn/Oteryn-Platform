@@ -195,6 +195,8 @@ pub enum SudoReturn {
     Closure,
     #[serde(rename = "native-devices")]
     NativeDevices,
+    #[serde(rename = "sanction-reviews")]
+    SanctionReviews,
 }
 
 impl SudoReturn {
@@ -204,6 +206,7 @@ impl SudoReturn {
             Self::Export => "account/privacy/export",
             Self::Closure => "account/privacy/delete",
             Self::NativeDevices => "account/security/native-devices",
+            Self::SanctionReviews => return format!("/admin/console/sanctions?lang={lang}"),
         };
         format!("/{lang}/{path}")
     }
@@ -214,6 +217,7 @@ impl SudoReturn {
             Self::Export => "?return_to=export",
             Self::Closure => "?return_to=closure",
             Self::NativeDevices => "?return_to=native-devices",
+            Self::SanctionReviews => "?return_to=sanction-reviews",
         }
     }
 

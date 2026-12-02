@@ -191,7 +191,7 @@ impl Service {
         })
     }
 
-    /// A pending permanent decision is immutable. Approval always addresses its exact version.
+    /// A pending permanent decision cannot be edited. Approval addresses its exact version.
     pub async fn approve(
         &self,
         context: CheckContext,
@@ -279,8 +279,13 @@ impl Service {
             return Err(Error::Denied);
         }
         let next = if approve { "active" } else { "revoked" };
-        sqlx::query("UPDATE sanctions SET status=$2,approved_by=CASE WHEN $3 THEN $4 ELSE approved_by END,lock_version=lock_version+1,updated_at=clock_timestamp() WHERE id=$1")
+        let withdrawn = !approve && status == "pending";
+        if withdrawn {
+            withdraw_pending(&mut tx, id).await?;
+        } else {
+            sqlx::query("UPDATE sanctions SET status=$2,approved_by=CASE WHEN $3 THEN $4 ELSE approved_by END,lock_version=lock_version+1,updated_at=clock_timestamp() WHERE id=$1")
             .bind(id).bind(next).bind(approve).bind(context.account).execute(&mut *tx).await?;
+        }
         record(
             &mut tx,
             context,
@@ -288,6 +293,8 @@ impl Service {
             id,
             if approve {
                 "support.enforcement_approved"
+            } else if withdrawn {
+                "support.enforcement_withdrawn"
             } else {
                 "support.enforcement_revoked"
             },
@@ -618,7 +625,7 @@ impl Service {
             "SELECT status,lock_version,category,
                     floor(extract(epoch FROM effective_at)*1000)::bigint AS effective_at_ms,
                     floor(extract(epoch FROM expires_at)*1000)::bigint AS expires_at_ms,
-                    created_by,public_reason
+                    created_by,public_reason,withdrawn
              FROM sanctions WHERE id=$1 AND account_id=$2 FOR UPDATE",
         )
         .bind(id)
@@ -679,7 +686,7 @@ impl Service {
                 .lock_version
                 .checked_add(workflow.as_ref().map_or(1, |w| w.1) - 1)
                 .ok_or(StaffError::Conflict)?;
-            if shown != version {
+            if shown != version || row.withdrawn {
                 return Err(StaffError::Conflict);
             }
         }
@@ -786,6 +793,15 @@ impl Service {
                 }
                 "active".to_owned()
             }
+            Command::WithdrawSanction => {
+                let row = current.as_ref().ok_or(StaffError::NotFound)?;
+                command.transition(&row.status)?;
+                withdraw_pending(tx, id)
+                    .await
+                    .map_err(|_| StaffError::Unavailable)?;
+                notify_player = false;
+                "revoked".to_owned()
+            }
             Command::Appeal { .. } => {
                 let row = current.as_ref().ok_or(StaffError::NotFound)?;
                 if row.status == "pending" {
@@ -803,17 +819,17 @@ impl Service {
             }
             _ => return Err(StaffError::Invalid),
         };
-        let body = match command {
-            Command::Sanction { public_reason, .. } => public_reason.trim().to_owned(),
-            Command::ApproveSanction => current
-                .as_ref()
-                .ok_or(StaffError::NotFound)?
-                .public_reason
-                .clone(),
-            Command::Appeal { appeal_outcome, .. } => appeal_outcome.trim().to_owned(),
-            _ => return Err(StaffError::Invalid),
-        };
         if notify_player {
+            let body = match command {
+                Command::Sanction { public_reason, .. } => public_reason.trim().to_owned(),
+                Command::ApproveSanction => current
+                    .as_ref()
+                    .ok_or(StaffError::NotFound)?
+                    .public_reason
+                    .clone(),
+                Command::Appeal { appeal_outcome, .. } => appeal_outcome.trim().to_owned(),
+                _ => return Err(StaffError::Invalid),
+            };
             notify(tx, notifications, target, |locale| {
                 if let Command::Appeal { appeal_status, .. } = command {
                     let locale = crate::reports::web::Locale::from(locale);
@@ -1046,6 +1062,7 @@ struct StaffSanction {
     expires_at_ms: Option<i64>,
     created_by: Uuid,
     public_reason: String,
+    withdrawn: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -1157,4 +1174,15 @@ async fn register_appeal(
         .register(tx, id, owner)
         .await
         .map_err(|_| oteryn_admin::support::Error::Unavailable)
+}
+
+async fn withdraw_pending(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE sanctions SET status='revoked',withdrawn=true,lock_version=lock_version+1,
+         updated_at=clock_timestamp() WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }

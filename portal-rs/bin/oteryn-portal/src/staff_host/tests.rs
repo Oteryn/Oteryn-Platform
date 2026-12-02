@@ -261,6 +261,8 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             .env("OTERYN_ADMIN_HOST", STAFF)
             .env("OTERYN_PUBLIC_ORIGIN", format!("https://{PUBLIC}"))
             .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
+            .env("OTERYN_ADMIN_CONSOLE", "true")
             .env("OTERYN_ACCOUNT_MFA", "true")
             .env("OTERYN_MFA_KEY", "07".repeat(32))
             .status()?;
@@ -291,6 +293,8 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let grant = sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
         .bind(account).execute(pool).await?;
     assert_eq!(grant.rows_affected(), 1);
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+        .bind(account).execute(pool).await?;
 
     let identity = PortalIdentity::configured(pool.clone());
     let app = public_routes(pool.clone())
@@ -305,7 +309,11 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             identity.clone(),
             identity,
         ))
-        .merge(crate::login_http::configured_router(pool.clone()));
+        .merge(crate::login_http::configured_router(pool.clone()))
+        .merge(crate::credentials_http::configured_router(pool.clone()))
+        .merge(oteryn_admin::console::access::configured_router(
+            pool.clone(),
+        )?);
     let app = crate::mfa_http::configured(app, pool.clone())?;
     let app = app.layer(middleware::from_fn_with_state(
         Shell {
@@ -342,6 +350,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?;
     assert_eq!(admin.status(), StatusCode::OK);
     staff_links_use_public_origin(&app, pool, account, &cookie).await?;
+    postgres_staff_sanction_confirmation(&app, pool, account, cookie.clone()).await?;
 
     let path = "/admin/roles?view=active";
     let response = app
@@ -476,6 +485,121 @@ async fn staff_links_use_public_origin(
             .oneshot(browser_request(public_path, STAFF).body(Body::empty())?)
             .await?;
         assert_eq!(blocked.status(), StatusCode::NOT_FOUND);
+    }
+    Ok(())
+}
+
+async fn postgres_staff_sanction_confirmation(
+    app: &Router,
+    pool: &PgPool,
+    account: uuid::Uuid,
+    mut cookie: String,
+) -> TestResult {
+    let (target, report): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
+        "WITH subject AS (
+             INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES('subject@example.test','test','active','en',now()) RETURNING id
+         ), w AS (INSERT INTO world_status(id,name) VALUES(uuidv7(),'Review world') RETURNING id),
+         t AS (INSERT INTO admin_sanction_review_targets(world_id,account_id,character_id)
+             SELECT w.id,subject.id,uuidv7() FROM w,subject RETURNING id),
+         r AS (INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,target_reference)
+             SELECT id,uuidv7(),'player','conduct',id::text FROM subject RETURNING id)
+         SELECT t.id,r.id FROM t,r",
+    )
+    .fetch_one(pool).await?;
+    sqlx::query("INSERT INTO admin_sanction_review_grants(staff_id,target_id) VALUES($1,$2)")
+        .bind(account)
+        .bind(target)
+        .execute(pool)
+        .await?;
+    let get = |path: &str, cookie: &str| {
+        browser_request(path, STAFF)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+    };
+    let post = |path: &str, cookie: &str, body: String| {
+        browser_request(path, STAFF)
+            .method(Method::POST)
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, format!("https://{STAFF}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(body))
+    };
+    let mut review = None;
+    for lang in ["en", "pl"] {
+        let path = "/admin/console/sanctions";
+        let detail = match review {
+            Some(id) => format!("{path}?lang={lang}&id={id}"),
+            None => format!("{path}?lang={lang}"),
+        };
+        let confirmation = match review {
+            Some(id) => format!("/{lang}/account/sudo?return_to=sanction-reviews&review={id}"),
+            None => format!("/{lang}/account/sudo?return_to=sanction-reviews"),
+        };
+        let before = app.clone().oneshot(get(&detail, &cookie)?).await?;
+        assert_eq!(before.status(), StatusCode::OK);
+        let before = String::from_utf8(to_bytes(before.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(before.contains(&confirmation.replace('&', "&#38;")));
+        let page = app.clone().oneshot(get(&confirmation, &cookie)?).await?;
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+        let csrf = csrf_token(&html)?;
+        let data = |password| {
+            serde_urlencoded::to_string([("_csrf", csrf), ("current_password", password)])
+        };
+        let refused = app
+            .clone()
+            .oneshot(post(&confirmation, &cookie, data("wrong")?)?)
+            .await?;
+        assert_eq!(refused.headers()[header::LOCATION], confirmation);
+        for denied in [
+            "/en/account/sudo?return_to=export",
+            "/en/account/sudo?return_to=sanction-reviews&review=invalid",
+        ] {
+            assert_eq!(
+                app.clone().oneshot(get(denied, &cookie)?).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        let confirmed = app
+            .clone()
+            .oneshot(post(&confirmation, &cookie, data("test password")?)?)
+            .await?;
+        assert_eq!(confirmed.status(), StatusCode::FOUND);
+        assert_eq!(confirmed.headers()[header::LOCATION], detail);
+        let rotated = session_cookie(&confirmed)?;
+        assert_ne!(rotated, cookie);
+        cookie = rotated;
+        let next = app.clone().oneshot(get(&detail, &cookie)?).await?;
+        assert_eq!(next.status(), StatusCode::OK);
+        let next = String::from_utf8(to_bytes(next.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(!next.contains("return_to=sanction-reviews"));
+        if review.is_none() {
+            let form = serde_urlencoded::to_string([
+                ("_csrf", csrf_token(&next)?.to_owned()),
+                ("lang", lang.to_owned()),
+                ("target", target.to_string()),
+                ("report", report.to_string()),
+                ("kind", "ban".to_owned()),
+                ("reason", "conduct".to_owned()),
+                ("expires", String::new()),
+            ])?;
+            let applied = app.clone().oneshot(post(path, &cookie, form)?).await?;
+            assert_eq!(applied.status(), StatusCode::SEE_OTHER);
+            review = Some(
+                applied.headers()[header::LOCATION]
+                    .to_str()?
+                    .split_once("&id=")
+                    .ok_or("missing review id")?
+                    .1
+                    .parse::<uuid::Uuid>()?,
+            );
+            // Expire the confirmation on this browser session before repeating in Polish.
+            sqlx::query("UPDATE web_sessions SET sudo_until=NULL WHERE account_id=$1")
+                .bind(account)
+                .execute(pool)
+                .await?;
+        }
     }
     Ok(())
 }

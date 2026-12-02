@@ -124,6 +124,7 @@ pub enum Command {
         expires_at: i64,
     },
     ApproveSanction,
+    WithdrawSanction,
     IssueGameSanction(GameSanction),
     Appeal {
         appeal_status: String,
@@ -150,6 +151,7 @@ impl Command {
             Self::Moderate { .. } => Area::Reports,
             Self::Sanction { .. }
             | Self::ApproveSanction
+            | Self::WithdrawSanction
             | Self::IssueGameSanction(_)
             | Self::CharacterSanction { .. }
             | Self::Appeal { .. } => Area::Enforcement,
@@ -218,7 +220,7 @@ impl Command {
                     && expires_at > effective_at
                     && time::OffsetDateTime::from_unix_timestamp(*expires_at).is_ok()
             }
-            Self::ApproveSanction => true,
+            Self::ApproveSanction | Self::WithdrawSanction => true,
             Self::IssueGameSanction(sanction) => sanction.valid(),
             Self::Appeal {
                 appeal_status,
@@ -247,7 +249,7 @@ impl Command {
             Self::Sanction { .. } | Self::CharacterSanction { .. } => {
                 matches!(current, "active" | "expired" | "revoked")
             }
-            Self::ApproveSanction => current == "pending",
+            Self::ApproveSanction | Self::WithdrawSanction => current == "pending",
             Self::IssueGameSanction(_) => current == "absent",
             Self::Appeal { .. } => matches!(current, "requested" | "reviewing"),
         };
@@ -264,6 +266,7 @@ impl Command {
                 "support.enforcement_updated"
             }
             Self::ApproveSanction => "support.enforcement_approved",
+            Self::WithdrawSanction => "support.enforcement_withdrawn",
             Self::IssueGameSanction(_) | Self::CharacterSanction { create: true, .. } => {
                 return None;
             }

@@ -99,11 +99,25 @@ fn dns_name(name: &str) -> bool {
         })
 }
 
-pub fn configured_router(pool: PgPool) -> Router {
-    let identities = identities(std::env::vars().collect());
-    let mut settings = Settings::from_lookup(|key| std::env::var(key).ok());
+fn qualified(mut get: impl FnMut(&str) -> Option<String>) -> (Settings, IdentityMap) {
+    let mut settings = Settings::from_lookup(&mut get);
+    use oteryn_internal_api::identity_config::{self, PROTOCOL3_ENABLED, RECOVERY_ENABLED};
+    let bindings = identity_config::keys()
+        .chain(["OTERYN_ENV", PROTOCOL3_ENABLED, RECOVERY_ENABLED])
+        .filter_map(|key| get(key).map(|value| (key.to_owned(), value)))
+        .collect();
+    let identities = identities(bindings);
     settings.enabled &= identities.is_ok();
-    router(pool, settings, Arc::new(identities.unwrap_or_default()))
+    (settings, identities.unwrap_or_default())
+}
+
+pub fn export_available(lookup: impl FnMut(&str) -> Option<String>) -> bool {
+    qualified(lookup).0.enabled
+}
+
+pub fn configured_router(pool: PgPool) -> Router {
+    let (settings, identities) = qualified(|key| std::env::var(key).ok());
+    router(pool, settings, Arc::new(identities))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

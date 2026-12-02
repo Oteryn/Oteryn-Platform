@@ -42,7 +42,7 @@ pub enum Error {
 pub struct Flags {
     pub players: bool,
     pub characters: bool,
-    /// The existing default-off Game revocation export flag.
+    /// Qualified availability of the Game revocation export.
     pub game_revocation_export: bool,
     /// Enable staff tools for retained coin purchase holds and debt.
     pub coin_holds: bool,
@@ -302,7 +302,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
     /// The kick view for staff who may only kick: it proves the target exists
     /// and discloses nothing else about the account or its tickets.
     pub async fn kick_view(&self, context: CheckContext, id: Uuid) -> Result<(), Error> {
-        self.check(context, Permission::KickAccountSessions).await?;
+        self.check_kick(context, id).await?;
         self.target(id).await?;
         self.record(context, "players.kick.view", id).await
     }
@@ -447,6 +447,9 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         self.check_kick(context, id).await?;
         valid_id(request)?;
         valid_text(reason, 500)?;
+        if request.get_version_num() != 7 || request.get_variant() != uuid::Variant::RFC4122 {
+            return Err(Error::BadInput);
+        }
         let reason = reason.trim();
         let reason_digest = Sha256::digest(reason.as_bytes());
         self.target(id).await?;
@@ -504,10 +507,6 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         .await?;
         if recorded.rows_affected() != 1 {
             return Err(Error::Conflict);
-        }
-        if expiry.is_none() {
-            self.check_in(&mut tx, context, Permission::KickAccountSessions)
-                .await?;
         }
         append(
             &mut tx,

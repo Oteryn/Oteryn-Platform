@@ -8,7 +8,7 @@
   <h3>{{ self.t("revocation-game-status") }}</h3><p>{{ unavailable }}</p>
   {% if can_kick %}
   <p>{{ self.t("revocation-kick-help") }}</p>
-  <form method="post" action="/admin/players/{{ id }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><div class="op-field"><input type="hidden" name="request" value="{{ kick_request }}"><label for="kick-reason">{{ reason }}</label><textarea class="op-input" id="kick-reason" name="reason" maxlength="500" required></textarea></div><button class="op-button" name="action" value="kick">{{ self.t("kick") }}</button></form>
+  <form method="post" action="/admin/players/{{ id }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="request" value="{{ kick_request }}"><div class="op-field"><label for="kick-reason">{{ reason }}</label><textarea class="op-input" id="kick-reason" name="reason" maxlength="500" required></textarea></div><button class="op-button" name="action" value="kick">{{ self.t("kick") }}</button></form>
   {% endif %}
 </section>
 {% else %}
@@ -16,7 +16,7 @@
 <section id="revocation-export" class="op-stack" aria-labelledby="revocation-export-title">
   <h2 id="revocation-export-title">{{ self.t("revocation-title") }}</h2>
   <dl>
-    <dt>{{ self.t("revocation-export-flag") }}</dt>
+    <dt>{{ self.t("revocation-export") }}</dt>
     <dd>{% if enabled %}{{ self.t("revocation-enabled") }}{% else %}{{ self.t("revocation-disabled") }}{% endif %}</dd>
     <dt>{{ self.t("revocation-consumer-status") }}</dt><dd>{{ unavailable }}</dd>
   </dl>
@@ -96,7 +96,7 @@
   {% else %}<p>{{ unavailable }}</p>{% endif %}
   {% if can_kick %}
   <p>{{ self.t("revocation-kick-help") }}</p>
-  <form method="post" action="/admin/players/{{ row.id }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><div class="op-field"><input type="hidden" name="request" value="{{ kick_request }}"><label for="kick-reason">{{ reason }}</label><textarea class="op-input" id="kick-reason" name="reason" maxlength="500" required></textarea></div><button class="op-button" name="action" value="kick">{{ self.t("kick") }}</button></form>
+  <form method="post" action="/admin/players/{{ row.id }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="request" value="{{ kick_request }}"><div class="op-field"><label for="kick-reason">{{ reason }}</label><textarea class="op-input" id="kick-reason" name="reason" maxlength="500" required></textarea></div><button class="op-button" name="action" value="kick">{{ self.t("kick") }}</button></form>
   {% endif %}
 </section>
 <form method="post" action="/admin/players/{{ row.id }}" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><label for="verification-ticket">{% if lang == "pl" %}Zweryfikowano tożsamość właściciela zgłoszenia konta{% else %}Identity verified for the account ticket owner{% endif %}</label><input class="op-input" id="verification-ticket" name="ticket" required><button class="op-button" name="action" value="verify-identity">{% if lang == "pl" %}Potwierdź weryfikację{% else %}Attest verification{% endif %}</button></form>

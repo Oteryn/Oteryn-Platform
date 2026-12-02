@@ -295,7 +295,10 @@ impl Backend for StaffSupport {
                 "SELECT q.id,q.lock_version,q.target_reference,q.status,NULL::text FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
             }
             Area::Enforcement => {
-                "SELECT id,lock_version,public_reason,status,appeal_status FROM support_staff_sanction_queue
+                "SELECT q.id,lock_version,public_reason,
+                        CASE WHEN EXISTS (SELECT FROM sanctions s WHERE s.id=q.id AND s.withdrawn)
+                             THEN 'withdrawn' ELSE status END, appeal_status
+                 FROM support_staff_sanction_queue q
                  ORDER BY COALESCE(appeal_status IN ('requested','reviewing'),false) DESC,created_at DESC,id DESC
                  LIMIT 30 OFFSET $1"
             }
@@ -490,7 +493,9 @@ impl StaffSupport {
                 "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,p.forum_post_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)"
             }
             _ => {
-                "SELECT q.id,q.lock_version,coalesce(d.public_reason,q.public_reason) AS title,q.status,
+                "SELECT q.id,q.lock_version,coalesce(d.public_reason,q.public_reason) AS title,
+                    CASE WHEN EXISTS (SELECT FROM sanctions s WHERE s.id=q.id AND s.withdrawn)
+                         THEN 'withdrawn' ELSE q.status END AS status,
                     q.message AS public_message,q.outcome AS public_outcome,
                     coalesce(d.moderator_notes,q.moderator_notes) AS private_message,
                     q.account_id,q.category,q.effective_at,q.expires_at,q.appeal_status,

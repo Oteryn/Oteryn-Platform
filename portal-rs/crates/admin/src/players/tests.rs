@@ -1047,6 +1047,10 @@ async fn postgres_http_kick_csrf_permission_and_mfa() {
     let request = request.expect("kick form contains a request key");
     for (body, status) in [
         (
+            format!("_csrf={csrf}&action=kick&reason=Missing+request"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
             format!("_csrf=wrong&action=kick&request={request}&reason=Reason"),
             StatusCode::FORBIDDEN,
         ),
@@ -1741,7 +1745,7 @@ async fn postgres_identity_adapter_sessions_logout_and_two_person_reset() {
         "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
         _ => None,
     };
-    let app = http::configured_router_from(db.pool.clone(), &lookup).unwrap();
+    let app = http::configured_router_from(db.pool.clone(), false, &lookup).unwrap();
     let staff_cookie = staff_security_cookie(&db.pool, db.support, 'b').await;
     let approver_cookie = staff_security_cookie(&db.pool, db.approver, 'c').await;
     let path = format!("/admin/players/{}", db.target);
@@ -2238,14 +2242,14 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
         .await
         .unwrap();
     let path = format!("/admin/players/{}", db.target);
-    let app = |account: Uuid| {
+    let app = |account: Uuid, game_revocation_export| {
         http::router(
             db.pool.clone(),
             Flags {
                 players: true,
                 characters: false,
                 coin_holds: false,
-                game_revocation_export: true,
+                game_revocation_export,
             },
             PanelConfig {
                 admin_panel: true,
@@ -2257,7 +2261,7 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
         )
     };
     // Support staff still get the full support view.
-    let response = app(db.support)
+    let response = app(db.support, true)
         .oneshot(
             Request::get(&path)
                 .header("host", "staff.test")
@@ -2276,8 +2280,20 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
     .unwrap();
     assert!(body.contains("value=\"note\""));
     assert!(body.contains("value=\"logout\""));
+    for id in [db.target, Uuid::now_v7()] {
+        let disabled = app(moderator, false)
+            .oneshot(
+                Request::get(format!("/admin/players/{id}"))
+                    .header("host", "staff.test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
     // A kick-only moderator reaches the kick view and nothing else.
-    let response = app(moderator)
+    let response = app(moderator, true)
         .oneshot(
             Request::get(&path)
                 .header("host", "staff.test")
@@ -2301,6 +2317,15 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
             .to_vec(),
     )
     .unwrap();
+    let request = body
+        .split_once("name=\"request\" value=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0
+        .parse::<Uuid>()
+        .unwrap();
     assert!(body.contains("value=\"kick\""));
     for hidden in [
         "value=\"note\"",
@@ -2329,7 +2354,7 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
         .next()
         .unwrap();
     // Support data and actions stay refused for the moderator.
-    let search = app(moderator)
+    let search = app(moderator, true)
         .oneshot(
             Request::get("/admin/players?q=kick-target")
                 .header("host", "staff.test")
@@ -2342,7 +2367,7 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
     assert_eq!(search.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         kick_post(
-            app(moderator),
+            app(moderator, true),
             &path,
             &cookie,
             format!("_csrf={csrf}&action=note&body=Note")
@@ -2360,7 +2385,7 @@ async fn postgres_http_kick_only_moderator_sees_only_the_kick_view() {
     assert_eq!(views, 1);
     assert_eq!(
         kick_post(
-            app(moderator),
+            app(moderator, true),
             &path,
             &cookie,
             format!("_csrf={csrf}&action=kick&request={request}&reason=Abusive+session")
@@ -2864,7 +2889,7 @@ async fn postgres_staff_releases_retained_stripe_hold_with_checkout_disabled() {
         .await
         .unwrap();
     let hold = hold_identity(&db).await;
-    let app = http::configured_router_from(db.pool.clone(), &|key| match key {
+    let app = http::configured_router_from(db.pool.clone(), false, &|key| match key {
         "OTERYN_ADMIN_PLAYERS" | "OTERYN_ADMIN_PANEL" => Some("true".into()),
         "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
         "OTERYN_ENV" => Some("production".into()),
@@ -2920,5 +2945,97 @@ async fn postgres_staff_releases_retained_stripe_hold_with_checkout_disabled() {
         .await
         .unwrap();
     assert_eq!(debt, 500);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_configured_kick_requires_qualified_export() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("PostgreSQL required");
+    let staff = kick_fixture(&db).await;
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'kick-actor@example.invalid','synthetic-hash','active','en',now())")
+        .bind(staff).execute(&db.pool).await.unwrap();
+    let cookie = staff_security_cookie(&db.pool, staff, 'd').await;
+    let path = format!("/admin/players/{}", db.target);
+    let app = |reader: Option<&str>, overlap, listener| {
+        http::configured_router_from(db.pool.clone(), listener, &|key| match key {
+            "OTERYN_ADMIN_PLAYERS"
+            | "OTERYN_ADMIN_PANEL"
+            | "OTERYN_ACCOUNT_MFA"
+            | "PORTAL_SECURITY_REVOCATION_EXPORT_ENABLED" => Some("true".into()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("07".repeat(32)),
+            "PORTAL_SECURITY_REVOCATION_EXPORT_IDENTITY" => reader.map(str::to_owned),
+            "OTERYN_GATEWAY_SAN" if overlap => reader.map(str::to_owned),
+            _ => None,
+        })
+        .unwrap()
+    };
+    let get = |app: axum::Router| {
+        app.oneshot(
+            Request::get(&path)
+                .header("host", "staff.test")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let router = app(Some("revocations.test"), false, true);
+    let response = get(router.clone()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(
+        to_bytes(response.into_body(), 100000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let (kick_form, _) = body.split_once("value=\"kick\"").unwrap();
+    let request = kick_form
+        .rsplit_once("name=\"request\" value=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    let csrf = kick_form
+        .rsplit_once("name=\"_csrf\" value=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    let form = format!("_csrf={csrf}&action=kick&request={request}&reason=Abusive+session");
+    for (san, overlap, listener) in [
+        (None, false, true),
+        (Some("invalid SAN"), false, true),
+        (Some("revocations.test"), true, true),
+        (Some("revocations.test"), false, false),
+    ] {
+        let disabled = app(san, overlap, listener);
+        let response = get(disabled.clone()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            to_bytes(response.into_body(), 100000)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!html.contains("value=\"kick\""));
+        assert_eq!(
+            kick_post(disabled, &path, &cookie, form.clone()).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert_eq!(kick_state(&db).await.0, 1);
+    assert_eq!(
+        kick_post(router, &path, &cookie, form).await,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        kick_state(&db).await,
+        (2, "active".into(), "synthetic-hash".into(), 1)
+    );
     db.close().await;
 }

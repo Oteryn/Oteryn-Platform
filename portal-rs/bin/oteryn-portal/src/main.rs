@@ -244,6 +244,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let turnstile = oteryn_identity::abuse::turnstile::Verifier::from_env()?;
             let proxies = oteryn_web::ratelimit::TrustedProxies::configured()?;
             let internal_configuration = game_routes::Configuration::from_env()?;
+            let internal_tls_config = internal_tls::Config::from_env()?;
             let catalog_db = db.clone();
             let catalog_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let refresh_ready = catalog_ready.clone();
@@ -351,7 +352,10 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             )));
             let app = app.merge(oteryn_support::reports::configured_router(db.clone()));
             let app = app.merge(oteryn_support::appeals::router(db.clone(), &origin));
-            let app = app.merge(oteryn_admin::players::http::configured_router(db.clone())?);
+            let app = app.merge(oteryn_admin::players::http::configured_router(
+                db.clone(),
+                internal_tls_config.is_some(),
+            )?);
             let wizard_pool = db.clone();
             let wizard = oteryn_identity::security_wizard::configured(wizard_pool.clone())
                 .layer(axum::middleware::from_fn(
@@ -628,7 +632,8 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(test)]
             record_route_registrations("public", &public_app)?;
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
-            let internal_listener = internal_tls::start(app, game_ingress).await?;
+            let internal_listener =
+                internal_tls::start(app, game_ingress, internal_tls_config).await?;
             let app = public_app;
             let native_listener = oteryn_gameauth::devices::tls::start(app.clone()).await?;
             #[cfg(test)]

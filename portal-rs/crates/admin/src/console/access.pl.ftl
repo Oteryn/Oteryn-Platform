@@ -82,6 +82,7 @@ sanctions-permanent = Bezterminowa
 sanctions-apply-pending = Nałożenie oczekuje na weryfikację
 sanctions-apply-requested = Zgłoszono nałożenie do weryfikacji
 sanctions-apply-approved = Zatwierdzono nałożenie na Platformie
+sanctions-lift-expired = Upłynął termin zatwierdzenia zniesienia sankcji
 sanctions-lift-pending = Zniesienie oczekuje na weryfikację
 sanctions-lift-approved = Zatwierdzono zniesienie na Platformie
 sanctions-expired = Upłynął termin weryfikacji lub proponowany okres sankcji

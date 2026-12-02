@@ -68,7 +68,10 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
     {
         return Redirect::to("/admin").into_response();
     }
-    if auth_path(path) {
+    if auth_path(path)
+        || (unlocalized(path) == "/account/sudo"
+            && crate::credentials_http::is_sanction_confirmation(request.uri()))
+    {
         let destination = login_path(path)
             .then(|| request.uri().query())
             .flatten()
