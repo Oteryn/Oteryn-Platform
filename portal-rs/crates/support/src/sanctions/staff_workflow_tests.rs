@@ -193,9 +193,26 @@ async fn postgres_staff_withdraw_pending_sanction(
         StatusCode::SEE_OTHER
     );
     assert_eq!(
-        post(app, &review_cookie, &csrf, "approve_sanction", 2).await?,
+        post(app.clone(), &review_cookie, &csrf, "approve_sanction", 2).await?,
         StatusCode::CONFLICT
     );
+    for route in ["/admin/moderation/enforcement", &path] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(route)
+                    .header("host", "staff.test")
+                    .header("cookie", &review_cookie)
+                    .header("accept-language", "en")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains("Withdrawn"));
+        assert!(!html.contains("name=\"action\" value=\"approve_sanction\""));
+        assert!(!html.contains("name=\"action\" value=\"withdraw_sanction\""));
+    }
     let appeal = crate::appeals::router(pool.clone(), "https://staff.test")
         .oneshot(
             Request::post(format!("/en/account/sanctions/{sanction}/appeal"))

@@ -184,7 +184,7 @@ fn valid_record(area: Area, record: &Record) -> bool {
             ),
             Area::Enforcement => matches!(
                 record.status.as_str(),
-                "pending" | "active" | "expired" | "revoked"
+                "pending" | "active" | "expired" | "revoked" | "withdrawn"
             ),
         }
 }
