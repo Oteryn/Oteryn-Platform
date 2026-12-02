@@ -233,6 +233,7 @@ async fn pg_matches_and_reports_missing_mismatched_and_unverifiable_records_on_r
         environment: ENVIRONMENT.into(),
         merchant: Some(MERCHANT.into()),
         live: false,
+        checkout_ready: true,
         origin: "https://example.test".into(),
         key: "sk_test_fixture".into(),
         webhook_secret: "whsec_fixture".into(),

@@ -13,6 +13,7 @@ pub struct Checkout {
     /// Fluent status key, derived from persisted payment state.
     pub status: String,
     pub pending: bool,
+    pub retry_delivery: bool,
     /// The payment adapter supplies the server-side quote for the selected method.
     pub transferability: CheckoutTransferability,
 }
@@ -49,6 +50,7 @@ pub(super) async fn checkout_page(
         Ok(Some(c)) => {
             p.message = l.text(&c.status);
             p.enabled = c.pending;
+            p.retry_checkout = (s.flags.top_ups && c.retry_delivery).then_some(intent);
             p.checkout_price = l.currency(c.package.minor_units, &c.package.currency);
             if s.coin_maturity && c.pending {
                 p.checkout_quote = match c.transferability {

@@ -80,6 +80,7 @@ pub struct Dispatch {
     pool: PgPool,
     environment: String,
     stripe: Option<StripeProvider>,
+    post_enabled: bool,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -113,6 +114,7 @@ impl Dispatch {
             pool,
             environment,
             stripe,
+            post_enabled: true,
         }
     }
 
@@ -126,6 +128,7 @@ impl Dispatch {
                 pool,
                 environment: sandbox.environment,
                 stripe: None,
+                post_enabled: true,
             });
         }
         Self::configured_stripe(pool, lookup)
@@ -144,11 +147,13 @@ impl Dispatch {
     }
 
     fn configured_stripe(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let post_enabled = lookup("OTERYN_REFUNDS_ENABLED").as_deref() == Some("true");
         let (settings, stripe) = StripeProvider::configured(pool.clone(), lookup)?;
         Some(Self {
             pool,
             environment: settings.environment,
             stripe: Some(stripe),
+            post_enabled,
         })
     }
 
@@ -295,32 +300,29 @@ impl Dispatch {
             return Err(Error::InvalidInput);
         }
         let refund: Refund = serde_json::from_str(&job.payload).map_err(|_| Error::InvalidInput)?;
+        self.deliver_refund(&refund, false).await
+    }
+
+    async fn deliver_refund(&self, refund: &Refund, recovering: bool) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        let purchase = lock_delivery_in(&mut tx, &refund, &self.environment).await?;
+        let purchase = lock_delivery_in(&mut tx, refund, &self.environment).await?;
         if payout_in(&mut tx, refund.request_id).await?.is_some() {
             return Ok(());
         }
         let send = purchase.state == "paid" && !purchase.review_required;
         let mut tagged = true;
-        let mut may_post = send;
+        let mut may_post = send && self.post_enabled;
         if self.stripe.is_some() {
             // Preserve the exact POST for attempts created before tagging was
             // introduced. An expired key authorizes only provider reads.
-            let attempted: Option<(bool, bool)> = sqlx::query_as(
-                "SELECT created_at > clock_timestamp() - interval '23 hours',
-                        COALESCE((after->>'tagged')::bool,false)
-                 FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
-            )
-            .bind(refund.request_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+            let attempted = provider_attempt_in(&mut tx, refund.request_id).await?;
             match attempted {
                 Some((within_window, recorded_tag)) => {
                     may_post &= within_window;
                     tagged = recorded_tag;
                 }
-                None if may_post => {
+                None if may_post && !recovering => {
                     audit_order(
                         &mut tx,
                         None,
@@ -332,7 +334,7 @@ impl Dispatch {
                     )
                     .await?;
                 }
-                None => (),
+                None => may_post = false,
             }
         }
         tx.commit().await?;
@@ -348,17 +350,28 @@ impl Dispatch {
                     .await
                 {
                     Ok(outcome) => outcome,
-                    Err(_) => return self.recover_stripe(stripe, &refund, tagged).await,
+                    Err(_) => {
+                        return self
+                            .recover_stripe(stripe, refund, tagged)
+                            .await?
+                            .ok_or(Error::Unavailable);
+                    }
                 }
             }
-            Some(stripe) => return self.recover_stripe(stripe, &refund, tagged).await,
+            Some(_) if recovering => return Err(Error::Unavailable),
+            Some(stripe) => {
+                return self
+                    .recover_stripe(stripe, refund, tagged)
+                    .await?
+                    .ok_or(Error::Unavailable);
+            }
             None if send => RefundOutcome::Paid(crate::TestProvider::refund_reference(
                 refund.intent,
                 &refund.amount,
             )?),
             None => return Err(Error::IllegalTransition),
         };
-        self.finish(&refund, outcome).await
+        self.finish(refund, outcome).await
     }
 
     async fn recover_stripe(
@@ -366,7 +379,7 @@ impl Dispatch {
         stripe: &StripeProvider,
         refund: &Refund,
         tagged: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<()>, Error> {
         let capture: RefundReadback = sqlx::query_as(
             "SELECT c.capture_id,c.payment_intent,c.minor_units AS principal
              FROM stripe_capture_evidence c
@@ -385,7 +398,9 @@ impl Dispatch {
         .fetch_optional(&self.pool)
         .await?
         .ok_or(Error::Unavailable)?;
-        let (refunded, outcome) = stripe.read_refund(&capture, refund, tagged).await?;
+        let Some((refunded, outcome)) = stripe.read_refund(&capture, refund, tagged).await? else {
+            return Ok(None);
+        };
         let payout_minor = if matches!(outcome, RefundOutcome::Paid(_)) {
             refund.amount.minor_units
         } else {
@@ -406,9 +421,10 @@ impl Dispatch {
             {
                 return Err(Error::Unavailable);
             }
-            return Ok(());
+        } else {
+            self.finish(refund, outcome).await?;
         }
-        self.finish(refund, outcome).await
+        Ok(Some(()))
     }
 
     async fn finish(&self, refund: &Refund, outcome: RefundOutcome) -> Result<(), Error> {
@@ -430,6 +446,20 @@ pub(crate) fn proportional_amount(
 ) -> Result<i64, Refusal> {
     i64::try_from(i128::from(total_minor) * i128::from(coins) / i128::from(total_coins))
         .map_err(|_| Refusal::InvalidAmount)
+}
+
+async fn provider_attempt_in(
+    tx: &mut PgConnection,
+    request: Uuid,
+) -> Result<Option<(bool, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT created_at > clock_timestamp() - interval '23 hours',
+                COALESCE((after->>'tagged')::bool,false)
+         FROM audit_log WHERE request_id=$1 AND action='coin_purchase.refund_attempted'",
+    )
+    .bind(request)
+    .fetch_optional(tx)
+    .await
 }
 
 async fn lock_delivery_in(
@@ -671,8 +701,8 @@ impl Dispatch {
         let Some(stripe) = &self.stripe else {
             return Ok(());
         };
-        // Claim a bounded read-only recovery attempt. Never reset the POST
-        // budget or use a new provider key after an exhausted delivery.
+        // Throttle dead-job recovery without resetting the delivery budget
+        // or creating another provider key.
         let job: Option<(Uuid, String)> = sqlx::query_as(
             "WITH due AS (
                  SELECT j.id FROM outbox j
@@ -680,9 +710,12 @@ impl Dispatch {
                  JOIN stripe_capture_evidence c ON c.order_id=o.id
                  WHERE j.kind=$1 AND j.state='dead' AND j.run_after<=clock_timestamp()
                    AND o.environment=$2 AND c.environment=$2 AND c.merchant=$3
+                   AND o.id::text=j.payload->>'order'
+                   AND o.payment_intent_id::text=j.payload->>'intent'
                    AND EXISTS (SELECT FROM wallet_incoming_capacity w
                                WHERE w.id::text=j.payload->>'request_id'
-                                 AND w.account_id=o.payer_account_id)
+                                 AND w.account_id=o.payer_account_id
+                                 AND w.amount::text=j.payload->>'coins')
                  ORDER BY j.run_after,j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
              )
              UPDATE outbox j SET run_after=clock_timestamp()+interval '5 minutes'
@@ -700,18 +733,33 @@ impl Dispatch {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         lock_delivery_in(&mut tx, &refund, &self.environment).await?;
-        let tagged: bool = sqlx::query_scalar(
-            "SELECT NOT EXISTS (SELECT FROM audit_log WHERE request_id=$1
-                 AND action='coin_purchase.refund_attempted'
-                 AND after->>'tagged' IS DISTINCT FROM 'true')",
-        )
-        .bind(refund.request_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let attempt = provider_attempt_in(&mut tx, refund.request_id).await?;
         let settled = payout_in(&mut tx, refund.request_id).await?.is_some();
         tx.commit().await?;
         if !settled {
-            self.recover_stripe(stripe, &refund, tagged).await?;
+            let tagged = attempt.is_none_or(|(_, tagged)| tagged);
+            if self
+                .recover_stripe(stripe, &refund, tagged)
+                .await?
+                .is_none()
+            {
+                if matches!(attempt, Some((false, _))) {
+                    sqlx::query(
+                        "UPDATE outbox
+                         SET last_error='Stripe refund unconfirmed after idempotency window',
+                             updated_at=now()
+                         WHERE id=$1 AND state='dead'
+                           AND last_error IS DISTINCT FROM 'Stripe refund unconfirmed after idempotency window'",
+                    )
+                    .bind(job)
+                    .execute(&self.pool)
+                    .await?;
+                    return Ok(());
+                }
+                // Recheck the attempt window and the current booking under
+                // lock after readback, immediately before the original POST.
+                self.deliver_refund(&refund, true).await?;
+            }
         }
         sqlx::query("UPDATE outbox SET state='done',last_error=NULL,updated_at=now() WHERE id=$1 AND state='dead'")
             .bind(job).execute(&self.pool).await?;

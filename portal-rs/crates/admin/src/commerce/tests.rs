@@ -386,6 +386,16 @@ async fn postgres_wallet_four_eyes_atomicity_concurrency_and_revocation() {
 #[tokio::test]
 async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
 -> Result<(), Box<dyn std::error::Error>> {
+    staff_exact_lot_refund(false).await
+}
+
+#[tokio::test]
+async fn postgres_staff_requeues_exhausted_sandbox_coin_refund()
+-> Result<(), Box<dyn std::error::Error>> {
+    staff_exact_lot_refund(true).await
+}
+
+async fn staff_exact_lot_refund(dead: bool) -> Result<(), Box<dyn std::error::Error>> {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let h = Harness::new().await.ok_or("PostgreSQL required")?;
     let intent = Uuid::now_v7();
@@ -479,8 +489,62 @@ async fn postgres_staff_approval_dispatches_the_unspent_purchase_lot_once()
     );
     let jobs = oteryn_db::outbox::claim(&h.pool, 10, 60).await?;
     assert_eq!(jobs.len(), 1);
-    dispatch.deliver(&jobs[0]).await?;
-    dispatch.deliver(&jobs[0]).await?;
+    let job = if dead {
+        sqlx::query(
+            "UPDATE outbox SET state='dead',attempts=max_attempts,leased_until=NULL WHERE id=$1",
+        )
+        .bind(jobs[0].id)
+        .execute(&h.pool)
+        .await?;
+        assert!(matches!(
+            reconcile::reconcile_dead_refunds_with_lookup(&h.pool, h.target, false, settings).await,
+            Err(Error::Denied)
+        ));
+        sqlx::query("UPDATE outbox SET payload=jsonb_set(payload,'{coins}','39') WHERE id=$1")
+            .bind(jobs[0].id)
+            .execute(&h.pool)
+            .await?;
+        assert!(
+            reconcile::reconcile_dead_refunds_with_lookup(&h.pool, h.actor, false, settings)
+                .await?
+                .is_empty()
+        );
+        sqlx::query("UPDATE outbox SET payload=$2::jsonb WHERE id=$1")
+            .bind(jobs[0].id)
+            .bind(&jobs[0].payload)
+            .execute(&h.pool)
+            .await?;
+        let listed =
+            reconcile::reconcile_dead_refunds_with_lookup(&h.pool, h.actor, true, settings).await?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].job, jobs[0].id);
+        assert!(oteryn_db::outbox::claim(&h.pool, 10, 60).await?.is_empty());
+        assert_eq!(
+            reconcile::reconcile_dead_refunds_with_lookup(&h.pool, h.actor, false, settings)
+                .await?,
+            listed
+        );
+        assert!(
+            reconcile::reconcile_dead_refunds_with_lookup(&h.pool, h.actor, false, settings)
+                .await?
+                .is_empty()
+        );
+        assert!(
+            reconcile::reconcile_dead_refunds_with_lookup(&h.pool, h.actor, true, |_| None)
+                .await?
+                .is_empty()
+        );
+        let revived = oteryn_db::outbox::claim(&h.pool, 10, 60).await?;
+        assert_eq!(revived.len(), 1);
+        let revived = revived.into_iter().next().ok_or("revived refund job")?;
+        assert_eq!(revived.id, jobs[0].id);
+        assert_eq!(revived.payload, jobs[0].payload);
+        revived
+    } else {
+        jobs[0].clone()
+    };
+    dispatch.deliver(&job).await?;
+    dispatch.deliver(&job).await?;
     let (remaining, code, audits, amount): (i64, String, i64, i64) = sqlx::query_as(
         "SELECT l.remaining,o.code,
                 (SELECT count(*) FROM audit_log WHERE action='coin_purchase.refund_dispatched'),

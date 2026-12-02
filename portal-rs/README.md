@@ -103,6 +103,11 @@ from the directory. The command returns the five fields with the tag
 
 Operators can run `oteryn-portal commerce-refunds-reconcile [--dry-run] --actor <account-uuid>` for refunds whose `commerce.refund` outbox job is dead: it returns that same job to pending (same key, so the provider sees the same intent-id refund key) for each unsettled refund whose claim is not live and whose intent the payment ledger does not already show refunded, prints one line per refund and audits each revival as `commerce.refund.reconciled`. `--dry-run` only lists them. The active account needs `admin.access` and `payments.reconcile`.
 
+The same command also lists or revives eligible dead `payments.coin_refund`
+jobs for sandbox purchases with an unsettled exact-lot booking. Run the
+command with the same sandbox and refund flags as the worker. The original
+payload and key stay in place.
+
 G-9 revision 3 uses `PORTAL_PLAYERDATA_G9_INGEST_ENABLED` and
 `PORTAL_PLAYERDATA_G9_REPLAY_COMMANDS_ENABLED` (both default false), with
 `PORTAL_PLAYERDATA_JOURNAL_SESSIONS_SAN` and

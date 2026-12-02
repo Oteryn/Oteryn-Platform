@@ -29,6 +29,7 @@ checkout = Test bank
 package = Package
 test-banner = TEST MODE – no real money is charged
 test-pay = Pay (test)
+test-retry-delivery = Retry coin credit
 test-reject = Reject payment
 test-cancel = Cancel
 checkout-pending = Choose a test payment result.

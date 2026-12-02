@@ -32,6 +32,7 @@ pub struct StripeProvider {
     environment: String,
     origin: String,
     live: bool,
+    pub(crate) checkout_ready: bool,
     merchant: Option<String>,
     key: String,
     webhook_secret: String,
@@ -73,6 +74,8 @@ struct Session {
 impl StripeProvider {
     /// The caller gives the configured sandbox precedence. Stripe requires an
     /// explicit flag, both secret files, an HTTPS origin and a PLN catalogue.
+    /// New checkout also requires maturity and payments reconciliation.
+    /// Existing provider evidence stays accessible independently of those flags.
     pub fn configured(
         pool: PgPool,
         lookup: impl Fn(&str) -> Option<String>,
@@ -112,6 +115,9 @@ impl StripeProvider {
             return None;
         }
         let environment = format!("stripe:{environment}");
+        let checkout_ready = ["OTERYN_COIN_MATURITY_ENABLED", "OTERYN_PAYMENTS_ENABLED"]
+            .into_iter()
+            .all(|key| lookup(key).as_deref() == Some("true"));
         Some((
             CoinSettings {
                 enabled: true,
@@ -124,6 +130,7 @@ impl StripeProvider {
                 origin,
                 environment,
                 live,
+                checkout_ready,
                 merchant: Some(merchant),
                 key,
                 webhook_secret,
@@ -492,7 +499,7 @@ impl StripeProvider {
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
-    ) -> Result<(i64, RefundOutcome), Error> {
+    ) -> Result<Option<(i64, RefundOutcome)>, Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
         #[derive(Deserialize)]
@@ -576,9 +583,10 @@ impl StripeProvider {
                     {
                         RefundOutcome::Refused(reference)
                     }
+                    (None, false, _) => return Ok(None),
                     _ => return Err(Error::Unavailable),
                 };
-                return Ok((succeeded, outcome));
+                return Ok(Some((succeeded, outcome)));
             }
             if cursor.is_none() {
                 return Err(Error::Unavailable);

@@ -195,6 +195,12 @@ impl TopUps for PaymentTopUps {
                             },
                         );
                     }
+                } else if state == IntentState::Succeeded && intent.state == IntentState::Succeeded
+                {
+                    self.payments
+                        .retry_browser_top_up(id, account)
+                        .await
+                        .map_err(|_| Error::Unavailable)?;
                 }
                 // A terminal decision may have won before this request or while
                 // its signed event waited for the payment intent lock.
@@ -209,11 +215,13 @@ impl TopUps for PaymentTopUps {
                     return Err(Error::Conflict);
                 }
             }
-            let credited = if intent.state == IntentState::Succeeded {
-                sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM wallet_operations WHERE id=$1 AND account_id=$2 AND kind='top_up')")
-                    .bind(id).bind(account).fetch_one(&self.pool).await.map_err(|_| Error::Unavailable)?
+            let (credited, dead) = if intent.state == IntentState::Succeeded {
+                sqlx::query_as::<_, (bool, bool)>("SELECT
+                    EXISTS(SELECT FROM wallet_operations WHERE id=$1 AND account_id=$2 AND kind='top_up'),
+                    EXISTS(SELECT FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$3 AND state='dead')")
+                    .bind(id).bind(account).bind(id.to_string()).fetch_one(&self.pool).await.map_err(|_| Error::Unavailable)?
             } else {
-                false
+                (false, false)
             };
             Ok(Some(oteryn_store::web::Checkout {
                 package: Package {
@@ -223,6 +231,7 @@ impl TopUps for PaymentTopUps {
                     currency: row.try_get("currency").map_err(|_| Error::Unavailable)?,
                 },
                 pending: matches!(intent.state, IntentState::Created | IntentState::Pending),
+                retry_delivery: dead && !credited,
                 // The legacy test checkout credits eligible coins. Held native
                 // purchases use the separate coin-purchase provider flow.
                 transferability: oteryn_store::web::CheckoutTransferability::Immediate,
