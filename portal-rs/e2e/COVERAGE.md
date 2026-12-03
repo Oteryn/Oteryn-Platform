@@ -528,7 +528,7 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | account-mfa | `mfa` | Account | identity | False | NOT_RUN |
 | account-remembered-devices | `mfa#remembered-devices` | Account | identity | False | NOT_RUN |
 | account-email-change | `account/security/email` | Account | identity | False | NOT_RUN |
-| account-passkeys | `account/passkeys` | Account | identity | False | NOT_RUN |
+| account-passkeys | `account/passkeys/manage` | Account | identity | False | NOT_RUN |
 | account-sessions | `account/sessions` | Account | identity | False | NOT_RUN |
 | account-privacy | `account/privacy` | Account | identity | False | NOT_RUN |
 | account-export | `account/privacy/export?start=true` | Account | identity | False | NOT_RUN |

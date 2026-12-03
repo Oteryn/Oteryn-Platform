@@ -540,7 +540,14 @@ async fn multipart_csrf(
     };
     let deadline = match access {
         UploadBodyAccess::Authorized => started + STAFF_FORM_UPLOAD_TIMEOUT,
-        _ => short_deadline,
+        UploadBodyAccess::MfaRequired => {
+            return if accepts_html(&request) {
+                Ok(oteryn_admin::web::mfa_required(&request))
+            } else {
+                Err(StatusCode::FORBIDDEN)
+            };
+        }
+        UploadBodyAccess::Short | UploadBodyAccess::Denied => short_deadline,
     };
     let bytes = read_upload_body(&mut request, deadline)
         .await
@@ -1289,15 +1296,19 @@ struct UploadErrorPage {
     back: String,
 }
 
+fn accepts_html(request: &Request) -> bool {
+    request
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/html"))
+}
+
 async fn headers(request: Request, next: Next) -> Response {
     let native_form = request.method() == Method::POST
         && request.uri().path() == "/admin/media"
         && !request.headers().contains_key("x-csrf-token")
-        && request
-            .headers()
-            .get(header::ACCEPT)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.contains("text/html"));
+        && accepts_html(&request);
     let lang = Query::<Options>::try_from_uri(request.uri())
         .ok()
         .and_then(|Query(options)| options.lang)

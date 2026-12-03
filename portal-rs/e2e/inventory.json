@@ -7183,7 +7183,7 @@
     {
       "section": "account-passkeys",
       "label": "shell-account-passkeys",
-      "path": "account/passkeys",
+      "path": "account/passkeys/manage",
       "crate": "identity",
       "group": "Account",
       "footer": false,

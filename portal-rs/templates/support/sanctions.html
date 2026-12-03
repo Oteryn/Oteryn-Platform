@@ -10,9 +10,9 @@
 <body class="op-theme">
 <main class="op-stack">
   <h1>{{ self.text("title") }}</h1>
-  <nav aria-label="{{ self.text("account-navigation") }}">
-    <a href="/{{ locale.0 }}/account">{{ self.text("account") }}</a>
-  </nav>
+  {% if self.overview_enabled() %}<nav aria-label="{{ self.text("account-navigation") }}">
+    <a href="/account">{{ self.text("account") }}</a>
+  </nav>{% endif %}
   {% if detail || error.is_some() %}
   <p><a href="{{ locale.base() }}">{{ self.text("back") }}</a></p>
   {% endif %}

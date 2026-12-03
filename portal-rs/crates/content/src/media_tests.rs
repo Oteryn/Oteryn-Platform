@@ -1178,6 +1178,28 @@ async fn browser_lifecycle(pool: &PgPool) {
         .unwrap();
     assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
 
+    let mut missing_mfa_browser = with_stalled_body(make(csrf, "MFA missing", "image/png")).await;
+    missing_mfa_browser.headers_mut().insert(
+        header::ACCEPT,
+        axum::http::HeaderValue::from_static("text/html"),
+    );
+    missing_mfa_browser.headers_mut().insert(
+        header::ACCEPT_LANGUAGE,
+        axum::http::HeaderValue::from_static("pl"),
+    );
+    let refusal = tokio::time::timeout(
+        Duration::from_secs(8),
+        app.clone().oneshot(missing_mfa_browser),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+    let html = to_bytes(refusal.into_body(), 100_000).await.unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains(r#"<html lang="en""#));
+    assert!(html.contains("<h1>Multi-factor authentication required</h1>"));
+
     let support = Uuid::now_v7();
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'support-test-password','active','en',now())")
         .bind(support)

@@ -880,11 +880,18 @@ fn form_optional_expiry<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option
 fn form_optional_uuid<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Uuid>, D::Error> {
-    let value = Option::<String>::deserialize(deserializer)?;
-    value
-        .filter(|value| !value.is_empty())
-        .map(|value| value.parse().map_err(serde::de::Error::custom))
-        .transpose()
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum FormUuid {
+        Text(String),
+        Null(()),
+    }
+
+    match FormUuid::deserialize(deserializer)? {
+        FormUuid::Null(()) => Ok(None),
+        FormUuid::Text(value) if value.is_empty() => Ok(None),
+        FormUuid::Text(value) => value.parse().map(Some).map_err(serde::de::Error::custom),
+    }
 }
 
 const MAX_APPEAL_OUTCOME_LENGTH: usize = 4000;

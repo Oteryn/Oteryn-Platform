@@ -16,8 +16,7 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 const PAGE_SIZE: usize = 100;
-const TARGET: &str =
-    "COALESCE(admin_control_target->>'character_id', admin_control_target->>'view', target)";
+const TARGET: &str = "COALESCE(admin_control_target->>'character_id', admin_control_target->>'view', audit_log.target)";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Cursor {
@@ -125,7 +124,7 @@ struct Event {
     admin: String,
     action: String,
     operation: String,
-    target: String,
+    target: Option<String>,
     created_at: OffsetDateTime,
     before: Value,
     after: Value,
@@ -142,8 +141,21 @@ async fn platform_rows(
                 action, COALESCE(operation, action) AS operation, ",
     );
     query
+        .push("visible.target, created_at, before, after FROM audit_log CROSS JOIN LATERAL (VALUES (CASE WHEN action = ANY(")
+        .push_bind(EDITORIAL_PAGE_ACTIONS)
+        .push(") AND NOT (")
         .push(TARGET)
-        .push(" AS target, created_at, before, after FROM audit_log WHERE TRUE");
+        .push(" = ANY(")
+        .push_bind(LEGAL_PAGE_TARGETS)
+        .push(")) THEN NULL WHEN action = 'admin.access.denied' AND starts_with(")
+        .push(TARGET)
+        .push(", ")
+        .push_bind(crate::audit::EDITORIAL_PAGE_PATH_PREFIX)
+        .push(") THEN ")
+        .push_bind(crate::audit::EDITORIAL_PAGE_ROUTE)
+        .push(" ELSE ")
+        .push(TARGET)
+        .push(" END)) AS visible(target) WHERE TRUE");
     if !binding_alerts {
         query
             .push(" AND action IS DISTINCT FROM ")
@@ -161,11 +173,7 @@ async fn platform_rows(
             .push_bind(operation);
     }
     if let Some(target) = &filter.target {
-        query
-            .push(" AND ")
-            .push(TARGET)
-            .push(" = ")
-            .push_bind(target);
+        query.push(" AND visible.target = ").push_bind(target);
     }
     if let Some(cursor) = filter.before {
         query
@@ -211,7 +219,10 @@ async fn platform_rows(
                     event.request_id,
                     event.admin,
                     event.operation,
-                    event.target,
+                    event
+                        .target
+                        .clone()
+                        .unwrap_or_else(|| tr(lang, "audit-target-hidden")),
                     match event.action.as_str() {
                         "rbac.role.granted" | "rbac.role.revoked" => event
                             .after
@@ -226,7 +237,7 @@ async fn platform_rows(
                 changes: changes(
                     lang,
                     &event.action,
-                    &event.target,
+                    event.target.as_deref().unwrap_or_default(),
                     &event.before,
                     &event.after,
                 ),

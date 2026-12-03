@@ -161,9 +161,12 @@ if (argv.includes('--puzzle-browser')) {
     OTERYN_ACCOUNT_LOGIN: 'true',
     OTERYN_WORLD_ENABLED: 'true',
     OTERYN_DAILY_PUZZLES_ENABLED: 'true',
-    OTERYN_NOTIFY_UNSUBSCRIBE_KEY: crypto.randomBytes(32).toString('hex'),
-    OTERYN_NOTIFY_UNSUBSCRIBE_URL: new URL('/en/unsubscribe', testEnv.OTERYN_PUBLIC_ORIGIN).href,
   });
+}
+if (testEnv.OTERYN_DAILY_PUZZLES_ENABLED === 'true' || testEnv.OTERYN_SUPPORT_TICKETS === 'true'
+    || testEnv.OTERYN_REPORTS_ENABLED === 'true') {
+  testEnv.OTERYN_NOTIFY_UNSUBSCRIBE_KEY = crypto.randomBytes(32).toString('hex');
+  testEnv.OTERYN_NOTIFY_UNSUBSCRIBE_URL = new URL('/en/unsubscribe', testEnv.OTERYN_PUBLIC_ORIGIN).href;
 }
 
 // ---- output directory (ignored by git) -------------------------------------

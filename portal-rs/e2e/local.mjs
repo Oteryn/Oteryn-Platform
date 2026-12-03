@@ -236,13 +236,14 @@ const bazaarGame=startBazaarProducer({...bazaarConfig,async publishCharacter(cha
 const tls={key:fs.readFileSync(`${scratch}/key.pem`),cert:fs.readFileSync(`${scratch}/cert.pem`)};
 const messages=[];
 const mail={tls,username:env.OTERYN_SMTP_USERNAME,password:env.OTERYN_SMTP_PASSWORD,messages};
+const starttlsPort=Number(env.OTERYN_SMTP_PORT ?? 587);
 const smtp=new SMTPServer(mailSinkOptions({...mail,secure:true}));
 smtp.on('error',error=>console.error('Local SMTP error:',error.code));
-smtp.listen(465,'127.0.0.1');
-// Notification delivery uses the existing authenticated STARTTLS adapter on port 587.
+if (starttlsPort === 587) smtp.listen(465,'127.0.0.1');
+// Notification delivery uses the authenticated STARTTLS adapter (587 by default).
 const starttls=new SMTPServer(mailSinkOptions({...mail,secure:false}));
 starttls.on('error',error=>console.error('Local SMTP error:',error.code));
-starttls.listen(587,'127.0.0.1');
+starttls.listen(starttlsPort,'127.0.0.1');
 // A browser submission can spend seconds on proof of work between API probes.
 // Keep pooled Playwright connections open across that gap.
 function forward(req,res,port,headers=req.headers,localAddress='127.0.0.1'){

@@ -366,11 +366,7 @@
         "scope"
       ],
       "submits": [
-        {},
-        {
-          "name": "scope",
-          "value": "visible"
-        }
+        {}
       ]
     },
     {
@@ -4947,7 +4943,7 @@
       "route": "/admin/audit-evidence",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:692",
+          "source": "crates/admin/src/web.rs:693",
           "handler": "crate::audit_evidence::export::"
         }
       ]
@@ -5237,7 +5233,7 @@
       "route": "/admin/incidents",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:696",
+          "source": "crates/admin/src/web.rs:697",
           "handler": "incidents::create::"
         }
       ]
@@ -5247,7 +5243,7 @@
       "route": "/admin/incidents/assign",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:701",
+          "source": "crates/admin/src/web.rs:702",
           "handler": "incidents::assign::"
         }
       ]
@@ -5257,7 +5253,7 @@
       "route": "/admin/mail-outbox/cancel",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:665",
+          "source": "crates/admin/src/web.rs:666",
           "handler": "crate::mail_ops::cancel::"
         }
       ]
@@ -5267,7 +5263,7 @@
       "route": "/admin/mail-outbox/retry",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:657",
+          "source": "crates/admin/src/web.rs:658",
           "handler": "crate::mail_ops::retry::"
         }
       ]
@@ -5277,7 +5273,7 @@
       "route": "/admin/mail-outbox/retry-kind",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:661",
+          "source": "crates/admin/src/web.rs:662",
           "handler": "crate::mail_ops::retry_kind::"
         }
       ]
@@ -5487,7 +5483,7 @@
       "route": "/admin/registration-policy",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:677",
+          "source": "crates/admin/src/web.rs:678",
           "handler": "registration_policy::save::"
         }
       ]
@@ -5497,7 +5493,7 @@
       "route": "/admin/registration-policy/confirm",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:681",
+          "source": "crates/admin/src/web.rs:682",
           "handler": "registration_policy::confirm::"
         }
       ]
@@ -5507,7 +5503,7 @@
       "route": "/admin/roles",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:652",
+          "source": "crates/admin/src/web.rs:653",
           "handler": "change::"
         }
       ]
@@ -5517,7 +5513,7 @@
       "route": "/admin/roles/invitations",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:669",
+          "source": "crates/admin/src/web.rs:670",
           "handler": "invitations::create::"
         }
       ]
@@ -5527,7 +5523,7 @@
       "route": "/admin/roles/invitations/{id}/revoke",
       "sources": [
         {
-          "source": "crates/admin/src/web.rs:673",
+          "source": "crates/admin/src/web.rs:674",
           "handler": "invitations::revoke::"
         }
       ]

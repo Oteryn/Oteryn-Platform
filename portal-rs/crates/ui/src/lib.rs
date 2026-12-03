@@ -270,11 +270,22 @@ impl Registry {
                     format!("/{lang}/{route}")
                 };
                 let section_path = route.trim_start_matches('/');
-                let current = suffix == section_path
-                    || (e.section == "account-passkeys" && suffix == "account/passkeys")
-                    || suffix
-                        .strip_prefix(section_path)
-                        .is_some_and(|tail| tail.starts_with('/'));
+                let current = if let Some((base, query)) = section_path.split_once('?') {
+                    suffix == base
+                        && path.split_once('?').is_some_and(|(_, value)| {
+                            value.split('#').next().is_some_and(|value| {
+                                query
+                                    .split('&')
+                                    .all(|required| value.split('&').any(|pair| pair == required))
+                            })
+                        })
+                } else {
+                    suffix == section_path
+                        || (e.section == "account-passkeys" && suffix == "account/passkeys")
+                        || suffix
+                            .strip_prefix(section_path)
+                            .is_some_and(|tail| tail.starts_with('/'))
+                };
                 NavLink {
                     section: e.section.to_owned(),
                     label: text(lang, e.label),
@@ -788,6 +799,36 @@ mod tests {
             .map(|entry| entry.section.as_str())
             .collect();
         assert_eq!(active, ["calculators"]);
+    }
+    #[test]
+    fn account_export_navigation_distinguishes_start_from_confirmation() {
+        let mut registry = registry();
+        for (section, path) in [
+            ("confirmation", "account/privacy/export"),
+            ("start", "account/privacy/export?start=true"),
+        ] {
+            registry.section(
+                true,
+                section,
+                "shell-account-export",
+                path,
+                Group::Account,
+                false,
+            );
+        }
+        for (query, expected) in [
+            ("", "confirmation"),
+            ("?start=false", "confirmation"),
+            ("?lang=en&start=true", "start"),
+        ] {
+            let path = format!("/en/account/privacy/export{query}");
+            assert_eq!(
+                registry
+                    .chrome("en", &path, Account::Anonymous)
+                    .current_section,
+                expected
+            );
+        }
     }
     #[test]
     fn unauthorized_page_has_a_localized_title_and_description() -> Result<(), askama::Error> {

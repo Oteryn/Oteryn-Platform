@@ -122,6 +122,10 @@ impl Page {
         self.locale.text(key)
     }
 
+    fn overview_enabled(&self) -> bool {
+        oteryn_identity::navigation::overview_enabled()
+    }
+
     fn game_outcome(&self, state: &str) -> String {
         self.text(&format!("game-{state}"))
     }

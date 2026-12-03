@@ -8,6 +8,8 @@ pub(crate) const BINDING_ALARM_ACTION: &str = "ops.playerdata_binding_conflict";
 pub(crate) const BINDING_ALARM_PERMISSION: crate::rbac::Permission =
     crate::rbac::Permission::GameOpsRead;
 pub(crate) const PLAYERDATA_BINDING_CONFLICT: &str = BINDING_ALARM_ACTION;
+pub(crate) const EDITORIAL_PAGE_PATH_PREFIX: &str = "/admin/pages/";
+pub(crate) const EDITORIAL_PAGE_ROUTE: &str = "/admin/pages/{slug}/{locale}";
 
 /// Metadata supplied by a trusted authentication/request layer, never by a request body.
 #[derive(Debug, Clone, Copy)]

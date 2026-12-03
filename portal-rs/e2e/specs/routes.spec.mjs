@@ -18,10 +18,11 @@ for (const row of rows) {
 async function verify(row, page, info) {
  const lang=info.project.metadata.locale;
  const gmRoute=row.actor==='game_master_senior';
+ const playerRoute=row.actor==='player'||row.actor==='owner';
  const account=row.actor==='staff'||gmRoute
    ? await seededStaff(page, lang, gmRoute ? row.actor : 'platform_admin')
-   : row.actor==='player' ? await register(page,lang) : undefined;
- if(row.actor==='player') await login(page,lang,account);
+   : playerRoute ? await register(page,lang) : undefined;
+ if(playerRoute) await login(page,lang,account);
  const disabled=row.disabled && process.env[row.disabled.flag]==='false';
  const expectedStatus=disabled ? row.disabled.status : row.status;
  let target=sample(row.route,lang)+(gmRoute?`?lang=${lang}`:'');

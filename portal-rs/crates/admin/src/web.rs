@@ -358,6 +358,7 @@ pub enum UploadBodyAccess {
     Short,
     Authorized,
     Denied,
+    MfaRequired,
 }
 
 impl MediaUploadPreflight {
@@ -404,15 +405,15 @@ impl MediaUploadPreflight {
             .get_in(&mut tx, mfa_grant_key())
             .await
             .map_err(upload_preflight_error)?;
-        let proof = session_proof(&session, grant)
-            .await
-            .ok_or(StatusCode::FORBIDDEN)?;
+        let Some(proof) = session_proof(&session, grant).await else {
+            return Ok(UploadBodyAccess::MfaRequired);
+        };
         if !self.mfa_configured
             || !crate::rbac::valid_durable_session_in(&mut tx, account, proof, None)
                 .await
                 .map_err(upload_preflight_error)?
         {
-            return Err(StatusCode::FORBIDDEN);
+            return Ok(UploadBodyAccess::MfaRequired);
         }
         for permission in [Permission::Access, Permission::ManageMedia] {
             match Authorizer::<PortalIdentity>::check_permission(&mut tx, account, permission).await
@@ -822,6 +823,20 @@ pub fn admin_return_path(target: &str) -> Option<&str> {
     (!path.split('/').any(|segment| matches!(segment, "." | ".."))).then_some(target)
 }
 
+#[derive(Deserialize)]
+struct StaffLanguageQuery {
+    lang: Option<String>,
+}
+
+pub fn mfa_required(request: &Request) -> Response {
+    let requested = Query::<StaffLanguageQuery>::try_from_uri(request.uri()).ok();
+    let lang = language_for(
+        requested.as_ref().and_then(|query| query.lang.as_deref()),
+        request.headers(),
+    );
+    (StatusCode::FORBIDDEN, axum::response::Html(format!("<html lang=\"{lang}\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><main><h1>{}</h1></main></html>", text(lang, "mfa")))).into_response()
+}
+
 async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<I, A>>>,
     mut request: Request,
@@ -841,8 +856,7 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         return Redirect::to("/login?next=%2Fadmin").into_response();
     };
     if !identity.mfa_satisfied {
-        let lang = language(request.headers());
-        return (StatusCode::FORBIDDEN, axum::response::Html(format!("<html lang=\"{lang}\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><main><h1>{}</h1></main></html>", text(lang, "mfa")))).into_response();
+        return mfa_required(&request);
     }
     let deadline = request
         .extensions()
@@ -1034,6 +1048,11 @@ async fn refusal(
     target: &str,
     deadline: Option<&SessionMutationDeadline>,
 ) -> Result<(), Error> {
+    let target = if target.starts_with(audit::EDITORIAL_PAGE_PATH_PREFIX) {
+        audit::EDITORIAL_PAGE_ROUTE
+    } else {
+        target
+    };
     let mut tx = match deadline {
         Some(deadline) => deadline.begin(pool).await?,
         None => pool.begin().await?,

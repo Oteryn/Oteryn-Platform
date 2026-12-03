@@ -1343,6 +1343,26 @@ mod tests {
         );
     }
     #[test]
+    fn assignment_form_distinguishes_invalid_assignee_from_unassignment() {
+        let form = "lock_version=1&action=assign_ticket";
+        let assignee = Uuid::now_v7();
+        let assigned: Input =
+            serde_urlencoded::from_str(&format!("{form}&assignee={assignee}")).unwrap();
+        assert!(matches!(
+            assigned.command,
+            Command::AssignTicket { assignee: Some(id) } if id == assignee
+        ));
+        for field in ["", "&assignee="] {
+            let input: Input = serde_urlencoded::from_str(&format!("{form}{field}")).unwrap();
+            assert!(matches!(
+                input.command,
+                Command::AssignTicket { assignee: None }
+            ));
+        }
+        assert!(serde_urlencoded::from_str::<Input>(&format!("{form}&assignee=bad-id")).is_err());
+    }
+
+    #[test]
     fn closing_report_form_validates_private_note_edits() {
         let close = "lock_version=2&action=moderate&status=closed&public_outcome=Reviewed";
         for (fields, expected) in [

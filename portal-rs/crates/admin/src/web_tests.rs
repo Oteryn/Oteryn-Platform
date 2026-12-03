@@ -193,6 +193,38 @@ async fn host_flag_session_and_mfa_boundaries() {
     .unwrap();
     assert!(body.contains("wieloskładnikowe"));
 }
+
+#[tokio::test]
+async fn mfa_refusal_uses_explicit_staff_locale() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let response = feature(
+        pool,
+        Some(StaffIdentity {
+            account: Uuid::now_v7(),
+            mfa_satisfied: false,
+        }),
+        true,
+    )
+    .oneshot(
+        Request::get("/admin/feature?lang=pl")
+            .header(header::HOST, "staff.test")
+            .header(header::ACCEPT_LANGUAGE, "en")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = to_bytes(response.into_body(), 10000).await.unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("wieloskładnikowe")
+    );
+}
+
 #[tokio::test]
 async fn client_build_qualification_uses_the_staff_session() {
     let pool = PgPoolOptions::new()

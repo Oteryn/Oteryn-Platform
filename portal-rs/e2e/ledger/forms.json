@@ -1917,11 +1917,7 @@
       "scope"
     ],
     "buttons": [
-      null,
-      {
-        "name": "scope",
-        "value": "visible"
-      }
+      null
     ]
   },
   {
