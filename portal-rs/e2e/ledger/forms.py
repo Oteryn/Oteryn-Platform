@@ -47,6 +47,8 @@ ACTIONS = {
         ("/{lang}/support/tickets/{id}/status", "/{lang}/admin/support/tickets/{id}/status"),
     ],
     "templates/account/export.html": [("/{lang}/account/privacy/export",)],
+    "templates/account/login/page.html": [("/{lang}/login",)],
+    "templates/account/mfa/page.html": [("/{lang}/login",)] + [()] * 8,
     "templates/account/native_devices.html": [
         ("/{lang}/account/security/native-devices", "/account/security/native-devices"),
     ],
@@ -108,6 +110,7 @@ ACTIONS = {
     "templates/playerdata/journal.html": [
         ("/{lang}/account/journal",), ("/{lang}/account/journal/goals/{goal}",), ("/{lang}/account/journal",),
     ],
+    "templates/playerdata/reports/email_settings.html": [("/{lang}/account/journal/reports/email",)],
     "templates/playerdata/reports/weekly-note.html": [("/{lang}/account/journal/reports/weekly-note",)],
     "templates/pages/online.html": [("/online", "/{lang}/online")],
     "templates/pages/rankings.html": [("/{lang}/rankings/{kind}",)],

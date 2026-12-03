@@ -90,7 +90,7 @@ print(perf_counter() - started)
             "/admin/moderation/reports/{id}": {"moderate", "verify_report_target", "link_sanction"},
             "/admin/moderation/enforcement/{id}": {
                 "approve_sanction", "sanction", "character_sanction", "appeal", "issue_game_sanction",
-                "apply_sanction", "revoke_sanction",
+                "apply_sanction", "revoke_sanction", "revoke_character_sanction", "withdraw_sanction",
             },
         }
         self.assertEqual(set(by_action), set().union(*expected.values()))
