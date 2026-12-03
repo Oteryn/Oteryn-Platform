@@ -113,6 +113,7 @@ pub async fn recover_rollback_mail(pool: &PgPool, key: &DeliveryKey) -> Result<u
     let unknown_kind = format!("unknown job kind: {MAIL_KIND}");
     loop {
         let mut tx = pool.begin().await?;
+        rbac::mutation_budget(&mut tx).await?;
         let jobs: Vec<(Uuid, String, Vec<u8>)> = sqlx::query_as(concat!(
             "SELECT o.id,o.payload::text,i.token_hash
              FROM staff_invites i JOIN outbox o ON o.idempotency_key=i.id::text

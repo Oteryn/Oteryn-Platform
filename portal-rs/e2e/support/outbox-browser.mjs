@@ -93,6 +93,7 @@ export async function startOutboxBrowser({ upstreamPort, certificate, caFile, en
       OTERYN_NOTIFY_UNSUBSCRIBE_URL: new URL('/en/unsubscribe', env.OTERYN_PUBLIC_ORIGIN).href,
       PORTAL_GAME_ENFORCEMENT_ENABLED: 'true',
       PORTAL_GAME_ENFORCEMENT_PROFILES: '["MUTE","JAIL"]',
+      PORTAL_GAME_ENFORCEMENT_POLICY_REVISION: env.PORTAL_GAME_ENFORCEMENT_POLICY_REVISION ?? '2',
       // The accepted contract keeps results off on a restore-enabled stack.
       PORTAL_GAME_RESTORE_NOTICE_ENABLED: 'false',
     });

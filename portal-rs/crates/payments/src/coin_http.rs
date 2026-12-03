@@ -329,7 +329,7 @@ async fn page(
     let Ok(csrf) = session.csrf_token().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let sandbox = bound && order.sandbox;
+    let sandbox = bound && service.sandbox_enabled();
     let awaiting = order.state == OrderState::AwaitingPayment;
     let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
     CheckoutPage {
@@ -506,7 +506,8 @@ mod tests {
             browser: true,
             review: false,
             sandbox: true,
-            awaiting: true,
+            sandbox_actions: true,
+            start_stripe: false,
             refundable: false,
             refund_request: Uuid::now_v7(),
             csrf: "local-test-value".into(),

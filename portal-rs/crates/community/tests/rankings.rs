@@ -38,13 +38,19 @@ async fn disabled_unknown_and_bad_input() -> TestResult {
     for path in [
         "/en/rankings/unknown",
         "/en/rankings/level?skill=unknown",
-        "/en/rankings/level?world=no",
-        "/en/rankings/level?vocation=6",
         "/fr/rankings/level",
     ] {
         assert_eq!(
             send(app.clone(), path).await?.0,
             StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    for query in ["world=no", "vocation=6"] {
+        let path = format!("/en/rankings/level?{query}");
+        assert_eq!(
+            send(app.clone(), &path).await?.0,
+            StatusCode::BAD_REQUEST,
             "{path}"
         );
     }

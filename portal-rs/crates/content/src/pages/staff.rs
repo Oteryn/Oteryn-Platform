@@ -276,6 +276,14 @@ impl Listing {
         text(&self.lang, key)
     }
 
+    fn has_readiness_link(&self, row: &PageQueueRow) -> bool {
+        self.readiness.as_ref().is_some_and(|editions| {
+            editions
+                .iter()
+                .any(|edition| edition.slug == row.slug && edition.locale == row.locale)
+        })
+    }
+
     fn readiness_summary(&self) -> String {
         self.text(match &self.readiness {
             Some(editions) if editions.iter().all(|edition| edition.issue.is_none()) => {
@@ -411,7 +419,11 @@ async fn edit(
         .into_iter()
         .map(|(locale, revision)| preview::link(&base, &locale, revision))
         .collect();
-    let lang = editorial::staff_language(chrome.as_deref(), &headers);
+    let lang = if legal(&slug) {
+        locale.as_str()
+    } else {
+        editorial::staff_language(chrome.as_deref(), &headers)
+    };
     oteryn_web::render(&Editor {
         links,
         history,

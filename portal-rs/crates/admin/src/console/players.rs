@@ -212,16 +212,17 @@ pub(crate) async fn view<B: Backend>(
     input: Input,
 ) -> Result<Page, Error> {
     input.validate()?;
+    let lang = language(input.lang.as_deref())?;
+    if let Some(selection) = input.remediation {
+        state.check(actor, "game.player.read").await?;
+        let mut page = Page::new(lang, "remediation");
+        page.remediation = Some(View::new(lang, selection));
+        return Ok(page);
+    }
     if input.q.is_none() && input.character.is_none() {
         let can_search = state.check(actor, "game.player.read").await.is_ok();
         if !can_search {
             state.check(actor, "support.tickets.manage").await?;
-        }
-        let lang = language(input.lang.as_deref())?;
-        if let Some(selection) = input.remediation {
-            let mut page = Page::new(lang, "remediation");
-            page.remediation = Some(View::new(lang, selection));
-            return Ok(page);
         }
         let mut page = Page::new(lang, "players");
         page.search = can_search;
@@ -231,7 +232,6 @@ pub(crate) async fn view<B: Backend>(
         return Ok(page);
     }
     state.check(actor, "game.player.read").await?;
-    let lang = language(input.lang.as_deref())?;
     let mut page = Page::new(lang, "players");
     page.search = true;
     let dossier = input.character.is_some();

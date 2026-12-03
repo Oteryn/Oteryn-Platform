@@ -87,6 +87,7 @@ struct Payment {
     refund_refused: bool,
     refund_paid_minor: Option<i64>,
     updated_at: String,
+    intent_updated_at: String,
     review_version: String,
     refund_state: Option<String>,
     refund_exhausted: bool,
@@ -288,6 +289,7 @@ pub(in crate::commerce) const PAYMENTS: &str = "
         o.coins AS order_coins,
         evidence.refund_settled,evidence.refund_refused,payout.paid_minor AS refund_paid_minor,
         to_char(p.updated_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS updated_at,
+        extract(epoch FROM p.updated_at)::text AS intent_updated_at,
         version.observed AS review_version,
         COALESCE(f.state, CASE WHEN o.code='COIN_ORDER_REFUND_QUEUED' THEN 'pending' END) AS refund_state,
         (native.exhausted OR job.state IS NOT DISTINCT FROM 'dead') AS refund_exhausted,
@@ -537,10 +539,10 @@ async fn load_rows(
     queue: bool,
 ) -> Result<Vec<ReviewRow>, sqlx::Error> {
     // Keep a shared snapshot so a bind between reads cannot hide an order.
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
+    crate::rbac::mutation_budget(&mut tx).await?;
     let mut rows = Vec::new();
     if !matches!(subject, Some(Subject::Checkout(_))) {
         let payments = sqlx::query_as(PAYMENTS)
@@ -587,7 +589,6 @@ struct Page {
     csrf: String,
     request_id: Uuid,
     refunds: bool,
-    refund_label: String,
     refund_key: &'static str,
 }
 
@@ -636,15 +637,11 @@ pub(in crate::commerce) async fn review(
     let native = native.as_ref().map(|policy| &policy.0);
     let locale = Locale(if chrome.lang == "en" { "en" } else { "pl" });
     let mut refund_key = "";
-    let mut refund_label = locale.text("qualification-refund");
     if let (true, Some(ReviewRow::Payment(row))) = (detail, rows.first()) {
         refund_key = match row.refund_key(&pool, legacy, native).await {
             Ok(key) => key,
             Err(error) => return error.response(&chrome),
         };
-        if row.order_coins.is_some() {
-            refund_label = locale.text("refund-coins");
-        }
     }
     render(&Page {
         locale,
@@ -660,7 +657,6 @@ pub(in crate::commerce) async fn review(
         refunds: !matches!(subject, Some(Subject::Checkout(_)))
             && (legacy || native.is_some())
             && refund_key != "commerce-refund-disabled",
-        refund_label,
         refund_key,
     })
 }
@@ -736,27 +732,33 @@ pub(in crate::commerce) async fn record_review(
         |conn, (hash, version)| Box::pin(async move {
             // Bind retries to the recorded decision. A new review still has
             // to match the current evidence for the selected subject.
-            let replay: Option<bool> = sqlx::query_scalar(
+            let replay: Option<(bool, Option<String>)> = sqlx::query_as(
                 "SELECT (actor_id=$2 AND target_id=$3 AND reason_sha256=$4
                          AND command->>'kind'='reconcile' AND result->>'resolution_code'=$5
-                         AND result->>'review_version'=$6) IS TRUE
+                         AND result->>'review_version'=$6) IS TRUE,
+                        result->>'intent_updated_at'
                  FROM commerce_operations WHERE id=$1",
             ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(resolution).bind(&version)
                 .fetch_optional(&mut *conn).await?;
-            if replay == Some(false) {
+            if matches!(replay, Some((false, _))) {
                 return Err(Error::Conflict);
             }
-            let replay = replay == Some(true);
             if let Subject::Checkout(order) = subject {
-                return checkout_reviews::record(conn, order, payer, actor.account, (request_id, replay), version, hash).await;
-            }
-            if replay {
-                return Ok(None);
+                return checkout_reviews::record(conn, order, payer, actor.account, (request_id, replay.is_some()), version, hash).await;
             }
             lock_evidence(conn, id, payer).await?;
             let observed: Payment = sqlx::query_as(PAYMENTS)
                 .bind(id).bind(payer).bind(false).bind(None::<Uuid>).bind(None::<Uuid>)
                 .fetch_optional(&mut *conn).await?.ok_or(Error::Conflict)?;
+            if let Some((_, intent_version)) = replay {
+                // A delivery retry can change the queue without changing the intent
+                // that was acknowledged. Legacy reviews have only the full digest.
+                let same_intent = intent_version.as_deref().map_or(
+                    observed.review_version == version,
+                    |revision| revision == observed.intent_updated_at,
+                );
+                return if same_intent { Ok(None) } else { Err(Error::Conflict) };
+            }
             if observed.review_version != version {
                 return Err(Error::Conflict);
             }
@@ -765,9 +767,10 @@ pub(in crate::commerce) async fn record_review(
             let inserted = sqlx::query(
                 "INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,requires_approval,result,created_at,updated_at)
                  VALUES($1,$2,$3,'{\"kind\":\"reconcile\"}',$4,false,
-                        jsonb_build_object('resolution_code','reviewed_no_payment_state_change','state',$5::text,'intent',$3::uuid,'review_version',$6::text),statement_timestamp(),statement_timestamp())
+                        jsonb_build_object('resolution_code','reviewed_no_payment_state_change','state',$5::text,'intent',$3::uuid,
+                                           'review_version',$6::text,'intent_updated_at',$7::text),statement_timestamp(),statement_timestamp())
                  ON CONFLICT DO NOTHING"
-            ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(observed.state).bind(&version)
+            ).bind(request_id).bind(actor.account).bind(id).bind(&hash).bind(observed.state).bind(&version).bind(observed.intent_updated_at)
                 .execute(&mut *conn).await?.rows_affected();
             if inserted == 0 {
                 return Err(Error::Conflict);

@@ -38,7 +38,7 @@
 <dl>
 <dt>{{ chrome.text("commerce-account-id") }}</dt><dd>{{ p.account_id }}</dd>
 <dt>{{ chrome.text("commerce-provider") }}</dt><dd>{{ p.provider }}</dd>
-<dt>{{ refund_label }}</dt><dd>{{ chrome.text(refund_key) }}{% if let Some(amount) = p.paid_refund_amount() %} · {{ amount }}{% endif %}</dd>
+<dt>{{ locale.text("qualification-refund") }}</dt><dd>{{ chrome.text(refund_key) }}{% if let Some(amount) = p.paid_refund_amount() %} · {{ amount }}{% endif %}</dd>
 {% if let Some(attempts) = p.refund_attempts %}<dt>{{ chrome.text("commerce-attempts") }}</dt><dd>{{ attempts }}</dd>{% endif %}
 {% if let Some(delivery) = p.topup_delivery_key() %}
 <dt>{{ locale.text("qualification-top-up-job") }}</dt>

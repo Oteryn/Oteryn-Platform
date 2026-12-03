@@ -799,7 +799,6 @@ async fn character_correction_detail_applies_players_access_and_validates_select
     for query in [
         "remediation=unknown",
         "remediation=outfit&remediation=rescue",
-        "remediation=outfit&world=other-world",
         "remediation=outfit&expected_appearance_revision=0",
     ] {
         assert!(
@@ -810,6 +809,7 @@ async fn character_correction_detail_applies_players_access_and_validates_select
     for query in [
         "remediation=outfit&lang=unknown",
         "remediation=outfit&character=c-1",
+        "remediation=outfit&world=other-world",
         "remediation=outfit&q=Knight",
     ] {
         let input: Input = serde_urlencoded::from_str(query).unwrap();

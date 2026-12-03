@@ -19,6 +19,8 @@ test('i18n-parity for media library labels', () => {
     .flatMap(path => [...readFileSync(new URL(path, import.meta.url), 'utf8')
       .matchAll(/(?:text|label)\(\s*(?:&messages,\s*)?"(media-[\w-]+)"/g)]
       .map(([, key]) => key));
+  const uploadStatuses = readFileSync(new URL('../../crates/content/src/media.rs', import.meta.url), 'utf8');
+  used.push(...[...uploadStatuses.matchAll(/"(media-upload-[\w-]+)"/g)].map(([, key]) => key));
   expect([...new Set(used)].sort()).toEqual(english);
 });
 

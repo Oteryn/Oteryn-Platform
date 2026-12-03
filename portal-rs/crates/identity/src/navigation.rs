@@ -63,7 +63,7 @@ fn action_sections(registry: &mut Registry, pending_closure: bool) {
             enabled("OTERYN_ACCOUNT_PASSKEYS"),
             "account-passkeys",
             "shell-account-passkeys",
-            "account/passkeys",
+            "account/passkeys/manage",
         ),
         (
             enabled("OTERYN_ACCOUNT_SESSIONS"),

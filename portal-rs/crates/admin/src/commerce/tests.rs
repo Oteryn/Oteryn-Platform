@@ -1077,7 +1077,7 @@ async fn postgres_catalog_activation_requires_matching_request_and_distinct_appr
         sqlx::query("INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by) VALUES($1,$2,$3)")
             .bind(catalog.revision())
             .bind(catalog.canonical_bytes())
-            .bind(h.actor)
+            .bind(h.target)
             .execute(&h.pool)
             .await
             .unwrap();
@@ -1263,7 +1263,7 @@ async fn postgres_catalog_rolls_back_an_older_revision_with_approval_and_generat
                 "source_line": 1
             }]
         }))?)?;
-        assert!(insert_revision(&mut conn, &catalog, h.actor).await?);
+        assert!(insert_revision(&mut conn, &catalog, h.target).await?);
         revisions.push(catalog.revision().to_owned());
     }
     drop(conn);
@@ -4449,7 +4449,8 @@ async fn reconcile_loads_charged_back_intent() {
 }
 
 fn reconciliation_review_app(h: &Harness) -> axum::Router {
-    router(
+    crate::web::guarded(
+        panels::payments::routes(h.pool.clone()),
         h.pool.clone(),
         crate::web::PanelConfig {
             admin_panel: true,
@@ -4457,8 +4458,7 @@ fn reconciliation_review_app(h: &Harness) -> axum::Router {
         },
         Session(h.actor, h.pool.clone()),
         Authority(h.pool.clone()),
-        h.effects(),
-        flags(),
+        rbac::Permission::ReconcilePayments,
     )
 }
 

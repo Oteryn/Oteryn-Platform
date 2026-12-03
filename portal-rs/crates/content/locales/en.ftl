@@ -1,5 +1,5 @@
 media-title = Media
-media-image = Image (JPEG, PNG, WebP, up to 8 MiB)
+media-image = Image (JPEG, PNG, WebP; max 8 MiB)
 media-alt = Alternative text
 media-upload = Upload
 media-search-label = Search by file name, alternative text or asset ID
@@ -23,4 +23,6 @@ media-save-alt = Save alternative text
 
 media-upload-timeout = Upload timed out
 media-upload-timeout-description = The file did not upload before the deadline.
+media-upload-conflict = This form was already used
+media-upload-conflict-description = Open the media form again to upload a different image.
 media-upload-back = Back to the media form

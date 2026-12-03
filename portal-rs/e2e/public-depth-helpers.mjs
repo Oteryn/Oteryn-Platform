@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { expect } from './fixtures.mjs';
-import { disposableDatabaseUrl, login, password, pool, waitForWikiBudget } from './helpers.mjs';
+import { fixtureDatabaseURL, login, password, pool, waitForWikiBudget } from './helpers.mjs';
 
 import { enrollMfa, loginWithRecoveryCode, query } from './staff-rbac-helpers.mjs';
 

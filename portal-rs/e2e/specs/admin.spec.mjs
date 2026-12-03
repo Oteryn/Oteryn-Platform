@@ -142,7 +142,7 @@ test('GM console refuses platform-only staff',async({browser},info)=>{
 test('privileged role grants and non-staff admin access are refused',async({browser},info)=>{
  test.setTimeout(150_000);
  const lang=info.project.metadata.locale;
- const {context:staffContext,page}=await isolatedAdmin(browser,info);
+ const {context:staffContext,page,account:staff}=await isolatedAdmin(browser,info);
  const context=await browser.newContext({ignoreHTTPSErrors:true,viewport:info.project.use.viewport,locale:info.project.metadata.locale,baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443'});
  const ordinary=await context.newPage();const account=await register(ordinary,lang);await login(ordinary,lang,account);
  await test.step('four-eyes boundary: an MFA staff member cannot grant a privileged role alone',async()=>{

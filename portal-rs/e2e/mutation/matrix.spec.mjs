@@ -7,7 +7,8 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { TOTP } from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { login, logout, mailLink, password, pool, seedPasswordRange, submit, waitForLoginBudget } from '../helpers.mjs';
-import { action, enrollMfa, query, rolePage } from '../staff-rbac-helpers.mjs';
+import { action, enrollMfa, query, rolePage, seededStaff } from '../staff-rbac-helpers.mjs';
+import { escapeRegex } from '../regex.mjs';
 import { uuid7 } from '../game-sim-helpers.mjs';
 import { paidTopup } from '../staff-commerce-helpers.mjs';
 

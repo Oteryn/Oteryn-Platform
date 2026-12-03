@@ -317,7 +317,8 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
             }
         );
         assert_eq!(
-            html.matches("assigned: false → true").count(),
+            html.matches(r#"<th scope="row">Assigned</th><td>No</td><td>Yes</td>"#)
+                .count(),
             usize::from(platform)
         );
         assert_eq!(html.contains("verified-ledger-row"), game);

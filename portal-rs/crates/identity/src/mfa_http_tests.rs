@@ -89,6 +89,7 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification()
         db.pool.clone(),
         mfa,
         SessionLayer::new(db.pool.clone()),
+        false,
     );
     let old_token = "a".repeat(64);
     let csrf = "b".repeat(64);

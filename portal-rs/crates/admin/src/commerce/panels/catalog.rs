@@ -25,12 +25,8 @@ pub fn staging(pool: PgPool, get_config: impl Fn(&str) -> Option<String>) -> Rou
     let checkout_enabled = get_config("OTERYN_SHOP_ENABLED").as_deref() == Some("true")
         && oteryn_store::purchase::Settings::from_lookup(get_config).valid();
     Router::new()
-        .route(
-            "/admin/store-catalog",
-            get(offers)
-                .layer(Extension(BrowserCheckoutEnabled(checkout_enabled)))
-                .post(stage),
-        )
+        .route("/admin/store-catalog", get(offers).post(stage))
+        .route_layer(Extension(BrowserCheckoutEnabled(checkout_enabled)))
         .with_state(pool)
 }
 

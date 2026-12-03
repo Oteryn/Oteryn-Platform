@@ -65,7 +65,7 @@
     </ul>
     {% endif %}
     {% if item.other_references == 0 && (item.news_references == 0 || can_manage_news) %}
-    <form class="op-stack" method="post" action="/admin/media/{{ item.id }}/delete">
+    <form class="op-stack" method="post" action="/admin/media/{{ item.id }}/delete?lang={{ lang }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <input type="hidden" name="lang" value="{{ lang }}">
       {% if item.news_references == 0 %}

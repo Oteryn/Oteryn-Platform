@@ -1306,14 +1306,23 @@ async fn headers(request: Request, next: Next) -> Response {
             |lang| locale(Some(&lang)),
         );
     let mut response = next.run(request).await;
+    let error_keys = match response.status() {
+        StatusCode::REQUEST_TIMEOUT => {
+            Some(("media-upload-timeout", "media-upload-timeout-description"))
+        }
+        StatusCode::CONFLICT => {
+            Some(("media-upload-conflict", "media-upload-conflict-description"))
+        }
+        _ => None,
+    };
     if native_form
-        && response.status() == StatusCode::REQUEST_TIMEOUT
+        && let Some((title, message)) = error_keys
         && let Ok(messages) = messages(lang)
     {
         let localized = oteryn_web::render(&UploadErrorPage {
             lang,
-            title: label(&messages, "media-upload-timeout"),
-            message: label(&messages, "media-upload-timeout-description"),
+            title: label(&messages, title),
+            message: label(&messages, message),
             back: label(&messages, "media-upload-back"),
         });
         if localized.status().is_success() {

@@ -283,7 +283,7 @@ impl Command {
                     public_outcome,
                     4000,
                     matches!(status.as_str(), "actioned" | "rejected" | "closed"),
-                ) && text(moderator_notes, 8000, !closing)
+                ) && text(moderator_notes, 8000, false)
                     && (!clear_moderator_notes || (closing && moderator_notes.trim().is_empty()))
             }
             Self::Sanction {
