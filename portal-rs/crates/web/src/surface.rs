@@ -54,8 +54,11 @@ pub(super) fn shop_fallback_routes() -> Router<AppState> {
 }
 
 async fn shop_fallback(request: Request) -> Response {
-    let lang = path_language(request.uri().path()).unwrap_or_else(|| negotiate(request.headers()));
-    oteryn_ui::shop_fallback(&request_chrome(&request, lang))
+    let lang = request_language(&request);
+    let mut chrome = request_chrome(&request, lang);
+    let other = &chrome.alternate_lang;
+    chrome.alternate_url = format!("/static/thais/shop-{other}.html?lang={other}");
+    oteryn_ui::shop_fallback(&chrome)
 }
 
 /// Build the public surface with explicit transport options.
@@ -130,17 +133,28 @@ pub fn negotiate(headers: &HeaderMap) -> Language {
 
 /// Resolve the public document language before constructing portal chrome.
 pub fn document_language(uri: &axum::http::Uri, headers: &HeaderMap) -> Language {
+    if let Some(fallback) = shop_path_language(uri.path()) {
+        return query_language(uri)
+            .and_then(|lang| Language::parse(&lang))
+            .or_else(|| oteryn_ui::requested_language(headers).and_then(Language::parse))
+            .unwrap_or(fallback);
+    }
     if let Some(lang) = path_language(uri.path()) {
         return lang;
     }
     if (matches!(uri.path(), "/news" | "/today") || uri.path().starts_with("/news/"))
-        && let Some(query) = uri.query()
-        && let Ok(options) = serde_urlencoded::from_str::<Vec<(String, String)>>(query)
-        && let Some((_, lang)) = options.iter().find(|(key, _)| key == "lang")
+        && let Some(lang) = query_language(uri)
     {
-        return Language::parse(lang).unwrap_or(Language::Pl);
+        return Language::parse(&lang).unwrap_or(Language::Pl);
     }
     negotiate(headers)
+}
+
+fn query_language(uri: &axum::http::Uri) -> Option<String> {
+    serde_urlencoded::from_str::<Vec<(String, String)>>(uri.query()?)
+        .ok()?
+        .into_iter()
+        .find_map(|(key, value)| (key == "lang").then_some(value))
 }
 
 pub(crate) fn request_language(request: &Request) -> Language {
@@ -204,10 +218,14 @@ async fn localized_home(request: Request) -> Response {
     oteryn_ui::home(&chrome, &resolve(data).await)
 }
 pub(crate) fn path_language(path: &str) -> Option<Language> {
+    Language::parse(path.split('/').nth(1).unwrap_or_default())
+}
+
+pub(crate) fn shop_path_language(path: &str) -> Option<Language> {
     match path {
         "/static/thais/shop-pl.html" => Some(Language::Pl),
         "/static/thais/shop-en.html" => Some(Language::En),
-        _ => Language::parse(path.split('/').nth(1).unwrap_or_default()),
+        _ => None,
     }
 }
 async fn switch_language(Path(lang): Path<String>) -> Response {
@@ -563,6 +581,40 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
             assert!(html(response).await?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shop_fallback_uses_browser_preference_and_allows_explicit_switch() -> TestResult {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let app = crate::router(AppState { db: pool.clone() }, "../../static").layer(
+            middleware::from_fn_with_state(
+                crate::chrome::Shell {
+                    registry: oteryn_ui::Registry::default(),
+                    sessions: crate::session::SessionLayer::new(pool),
+                },
+                crate::chrome::middleware,
+            ),
+        );
+        for (path, lang, other) in [
+            ("/static/thais/shop-en.html", "pl", "en"),
+            ("/static/thais/shop-en.html?lang=en", "en", "pl"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::get(path)
+                        .header(header::ACCEPT_LANGUAGE, "pl")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            let body = html(response).await?;
+            assert!(body.contains(&format!("<html lang=\"{lang}\"")));
+            assert!(body.contains(&oteryn_ui::text(lang, "skip")));
+            assert!(body.contains(&format!("href=\"/static/thais/shop-{other}.html?lang={other}\"")));
         }
         Ok(())
     }

@@ -841,8 +841,24 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         return Redirect::to("/login?next=%2Fadmin").into_response();
     };
     if !identity.mfa_satisfied {
-        let lang = language(request.headers());
-        return (StatusCode::FORBIDDEN, axum::response::Html(format!("<html lang=\"{lang}\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><main><h1>{}</h1></main></html>", text(lang, "mfa")))).into_response();
+        let locale = Query::<StaffRefusalLocale>::try_from_uri(request.uri()).ok();
+        let lang = locale
+            .as_ref()
+            .and_then(|Query(locale)| locale.lang.as_deref())
+            .filter(|lang| matches!(*lang, "pl" | "en"))
+            .map_or_else(
+                || page_language(request.headers(), request.extensions().get()),
+                |lang| language_for(Some(lang), request.headers()),
+            );
+        let title = text(lang, "mfa");
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_LANGUAGE, lang)],
+            axum::response::Html(format!(
+                "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{title}</title></head><body><main id=\"main\"><h1>{title}</h1></main></body></html>"
+            )),
+        )
+            .into_response();
     }
     let deadline = request
         .extensions()
@@ -1058,6 +1074,11 @@ async fn refusal(
     tx.commit().await?;
     Ok(())
 }
+#[derive(Deserialize)]
+struct StaffRefusalLocale {
+    lang: Option<String>,
+}
+
 fn language_for(requested: Option<&str>, headers: &axum::http::HeaderMap) -> &'static str {
     match requested {
         Some("pl") => "pl",
