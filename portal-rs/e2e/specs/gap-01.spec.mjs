@@ -181,9 +181,11 @@ test('character creation follows the receipt and the refreshed account roster', 
     await expect(page.locator('main')).toContainText(langIsPl ? 'lista postaci jest niedostępna' : 'roster is unavailable');
     const rosterLink = page.getByRole('link', { name: langIsPl ? 'Otwórz listę postaci' : 'Open character roster' });
     await rosterLink.click();
-    const rosterEntry = page.locator(`main section[aria-labelledby=characters] a[href="/${lang}/characters/${encodeURIComponent(name)}"]`)
-      .filter({ hasText: name });
+    const rosterEntry = page.locator('main section[aria-labelledby=characters]')
+      .getByRole('heading', { level: 3, name, exact: true });
+    const rosterProfile = rosterEntry.getByRole('link', { name, exact: true });
     await expect(rosterEntry).toHaveCount(0);
+    await expect(rosterProfile).toHaveCount(0);
 
     const lcfa = gamePeer('lcfa');
     const portfolio = '/internal/v1/game-auth/native-account-characters';
@@ -202,12 +204,13 @@ test('character creation follows the receipt and the refreshed account roster', 
     await page.goto(statusPath);
     await expect(page.locator('main [role=status]')).toContainText(langIsPl ? 'jest już na liście' : 'now in the account roster');
     await rosterLink.click();
-    await expect(rosterEntry).toHaveCount(0);
-    await expect(page.locator('main section[aria-labelledby=characters]').getByRole('heading', { name, exact: true }))
-      .toBeVisible();
+    await expect(rosterProfile).toHaveCount(0);
+    await expect(rosterEntry).toHaveCount(1);
+    await expect(rosterEntry).toBeVisible();
 
-    // The owner roster can list the name before the public directory has a
-    // qualified profile to link to. Publish that evidence through its own peer.
+    // The public directory requires a saved visibility preference as well as
+    // a fresh Game profile. Set the preference on the disposable account.
+    await db.query('INSERT INTO character_profiles(account_id,character_id,hidden) VALUES($1,$2,false)', [account.id, character]);
     const profiles = gamePeer('public-projections');
     const profileAuthority = process.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY;
     const profilePath = '/internal/v1/game-public';
@@ -223,7 +226,10 @@ test('character creation follows the receipt and the refreshed account roster', 
       family: 'character_profile', projection_epoch: '1', complete_through: observed, observed_at: observed,
     });
     await page.reload();
+    await expect(rosterEntry).toHaveCount(1);
     await expect(rosterEntry).toBeVisible();
+    await expect(rosterProfile).toBeVisible();
+    await expect(rosterProfile).toHaveAttribute('href', `/${lang}/characters/${encodeURIComponent(name)}`);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
     await page.goto(createPath);

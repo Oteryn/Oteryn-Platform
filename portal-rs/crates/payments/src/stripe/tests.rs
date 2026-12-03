@@ -384,16 +384,22 @@ struct Harness {
     mock: Arc<Mock>,
 }
 
+enum Schema {
+    Latest,
+    Through(i64),
+    Without(i64),
+}
+
 impl Harness {
     async fn new(timeouts: usize) -> TestResult<Self> {
         Self::in_mode(timeouts, false).await
     }
 
     async fn in_mode(timeouts: usize, sandbox: bool) -> TestResult<Self> {
-        Self::in_mode_at(timeouts, sandbox, None).await
+        Self::in_mode_at(timeouts, sandbox, Schema::Latest).await
     }
 
-    async fn in_mode_at(timeouts: usize, sandbox: bool, version: Option<i64>) -> TestResult<Self> {
+    async fn in_mode_at(timeouts: usize, sandbox: bool, migrations: Schema) -> TestResult<Self> {
         // Missing PostgreSQL is a test failure. These cases must execute.
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let admin = PgPool::connect(&url).await?;
@@ -415,10 +421,23 @@ impl Harness {
             })
             .connect(&url)
             .await?;
-        if let Some(version) = version {
-            oteryn_db::MIGRATOR.run_to(version, &pool).await?;
-        } else {
-            oteryn_db::migrate(&pool).await?;
+        match migrations {
+            Schema::Latest => oteryn_db::migrate(&pool).await?,
+            Schema::Through(version) => oteryn_db::MIGRATOR.run_to(version, &pool).await?,
+            // Exercise current code with only the historical repair pending.
+            Schema::Without(version) => {
+                let migrator = sqlx::migrate::Migrator {
+                    migrations: std::borrow::Cow::Owned(
+                        oteryn_db::MIGRATOR
+                            .iter()
+                            .filter(|migration| migration.version != version)
+                            .cloned()
+                            .collect(),
+                    ),
+                    ..sqlx::migrate::Migrator::DEFAULT
+                };
+                migrator.run(&pool).await?;
+            }
         }
         let payer = Uuid::now_v7();
         sqlx::query(
@@ -1518,14 +1537,14 @@ fn settings(provider: &StripeProvider) -> TestResult<CoinSettings> {
 
 impl Harness {
     async fn qualified(remote: Arc<QualifiedRemote>) -> TestResult<(Self, StripeProvider)> {
-        Self::qualified_at(remote, None).await
+        Self::qualified_at(remote, Schema::Latest).await
     }
 
     async fn qualified_at(
         remote: Arc<QualifiedRemote>,
-        version: Option<i64>,
+        migrations: Schema,
     ) -> TestResult<(Self, StripeProvider)> {
-        let mut harness = Self::in_mode_at(0, remote.sandbox, version).await?;
+        let mut harness = Self::in_mode_at(0, remote.sandbox, migrations).await?;
         let mut provider = provider(harness.pool.clone(), harness.mock.clone(), remote.sandbox);
         provider.merchant = Some(MERCHANT.into());
         provider.transport = remote;
@@ -1942,8 +1961,11 @@ async fn postgres_round_three_capture_waits_for_database_time() -> TestResult {
 
 #[tokio::test]
 async fn postgres_round_three_capture_backfill_requeues_only_small_clock_skew() -> TestResult {
-    let (h, provider) =
-        Harness::qualified_at(Arc::new(QualifiedRemote::default()), Some(20261203150001)).await?;
+    let (h, provider) = Harness::qualified_at(
+        Arc::new(QualifiedRemote::default()),
+        Schema::Through(20261203150001),
+    )
+    .await?;
     let order = h.new_order().await?;
     h.start(&order).await?;
     let timestamp = webhook::now()? - 10;
@@ -2638,7 +2660,8 @@ async fn postgres_checkout_review_preserves_binding_and_projects_unbound_review(
         fail_first: Some(Timeout::BeforeCommit),
         ..QualifiedRemote::default()
     });
-    let (h, mut worker) = Harness::qualified_at(remote.clone(), Some(20261130200000)).await?;
+    let (h, mut worker) =
+        Harness::qualified_at(remote.clone(), Schema::Without(20261201020000)).await?;
     let order = h.new_order().await?;
     assert!(matches!(
         h.coins.checkout(h.payer, order.order_id).await,
@@ -2802,20 +2825,18 @@ async fn postgres_prevented_stripe_dispute_is_journaled_without_debit() -> TestR
 #[tokio::test]
 async fn postgres_checkout_requires_a_policy_for_the_configured_merchant() -> TestResult {
     let remote = Arc::new(QualifiedRemote::default());
-    let (mut h, provider) = Harness::qualified(remote.clone()).await?;
-    let disabled = Arc::new(CoinPurchases::with_stripe(
-        h.pool.clone(),
-        settings(&provider)?,
-        provider.clone(),
-        Arc::new(settlement::Host(h.pool.clone())),
-    ));
-    let enabled = std::mem::replace(&mut h.coins, disabled);
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
     let no_policy = h.new_order().await?;
+    // Recreate a stored order from before quotes carried a merchant policy.
+    // Keep issuance enabled so checkout reaches the policy check.
+    sqlx::query("UPDATE coin_purchase_quotes SET maturity_policy=NULL WHERE id=$1")
+        .bind(no_policy.quote_id)
+        .execute(&h.pool)
+        .await?;
     assert!(matches!(
         h.coins.checkout(h.payer, no_policy.order_id).await,
         Err(CoinError::Conflict)
     ));
-    h.coins = enabled;
     let other_merchant = h.new_order().await?;
     let mut alternate = provider;
     alternate.merchant = Some("acct_alternate".into());
@@ -4742,10 +4763,13 @@ async fn round_three_stripe_pln_catalogue_requires_provider_minimum() -> TestRes
         );
         let lookup = |name: &str| vars.get(name).cloned();
         assert_eq!(
-            StripeProvider::configured_coin_purchases(pool.clone(), lookup).is_some(),
+            StripeProvider::configured_checkout(pool.clone(), lookup).is_some(),
             offered,
             "{minor} PLN minor units"
         );
+        let (settings, _) = StripeProvider::configured_coin_purchases(pool.clone(), lookup)
+            .ok_or("existing order status remains available")?;
+        assert_eq!(settings.packages.len(), usize::from(offered));
         assert!(StripeProvider::configured_settlement(pool.clone(), lookup).is_some());
     }
     std::fs::remove_dir_all(dir)?;
@@ -5302,7 +5326,9 @@ async fn postgres_stripe_exhausted_undispatched_refund_settles_original_booking(
         let state = remote.state.lock().map_err(|_| "remote fixture lock")?;
         assert_eq!(state.refunds, [(format!("refund:{}", booking.intent), 199)]);
         assert_eq!(state.refund_tag, Some(booking.request_id.to_string()));
-        assert_eq!(state.refund_reads, 1);
+        // The read-only pass checked once. The first POST needs a fresh
+        // provider history read to prevent duplicating a refund after restore.
+        assert_eq!(state.refund_reads, 2);
     }
     h.close().await
 }
