@@ -5712,27 +5712,38 @@ async fn r9_fractional_gold_window() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = BrowserFixture::new().await;
     let mut tx = db.pool.begin().await.unwrap();
+    let window_opens_at: time::OffsetDateTime =
+        sqlx::query_scalar("SELECT date_trunc('second', now()) - interval '1 second'")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    let deadline = window_opens_at + time::Duration::minutes(5);
     let request = Uuid::now_v7();
-    let op = gold_fact(
+    // The bid is funded when the audit arrives, half a second into the window.
+    let op = gold_fact_at(
         &mut tx,
         Command::Hold,
         10,
         uid("20"),
         Uuid::now_v7(),
         (0, 1, 12000),
+        Some((
+            window_opens_at,
+            window_opens_at + time::Duration::milliseconds(500),
+        )),
     )
     .await;
     sqlx::query("UPDATE bazaar_game_issuer SET source_revision=10")
         .execute(&mut *tx)
         .await
         .unwrap();
-    sqlx::query("UPDATE bazaar_listings SET currency='gold' WHERE id=$1")
+    sqlx::query("UPDATE bazaar_listings SET currency='gold',ends_at=$2 WHERE id=$1")
         .bind(uid("20"))
+        .bind(deadline)
         .execute(&mut *tx)
         .await
         .unwrap();
     sqlx::query("INSERT INTO bazaar_authority_gold_bids(request_id,listing_id,buyer,character_id,maximum,hold_operation_id) VALUES($1,$2,$3,$4,12000,$5)").bind(request).bind(uid("20")).bind(uid("13")).bind(uid("14")).bind(op).execute(&mut *tx).await.unwrap();
-    let deadline: time::OffsetDateTime = sqlx::query_scalar("UPDATE bazaar_listings SET ends_at=date_trunc('second',clock_timestamp())+interval '300 seconds' WHERE id=$1 RETURNING ends_at").bind(uid("20")).fetch_one(&mut *tx).await.unwrap();
     tx.commit().await.unwrap();
     db.runtime.tick_gold_bids().await.unwrap();
     let accepted: time::OffsetDateTime =
