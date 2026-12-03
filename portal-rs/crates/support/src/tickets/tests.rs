@@ -387,13 +387,9 @@ async fn postgres_notification_failure_rolls_back_and_preferences_apply() -> Tes
     let ticket = t
         .create(owner, Uuid::now_v7(), "payment", "Help", "body")
         .await?;
-    // Support enqueues from the transaction's recipient snapshot. Fail the
-    // actual notification write inside this test's schema.
-    sqlx::query(
-        "ALTER TABLE notifications ADD CONSTRAINT reject_support_notice CHECK (category <> 'support')",
-    )
-    .execute(&db.pool)
-    .await?;
+    sqlx::query("ALTER TABLE notifications ADD CONSTRAINT refuse_test_notification CHECK (false)")
+        .execute(&db.pool)
+        .await?;
     let reply = t
         .change(
             actor,
@@ -412,7 +408,7 @@ async fn postgres_notification_failure_rolls_back_and_preferences_apply() -> Tes
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(audits, 0);
-    sqlx::query("ALTER TABLE notifications DROP CONSTRAINT reject_support_notice")
+    sqlx::query("ALTER TABLE notifications DROP CONSTRAINT refuse_test_notification")
         .execute(&db.pool)
         .await?;
     sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'support',true,false)").bind(owner).execute(&db.pool).await?;
@@ -1576,15 +1572,45 @@ async fn postgres_screenshot_upload_read_and_capacity() -> TestResult {
     );
     let image = || media::process("screen.png", SCREENSHOT_PNG).map_err(|e| e.to_string());
     assert!(matches!(
-        attachments::store(&tickets, other, None, ticket.id, request_key, image()?).await,
+        attachments::store(
+            &tickets,
+            (other, None),
+            None,
+            ticket.id,
+            request_key,
+            image()?
+        )
+        .await,
         Err(AttachmentError::Ticket(Error::NotFound))
     ));
     for _ in 1..MAX_PER_TICKET - 1 {
-        attachments::store(&tickets, owner, None, ticket.id, Uuid::now_v7(), image()?).await?;
+        attachments::store(
+            &tickets,
+            (owner, None),
+            None,
+            ticket.id,
+            Uuid::now_v7(),
+            image()?,
+        )
+        .await?;
     }
     let (first, second) = tokio::join!(
-        attachments::store(&tickets, owner, None, ticket.id, Uuid::now_v7(), image()?),
-        attachments::store(&tickets, owner, None, ticket.id, Uuid::now_v7(), image()?),
+        attachments::store(
+            &tickets,
+            (owner, None),
+            None,
+            ticket.id,
+            Uuid::now_v7(),
+            image()?
+        ),
+        attachments::store(
+            &tickets,
+            (owner, None),
+            None,
+            ticket.id,
+            Uuid::now_v7(),
+            image()?
+        ),
     );
     assert!(matches!(
         (first, second),
@@ -1616,7 +1642,15 @@ async fn postgres_screenshot_upload_read_and_capacity() -> TestResult {
         )
         .await?;
     assert!(matches!(
-        attachments::store(&tickets, owner, None, closed.id, Uuid::now_v7(), image()?).await,
+        attachments::store(
+            &tickets,
+            (owner, None),
+            None,
+            closed.id,
+            Uuid::now_v7(),
+            image()?
+        )
+        .await,
         Err(AttachmentError::Ticket(Error::Conflict))
     ));
     db.finish().await
@@ -1661,7 +1695,7 @@ async fn postgres_screenshot_transaction() -> TestResult {
         oteryn_content::media::process("screen.png", SCREENSHOT_PNG).map_err(|e| e.to_string())?;
     let result = crate::attachments::store(
         &tickets,
-        actor,
+        (actor, None),
         Some((context, &auth)),
         ticket.id,
         Uuid::now_v7(),
@@ -1681,5 +1715,178 @@ async fn postgres_screenshot_transaction() -> TestResult {
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(entries, 0);
+    db.finish().await
+}
+
+#[tokio::test]
+async fn postgres_localized_staff_ticket_notification_uses_locked_recipient_policy() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let actor = db.account("en").await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='support'",
+    )
+    .bind(actor)
+    .execute(&db.pool)
+    .await?;
+    let (cookie, csrf) = db.cookie(actor).await?;
+    let tickets = db.tickets(10)?;
+    let identity = PortalIdentity::configured_from(db.pool.clone(), &|key| {
+        (key == "OTERYN_MFA_KEY").then(|| "07".repeat(32))
+    });
+    let app = staff_router(
+        tickets.clone(),
+        oteryn_admin::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        identity.clone(),
+        identity,
+    );
+    for (status, verified, expected_mail) in
+        [("suspended", true, 1), ("pending_verification", false, 0)]
+    {
+        let owner = db.account("pl").await?;
+        let ticket = tickets
+            .create(owner, Uuid::now_v7(), "account", "Help", "Original message")
+            .await?;
+        sqlx::query("UPDATE accounts SET status=$2,email_verified_at=CASE WHEN $3 THEN email_verified_at END WHERE id=$1")
+            .bind(owner).bind(status).bind(verified).execute(&db.pool).await?;
+        sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'support',true,true)")
+            .bind(owner).execute(&db.pool).await?;
+        let post = async |action: &str, form: &str| {
+            let req = Request::post(format!("/en/admin/support/tickets/{}/{action}", ticket.id))
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .extension(ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    40000,
+                ))))
+                .body(Body::from(format!("_csrf={csrf}&{form}")))?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                app.clone().oneshot(req).await?.status(),
+            )
+        };
+        assert_eq!(
+            post("reply", "lock_version=1&body=Public+reply").await?,
+            StatusCode::FOUND
+        );
+        assert_eq!(
+            post("status", "lock_version=1&status=resolved").await?,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            post("status", "lock_version=2&status=resolved").await?,
+            StatusCode::FOUND
+        );
+        let notices: Vec<String> =
+            sqlx::query_scalar("SELECT body FROM notifications WHERE account_id=$1")
+                .bind(owner)
+                .fetch_all(&db.pool)
+                .await?;
+        assert_eq!(notices.len(), 2);
+        assert!(
+            notices
+                .iter()
+                .all(|body| body.contains(&format!("/pl/support/tickets/{}", ticket.id)))
+        );
+        let messages: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM email_outbox WHERE account_id=$1")
+                .bind(owner)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(messages, 2 * expected_mail);
+        assert_eq!(
+            tickets
+                .show_page(owner, true, ticket.id, None)
+                .await?
+                .0
+                .status,
+            "resolved"
+        );
+    }
+    db.finish().await
+}
+
+#[tokio::test]
+async fn postgres_owner_ticket_request_requires_live_session_after_account_lock() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let owner = db.account("en").await?;
+    let tickets = db.tickets(10)?;
+    let origin = "https://portal.example.test";
+    let app = router(tickets, origin);
+    let key = Uuid::now_v7();
+    let request = |cookie: &str, csrf: &str| {
+        Request::post("/en/support/tickets")
+            .header("origin", origin)
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                40000,
+            ))))
+            .body(Body::from(format!(
+                "_csrf={csrf}&request_key={key}&category=other&subject=Help&body=Question"
+            )))
+    };
+    let (cookie, csrf) = db.cookie(owner).await?;
+    let (live_cookie, live_csrf) = db.cookie(owner).await?;
+    let mut blocker = db.pool.begin().await?;
+    let pid: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(owner)
+            .fetch_one(&mut *blocker)
+            .await?;
+    let in_flight = tokio::spawn(app.clone().oneshot(request(&cookie, &csrf)?));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE application_name=$1 AND $2=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(&db.schema)
+            .bind(pid)
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let bearer = cookie
+        .split_once('=')
+        .ok_or("fixture cookie missing token")?
+        .1;
+    let expired =
+        sqlx::query("UPDATE web_sessions SET idle_expires_at=clock_timestamp() WHERE id_hash=$1")
+            .bind(Sha256::digest(bearer.as_bytes()).to_vec())
+            .execute(&mut *blocker)
+            .await?;
+    assert_eq!(expired.rows_affected(), 1);
+    blocker.commit().await?;
+    assert_eq!(in_flight.await??.status(), StatusCode::FORBIDDEN);
+    let count = async || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM tickets WHERE account_id=$1")
+            .bind(owner)
+            .fetch_one(&db.pool)
+            .await
+    };
+    assert_eq!(count().await?, 0);
+    assert_eq!(
+        app.oneshot(request(&live_cookie, &live_csrf)?)
+            .await?
+            .status(),
+        StatusCode::FOUND
+    );
+    assert_eq!(count().await?, 1);
     db.finish().await
 }

@@ -19,7 +19,8 @@ WITH repaired AS (
         review_required = false, revision = revision + 1, updated_at = now()
     FROM payment_intents i, stripe_capture_evidence c
     WHERE o.state = 'processing' AND o.receipt_id IS NULL
-      AND i.id = o.payment_intent_id AND i.provider = 'stripe' AND i.state = 'succeeded'
+      AND i.id = o.payment_intent_id AND i.provider = 'stripe'
+      AND i.state IN ('succeeded', 'chargeback')
       AND c.order_id = o.id AND c.environment = o.environment
       AND c.environment IN ('stripe:testing', 'stripe:preprod', 'stripe:production')
       AND c.minor_units = o.minor_units AND c.currency = o.currency
@@ -28,6 +29,8 @@ WITH repaired AS (
       AND NOT EXISTS (SELECT FROM wallet_purchase_lots WHERE purchase_id = o.id)
       AND EXISTS (
           SELECT FROM coin_capture_reversals r WHERE r.order_id = o.id
+            AND NOT EXISTS (SELECT FROM stripe_dispute_reinstatements w
+                            WHERE w.order_id = o.id AND w.reversal_id = r.id)
           HAVING bool_or(r.dispute_debit_proven)
              AND max(r.minor_units) FILTER (WHERE r.phase = 'lost')::numeric
                  + max(r.minor_units) FILTER (WHERE r.phase = 'refund') >= c.minor_units

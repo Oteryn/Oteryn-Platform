@@ -1,14 +1,19 @@
 //! Reference-only weekly report email, scheduled and delivered by the outbox worker.
 use super::{Error, Locale, Reports, Result, Week, render};
-use oteryn_db::outbox::{self, Job, OffsetDateTime};
+use oteryn_db::outbox::{self, Job, OffsetDateTime, Postgres, Transaction};
 use oteryn_notify::{Category, Email, EmailSender, EmailTemplate, Unsubscribe};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use uuid::Uuid;
 
 pub const SCHEDULE_JOB: &str = "journal.weekly-email.schedule";
 pub const DELIVERY_JOB: &str = "journal.weekly-email.deliver";
 pub const DELIVERY_MODE_ENV: &str = "OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY";
+const MAX_DELIVERY_ATTEMPTS: i32 = 5;
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Delivery {
@@ -60,7 +65,7 @@ impl WeeklyEmail {
     }
 
     fn enabled(&self) -> bool {
-        self.reports.flags.enabled && self.reports.flags.weekly_email
+        self.reports.flags.email_delivery()
     }
 
     async fn schedule(&self) -> Result<()> {
@@ -114,7 +119,7 @@ impl WeeklyEmail {
 
     async fn enqueue(&self, reference: Reference) -> Result<()> {
         let mut tx = self.reports.pool.begin().await?;
-        if recipient(&mut *tx, reference.account_id, None)
+        if recipient(&mut tx, reference.account_id, None)
             .await?
             .is_none()
         {
@@ -140,11 +145,31 @@ impl WeeklyEmail {
             &payload,
             &key,
             OffsetDateTime::now_utc(),
-            5,
+            // Retry source and lease failures until an SMTP handoff starts.
+            MAX_DELIVERY_ATTEMPTS,
         )
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub async fn deliver_queued(&self, job: &Job) -> Result<Delivery> {
+        let result = self.deliver(job).await;
+        if result == Err(Error::UnconfirmedHandoff) {
+            // The handler observed the failure and will acknowledge its live
+            // claim. Further attempts can report the persisted fence but cannot
+            // call SMTP. An abandoned claim retains its single-handoff budget.
+            sqlx::query(
+                "UPDATE outbox SET max_attempts=GREATEST(max_attempts,$3)
+                 WHERE id=$1 AND attempts=$2 AND state='running' AND leased_until>clock_timestamp()",
+            )
+            .bind(job.id)
+            .bind(job.attempts)
+            .bind(MAX_DELIVERY_ATTEMPTS)
+            .execute(&self.reports.pool)
+            .await?;
+        }
+        result
     }
 
     pub async fn deliver(&self, job: &Job) -> Result<Delivery> {
@@ -157,6 +182,38 @@ impl WeeklyEmail {
         let reference: Reference =
             serde_json::from_str(&job.payload).map_err(|_| Error::Invalid)?;
         let now = OffsetDateTime::now_utc().unix_timestamp();
+        match Week::new(reference.week_start, now) {
+            Ok(_) => {}
+            Err(Error::Denied) => return Ok(Delivery::Complete), // The week aged out of retention.
+            Err(error) => return Err(error),
+        }
+        let handoff: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT handoff_started_at IS NOT NULL,handoff_confirmed_at IS NOT NULL
+             FROM pd_report_deliveries WHERE account_id=$1 AND week_start=$2",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .fetch_optional(&self.reports.pool)
+        .await?;
+        match handoff {
+            None | Some((_, true)) => return Ok(Delivery::Complete),
+            Some((true, false)) => return Err(Error::UnconfirmedHandoff),
+            Some((false, false)) => {}
+        }
+        // Avoid report I/O for a recipient who already withdrew consent.
+        let mut preflight = self.reports.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut preflight).await?;
+        let eligible = recipient(
+            &mut preflight,
+            reference.account_id,
+            Some(reference.week_start),
+        )
+        .await?
+        .is_some();
+        preflight.commit().await?;
+        if !eligible {
+            return Ok(Delivery::Complete);
+        }
         let source_unavailable = match self
             .reports
             .weekly(reference.account_id, reference.week_start, now)
@@ -165,15 +222,14 @@ impl WeeklyEmail {
             Ok(_) => false,
             Err(Error::Unavailable) => true,
             Err(Error::Denied | Error::Invalid | Error::Disabled) => return Ok(Delivery::Complete),
+            Err(error) => return Err(error),
         };
-        // Resolve the current verified address and both consents after the source
-        // check, immediately before rendering/sending. Queue payloads carry neither.
-        let Some((address, locale, source_retry_open)) = recipient(
-            &self.reports.pool,
-            reference.account_id,
-            Some(reference.week_start),
-        )
-        .await?
+
+        // Hold the account and consent locks from recipient resolution through SMTP.
+        let mut tx = self.reports.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        let Some((address, locale, source_retry_open)) =
+            recipient(&mut tx, reference.account_id, Some(reference.week_start)).await?
         else {
             return Ok(Delivery::Complete);
         };
@@ -206,19 +262,61 @@ impl WeeklyEmail {
             .unsubscribe
             .link(reference.account_id, Category::News, now)
             .map_err(|_| Error::Unavailable)?;
-        // The job ID is the SMTP Message-ID on every retry.
-        self.sender
-            .send(&Email {
-                id: job.id,
-                recipient: address,
-                subject: rendered.subject,
-                text: rendered.text,
-                html: rendered.html,
-                unsubscribe: Some(unsubscribe),
-            })
+        // Commit the SMTP fence separately while the account and consents remain
+        // locked. Close the retry window atomically with the persisted handoff.
+        let started: bool = sqlx::query_scalar(
+            "WITH own_claim AS (
+                 SELECT id FROM outbox WHERE id=$3 AND attempts=$4 AND kind=$5
+                   AND state='running' AND payload=$6::text::jsonb
+                   AND leased_until>clock_timestamp()+make_interval(secs => $7)
+                 FOR UPDATE
+             ), handoff AS (
+                 UPDATE pd_report_deliveries SET handoff_started_at=clock_timestamp()
+                 WHERE account_id=$1 AND week_start=$2 AND handoff_started_at IS NULL
+                   AND EXISTS (SELECT 1 FROM own_claim)
+                 RETURNING account_id
+             ), fenced AS (
+                 UPDATE outbox SET max_attempts=attempts WHERE id IN (SELECT id FROM own_claim)
+                   AND EXISTS (SELECT 1 FROM handoff)
+                 RETURNING id
+             )
+             SELECT EXISTS (SELECT 1 FROM fenced)",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .bind(job.id)
+        .bind(job.attempts)
+        .bind(DELIVERY_JOB)
+        .bind(&job.payload)
+        .bind(HANDOFF_TIMEOUT.as_secs_f64())
+        .fetch_one(&self.reports.pool)
+        .await?;
+        if !started {
+            return Err(Error::Unavailable);
+        }
+        let email = Email {
+            id: job.id,
+            recipient: address,
+            subject: rendered.subject,
+            text: rendered.text,
+            html: rendered.html,
+            unsubscribe: Some(unsubscribe),
+        };
+        tokio::time::timeout(HANDOFF_TIMEOUT, self.sender.send(&email))
             .await
-            .map(|()| Delivery::Complete)
-            .map_err(|_| Error::Unavailable)
+            .map_err(|_| Error::UnconfirmedHandoff)?
+            .map_err(|_| Error::UnconfirmedHandoff)?;
+
+        sqlx::query(
+            "UPDATE pd_report_deliveries SET handoff_confirmed_at=clock_timestamp()
+             WHERE account_id=$1 AND week_start=$2",
+        )
+        .bind(reference.account_id)
+        .bind(reference.week_start)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Delivery::Complete)
     }
 }
 
@@ -228,8 +326,8 @@ impl outbox::Cleanup for WeeklyEmail {
     }
 }
 
-async fn recipient<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
+async fn recipient(
+    tx: &mut Transaction<'_, Postgres>,
     account: Uuid,
     queued_week: Option<i64>,
 ) -> Result<Option<(String, String, bool)>> {
@@ -247,6 +345,6 @@ async fn recipient<'e>(
     )
     .bind(account)
     .bind(queued_week)
-    .fetch_optional(executor)
+    .fetch_optional(&mut **tx)
     .await?)
 }

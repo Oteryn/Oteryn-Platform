@@ -188,7 +188,7 @@ test('atlas hunting aggregates refuse missing data while private participation p
   const initial = await page.request.get(preference);
   expect(initial.status()).toBe(200);
   expect(initial.headers()['cache-control']).toContain('no-store');
-  expect(await initial.json()).toEqual({ participating: false });
+  expect(await initial.json()).toEqual({ participating: false, revision: 0 });
   await visit(page, path, 200, { message: messages('crates/playerdata/src/places', lang).unavailable });
   await expect(page.locator('main .places li')).toHaveCount(0);
   await visit(page, `${path}?world=local`, 400);
@@ -200,17 +200,18 @@ test('atlas hunting aggregates refuse missing data while private participation p
   await csrfRejected(page, preference, { participating: 'true' });
   const headers = { origin: new URL(page.url()).origin };
   const invalid = await page.request.post(preference, {
-    headers, form: { _csrf: csrf_token, participating: '1' }, maxRedirects: 0,
+    headers, form: { _csrf: csrf_token, participating: '1', revision: '0' }, maxRedirects: 0,
   });
   expect(invalid.status()).toBe(400);
+  let revision = 0;
   for (const participating of [true, false]) {
     const update = await page.request.post(preference, {
-      headers, form: { _csrf: csrf_token, participating: String(participating) }, maxRedirects: 0,
+      headers, form: { _csrf: csrf_token, participating: String(participating), revision: String(revision) }, maxRedirects: 0,
     });
     expect(update.status()).toBe(303);
     expect(update.headers().location).toBe(path);
     const state = await page.request.get(preference);
     expect(state.status()).toBe(200);
-    expect(await state.json()).toEqual({ participating });
+    expect(await state.json()).toEqual({ participating, revision: ++revision });
   }
 });

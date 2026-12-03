@@ -218,7 +218,8 @@ impl IssuerClient {
         .await
         .unwrap_or(false)
     }
-    /// Check the issuer's release prerequisites using the admission credential.
+    /// Probe the credentialed private release endpoint. The bearer is sent only
+    /// to the configured issuer and the request never follows a redirect.
     pub async fn release_ready(&self, protocol3: bool) -> bool {
         let path = if protocol3 {
             "/release-protocol3/health"

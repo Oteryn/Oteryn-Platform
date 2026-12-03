@@ -286,7 +286,7 @@ async fn store(
     let request_key = input.request_key.parse().unwrap_or(Uuid::nil());
     let result = {
         service
-            .submit(
+            .submit_with_session(
                 owner,
                 Submission {
                     request_key,
@@ -295,6 +295,7 @@ async fn store(
                     target_reference: input.target_reference.clone(),
                     evidence_summary: input.evidence_summary.clone(),
                 },
+                Some(&session),
             )
             .await
     };

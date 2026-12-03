@@ -7,11 +7,19 @@ pub use http::{authorize_update, edit, update};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Default)]
+struct SaveConditions<'a> {
+    account_hide: Option<bool>,
+    baseline: Option<&'a str>,
+    session_hash: Option<&'a [u8]>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     NotFound,
     Unavailable,
     BadInput,
+    Conflict,
     RateLimited,
 }
 impl From<sqlx::Error> for Error {
@@ -34,6 +42,30 @@ pub struct Preferences {
 
     pub show_guild: bool,
     pub is_main_character: bool,
+}
+impl Preferences {
+    fn baseline(&self) -> String {
+        use sha2::{Digest, Sha256};
+        // The account-wide switch has its own independent rendered value.
+        let mut hash = Sha256::new();
+        hash.update(
+            [
+                self.hidden,
+                self.show_account,
+                self.show_status,
+                self.show_house,
+                self.show_skills,
+                self.show_deaths,
+                self.show_kills,
+                self.show_online_time,
+                self.show_guild,
+                self.is_main_character,
+            ]
+            .map(u8::from),
+        );
+        hash.update(self.comment.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -275,8 +307,17 @@ impl Service {
         now: i64,
     ) -> Result<(), Error> {
         let account_hide = Some(value.hide_all_characters);
-        self.update_with_account_hide(account, name, value, account_hide, now)
-            .await
+        self.update_with_account_hide(
+            account,
+            name,
+            value,
+            now,
+            SaveConditions {
+                account_hide,
+                ..SaveConditions::default()
+            },
+        )
+        .await
     }
 
     async fn update_with_account_hide(
@@ -284,8 +325,8 @@ impl Service {
         account: Uuid,
         name: &str,
         value: Preferences,
-        account_hide: Option<bool>,
         now: i64,
+        conditions: SaveConditions<'_>,
     ) -> Result<(), Error> {
         if value.comment.chars().count() > 500
             || value.comment.chars().any(|c| c.is_control() && c != '\n')
@@ -295,7 +336,7 @@ impl Service {
         // Retry only rolled-back serialization/deadlock failures, with bounded attempts.
         for attempt in 0..3 {
             match self
-                .save(account, name, value.clone(), account_hide, now)
+                .save(account, name, value.clone(), now, conditions)
                 .await
             {
                 Err(SaveError::Sql(e))
@@ -318,8 +359,8 @@ impl Service {
         account: Uuid,
         name: &str,
         value: Preferences,
-        account_hide: Option<bool>,
         now: i64,
+        conditions: SaveConditions<'_>,
     ) -> Result<(), SaveError> {
         let mut tx = self.begin().await.map_err(SaveError::Domain)?;
         oteryn_db::mutation_budget(&mut tx).await?;
@@ -329,6 +370,11 @@ impl Service {
                 .fetch_optional(&mut *tx)
                 .await?;
         if status.as_deref() != Some("active") {
+            return Err(SaveError::Domain(Error::NotFound));
+        }
+        if let Some(hash) = conditions.session_hash
+            && !oteryn_db::live_browser_session(&mut tx, account, hash).await?
+        {
             return Err(SaveError::Domain(Error::NotFound));
         }
         // Serialize the ownership recheck through commit with receipt publication.
@@ -344,6 +390,12 @@ impl Service {
         let previous = Self::preferences(&mut tx, account, id)
             .await
             .map_err(SaveError::Domain)?;
+        if conditions
+            .baseline
+            .is_some_and(|baseline| baseline != previous.baseline())
+        {
+            return Err(SaveError::Domain(Error::Conflict));
+        }
         if value.is_main_character {
             sqlx::query("UPDATE character_profiles SET is_main_character=false,updated_at=now() WHERE account_id=$1 AND is_main_character AND character_id IS DISTINCT FROM $2").bind(account).bind(id).execute(&mut *tx).await?;
         }
@@ -351,7 +403,7 @@ impl Service {
         if attempts >= 30 {
             return Err(SaveError::Domain(Error::RateLimited));
         }
-        sqlx::query("UPDATE accounts SET character_profiles_hidden=coalesce($2,character_profiles_hidden),privacy_revision=privacy_revision+1 WHERE id=$1").bind(account).bind(account_hide).execute(&mut *tx).await?;
+        sqlx::query("UPDATE accounts SET character_profiles_hidden=coalesce($2,character_profiles_hidden),privacy_revision=privacy_revision+1 WHERE id=$1").bind(account).bind(conditions.account_hide).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO character_profiles(account_id,character_id,show_guild,is_main_character,hidden,comment,show_account,show_status,show_house,show_skills,show_deaths,show_kills,show_online_time) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT(account_id,character_id) DO UPDATE SET show_guild=$3,is_main_character=$4,hidden=$5,comment=$6,show_account=$7,show_status=$8,show_house=$9,show_skills=$10,show_deaths=$11,show_kills=$12,show_online_time=$13,updated_at=now()")
             .bind(account).bind(id).bind(value.show_guild).bind(value.is_main_character).bind(value.hidden).bind(value.comment).bind(value.show_account).bind(value.show_status).bind(value.show_house).bind(value.show_skills).bind(value.show_deaths).bind(value.show_kills).bind(value.show_online_time).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO character_profile_events(account_id,event_type) VALUES($1,'character.profile_preferences_updated')").bind(account).execute(&mut *tx).await?;

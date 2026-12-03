@@ -26,8 +26,47 @@ fn package_configuration_fails_closed() {
 }
 #[tokio::test]
 async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> TestResult {
+    browser_payment_replay_in_testing_env(false).await
+}
+
+#[tokio::test]
+async fn postgres_browser_checkout_retries_exhausted_wallet_credit() -> TestResult {
+    browser_payment_replay_in_testing_env(true).await
+}
+
+async fn browser_payment_replay_in_testing_env(retry_dead: bool) -> TestResult {
+    const CHILD: &str = "PORTAL_TEST_BROWSER_PAYMENT_REPLAY";
+    if std::env::var_os(CHILD).is_some() {
+        return browser_payment_replay(retry_dead).await;
+    }
+    let test = if retry_dead {
+        "shop_web::tests::postgres_browser_checkout_retries_exhausted_wallet_credit"
+    } else {
+        "shop_web::tests::postgres_payment_intent_replay_conflict_and_interrupted_claim"
+    };
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test])
+        .env(CHILD, "1")
+        .env("OTERYN_ENV", "testing")
+        .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
+        .env("OTERYN_WALLET_ENABLED", "true")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+async fn browser_payment_replay(retry_dead: bool) -> TestResult {
     let Some((pool, admin, schema)) = database().await? else {
-        return Ok(());
+        return if retry_dead {
+            Err("PostgreSQL required".into())
+        } else {
+            Ok(())
+        };
     };
     let account = Uuid::now_v7();
     sqlx::query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'fixture@example.invalid',now(),'unused-test-hash','active','en')").bind(account).execute(&pool).await?;
@@ -155,7 +194,42 @@ async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> Test
             )?)
             .await?;
         assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        for _ in 0..2 {
+        for attempt in 0..2 {
+            if retry_dead && action == "pay" && attempt == 1 {
+                sqlx::query("UPDATE outbox SET state='dead',attempts=max_attempts,last_error='top-up storage unavailable'
+                             WHERE kind='wallet.top_up' AND idempotency_key=$1")
+                    .bind(id.to_string()).execute(&pool).await?;
+                let retry_page = app
+                    .clone()
+                    .oneshot(
+                        Request::get(format!("/en/shop/coins?checkout={id}"))
+                            .header("cookie", &cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(retry_page.status(), StatusCode::OK);
+                let retry_html = axum::body::to_bytes(retry_page.into_body(), 65536).await?;
+                assert!(std::str::from_utf8(&retry_html)?.contains("Retry coin credit"));
+                let foreign = app
+                    .clone()
+                    .oneshot(browser_post(
+                        &location,
+                        &other_cookie,
+                        format!("_csrf={other_csrf}&action=pay"),
+                    )?)
+                    .await?;
+                assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+                let denied = app
+                    .clone()
+                    .oneshot(browser_post(
+                        &location,
+                        &cookie,
+                        "_csrf=invalid&action=pay".into(),
+                    )?)
+                    .await?;
+                assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+                assert!(oteryn_db::outbox::claim(&pool, 10, 60).await?.is_empty());
+            }
             let result = app
                 .clone()
                 .oneshot(browser_post(
@@ -215,7 +289,15 @@ async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> Test
                 wallet_enabled: true,
                 capacity_refunds_enabled: false,
             };
-            delivery.run(&job).await?;
+            if retry_dead {
+                let jobs = oteryn_db::outbox::claim(&pool, 10, 60).await?;
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].id, job.id);
+                assert_eq!(jobs[0].payload, job.payload);
+                delivery.run(&jobs[0]).await?;
+            } else {
+                delivery.run(&job).await?;
+            }
             delivery.run(&job).await?;
             let linked: bool = sqlx::query_scalar("SELECT payment_intent_id=$1 FROM store_web_topups WHERE intended_payment_intent_id=$1")
                 .bind(id).fetch_one(&pool).await?;
@@ -1242,5 +1324,133 @@ async fn postgres_competing_checkout_decisions_conflict_and_winner_replays() -> 
         .execute(&admin)
         .await?;
     admin.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_signed_test_topup_requires_topups_and_wallet_to_settle() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use base64::Engine;
+    use tower::ServiceExt;
+
+    let (pool, admin, schema) = database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let payer = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                 VALUES($1,'flag-buyer@example.invalid',now(),'unused-test-hash','active','en')",
+    )
+    .bind(payer)
+    .execute(&pool)
+    .await?;
+    let key = "signed-fixture-key-32-bytes-long!";
+    let signer = TestProvider::new(key.as_bytes())?;
+    let topups = PaymentTopUps {
+        signer: signer.clone(),
+        pool: pool.clone(),
+        payments: Payments::new(
+            pool.clone(),
+            signer.clone(),
+            Accounts(pool.clone()),
+            PaymentFlags { enabled: true },
+        ),
+        packages: vec![Package {
+            key: "fixture".into(),
+            coins: 100,
+            minor_units: 250,
+            currency: "PLN".into(),
+        }],
+    };
+    let intent = topups
+        .create(payer, Uuid::now_v7(), "fixture".into())
+        .await
+        .map_err(|error| format!("fixture checkout refused: {error:?}"))?;
+    let reference: String =
+        sqlx::query_scalar("SELECT provider_reference FROM payment_intents WHERE id=$1")
+            .bind(intent)
+            .fetch_one(&pool)
+            .await?;
+    let event = oteryn_payments::PaymentEvent {
+        event_id: "settlement-qualified".into(),
+        intent_id: intent,
+        provider_reference: reference,
+        amount: Amount {
+            minor_units: 250,
+            currency: "PLN".into(),
+        },
+        state: oteryn_payments::IntentState::Succeeded,
+    };
+    let body = serde_json::to_vec(&event)?;
+    let request = |signature: Vec<u8>| {
+        Request::post("/__test/payments/webhook")
+            .header(
+                "x-test-payment-signature",
+                base64::engine::general_purpose::STANDARD.encode(signature),
+            )
+            .body(Body::from(body.clone()))
+    };
+    let app = |disabled| {
+        router_for_lookup(pool.clone(), true, true, Default::default(), |name| {
+            if disabled == Some(name) {
+                return None;
+            }
+            match name {
+                "OTERYN_SHOP_ENABLED"
+                | "OTERYN_SHOP_TOP_UPS_ENABLED"
+                | "OTERYN_WALLET_ENABLED"
+                | "OTERYN_PAYMENTS_ENABLED" => Some("true".into()),
+                "OTERYN_SHOP_TEST_PAYMENT_KEY" => Some(key.into()),
+                _ => None,
+            }
+        })
+    };
+    for flag in ["OTERYN_SHOP_TOP_UPS_ENABLED", "OTERYN_WALLET_ENABLED"] {
+        assert_eq!(
+            app(Some(flag))
+                .oneshot(request(signer.sign(&body)?)?)
+                .await?
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        app(None)
+            .oneshot(request(TestProvider::new(&[5; 32])?.sign(&body)?)?)
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let effects = || async {
+        sqlx::query_as::<_, (String, i64, i64)>(
+            "SELECT state, (SELECT count(*) FROM invoices WHERE intent_id=$1),
+                           (SELECT count(*) FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1::uuid::text)
+             FROM payment_intents WHERE id=$1",
+        ).bind(intent).fetch_one(&pool).await
+    };
+    assert_eq!(effects().await?, ("pending".into(), 0, 0));
+    assert_eq!(
+        app(None)
+            .oneshot(request(signer.sign(&body)?)?)
+            .await?
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app(Some("OTERYN_SHOP_TOP_UPS_ENABLED"))
+            .oneshot(request(signer.sign(&body)?)?)
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(effects().await?, ("succeeded".into(), 1, 1));
+
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
     Ok(())
 }

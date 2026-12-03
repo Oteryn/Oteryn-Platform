@@ -1,6 +1,6 @@
 -- Retain the loss, debt settlements and Wallet debits as immutable evidence.
 -- A won dispute records a separate compensating effect.
-CREATE TABLE stripe_dispute_reinstatements (
+CREATE TABLE stripe_dispute_credit_compensations (
     id uuid PRIMARY KEY,
     order_id uuid NOT NULL REFERENCES coin_purchase_orders(id),
     dispute_id text NOT NULL,
@@ -8,12 +8,12 @@ CREATE TABLE stripe_dispute_reinstatements (
     coins bigint NOT NULL CHECK (coins >= 0),
     UNIQUE (order_id, dispute_id)
 );
-CREATE TRIGGER stripe_dispute_reinstatements_immutable BEFORE UPDATE OR DELETE OR TRUNCATE
-    ON stripe_dispute_reinstatements FOR EACH STATEMENT EXECUTE FUNCTION wallet_reject_rewrite();
+CREATE TRIGGER stripe_dispute_credit_compensations_immutable BEFORE UPDATE OR DELETE OR TRUNCATE
+    ON stripe_dispute_credit_compensations FOR EACH STATEMENT EXECUTE FUNCTION wallet_reject_rewrite();
 
 CREATE TABLE coin_reversal_compensations (
     reversal_id uuid PRIMARY KEY,
-    reinstatement_id uuid NOT NULL REFERENCES stripe_dispute_reinstatements(id),
+    reinstatement_id uuid NOT NULL REFERENCES stripe_dispute_credit_compensations(id),
     gross bigint NOT NULL CHECK (gross > 0),
     waived bigint NOT NULL CHECK (waived BETWEEN 0 AND gross)
 );
@@ -43,7 +43,7 @@ SELECT r.id AS reversal_id, r.order_id, r.payer_account_id AS account_id, r.crea
            )::bigint
     FROM bazaar_chargeback_allocations a WHERE a.net > a.debited
     UNION ALL
-    SELECT r.id, NULL::uuid, r.payer, r.created_at,
+    SELECT r.id, r.order_id, r.payer, r.created_at,
            r.coins - r.allocated - r.debited - COALESCE(
                (SELECT SUM(s.coins) FROM coin_debt_settlements s WHERE s.reversal_id = r.id), 0
            )::bigint

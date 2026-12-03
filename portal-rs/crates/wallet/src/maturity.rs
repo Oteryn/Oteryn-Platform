@@ -178,6 +178,7 @@ impl<A: crate::AccountStateReader, B: crate::TransferBlockCheck, H: crate::Audit
 /// Read account trust under the caller's identity and wallet locks. The payment
 /// intent and reversal records include chargebacks even after a prior refund.
 /// Verified provider revisions retain disputes even when closed without a debit.
+/// The verified inbox is visible before application under the same Wallet lock.
 pub async fn purchase_trust_in(
     db: &mut PgConnection,
     account: Uuid,
@@ -189,7 +190,20 @@ pub async fn purchase_trust_in(
         return Err(Refusal::PurchaseEvidenceRequired.into());
     }
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (
+        "WITH pending AS (
+             SELECT c.order_id, e.effect->'action' AS action, c.capture_id, c.minor_units
+             FROM coin_purchase_orders o
+             JOIN stripe_capture_evidence c ON c.order_id=o.id AND c.environment=o.environment
+             JOIN stripe_checkout_requests q ON q.order_id=o.id AND q.environment=c.environment
+               AND q.merchant=c.merchant
+             JOIN stripe_checkouts s ON s.order_id=o.id AND s.payment_intent=c.payment_intent
+             JOIN stripe_verified_events e ON e.environment=c.environment AND e.merchant=c.merchant
+               AND e.effect->>'payment_intent'=c.payment_intent
+             WHERE o.payer_account_id=$1 AND e.outcome='pending'
+               AND e.effect->'amount'->>'currency'=c.currency
+               AND (e.effect->'amount'->>'minor_units')::bigint BETWEEN 1 AND c.minor_units
+         )
+         SELECT EXISTS (
              SELECT 1 FROM accounts a WHERE a.id=$1 AND a.status='active'
                AND a.created_at <= $2::timestamptz - $3::integer * interval '24 hours'
                AND EXISTS (SELECT 1 FROM account_mfa_totp m WHERE m.account_id=a.id AND m.confirmed)
@@ -216,6 +230,9 @@ pub async fn purchase_trust_in(
                AND NOT EXISTS (
                    SELECT 1 FROM stripe_dispute_revisions d WHERE d.payer=a.id
                )
+               AND NOT EXISTS (
+                   SELECT FROM pending p WHERE p.action->'Dispute'->>'capture'=p.capture_id
+               )
                AND $4::bigint <= (SELECT count(*) FROM (
                    SELECT 1 FROM wallet_purchase_lots l
                    JOIN payment_intents i ON i.id=l.credit_operation_id AND i.account_id=l.account_id
@@ -241,6 +258,11 @@ pub async fn purchase_trust_in(
                      AND NOT EXISTS (SELECT 1 FROM coin_purchase_reversals r WHERE r.order_id=l.purchase_id)
                      AND NOT EXISTS (SELECT 1 FROM coin_capture_reversals r
                                      WHERE r.order_id=l.purchase_id AND r.phase IN ('refund','lost'))
+                     AND NOT EXISTS (
+                         SELECT FROM pending p WHERE p.order_id=l.purchase_id
+                           AND p.action->'Refund'->>'capture'=p.capture_id
+                           AND (p.action->'Refund'->>'charge_amount')::bigint=p.minor_units
+                     )
                    LIMIT $4
                ) qualifying)
          )",
@@ -588,7 +610,7 @@ pub(crate) async fn disposition(
          LEFT JOIN payment_intents i ON i.id=l.credit_operation_id
          LEFT JOIN coin_purchase_reversals r ON r.order_id=l.purchase_id
          LEFT JOIN LATERAL (
-             SELECT order_id FROM stripe_dispute_reinstatements WHERE order_id=l.purchase_id LIMIT 1
+             SELECT order_id FROM stripe_dispute_credit_compensations WHERE order_id=l.purchase_id LIMIT 1
          ) reinstated ON true
          ORDER BY l.matures_at>$4 DESC NULLS LAST,d.position",
     )

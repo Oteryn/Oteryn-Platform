@@ -28,13 +28,13 @@
 //! `PORTAL_NATIVE_RECOVERY_KEY_CUSTODY_FILE` wrapped by
 //! `PORTAL_NATIVE_RECOVERY_KEY_WRAPPING_KEY_FILE`, trusted in the
 //! `existing_actor_recovery` scope of `urn:oteryn:platform:game-recovery`.
-use axum::Router;
+use axum::{Router, routing::get};
 use oteryn_characters::{lcfa, overview};
 use oteryn_gameauth::{admission, devices::PlatformAuthority, keys::KeyError, oauth, tickets};
 use oteryn_internal_api::guard::{Binding, Identity, IdentityMap};
 use oteryn_support::sanctions::{AdmissionAccounts, Features, GuardedAdmission, GuardedTickets};
 use sqlx::PgPool;
-use std::sync::Arc;
+use std::{ffi::OsString, sync::Arc};
 
 /// DNS SAN of the Game LCFA producer certificate on the internal listener.
 pub const LCFA_IDENTITY: &str = "PORTAL_LCFA_INTERNAL_IDENTITY";
@@ -142,14 +142,15 @@ pub fn admission_authority(
     )
 }
 
-/// Configured file admission errors refuse startup. Other signer failures leave
-/// the existing unavailable state in place.
+/// Fresh custody secret-file failures refuse startup. Other signer failures
+/// leave the corresponding issuer unavailable.
 fn startup_signer(
     result: Result<Option<Arc<dyn admission::GrantSigner>>, KeyError>,
     purpose: &str,
+    required_file: bool,
 ) -> Result<Option<Arc<dyn admission::GrantSigner>>, KeyError> {
     match result {
-        Err(error @ KeyError::SecretFile(..)) => Err(error),
+        Err(error @ KeyError::SecretFile(..)) if required_file => Err(error),
         Err(error) => {
             tracing::warn!(%error, %purpose, "native grant signer unavailable");
             Ok(None)
@@ -166,6 +167,7 @@ pub fn issuance(
     issuance.signer = startup_signer(
         admission::configured_signer(pool, &issuance, lookup),
         "admission",
+        true,
     )?;
     Ok(issuance)
 }
@@ -200,6 +202,7 @@ pub fn recovery_issuer(
     let signer = startup_signer(
         admission::configured_recovery_signer(pool, issuance, lookup),
         "recovery",
+        false,
     )?;
     Ok(Some(admission::RecoveryIssuer {
         signer,
@@ -229,38 +232,71 @@ pub fn player_router(pool: PgPool) -> Router {
 /// Loopback `native-admissions` listener for the login gateway.
 pub async fn start_admission_listener(
     pool: PgPool,
-) -> Result<tokio::task::JoinHandle<std::io::Result<()>>, Box<dyn std::error::Error>> {
-    let issuance = issuance(pool.clone(), |key| std::env::var(key).ok())?;
-    let signer = issuance.signer.clone();
-    let protocol3 = protocol3(&issuance, |key| std::env::var(key).ok());
-    let projection = overview::configured_projection();
-    let recovery = recovery_issuer(
-        pool.clone(),
-        &issuance,
-        protocol3.as_ref(),
-        &projection,
-        |key| std::env::var(key).ok(),
-    )?;
-    let readiness = crate::readiness::issuer_routes(
-        pool.clone(),
-        &issuance,
-        &projection,
-        protocol3.as_ref(),
-        recovery.as_ref(),
-        |key| std::env::var(key).ok(),
+) -> Result<Option<tokio::task::JoinHandle<std::io::Result<()>>>, Box<dyn std::error::Error>> {
+    start_admission_listener_with(pool, overview::configured_projection(), |key| {
+        std::env::var_os(key)
+    })
+    .await
+}
+
+async fn start_admission_listener_with(
+    pool: PgPool,
+    projection: lcfa::Settings,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Result<Option<tokio::task::JoinHandle<std::io::Result<()>>>, Box<dyn std::error::Error>> {
+    let text = |key: &str| lookup(key).and_then(|value| value.into_string().ok());
+    let enabled = text("PORTAL_NATIVE_ADMISSIONS_ENABLED").as_deref() == Some("true");
+    let (issuance, config) = if enabled {
+        let issuance = issuance(pool.clone(), text)?;
+        let protocol3 = protocol3(&issuance, text);
+        let recovery = recovery_issuer(
+            pool.clone(),
+            &issuance,
+            protocol3.as_ref(),
+            &projection,
+            text,
+        )?;
+        let config = admission::AdmissionConfig {
+            enabled,
+            tokens: admission::ServiceTokens::configured(&lookup)?,
+            requests_per_minute: text("PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE")
+                .map_or(120, |v| v.parse().unwrap_or(0)),
+            signer: issuance.signer.clone(),
+            protocol3,
+            recovery,
+        };
+        (issuance, config)
+    } else {
+        (
+            admission::Issuance::default(),
+            admission::AdmissionConfig::default(),
+        )
+    };
+    let readiness = admission::authenticated_release(
+        crate::readiness::issuer_routes(pool.clone(), &issuance, &projection, &config),
+        config.tokens.clone(),
     );
-    let app = admission::configured_router(
+    let app = admission::router(
         pool,
+        config,
         Arc::new(admission_accounts()),
         Arc::new(admission_authority(&projection, issuance)),
-        signer,
-        protocol3,
-        recovery,
-        readiness,
-    )?;
+    )
+    .merge(readiness)
+    .route("/health", get(|| async { "ok" }));
     #[cfg(test)]
     crate::record_route_registrations("admission", &app)?;
-    admission::start_private_listener(app).await
+    let address =
+        text("PORTAL_NATIVE_ADMISSION_BIND").unwrap_or_else(|| "127.0.0.1:8091".to_owned());
+    match admission::start_private_listener(app, &address).await {
+        Ok(listener) => Ok(Some(listener)),
+        // Keep private liveness and refusals where the disabled listener can bind.
+        Err(error) if !enabled => {
+            tracing::warn!(%error, "disabled admission listener unavailable");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// LCFA snapshot and watermark ingestion for the internal mTLS listener, keyed

@@ -147,7 +147,7 @@ async fn read(
     reference: Option<Uuid>,
 ) -> Result<Option<ClosureStatus>> {
     // A committed resolution is displayed as confirmed only when the retained
-    // snapshot from the current epoch corroborates the exact resolution receipt.
+    // current-epoch live or retained projection corroborates the exact receipt.
     let evidence: Option<Evidence> = sqlx::query_as(
         "SELECT t.id, t.scheduled_for, t.scheduled_for <= now() AS due,
                 t.cancelled_at IS NOT NULL AS cancelled, t.finalized_at IS NOT NULL AS finalized,
@@ -155,7 +155,7 @@ async fn read(
                 COALESCE(w.invalid OR (w.close_operation_id IS NOT NULL AND (s.invalid OR f.invalid)), false) AS conflict,
                 attempt.receipt->>'outcome' AS outcome,
                 attempt.receipt->>'result_code' AS result_code,
-                COALESCE(f.highest_epoch = s.epoch
+                COALESCE(f.highest_epoch = record.epoch
                     AND attempt.receipt->'result_data'->>'closure_state' =
                         CASE WHEN t.cancelled_at IS NOT NULL THEN 'CANCELLED'
                              WHEN t.finalized_at IS NOT NULL THEN 'FINALIZED' END
@@ -178,8 +178,13 @@ async fn read(
                     OR (w.resolution IS NOT NULL AND c.command='ResolveAccountClosure'))
              ORDER BY c.source_revision DESC LIMIT 1
          ) attempt ON true
+         LEFT JOIN plat3_closure_terminal_projections h ON h.termination_id=t.id
          LEFT JOIN LATERAL (
              SELECT convert_from(s.snapshot,'UTF8')::jsonb->'closures'->0 AS data
+         ) live ON true
+         LEFT JOIN LATERAL (
+             SELECT CASE WHEN live.data->>'termination_id'=t.id::text THEN s.epoch ELSE h.epoch END AS epoch,
+                    CASE WHEN live.data->>'termination_id'=t.id::text THEN live.data ELSE h.record END AS data
          ) record ON true
          WHERE (t.account_id=$1 AND $2::uuid IS NULL)
             OR (t.id=$2 AND $1::uuid IS NULL)

@@ -232,19 +232,24 @@ impl WorldStore {
     /// Hidden, missing and inactive entities all return None. Each read joins
     /// the active pointer and allow-list in the same database statement.
     pub async fn get_entity(&self, kind: &str, key: &str) -> Result<Option<Entity>, WorldError> {
+        validate_label(key, "key")?;
+        Ok(self.get_entities(kind, &[key]).await?.pop())
+    }
+
+    /// Resolve a batch using the same pointer and visibility check as a detail read.
+    pub async fn get_entities(&self, kind: &str, keys: &[&str]) -> Result<Vec<Entity>, WorldError> {
         self.check_enabled()?;
         let kind = crate::canonical_kind(kind);
         validate_label(kind, "kind")?;
-        validate_label(key, "key")?;
         Ok(sqlx::query_as(
             "SELECT e.version_id, e.kind, e.key, e.data FROM world_entities e
              JOIN world_active_version a ON a.version_id = e.version_id
              JOIN world_visibility v ON v.kind = e.kind AND v.key = e.key AND v.allowed
-             WHERE e.kind = $1 AND e.key = $2 AND e.publishable",
+             WHERE e.kind = $1 AND e.key = ANY($2) AND e.publishable",
         )
         .bind(kind)
-        .bind(key)
-        .fetch_optional(&self.pool)
+        .bind(keys)
+        .fetch_all(&self.pool)
         .await?)
     }
 
@@ -269,6 +274,31 @@ impl WorldStore {
         .bind(kind)
         .bind(key)
         .fetch_optional(&mut **tx)
+        .await?)
+    }
+
+    /// Check a target in the same ready, approved publication used by public snapshots.
+    pub async fn public_snapshot_contains(
+        &self,
+        kind: &str,
+        key: &str,
+    ) -> Result<bool, WorldError> {
+        self.check_enabled()?;
+        let kind = crate::canonical_kind(kind);
+        validate_label(kind, "kind")?;
+        validate_label(key, "key")?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM world_active_version a
+                JOIN world_versions w ON w.id=a.version_id AND w.status='ready'
+                JOIN world_entities e ON e.version_id=w.id
+                JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed
+                WHERE a.singleton AND e.kind=$1 AND e.key=$2 AND e.publishable
+            )",
+        )
+        .bind(kind)
+        .bind(key)
+        .fetch_one(&self.pool)
         .await?)
     }
 

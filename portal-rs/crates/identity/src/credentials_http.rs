@@ -19,7 +19,7 @@ use oteryn_identity::{
 use oteryn_web::{
     Language,
     ratelimit::{Keys, NamedPolicy, RateLimiter},
-    session::{self, BrowserSession, PrivilegeChange, SessionKey, SessionLayer},
+    session::{self, BrowserSession, SessionKey, SessionLayer},
 };
 use sha2::{Digest, Sha256};
 use std::{net::IpAddr, sync::Arc};
@@ -203,7 +203,7 @@ async fn page(
     session: BrowserSession,
     change: bool,
     return_to: SudoReturn,
-    before: Option<uuid::Uuid>,
+    reference: Option<uuid::Uuid>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_none() {
         return Ok(redirect("/login"));
@@ -250,7 +250,7 @@ async fn page(
                 "/account".into()
             }
             SudoReturn::Security => String::new(),
-            target => device_page_path(target.path(lang.code()), before),
+            target => sudo_destination(target, lang, reference),
         },
         native_devices: SudoReturn::NativeDevices.path(lang.code()),
         native_devices_label: lang.text("shell-account-native-devices"),
@@ -285,12 +285,21 @@ struct SudoQuery {
     return_to: SudoReturn,
     #[serde(flatten)]
     devices: DeviceQuery,
+    review: Option<uuid::Uuid>,
 }
 
 impl SudoQuery {
-    fn device_cursor(&self) -> Result<Option<uuid::Uuid>, StatusCode> {
+    fn reference(&self) -> Result<Option<uuid::Uuid>, StatusCode> {
         match self.return_to {
             SudoReturn::NativeDevices => self.devices.cursor(),
+            SudoReturn::SanctionReviews => {
+                if self.review.is_some_and(|id| {
+                    id.get_version_num() != 7 || id.get_variant() != uuid::Variant::RFC4122
+                }) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                Ok(self.review)
+            }
             _ => Ok(None),
         }
     }
@@ -339,12 +348,20 @@ fn sudo_target(
     }
     let Query(query) =
         Query::<SudoQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok((
-        query.return_to,
-        query.return_to.query(),
-        query.device_cursor()?,
-    ))
+    Ok((query.return_to, query.return_to.query(), query.reference()?))
 }
+pub(crate) fn is_sanction_confirmation(uri: &axum::http::Uri) -> bool {
+    matches!(sudo_target(uri), Ok((SudoReturn::SanctionReviews, _, _)))
+}
+
+fn sudo_destination(target: SudoReturn, lang: Language, reference: Option<uuid::Uuid>) -> String {
+    let path = target.path(lang.code());
+    match (target, reference) {
+        (SudoReturn::SanctionReviews, Some(id)) => format!("{path}&id={id}"),
+        _ => device_page_path(path, reference),
+    }
+}
+
 fn session_hash(headers: &HeaderMap) -> Option<Vec<u8>> {
     let mut values = headers
         .get_all(axum::http::header::COOKIE)
@@ -420,12 +437,7 @@ async fn change(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        Outcome::Changed => {
-            session::rotate(&session, PrivilegeChange::Logout)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            Ok(redirect("/login"))
-        }
+        Outcome::Changed => Ok(redirect("/login")),
         Outcome::Refused | Outcome::Invalid => refuse(lang, &session, "password/change").await,
         Outcome::Breached => {
             session
@@ -446,7 +458,7 @@ async fn sudo(
     parts: axum::http::request::Parts,
     Form(input): Form<Input>,
 ) -> Result<Response, StatusCode> {
-    let (return_to, query, before) = sudo_target(&parts.uri)?;
+    let (return_to, query, reference) = sudo_target(&parts.uri)?;
     if let Err(response) = check(
         &limiter,
         &session,
@@ -481,8 +493,12 @@ async fn sudo(
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut path = format!("account/sudo{query}");
-        if let Some(before) = before {
-            path.push_str(&format!("&before={before}"));
+        if let Some(reference) = reference {
+            let key = match return_to {
+                SudoReturn::SanctionReviews => "review",
+                _ => "before",
+            };
+            path.push_str(&format!("&{key}={reference}"));
         }
         return refuse(lang, &session, &path).await;
     }
@@ -496,10 +512,7 @@ async fn sudo(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     session::apply_rotation(&session, rotation).await;
-    Ok(redirect(&device_page_path(
-        return_to.path(lang.code()),
-        before,
-    )))
+    Ok(redirect(&sudo_destination(return_to, lang, reference)))
 }
 
 #[cfg(test)]

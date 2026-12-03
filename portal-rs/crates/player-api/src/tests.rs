@@ -251,6 +251,76 @@ async fn postgres_ticket_consumes_once_and_stores_only_digest() -> TestResult {
     db.close().await
 }
 #[tokio::test]
+async fn concurrent_ticket_replay_matches_sequential_refusal() -> TestResult {
+    #[derive(Debug)]
+    struct ConcurrentOAuth(tokio::sync::Barrier);
+
+    impl OAuthAuthority for ConcurrentOAuth {
+        fn verify<'a>(
+            &'a self,
+            connection: &'a mut PgConnection,
+            bearer: &'a str,
+            consume: bool,
+        ) -> ResultFuture<'a, Principal> {
+            Box::pin(async move {
+                if consume {
+                    self.0.wait().await;
+                }
+                TestOAuth.verify(connection, bearer, consume).await
+            })
+        }
+    }
+
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let app = router(Api {
+        tickets: Tickets::new(
+            db.pool.clone(),
+            Settings {
+                enabled: true,
+                nonproduction: true,
+            },
+            Arc::new(ConcurrentOAuth(tokio::sync::Barrier::new(2))),
+        ),
+        projection: None,
+    });
+    let send = || {
+        call(
+            app.clone(),
+            "POST",
+            TICKETS,
+            r#"{"protocol_version":1}"#,
+            true,
+        )
+    };
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(send(), send())
+    })
+    .await?;
+    let rejection = if first.status() == StatusCode::OK {
+        second
+    } else {
+        assert_eq!(second.status(), StatusCode::OK);
+        first
+    };
+    for response in [rejection, send().await] {
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            to_bytes(response.into_body(), 2048).await?,
+            br#"{"error":"unauthenticated"}"#.as_slice()
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM game_login_tickets")
+            .fetch_one(&db.pool)
+            .await?,
+        1
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_suspended_account_and_failed_insert_roll_back_consumption() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());

@@ -95,12 +95,14 @@ test('OAuth authorization rejects an unregistered callback without redirecting',
     code_challenge_method: 'S256',
   });
   await waitForLoginBudget(2);
-  const registered = await page.request.get(`/oauth/authorize?${authorization}`, { maxRedirects: 0 });
+  const request = `/oauth/authorize?${authorization}`;
+  const registered = await page.request.get(request, { maxRedirects: 0 });
   expect(registered.status()).toBe(303);
   const location = registered.headers().location;
   expect(location).toMatch(/^\/(pl|en)\/login\?native_login=[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   const signIn = await page.request.get(location, { maxRedirects: 0 });
   expect(signIn.status()).toBe(200);
+  expect(new URLSearchParams(location.split('?')[1]).has('oauth_return')).toBe(false);
 
   authorization.set('redirect_uri', 'https://callback.example.invalid/oauth');
   const rejected = await page.request.get(`/oauth/authorize?${authorization}`, { maxRedirects: 0 });

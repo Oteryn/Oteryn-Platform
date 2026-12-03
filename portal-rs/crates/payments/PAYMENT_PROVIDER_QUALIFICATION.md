@@ -24,7 +24,7 @@ The account-only rehearsal uses the Platform ledger and requires no Game input. 
 
 ## Stripe evidence and recovery rehearsal
 
-Stripe uses the existing default-off `OTERYN_STRIPE_ENABLED` flag and requires the exact Stripe account ID in `OTERYN_STRIPE_MERCHANT_ACCOUNT`. Use test credentials and the matching webhook signing secret in testing or preproduction. The sandbox provider retains precedence when its native checkout is enabled. Enable `OTERYN_COIN_MATURITY_ENABLED` for the quote and credit rehearsal.
+Stripe uses the existing default-off `OTERYN_STRIPE_ENABLED` flag and requires the exact Stripe account ID in `OTERYN_STRIPE_MERCHANT_ACCOUNT`. Use test credentials and the matching webhook signing secret in testing or preproduction. The sandbox provider retains precedence when its native checkout is enabled. Enable `OTERYN_COIN_MATURITY_ENABLED` and `OTERYN_PAYMENTS_ENABLED` for the quote, credit, and reconciliation rehearsal. Follow the [Stripe setup](../../docs/payments-stripe.md) to verify capture delivery on the configured endpoint.
 
 Configure delivery of Checkout completion, asynchronous success and failure, and expiry, along with `charge.succeeded`, `charge.captured`, `charge.refunded`, and the dispute lifecycle. A signed Checkout completion may queue until the matching charge supplies capture evidence. The Wallet policy snapshots `OTERYN_COIN_MATURITY_METHOD_HOLDS` and the optional JSON array `OTERYN_COIN_MATURITY_TRUST_METHODS`. Trust reduction requires an explicitly listed authenticated class such as `stripe:card:pl:3ds_authenticated`. Stripe test captures retain their ordinary hold.
 

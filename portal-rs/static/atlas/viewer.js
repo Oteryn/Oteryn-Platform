@@ -3,7 +3,7 @@
   const view = document.getElementById('atlas');
   if (!view) return;
   const data = JSON.parse(view.dataset.map);
-  const wikiEntities = data.wiki_entities === true;
+  const wikiNpcs = new Set(data.wiki_npcs);
   const lang = document.documentElement.lang;
   const atlasPath = `/${lang}/atlas`;
   const pathCoordinates = location.pathname.split('/').length === 6;
@@ -64,7 +64,7 @@
       if (updateMarkerList) {
         const li = document.createElement('li');
         const label = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
-        li.append(wikiEntityLabel(wikiEntities, lang, 'npcs', marker.entity_key, label));
+        li.append(wikiEntityLabel(wikiNpcs.has(marker.entity_key), lang, 'npcs', marker.entity_key, label));
         list.append(li);
       }
     }
@@ -74,6 +74,7 @@
     const url = new URL(location.href);
     if (pathCoordinates) url.pathname = `${atlasPath}/${z}/${x}/${y}`;
     else for (const [key,value] of Object.entries({x,y,z})) url.searchParams.set(key,value);
+    url.searchParams.set('version', data.publication);
     url.searchParams.set('zoom',zoom);
     shareUrl = url.href;
     if (historyTimer === undefined && shareUrl !== location.href) {
@@ -132,11 +133,10 @@ function wikiEntityLabel(enabled, lang, kind, key, label = key) {
 // Uses the shared viewer coordinate frame and its keyboard navigation.
 async function atlasSpawns(publication, redraw, install) {
   const lang = document.documentElement.lang;
-  let text, wikiCreatures;
+  let text;
   try {
     const response = await fetch(`/atlas/spawns-text/${lang}`, {cache:'no-store'});
     if (!response.ok) return;
-    wikiCreatures = response.headers.get('x-atlas-wiki-creatures') === 'true';
     text = await response.json();
   } catch { return; }
   const element = (tag, content) => {
@@ -261,7 +261,7 @@ async function atlasSpawns(publication, redraw, install) {
       const details=element('details'), summary=element('summary',text.spawns); details.append(summary);
       for(const point of group) {
         const row=element('p');
-        const creature = wikiEntityLabel(wikiCreatures, lang, 'creatures', point.creature);
+        const creature = wikiEntityLabel(point.wiki_link === true, lang, 'creatures', point.creature);
         const respawn = point.respawn_ms == null
           ? text['no-ordinary-respawn']
           : `${text.respawn}: ${point.respawn_ms / 1000}`;
@@ -328,14 +328,21 @@ async function atlasSpawns(publication, redraw, install) {
     const form=element('form'), label=element('label',text[key]), input=element('textarea');
     input.required=true; input.minLength=min; input.maxLength=max; label.append(input);
     const send=element('button',text[submit]); send.type='submit'; form.append(label,send);
+    let attempt;
     form.onsubmit=async event=>{
       event.preventDefault();
       if (send.getAttribute('aria-disabled') === 'true') return;
       send.setAttribute('aria-disabled','true');
       announce(outcome, '');
       try {
-        const response = await mutate(url,'POST',{version:publication,x:state.x,y:state.y,floor:state.z,text:input.value});
+        const payload = {version:publication,x:state.x,y:state.y,floor:state.z,text:input.value};
+        const fingerprint = JSON.stringify(payload);
+        if (attempt?.fingerprint !== fingerprint) {
+          attempt = {fingerprint, id: crypto.randomUUID()};
+        }
+        const response = await mutate(url,'POST',{...payload,operation_id:attempt.id});
         if (onSaved) await onSaved(response);
+        attempt=undefined;
         input.value='';
         announce(outcome, text.saved);
       } catch { announce(outcome, text.failed); } finally { send.removeAttribute('aria-disabled'); }

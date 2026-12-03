@@ -53,10 +53,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let release = Router::new().route(
         RELEASE_PATH,
         get(move || async move {
-            let ready = !enabled
-                || tokio::time::timeout(RELEASE_BUDGET, release_issuer.release_ready(protocol3))
-                    .await
-                    .unwrap_or(false);
+            let ready = crate::readiness::gateway(&release_issuer, enabled, protocol3).await;
             if ready {
                 StatusCode::OK
             } else {

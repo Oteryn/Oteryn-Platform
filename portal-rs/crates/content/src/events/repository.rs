@@ -306,8 +306,22 @@ impl Events {
         auth: &Authorizer<A>,
         context: CheckContext,
         existing: Option<(Uuid, i64)>,
-        mut draft: Draft,
+        draft: Draft,
     ) -> Result<Uuid, Error> {
+        self.save_with_key(auth, context, existing, draft, None)
+            .await
+    }
+
+    pub(super) async fn save_with_key<A: AccountStateReader>(
+        &self,
+        auth: &Authorizer<A>,
+        context: CheckContext,
+        existing: Option<(Uuid, i64)>,
+        mut draft: Draft,
+        request_key: Option<Uuid>,
+    ) -> Result<Uuid, Error> {
+        use oteryn_admin::create_receipt::{self, Receipt};
+
         let mut tx = self.pool.begin().await?;
         oteryn_admin::rbac::authorize_mutation_with_resources(
             &mut tx,
@@ -333,7 +347,33 @@ impl Events {
             .await?;
         draft.validate()?;
         let reason = audit_reason(&draft.reason)?;
-        let id = existing.map_or_else(Uuid::now_v7, |v| v.0);
+        let id = if let Some((id, _)) = existing {
+            id
+        } else {
+            match create_receipt::reserve(
+                &mut tx,
+                "event",
+                context.account,
+                request_key,
+                json!([
+                    reason,
+                    draft.starts_at,
+                    draft.ends_at,
+                    draft.featured,
+                    draft.en,
+                    draft.pl
+                ]),
+            )
+            .await
+            .map_err(|error| match error {
+                create_receipt::Error::Invalid => Error::Invalid,
+                create_receipt::Error::Conflict => Error::Conflict,
+                create_receipt::Error::Storage(error) => error.into(),
+            })? {
+                Receipt::Fresh(id) => id,
+                Receipt::Replay(id) => return Ok(id),
+            }
+        };
         let mut permissions = vec![Permission::Access, Permission::ManageEvents];
         let (before, published_by): (_, Option<Uuid>) = if let Some((_, version)) = existing {
             let row: Event =

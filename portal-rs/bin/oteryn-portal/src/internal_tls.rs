@@ -189,8 +189,9 @@ fn admin_control_path(path: &str) -> bool {
 pub async fn start(
     app: Router,
     game: GameIngress,
+    config: Option<Config>,
 ) -> Result<Option<tokio::task::JoinHandle<()>>, Box<dyn std::error::Error>> {
-    let Some(config) = Config::from_env()? else {
+    let Some(config) = config else {
         if game.is_configured() {
             return Err("Game ingress requires the internal mTLS configuration".into());
         }

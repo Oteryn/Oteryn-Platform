@@ -3109,6 +3109,85 @@ async fn postgres_buyback_refuses_delayed_deleted_period_and_advances() {
     db.close().await;
 }
 
+#[tokio::test]
+async fn postgres_buyback_history_hides_retained_prior_ownership() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    let fresh = promoted_buyback_login(&db).await;
+    let old = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO pd_game_logins (account_id,login_event_id,character_id,world_id,
+                     projection_epoch,recovery_generation,projection_revision,character_revision,
+                     source_revision,entered_at)
+         SELECT account_id,$2,character_id,world_id,projection_epoch,recovery_generation,
+                12,9,1,entered_at-300000 FROM pd_game_logins WHERE login_event_id=$1",
+    )
+    .bind(fresh)
+    .bind(old)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    db.exec(
+        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES (sha256(repeat('a',64)::bytea),$1::uuid,repeat('b',64),'test',now()+interval '1 hour',now()+interval '1 hour')",
+        &[SELLER],
+    ).await;
+    use oteryn_web::session::SessionLayer;
+    let browser = crate::logins::web::router(
+        crate::logins::Logins {
+            pool: db.pool.clone(),
+            flags: crate::logins::Flags {
+                progress_ingest_enabled: false,
+                progress_read_enabled: true,
+                game_login_history_enabled: true,
+            },
+            authority: Arc::new(JournalLoginAuthority {
+                source: PROGRESS_AUTHORITY.into(),
+            }),
+        },
+        SessionLayer::new(db.pool.clone()),
+    )
+    .layer(axum::Extension(oteryn_web::Language::En));
+    let path = "/en/account/game-logins";
+    let request = || {
+        Request::get(path)
+            .header(
+                header::COOKIE,
+                format!("__Host-oteryn_session={}", "a".repeat(64)),
+            )
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = browser.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = to_bytes(response.into_body(), 65536).await.unwrap();
+    assert_eq!(
+        std::str::from_utf8(&html)
+            .unwrap()
+            .matches("<li><p>")
+            .count(),
+        1
+    );
+    assert_eq!(history(&db, SELLER).await, vec![fresh]);
+    let anonymous = browser
+        .clone()
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::FORBIDDEN);
+
+    // A contradictory row inside the current time window still fails closed.
+    sqlx::query(
+        "UPDATE pd_game_logins SET entered_at=(SELECT entered_at FROM pd_game_logins WHERE login_event_id=$1)
+         WHERE login_event_id=$2",
+    ).bind(fresh).bind(old).execute(&db.pool).await.unwrap();
+    assert_eq!(
+        browser.oneshot(request()).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    db.close().await;
+}
+
 async fn promoted_buyback_login(db: &Db) -> Uuid {
     let now = db_now(db).await;
     db.account(SELLER, "1", "12").await;

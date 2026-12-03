@@ -1,6 +1,7 @@
 title = Historia kar
 back = Wróć do historii kar
 empty = Na tej stronie nie ma kar.
+character = Postać
 category = Rodzaj
 warning = Ostrzeżenie
 restriction = Ograniczenie
@@ -8,7 +9,6 @@ suspension = Zawieszenie
 MUTE = Ograniczenie czatu
 JAIL = Uwięzienie postaci
 state = Stan decyzji platformy
-character = Postać
 game-state = Ostatnie polecenie dla gry
 game-awaiting_receipt = Oczekuje na potwierdzenie gry
 game-accepted_pending = Przyjęte przez grę, oczekuje na wykonanie

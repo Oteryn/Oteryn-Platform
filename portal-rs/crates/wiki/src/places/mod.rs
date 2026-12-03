@@ -111,14 +111,19 @@ pub fn configured_router() -> Router {
         source: Arc::new(Unavailable),
     })
 }
+pub fn sample_catalog_enabled() -> bool {
+    enabled()
+        && std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
+        && std::env::var("PORTAL_STAGING_SAMPLE_DATA").as_deref() == Ok("true")
+        && oteryn_world::configured_world_enabled()
+}
+
 pub fn configured_with_catalog(db: sqlx::PgPool) -> Router {
-    if std::env::var("OTERYN_ENV").as_deref() != Ok("testing")
-        || std::env::var("PORTAL_STAGING_SAMPLE_DATA").as_deref() != Ok("true")
-    {
+    if !sample_catalog_enabled() {
         return configured_router();
     }
     router(PlacesState {
-        enabled: enabled(),
+        enabled: true,
         source: Arc::new(SamplePlaces(oteryn_world::WorldStore::new(
             db,
             oteryn_world::WorldOptions {

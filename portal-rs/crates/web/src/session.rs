@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -135,8 +135,8 @@ pub struct BrowserSession {
     config: SessionConfig,
     ip: Option<IpAddr>,
     agent: String,
-    retired: bool,
     incoming_cookies: HeaderMap,
+    presented_hash: Option<Vec<u8>>,
     inner: Arc<Mutex<Inner>>,
 }
 impl std::fmt::Debug for BrowserSession {
@@ -150,13 +150,13 @@ impl BrowserSession {
             pool,
             config,
             ip,
-            retired: false,
             agent: agent
                 .chars()
                 .filter(|c| !c.is_control())
                 .take(256)
                 .collect(),
             incoming_cookies: HeaderMap::new(),
+            presented_hash: None,
             inner: Arc::new(Mutex::new(Inner::default())),
         }
     }
@@ -166,8 +166,27 @@ impl BrowserSession {
         }
         let id = random_token()?;
         let csrf = random_token()?;
-        let session_id = sqlx::query_scalar("INSERT INTO web_sessions (id_hash, csrf_token, ip, user_agent_summary, idle_expires_at, absolute_expires_at) VALUES ($1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),now()+make_interval(secs=>$6)) RETURNING session_id")
-            .bind(hash(&id)).bind(&csrf).bind(self.ip.map(|ip| ip.to_string())).bind(&self.agent).bind(f64::from(self.config.idle_seconds)).bind(f64::from(self.config.absolute_seconds)).fetch_one(&self.pool).await?;
+        let session_id = sqlx::query_scalar(
+            "WITH carried AS (
+                DELETE FROM web_session_cookie_history
+                WHERE id_hash=$7 AND data IS NOT NULL AND expires_at>clock_timestamp()
+                RETURNING data
+             )
+             INSERT INTO web_sessions
+                (id_hash,csrf_token,ip,user_agent_summary,idle_expires_at,absolute_expires_at,data)
+             VALUES ($1,$2,$3::text::inet,$4,now()+make_interval(secs=>$5),
+                     now()+make_interval(secs=>$6),COALESCE((SELECT data FROM carried),'{}'::jsonb))
+             RETURNING session_id",
+        )
+        .bind(hash(&id))
+        .bind(&csrf)
+        .bind(self.ip.map(|ip| ip.to_string()))
+        .bind(&self.agent)
+        .bind(f64::from(self.config.idle_seconds))
+        .bind(f64::from(self.config.absolute_seconds))
+        .bind(&self.presented_hash)
+        .fetch_one(&self.pool)
+        .await?;
         inner.cookie = Some(cookie(&id));
         inner.record = Some(Record {
             session_id,
@@ -177,6 +196,67 @@ impl BrowserSession {
         });
         Ok(())
     }
+
+    /// Revoke the exact request session without sending a cookie that could
+    /// overwrite a later sign-in. Optional data is handed to the next form GET
+    /// using the old cookie only as a lookup key, never as authorization.
+    pub async fn retire(&self, data: Option<serde_json::Value>) -> Result<(), sqlx::Error> {
+        let mut inner = self.inner.lock().await;
+        inner.cookie = None;
+        let Some(record) = inner.record.take() else {
+            return Ok(());
+        };
+        let id_hash = hash(&record.id);
+        let browser_hash = self.presented_hash.as_ref().unwrap_or(&id_hash);
+        sqlx::query(
+            "WITH revoked AS (DELETE FROM web_sessions WHERE id_hash=$1 RETURNING session_id)
+             INSERT INTO web_session_cookie_history (id_hash,data,expires_at)
+             SELECT $5,$3,clock_timestamp()+make_interval(secs=>$4)
+             WHERE $3::jsonb IS NOT NULL AND (EXISTS(SELECT FROM revoked) OR ($5=$1 AND NOT EXISTS(
+                 SELECT FROM web_sessions WHERE session_id=$2 AND id_hash<>$1
+             )))
+             ON CONFLICT (id_hash) DO UPDATE SET successor_id=NULL,data=EXCLUDED.data,expires_at=EXCLUDED.expires_at
+             WHERE web_session_cookie_history.successor_id=$2 AND EXISTS(SELECT FROM revoked)",
+        )
+        .bind(&id_hash)
+        .bind(record.session_id)
+        .bind(data)
+        .bind(f64::from(self.config.idle_seconds.min(self.config.absolute_seconds)))
+        .bind(browser_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn retire_with<T: Serialize>(
+        &self,
+        key: SessionKey<T>,
+        value: T,
+    ) -> Result<(), sqlx::Error> {
+        let mut data = serde_json::Map::new();
+        data.insert(
+            key.name.to_owned(),
+            serde_json::to_value(value).map_err(|error| sqlx::Error::Encode(Box::new(error)))?,
+        );
+        self.retire(Some(data.into())).await
+    }
+
+    async fn superseded(&self) -> Result<bool, sqlx::Error> {
+        let Some(presented_hash) = &self.presented_hash else {
+            return Ok(false);
+        };
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT FROM web_session_cookie_history h JOIN web_sessions s ON s.session_id=h.successor_id
+                WHERE h.id_hash=$1 AND h.expires_at>clock_timestamp()
+                  AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp()
+             )",
+        )
+        .bind(presented_hash)
+        .fetch_one(&self.pool)
+        .await
+    }
+
     /// Creates an anonymous session only when a form or pending state needs one.
     pub async fn csrf_token(&self) -> Result<String, sqlx::Error> {
         let mut inner = self.inner.lock().await;
@@ -216,31 +296,11 @@ impl BrowserSession {
             };
             (hash(&record.id), account)
         };
-        let generation: Option<i64> = sqlx::query_scalar(
-            "SELECT native_security_generation FROM accounts WHERE id=$1 FOR SHARE",
-        )
-        .bind(account)
-        .fetch_optional(&mut *connection)
-        .await?;
-        let Some(generation) = generation else {
-            return Ok(false);
-        };
-        // Evaluate the expiry against the locked row, including any time spent waiting.
-        sqlx::query_scalar(
-            "WITH locked AS MATERIALIZED (
-                 SELECT account_id, authorization_generation, idle_expires_at, absolute_expires_at
-                 FROM web_sessions WHERE id_hash=$1 FOR SHARE
-             )
-             SELECT EXISTS(SELECT 1 FROM locked WHERE account_id=$2
-                 AND authorization_generation=$3
-                 AND idle_expires_at>clock_timestamp()
-                 AND absolute_expires_at>clock_timestamp())",
-        )
-        .bind(hash)
-        .bind(account)
-        .bind(generation)
-        .fetch_one(connection)
-        .await
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+            .bind(account)
+            .execute(&mut *connection)
+            .await?;
+        oteryn_db::live_browser_session(connection, account, &hash).await
     }
     /// Expiry already refreshed by the request's session middleware.
     pub async fn usable_until(&self) -> Result<Option<OffsetDateTime>, sqlx::Error> {
@@ -679,8 +739,10 @@ pub async fn finish_mfa_in(
          )
          UPDATE web_sessions SET id_hash=$3, csrf_token=$4, account_id=$5,
              authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$5),
-             sudo_until=NULL, data=(previous.data-'mfa_pending'-'identity.staff_return'-'mfa_native_return'-'mfa_return'-'mfa_return_source')
-                 || jsonb_build_object('mfa_grant',$6::text),
+             sudo_until=NULL, data=(previous.data-'mfa_pending'-'mfa_step_up_pending'-'identity.staff_return'-'mfa_native_return'-'mfa_return'-'mfa_return_source')
+                 || jsonb_build_object('mfa_grant',$6::text)
+                 || CASE WHEN previous.data->>'mfa_step_up_pending'=$2
+                         THEN jsonb_build_object('mfa_step_up_completed',true) ELSE '{}'::jsonb END,
              updated_at=clock_timestamp(), ip=$7::text::inet, user_agent_summary=$8
          FROM previous WHERE id_hash=$1 RETURNING previous.data",
     )
@@ -761,15 +823,58 @@ pub(crate) async fn logout_for_verification(
     if record.account_id.is_some_and(|id| id != verified_account) {
         return Ok(None);
     }
-    let deleted = sqlx::query_scalar::<_, sqlx::types::Json<serde_json::Map<String, serde_json::Value>>>(
-        "DELETE FROM web_sessions WHERE id_hash=$1 AND (account_id IS NULL OR account_id=$2)
-         RETURNING CASE WHEN account_id IS NULL THEN data
-             ELSE jsonb_strip_nulls(jsonb_build_object('referral.code', data->'referral.code')) END",
-    )
-    .bind(hash(&record.id))
-    .bind(verified_account)
-    .fetch_optional(&session.pool)
-    .await?;
+    if record.account_id.is_none() {
+        let id = random_token()?;
+        let csrf = random_token()?;
+        let previous: Option<(Uuid, sqlx::types::Json<serde_json::Map<String, serde_json::Value>>)> =
+            sqlx::query_as(
+                "WITH revoked AS (
+                     DELETE FROM web_sessions WHERE id_hash=$1 AND account_id IS NULL
+                       AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+                     RETURNING data, absolute_expires_at
+                 ), replacement AS (
+                     INSERT INTO web_sessions
+                         (id_hash,csrf_token,ip,user_agent_summary,idle_expires_at,absolute_expires_at)
+                     SELECT $2,$3,$4::text::inet,$5,now()+make_interval(secs=>$6),now()+make_interval(secs=>$7)
+                     FROM revoked RETURNING session_id
+                 ), history AS (
+                     INSERT INTO web_session_cookie_history (id_hash,successor_id,expires_at)
+                     SELECT $1,replacement.session_id,revoked.absolute_expires_at FROM replacement CROSS JOIN revoked
+                     RETURNING successor_id
+                 )
+                 SELECT history.successor_id,revoked.data FROM history CROSS JOIN revoked",
+            )
+            .bind(hash(&record.id))
+            .bind(hash(&id))
+            .bind(&csrf)
+            .bind(session.ip.map(|ip| ip.to_string()))
+            .bind(&session.agent)
+            .bind(f64::from(session.config.idle_seconds))
+            .bind(f64::from(session.config.absolute_seconds))
+            .fetch_optional(&session.pool)
+            .await?;
+        let Some((session_id, previous)) = previous else {
+            return Ok(None);
+        };
+        inner.record = Some(Record {
+            session_id,
+            id: id.clone(),
+            csrf,
+            account_id: None,
+        });
+        inner.cookie = Some(cookie(&id));
+        return Ok(Some(previous.0));
+    }
+    let deleted =
+        sqlx::query_scalar::<_, sqlx::types::Json<serde_json::Map<String, serde_json::Value>>>(
+            "DELETE FROM web_sessions WHERE id_hash=$1 AND account_id=$2
+           AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
+         RETURNING jsonb_strip_nulls(jsonb_build_object('referral.code', data->'referral.code'))",
+        )
+        .bind(hash(&record.id))
+        .bind(verified_account)
+        .fetch_optional(&session.pool)
+        .await?;
     // Verification can already have revoked the session when it activated the
     // account. An existing row with the stable ID means the session survived.
     if deleted.is_none()
@@ -931,6 +1036,9 @@ pub async fn passive_middleware(
     with_session(layer, request, next, false).await
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SupersededOAuthAuthorization;
+
 async fn with_session(
     layer: SessionLayer,
     mut request: Request,
@@ -972,33 +1080,42 @@ async fn with_session(
         csrf,
         pool: layer.pool,
     };
-    let stale_cookie_must_not_rotate =
-        !refresh && matches!(cookie_id(request.headers()), Ok(Some(_)));
+    let form_read = matches!(*request.method(), Method::GET | Method::HEAD);
     match run(&layer, &mut request, refresh).await {
         Ok(session) => {
-            if session.retired
-                && matches!(
-                    *request.method(),
-                    axum::http::Method::GET | axum::http::Method::HEAD
-                )
-            {
-                return (
-                    StatusCode::CONFLICT,
-                    [(header::CACHE_CONTROL, "private, no-store")],
-                    if request.uri().path().starts_with("/en/") {
+            if session.presented_hash.is_some() && session.existing_csrf_token().await.is_none() {
+                let status = if !refresh {
+                    Some(StatusCode::NO_CONTENT)
+                } else if form_read {
+                    match session.superseded().await {
+                        Ok(true) if request.uri().path() == "/oauth/authorize" => {
+                            request
+                                .extensions_mut()
+                                .insert(SupersededOAuthAuthorization);
+                            None
+                        }
+                        Ok(true) => Some(StatusCode::CONFLICT),
+                        Ok(false) => None,
+                        Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
+                    }
+                } else {
+                    None
+                };
+                if let Some(status) = status {
+                    let notice = if status != StatusCode::CONFLICT {
+                        ""
+                    } else if request.uri().path().starts_with("/en/") {
                         "Your session changed. Reload this page to continue."
                     } else {
                         "Sesja się zmieniła. Odśwież stronę, aby kontynuować."
-                    },
-                )
-                    .into_response();
-            }
-            if stale_cookie_must_not_rotate && session.existing_csrf_token().await.is_none() {
-                return (
-                    StatusCode::NO_CONTENT,
-                    [(header::CACHE_CONTROL, "private, no-store")],
-                )
-                    .into_response();
+                    };
+                    return (
+                        status,
+                        [(header::CACHE_CONTROL, "private, no-store")],
+                        notice,
+                    )
+                        .into_response();
+                }
             }
             request.extensions_mut().insert(session.clone());
             if let Err(status) = crate::csrf::verify(&layer.csrf, &session, &mut request).await {
@@ -1053,6 +1170,7 @@ async fn run(
             .append(header::COOKIE, value.clone());
     }
     if let Some(id) = cookie_id(request.headers())? {
+        let id_hash = hash(id);
         let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
             sqlx::query_as(
                 "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
@@ -1061,7 +1179,7 @@ async fn run(
                 AND absolute_expires_at>clock_timestamp()
              RETURNING session_id,csrf_token,account_id",
             )
-            .bind(hash(id))
+            .bind(&id_hash)
             .bind(f64::from(layer.config.idle_seconds))
             .fetch_optional(&layer.pool)
             .await?
@@ -1071,10 +1189,11 @@ async fn run(
                  WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                  AND absolute_expires_at>clock_timestamp()",
             )
-            .bind(hash(id))
+            .bind(&id_hash)
             .fetch_optional(&layer.pool)
             .await?
         };
+        session.presented_hash = Some(id_hash);
         if let Some((session_id, csrf, account_id)) = row {
             session.inner.lock().await.record = Some(Record {
                 session_id,
@@ -1082,16 +1201,6 @@ async fn run(
                 csrf,
                 account_id,
             });
-        } else if refresh {
-            session.retired = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM web_retired_session_tokens retired
-                 JOIN web_sessions active USING (session_id)
-                 WHERE retired.id_hash=$1 AND active.idle_expires_at>clock_timestamp()
-                   AND active.absolute_expires_at>clock_timestamp())",
-            )
-            .bind(hash(id))
-            .fetch_one(&layer.pool)
-            .await?;
         }
     }
     Ok(session)
@@ -1215,6 +1324,20 @@ impl SessionCleanup {
                      SELECT id_hash FROM web_sessions
                      WHERE idle_expires_at<=$1 OR absolute_expires_at<=$1
                      LIMIT 1000 FOR UPDATE SKIP LOCKED
+                 )",
+            )
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?;
+            if deleted.rows_affected() < 1000 {
+                break;
+            }
+        }
+        loop {
+            let deleted = sqlx::query(
+                "DELETE FROM web_session_cookie_history WHERE id_hash IN (
+                    SELECT id_hash FROM web_session_cookie_history WHERE expires_at<=$1
+                    LIMIT 1000 FOR UPDATE SKIP LOCKED
                  )",
             )
             .bind(cutoff)

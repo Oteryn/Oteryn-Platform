@@ -461,6 +461,7 @@ async fn admin_index<A: AccountStateReader>(
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct EventForm {
+    request_key: Option<Uuid>,
     #[serde(default, rename = "_csrf")]
     _csrf: Option<String>,
     #[serde(default)]
@@ -568,6 +569,7 @@ async fn form<A: AccountStateReader>(
         });
         (
             EventForm {
+                request_key: None,
                 _csrf: None,
                 reason: String::new(),
                 starts_at: formatted(e.starts_at),
@@ -586,7 +588,13 @@ async fn form<A: AccountStateReader>(
             text(lang, &e.status),
         )
     } else {
-        (EventForm::default(), text(lang, "draft"))
+        (
+            EventForm {
+                request_key: Some(Uuid::now_v7()),
+                ..EventForm::default()
+            },
+            text(lang, "draft"),
+        )
     };
     let csrf = match session.csrf_token().await {
         Ok(v) => v,
@@ -692,7 +700,11 @@ async fn save<A: AccountStateReader>(
         },
         None => None,
     };
-    match s.events.save(&s.auth, c, existing, draft).await {
+    match s
+        .events
+        .save_with_key(&s.auth, c, existing, draft, f.request_key)
+        .await
+    {
         Ok(id) => Redirect::to(&format!("/admin/events/{id}/edit")).into_response(),
         Err(e) => response(e),
     }

@@ -5,8 +5,9 @@ account and one completed Monday-to-Monday UTC week. Saving a blank note removes
 it. The JSON attachment contains the signed-in account's own notes and supports
 an optional UUIDv7 selector for a single note. The editor and download remain
 available during journal source outages. Notes are retained until the owner
-deletes them or the account is erased. The existing source-linked character and
-session annotations have separate authorization and retention.
+deletes them or the account is erased. Game journal opt-out preserves these
+notes and the account's personal planner goals. Source-linked annotations have
+separate authorization. Session annotations expire with their retained source.
 
 ## Status in the portal
 

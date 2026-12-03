@@ -59,7 +59,10 @@ export const test = browserTest.extend({
       for (const role of ['serve', 'worker']) {
         const log = await open(path.join(directory, `${role}.log`), 'a', 0o600);
         try {
-          const child = spawn(env.PORTAL_E2E_BINARY, [role], { env, stdio: ['ignore', log.fd, log.fd] });
+          // Enable checkout on the web process. The fixture worker processes
+          // verified events with its local state and omits remote reconciliation.
+          const roleEnv = { ...env, OTERYN_PAYMENTS_ENABLED: role === 'serve' ? 'true' : 'false' };
+          const child = spawn(env.PORTAL_E2E_BINARY, [role], { env: roleEnv, stdio: ['ignore', log.fd, log.fd] });
           children.push({ child, closed: once(child, 'close') });
         } finally {
           await log.close();

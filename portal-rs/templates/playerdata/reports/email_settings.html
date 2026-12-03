@@ -1,0 +1,15 @@
+{% if !delivery_available %}<p>{{ unavailable }}</p>{% endif %}
+{% if !news_required.is_empty() %}<p>{{ news_required }}</p>{% endif %}
+{% if delivery_available || enabled %}
+<form class="op-stack" method="post" action="reports/email">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="week" value="{{ week }}">
+  <input type="hidden" name="revision" value="{{ revision }}">
+  {% if delivery_available %}
+  <label><input type="checkbox" name="enabled" value="true"{% if enabled %} checked{% endif %}>{{ optin }}</label>
+  <button class="op-button">{{ save }}</button>
+  {% else %}
+  <button class="op-button">{{ withdraw }}</button>
+  {% endif %}
+</form>
+{% endif %}

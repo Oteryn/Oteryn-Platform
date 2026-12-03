@@ -1988,6 +1988,64 @@ async fn unpublished_support_lists_only_mounted_actions() -> Result<(), Box<dyn 
 }
 
 #[tokio::test]
+async fn ticket_links_follow_availability_in_both_locales() -> Result<(), Box<dyn std::error::Error>>
+{
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = pages_database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    for published in [true, false] {
+        if !published {
+            sqlx::query("UPDATE editorial_pages SET published_at=NULL WHERE page_id IN (SELECT id FROM pages WHERE slug IN ('support','report-a-bug'))")
+                .execute(&pool).await?;
+        }
+        for tickets_enabled in [false, true] {
+            let app = router_with_actions(
+                pool.clone(),
+                PublicActions {
+                    login: true,
+                    tickets: tickets_enabled,
+                    password_reset: true,
+                    ..PublicActions::default()
+                },
+            );
+            let mut routes = vec!["help", "support", "support/report-a-bug"];
+            if published {
+                routes.push("faq/ticket-replies");
+            }
+            for lang in ["en", "pl"] {
+                for route in &routes {
+                    let response = app
+                        .clone()
+                        .oneshot(Request::get(format!("/{lang}/{route}")).body(Body::empty())?)
+                        .await?;
+                    assert_eq!(response.status(), StatusCode::OK, "{lang}/{route}");
+                    let html =
+                        String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+                    assert_eq!(
+                        html.contains(&format!(
+                            "href=\"/{lang}/support/tickets{}\"",
+                            if *route == "faq/ticket-replies" {
+                                ""
+                            } else {
+                                "/create"
+                            }
+                        )),
+                        tickets_enabled,
+                        "{lang}/{route}, published={published}",
+                    );
+                    if matches!(*route, "help" | "support") || !published {
+                        assert!(html.contains(&format!("href=\"/{lang}/forgot-password\"")));
+                    }
+                }
+            }
+        }
+    }
+    drop_pages_schema(root, pool, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn support_ticket_actions_require_a_session_when_password_login_is_off()
 -> Result<(), Box<dyn std::error::Error>> {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;

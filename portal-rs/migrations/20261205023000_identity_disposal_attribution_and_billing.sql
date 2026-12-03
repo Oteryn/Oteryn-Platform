@@ -75,8 +75,6 @@ CREATE OR REPLACE FUNCTION platform_dispose_account_private_records(closure_id u
 LANGUAGE plpgsql AS $$
 DECLARE
     subject_id uuid;
-    address_digests bytea[];
-    closed_at timestamptz;
     disposed_at_time timestamptz := statement_timestamp();
     disposal_event_id uuid := uuidv7();
 BEGIN
@@ -92,7 +90,7 @@ BEGIN
         RETURN false;
     END IF;
 
-    SELECT t.disposal_addresses, t.finalized_at INTO address_digests, closed_at
+    PERFORM 1
     FROM account_terminations t
     WHERE t.id = closure_id AND t.cancelled_at IS NULL AND t.disposed_at IS NULL
       AND t.finalized_at <= disposed_at_time - interval '720 hours'
@@ -113,22 +111,6 @@ BEGIN
     DELETE FROM account_email_change_mail WHERE change_id IN (
         SELECT id FROM account_email_changes WHERE account_id = subject_id);
     DELETE FROM account_email_changes WHERE account_id = subject_id;
-    DELETE FROM referral_email_attempts WHERE inviter_id = subject_id OR invitation_id IN (
-        SELECT id FROM referral_email_invitations
-        WHERE created_at <= closed_at AND sha256(convert_to(lower(recipient), 'UTF8')) = ANY(address_digests));
-    DELETE FROM referral_email_invitations WHERE inviter_id = subject_id OR (
-        created_at <= closed_at AND sha256(convert_to(lower(recipient), 'UTF8')) = ANY(address_digests));
-    -- Acceptance durably identifies the owner even if their address changes.
-    -- Only unaccepted invitations may be attributed by the retained address.
-    DELETE FROM staff_invitations i WHERE i.inviter = subject_id OR (
-        i.created_at <= closed_at AND (
-            (i.accepted_at IS NULL AND sha256(convert_to(lower(i.email), 'UTF8')) = ANY(address_digests))
-            OR (i.accepted_at IS NOT NULL AND EXISTS (
-                SELECT FROM audit_log a WHERE a.actor = subject_id
-                    AND a.action = 'rbac.invitation.accepted' AND a.target = i.id::text
-            ))
-        )
-    );
 
     DELETE FROM oauth_tokens WHERE family_id IN (
         SELECT id FROM oauth_token_families WHERE account_id = subject_id);

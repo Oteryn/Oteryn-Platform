@@ -34,6 +34,7 @@ pub struct StripeProvider {
     environment: String,
     origin: String,
     live: bool,
+    pub(crate) checkout_ready: bool,
     merchant: Option<String>,
     pub(super) dispute_reinstatement_enabled: bool,
     key: String,
@@ -150,6 +151,9 @@ impl StripeProvider {
         let origin = lookup("OTERYN_PUBLIC_ORIGIN")
             .filter(|origin| origin.starts_with("https://") && valid_origin(origin))?;
         let environment = format!("stripe:{environment}");
+        let checkout_ready = ["OTERYN_COIN_MATURITY_ENABLED", "OTERYN_PAYMENTS_ENABLED"]
+            .into_iter()
+            .all(|key| lookup(key).as_deref() == Some("true"));
         Some((
             CoinSettings {
                 enabled: true,
@@ -162,6 +166,7 @@ impl StripeProvider {
                 origin,
                 environment,
                 live,
+                checkout_ready,
                 merchant: Some(merchant),
                 dispute_reinstatement_enabled: lookup(
                     "OTERYN_STRIPE_DISPUTE_REINSTATEMENT_ENABLED",
@@ -193,6 +198,29 @@ impl StripeProvider {
 
     pub(crate) fn merchant(&self) -> Option<&str> {
         self.merchant.as_deref()
+    }
+
+    /// Read only the verified inbox for this provider's configured merchant and mode.
+    pub async fn verified_event(
+        &self,
+        event: &str,
+    ) -> Result<Option<(String, String, Option<Uuid>)>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT e.kind,e.outcome,i.id
+             FROM stripe_verified_events e
+             LEFT JOIN stripe_checkouts s ON s.payment_intent=e.effect->>'payment_intent'
+             LEFT JOIN stripe_checkout_requests r ON r.order_id=s.order_id
+                  AND r.environment=e.environment AND r.merchant=e.merchant AND r.status='bound'
+             LEFT JOIN coin_purchase_orders o ON o.id=r.order_id AND o.environment=e.environment
+             LEFT JOIN payment_intents i ON i.id=o.payment_intent_id AND i.provider='stripe'
+                  AND i.account_id=o.payer_account_id AND i.provider_reference=s.session_id
+             WHERE e.environment=$1 AND e.merchant=$2 AND e.event_id=$3",
+        )
+        .bind(&self.environment)
+        .bind(self.merchant())
+        .bind(event)
+        .fetch_optional(&self.pool)
+        .await
     }
 
     async fn create_session(
@@ -442,7 +470,16 @@ impl PaymentProvider for StripeProvider {
     }
 
     async fn refund(&self, intent_id: Uuid, amount: &Amount) -> Result<String, Error> {
-        match self.refund_outcome(intent_id, amount, None, false).await? {
+        match self
+            .refund_outcome(intent_id, amount, None, false, None)
+            .await
+            .map_err(|error| {
+                if matches!(error, Error::StripeChargeDisputed) {
+                    Error::Unavailable
+                } else {
+                    error
+                }
+            })? {
             RefundOutcome::Paid(reference) => Ok(reference),
             RefundOutcome::Refused(_) | RefundOutcome::Superseded(_) => {
                 Err(Error::IllegalTransition)
@@ -465,6 +502,7 @@ impl StripeProvider {
         amount: &Amount,
         request: Option<Uuid>,
         tagged: bool,
+        post_before: Option<std::time::Instant>,
     ) -> Result<RefundOutcome, Error> {
         amount.validate()?;
         let intent: String = sqlx::query_scalar(
@@ -494,6 +532,7 @@ impl StripeProvider {
                    SELECT 1 FROM stripe_capture_evidence c WHERE c.order_id=o.id
                        AND c.environment=$4 AND c.merchant=$5 AND c.payment_intent=s.payment_intent
                        AND c.minor_units=i.amount AND c.currency=i.currency
+                       AND i.provider_reference=s.session_id
                ))",
         )
         .bind(intent_id)
@@ -518,6 +557,9 @@ impl StripeProvider {
             }
             fields.finish()
         };
+        if post_before.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(Error::Unavailable);
+        }
         let refund: Refund = self
             .post("refunds", &format!("refund:{intent_id}"), body)
             .await?;
@@ -561,12 +603,13 @@ impl StripeProvider {
     /// Read the authenticated refund list for the captured charge. An
     /// untagged historical request is attributable only by its original
     /// idempotent POST, so a matching amount leaves that booking unresolved.
+    /// A complete list with no attributable disposition returns `None`.
     pub(crate) async fn read_refund(
         &self,
         capture: &RefundReadback,
         refund: &crate::refund_policy::Refund,
         tagged: bool,
-        closed_dispute: Option<String>,
+        no_payout_evidence: Option<&RefundOutcome>,
     ) -> Result<(i64, Option<RefundOutcome>), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
         self.verify_merchant(merchant).await?;
@@ -589,6 +632,7 @@ impl StripeProvider {
         let mut cursor: Option<String> = None;
         let mut seen = std::collections::HashSet::new();
         let mut ambiguous = false;
+        let mut all_terminal = true;
         for _ in 0..10 {
             let resource = {
                 let mut query = form_urlencoded::Serializer::new(String::new());
@@ -613,6 +657,7 @@ impl StripeProvider {
                 {
                     return Err(Error::Unavailable);
                 }
+                all_terminal &= matches!(row.status.as_str(), "succeeded" | "failed" | "canceled");
                 if entry.metadata.get("oteryn_refund") == Some(&request) {
                     if row.amount != refund.amount.minor_units || own.is_some() {
                         return Err(Error::Unavailable);
@@ -622,7 +667,7 @@ impl StripeProvider {
                         "failed" | "canceled" => RefundOutcome::Refused(row.id.clone()),
                         _ => return Err(Error::Unavailable),
                     });
-                } else if ((!tagged || closed_dispute.is_some())
+                } else if ((!tagged || no_payout_evidence.is_some())
                     && row.amount == refund.amount.minor_units)
                     && !matches!(row.status.as_str(), "failed" | "canceled")
                 {
@@ -645,7 +690,6 @@ impl StripeProvider {
                         Some(RefundOutcome::Superseded(reference))
                     }
                     (Some(outcome), _, _) => Some(outcome),
-                    (None, true, _) => return Err(Error::Unavailable),
                     (None, false, Some(reference)) if full => {
                         Some(RefundOutcome::Superseded(reference))
                     }
@@ -654,8 +698,11 @@ impl StripeProvider {
                     {
                         Some(RefundOutcome::Refused(reference))
                     }
-                    (None, false, None) => closed_dispute.map(RefundOutcome::Refused),
-                    _ => None,
+                    (None, false, None) if succeeded == 0 && all_terminal => {
+                        no_payout_evidence.cloned()
+                    }
+                    (None, false, _) => None,
+                    _ => return Err(Error::Unavailable),
                 };
                 return Ok((succeeded, outcome));
             }

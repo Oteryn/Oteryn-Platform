@@ -33,6 +33,12 @@ pub fn configured(pool: PgPool) -> Result<Runtime, Box<dyn std::error::Error>> {
         Arc::new(crate::account_lifecycle_http::TerminationBoundary),
         true,
     )?;
+    let environment = oteryn_core::Environment::parse(
+        &std::env::var("OTERYN_ENV").unwrap_or_else(|_| "local".into()),
+    )?;
+    let projection = closure_projection(environment);
+    termination.enabled &=
+        config.enabled && projection.available() && projection.source_authority == config.authority;
     let boundary: Arc<dyn termination::Boundary> = game.as_ref().map_or_else(
         || {
             Arc::new(crate::account_lifecycle_http::TerminationBoundary)
@@ -226,3 +232,105 @@ mod accept_tests {
 #[cfg(test)]
 #[path = "account_closure_tls_tests.rs"]
 mod tls_tests;
+
+#[tokio::test]
+async fn intake_requires_configured_roster_publisher() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    const TEST: &str = "account_closure::intake_requires_configured_roster_publisher";
+    const AUTHORITY: &str = "oteryn:character-authority:primary";
+    if let Ok(expected) = std::env::var("ACCOUNT_CLOSURE_ROSTER_TEST_CHILD") {
+        let ready = expected == "ready";
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let (pool, admin, schema) = crate::privacy_web::test_support::database(&url).await?;
+        let runtime = configured(pool.clone())?;
+        assert!(runtime.game_enabled());
+        assert_eq!(runtime.terminations.accepts_requests(), ready);
+        let refused = runtime
+            .terminations
+            .request(
+                uuid::Uuid::now_v7(),
+                &termination::ActorProof(String::new()),
+                "",
+                "",
+            )
+            .await;
+        assert!(matches!(
+            (ready, refused),
+            (true, Err(termination::Error::InvalidInput))
+                | (false, Err(termination::Error::Disabled))
+        ));
+        let account = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES('roster-intake@example.invalid','!fixture','active','en',now()) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let password = "closure fixture password";
+        let actor =
+            crate::account_lifecycle_http::test_termination_actor(&pool, account, password).await?;
+        let csrf: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id=$1")
+                .bind(account)
+                .fetch_one(&pool)
+                .await?;
+        let form = serde_urlencoded::to_string([
+            ("_csrf", csrf.as_str()),
+            ("current_password", password),
+            ("confirmation", "TERMINATE"),
+        ])?;
+        let peer: std::net::SocketAddr = "127.0.0.1:12345".parse()?;
+        let response =
+            crate::account_lifecycle_http::configured_router(pool.clone(), runtime.terminations)
+                .layer(axum::Extension(oteryn_web::Language::En))
+                .layer(axum::Extension(axum::extract::ConnectInfo(peer)))
+                .oneshot(
+                    Request::post("/en/account/privacy/delete")
+                        .header(
+                            "cookie",
+                            format!("{}={}", oteryn_web::session::COOKIE_NAME, actor.0),
+                        )
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(form))?,
+                )
+                .await?;
+        assert_eq!(
+            response.status(),
+            if ready {
+                StatusCode::SEE_OTHER
+            } else {
+                StatusCode::METHOD_NOT_ALLOWED
+            }
+        );
+        crate::privacy_web::test_support::close(pool, admin, schema).await?;
+        return Ok(());
+    }
+    for (enabled, authority, ready) in [
+        ("false", AUTHORITY, "off"),
+        ("true", "", "off"),
+        ("true", "other-authority", "off"),
+        ("true", AUTHORITY, "ready"),
+    ] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST])
+            .env("ACCOUNT_CLOSURE_ROSTER_TEST_CHILD", ready)
+            .env("OTERYN_ENV", "testing")
+            .env("PORTAL_ACCOUNT_TERMINATION_ENABLED", "true")
+            .env("PORTAL_ACCOUNT_CLOSURE_ENABLED", "true")
+            .env("PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION", "3")
+            .env("PORTAL_ACCOUNT_CLOSURE_SOURCE_AUTHORITY", AUTHORITY)
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
+            .env("OTERYN_LCFA_ENABLED", enabled)
+            .env("OTERYN_LCFA_SOURCE_AUTHORITY", authority)
+            .status()?;
+        assert!(
+            status.success(),
+            "LCFA enabled={enabled} authority={authority}"
+        );
+    }
+    Ok(())
+}

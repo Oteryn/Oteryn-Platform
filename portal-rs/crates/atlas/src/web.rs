@@ -1,7 +1,9 @@
 //! Public atlas viewer. Only active, successfully built world versions are served.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    future::Future,
     path::{Path as FsPath, PathBuf},
+    pin::Pin,
     sync::Arc,
 };
 
@@ -21,6 +23,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{fs::File, io::AsyncReadExt};
 use uuid::Uuid;
+
+/// Public Wiki detail resolver supplied by the portal composition.
+pub trait WikiLinks: Send + Sync {
+    fn visible_keys<'a>(
+        &'a self,
+        kind: &'a str,
+        keys: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = HashSet<String>> + Send + 'a>>;
+}
 
 #[derive(Debug, Clone)]
 pub struct Viewer {
@@ -54,8 +65,19 @@ pub(crate) fn configured_directory() -> PathBuf {
         .unwrap_or_default()
 }
 
+pub fn configured_viewer_mounted() -> bool {
+    viewer_mounted(
+        crate::config::Flags::configured().viewer,
+        &configured_directory(),
+    )
+}
+
+fn viewer_mounted(enabled: bool, directory: &FsPath) -> bool {
+    enabled && !directory.as_os_str().is_empty()
+}
+
 pub fn router(viewer: Viewer) -> Router {
-    if !viewer.enabled || viewer.directory.as_os_str().is_empty() {
+    if !viewer_mounted(viewer.enabled, &viewer.directory) {
         return Router::new();
     }
     Router::new()
@@ -160,6 +182,7 @@ struct MapData {
     wiki_entities: bool,
     manifests: Vec<Manifest>,
     markers: Vec<NpcMarker>,
+    wiki_npcs: HashSet<String>,
     x: u32,
     y: u32,
     floor: u8,
@@ -223,18 +246,20 @@ fn unavailable(lang: &str) -> Result<Response, StatusCode> {
 
 async fn page(
     State(v): State<Arc<Viewer>>,
-    wiki: Option<Extension<WikiEntityLinks>>,
+    wiki_enabled: Option<Extension<WikiEntityLinks>>,
     Path(lang): Path<String>,
     Query(coords): Query<Coordinates>,
+    wiki: Option<Extension<Arc<dyn WikiLinks>>>,
 ) -> Result<Response, StatusCode> {
-    render_page(&v, &lang, coords, wiki).await
+    render_page(&v, &lang, coords, wiki_enabled, wiki).await
 }
 
 async fn coordinate_page(
     State(v): State<Arc<Viewer>>,
-    wiki: Option<Extension<WikiEntityLinks>>,
+    wiki_enabled: Option<Extension<WikiEntityLinks>>,
     Path((lang, floor, x, y)): Path<(String, u8, u32, u32)>,
     Query(mut coords): Query<Coordinates>,
+    wiki: Option<Extension<Arc<dyn WikiLinks>>>,
 ) -> Result<Response, StatusCode> {
     if coords.x.is_some() || coords.y.is_some() || coords.z.is_some() {
         return Err(StatusCode::BAD_REQUEST);
@@ -242,14 +267,15 @@ async fn coordinate_page(
     coords.x = Some(x);
     coords.y = Some(y);
     coords.z = Some(floor);
-    render_page(&v, &lang, coords, wiki).await
+    render_page(&v, &lang, coords, wiki_enabled, wiki).await
 }
 
 async fn render_page(
     v: &Viewer,
     lang: &str,
     coords: Coordinates,
-    wiki: Option<Extension<WikiEntityLinks>>,
+    wiki_enabled: Option<Extension<WikiEntityLinks>>,
+    wiki: Option<Extension<Arc<dyn WikiLinks>>>,
 ) -> Result<Response, StatusCode> {
     if lang != "pl" && lang != "en" {
         return Err(StatusCode::NOT_FOUND);
@@ -302,7 +328,7 @@ async fn render_page(
     else {
         return unavailable(lang);
     };
-    if marker_version != id || active_world(&v.world).await.ok() != Some((id, version)) {
+    if marker_version != id {
         return unavailable(lang);
     }
     let npcs: HashMap<_, _> = entities
@@ -327,11 +353,25 @@ async fn render_page(
     markers.sort_unstable_by(cell_order);
     markers.dedup_by(|a, b| cell_order(a, b).is_eq());
     let hits = rank_markers(query, lang, &markers, &npcs);
+    let wiki_npcs = if let Some(Extension(wiki)) = wiki {
+        let keys: HashSet<_> = markers
+            .iter()
+            .map(|marker| marker.entity_key.as_str())
+            .collect();
+        wiki.visible_keys("npcs", &keys.into_iter().collect::<Vec<_>>())
+            .await
+    } else {
+        HashSet::new()
+    };
+    if active_world(&v.world).await.ok() != Some((id, version)) {
+        return unavailable(lang);
+    }
     let data = serde_json::to_string(&MapData {
         publication: id,
-        wiki_entities: wiki.is_some_and(|Extension(links)| links.0),
+        wiki_entities: wiki_enabled.is_some_and(|Extension(links)| links.0),
         manifests,
         markers,
+        wiki_npcs,
         x,
         y,
         floor,

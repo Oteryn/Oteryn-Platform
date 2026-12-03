@@ -1,10 +1,9 @@
 import {test,expect} from '../fixtures.mjs';
-import fs from 'node:fs';
+import {routeRows as rows, routeCase} from '../matrix.mjs';
 import {register,login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
 import {actor, listing} from '../game-sim-helpers.mjs';
 import {query, seededAccount, seededStaff} from '../staff-rbac-helpers.mjs';
-const rows=JSON.parse(fs.readFileSync(new URL('../route-expectations.json',import.meta.url),'utf8'));
 export const sample=(route,lang)=>route.replaceAll('{lang}',lang).replaceAll('{kind}',route.includes('stats/rankings')?'yesterday':route.includes('rankings')?'experience':'items').replaceAll('{tab}','experience').replaceAll('{slug}',route.startsWith('/admin/pages/')?'rules':'missing-e2e').replaceAll('{action}','approve').replace(/\{(?:floor|zoom|x|y)\}/g,'0').replace(/\{(?:name|slug|key|family|channel|filename|\*target|\*rest)\}/g,'missing-e2e').replace(/\{[^}]+\}/g,'019a541b-a000-7000-8000-000000000001');
 // One test per route: let the shards split this file by test, not as one block.
 test.describe.configure({mode:'parallel'});
@@ -13,7 +12,7 @@ test.beforeAll(async({browser},info)=>{
  const context=await browser.newContext({ignoreHTTPSErrors:true,baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',locale:info.project.metadata.locale,viewport:info.project.use.viewport});
  const page=await context.newPage();account=await register(page,info.project.metadata.locale);await login(page,info.project.metadata.locale,account);cookies=await context.cookies();await context.close();
 });
-for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context,browser},info)=>{
+for(const row of rows)test(routeCase(row),async({page,context,browser},info)=>{
  const lang=info.project.metadata.locale;
  if(row.actor==='staff') {
    if (!staffCookies) {
@@ -22,7 +21,11 @@ for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context
    } else {
      await context.addCookies(staffCookies);
    }
- }else await context.addCookies(cookies);
+ } else if (row.actor === 'player') {
+   await context.addCookies(cookies);
+ } else {
+   expect(row.actor).toBe('anonymous');
+ }
  let target=sample(row.route,lang);
  if (row.route==='/admin/control/step-up' && row.method==='GET') {
    expect((await page.request.get(target)).status()).toBe(422);
@@ -98,15 +101,20 @@ for(const row of rows)test(`route ${row.crate} ${row.route}`,async({page,context
    const db=pool();
    try {
      const enabled=async()=>(await db.query('SELECT p.email_enabled FROM pd_report_preferences p JOIN accounts a ON a.id=p.account_id WHERE a.email=$1',[account.email])).rows[0]?.email_enabled;
+     const revision=async()=>String((await db.query('SELECT pd_report_email_revision FROM accounts WHERE email=$1',[account.email])).rows[0].pd_report_email_revision);
      const update=fields=>page.request.post(target,{form:{_csrf:token,...fields},headers:{origin:'https://localhost:18443'},maxRedirects:0});
-     expect((await update({enabled:'true'})).status()).toBe(204);
-     expect(await enabled()).toBe(true);
-     await csrfRejected(page,target,{});
-     expect(await enabled(),'missing token cannot change the stored preference').toBe(true);
-     expect((await update({})).status()).toBe(204);
+     const delivery=process.env.OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY==='smtp';
+     const subscribe={enabled:'true',revision:await revision()};
+     expect((await update(subscribe)).status()).toBe(delivery?204:503);
+     expect(await enabled()).toBe(delivery?true:undefined);
+     await csrfRejected(page,target,{revision:await revision()});
+     expect(await enabled(),'missing token cannot change the stored preference').toBe(delivery?true:undefined);
+     expect((await update({revision:await revision()})).status()).toBe(204);
+     expect(await enabled()).toBe(false);
+     expect((await update(subscribe)).status()).toBe(delivery?409:503);
      expect(await enabled()).toBe(false);
    }finally{await db.end();}
  }
  expect(errors).toEqual([]);
- await info.attach('route-coverage',{body:JSON.stringify({route:row.route,crate:row.crate,actor:row.actor,method:row.method,status:response.status(),reason:row.reason}),contentType:'application/json'});
+ await info.attach('route-coverage',{body:JSON.stringify({route:row.route,crate:row.crate,actor:row.actor,method:row.method,profile:process.env.PORTAL_E2E_MATRIX_PROFILE,status:response.status(),reason:row.reason}),contentType:'application/json'});
 });

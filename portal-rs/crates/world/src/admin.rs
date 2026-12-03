@@ -393,7 +393,7 @@ async fn load_review<A: AccountStateReader>(
     let eligible = native.publication
         && !review.authorized
         && !review.candidate.retired
-        && review.cut.active.as_deref() != Some(id)
+        && (review.cut.rollback_selected || review.cut.active.as_deref() != Some(id))
         && native
             .source
             .as_ref()
@@ -666,6 +666,10 @@ struct AuthorizationForm {
     pin: review::Pin,
     active: String,
     configured: String,
+    #[serde(default)]
+    rollback_token: Option<Uuid>,
+    #[serde(default)]
+    rollback_selected: bool,
 }
 async fn authorize_candidate<A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<A>>>,
@@ -697,7 +701,9 @@ async fn record_authorization<A: AccountStateReader>(
     if form.pin != pin
         || cut.active.as_deref().unwrap_or_default() != form.active
         || cut.configured.as_deref().unwrap_or_default() != form.configured
-        || cut.active.as_deref() == Some(pin.snapshot_id.as_str())
+        || cut.rollback_token != form.rollback_token
+        || cut.rollback_selected != form.rollback_selected
+        || (!cut.rollback_selected && cut.active.as_deref() == Some(pin.snapshot_id.as_str()))
     {
         return Err(StatusCode::CONFLICT);
     }
@@ -885,7 +891,7 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         sqlx::query(
             "UPDATE world_catalog_publication
              SET configured_snapshot_id=COALESCE(configured_snapshot_id,snapshot_id),
-                 snapshot_id=$1,rollback_selected=true WHERE singleton",
+                 snapshot_id=$1,rollback_selected=true,rollback_token=uuidv7() WHERE singleton",
         )
         .bind(&target)
         .execute(&mut *tx)

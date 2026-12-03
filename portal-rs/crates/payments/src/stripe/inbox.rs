@@ -280,6 +280,7 @@ struct Binding {
     minor_units: i64,
     currency: String,
     delivered: bool,
+    terminal_before_credit: bool,
 }
 
 struct Journal {
@@ -433,7 +434,28 @@ impl Service {
                 SELECT e.event_id FROM stripe_verified_events e
                 WHERE environment=$1 AND merchant=$2 AND retry_at<=clock_timestamp()
                   AND (outcome='pending' OR (
-                       outcome IN ('review','rejected','illegal_transition','ignored') AND EXISTS (
+                       outcome='review' AND EXISTS (
+                         SELECT FROM stripe_checkout_requests r
+                         JOIN stripe_checkouts s USING(order_id)
+                         JOIN coin_purchase_orders o ON o.id=r.order_id
+                         JOIN payment_intents i ON i.id=o.payment_intent_id AND i.provider='stripe'
+                           AND i.provider_reference=s.session_id AND i.account_id=o.payer_account_id
+                           AND i.amount=r.minor_units AND i.currency=r.currency
+                         WHERE r.environment=e.environment AND r.merchant=e.merchant
+                           AND r.status='bound'
+                           AND ((e.effect->'action' ? 'Capture'
+                                 AND s.payment_intent=e.effect->>'payment_intent')
+                             OR (r.order_id::text=e.effect->'action'->'Checkout'->>'order'
+                                 AND s.session_id=e.effect->'action'->'Checkout'->>'session'
+                                 AND (e.effect->'action'->'Checkout'->>'state'<>'succeeded'
+                                      OR (s.payment_intent IS NULL AND e.effect->>'payment_intent' IS NOT NULL)
+                                      OR EXISTS (
+                                        SELECT FROM stripe_capture_evidence c
+                                        WHERE c.order_id=r.order_id AND c.environment=r.environment
+                                          AND c.merchant=r.merchant
+                                      ))))
+                       )) OR (
+                       outcome IN ('review','rejected','illegal_transition') AND EXISTS (
                          SELECT FROM stripe_capture_evidence c
                          WHERE c.environment=e.environment AND c.merchant=e.merchant
                            AND c.payment_intent=e.effect->>'payment_intent'
@@ -460,8 +482,12 @@ impl Service {
                                              AND newer.status='lost' AND newer.provider_time>=d.provider_time
                                        )
                                        AND NOT EXISTS (
-                                           SELECT FROM stripe_dispute_reinstatements w
+                                           SELECT FROM stripe_dispute_credit_compensations w
                                            WHERE w.order_id=r.order_id AND w.dispute_id=r.dispute_id
+                                       )
+                                       AND NOT EXISTS (
+                                           SELECT FROM stripe_dispute_reinstatements w
+                                           WHERE w.order_id=r.order_id AND w.reversal_id=r.id
                                        )
                                  )))
                        )))
@@ -476,8 +502,7 @@ impl Service {
         .fetch_optional(&self.provider.pool).await?;
         if let Some(event) = event {
             let binding = self.recover_binding(merchant, &event);
-            if let Ok(result) =
-                sqlx::__rt::timeout(std::time::Duration::from_secs(12), binding).await
+            if let Ok(result) = sqlx::__rt::timeout(super::recovery::RECOVERY_BUDGET, binding).await
             {
                 result?;
             }
@@ -614,7 +639,8 @@ impl Service {
         let binding: Option<Binding> = sqlx::query_as(
             "SELECT r.order_id,o.payer_account_id AS payer,o.payment_intent_id AS intent,
                     s.session_id AS session,s.payment_intent,r.minor_units,r.currency,
-                    o.receipt_id IS NOT NULL AS delivered
+                    o.receipt_id IS NOT NULL AS delivered,
+                    o.code='COIN_ORDER_CHARGEBACK_BEFORE_CREDIT' AS terminal_before_credit
              FROM stripe_checkout_requests r JOIN stripe_checkouts s USING(order_id)
              JOIN coin_purchase_orders o ON o.id=r.order_id
              JOIN payment_intents i ON i.id=o.payment_intent_id AND i.provider='stripe'
@@ -631,6 +657,15 @@ impl Service {
         .fetch_optional(&mut **tx)
         .await?;
         let Some(binding) = binding else {
+            if event.kind == "checkout.session.expired"
+                && let Action::Checkout { order, session, .. } = &effect.action
+            {
+                return Ok((
+                    self.close_unbound_checkout(tx, merchant, event, effect, *order, session)
+                        .await?,
+                    false,
+                ));
+            }
             return Ok((None, false));
         };
         if effect.amount.currency != binding.currency
@@ -734,6 +769,21 @@ impl Service {
                 EventState::Succeeded
             }
             Action::Dispute(dispute) => {
+                if dispute.status == "won" {
+                    let mismatch: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT FROM stripe_capture_evidence WHERE order_id=$1 AND capture_id<>$2)
+                             OR EXISTS (SELECT FROM stripe_dispute_revisions
+                                WHERE order_id=$1 AND dispute_id=$3
+                                  AND (capture_id<>$2 OR minor_units<>$4 OR currency<>$5))",
+                    ).bind(binding.order_id).bind(&dispute.capture).bind(&dispute.id)
+                        .bind(effect.amount.minor_units).bind(&effect.amount.currency)
+                        .fetch_one(&mut **tx).await?;
+                    if mismatch {
+                        self.review_event(tx, merchant, event, "dispute_capture_mismatch")
+                            .await?;
+                        return Ok((Some(Outcome::Rejected), false));
+                    }
+                }
                 if dispute.status == "won" && self.provider.dispute_reinstatement_enabled {
                     let valid: Option<bool> = sqlx::query_scalar(
                         "SELECT capture_id=$4 AND currency=$5 AND NOT EXISTS (
@@ -766,8 +816,27 @@ impl Service {
                     .record_dispute(tx, merchant, event, effect, &binding, dispute)
                     .await?
                 {
-                    Some(true) => {}
-                    Some(false) => return Ok((Some(Outcome::Ignored), false)),
+                    Some(apply) => {
+                        if dispute.status == "won" && !binding.delivered {
+                            let reinstated = self.provider.dispute_reinstatement_enabled
+                                && self
+                                    .reinstate_precredit_dispute(
+                                        tx, merchant, event, effect, &binding, dispute,
+                                    )
+                                    .await?;
+                            return Ok((
+                                Some(if reinstated {
+                                    Outcome::Applied
+                                } else {
+                                    Outcome::Ignored
+                                }),
+                                false,
+                            ));
+                        }
+                        if !apply {
+                            return Ok((Some(Outcome::Ignored), false));
+                        }
+                    }
                     None => return Ok((None, false)),
                 }
                 EventState::Chargeback
@@ -840,8 +909,12 @@ impl Service {
                 Action::Dispute(dispute) => CapturePhase::Lost(&dispute.id, dispute.debit_proven),
                 _ => return Err(Error::InvalidInput),
             };
+            let payout = match &effect.action {
+                Action::Refund { payout, .. } => payout.as_ref(),
+                _ => None,
+            };
             return self
-                .apply_capture_reversal(tx, merchant, event, &coin_event, phase, &effect.action)
+                .apply_capture_reversal(tx, merchant, event, &coin_event, phase, payout)
                 .await;
         }
         match self.coins.verified_webhook_in(tx, &coin_event).await {
@@ -867,6 +940,216 @@ impl Service {
         }
     }
 
+    async fn reinstate_precredit_dispute(
+        &self,
+        tx: &mut PgConnection,
+        merchant: &str,
+        event: &Journal,
+        effect: &Effect,
+        binding: &Binding,
+        dispute: &Dispute,
+    ) -> Result<bool, Error> {
+        let environment = &self.provider.environment;
+        let Some(payment_intent) = binding.payment_intent.as_deref() else {
+            return Ok(false);
+        };
+        let loss: Option<String> = sqlx::query_scalar(
+            "SELECT lost.event_id FROM stripe_dispute_revisions won
+             JOIN stripe_dispute_revisions lost ON lost.environment=won.environment
+                 AND lost.merchant=won.merchant AND lost.dispute_id=won.dispute_id
+                 AND lost.order_id=won.order_id AND lost.payer=won.payer
+                 AND lost.capture_id=won.capture_id AND lost.minor_units=won.minor_units
+                 AND lost.currency=won.currency AND lost.status='lost'
+             JOIN stripe_verified_events e ON e.environment=lost.environment AND e.merchant=lost.merchant
+                 AND e.event_id=lost.event_id AND e.outcome='applied'
+             JOIN stripe_capture_evidence c ON c.order_id=won.order_id AND c.environment=won.environment
+                 AND c.merchant=won.merchant AND c.capture_id=won.capture_id AND c.payment_intent=$4
+             WHERE won.environment=$1 AND won.merchant=$2 AND won.event_id=$3
+                 AND lost.provider_time < won.provider_time
+                 AND NOT EXISTS (
+                     SELECT FROM stripe_dispute_revisions newer
+                     WHERE newer.environment=won.environment AND newer.merchant=won.merchant
+                       AND newer.dispute_id=won.dispute_id AND newer.order_id=won.order_id
+                       AND newer.status='lost' AND newer.provider_time>=won.provider_time
+                 )
+             ORDER BY lost.provider_time DESC, lost.event_id LIMIT 1",
+        ).bind(environment).bind(merchant).bind(&event.event_id).bind(payment_intent)
+            .fetch_optional(&mut *tx).await?;
+        let Some(loss) = loss else {
+            return Ok(false);
+        };
+
+        lock_financial_evidence(tx, payment_intent).await?;
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT o.receipt_id IS NULL
+                 AND ((o.state='processing' AND o.review_required)
+                   OR (o.state='chargeback' AND o.code='COIN_ORDER_CHARGEBACK_BEFORE_CREDIT'))
+                 AND i.state IN ('succeeded','chargeback')
+                 AND EXISTS (SELECT FROM payment_events pe WHERE pe.intent_id=i.id
+                             AND pe.provider='stripe' AND pe.state='succeeded')
+                 AND NOT EXISTS (SELECT FROM stripe_verified_events e
+                    WHERE e.environment=$2 AND e.merchant=$3
+                      AND e.effect->>'payment_intent'=$4
+                      AND e.effect->'amount'->>'currency'=$5
+                      AND (e.effect->'amount'->>'minor_units')::bigint=$6
+                      AND e.effect->'action'->'Refund'->>'capture'=$7
+                      AND (e.effect->'action'->'Refund'->>'charge_amount')::bigint=$6)
+             FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
+             WHERE o.id=$1 FOR UPDATE OF i,o",
+        )
+        .bind(binding.order_id)
+        .bind(environment)
+        .bind(merchant)
+        .bind(payment_intent)
+        .bind(&binding.currency)
+        .bind(binding.minor_units)
+        .bind(&dispute.capture)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !eligible {
+            return Ok(false);
+        }
+
+        let loss = scoped_event_id(environment, merchant, &loss)?;
+        let retired = sqlx::query(
+            "INSERT INTO stripe_dispute_reinstatements(environment,merchant,event_id,order_id,reversal_id,loss_record)
+             SELECT $1,$2,$3,$4,r.id,to_jsonb(r) FROM coin_capture_reversals r
+             WHERE r.order_id=$4 AND r.event_id=$5 AND r.phase='lost' AND r.dispute_id=$6
+               AND r.minor_units=$7 AND r.coins=0 AND r.allocated=0 AND r.debited=0
+             ON CONFLICT (reversal_id) DO NOTHING",
+        ).bind(environment).bind(merchant).bind(&event.event_id).bind(binding.order_id)
+            .bind(&loss).bind(&dispute.id).bind(effect.amount.minor_units)
+            .execute(&mut *tx).await?.rows_affected();
+        let retired = if retired == 0 && effect.amount.minor_units == binding.minor_units {
+            sqlx::query(
+                "WITH retired AS (
+                     DELETE FROM coin_purchase_reversals r
+                     WHERE order_id=$4 AND provider='stripe' AND provider_event_id=$5
+                       AND kind='chargeback' AND outcome='fenced' AND debited=0
+                     RETURNING r.id,to_jsonb(r) AS record
+                 )
+                 INSERT INTO stripe_dispute_reinstatements(environment,merchant,event_id,order_id,reversal_id,loss_record)
+                 SELECT $1,$2,$3,$4,id,record FROM retired",
+            ).bind(environment).bind(merchant).bind(&event.event_id).bind(binding.order_id)
+                .bind(loss).execute(&mut *tx).await?.rows_affected()
+        } else {
+            retired
+        };
+        if retired == 0 {
+            return Ok(false);
+        }
+        let (_, _, covered) =
+            crate::coin_store::capture_principal_in(tx, binding.order_id, binding.minor_units)
+                .await?;
+        if covered < binding.minor_units {
+            sqlx::query(
+                "UPDATE payment_intents SET state='succeeded',updated_at=now()
+                 WHERE id=$1 AND state='chargeback'",
+            )
+            .bind(binding.intent)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE coin_purchase_orders SET state='processing',code=$2,review_required=true,
+                     revision=revision+1,updated_at=now()
+                 WHERE id=$1 AND state='chargeback' AND code='COIN_ORDER_CHARGEBACK_BEFORE_CREDIT'",
+            )
+            .bind(binding.order_id)
+            .bind(crate::coin::REVIEW_CODE)
+            .execute(&mut *tx)
+            .await?;
+        }
+        Ok(true)
+    }
+
+    async fn close_unbound_checkout(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        merchant: &str,
+        event: &Journal,
+        effect: &Effect,
+        order: Uuid,
+        session: &str,
+    ) -> Result<Option<Outcome>, Error> {
+        let environment = &self.provider.environment;
+        let request: Option<(Uuid, Uuid, i64, String)> = sqlx::query_as(
+            "SELECT r.request_key,o.payer_account_id,r.minor_units,r.currency
+             FROM stripe_checkout_requests r JOIN stripe_checkouts s USING(order_id)
+             JOIN coin_purchase_orders o ON o.id=r.order_id
+             WHERE r.order_id=$1 AND r.environment=$2 AND r.merchant=$3
+               AND s.session_id IS NULL AND s.captured_at IS NULL
+               AND o.environment=$2 AND o.payment_intent_id=r.request_key
+               AND o.minor_units=r.minor_units AND o.currency=r.currency
+               AND o.stripe_checkout_started_at IS NOT NULL
+               AND (r.status='pending' OR (r.status='review' AND EXISTS (
+                   SELECT FROM audit_log WHERE action='stripe.payment_review' AND target=$1::uuid::text
+                     AND after->>'reason'='provider_key_expiring'
+               )))
+             FOR UPDATE OF r",
+        )
+        .bind(order).bind(environment).bind(merchant)
+        .fetch_optional(&mut **tx).await?;
+        let Some((intent, payer, amount, currency)) = request else {
+            return Ok(None);
+        };
+        if effect.amount.minor_units != amount || effect.amount.currency != currency {
+            self.review_event(tx, merchant, event, "checkout_binding_mismatch")
+                .await?;
+            return Ok(Some(Outcome::Rejected));
+        }
+
+        // An authenticated unpaid expiry can close the original request. It
+        // never supplies a payable URL or permits a fresh creation POST.
+        let mut attempt = tx.begin().await?;
+        let bound = sqlx::query(
+            "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+             VALUES($1,$2,'stripe',$3,$4,$5,'pending') ON CONFLICT DO NOTHING",
+        )
+        .bind(intent).bind(payer).bind(session).bind(amount).bind(&currency)
+        .execute(&mut *attempt).await?.rows_affected();
+        if bound != 1 {
+            attempt.rollback().await?;
+            self.review_event(tx, merchant, event, "conflicting_reference")
+                .await?;
+            return Ok(Some(Outcome::Rejected));
+        }
+        let now = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *attempt)
+            .await?;
+        if !crate::order_expiry::cancel_reviewed_stripe_in(
+            &mut attempt,
+            order,
+            intent,
+            environment,
+            now,
+        )
+        .await?
+        {
+            attempt.rollback().await?;
+            return Ok(None);
+        }
+        let bound = sqlx::query(
+            "UPDATE stripe_checkouts SET session_id=$2, checkout_url=NULL WHERE order_id=$1",
+        )
+        .bind(order)
+        .bind(session)
+        .execute(&mut *attempt)
+        .await;
+        if matches!(&bound, Err(sqlx::Error::Database(error)) if error.is_unique_violation()) {
+            attempt.rollback().await?;
+            self.review_event(tx, merchant, event, "conflicting_reference")
+                .await?;
+            return Ok(Some(Outcome::Rejected));
+        }
+        bound?;
+        sqlx::query("UPDATE stripe_checkout_requests SET status='bound' WHERE order_id=$1")
+            .bind(order)
+            .execute(&mut *attempt)
+            .await?;
+        attempt.commit().await?;
+        Ok(Some(Outcome::Applied))
+    }
+
     async fn apply_capture_reversal(
         &self,
         tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
@@ -874,7 +1157,7 @@ impl Service {
         event: &Journal,
         coin_event: &CoinEvent,
         phase: CapturePhase<'_>,
-        action: &Action,
+        payout: Option<&(Uuid, RefundOutcome)>,
     ) -> Result<(Option<Outcome>, bool), Error> {
         let mut attempt = tx.begin().await?;
         // Link the shared reversal journal to the authenticated inbox digest
@@ -893,17 +1176,14 @@ impl Service {
         .await?;
         match self
             .coins
-            .capture_reversal_with_payout_in(
-                &mut attempt,
-                coin_event,
-                phase,
-                match action {
-                    Action::Refund { payout, .. } => payout.as_ref(),
-                    _ => None,
-                },
-            )
+            .capture_reversal_with_payout_in(&mut attempt, coin_event, phase, payout)
             .await
         {
+            Ok(None) if payout.is_some() => {
+                // Leave both records unresolved when the loss itself has to wait.
+                attempt.rollback().await?;
+                Ok((None, false))
+            }
             Ok(outcome) => {
                 attempt.commit().await?;
                 Ok((outcome, false))
@@ -1022,23 +1302,22 @@ impl Service {
             .bind(timestamp)
             .fetch_one(&mut *db)
             .await?;
-            return Ok(if eligible && !persisted {
-                None
-            } else {
-                Some(eligible)
-            });
+            if eligible && !persisted && (binding.delivered || binding.terminal_before_credit) {
+                return Ok(None);
+            }
+            return Ok(Some(eligible));
         }
         if dispute.status != "lost" {
             return Ok(Some(false));
         }
         let (capture, superseded): (Option<String>, bool) = sqlx::query_as(
             "SELECT (SELECT capture_id FROM stripe_capture_evidence
-                     WHERE order_id=$1 AND environment=$2 AND merchant=$3 AND payment_intent=$6
-                       AND currency=$7 AND minor_units=$8),
+                     WHERE order_id=$1 AND environment=$2 AND merchant=$3 AND payment_intent=$9
+                       AND currency=$8 AND minor_units=$10),
                     EXISTS (
                      SELECT FROM stripe_dispute_revisions WHERE environment=$2 AND merchant=$3
                        AND dispute_id=$4 AND order_id=$1 AND status IN ('won','withdrawn','prevented')
-                       AND provider_time >= $5
+                       AND provider_time >= $5 AND capture_id=$6 AND minor_units=$7 AND currency=$8
                     )",
         )
         .bind(binding.order_id)
@@ -1046,8 +1325,10 @@ impl Service {
         .bind(merchant)
         .bind(&dispute.id)
         .bind(timestamp)
+        .bind(&dispute.capture)
+        .bind(effect.amount.minor_units)
+        .bind(&effect.amount.currency)
         .bind(&effect.payment_intent)
-        .bind(&binding.currency)
         .bind(binding.minor_units)
         .fetch_one(&mut *db)
         .await?;
@@ -1129,7 +1410,8 @@ impl Service {
         let binding: Option<Binding> = sqlx::query_as(
             "SELECT r.order_id,o.payer_account_id AS payer,o.payment_intent_id AS intent,
                     s.session_id AS session,s.payment_intent,r.minor_units,r.currency,
-                    o.receipt_id IS NOT NULL AS delivered
+                    o.receipt_id IS NOT NULL AS delivered,
+                    o.code='COIN_ORDER_CHARGEBACK_BEFORE_CREDIT' AS terminal_before_credit
              FROM stripe_checkout_requests r JOIN stripe_checkouts s USING(order_id)
              JOIN coin_purchase_orders o ON o.id=r.order_id
              WHERE r.environment=$1 AND r.merchant=$2 AND r.order_id=$3
@@ -1184,18 +1466,78 @@ pub(crate) struct RefundReadback {
     pub principal: i64,
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct PendingDisputeLoss {
+    pub event_id: String,
+    pub full_debit: bool,
+}
+
 impl StripeProvider {
-    /// Send authoritative cumulative refund readback through the same journal and
-    /// transaction as signed refunds. This event namespace is local only.
-    pub(crate) async fn apply_refund_readback(
+    /// Find a signed loss for this exact merchant-bound capture that has not
+    /// yet been applied. A later successful dispute revision supersedes it.
+    pub(crate) async fn pending_dispute_loss(
         &self,
-        capture: RefundReadback,
-        refunded: i64,
+        order: Uuid,
+    ) -> Result<Option<PendingDisputeLoss>, Error> {
+        let mut connection = self.pool.acquire().await?;
+        self.pending_dispute_loss_in(&mut connection, order).await
+    }
+
+    pub(crate) async fn pending_dispute_loss_in(
+        &self,
+        connection: &mut PgConnection,
+        order: Uuid,
+    ) -> Result<Option<PendingDisputeLoss>, Error> {
+        let merchant = self.merchant().ok_or(Error::Disabled)?;
+        Ok(sqlx::query_as(
+            "SELECT d.event_id, (d.minor_units=c.minor_units AND
+                    COALESCE((e.effect->'action'->'Dispute'->>'debit_proven')::bool,false)) AS full_debit
+             FROM stripe_dispute_revisions d
+             JOIN stripe_verified_events e USING(environment,merchant,event_id)
+             JOIN stripe_capture_evidence c USING(order_id,environment,merchant,capture_id)
+             WHERE d.order_id=$1 AND d.environment=$2 AND d.merchant=$3 AND d.status='lost'
+               AND e.outcome IN ('pending','review')
+               AND NOT EXISTS (
+                   SELECT FROM stripe_dispute_revisions w
+                   WHERE w.environment=d.environment AND w.merchant=d.merchant
+                     AND w.dispute_id=d.dispute_id AND w.order_id=d.order_id
+                     AND w.provider_time>=d.provider_time AND w.status IN ('won','withdrawn','prevented')
+               )
+             ORDER BY d.minor_units DESC, d.provider_time DESC, d.event_id LIMIT 1",
+        ).bind(order).bind(&self.environment).bind(merchant).fetch_optional(connection).await?)
+    }
+
+    pub(crate) async fn apply_dispute_refund_readback(
+        &self,
+        event_id: &str,
         refund: &crate::refund_policy::Refund,
         outcome: RefundOutcome,
     ) -> Result<(), Error> {
         let merchant = self.merchant().ok_or(Error::Disabled)?;
-        let service = Service {
+        crate::refund_policy::record_dispute_refund_readback(
+            &self.pool,
+            &self.environment,
+            refund,
+            &scoped_event_id(&self.environment, merchant, event_id)?,
+            outcome,
+        )
+        .await?;
+        let service = self.refund_readback_service();
+        match service.process_event(merchant, event_id, true).await? {
+            Delivery::Accepted {
+                outcome: Outcome::Applied,
+                ..
+            }
+            | Delivery::Replay {
+                outcome: Outcome::Applied,
+                ..
+            } => Ok(()),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
+    fn refund_readback_service(&self) -> Service {
+        Service {
             provider: self.clone(),
             coins: std::sync::Arc::new(crate::coin_store::CoinPurchases::with_stripe(
                 self.pool.clone(),
@@ -1208,7 +1550,20 @@ impl StripeProvider {
                 self.clone(),
                 std::sync::Arc::new(super::settlement::Host(self.pool.clone())),
             )),
-        };
+        }
+    }
+
+    /// Send authoritative cumulative refund readback through the same journal and
+    /// transaction as signed refunds. This event namespace is local only.
+    pub(crate) async fn apply_refund_readback(
+        &self,
+        capture: RefundReadback,
+        refunded: i64,
+        refund: &crate::refund_policy::Refund,
+        outcome: RefundOutcome,
+    ) -> Result<(), Error> {
+        let merchant = self.merchant().ok_or(Error::Disabled)?;
+        let service = self.refund_readback_service();
         let effect = Effect {
             payment_intent: Some(capture.payment_intent),
             amount: Amount {

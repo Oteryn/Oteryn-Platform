@@ -590,12 +590,21 @@ async fn postgres_browser_recovery_success_bad_input_and_no_secret_echo() -> Res
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], "/en/login");
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
     let flash: String = sqlx::query_scalar(
-        "SELECT data->>'identity.recovery_key_flash' FROM web_sessions WHERE account_id IS NULL",
+        "SELECT data->>'identity.recovery_key_flash' FROM web_session_cookie_history WHERE data IS NOT NULL",
     )
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(flash, "recovered");
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM web_sessions WHERE account_id=$1)"
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+        .await?
+    );
     db.close().await
 }
 

@@ -5,6 +5,7 @@ use oteryn_admin::{
     web::PortalIdentity,
 };
 use oteryn_notify::Notifications;
+use oteryn_web::session::BrowserSession;
 use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -74,10 +75,10 @@ fn valid_text(value: &str, max: usize) -> bool {
 pub(super) fn active(status: &str) -> bool {
     matches!(status, "open" | "waiting_user" | "waiting_staff")
 }
-enum Acknowledge {
+enum Acknowledge<'a> {
     Never,
     DisplayedPage,
-    Reply(Uuid),
+    Reply(Uuid, &'a BrowserSession),
 }
 
 impl Tickets {
@@ -123,6 +124,19 @@ impl Tickets {
         subject: &str,
         body: &str,
     ) -> Result<Ticket> {
+        self.create_with_session(account, key, category, subject, body, None)
+            .await
+    }
+
+    async fn create_with_session(
+        &self,
+        account: Uuid,
+        key: Uuid,
+        category: &str,
+        subject: &str,
+        body: &str,
+        session: Option<&BrowserSession>,
+    ) -> Result<Ticket> {
         self.enabled()?;
         if key.is_nil()
             || !CATEGORIES.contains(&category)
@@ -133,6 +147,7 @@ impl Tickets {
         }
         let mut tx = self.pool.begin().await?;
         self.lock_account(&mut tx, account).await?;
+        require_live_owner(session, &mut tx).await?;
         if let Some(ticket) = sqlx::query_as::<_, Ticket>(
             "SELECT * FROM tickets WHERE account_id=$1 AND request_key=$2",
         )
@@ -216,10 +231,30 @@ impl Tickets {
         version: i64,
         change: Change<'_>,
     ) -> Result<Ticket> {
+        self.change_with_session(actor, staff, id, version, change, None)
+            .await
+    }
+
+    async fn change_with_session(
+        &self,
+        actor: Uuid,
+        staff: Option<CheckContext>,
+        id: Uuid,
+        version: i64,
+        change: Change<'_>,
+        session: Option<&BrowserSession>,
+    ) -> Result<Ticket> {
         self.validate_change(actor, staff, version, change)?;
         let mut tx = self.pool.begin().await?;
         let (ticket, _) = self
-            .change_in(&mut tx, actor, staff, (id, version), change, true)
+            .change_in(
+                &mut tx,
+                (actor, staff),
+                (id, version),
+                change,
+                true,
+                session,
+            )
             .await?;
         if let Some(context) = staff {
             self.check_staff_permissions(&mut tx, context).await?;
@@ -248,14 +283,14 @@ impl Tickets {
     }
     /// Caller retains the authorization/audit transaction. The queue adapter
     /// supplies its audit through the admin execute boundary.
-    pub(crate) async fn change_in(
+    async fn change_in(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        actor: Uuid,
-        staff: Option<CheckContext>,
+        (actor, staff): (Uuid, Option<CheckContext>),
         binding: (Uuid, i64),
         change: Change<'_>,
         audit_staff: bool,
+        session: Option<&BrowserSession>,
     ) -> Result<(Ticket, String)> {
         let (id, version) = binding;
         let is_staff = self.validate_change(actor, staff, version, change)?;
@@ -323,6 +358,8 @@ impl Tickets {
         .ok_or(Error::NotFound)?;
         if let Some(context) = staff {
             self.check_staff_permissions(tx, context).await?;
+        } else {
+            require_live_owner(session, tx).await?;
         }
         if !STATUSES.contains(&ticket.status.as_str()) {
             return Err(Error::Denied);
@@ -367,21 +404,20 @@ impl Tickets {
             audit::append(tx,audit::Entry {context:audit::AuditContext {actor:Some(actor),request_id:Uuid::now_v7()},action:match change { Change::Reply {internal:true,..}=>"support.ticket_internal_note_added",Change::Reply {..}=>"support.ticket_replied",Change::Status(_)=>"support.ticket_status_changed"},target:&id.to_string(),before:serde_json::json!({"status":before,"lock_version":version}),after:serde_json::json!({"status":ticket.status,"lock_version":ticket.lock_version})}).await.map_err(|_|Error::Denied)?;
         }
         if notify {
-            // Both staff routes use the recipient snapshot in this transaction.
-            staff::notify(tx, &self.notifications, ticket.account_id, |locale| {
+            staff::notify(tx, Some(&self.notifications), ticket.account_id, |locale| {
                 let locale = match locale {
-                    oteryn_notify::Locale::En => "en",
                     oteryn_notify::Locale::Pl => "pl",
+                    oteryn_notify::Locale::En => "en",
                 };
-                let notice = if reply {
-                    "notification-reply"
-                } else {
-                    "notification-status"
-                };
-                format!(
-                    "{} /{locale}/support/tickets/{id}",
-                    text::text(locale, notice)
-                )
+                let message = text::text(
+                    locale,
+                    if reply {
+                        "notification-reply"
+                    } else {
+                        "notification-status"
+                    },
+                );
+                format!("{message} /{locale}/support/tickets/{id}")
             })
             .await
             .map_err(|_| Error::Notification)?;
@@ -419,10 +455,17 @@ impl Tickets {
         staff: bool,
         id: Uuid,
         after: Option<Uuid>,
-        acknowledge: Acknowledge,
+        acknowledge: Acknowledge<'_>,
     ) -> Result<(Ticket, Vec<Message>, Option<Uuid>)> {
         self.enabled()?;
         let mut tx = self.pool.begin().await?;
+        let session = if let Acknowledge::Reply(_, session) = acknowledge {
+            // Acquire the account before the ticket, as on the other owner writes.
+            self.lock_account(&mut tx, account).await?;
+            Some(session)
+        } else {
+            None
+        };
         let ticket: Ticket = sqlx::query_as(
             "SELECT * FROM tickets WHERE id=$1 AND ($2 OR account_id=$3) FOR UPDATE",
         )
@@ -432,6 +475,7 @@ impl Tickets {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::NotFound)?;
+        require_live_owner(session, &mut tx).await?;
         let messages: Vec<Message> = sqlx::query_as(
             "SELECT * FROM ticket_messages WHERE ticket_id=$1 AND ($2 OR NOT internal) AND ($3::uuid IS NULL OR id>$3) ORDER BY id LIMIT 50",
         )
@@ -452,7 +496,7 @@ impl Tickets {
                 && match acknowledge {
                     Acknowledge::Never => false,
                     Acknowledge::DisplayedPage => true,
-                    Acknowledge::Reply(reply) => reply == boundary,
+                    Acknowledge::Reply(reply, _) => reply == boundary,
                 }
             {
                 sqlx::query("UPDATE tickets SET unread_reply=false WHERE id=$1 AND account_id=$2 AND NOT EXISTS (SELECT 1 FROM ticket_messages WHERE ticket_id=$1 AND author_kind='staff' AND NOT internal AND id>$3)")
@@ -463,6 +507,18 @@ impl Tickets {
         Ok((ticket, messages, read_reply))
     }
 }
+pub(super) async fn require_live_owner(
+    session: Option<&BrowserSession>,
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<()> {
+    if let Some(session) = session
+        && !session.live_in(tx).await?
+    {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Change<'a> {
     Reply { body: &'a str, internal: bool },

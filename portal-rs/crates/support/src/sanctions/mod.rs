@@ -105,6 +105,19 @@ pub enum Error {
     #[error("sanctions authorization unavailable")]
     Authorization(#[from] oteryn_admin::rbac::Error),
 }
+pub(crate) fn staff_error(error: Error) -> oteryn_admin::support::Error {
+    use oteryn_admin::support::Error as StaffError;
+    match error {
+        Error::Disabled | Error::NotFound => StaffError::NotFound,
+        Error::Denied | Error::Authorization(oteryn_admin::rbac::Error::Denied) => {
+            StaffError::Denied
+        }
+        Error::Conflict | Error::RevisionExhausted => StaffError::Conflict,
+        Error::InvalidInput => StaffError::Invalid,
+        _ => StaffError::Unavailable,
+    }
+}
+
 pub(super) fn valid_id(id: Uuid) -> Result<(), Error> {
     if id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122 {
         Ok(())

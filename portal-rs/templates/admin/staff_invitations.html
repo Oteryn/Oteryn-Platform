@@ -20,7 +20,7 @@
       {% if roles.is_empty() %}
       <p>{{ self.label("invite-no-roles") }}</p>
       {% else %}
-      <form method="post" action="/admin/roles/invitations" class="op-stack">
+      <form method="post" action="/admin/roles/invitations" class="op-stack"><input type="hidden" name="request_key" value="{{ request_key }}">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <div class="op-field">
           <label for="email">{{ self.label("invite-email") }}</label>

@@ -331,9 +331,10 @@ async fn mutate(
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
     if outcome == Outcome::SignedOut {
-        session::rotate(&session, session::PrivilegeChange::Logout)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        match session::rotate(&session, session::PrivilegeChange::LogoutUnlessRotated).await {
+            Ok(()) | Err(sqlx::Error::RowNotFound) => {}
+            Err(_) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
         return Ok(login.signed_out(language, parts.method));
     }
     session
@@ -481,7 +482,8 @@ pub(crate) async fn complete_login(
         .await
         .is_err()
     {
-        session::rotate(session, session::PrivilegeChange::Logout)
+        session
+            .retire(None)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         return Err(StatusCode::SERVICE_UNAVAILABLE);

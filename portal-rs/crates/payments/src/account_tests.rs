@@ -114,29 +114,7 @@ async fn database() -> Result<Option<Database>, Box<dyn std::error::Error>> {
         })
         .connect(&url)
         .await?;
-    // Exercise the storage contracts without the unrelated duplicate migration versions.
-    for migration in [
-        // Browser rotation retains the real identity resource before sessions.
-        include_str!("../../../migrations/20261105155256_t03_accounts.sql"),
-        include_str!("../../../migrations/20261105144852_t02_web_sessions.sql"),
-        include_str!("../../../migrations/20261105220221_t08_sessions.sql"),
-        include_str!("../../../migrations/20261105153000_t31_payments.sql"),
-        include_str!("../../../migrations/20261105220215_t16_oauth.sql"),
-        include_str!("../../../migrations/20261112100005_coin_native_orders.sql"),
-        include_str!("../../../migrations/20261112100010_coin_native_reversals.sql"),
-        include_str!("../../../migrations/20261130160000_order_expiry.sql"),
-        include_str!("../../../migrations/20261105160000_t27_premium_ledger.sql"),
-        include_str!("../../../migrations/20261105151420_t26_wallet.sql"),
-        include_str!("../../../migrations/20261105220208_t29_wallet_wire.sql"),
-        include_str!("../../../migrations/20261105160200_t28_catalog.sql"),
-        include_str!("../../../migrations/20261105220104_t29_purchase.sql"),
-        include_str!("../../../migrations/20261129140000_integration_coin_maturity_lots.sql"),
-        include_str!("../../../migrations/20261130080000_stripe_events.sql"),
-        include_str!("../../../migrations/20261130170000_money_stripe_recovery.sql"),
-        include_str!("../../../migrations/20261205043001_payments_refund_surface.sql"),
-    ] {
-        sqlx::raw_sql(migration).execute(&pool).await?;
-    }
+    oteryn_db::migrate(&pool).await?;
     Ok(Some(Database {
         pool,
         admin,
@@ -684,8 +662,23 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
          SELECT uuidv7(),$1,uuidv7(),q.id,q.package_id,q.coins,q.minor_units,q.currency,q.exponent,
                 q.environment,i.intent_id,'paid','COIN_ORDER_PAID',i.id FROM q,i RETURNING id",
     ).bind(account).fetch_one(&*pool).await?;
-    // The paid order remains visible before its exact-lot inventory is available.
-    let surface = Some(("stripe:testing".into(), "stripe"));
+    sqlx::query(
+        "WITH checkout AS (
+            INSERT INTO stripe_checkouts(order_id,session_id,payment_intent,captured_at)
+            VALUES($1,'cs_history_fixture','pi_history_fixture',now()) RETURNING order_id
+         ), binding AS (
+            INSERT INTO stripe_checkout_requests(order_id,environment,merchant,request_key,minor_units,currency,request_body,status)
+            SELECT o.id,o.environment,'acct_qualification',o.payment_intent_id,o.minor_units,o.currency,'{}','bound'
+            FROM coin_purchase_orders o JOIN checkout s ON s.order_id=o.id RETURNING *
+         )
+         INSERT INTO stripe_capture_evidence(order_id,environment,merchant,capture_id,payment_intent,captured_at,method,market,authentication,minor_units,currency)
+         SELECT order_id,environment,merchant,'ch_fixture','pi_history_fixture',now(),'card','PL','authenticated',minor_units,currency FROM binding",
+    ).bind(order).execute(&*pool).await?;
+    let stripe = crate::stripe::tests::provider_for_offer_fixture(pool.pool.clone());
+    let dispatch = |environment: &str, stripe| {
+        crate::refund_policy::Dispatch::for_checkout(pool.pool.clone(), environment.into(), stripe)
+    };
+    let surface = Some(dispatch("stripe:testing", Some(stripe.clone())));
     let request = || {
         Request::get("/pl/panel/payments")
             .header(header::COOKIE, &own_cookie)
@@ -724,19 +717,15 @@ async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult
          FROM credit",
     ).bind(order).execute(&*pool).await?;
     for (surface, cookie, visible) in [
-        (Some(("stripe:testing".into(), "stripe")), &own_cookie, true),
+        (surface.clone(), &own_cookie, true),
         (None, &own_cookie, false),
-        (Some(("testing".into(), "test")), &own_cookie, false),
+        (Some(dispatch("testing", None)), &own_cookie, false),
         (
-            Some(("stripe:preprod".into(), "stripe")),
+            Some(dispatch("stripe:preprod", Some(stripe))),
             &own_cookie,
             false,
         ),
-        (
-            Some(("stripe:testing".into(), "stripe")),
-            &foreign_cookie,
-            false,
-        ),
+        (surface.clone(), &foreign_cookie, false),
     ] {
         let response = router_with_refunds(pool.pool.clone(), flags, surface)
             .oneshot(

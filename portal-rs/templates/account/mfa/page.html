@@ -11,7 +11,8 @@
 <div class="op-field"><label for="password">{{ self.text("mfa-password") }}</label><input class="op-input" id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
 {% include "account/turnstile.html" %}<button class="op-button op-button--primary">{{ self.text("shell-login") }}</button></form>
 {% if passkeys_enabled %}<p><a class="op-button" href="/{{ lang }}/account/passkeys{{ native_query }}">{{ self.text("mfa-passkey") }}</a></p>{% endif %}
-{% if recovery_enabled %}<p><a href="/{{ lang }}/mfa/disable">{{ self.text("mfa-disable-title") }}</a></p>{% endif %}
+{% if !step_up %}{% include "account/login/recovery_links.html" %}{% endif %}
+{% if recovery_links.key && !step_up %}<p><a href="/{{ lang }}/mfa/disable">{{ self.text("mfa-disable-title") }}</a></p>{% endif %}
 {% if !staff && !step_up && registration_available %}<p>{{ self.text("mfa-no-account") }} <a class="op-button" href="/{{ lang }}/register{{ native_query }}">{{ self.text("register-title") }}</a></p>{% endif %}
 {% else if mode == "disable" %}
 <p>{{ self.text("mfa-disable-help") }}</p>
@@ -24,10 +25,10 @@
 {% else if mode == "challenge" %}
 <form class="op-stack" method="post" action="/{{ lang }}/mfa/challenge">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
-<div class="op-field"><label for="code">{{ self.text("mfa-code") }}</label><input class="op-input" id="code" name="code" autocomplete="one-time-code" maxlength="64" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
-<label><input type="checkbox" name="remember" value="yes"> {{ self.text("mfa-remember") }}</label>
+<div class="op-field"><label for="code">{{ self.text("mfa-code") }}</label><input class="op-input" id="code" name="code" autocomplete="one-time-code" {% if step_up %}inputmode="numeric" pattern="[0-9]{6}" maxlength="6"{% else %}maxlength="64"{% endif %} required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
+{% if !step_up %}<label><input type="checkbox" name="remember" value="yes"> {{ self.text("mfa-remember") }}</label>{% endif %}
 <button class="op-button op-button--primary">{{ self.text("mfa-verify") }}</button></form>
-<form method="post" action="/{{ lang }}/mfa/email"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button">{{ self.text("mfa-send-email") }}</button></form>
+{% if !step_up %}<form method="post" action="/{{ lang }}/mfa/email"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button">{{ self.text("mfa-send-email") }}</button></form>{% endif %}
 {% else if mode == "enrollment" %}
 <p>{{ self.text("mfa-provision") }}</p><p class="op-prose">{{ secret }}</p>
 <form class="op-stack" method="post" action="/{{ lang }}/mfa/confirm">

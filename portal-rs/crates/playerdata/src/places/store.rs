@@ -196,26 +196,46 @@ impl PlacesStore {
     }
     /// Actor comes from the server-side authenticated session, never a form field.
     pub async fn preference(&self, actor: Uuid, owner: Uuid) -> Result<bool, Error> {
+        Ok(self.preference_editor(actor, owner).await?.0)
+    }
+
+    pub(super) async fn preference_editor(
+        &self,
+        actor: Uuid,
+        owner: Uuid,
+    ) -> Result<(bool, i64), Error> {
         self.enabled()?;
         let mut tx = self.pool.begin().await?;
         Self::active(&mut tx, actor, owner).await?;
-        let value = sqlx::query_scalar(
-            "SELECT participating FROM pd_places_preferences WHERE account_id=$1",
-        )
-        .bind(owner)
-        .fetch_optional(&mut *tx)
-        .await?
-        .unwrap_or(false);
+        let value = Self::read_preference(&mut tx, owner).await?;
         tx.commit().await?;
         Ok(value)
     }
+
+    async fn read_preference(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        owner: Uuid,
+    ) -> Result<(bool, i64), Error> {
+        Ok(sqlx::query_as(
+            "SELECT participating,edit_revision FROM pd_places_preferences WHERE account_id=$1",
+        )
+        .bind(owner)
+        .fetch_optional(&mut **tx)
+        .await?
+        .unwrap_or((false, 0)))
+    }
+
     pub async fn set_preference(
         &self,
         actor: Uuid,
         owner: Uuid,
+        revision: i64,
         participating: bool,
     ) -> Result<(), Error> {
         self.enabled()?;
+        if revision < 0 {
+            return Err(Error::Invalid);
+        }
         let mut tx = self.pool.begin().await?;
         // Serialize publication, contribution and privacy changes. Publication never
         // caches outputs: after this commit the next read recomputes its thresholds.
@@ -223,9 +243,20 @@ impl PlacesStore {
             .execute(&mut *tx)
             .await?;
         Self::active(&mut tx, actor, owner).await?;
-        let changed = sqlx::query("INSERT INTO pd_places_preferences(account_id,participating) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET participating=$2, privacy_revision=pd_places_preferences.privacy_revision+1,updated_at=now() WHERE pd_places_preferences.participating IS DISTINCT FROM excluded.participating")
-            .bind(owner).bind(participating).execute(&mut *tx).await?;
-        if changed.rows_affected() == 0 {
+        let (previous, current_revision) = Self::read_preference(&mut tx, owner).await?;
+        if revision != current_revision {
+            return Err(Error::Conflict);
+        }
+        let changed = previous != participating;
+        sqlx::query(
+            "INSERT INTO pd_places_preferences(account_id,participating) VALUES($1,$2)
+             ON CONFLICT(account_id) DO UPDATE SET participating=$2,
+                 edit_revision=pd_places_preferences.edit_revision+1,
+                 privacy_revision=pd_places_preferences.privacy_revision+CASE WHEN $3 THEN 1 ELSE 0 END,
+                 updated_at=CASE WHEN $3 THEN now() ELSE pd_places_preferences.updated_at END",
+        )
+        .bind(owner).bind(participating).bind(changed).execute(&mut *tx).await?;
+        if !changed {
             tx.commit().await?;
             return Ok(());
         }

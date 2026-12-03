@@ -424,6 +424,64 @@ async fn flag_off_challenge_page_is_not_routed_and_touches_no_database() -> Test
 // ---------- PostgreSQL ----------
 
 #[tokio::test]
+async fn token_only_binds_a_challenge_for_a_usable_callback() -> TestResult {
+    let db = Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let (account, _) = db.account().await?;
+    let mut policy = policy();
+    policy.source_attempts = 2;
+    for (redirect, callback, status) in [
+        ("https://example.test/callback", None, StatusCode::OK),
+        (
+            "https://example.test/callback",
+            None,
+            StatusCode::BAD_REQUEST,
+        ),
+        ("http://[::1]:41000/callback", None, StatusCode::BAD_REQUEST),
+        (REDIRECT, None, StatusCode::FORBIDDEN),
+        ("http://127.0.0.1/callback", None, StatusCode::FORBIDDEN),
+        (
+            "https://example.test/callback",
+            Some(REDIRECT),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let mut oauth = oauth();
+        oauth.clients[0].redirect_uris = [Some(redirect), callback]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect();
+        let mut authorization = authorization();
+        authorization.redirect_uri = redirect.to_owned();
+        let input = TokenRequest {
+            grant_type: "authorization_code".into(),
+            client_id: "native-test".into(),
+            redirect_uri: redirect.into(),
+            code_verifier: VERIFIER.into(),
+            code: authorize(&db.pool, &oauth, account, &authorization).await?,
+            ..Default::default()
+        };
+        let app = token_routes_with(db.pool.clone(), oauth, policy.clone())
+            .layer(Extension(ConnectInfo(SocketAddr::new(source(4), 40000))));
+        let response = post_token(&app, form(&input)).await?;
+        assert_eq!(response.0, status, "{redirect}, {callback:?}");
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(response.1, include_bytes!("../../../../../docs/contracts/fixtures/native-oauth-ticket-v1/token-invalid-grant.json").trim_ascii_end());
+        }
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM native_login_challenges WHERE code_hash=$1)",
+        )
+        .bind(hash(&input.code))
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(exists, status == StatusCode::FORBIDDEN);
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_identity_threshold_n_minus_one_and_n() -> TestResult {
     let Some(db) = Database::open().await? else {
         return Ok(());
@@ -1102,6 +1160,10 @@ async fn postgres_challenge_page_validates_binding_identity_and_csrf() -> TestRe
         r.headers()["location"],
         format!("/en/login?native_login={}", pending.id)
     );
+    assert_eq!(
+        pending.target,
+        format!("/oauth/challenge?{}", attempt_query(&id, RETURN, STATE))
+    );
     let without_login =
         browser_routes_with(db.pool.clone(), oauth(), config.clone()).layer(Extension(Browser {
             account: None,
@@ -1204,6 +1266,17 @@ async fn postgres_challenge_page_validates_binding_identity_and_csrf() -> TestRe
     }
     let (status, _) = get_page(&mine, &query).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, pending) = challenged(&db, &config, account, &email).await?;
+    let query = attempt_query(&pending.to_string(), RETURN, STATE);
+    assert_eq!(get_page(&mine, &query).await?.0, StatusCode::OK);
+    sqlx::query(
+        "UPDATE accounts SET native_security_generation=native_security_generation+1 WHERE id=$1",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    let renewed = browser_app(&db, Some(account), config).await?;
+    assert_eq!(get_page(&renewed, &query).await?.0, StatusCode::BAD_REQUEST);
     db.close().await
 }
 

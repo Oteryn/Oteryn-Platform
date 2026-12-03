@@ -2,6 +2,7 @@
 
 pub mod audit;
 mod audit_evidence;
+pub mod create_receipt;
 pub mod downloads;
 mod errors;
 pub mod rbac;

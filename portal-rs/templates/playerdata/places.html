@@ -9,7 +9,7 @@
 </head>
 <body>
 <main class="op-stack journal-places">
-  <a href="/{{ lang }}/atlas">{{ back }}</a>
+  {% if atlas_viewer_mounted %}<a href="/{{ lang }}/atlas">{{ back }}</a>{% endif %}
   <h1>{{ title }}</h1>
   <p>{{ help }}</p>
   <p>{{ privacy }}</p>
@@ -17,6 +17,7 @@
     <fieldset>
       <legend>{{ participation }}</legend>
       <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="revision" value="{{ revision }}">
       <label><input type="radio" name="participating" value="true" {% if participating %}checked{% endif %}>{{ enabled }}</label>
       <label><input type="radio" name="participating" value="false" {% if !participating %}checked{% endif %}>{{ excluded }}</label>
       <button type="submit">{{ save }}</button>
