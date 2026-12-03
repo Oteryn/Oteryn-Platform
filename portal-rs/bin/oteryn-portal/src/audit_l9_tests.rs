@@ -160,6 +160,12 @@ async fn fixture(name: &str, mode: &str) -> Result {
     if name == "missing_mail_refuses_admission" {
         command.env_remove("OTERYN_SMTP_HOST");
     }
+    if name == "recovery_mail_admission_matches_consumers" {
+        command
+            .env("OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED", "true")
+            .env("OTERYN_ACCOUNT_PASSWORD_RESET", "true")
+            .env("OTERYN_RESET_DELIVERY_KEY", "11".repeat(32));
+    }
     if name == "production_smtp_senders_both_tls_modes" {
         command
             .env("OTERYN_ACCOUNT_SESSIONS", "true")
@@ -228,6 +234,21 @@ async fn fixture(name: &str, mode: &str) -> Result {
         }
     }
 
+    if name == "recovery_mail_admission_matches_consumers" {
+        if mode == "starttls" {
+            assert_eq!(count, 2);
+            for (recipient, route) in [
+                ("corrected@example.test", "/verify-email?token="),
+                ("reset@example.test", "/reset-password/"),
+            ] {
+                assert!(emails.iter().any(|email| {
+                    email.contains(recipient) && email.replace("=\r\n", "").contains(route)
+                }));
+            }
+        } else {
+            assert_eq!(count, 0);
+        }
+    }
     if name.contains("registration") || name.contains("credentials") || name.contains("suspended") {
         assert_eq!(count, 1);
     }
@@ -1155,4 +1176,87 @@ async fn browser_account_source_budgets_separate_proxy_clients() -> Result {
         start.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn recovery_mail_admission_matches_consumers() -> Result {
+    if std::env::var("L9_CHILD").is_err() {
+        fixture("recovery_mail_admission_matches_consumers", "invalid").await?;
+        return fixture("recovery_mail_admission_matches_consumers", "starttls").await;
+    }
+    let ready = std::env::var("OTERYN_SMTP_TLS_MODE")? == "starttls";
+    let db = database().await?;
+    account(&db.pool, "reset@example.test").await?;
+
+    let mut tx = db.pool.begin().await?;
+    let pw = oteryn_identity::password::hash("test password")?;
+    let pending =
+        oteryn_identity::accounts::Accounts::create(&mut tx, "pending@example.test", &pw, "en")
+            .await?
+            .ok_or("pending signup")?;
+    oteryn_identity::verify::issue(&mut tx, pending.id, "en").await?;
+    tx.commit().await?;
+    let original: String =
+        sqlx::query_scalar("SELECT payload->>'token' FROM outbox WHERE kind='email.verify'")
+            .fetch_one(&db.pool)
+            .await?;
+    let browser = browser(&db.pool, None).await?;
+    let app = crate::registration_delivery::admission(
+        app(db.pool.clone()).merge(crate::reset_http::configured_router(db.pool.clone())),
+    );
+    let mut outcomes = Vec::new();
+    for (path, body) in [
+        (
+            "/en/verify-email/correct",
+            "email=pending%40example.test&new_email=corrected%40example.test&password=test+password",
+        ),
+        ("/pl/forgot-password", "email=reset%40example.test"),
+    ] {
+        let submit = || request("POST", path, &browser, "10.0.0.1:1234", "192.0.2.91", body);
+        if ready {
+            let mut without_csrf = submit()?;
+            without_csrf.headers_mut().remove("x-csrf-token");
+            assert_eq!(
+                app.clone().oneshot(without_csrf).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        outcomes.push(app.clone().oneshot(submit()?).await?.status());
+    }
+    let expected = if ready {
+        [StatusCode::SEE_OTHER, StatusCode::FOUND]
+    } else {
+        [StatusCode::SERVICE_UNAVAILABLE; 2]
+    };
+    assert_eq!(outcomes, expected, "correction and reset admission");
+    let (address, verification_jobs, reset_jobs): (String, i64, i64) = sqlx::query_as(
+        "SELECT email, (SELECT count(*) FROM outbox WHERE kind='email.verify'),
+                       (SELECT count(*) FROM outbox WHERE kind='email.password-reset')
+         FROM accounts WHERE id=$1",
+    )
+    .bind(pending.id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        address,
+        if ready {
+            "corrected@example.test"
+        } else {
+            "pending@example.test"
+        }
+    );
+    assert_eq!(
+        (verification_jobs, reset_jobs),
+        if ready { (2, 1) } else { (1, 0) }
+    );
+    assert_eq!(
+        oteryn_identity::verify::available(&db.pool, &original).await?,
+        !ready
+    );
+    if ready {
+        drain(&db.pool).await?;
+    } else {
+        assert!(crate::worker::configured(db.pool.clone()).await.is_err());
+    }
+    db.close().await
 }

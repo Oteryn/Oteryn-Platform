@@ -22,7 +22,7 @@ const PAGE_SIZE: i64 = 200;
 pub(super) async fn stylesheet() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("../../../../../templates/events/calendar.css"),
+        include_str!("../../../../../static/css/events-calendar.css"),
     )
 }
 

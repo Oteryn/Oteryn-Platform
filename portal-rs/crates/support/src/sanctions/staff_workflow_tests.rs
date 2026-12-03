@@ -117,8 +117,160 @@ async fn appeal_revocation(pool: PgPool) -> TestResult {
             .fetch_one(pool)
             .await?;
     assert_eq!(approved, ("active".into(), 2, reviewer.account));
-    typed_appeals(pool, &auth, context, owner).await?;
-    gm_appeal(pool, &auth, context, owner).await
+    postgres_staff_withdraw_pending_sanction(pool, &auth, context, reviewer, owner, &create)
+        .await?;
+    typed_appeals(pool, &auth, context, owner)
+        .await
+        .map_err(|error| format!("typed appeal: {error}"))?;
+    gm_appeal(pool, &auth, context, owner)
+        .await
+        .map_err(|error| format!("GM appeal: {error}").into())
+}
+
+async fn postgres_staff_withdraw_pending_sanction(
+    pool: &PgPool,
+    auth: &Authorizer<PortalIdentity>,
+    proposer: CheckContext,
+    reviewer: CheckContext,
+    owner: Uuid,
+    create: &Command,
+) -> TestResult {
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    let sanction = Uuid::now_v7();
+    let backend = backend(pool, false)?;
+    execute(pool, auth, &backend, proposer, sanction, 1, create).await?;
+    let app = crate::tickets::configured_staff_router_from(pool.clone(), &|key| match key {
+        "OTERYN_ADMIN_PANEL" | "OTERYN_ACCOUNT_MFA" => Some("true".into()),
+        "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+        "OTERYN_MFA_KEY" | "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("07".repeat(32)),
+        "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.example.test/unsubscribe".into()),
+        _ => None,
+    })?;
+    let path = format!("/admin/moderation/enforcement/{sanction}");
+    let session = |actor| async move {
+        let proof = crate::test_staff::proof(pool, actor).await?;
+        let token = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
+        let csrf: String = sqlx::query_scalar(
+            "UPDATE web_sessions SET id_hash=$1 WHERE id_hash=$2 RETURNING csrf_token",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(pool)
+        .await?;
+        Ok::<_, sqlx::Error>((format!("__Host-oteryn_session={token}"), csrf))
+    };
+    let (review_cookie, csrf) = session(reviewer.account).await?;
+    let (owner_cookie, owner_csrf) = session(owner).await?;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(&path)
+                .header("host", "staff.test")
+                .header("cookie", &review_cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    assert!(html.contains("name=\"action\" value=\"withdraw_sanction\""));
+
+    let post = |app: Router, cookie: &str, csrf: &str, action: &str, revision| {
+        let request = Request::post(&path)
+            .header("host", "staff.test")
+            .header("cookie", cookie)
+            .header("origin", "https://staff.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&action={action}&lock_version={revision}"
+            )));
+        async move { Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request?).await?.status()) }
+    };
+    assert_eq!(
+        post(
+            app.clone(),
+            &owner_cookie,
+            &owner_csrf,
+            "withdraw_sanction",
+            1
+        )
+        .await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(app.clone(), &review_cookie, &csrf, "withdraw_sanction", 2).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post(app.clone(), &review_cookie, &csrf, "withdraw_sanction", 1).await?,
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post(app.clone(), &review_cookie, &csrf, "approve_sanction", 2).await?,
+        StatusCode::CONFLICT
+    );
+    for route in ["/admin/moderation/enforcement", &path] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(route)
+                    .header("host", "staff.test")
+                    .header("cookie", &review_cookie)
+                    .header("accept-language", "en")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains("Withdrawn"));
+        assert!(!html.contains("name=\"action\" value=\"approve_sanction\""));
+        assert!(!html.contains("name=\"action\" value=\"withdraw_sanction\""));
+    }
+    let appeal = crate::appeals::router(pool.clone(), "https://staff.test")
+        .oneshot(
+            Request::post(format!("/en/account/sanctions/{sanction}/appeal"))
+                .header("host", "staff.test")
+                .header("cookie", owner_cookie)
+                .header("origin", "https://staff.test")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    1234,
+                ))))
+                .body(Body::from(format!(
+                    "_csrf={owner_csrf}&version=2&message=Appeal"
+                )))?,
+        )
+        .await?;
+    assert_eq!(appeal.status(), StatusCode::NOT_FOUND);
+    let state: (String, i64, Option<Uuid>, bool, bool) = sqlx::query_as(
+        "SELECT status,lock_version,approved_by,
+                EXISTS(SELECT FROM support_sanction_export_revisions WHERE sanction_stream_id=$1),
+                EXISTS(SELECT FROM support_appeal_workflows WHERE sanction_id=$1)
+         FROM sanctions WHERE id=$1",
+    )
+    .bind(sanction)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(state, ("revoked".into(), 2, None, false, false));
+    let audit: (Option<Uuid>, String, String) = sqlx::query_as(
+        "SELECT actor,before->>'status',after->>'status' FROM audit_log
+         WHERE target=$1 AND action='support.enforcement_withdrawn'",
+    )
+    .bind(sanction.to_string())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        audit,
+        (Some(reviewer.account), "pending".into(), "revoked".into())
+    );
+    Ok(())
 }
 
 fn backend(pool: &PgPool, enabled: bool) -> Result<StaffSupport, String> {
@@ -309,8 +461,8 @@ async fn typed_appeals(
         (false, true, false),
         (true, true, true),
     ] {
-        let should_revoke = issue && enabled;
-        let backend = backend(pool, enabled)?;
+        let should_revoke = issue;
+        let configured = backend(pool, enabled)?;
         let stream = Uuid::now_v7();
         let character = Uuid::now_v7();
         let (kind, profile) = if direct {
@@ -379,10 +531,10 @@ async fn typed_appeals(
             .bind(stream).bind(owner).execute(&mut *tx).await?;
         tx.commit().await?;
 
-        let rows = backend.list(Area::Enforcement, 1).await?;
+        let rows = configured.list(Area::Enforcement, 1).await?;
         assert_eq!(rows.first().map(|row| row.id), Some(stream));
         assert_eq!(rows[0].appeal_status.as_deref(), Some("requested"));
-        let detail = backend.load(Area::Enforcement, stream, None).await?;
+        let detail = configured.load(Area::Enforcement, stream, None).await?;
         assert_eq!(detail.version, rows[0].version);
         let character_summary = format!("{} · {character}", profile.as_str());
         assert!(
@@ -402,6 +554,26 @@ async fn typed_appeals(
             expires_at: Some(ends / 1000),
         };
         let command = if direct { &revoke } else { &accept };
+        if issue && !enabled {
+            assert_eq!(
+                execute(
+                    pool,
+                    auth,
+                    &configured,
+                    context,
+                    stream,
+                    detail.version,
+                    command
+                )
+                .await,
+                Err(Error::Unavailable)
+            );
+            let unchanged = configured.load(Area::Enforcement, stream, None).await?;
+            assert_eq!(unchanged.version, detail.version);
+            assert_eq!(unchanged.status, "active");
+            assert_eq!(unchanged.appeal_status.as_deref(), Some("requested"));
+        }
+        let backend = backend(pool, issue || enabled)?;
         let (version, display_revision) = if should_revoke && !direct {
             let review = Command::Appeal {
                 appeal_status: "reviewing".into(),
@@ -425,8 +597,12 @@ async fn typed_appeals(
         };
         if should_revoke && !direct {
             // An outbox write failure rolls back the workflow, N009 and audit.
-            sqlx::query("ALTER TABLE support_enforcement_commands ADD CONSTRAINT fixture_reject_revoke CHECK (intent <> 'REVOKE')")
-                .execute(pool).await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE support_enforcement_commands ADD CONSTRAINT fixture_reject_revoke
+                 CHECK (sanction_stream_id <> '{stream}'::uuid OR intent <> 'REVOKE')"
+            )))
+            .execute(pool)
+            .await?;
             assert_eq!(
                 execute(pool, auth, &backend, context, stream, version, command).await,
                 Err(Error::Unavailable)
@@ -955,6 +1131,10 @@ async fn restored_replacement_refusal(pool: PgPool, upgrade_after_refusal: bool)
         oteryn_db::migrate(&pool).await?;
     }
     assert_eq!(timers().await?, [(Some(ends), None), (None, None)]);
+    sqlx::query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp() WHERE restore_event_id=$1")
+        .bind(event)
+        .execute(&pool)
+        .await?;
     let due = enforcement::Expiry::new(pool.clone(), profiles);
     due.clean().await.map_err(std::io::Error::other)?;
     assert_eq!(timers().await?, [(None, Some(*replacement)), (None, None)]);

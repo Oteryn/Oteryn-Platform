@@ -270,6 +270,18 @@ impl Journal {
         filter: &Filter,
         ids: &[Uuid],
     ) -> Result<Vec<Hunt>, Error> {
+        self.read_page(account, now, filter, ids)
+            .await
+            .map(|(hunts, _)| hunts)
+    }
+
+    pub(super) async fn read_page(
+        &self,
+        account: Uuid,
+        now: i64,
+        filter: &Filter,
+        ids: &[Uuid],
+    ) -> Result<(Vec<Hunt>, bool), Error> {
         filter.validate()?;
         if ids.len() > 8
             || ids.iter().any(|id| !v7(*id))
@@ -309,14 +321,18 @@ impl Journal {
                AND ($9::bigint IS NULL OR min((r.record->>'started_at')::bigint) < $9)
                AND ($10::boolean IS NULL OR bool_or(r.record->'party' <> 'null'::jsonb) = $10)
             ORDER BY max((r.record->>'ended_at')::bigint) DESC, r.session_id
-            LIMIT 20 OFFSET $11
+            LIMIT $12 OFFSET $11
         "#)
             .bind(&self.source).bind(account).bind(generation).bind(now).bind(ids)
             .bind(filter.character).bind(&filter.place).bind(filter.from).bind(filter.until)
             .bind(filter.party).bind(filter.offset.unwrap_or_default())
+            .bind(super::JOURNAL_PAGE_SIZE + 1)
             .fetch_all(&mut *tx).await.map_err(unavailable)?;
+        // Offsets index the ordered candidates before per-character authorization.
+        let page_size = super::JOURNAL_PAGE_SIZE as usize;
+        let more = sessions.len() > page_size;
         let mut hunts = Vec::new();
-        for (id, character) in sessions {
+        for (id, character) in sessions.into_iter().take(page_size) {
             let Ok(authority::Ownership::Owner(cut)) =
                 authority::ownership(&mut tx, account, character).await
             else {
@@ -358,7 +374,7 @@ impl Journal {
             }
             hunts.sort_by_key(|hunt| ids.iter().position(|id| *id == hunt.session.session_id));
         }
-        Ok(hunts)
+        Ok((hunts, more))
     }
 
     async fn current_generation(

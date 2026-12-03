@@ -488,6 +488,7 @@ audit-evidence-title = Dowody audytowe
 audit-evidence-description = Zweryfikuj i pobierz dzienny łańcuch audytu Platformy. Dostępnych jest 90 ostatnich zakończonych dni UTC. Eksport zawiera wrażliwe dane o działaniach zespołu.
 audit-evidence-day = Data dowodów (UTC)
 audit-evidence-download = Zweryfikuj i pobierz JSON
+audit-evidence-download-visible = Pobierz tylko dostępne dla mnie wpisy
 audit-evidence-invalid = Podaj prawidłową datę.
 audit-evidence-window = Ta data wykracza poza okres dostępności dowodów audytowych.
 audit-evidence-limit = Liczba wpisów z tego dnia przekracza limit eksportu w portalu.

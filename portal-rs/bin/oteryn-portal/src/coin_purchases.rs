@@ -54,12 +54,17 @@ pub fn configured_router(pool: PgPool) -> Router {
             Arc::new(host),
         ));
         let webhook = provider_webhook::stripe_router(coins.clone(), provider);
-        return coin_http::router(pool, Some(coins)).merge(webhook);
+        return checkout_routes(pool, Some(coins)).merge(webhook);
     } else {
         None
     };
     let webhook = provider_webhook::configured_router(pool.clone(), service.clone());
-    coin_http::router(pool, service.map(|(coins, _)| coins)).merge(webhook)
+    checkout_routes(pool, service.map(|(coins, _)| coins)).merge(webhook)
+}
+
+fn checkout_routes(pool: PgPool, service: Option<Arc<CoinPurchases>>) -> Router {
+    let history = oteryn_payments::account::configured_router(pool.clone());
+    coin_http::router_with_account(pool, service, history)
 }
 
 /// A fresh random signing key; only this process can sign sandbox events.

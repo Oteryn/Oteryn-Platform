@@ -84,6 +84,7 @@ sanctions-permanent = Bezterminowa
 sanctions-apply-pending = Nałożenie oczekuje na weryfikację
 sanctions-apply-requested = Zgłoszono nałożenie do weryfikacji
 sanctions-apply-approved = Zatwierdzono nałożenie na Platformie
+sanctions-lift-expired = Upłynął termin zatwierdzenia zniesienia sankcji
 sanctions-lift-pending = Zniesienie oczekuje na weryfikację
 sanctions-lift-approved = Zatwierdzono zniesienie na Platformie
 sanctions-expired = Upłynął termin weryfikacji lub proponowany okres sankcji
@@ -193,3 +194,5 @@ query-expired = Zapytanie wygasło
 query-superseded = Zapytanie dostarczono w poprzedniej sesji agenta
 query-cancelled = Zapytanie anulowane
 retry-query = Ponów zapytanie
+
+audit-game-page-scope = Filtry gry przeszukują tylko pierwszą stronę zwróconą przez grę (do 100 wpisów). Odnośniki do starszych wpisów dotyczą dziennika Platformy.

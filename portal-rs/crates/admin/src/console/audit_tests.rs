@@ -47,6 +47,7 @@ struct BackendFixture {
     platform: bool,
     game: bool,
     request: Uuid,
+    binding_alarms: bool,
 }
 
 impl Backend for BackendFixture {
@@ -54,6 +55,7 @@ impl Backend for BackendFixture {
         match permission {
             "audit.view" => self.platform,
             "game.audit.read" => self.game,
+            "game.ops.read" => self.binding_alarms,
             _ => false,
         }
     }
@@ -190,6 +192,7 @@ async fn postgres_platform_audit_pages_ties_with_filters() -> TestResult {
             platform: true,
             game: false,
             request: Uuid::now_v7(),
+            binding_alarms: false,
         },
     )
     .await?;
@@ -277,6 +280,14 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
         return Ok(());
     };
     let request = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO audit_log(action,target,before,after,request_id) VALUES
+         ($1,'restricted-binding','null','{}',$2)",
+    )
+    .bind(crate::audit::BINDING_ALARM_ACTION)
+    .bind(request)
+    .execute(&pool)
+    .await?;
     for (platform, game) in [(true, false), (true, true), (false, true), (false, false)] {
         let (app, actor) = app(
             &pool,
@@ -284,6 +295,7 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
                 platform,
                 game,
                 request,
+                binding_alarms: game,
             },
         )
         .await?;
@@ -322,6 +334,18 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
             usize::from(platform)
         );
         assert_eq!(html.contains("verified-ledger-row"), game);
+        let scope = "Game filters search only the first page returned by Game";
+        assert_eq!(html.contains(scope), game);
+        if game {
+            let (status, no_match) = get(
+                &app,
+                &format!("/admin/console/audit?lang=en&request_id={}", Uuid::now_v7(),),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(no_match.contains(scope));
+            assert!(!no_match.contains("verified-ledger-row"));
+        }
         assert_eq!(
             html.contains(&format!("{request} · verified-ledger-row")),
             game
@@ -329,6 +353,15 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
         assert!(!html.contains("fixture-blocked-"));
         assert!(!html.contains("reset_token"));
         assert!(!html.contains("fixture & target"));
+        if platform {
+            let (status, all_actors) = get(
+                &app,
+                &format!("/admin/console/audit?lang=en&request_id={request}"),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(all_actors.contains("restricted-binding"), game);
+        }
     }
     cleanup(pool, root, schema).await
 }

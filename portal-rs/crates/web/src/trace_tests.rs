@@ -38,46 +38,35 @@ async fn credential_aliases_never_enter_debug_traces() -> Result<(), Box<dyn std
     let _guard = tracing::subscriber::set_default(capture.clone());
     let db = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
     let app = router(AppState { db }, "static");
-    for prefix in [
-        "/reset-password/",
-        "/email-change/recover/",
-        "/email-change/confirm/",
-    ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(format!(
-                    "{prefix}L5CredentialSentinel?token=L5QuerySentinel"
-                ))
-                .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
-    }
+    let paths = [
+        ("/reset-password/", StatusCode::MOVED_PERMANENTLY),
+        ("/email-change/recover/", StatusCode::MOVED_PERMANENTLY),
+        ("/email-change/confirm/", StatusCode::SERVICE_UNAVAILABLE),
+        ("/email-change/revert/", StatusCode::SERVICE_UNAVAILABLE),
+    ];
     // Exercise matched templates as well as the binary router's unmatched fallback.
     let aliases =
         redirects::router().layer(TraceLayer::new_for_http().make_span_with(request_span));
-    for prefix in [
-        "/reset-password/",
-        "/email-change/recover/",
-        "/email-change/confirm/",
-    ] {
-        let response = aliases
-            .clone()
-            .oneshot(
-                Request::get(format!(
-                    "{prefix}L5CredentialSentinel?token=L5QuerySentinel"
-                ))
-                .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+    for router in [app, aliases] {
+        for (prefix, expected) in paths {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get(format!(
+                        "{prefix}L5CredentialSentinel?token=L5QuerySentinel"
+                    ))
+                    .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected);
+        }
     }
     let output = capture.0.lock().map_err(|_| "capture poisoned")?;
     assert!(output.contains("method="), "request tracing must execute");
     assert!(output.contains("/reset-password/{token}"));
     assert!(output.contains("/email-change/recover/{token}"));
     assert!(output.contains("/email-change/confirm/{token}"));
+    assert!(output.contains("/email-change/revert/{token}"));
     assert!(!output.contains("L5CredentialSentinel"));
     assert!(!output.contains("L5QuerySentinel"));
     Ok(())

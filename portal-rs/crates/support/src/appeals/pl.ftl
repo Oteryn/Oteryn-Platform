@@ -1,13 +1,15 @@
 title = Historia kar
 back = Wróć do historii kar
 empty = Na tej stronie nie ma kar.
+character = Postać
 category = Rodzaj
 warning = Ostrzeżenie
 restriction = Ograniczenie
 suspension = Zawieszenie
+MUTE = Blokada czatu
+JAIL = Więzienie
 state = Stan kary
 platform-decision = Decyzja platformy
-character = Postać
 mute = Wyciszenie
 jail = Uwięzienie
 game-outcome = Ostatnie polecenie dla gry

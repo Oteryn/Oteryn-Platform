@@ -96,6 +96,7 @@ pub(crate) fn label(lang: &str, key: &str) -> String {
 struct Index {
     lang: &'static str,
     csrf: String,
+    request_key: Uuid,
     compose: bool,
     campaigns: Vec<(Uuid, String, String, String)>,
     next: Option<Uuid>,
@@ -156,6 +157,7 @@ async fn index(
         Ok(oteryn_web::render(&Index {
             lang,
             csrf,
+            request_key: Uuid::now_v7(),
             compose: panel
                 .auth
                 .check(context, Permission::NewsletterCompose)

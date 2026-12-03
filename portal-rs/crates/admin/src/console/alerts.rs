@@ -24,13 +24,14 @@ async fn records(pool: &PgPool, lang: &str) -> Result<Vec<DisplayRecord>, sqlx::
     let rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
         "SELECT id::text,created_at::text,after->>'authority',after->>'family',after->>'record_id',target
          FROM audit_log
-         WHERE actor IS NULL AND action='ops.playerdata_binding_conflict'
+         WHERE actor IS NULL AND action=$1
            AND created_at>clock_timestamp()-interval '7 days'
            AND jsonb_typeof(after->'authority')='string'
            AND jsonb_typeof(after->'family')='string'
            AND jsonb_typeof(after->'record_id')='string'
          ORDER BY created_at DESC,id DESC LIMIT 100",
     )
+    .bind(crate::audit::BINDING_ALARM_ACTION)
     .fetch_all(pool)
     .await?;
     if rows.is_empty() {

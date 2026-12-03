@@ -152,7 +152,7 @@ impl CoinPurchases {
             pool: pool.clone(),
             provider: provider.clone(),
             refunds: (settings.enabled
-                && std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true"))
+                && crate::refund_policy::booking_enabled(|key| std::env::var(key).ok()))
             .then(|| Self::refund_dispatch(pool.clone(), settings.environment.clone(), &provider)),
             enabled: settings.enabled,
             bazaar_reversals: oteryn_wallet::coin_maturity_enabled()
@@ -189,8 +189,15 @@ impl CoinPurchases {
         self
     }
 
-    pub(crate) fn refunds_enabled(&self) -> bool {
-        self.refunds.is_some()
+    pub(crate) fn refund_dispatch_for_order(&self) -> Option<&crate::refund_policy::Dispatch> {
+        self.refunds.as_ref()
+    }
+
+    pub(crate) async fn can_serve_refund(&self, order: Uuid) -> Result<bool, CoinError> {
+        match &self.refunds {
+            Some(refunds) => Ok(!refunds.bound_orders(&self.pool, &[order]).await?.is_empty()),
+            None => Ok(false),
+        }
     }
 
     pub async fn refund_order(
@@ -341,7 +348,8 @@ impl CoinPurchases {
                     max(minor_units) FILTER (WHERE phase='open') AS opened,
                     max(minor_units) FILTER (WHERE phase IN ('won','lost')) AS closed_amount,
                     COALESCE(bool_or(dispute_debit_proven),false) AS dispute_debit_proven
-             FROM coin_capture_reversals WHERE order_id=$1",
+             FROM coin_capture_reversals r WHERE order_id=$1
+               AND NOT EXISTS (SELECT FROM stripe_dispute_reinstatements w WHERE w.reversal_id=r.id)",
         )
         .bind(order.id)
         .fetch_one(&mut **tx)
@@ -350,12 +358,19 @@ impl CoinPurchases {
             Ok(voluntary) => voluntary,
             Err(Error::Unavailable)
                 if qualified
-                    && matches!(phase, CapturePhase::Refund)
-                    && (minor == order.minor_units || payout.is_some()) =>
+                    && (matches!(phase, CapturePhase::Lost(..))
+                        || (matches!(phase, CapturePhase::Refund)
+                            && (minor == order.minor_units || payout.is_some()))) =>
             {
                 let needs_dispute_proof = minor < order.minor_units
-                    && (1..order.minor_units).contains(&totals.disputed)
-                    && !totals.dispute_debit_proven;
+                    && !totals.dispute_debit_proven
+                    && match phase {
+                        CapturePhase::Refund => (1..order.minor_units).contains(&totals.disputed),
+                        CapturePhase::Lost(_, proved) => {
+                            !proved && (1..order.minor_units).contains(&totals.refunded)
+                        }
+                        _ => false,
+                    };
                 if needs_dispute_proof
                     || awaiting_game(tx, &order, &event.event_id).await?
                     || !crate::refund_policy::resolve_reversal_refund_in(
@@ -364,6 +379,7 @@ impl CoinPurchases {
                         event.intent_id,
                         &event.event_id,
                         payout,
+                        minor == order.minor_units,
                     )
                     .await?
                 {
@@ -518,7 +534,9 @@ impl CoinPurchases {
         .execute(&mut **tx)
         .await?;
 
-        if !before_credit && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..)) {
+        if (!before_credit || covered == order.minor_units)
+            && matches!(phase, CapturePhase::Refund | CapturePhase::Lost(..))
+        {
             let target = if disputed > 0 || order.intent_state == "chargeback" {
                 OrderState::Chargeback
             } else {
@@ -718,7 +736,8 @@ pub(crate) async fn withheld_capture_coins(
         "SELECT COALESCE(max(minor_units) FILTER (WHERE phase='refund'),0),
                 COALESCE(max(minor_units) FILTER (WHERE phase='lost'),0),
                 COALESCE(bool_or(dispute_debit_proven),false)
-         FROM coin_capture_reversals WHERE order_id=$1",
+         FROM coin_capture_reversals r WHERE order_id=$1
+               AND NOT EXISTS (SELECT FROM stripe_dispute_reinstatements w WHERE w.reversal_id=r.id)",
     )
     .bind(order)
     .fetch_one(db)

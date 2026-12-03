@@ -1,7 +1,7 @@
 //! T82 owner-private weekly reports, annotations and downloads.
 //!
 //! The source rechecks privacy, retention, ownership, restore and completeness
-//! on every call. G-9 sessions are selected by durable logout.
+//! on every call. Weekly reports require authoritative interval coverage.
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -22,6 +22,8 @@ pub enum Error {
     Disabled,
     Denied,
     Invalid,
+    Conflict,
+    UnconfirmedHandoff,
     Unavailable,
 }
 impl std::fmt::Display for Error {
@@ -40,6 +42,26 @@ impl From<sqlx::Error> for Error {
 pub struct Flags {
     pub enabled: bool,
     pub weekly_email: bool,
+}
+
+impl Flags {
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            enabled: get("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Some("true"),
+            weekly_email: get(weekly::DELIVERY_MODE_ENV).as_deref() == Some("smtp"),
+        }
+    }
+
+    fn email_delivery(self) -> bool {
+        self.enabled && self.weekly_email
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct EmailPreference {
+    enabled: bool,
+    revision: i64,
+    news_enabled: bool,
 }
 
 /// UTC Monday 00:00 inclusive to next Monday exclusive, only completed weeks.
@@ -273,6 +295,65 @@ fn valid_key(key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c))
 }
 
+// The counters survive clears without keeping note bodies or deleted target IDs.
+enum EditScope {
+    WeeklyNote,
+    ReportNote,
+    Email,
+}
+
+impl EditScope {
+    async fn advance(
+        self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: Uuid,
+        revision: i64,
+    ) -> Result<()> {
+        if revision < 0 {
+            return Err(Error::Invalid);
+        }
+        let query = match self {
+            Self::WeeklyNote => {
+                "UPDATE accounts SET pd_weekly_note_revision=pd_weekly_note_revision+1
+                WHERE id=$1 AND pd_weekly_note_revision=$2
+                AND status='active' AND email_verified_at IS NOT NULL"
+            }
+            Self::ReportNote => {
+                "UPDATE accounts SET pd_report_note_revision=pd_report_note_revision+1
+                WHERE id=$1 AND pd_report_note_revision=$2
+                AND status='active' AND email_verified_at IS NOT NULL"
+            }
+            Self::Email => {
+                "UPDATE accounts SET pd_report_email_revision=pd_report_email_revision+1
+                WHERE id=$1 AND pd_report_email_revision=$2
+                AND status='active' AND email_verified_at IS NOT NULL"
+            }
+        };
+        if sqlx::query(query)
+            .bind(account)
+            .bind(revision)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected()
+            == 1
+        {
+            return Ok(());
+        }
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=$1
+                           AND status='active' AND email_verified_at IS NOT NULL)",
+        )
+        .bind(account)
+        .fetch_one(&mut **tx)
+        .await?;
+        Err(if active {
+            Error::Conflict
+        } else {
+            Error::Denied
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Reports {
     pub pool: PgPool,
@@ -286,7 +367,6 @@ impl Reports {
         get: impl Fn(&str) -> Option<String>,
     ) -> Self {
         let source = Arc::new(source::SessionSource {
-            pool: pool.clone(),
             authority: crate::sessions::Settings::from_lookup(get).source,
         });
         Self {
@@ -309,22 +389,47 @@ impl Reports {
         build(account, week, self.source.snapshot(account, week).await?)
     }
     pub async fn note(&self, account: Uuid, target: Target) -> Result<Option<String>> {
+        Ok(self.note_editor(account, target).await?.1)
+    }
+
+    async fn note_editor(&self, account: Uuid, target: Target) -> Result<(i64, Option<String>)> {
         self.enabled()?;
         target.validate()?;
         let mut tx = self.pool.begin().await?;
         let since = self.source.authorize(&mut tx, account, target).await?;
-        let body = sqlx::query_scalar("SELECT body FROM pd_report_notes WHERE account_id=$1 AND target_kind=$2 AND target_id=$3 AND updated_at >= $4")
-            .bind(account).bind(target.kind()).bind(target.id).bind(since).fetch_optional(&mut *tx).await?;
+        let edit = sqlx::query_as(
+            "SELECT a.pd_report_note_revision,n.body FROM accounts a
+             LEFT JOIN pd_report_notes n ON n.account_id=a.id AND n.target_kind=$2
+               AND n.target_id=$3 AND n.updated_at >= $4
+             WHERE a.id=$1",
+        )
+        .bind(account)
+        .bind(target.kind())
+        .bind(target.id)
+        .bind(since)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
         tx.commit().await?;
-        Ok(body)
+        Ok(edit)
     }
+
     /// Empty text deletes a note. No markup is interpreted, no copied game text.
-    pub async fn save_note(&self, account: Uuid, target: Target, body: &str) -> Result<()> {
+    pub async fn save_note(
+        &self,
+        account: Uuid,
+        target: Target,
+        revision: i64,
+        body: &str,
+    ) -> Result<()> {
         self.enabled()?;
         target.validate()?;
         validate_note_body(body)?;
         let mut tx = self.pool.begin().await?;
         self.source.authorize(&mut tx, account, target).await?;
+        EditScope::ReportNote
+            .advance(&mut tx, account, revision)
+            .await?;
         if body.trim().is_empty() {
             sqlx::query("DELETE FROM pd_report_notes WHERE account_id=$1 AND target_kind=$2 AND target_id=$3")
                 .bind(account).bind(target.kind()).bind(target.id).execute(&mut *tx).await?;
@@ -335,23 +440,43 @@ impl Reports {
         tx.commit().await?;
         Ok(())
     }
-    pub async fn email_enabled(&self, account: Uuid) -> Result<bool> {
-        self.enabled()?;
-        let value: Option<bool> = sqlx::query_scalar(
-            "SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1",
+    async fn email_state(&self, account: Uuid) -> Result<EmailPreference> {
+        let (enabled, revision, news_enabled) = sqlx::query_as(
+            "SELECT COALESCE(r.email_enabled,false), a.pd_report_email_revision,
+                    COALESCE(n.email_enabled,false)
+             FROM accounts a LEFT JOIN pd_report_preferences r ON r.account_id=a.id
+             LEFT JOIN account_notification_prefs n ON n.account_id=a.id AND n.category='news'
+             WHERE a.id=$1",
         )
         .bind(account)
-        .fetch_optional(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(value == Some(true))
+        Ok(EmailPreference {
+            enabled,
+            revision,
+            news_enabled,
+        })
     }
-    pub async fn email_preference(&self, account: Uuid, enabled: bool) -> Result<()> {
-        self.enabled()?;
-        if enabled && !self.flags.weekly_email {
+
+    pub async fn email_enabled(&self, account: Uuid) -> Result<bool> {
+        Ok(self.email_state(account).await?.enabled)
+    }
+
+    pub async fn email_preference(
+        &self,
+        account: Uuid,
+        revision: i64,
+        enabled: bool,
+    ) -> Result<()> {
+        if enabled && !self.flags.email_delivery() {
             return Err(Error::Disabled);
         }
-        sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,updated_at=now()")
-            .bind(account).bind(enabled).execute(&self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        EditScope::Email.advance(&mut tx, account, revision).await?;
+        sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,revision=pd_report_preferences.revision+1,updated_at=now()")
+            .bind(account).bind(enabled).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
     /// T09 composition seam: caller supplies the authenticated owner. Reauthorize

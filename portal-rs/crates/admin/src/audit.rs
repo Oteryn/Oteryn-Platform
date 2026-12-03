@@ -4,7 +4,10 @@ use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-pub(crate) const PLAYERDATA_BINDING_CONFLICT: &str = "ops.playerdata_binding_conflict";
+pub(crate) const BINDING_ALARM_ACTION: &str = "ops.playerdata_binding_conflict";
+pub(crate) const BINDING_ALARM_PERMISSION: crate::rbac::Permission =
+    crate::rbac::Permission::GameOpsRead;
+pub(crate) const PLAYERDATA_BINDING_CONFLICT: &str = BINDING_ALARM_ACTION;
 
 /// Metadata supplied by a trusted authentication/request layer, never by a request body.
 #[derive(Debug, Clone, Copy)]

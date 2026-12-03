@@ -4,7 +4,7 @@ use axum::{
     extract::OriginalUri,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get},
 };
 /// Old public GET routes from routes/web.php, plus migration aliases from plan §9.
 /// Authenticated account/admin routes are deliberately excluded.
@@ -33,7 +33,6 @@ pub const MAPPINGS: &[(&str, &str)] = &[
     ("/forgot-password", "/forgot-password"),
     ("/reset-password/{token}", "/forgot-password"),
     ("/recovery-key", "/recovery-key"),
-    ("/email-change/confirm/{token}", "/account/security"),
     ("/email-change/recover/{token}", "/account/security"),
     ("/news", "/news"),
     ("/news/{slug}", "/news/{slug}"),
@@ -50,10 +49,31 @@ pub const MAPPINGS: &[(&str, &str)] = &[
     ("/wiki/items/{slug}", "/wiki/items/{slug}"),
     ("/wiki/creatures/{slug}", "/wiki/creatures/{slug}"),
 ];
-/// Fallback handler: answers a legacy path with a permanent redirect and any
-/// other unmatched path with 404. Used as the site fallback so that concrete
-/// module routes always take precedence over legacy aliases.
+const EMAIL_CHANGE_LINKS: &[&str] = &["email-change/confirm/", "email-change/revert/"];
+
+/// Site fallback for legacy aliases and temporarily unmounted mail links.
+/// Concrete module routes take precedence.
 pub async fn redirect(OriginalUri(uri): OriginalUri, headers: HeaderMap) -> Response {
+    // Concrete identity routes take precedence. During a pause, preserve the
+    // issued URL and prevent browsers from caching its temporary failure.
+    let path = uri.path();
+    let path = path
+        .strip_prefix("/pl/")
+        .or_else(|| path.strip_prefix("/en/"))
+        .unwrap_or_else(|| path.strip_prefix('/').unwrap_or(path));
+    if EMAIL_CHANGE_LINKS.iter().any(|&prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|token| !token.is_empty() && !token.contains('/'))
+    }) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::REFERRER_POLICY, "no-referrer"),
+            ],
+        )
+            .into_response();
+    }
     for (old, new) in MAPPINGS {
         let mut target = new.to_string();
         let matched = if let Some((prefix, parameter)) = old.split_once('{') {
@@ -133,8 +153,11 @@ fn valid_character_segment(segment: &str) -> bool {
 }
 
 pub fn router() -> Router {
-    MAPPINGS.iter().fold(Router::new(), |router, (old, _)| {
+    let aliases = MAPPINGS.iter().fold(Router::new(), |router, (old, _)| {
         router.route(old, get(redirect))
+    });
+    EMAIL_CHANGE_LINKS.iter().fold(aliases, |router, prefix| {
+        router.route(&format!("/{prefix}{{token}}"), any(redirect))
     })
 }
 #[cfg(test)]

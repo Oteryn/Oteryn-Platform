@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import re
+import sys
 
 from mutation.generate import (
     CONSTANT, DISCOVERY_STAFF, SUPPORT_PANEL, discovery_paths, registrations, section, support_bases,
@@ -35,7 +36,7 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
             flag_source += related.read_text()
     flags = sorted(set(re.findall(r'"((?:OTERYN|PORTAL|PANEL)_[A-Z_]+(?:ENABLED|READ|MFA|LOGIN|PASSKEYS|TICKETS|CONSOLE|PANEL|CREDENTIALS|SESSIONS|RECOVERY_KEYS|EMAIL_CHANGE|PASSWORD_RESET|PAYMENTS|PRESENT|INGEST))"', flag_source)))
     localized_paths = dict(re.findall(
-        r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"(/\{lang\}/[^"\n]+)"\s*;', source
+        r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"(/[^"\n]+)"\s*;', source
     ))
     if source_path == SUPPORT_PANEL:
         bases = support_bases(source)
@@ -98,7 +99,7 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
                     if depth == 0:
                         tail = source[m.end():end]
                         break
-        methods = sorted(set(x.upper() for x in re.findall(r'\b(get|post|put|delete|patch)\(', tail))) or ['GET']
+        methods = sorted(set(x.upper() for x in re.findall(r'\b(get|post|put|delete|patch)(?:::[^\(]*?)?\(', tail))) or ['GET']
         if tail.lstrip().startswith(', badge_routes'):
             methods = ['GET', 'POST']
         patterns = [declared_path]
@@ -127,25 +128,45 @@ for crate, paths in extra.items():
         rows.setdefault((crate,path),dict(route=path,crate=crate,flags=[],methods=['GET'],sources=['literal-array router']))
         if path.startswith('/admin/analytics'):
             rows.setdefault((crate,path+'/data'),dict(route=path+'/data',crate=crate,flags=['OTERYN_ADMIN_ANALYTICS_PRESENT'],methods=['GET'],sources=['crates/admin/src/analytics/web.rs']))
-sections=[]
-for file in sorted((ROOT/'crates').glob('*/src/navigation.rs')):
-    source=file.read_text()
-    for m in re.finditer(r'registry\.section\((.*?)\);',source,re.S):
-        args = m[1]
-        literals = re.findall(r'"([^"\n]+)"', args)
-        group = re.search(r'Group::(\w+)', args)[1]
-        footer = args.strip().rstrip(',').endswith('true')
-        if args == 'enabled, section, label, path, Group::Account, false':
-            entries = re.search(r'for \(enabled, section, label, path\) in \[(.*?)\] \{', source, re.S)[1]
-            entries = re.sub(r'if pending_closure \{.*?\} else \{(.*?)\}', r'\1', entries, flags=re.S)
-            sections_found = re.findall(r'"(account-[^"]+)",\s*"(shell-[^"]+)",\s*"([^"]+)"', entries)
-        elif args.strip().startswith('true,\n            "account-export",'):
-            path = re.search(r'pub fn export_action\(.*?\.then_some\("([^"]+)"\)', source, re.S)[1]
-            sections_found = [(*literals, path)]
+def navigation_entries(source):
+    literal = r'"([^"\n]+)"'
+    for call in re.finditer(r'registry\.section\((.*?)\);', source, re.S):
+        args = call[1]
+        tail = re.search(r'Group::(\w+),\s*(true|false),?\s*$', args)
+        group, footer = tail.groups()
+        footer = footer == 'true'
+        if re.fullmatch(r'enabled, section, label, path', args[:tail.start()].strip().rstrip(',')):
+            # Use the registration's literal tuple array. A conditional label
+            # uses the else arm for the default registry (no pending closure).
+            loop = re.search(
+                r'for \(enabled, section, label, path\) in \[(.*?)\]\s*\{\s*$',
+                source[:call.start()], re.S,
+            )
+            label = rf'(?:{literal}|if [^{{]+\{{[^{{}}]+\}}\s*else\s*\{{\s*{literal}\s*\}})'
+            entries = re.finditer(
+                rf'{literal}\s*,\s*{label}\s*,\s*{literal}\s*,?\s*\),', loop[1],
+            )
+            for section, plain, default, path in (entry.groups() for entry in entries):
+                yield section, plain or default, path, group, footer
+            continue
+
+        if re.search(r',\s*path,\s*$', args[:tail.start()]):
+            # An optional path comes from the same helper as the registry.
+            binding = re.search(r'if let Some\(path\) = (\w+)\(\) \{\s*$', source[:call.start()])
+            helper = re.search(rf'fn {binding[1]}\(\)[^{{]*\{{([^}}]+)\}}', source)
+            path = re.search(rf'\.then_some\({literal}\)', helper[1])[1]
+            section, label = re.findall(literal, args)[-2:]
         else:
-            sections_found = [literals[-3:]]
-        for section,label,path in sections_found:
-            sections.append(dict(section=section,label=label,path=canonical(path),crate=file.parts[-3],group=group,footer=footer,source=str(file.relative_to(ROOT))))
+            section, label, path = re.findall(literal, args)[-3:]
+        yield section, label, path, group, footer
+
+
+sections = []
+for file in sorted((ROOT / 'crates').glob('*/src/navigation.rs')):
+    for section, label, path, group, footer in navigation_entries(file.read_text()):
+        sections.append(dict(section=section, label=label, path=canonical(path),
+                             crate=file.parts[-3], group=group, footer=footer,
+                             source=str(file.relative_to(ROOT))))
 order = re.findall(r'oteryn_(\w+)::navigation::register', (ROOT/'bin/oteryn-portal/src/main.rs').read_text())
 sections.sort(key=lambda row: order.index(row['crate']) if row['crate'] in order else len(order))
 for row in rows.values():
@@ -165,6 +186,23 @@ for row in rows.values():
     if row['crate']=='bazaar' and row['route']=='/{lang}/bazaar/items/{id}/{action}':
         row['notApplicable']='Compatibility item action adapter is not mounted when the qualified Bazaar runtime is selected; current actions use account/bazaar listing bids and control endpoints (bazaar.spec.mjs). The absence is asserted as 404.'
 result=dict(routes=list(rows.values()),sections=sections)
+if sys.argv[1:] == ['--player-matrix']:
+    # These module registrations feed the shared player and related staff views.
+    sources = {
+        'crates/atlas/src/bestiary/web.rs', 'crates/atlas/src/spawns.rs', 'crates/atlas/src/web.rs',
+        'crates/bazaar/src/moderation_web.rs', 'crates/playerdata/src/dashboard/web.rs',
+        'crates/playerdata/src/hunts_web.rs', 'crates/playerdata/src/items/web.rs',
+        'crates/playerdata/src/places/http.rs', 'crates/playerdata/src/progress/web.rs',
+        'crates/playerdata/src/reminders/push.rs', 'crates/playerdata/src/reports/http.rs',
+        'crates/wiki/src/places/mod.rs', 'crates/wiki/src/web.rs', 'crates/world/src/admin.rs',
+    }
+    print(json.dumps(dict(
+        routes=[row for row in rows.values()
+                if any(source.rsplit(':', 1)[0] in sources for source in row['sources'])],
+        sections=[row for row in sections if row['crate'] in {'atlas', 'playerdata', 'wiki'}],
+    )))
+    sys.exit()
+
 (ROOT/'e2e/inventory.json').write_text(json.dumps(result,indent=2)+'\n')
 lines=['# Portal coverage inventory','','Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all four projects. Unprefixed aliases are retained separately. Source locations identify the owning router; route methods are retained in inventory.json. This inventory is provisional until the executed matrix is reconciled.','','| Route | Module crate | Enabling flags | Actor | Spec + case | Result |','| --- | --- | --- | --- | --- | --- |']
 for row in result['routes']:

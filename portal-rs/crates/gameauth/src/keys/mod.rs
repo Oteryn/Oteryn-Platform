@@ -409,11 +409,14 @@ impl<S: KeyStorage> Keyring<S> {
     }
     /// Key id of the current signing key, placed in the grant header before signing.
     pub fn active_key_id(&self) -> Option<&str> {
+        self.active_record().map(|record| record.kid.as_str())
+    }
+
+    fn active_record(&self) -> Option<&Record> {
         self.state
             .records
             .iter()
             .find(|r| r.state == KeyState::Active)
-            .map(|r| r.kid.as_str())
     }
     pub fn state(&self, kid: &str) -> Option<KeyState> {
         self.state
@@ -476,13 +479,7 @@ impl<S: KeyStorage> Keyring<S> {
         {
             return Err(KeyError::BadInput);
         }
-        let record = self
-            .state
-            .records
-            .iter()
-            .find(|r| r.state == KeyState::Active)
-            .ok_or(KeyError::InvalidState)?;
-        self.check_trust(record, now, trust)?;
+        let record = self.trusted_active(now, trust)?;
         let signature = sign(record, input)?;
         let result = SignedInput {
             key_id: record.kid.clone(),
@@ -600,6 +597,16 @@ impl<S: KeyStorage> Keyring<S> {
             .iter()
             .find(|r| r.kid == kid)
             .ok_or(KeyError::InvalidState)
+    }
+    /// Check whether custody holds an active key trusted by the current snapshot.
+    pub(crate) fn check_active(&self, trust: &TrustSnapshot) -> Result<(), KeyError> {
+        self.enabled()?;
+        self.trusted_active(trust.observed_at(), trust).map(|_| ())
+    }
+    fn trusted_active(&self, now: u64, trust: &dyn SigningTrust) -> Result<&Record, KeyError> {
+        let record = self.active_record().ok_or(KeyError::InvalidState)?;
+        self.check_trust(record, now, trust)?;
+        Ok(record)
     }
     fn check_trust(
         &self,

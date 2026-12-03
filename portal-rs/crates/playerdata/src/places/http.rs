@@ -14,7 +14,10 @@ use oteryn_web::session::{BrowserSession, SessionLayer};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub fn configured_router(pool: sqlx::PgPool) -> Router {
+#[derive(Clone, Copy)]
+struct AtlasLink(bool);
+
+pub fn configured_router(pool: sqlx::PgPool, atlas_viewer_mounted: bool) -> Router {
     router(PlacesStore::new(
         pool,
         Flags {
@@ -23,6 +26,7 @@ pub fn configured_router(pool: sqlx::PgPool) -> Router {
         },
         Arc::new(UnresolvedSource),
     ))
+    .layer(Extension(AtlasLink(atlas_viewer_mounted)))
     .layer(Extension(oteryn_web::csrf::CsrfConfig {
         trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
             .ok()
@@ -117,6 +121,7 @@ struct Page {
     available: bool,
     unavailable: String,
     participating: bool,
+    revision: i64,
     csrf: String,
     title: String,
     help: String,
@@ -132,6 +137,7 @@ struct Page {
     count: String,
     empty: String,
     back: String,
+    atlas_viewer_mounted: bool,
     participation: String,
     provenance: String,
     world: String,
@@ -149,6 +155,7 @@ async fn owner(session: &BrowserSession) -> Result<uuid::Uuid, StatusCode> {
 #[derive(Serialize)]
 struct Preference {
     participating: bool,
+    revision: i64,
 }
 async fn preference(
     State(store): State<PlacesStore>,
@@ -159,8 +166,10 @@ async fn preference(
     Locale::parse(&lang)?;
     no_filters(query)?;
     let account = owner(&session).await?;
+    let (participating, revision) = store.preference_editor(account, account).await?;
     Ok(Json(Preference {
-        participating: store.preference(account, account).await?,
+        participating,
+        revision,
     }))
 }
 #[derive(Deserialize)]
@@ -168,6 +177,7 @@ async fn preference(
 struct Update {
     _csrf: String,
     participating: String,
+    revision: i64,
 }
 async fn update(
     State(store): State<PlacesStore>,
@@ -188,7 +198,7 @@ async fn update(
         .charge(store.pool(), account)
         .await?;
     store
-        .set_preference(account, account, participating)
+        .set_preference(account, account, form.revision, participating)
         .await?;
     Ok(Redirect::to(&format!("/{lang}/atlas/places")))
 }
@@ -197,11 +207,12 @@ async fn page(
     Path(lang): Path<String>,
     RawQuery(query): RawQuery,
     Extension(session): Extension<BrowserSession>,
+    atlas_link: Option<Extension<AtlasLink>>,
 ) -> Result<(StatusCode, Html<String>), StatusCode> {
     let locale = Locale::parse(&lang)?;
     no_filters(query)?;
     let account = owner(&session).await?;
-    let participating = store.preference(account, account).await?;
+    let (participating, revision) = store.preference_editor(account, account).await?;
     Action::PlacesRead.charge(store.pool(), account).await?;
     let (status, available, rows) = match store.daily(account).await {
         Ok(rows) => (StatusCode::OK, true, rows),
@@ -218,6 +229,7 @@ async fn page(
         available,
         unavailable: locale.text("unavailable"),
         participating,
+        revision,
         csrf: session
             .csrf_token()
             .await
@@ -236,6 +248,7 @@ async fn page(
         count: locale.text("count"),
         empty: locale.text("empty"),
         back: locale.text("back"),
+        atlas_viewer_mounted: atlas_link.is_some_and(|Extension(link)| link.0),
         participation: locale.text("participation"),
         provenance: locale.text("provenance"),
         world: locale.text("world"),

@@ -55,6 +55,7 @@ enum Error {
 struct Draft {
     #[serde(rename = "_csrf")]
     _csrf: String,
+    request_key: Option<Uuid>,
     audience: Audience,
     subject_pl: String,
     body_pl: String,
@@ -140,6 +141,15 @@ impl Staff {
         Ok(())
     }
 
+    async fn recheck(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        permission: Permission,
+    ) -> Result<(), Error> {
+        rbac::MutationCheck::check(&self.authorization, tx, self.context, permission).await?;
+        Ok(())
+    }
+
     async fn audit(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -173,18 +183,41 @@ impl Newsletters {
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         staff.check(&mut tx, Permission::NewsletterCompose).await?;
-        let id: Uuid = sqlx::query_scalar(
-            "INSERT INTO newsletter_campaigns
-                (created_by, audience_locale, subject_pl, body_pl, subject_en, body_en)
-             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+        let id = match crate::create_receipt::reserve(
+            &mut tx,
+            "newsletter",
+            staff.context.account,
+            draft.request_key,
+            json!([
+                draft.audience.locale(),
+                pl.subject(),
+                draft.body_pl,
+                en.subject(),
+                draft.body_en
+            ]),
         )
+        .await
+        .map_err(|error| match error {
+            crate::create_receipt::Error::Invalid => Error::Invalid,
+            crate::create_receipt::Error::Conflict => Error::State,
+            crate::create_receipt::Error::Storage(error) => error.into(),
+        })? {
+            crate::create_receipt::Receipt::Fresh(id) => id,
+            crate::create_receipt::Receipt::Replay(id) => return Ok(id),
+        };
+        sqlx::query(
+            "INSERT INTO newsletter_campaigns
+                (id, created_by, audience_locale, subject_pl, body_pl, subject_en, body_en)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(id)
         .bind(staff.context.account)
         .bind(draft.audience.locale())
         .bind(pl.subject())
         .bind(&draft.body_pl)
         .bind(en.subject())
         .bind(&draft.body_en)
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
         .await?;
         staff
             .audit(
@@ -194,6 +227,9 @@ impl Newsletters {
                 json!(null),
                 json!({"audience_locale": draft.audience.locale()}),
             )
+            .await?;
+        staff
+            .recheck(&mut tx, Permission::NewsletterCompose)
             .await?;
         tx.commit().await?;
         Ok(id)
@@ -280,6 +316,7 @@ impl Newsletters {
                 json!({"locale": language.code()}),
             )
             .await?;
+        staff.recheck(&mut tx, Permission::NewsletterTest).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -296,6 +333,7 @@ impl Newsletters {
         if actor != staff.context.account || !credentials::verify(password, hash).await? {
             return Err(Error::RecentAuth);
         }
+        staff.recheck(&mut tx, Permission::NewsletterSend).await?;
         tx.commit().await?;
         Ok(SendApproval(Instant::now()))
     }
@@ -403,6 +441,8 @@ impl Newsletters {
             json!({"state": campaign.state(), "queued_count": campaign.queued_count}),
             json!({"state": if done {"queued"} else {"queuing"}, "eligible_count": eligible, "queued_count": queued})
         ).await?;
+        staff.recheck(&mut tx, Permission::NewsletterSend).await?;
+        approval.ensure_recent()?;
         tx.commit().await?;
         Ok(done)
     }

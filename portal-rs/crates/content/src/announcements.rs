@@ -2,9 +2,10 @@
 use crate::revisions::{self, Edit, Target};
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
+    create_receipt::{self, Receipt},
     rbac::{AccountStateReader, Authorizer, CheckContext, Permission},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -23,7 +24,7 @@ pub enum Error {
     #[error(transparent)]
     Storage(#[from] sqlx::Error),
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub publication_state: String,
@@ -145,11 +146,24 @@ impl Announcements {
         existing: Option<(Uuid, i64)>,
         input: Input,
     ) -> Result<Uuid, Error> {
+        self.save_with_key(auth, context, existing, input, None)
+            .await
+    }
+
+    pub(crate) async fn save_with_key<A: AccountStateReader>(
+        &self,
+        auth: &Authorizer<A>,
+        context: CheckContext,
+        existing: Option<(Uuid, i64)>,
+        input: Input,
+        request_key: Option<Uuid>,
+    ) -> Result<Uuid, Error> {
         self.save_change(
             auth,
             context,
             existing.map(|(id, _)| id),
             Edit::Save((input, existing.map_or(0, |(_, version)| version))),
+            request_key,
         )
         .await
     }
@@ -160,6 +174,7 @@ impl Announcements {
         context: CheckContext,
         existing: Option<Uuid>,
         change: Edit<(Input, i64), i64>,
+        request_key: Option<Uuid>,
     ) -> Result<Uuid, Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_admin::rbac::authorize_mutation_with_resources(
@@ -184,15 +199,15 @@ impl Announcements {
         auth.check_in(&mut tx, context, Permission::Access).await?;
         auth.check_in(&mut tx, context, Permission::ManagePortalAnnouncements)
             .await?;
-        let id = existing.unwrap_or_else(Uuid::now_v7);
-        let target = Target::Announcement(id);
+
         let (input, version, restored_from) = match change {
             Edit::Save((input, version)) => (input, version, None),
             Edit::Restore { source, form } => {
                 if form.expected_revision < 1 {
                     return Err(revisions::Error::Invalid.into());
                 }
-                let snapshot = target.snapshot(&mut tx, source).await?;
+                let id = existing.ok_or(Error::Invalid)?;
+                let snapshot = Target::Announcement(id).snapshot(&mut tx, source).await?;
                 (
                     Input::draft_from(&snapshot)?,
                     form.expected_revision,
@@ -201,6 +216,27 @@ impl Announcements {
             }
         };
         input.validate()?;
+        let id = if let Some(id) = existing {
+            id
+        } else {
+            match create_receipt::reserve(
+                &mut tx,
+                "announcement",
+                context.account,
+                request_key,
+                json!(&input),
+            )
+            .await
+            .map_err(|error| match error {
+                create_receipt::Error::Invalid => Error::Invalid,
+                create_receipt::Error::Conflict => Error::Conflict,
+                create_receipt::Error::Storage(error) => error.into(),
+            })? {
+                Receipt::Fresh(id) => id,
+                Receipt::Replay(id) => return Ok(id),
+            }
+        };
+        let target = Target::Announcement(id);
         let (before, same_publication, previous_source) = if existing.is_some() {
             type StoredVersion = (i64, String, bool, Option<OffsetDateTime>);
             let current: Option<StoredVersion> = sqlx::query_as(

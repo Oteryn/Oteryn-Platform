@@ -157,7 +157,9 @@ async fn check_monitoring_routes(
     let issuer = TcpListener::bind("127.0.0.1:0")?;
     let address = public.local_addr()?;
     let issuer_address = issuer.local_addr()?;
-    drop((public, issuer));
+    // Keep the disabled admission bind occupied throughout public startup.
+    drop(public);
+    let issuer_keys = tempfile::tempdir()?;
     let mut serve = Role(
         Command::new(env!("CARGO_BIN_EXE_oteryn-portal"))
             .env_clear()
@@ -166,6 +168,23 @@ async fn check_monitoring_routes(
             .env("OTERYN_BIND", address.to_string())
             .env("OTERYN_PUBLIC_ORIGIN", format!("http://{address}"))
             .env("PORTAL_NATIVE_ADMISSION_BIND", issuer_address.to_string())
+            .env(
+                "PORTAL_GATEWAY_TOKEN_SHA256_FILE",
+                issuer_keys.path().join("missing-hash"),
+            )
+            .env("PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED", "true")
+            .env(
+                "PORTAL_NATIVE_ADMISSION_KEY_CUSTODY_FILE",
+                issuer_keys.path().join("missing-custody"),
+            )
+            .env(
+                "PORTAL_NATIVE_ADMISSION_KEY_WRAPPING_KEY_FILE",
+                issuer_keys.path().join("missing-wrapping"),
+            )
+            .env(
+                "GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY",
+                issuer_keys.path(),
+            )
             .env("OTERYN_METRICS_TOKEN", "synthetic-observer-token")
             .arg("serve")
             .stdout(Stdio::null())
@@ -210,7 +229,12 @@ async fn check_monitoring_routes(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn release_gateway_uses_the_flagged_issuer_readiness_and_times_out()
 -> Result<(), Box<dyn std::error::Error>> {
-    use axum::{Router, http::StatusCode, routing::get};
+    use axum::{
+        Router,
+        http::{HeaderMap, StatusCode, header},
+        response::IntoResponse,
+        routing::get,
+    };
     use std::sync::{
         Arc,
         atomic::{AtomicU16, Ordering},
@@ -224,12 +248,25 @@ async fn release_gateway_uses_the_flagged_issuer_readiness_and_times_out()
             "/release/health",
             get({
                 let state = state.clone();
-                move || async move {
+                move |headers: HeaderMap| async move {
+                    if headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        != Some("Bearer synthetic-test-token")
+                    {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
                     let status = state.load(Ordering::Relaxed);
                     if status == 0 {
                         std::future::pending::<()>().await;
                     }
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+                    if status == 302 {
+                        return (StatusCode::FOUND, [(header::LOCATION, "/health")])
+                            .into_response();
+                    }
+                    StatusCode::from_u16(status)
+                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+                        .into_response()
                 }
             }),
         );
@@ -260,6 +297,11 @@ async fn release_gateway_uses_the_flagged_issuer_readiness_and_times_out()
         .status
         .success()
     );
+    std::fs::write(token.path(), "wrong-test-token")?;
+    assert!(!check(&base, &enabled)?.status.success());
+    std::fs::write(token.path(), "synthetic-test-token")?;
+    state.store(302, Ordering::Relaxed);
+    assert!(!check(&base, &enabled)?.status.success());
     state.store(503, Ordering::Relaxed);
     assert!(!check(&base, &enabled)?.status.success());
     assert!(check(&base, &[])?.status.success());

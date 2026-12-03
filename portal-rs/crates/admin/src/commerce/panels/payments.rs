@@ -5,7 +5,7 @@ use super::{
 };
 use crate::commerce::{
     Command,
-    configured::{RefundRoute, configured_coin_refunds, refund_route_in},
+    configured::{RefundRoute, refund_route_in},
     http::Locale,
 };
 use crate::{
@@ -40,7 +40,7 @@ pub fn routes(pool: PgPool) -> Router {
     if enabled("OTERYN_PANEL_PAYMENTS_ENABLED")
         && enabled("OTERYN_ADMIN_COMMERCE")
         && enabled("OTERYN_PAYMENTS_ENABLED")
-        && let Some(policy) = configured_coin_refunds(pool)
+        && let Some(policy) = Dispatch::configured(pool, |key| std::env::var(key).ok())
     {
         return router.layer(Extension(policy));
     }
@@ -745,6 +745,11 @@ pub(in crate::commerce) async fn record_review(
             }
             if let Subject::Checkout(order) = subject {
                 return checkout_reviews::record(conn, order, payer, actor.account, (request_id, replay.is_some()), version, hash).await;
+            }
+            let active: bool = sqlx::query_scalar("SELECT status='active' FROM accounts WHERE id=$1")
+                .bind(payer).fetch_one(&mut *conn).await?;
+            if !active {
+                return Err(Error::Forbidden);
             }
             lock_evidence(conn, id, payer).await?;
             let observed: Payment = sqlx::query_as(PAYMENTS)

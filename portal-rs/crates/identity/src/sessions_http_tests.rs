@@ -124,11 +124,7 @@ async fn postgres_session_page_csrf_owner_bad_input_and_signout() -> TestResult 
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], "/en/login");
-    assert!(
-        response.headers()[header::SET_COOKIE]
-            .to_str()?
-            .contains("Max-Age=0")
-    );
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
         .bind(account)
         .fetch_one(&db.pool)

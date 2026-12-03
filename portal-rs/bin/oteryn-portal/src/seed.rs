@@ -641,13 +641,13 @@ async fn channel_record(
     tx: &mut sqlx::PgConnection,
     world: Uuid,
     channel: Uuid,
-) -> Result<Value, SeedError> {
-    let row = sqlx::query("SELECT native_route_host, native_route_port, native_route_tls_server_name, native_route_version, native_route_revision, native_login_enabled FROM game_channels WHERE world_id=$1 AND channel_id=$2 FOR UPDATE")
+) -> Result<(Value, Option<String>), SeedError> {
+    let row = sqlx::query("SELECT native_route_host, native_route_port, native_route_tls_server_name, native_route_version, native_route_revision, native_login_enabled, channel_key FROM game_channels WHERE world_id=$1 AND channel_id=$2 FOR UPDATE")
         .bind(world)
         .bind(channel)
         .fetch_one(&mut *tx)
         .await?;
-    Ok(json!({
+    let record = json!({
         "worldId": world.to_string(),
         "channelId": channel.to_string(),
         "host": row.try_get::<Option<String>, _>("native_route_host")?,
@@ -656,7 +656,8 @@ async fn channel_record(
         "version": row.try_get::<Option<i64>, _>("native_route_version")?,
         "routeRevision": row.try_get::<Option<String>, _>("native_route_revision")?,
         "nativeLoginEnabled": row.try_get::<bool, _>("native_login_enabled")?,
-    }))
+    });
+    Ok((record, row.try_get("channel_key")?))
 }
 
 fn tagged(entity: &str, mut record: Value) -> Value {
@@ -671,7 +672,7 @@ async fn channel(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     let mut tx = pool.begin().await?;
     let world = route_world_id(args)?;
     let channel = scope(&mut tx, args, world).await?;
-    let record = channel_record(&mut tx, world, channel).await?;
+    let (record, _) = channel_record(&mut tx, world, channel).await?;
     tx.commit().await?;
     Ok(tagged("channel", record))
 }
@@ -744,6 +745,7 @@ async fn route(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     args.only(&[
         "worldId",
         "channelId",
+        "channelKey",
         "host",
         "port",
         "tlsServerName",
@@ -794,10 +796,14 @@ pub(crate) async fn ensure_route(
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad("nativeLoginEnabled must be a boolean")),
     };
+    let channel_key = args.text("channelKey")?;
+    if channel_key.is_some_and(|key| !admission::channel_key_valid(key)) {
+        return Err(bad("channelKey must use the Registry channel key grammar"));
+    }
     let channel = scope(&mut *tx, args, world).await?;
     let revision = route_revision(version, world, channel, host, port, tls)
         .map_err(|_| SeedError::Unavailable("route revision"))?;
-    let wanted = json!({
+    let mut wanted = json!({
         "worldId": world.to_string(),
         "channelId": channel.to_string(),
         "host": host,
@@ -807,19 +813,33 @@ pub(crate) async fn ensure_route(
         "routeRevision": revision,
         "nativeLoginEnabled": enabled,
     });
-    let current = channel_record(&mut *tx, world, channel).await?;
-    if current == wanted {
-        return Ok((current, wanted));
-    }
-    if current["version"]
-        .as_u64()
-        .is_some_and(|stored| stored >= version)
+    let (mut current, stored_key) = channel_record(&mut *tx, world, channel).await?;
+    let route_changed = current != wanted;
+    if route_changed
+        && current["version"]
+            .as_u64()
+            .is_some_and(|stored| stored >= version)
     {
         return Err(SeedError::Conflict(
             "a route record with this or a higher version exists with other values".into(),
         ));
     }
-    sqlx::query("UPDATE game_channels SET native_route_host=$3, native_route_port=$4, native_route_tls_server_name=$5, native_route_version=$6, native_route_revision=$7, native_login_enabled=$8, updated_at=now() WHERE world_id=$1 AND channel_id=$2")
+    if let Some(key) = &stored_key {
+        if channel_key.is_some_and(|input| input != key) {
+            return Err(SeedError::Conflict(
+                "the channel already has a Registry key".into(),
+            ));
+        }
+        current["channelKey"] = json!(key);
+    }
+    let key = channel_key.or(stored_key.as_deref());
+    if let Some(key) = key {
+        wanted["channelKey"] = json!(key);
+    }
+    if current == wanted {
+        return Ok((current, wanted));
+    }
+    sqlx::query("UPDATE game_channels SET native_route_host=$3, native_route_port=$4, native_route_tls_server_name=$5, native_route_version=$6, native_route_revision=$7, native_login_enabled=$8, channel_key=$9, updated_at=now() WHERE world_id=$1 AND channel_id=$2")
         .bind(world)
         .bind(channel)
         .bind(host)
@@ -828,8 +848,16 @@ pub(crate) async fn ensure_route(
         .bind(i64::try_from(version).map_err(|_| bad("version is too large"))?)
         .bind(&revision)
         .bind(enabled)
+        .bind(key)
         .execute(&mut *tx)
-        .await?;
+        .await
+        .map_err(|error| {
+            if error.as_database_error().and_then(|error| error.constraint()) == Some("game_channels_world_key") {
+                SeedError::Conflict("channelKey already belongs to a channel in this World".into())
+            } else {
+                error.into()
+            }
+        })?;
     Ok((current, wanted))
 }
 

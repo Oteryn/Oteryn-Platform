@@ -36,6 +36,7 @@ const admin=new pg.Client({connectionString:adminURL});await admin.connect();
 for(const name of databases) await executeFixtureDdl(admin.query.bind(admin), 'createDatabase', name);
 const databaseURL=name=>{const url=new URL(adminURL);url.pathname=`/${name}`;return url.toString();};
 const env=withoutPostgresDefaults(process.env);
+env.PORTAL_E2E_MATRIX_PROFILE='local';
 function walk(directory){return fs.readdirSync(directory,{withFileTypes:true}).flatMap(e=>e.isDirectory()?walk(path.join(directory,e.name)):[path.join(directory,e.name)]);}
 for(const file of [...walk(path.join(root,'crates')),...walk(path.join(root,'bin'))].filter(p=>p.endsWith('.rs'))){
  for(const [,key] of fs.readFileSync(file,'utf8').matchAll(/"([A-Z][A-Z0-9_]+_ENABLED)"/g)) env[key]='true';
@@ -140,6 +141,8 @@ function gameCertificate(name, dnsName){
 }
 const commandIdentity='character-commands.e2e.oteryn.test';
 gameCertificate('character-commands', commandIdentity);
+// Exercise a qualified Platform export without claiming live Game enforcement.
+env.PORTAL_SECURITY_REVOCATION_EXPORT_IDENTITY='security-revocation.e2e.oteryn.test';
 const character=gameCertificate('closure-character'),portfolio=gameCertificate('closure-portfolio');
 const createPeer='panels-characters.e2e';
 gameCertificate('panel-character-commands',createPeer);

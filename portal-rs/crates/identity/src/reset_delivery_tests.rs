@@ -137,3 +137,56 @@ async fn forgot_password_replaces_link_after_delivery_exhausts_retries()
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn forgot_password_redelivers_live_proof_once_after_uncertain_delivery()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (legacy, error) in [
+        (true, "reset delivery unavailable"),
+        (false, "lease expired"),
+    ] {
+        let db = db::Database::open().await?.ok_or("PostgreSQL required")?;
+        resend_account(&db.pool).await?;
+        let key = DeliveryKey::parse(&"11".repeat(32)).ok_or("key")?;
+        let browser = ForgotBrowser::open(&db.pool, key.clone()).await?;
+        browser.request(RESET_PRIMARY).await?;
+        let original = queued_reset_tokens(&db.pool, &key)
+            .await?
+            .pop()
+            .ok_or("missing reset")?;
+        let claims = oteryn_db::outbox::claim(&db.pool, 1, 60).await?;
+        let [job] = claims.as_slice() else {
+            return Err("expected one live claim".into());
+        };
+        if legacy {
+            sqlx::query("UPDATE outbox SET mail_reset_issued_at=NULL WHERE id=$1")
+                .bind(job.id)
+                .execute(&db.pool)
+                .await?;
+            assert!(oteryn_db::outbox::finish(&db.pool, job, Some(error), true).await?);
+        } else {
+            sqlx::query("UPDATE outbox SET attempts=max_attempts,leased_until=clock_timestamp() WHERE id=$1")
+                .bind(job.id).execute(&db.pool).await?;
+            assert!(oteryn_db::outbox::claim(&db.pool, 1, 60).await?.is_empty());
+        }
+        browser.request(RESET_PRIMARY).await?;
+        assert_eq!(
+            queued_reset_tokens(&db.pool, &key).await?,
+            [original.clone(), original.clone()]
+        );
+        let retry = oteryn_db::outbox::claim(&db.pool, 1, 60).await?;
+        let [retry] = retry.as_slice() else {
+            return Err("expected one retry claim".into());
+        };
+        assert_ne!(retry.id, job.id);
+        assert!(!oteryn_db::outbox::finish(&db.pool, job, None, false).await?);
+        assert!(oteryn_db::outbox::finish(&db.pool, retry, Some(error), true).await?);
+        browser.request(RESET_PRIMARY).await?;
+        assert_eq!(
+            queued_reset_tokens(&db.pool, &key).await?,
+            [original.clone(), original.clone()]
+        );
+        db.close().await?;
+    }
+    Ok(())
+}

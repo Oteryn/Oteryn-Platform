@@ -54,6 +54,8 @@ requested = Odwołanie oczekuje na rozpatrzenie
 none = Brak odwołania
 permanent = Bezterminowo
 expiry_hint = Pozostaw pole końca puste, aby zapisać karę bezterminową. Musi ją zatwierdzić inny członek zespołu.
+withdrawn = Wycofana
+withdraw_sanction = Wycofaj wniosek o karę bezterminową
 approve_sanction = Zatwierdź karę bezterminową
 appeal_queue = Kolejka odwołań
 appeal_queue_empty = Brak odwołań oczekujących na rozpatrzenie.
@@ -66,13 +68,17 @@ reason_code = Kod publicznego powodu
 game_public_reason = Publiczny powód (do 120 bajtów UTF-8)
 
 character_sanction = Zapisz karę dla postaci
+revoke_character_sanction = Cofnij karę dla postaci
 character-sanction-title = Kary dla postaci
 character_id = UUID postaci gracza
 platform-decision = Decyzja platformy
 game-confirmed-state = Stan potwierdzony przez grę
 platform-local = Tylko na platformie · Kara nie jest egzekwowana w grze
 game-pending = Oczekiwanie na potwierdzenie z gry
-game-confirmed = Decyzja potwierdzona przez grę
+game-applied = Gra zastosowała karę
+game-replaced = Gra zastąpiła karę
+game-revoked = Gra uchyliła karę
+game-expired = Gra potwierdziła wygaśnięcie kary
 game-rejected = Gra odrzuciła polecenie
 tickets-title = Kolejka spraw pomocy
 reports-title = Zgłoszenia graczy
@@ -117,3 +123,5 @@ moderator_reason = Prywatne uzasadnienie
 
 enforcement-profile = Sankcja postaci
 game-request = Ostatnie żądanie do gry
+
+game-confirmed = Decyzja potwierdzona przez grę

@@ -69,19 +69,15 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
     {
         return Redirect::to("/admin").into_response();
     }
-    if auth_path(path) {
-        let destination = if login_path(path) && request.method() == Method::GET {
-            request.uri().query().map(|query| {
-                serde_urlencoded::from_str::<LoginQuery>(query)
-                    .ok()
-                    .and_then(|input| {
-                        oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| "/admin".to_owned())
-            })
-        } else {
-            None
-        };
+    if auth_path(path)
+        || (unlocalized(path) == "/account/sudo"
+            && crate::credentials_http::is_sanction_confirmation(request.uri()))
+    {
+        let destination = login_path(path)
+            .then(|| request.uri().query())
+            .flatten()
+            .and_then(|query| serde_urlencoded::from_str::<LoginQuery>(query).ok())
+            .and_then(|input| oteryn_admin::web::admin_return_path(&input.next).map(str::to_owned));
         request.extensions_mut().insert(StaffHost {
             origin: config.csrf_origin(),
             destination,
@@ -153,15 +149,28 @@ pub(crate) async fn shell(
 }
 
 impl StaffHost {
-    pub(crate) async fn remember_return(&self, session: &BrowserSession) -> Result<(), StatusCode> {
-        if self.destination.is_some() {
-            session
-                .set(RETURN, &self.destination)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    pub(crate) fn login_url(language: Language, staff: Option<&Self>) -> String {
+        let path = format!("/{}/login", language.code());
+        if let Some(target) = staff.and_then(Self::destination)
+            && let Ok(query) = serde_urlencoded::to_string([("next", target)])
+        {
+            return format!("{path}?{query}");
         }
-        Ok(())
+        path
     }
+
+    pub(crate) fn destination(&self) -> Option<&str> {
+        self.destination.as_deref()
+    }
+}
+
+pub(crate) fn redirect_to_admin(target: Option<&str>) -> Response {
+    Redirect::to(
+        target
+            .and_then(oteryn_admin::web::admin_return_path)
+            .unwrap_or("/admin"),
+    )
+    .into_response()
 }
 
 /// Carry the staff-only target across the rotation that starts an MFA challenge.
@@ -191,13 +200,7 @@ pub(crate) async fn return_after_login(session: &BrowserSession) -> Result<Respo
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     }
-    Ok(Redirect::to(
-        target
-            .as_deref()
-            .and_then(oteryn_admin::web::admin_return_path)
-            .unwrap_or("/admin"),
-    )
-    .into_response())
+    Ok(redirect_to_admin(target.as_deref()))
 }
 
 pub(crate) fn title(language: Language) -> String {

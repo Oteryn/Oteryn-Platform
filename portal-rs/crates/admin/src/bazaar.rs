@@ -16,7 +16,8 @@ use oteryn_bazaar::moderation::{self, StaffCommand, web::Locale};
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::PgPool;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+use tokio::time::Instant;
 use uuid::Uuid;
 #[cfg(test)]
 #[path = "bazaar_tests.rs"]
@@ -78,13 +79,29 @@ impl<A: AccountStateReader> StaffBazaar<A> {
     }
     pub async fn execute(&self, context: CheckContext, command: StaffCommand) -> Result<(), Error> {
         self.check(context).await?;
-        let mut tx = self.pool.begin().await?;
-        crate::rbac::mutation_budget(&mut tx).await?;
+        let budget = Duration::from_secs(3);
+        oteryn_db::with_transaction_deadline(
+            &self.pool,
+            Instant::now() + budget,
+            budget,
+            budget,
+            async |tx| self.execute_in(tx, context, command).await,
+        )
+        .await
+    }
+
+    async fn execute_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        context: CheckContext,
+        command: StaffCommand,
+    ) -> Result<(), Error> {
+        crate::rbac::mutation_budget(tx).await?;
         // Bazaar globally locks its exclusive staff moderation gate/target before accounts.
         // Start the shared budget before that first domain lock; the canonical
         // helper retains it while locking ordered accounts and then RBAC.
         let resource_command = command.clone();
-        crate::rbac::lock_mutation_resources_with::<Error, _>(&mut tx, move |connection| {
+        crate::rbac::lock_mutation_resources_with::<Error, _>(tx, move |connection| {
             Box::pin(async move {
                 moderation::lock_staff_target(connection, &resource_command).await?;
                 Ok(())
@@ -92,25 +109,24 @@ impl<A: AccountStateReader> StaffBazaar<A> {
         })
         .await?;
         crate::rbac::authorize_mutation(
-            &mut tx,
+            tx,
             &[context.account],
             &self.auth,
             context,
             &[Permission::Access, Permission::ManageMarketplace],
         )
         .await?;
-        self.check_in(&mut tx, context).await?;
-        let before = snapshot(&mut tx, command.target()).await?;
-        let outcome = moderation::execute_staff(&mut tx, context.account, &command).await?;
-        self.check_in(&mut tx, context).await?;
+        self.check_in(tx, context).await?;
+        let before = snapshot(tx, command.target()).await?;
+        let outcome = moderation::execute_staff(tx, context.account, &command).await?;
+        self.check_in(tx, context).await?;
         if outcome == moderation::StaffOutcome::Replay {
-            tx.commit().await?;
             return Ok(());
         }
-        let mut after = snapshot(&mut tx, command.target()).await?;
+        let mut after = snapshot(tx, command.target()).await?;
         after["reason"] = Value::String(command.reason().to_owned());
         audit::append(
-            &mut tx,
+            tx,
             Entry {
                 context: AuditContext {
                     actor: Some(context.account),
@@ -123,8 +139,7 @@ impl<A: AccountStateReader> StaffBazaar<A> {
             },
         )
         .await?;
-        self.check_in(&mut tx, context).await?;
-        tx.commit().await?;
+        self.check_in(tx, context).await?;
         Ok(())
     }
 }

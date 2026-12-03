@@ -1,4 +1,4 @@
-use super::{Error, Preferences, Service};
+use super::{Error, Preferences, SaveConditions, Service};
 use askama::Template;
 use axum::{
     body::Bytes,
@@ -20,6 +20,8 @@ struct Page<'a> {
     main: String,
     save: String,
     value: Preferences,
+    baseline: String,
+    conflict: Option<String>,
     labels: Vec<String>,
 }
 fn labels(lang: &str) -> Vec<String> {
@@ -76,6 +78,7 @@ fn failure(error: Error, lang: &str) -> Response {
     let (status, key) = match error {
         Error::NotFound => (StatusCode::NOT_FOUND, "missing"),
         Error::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        Error::Conflict => (StatusCode::CONFLICT, "conflict"),
         Error::BadInput => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::RateLimited => {
             let chrome =
@@ -105,14 +108,14 @@ fn private(mut response: Response) -> Response {
     );
     response
 }
-fn preflight(account: Option<Uuid>, lang: &str) -> Result<Uuid, Box<Response>> {
+fn preflight<T>(browser: Option<T>, lang: &str) -> Result<T, Box<Response>> {
     if !matches!(lang, "pl" | "en") {
         return Err(Box::new(StatusCode::BAD_REQUEST.into_response()));
     }
     if std::env::var("OTERYN_CHARACTER_PROFILES_ENABLED").as_deref() != Ok("true") {
         return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
     }
-    account.ok_or_else(|| Box::new(Redirect::to(&format!("/{lang}/login")).into_response()))
+    browser.ok_or_else(|| Box::new(Redirect::to(&format!("/{lang}/login")).into_response()))
 }
 /// The mounting router supplies the session account and CSRF token, never form fields.
 pub async fn edit(
@@ -122,7 +125,7 @@ pub async fn edit(
     name: &str,
     csrf: &str,
 ) -> Response {
-    private(edit_inner(pool, account, lang, name, csrf).await)
+    private(edit_inner(pool, account, lang, name, csrf, false).await)
 }
 async fn edit_inner(
     pool: &PgPool,
@@ -130,6 +133,7 @@ async fn edit_inner(
     lang: &str,
     name: &str,
     csrf: &str,
+    conflict: bool,
 ) -> Response {
     let account = match preflight(account, lang) {
         Ok(v) => v,
@@ -148,12 +152,22 @@ async fn edit_inner(
             guild: text(lang, "guild"),
             main: text(lang, "main"),
             save: text(lang, "save"),
+            baseline: value.baseline(),
+            conflict: conflict.then(|| text(lang, "conflict")),
             value,
             labels: labels(lang),
         })
         .render()
         {
-            Ok(html) => Html(html).into_response(),
+            Ok(html) => (
+                if conflict {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::OK
+                },
+                Html(html),
+            )
+                .into_response(),
             Err(_) => failure(Error::Unavailable, lang),
         },
         Err(e) => failure(e, lang),
@@ -162,6 +176,7 @@ async fn edit_inner(
 struct Form {
     preferences: Preferences,
     rendered_hide_all: Option<bool>,
+    baseline: Option<String>,
 }
 
 fn parse(body: &[u8]) -> Result<Form, Error> {
@@ -179,6 +194,7 @@ fn parse(body: &[u8]) -> Result<Form, Error> {
         ..Preferences::default()
     };
     let mut rendered_hide_all = None;
+    let mut baseline = None;
     let mut seen = std::collections::HashSet::new();
     for (key, value) in fields {
         if !seen.insert(key.clone()) {
@@ -186,6 +202,12 @@ fn parse(body: &[u8]) -> Result<Form, Error> {
         }
         match key.as_str() {
             "_csrf" => {}
+            "baseline" => {
+                if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(Error::BadInput);
+                }
+                baseline = Some(value);
+            }
             "comment" => {
                 p.comment = value.replace("\r\n", "\n");
             }
@@ -231,6 +253,7 @@ fn parse(body: &[u8]) -> Result<Form, Error> {
     Ok(Form {
         preferences: p,
         rendered_hide_all,
+        baseline,
     })
 }
 
@@ -240,16 +263,26 @@ pub(super) async fn save_form(
     name: &str,
     body: &[u8],
     now: i64,
+    session_hash: &[u8],
 ) -> Result<(), Error> {
     let form = parse(body)?;
     let submitted = form.preferences.hide_all_characters;
-    // Forms rendered before the baseline field was added can still save character edits.
     let account_hide = form
         .rendered_hide_all
         .filter(|&rendered| rendered != submitted)
         .map(|_| submitted);
     service
-        .update_with_account_hide(account, name, form.preferences, account_hide, now)
+        .update_with_account_hide(
+            account,
+            name,
+            form.preferences,
+            now,
+            SaveConditions {
+                account_hide,
+                baseline: Some(form.baseline.as_deref().unwrap_or_default()),
+                session_hash: Some(session_hash),
+            },
+        )
         .await
 }
 /// Verify ownership before spending a shared HTTP quota. The save transaction
@@ -271,17 +304,22 @@ pub async fn authorize_update(
 /// The mounting router must enforce session CSRF before this browser mutation.
 pub async fn update(
     pool: &PgPool,
-    account: Option<Uuid>,
+    browser: Option<(Uuid, Vec<u8>)>,
     lang: &str,
     name: &str,
     body: Bytes,
+    csrf: &str,
 ) -> Response {
     let result = async {
-        let account = preflight(account, lang).map_err(|r| *r)?;
+        let (account, hash) = preflight(browser, lang).map_err(|r| *r)?;
         let time = now().map_err(|e| failure(e, lang))?;
-        save_form(&service(pool), account, name, &body, time)
-            .await
-            .map_err(|e| failure(e, lang))?;
+        match save_form(&service(pool), account, name, &body, time, &hash).await {
+            Ok(()) => {}
+            Err(Error::Conflict) => {
+                return Ok(edit_inner(pool, Some(account), lang, name, csrf, true).await);
+            }
+            Err(error) => return Err(failure(error, lang)),
+        }
         let segment: String = name
             .bytes()
             .map(|b| {
@@ -412,6 +450,8 @@ mod tests {
             title: text("en", "title"),
             name: "<script>".into(),
             csrf: "secret",
+            baseline: Preferences::default().baseline(),
+            conflict: None,
             guild: text("en", "guild"),
             main: text("en", "main"),
             save: text("en", "save"),

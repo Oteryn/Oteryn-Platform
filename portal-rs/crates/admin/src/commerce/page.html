@@ -79,7 +79,7 @@
 <section class="op-stack" aria-labelledby="payment-qualification">
   <h2 id="payment-qualification">{{locale.text("qualification-title")}}</h2>
   <dl class="op-card">
-    <dt>{{locale.text("qualification-live")}}</dt><dd>{{locale.text("qualification-live-unavailable")}}</dd>
+    <dt>{{locale.text("qualification-live")}}</dt><dd>{{view.live}}</dd>
     <dt>{{locale.text("qualification-checkout")}}</dt><dd>{{view.checkout}}</dd>
     <dt>{{locale.text("qualification-webhook")}}</dt><dd>{{view.webhook}}</dd>
   </dl>
@@ -105,11 +105,11 @@
   {% endif %}
   {% if view.event_id.is_some() %}
   <article class="op-card op-stack" aria-label="{{locale.text("qualification-webhook")}}">
-    {% if let Some(facts) = view.event %}
+    {% for facts in view.event %}
     <dl>
       {% for fact in facts %}<dt>{{fact.label}}</dt><dd>{{fact.value}}</dd>{% endfor %}
     </dl>
-    {% else %}<p>{{locale.text("qualification-no-event")}}</p>{% endif %}
+    {% else %}<p>{{locale.text("qualification-no-event")}}</p>{% endfor %}
   </article>
   {% endif %}
 </section>

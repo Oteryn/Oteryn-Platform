@@ -559,7 +559,13 @@ async fn mark_read(
         Err(rejection) => return rejection.into_response(),
     };
     match t
-        .load_page(owner, false, id, form.after, Acknowledge::Reply(form.reply))
+        .load_page(
+            owner,
+            false,
+            id,
+            form.after,
+            Acknowledge::Reply(form.reply, &session),
+        )
         .await
     {
         Ok(_) => redirect(&language, false, id),
@@ -667,12 +673,13 @@ async fn create(
         return limiter_response(e, &language);
     }
     match t
-        .create(
+        .create_with_session(
             account,
             form.request_key,
             &form.category,
             &form.subject,
             &form.body,
+            Some(&session),
         )
         .await
     {
@@ -800,9 +807,6 @@ async fn mutate(
         return limiter_response(e, &language);
     }
     let reason = form.reason.as_deref();
-    if staff.is_some() && !reason.is_some_and(|reason| valid_text(reason, 500)) {
-        return fail(Error::Invalid, &language);
-    }
     let change = if reply {
         Change::Reply {
             body: &form.body,
@@ -812,7 +816,13 @@ async fn mutate(
         Change::Status(&form.status)
     };
     match t
-        .change_direct(account, staff, (id, form.lock_version), change, reason)
+        .change_direct(
+            account,
+            staff,
+            (id, form.lock_version),
+            change,
+            (reason, Some(&session)),
+        )
         .await
     {
         Ok(_) => redirect(&language, staff.is_some(), id),

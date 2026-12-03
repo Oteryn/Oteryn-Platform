@@ -55,10 +55,15 @@ pub(in crate::news) fn public_routes(pool: PgPool, origin: &str) -> Router {
         .with_state(pool)
 }
 
-pub(in crate::news) fn staff_routes(pool: PgPool) -> Router {
+pub(in crate::news) fn staff_routes(pool: PgPool, public_origin: &str) -> Router {
     Router::new()
         .route("/admin/news/discussions", get(queue))
-        .route("/admin/news/discussions/{id}", get(detail).post(review))
+        .route(
+            "/admin/news/discussions/{id}",
+            get(detail).post(review).layer(Extension(PublicOrigin(
+                public_origin.trim_end_matches('/').to_owned(),
+            ))),
+        )
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn(private))
         .with_state(pool)
@@ -302,6 +307,7 @@ struct History {
     config = "src/pages/askama.toml"
 )]
 struct ReviewPage<'a> {
+    public_origin: String,
     lang: &'a str,
     id: Uuid,
     reply: ReviewReply,
@@ -323,8 +329,12 @@ impl ReviewPage<'_> {
     }
 }
 
+#[derive(Clone)]
+struct PublicOrigin(String);
+
 async fn detail(
     State(pool): State<PgPool>,
+    Extension(PublicOrigin(public_origin)): Extension<PublicOrigin>,
     Extension(session): Extension<BrowserSession>,
     Extension(context): Extension<CheckContext>,
     Path(id): Path<Uuid>,
@@ -361,6 +371,7 @@ async fn detail(
         _ => vec![],
     };
     render(ReviewPage {
+        public_origin,
         lang: query.lang(),
         id,
         reply,

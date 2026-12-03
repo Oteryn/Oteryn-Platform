@@ -1,13 +1,15 @@
 title = Sanction history
 back = Back to sanction history
 empty = There are no sanctions on this page.
+character = Character
 category = Type
 warning = Warning
 restriction = Restriction
 suspension = Suspension
+MUTE = Chat mute
+JAIL = Jail
 state = Sanction status
 platform-decision = Platform decision
-character = Character
 mute = Mute
 jail = Jail
 game-outcome = Latest Game command

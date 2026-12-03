@@ -54,7 +54,10 @@ where
         .layer(DefaultBodyLimit::max(4096))
         .layer(axum::middleware::map_response(
             move |mut response: Response| {
-                if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+                if matches!(
+                    response.status(),
+                    StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT
+                ) {
                     response.extensions_mut().insert(rendered_page.clone());
                 }
                 std::future::ready(response)
@@ -72,6 +75,7 @@ where
 struct Input {
     #[serde(rename = "_csrf")]
     _csrf: String,
+    baseline: Option<String>,
     display_name: String,
     locale: String,
 }
@@ -93,6 +97,8 @@ struct Page<'a> {
     name: &'a str,
     locale: &'a str,
     invalid: bool,
+    conflict: bool,
+    baseline: String,
     saved: bool,
     back_to_overview: bool,
 }
@@ -116,8 +122,8 @@ enum Error {
 async fn settings(
     pool: &PgPool,
     session: &DisplaySession,
-    edits: Option<[Edit; 2]>,
-) -> Result<staff_account::Details, Error> {
+    edits: Option<(Option<String>, [Edit; 2])>,
+) -> Result<(staff_account::Details, bool), Error> {
     let mut tx = pool.begin().await?;
     // Identity changes take the account lock before touching sessions.
     let id: Option<Uuid> = sqlx::query_scalar(
@@ -143,7 +149,10 @@ async fn settings(
     let mut current = staff_account::details(&mut tx, id)
         .await?
         .ok_or(Error::Denied)?;
-    if let Some(edits) = edits {
+    if let Some((expected, edits)) = edits {
+        if expected.as_deref() != Some(&baseline(&current)) {
+            return Ok((current, true));
+        }
         let mut changed = false;
         for edit in edits {
             changed |= edit.apply(&mut tx, id, &current).await?;
@@ -155,7 +164,15 @@ async fn settings(
         }
     }
     tx.commit().await?;
-    Ok(current)
+    Ok((current, false))
+}
+
+fn baseline(current: &staff_account::Details) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(current.value(Field::Locale));
+    hash.update(current.value(Field::DisplayName));
+    format!("{:x}", hash.finalize())
 }
 
 fn failure(lang: &str, error: Error) -> Response {
@@ -170,6 +187,7 @@ fn render(
     csrf: &str,
     current: &staff_account::Details,
     invalid: bool,
+    conflict: bool,
     saved: bool,
 ) -> Response {
     let page = Page {
@@ -178,12 +196,16 @@ fn render(
         name: current.value(Field::DisplayName),
         locale: current.value(Field::Locale),
         invalid,
+        conflict,
+        baseline: baseline(current),
         saved,
         back_to_overview: oteryn_identity::navigation::overview_enabled(),
     };
     match page.render() {
         Ok(html) => (
-            if invalid {
+            if conflict {
+                StatusCode::CONFLICT
+            } else if invalid {
                 StatusCode::UNPROCESSABLE_ENTITY
             } else {
                 StatusCode::OK
@@ -215,18 +237,22 @@ where
     };
     let updating = input.is_some();
     let edits = match input {
-        Some(Ok(Form(input))) => input.edits().map(Some).map_err(|_| ()),
+        Some(Ok(Form(input))) => input
+            .edits()
+            .map(|edits| Some((input.baseline, edits)))
+            .map_err(|_| ()),
         Some(Err(_)) => Err(()),
         None => Ok(None),
     };
     let invalid = edits.is_err();
     match settings(&web.pool, &session, edits.ok().flatten()).await {
-        Ok(current) => render(
+        Ok((current, conflict)) => render(
             &lang,
             &session.csrf,
             &current,
             invalid,
-            updating && !invalid,
+            conflict,
+            updating && !invalid && !conflict,
         ),
         Err(error) => failure(&lang, error),
     }

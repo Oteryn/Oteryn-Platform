@@ -1333,7 +1333,7 @@ impl oteryn_admin::support::GameSanctionIssuer for StaffIssuer {
                 Ok(Some(_)) => {
                     crate::tickets::staff::notify(
                         tx,
-                        &self.notifications,
+                        Some(&self.notifications),
                         sanction.target,
                         |locale| {
                             let label = crate::reports::web::Locale::from(locale).text("active");
@@ -1431,6 +1431,7 @@ macro_rules! latest_projection {
          LEFT JOIN LATERAL (
             SELECT state,received_at,receipt_revision,result_digest,convert_from(result,'UTF8')::jsonb AS body
             FROM support_enforcement_current_results WHERE operation_id=c.operation_id
+              AND convert_from(result,'UTF8')::jsonb->>'command_digest'=c.command_digest
             ORDER BY receipt_revision DESC LIMIT 1
          ) r ON true
          LEFT JOIN LATERAL (
@@ -1484,15 +1485,20 @@ pub(crate) async fn staff_appeal_state(
         .execute(&mut *tx)
         .await
         .map_err(|_| StaffError::Unavailable)?;
-    let (current, character, profile, managed_by_console): (
+    let (current, account, character, profile, managed_by_console, typed, command_revision): (
         i64,
+        Uuid,
         Option<Uuid>,
         Option<String>,
         bool,
+        bool,
+        Option<i64>,
     ) = sqlx::query_as(
-        "SELECT q.lock_version,coalesce(s.enforcement_character_id,q.character_id),
-                coalesce(s.enforcement_profile,q.profile),s.enforcement_profile IS NOT NULL
+        "SELECT q.lock_version,q.account_id,coalesce(s.enforcement_character_id,q.character_id),
+                coalesce(s.enforcement_profile,q.profile),s.enforcement_profile IS NOT NULL,
+                d.id IS NOT NULL,d.command_revision
          FROM support_staff_sanction_queue q LEFT JOIN sanctions s ON s.id=q.id
+         LEFT JOIN support_enforcement_decisions d ON d.id=q.id
          WHERE q.id=$1",
     )
     .bind(id)
@@ -1503,22 +1509,29 @@ pub(crate) async fn staff_appeal_state(
     if current != version {
         return Err(StaffError::Conflict);
     }
-    let (Some(character_id), Some(profile)) = (character, profile) else {
+    let Some(character_id) = character else {
         return Ok(None);
     };
-    let profile = match profile.as_str() {
-        "MUTE" => EnforcementProfile::Mute,
-        "JAIL" => EnforcementProfile::Jail,
-        _ => return Ok(None),
+    let profile = match profile.as_deref() {
+        Some("MUTE") => EnforcementProfile::Mute,
+        Some("JAIL") => EnforcementProfile::Jail,
+        _ => return Err(StaffError::Unavailable),
     };
     let head: Option<Latest> = sqlx::query_as(concat!(
         "WITH stream_head AS (
             SELECT * FROM support_enforcement_commands
-            WHERE sanction_stream_id=$1 ORDER BY position DESC LIMIT 1
+            WHERE sanction_stream_id=$1 AND account_id=$2 AND character_id=$3 AND profile=$4
+              AND (NOT $5 OR decision_revision=$6)
+            ORDER BY decision_revision DESC,position DESC LIMIT 1
          ) ",
         latest_projection!()
     ))
     .bind(id)
+    .bind(account)
+    .bind(character_id)
+    .bind(profile.as_str())
+    .bind(typed)
+    .bind(command_revision)
     .fetch_optional(&mut *tx)
     .await
     .map_err(|_| StaffError::Unavailable)?;
@@ -1528,7 +1541,8 @@ pub(crate) async fn staff_appeal_state(
         .map_or(StateLabel::Unconfirmed, Latest::confirmed_state);
     let outcome = match head {
         Some(head) => head.staff_outcome()?,
-        None => EnforcementOutcome::PlatformLocal,
+        None if command_revision.is_none() => EnforcementOutcome::PlatformLocal,
+        None => return Err(StaffError::Unavailable),
     };
     Ok(Some(CharacterEnforcement {
         character_id,
@@ -1536,15 +1550,16 @@ pub(crate) async fn staff_appeal_state(
         outcome,
         confirmed,
         managed_by_console,
+        typed,
     }))
 }
 
 impl Latest {
     fn staff_outcome(self) -> Result<EnforcementOutcome, StaffError> {
-        let Some(state) = self.state.as_deref() else {
+        if self.receipt_revision.is_none() && self.state.is_none() && self.result_digest.is_none() {
             return Ok(EnforcementOutcome::Pending);
-        };
-        let state = match state {
+        }
+        let state = match self.state.as_deref().ok_or(StaffError::Unavailable)? {
             "ACCEPTED_PENDING" => EnforcementResultState::AcceptedPending,
             "APPLIED" => EnforcementResultState::Applied,
             "REPLACED" => EnforcementResultState::Replaced,
@@ -2064,7 +2079,7 @@ pub(super) async fn persist_typed_decision(
     sqlx::query(
         "INSERT INTO support_character_enforcement_decisions(sanction_id,decision_revision,operation_id,
             profile,character_id,intent,reason_code,decided_at_ms,expires_at_ms,reconcile_at_ms)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,CASE WHEN $6='APPLY' THEN $9 END)",
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint,CASE WHEN $6='APPLY' THEN $9::bigint END)",
     )
     .bind(command.sanction_stream_id)
     .bind(command.decision_revision)

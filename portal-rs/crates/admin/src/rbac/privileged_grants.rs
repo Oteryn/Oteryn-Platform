@@ -69,6 +69,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         target: Uuid,
         role: Uuid,
         reason: &'static str,
+        request_key: Option<Uuid>,
     ) -> Result<(), Error> {
         if target.is_nil() || role.is_nil() {
             return Err(Error::InvalidInput);
@@ -86,7 +87,22 @@ impl<A: AccountStateReader> Authorizer<A> {
             return Err(Error::Denied);
         }
         let (role_key, permissions) = protected_role_snapshot(&mut tx, role).await?;
-        let id = Uuid::now_v7();
+        let id = match crate::create_receipt::reserve(
+            &mut tx,
+            "privileged_grant",
+            context.account,
+            request_key,
+            json!([target, role, reason]),
+        )
+        .await
+        .map_err(|error| match error {
+            crate::create_receipt::Error::Invalid => Error::InvalidInput,
+            crate::create_receipt::Error::Conflict => Error::Conflict,
+            crate::create_receipt::Error::Storage(error) => error.into(),
+        })? {
+            crate::create_receipt::Receipt::Fresh(id) => id,
+            crate::create_receipt::Receipt::Replay(_) => return Ok(()),
+        };
         let created = sqlx::query(
             "INSERT INTO privileged_role_grants (id, target, role, requester, role_key, permissions)
              SELECT $1,$2,$3,$4,$5,$6

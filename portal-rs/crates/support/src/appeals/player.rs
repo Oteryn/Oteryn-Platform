@@ -1,6 +1,7 @@
 //! Owner-scoped history for confirmed Platform sanctions.
 use super::{Action, Appeals, Error, Status};
 use crate::sanctions::valid_id;
+use oteryn_web::session::BrowserSession;
 use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -27,9 +28,38 @@ pub(super) struct Sanction {
 }
 
 const HISTORY: &str = "
-    SELECT s.id, s.category, s.public_reason, s.effective_at, s.expires_at,
-        lower(s.enforcement_profile) AS enforcement_profile,
-        s.enforcement_character_id AS character_id,
+    WITH decisions AS (
+        SELECT id, account_id, category, status, public_reason, effective_at, expires_at,
+               acknowledged_at, lock_version, created_at, enforcement_character_id AS character_id, enforcement_profile
+        FROM sanctions
+        WHERE account_id = $1 AND ($2::uuid IS NULL OR id = $2)
+          AND status <> 'pending' AND (expires_at IS NOT NULL OR approved_by IS NOT NULL)
+        UNION ALL
+        SELECT id, account_id, profile, CASE WHEN revoked THEN 'revoked' ELSE 'active' END,
+               public_reason, to_timestamp(effective_at_ms / 1000.0),
+               to_timestamp(expires_at_ms / 1000.0), NULL, revision, created_at, character_id, profile
+        FROM support_enforcement_decisions
+        WHERE account_id = $1 AND ($2::uuid IS NULL OR id = $2)
+          AND NOT EXISTS (SELECT 1 FROM sanctions WHERE id = support_enforcement_decisions.id)
+        UNION ALL
+        SELECT a.sanction_id, a.owner_id, CASE d.kind WHEN 1 THEN 'MUTE' WHEN 2 THEN 'JAIL' END,
+               CASE WHEN d.revoked THEN 'revoked' ELSE 'active' END, d.reason_text,
+               to_timestamp(d.starts_at_ms / 1000.0), to_timestamp(d.ends_at_ms / 1000.0),
+               NULL, d.decision_revision, a.created_at, d.character_id, CASE d.kind WHEN 1 THEN 'MUTE' WHEN 2 THEN 'JAIL' END
+        FROM support_appeal_workflows a
+        JOIN LATERAL (
+            SELECT account_id, character_id, kind, revoked, reason_text, starts_at_ms, ends_at_ms, decision_revision
+            FROM support_sanction_export_revisions
+            WHERE sanction_stream_id = a.sanction_id ORDER BY decision_revision DESC LIMIT 1
+        ) d ON d.account_id = a.owner_id AND d.kind IN (1, 2)
+        WHERE a.owner_id = $1 AND ($2::uuid IS NULL OR a.sanction_id = $2)
+          AND NOT a.typed_enforcement
+          AND NOT EXISTS (SELECT 1 FROM sanctions WHERE id = a.sanction_id)
+          AND NOT EXISTS (SELECT 1 FROM support_enforcement_decisions WHERE id = a.sanction_id)
+    )
+    SELECT s.id, s.category, s.character_id, s.public_reason, s.effective_at, s.expires_at,
+        CASE WHEN s.category IN ('MUTE','JAIL') THEN s.category
+             ELSE lower(s.enforcement_profile) END AS enforcement_profile,
         CASE WHEN c.operation_id IS NOT NULL THEN COALESCE(lower(r.state), 'pending') END AS game_outcome,
         CASE
             WHEN s.status = 'active' AND s.effective_at > statement_timestamp() THEN 'scheduled'
@@ -39,12 +69,12 @@ const HISTORY: &str = "
         COALESCE(a.acknowledged_at, s.acknowledged_at) AS acknowledged_at,
         COALESCE(a.status, 'none') AS appeal_status, a.message, a.outcome,
         s.lock_version + (COALESCE(a.version, 1) - 1) AS version
-    FROM sanctions s
+    FROM decisions s
     LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id AND a.owner_id = s.account_id
     LEFT JOIN LATERAL (
         SELECT operation_id FROM support_enforcement_commands
         WHERE sanction_stream_id = s.id AND account_id = s.account_id
-          AND character_id = s.enforcement_character_id AND profile = s.enforcement_profile
+          AND character_id = s.character_id AND profile = s.enforcement_profile
         ORDER BY decision_revision DESC, position DESC LIMIT 1
     ) c ON true
     LEFT JOIN LATERAL (
@@ -52,7 +82,6 @@ const HISTORY: &str = "
         WHERE operation_id = c.operation_id
         ORDER BY receipt_revision DESC LIMIT 1
     ) r ON true
-    WHERE s.account_id = $1 AND s.status <> 'pending' AND (s.expires_at IS NOT NULL OR s.approved_by IS NOT NULL) AND ($2::uuid IS NULL OR s.id = $2)
     ORDER BY s.created_at DESC, s.id DESC LIMIT $3 OFFSET $4";
 
 impl Sanction {
@@ -107,6 +136,7 @@ pub(super) async fn change(
     id: Uuid,
     expected: i64,
     action: PlayerAction<'_>,
+    session: Option<&BrowserSession>,
 ) -> Result<(), Error> {
     valid_id(id).map_err(|_| Error::Invalid)?;
     if expected < 1 {
@@ -116,42 +146,78 @@ pub(super) async fn change(
     oteryn_db::mutation_budget(&mut tx).await?;
     // Use the same account, sanction, workflow lock order as staff enforcement.
     require_account(&mut tx, owner).await?;
-    let (sanction_version, acknowledged_at): (i64, Option<OffsetDateTime>) = sqlx::query_as(
-        "SELECT lock_version, acknowledged_at FROM sanctions
-         WHERE id = $1 AND account_id = $2 AND status <> 'pending' FOR UPDATE",
+    let admission: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
+        "SELECT acknowledged_at FROM sanctions
+         WHERE id = $1 AND account_id = $2 AND status <> 'pending'
+           AND (expires_at IS NOT NULL OR approved_by IS NOT NULL) FOR UPDATE",
     )
     .bind(id)
     .bind(owner)
     .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(Error::NotFound)?;
-
-    // Older decisions can exist without an appeal row. Initialize on the first write.
-    sqlx::query(
-        "INSERT INTO support_appeal_workflows (sanction_id, owner_id, acknowledged_at)
-         VALUES ($1, $2, $3) ON CONFLICT (sanction_id) DO NOTHING",
-    )
-    .bind(id)
-    .bind(owner)
-    .bind(acknowledged_at)
-    .execute(&mut *tx)
     .await?;
-    let (workflow_version, workflow_acknowledged): (i64, bool) = sqlx::query_as(
-        "SELECT version, acknowledged FROM support_appeal_workflows
-         WHERE sanction_id = $1 AND owner_id = $2 FOR UPDATE",
+    let typed: Option<Uuid> = if admission.is_none() {
+        sqlx::query_scalar(
+            "SELECT id FROM support_enforcement_decisions WHERE id = $1 AND account_id = $2
+             AND NOT EXISTS (SELECT 1 FROM sanctions WHERE id = $1) FOR UPDATE",
+        )
+        .bind(id)
+        .bind(owner)
+        .fetch_optional(&mut *tx)
+        .await?
+    } else {
+        None
+    };
+    if admission.is_some() || typed.is_some() {
+        // Older decisions can exist without an appeal row. Initialize on first write.
+        sqlx::query(
+            "INSERT INTO support_appeal_workflows
+                (sanction_id, owner_id, acknowledged_at, typed_enforcement)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (sanction_id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(owner)
+        .bind(admission.flatten())
+        .bind(typed.is_some())
+        .execute(&mut *tx)
+        .await?;
+    }
+    let workflow_version: i64 = sqlx::query_scalar(
+        "SELECT version FROM support_appeal_workflows
+         WHERE sanction_id = $1 AND owner_id = $2 AND typed_enforcement = $3 FOR UPDATE",
     )
     .bind(id)
     .bind(owner)
+    .bind(typed.is_some())
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;
-    if matches!(action, PlayerAction::Acknowledge)
-        && (workflow_acknowledged || acknowledged_at.is_some())
+    if let Some(session) = session
+        && !session.live_in(&mut tx).await?
     {
+        return Err(Error::NotFound);
+    }
+    if admission.is_none() && typed.is_none() {
+        // Registered N009 decisions can change outside the appeal workflow.
+        // Take the publication fence before checking the latest revision.
+        sqlx::query(
+            "SELECT position FROM support_sanction_export_counter WHERE singleton FOR UPDATE",
+        )
+        .execute(&mut *tx)
+        .await?;
+    }
+    let current: Sanction = sqlx::query_as(HISTORY)
+        .bind(owner)
+        .bind(id)
+        .bind(1_i64)
+        .bind(0_i64)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if matches!(action, PlayerAction::Acknowledge) && current.acknowledged_at.is_some() {
         tx.rollback().await?;
         return Ok(());
     }
-    if sanction_version.checked_add(workflow_version - 1) != Some(expected) {
+    if current.version != expected {
         return Err(Error::Conflict);
     }
     Appeals { enabled: true }

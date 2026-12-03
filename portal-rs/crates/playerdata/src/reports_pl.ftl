@@ -20,3 +20,7 @@ weeks = Wybierz tydzień
 previous-week = Poprzedni tydzień
 next-week = Następny tydzień
 invalid-preference = Sprawdź ustawienie wiadomości e-mail i spróbuj ponownie.
+
+email-withdraw = Wycofaj zgodę na e-maile tygodniowe
+email-unavailable = Wysyłka raportów tygodniowych jest niedostępna.
+email-news-required = Włącz e-maile z aktualnościami w ustawieniach powiadomień, aby otrzymywać raporty tygodniowe.

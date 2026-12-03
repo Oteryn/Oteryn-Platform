@@ -154,6 +154,7 @@ async fn invites_validate_scope_lifetime_and_recipient() {
     let mut lower_actor = verified(restricted);
     lower_actor.session_proof = Some(crate::test_staff::proof(pool, restricted).await.unwrap());
     let input = |email, role, days| NewInvitation {
+        request_key: None,
         email,
         role,
         days,

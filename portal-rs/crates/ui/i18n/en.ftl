@@ -720,3 +720,7 @@ commerce-browser-eligibility = Browser Store checkout
 commerce-request-refund-reason = Payment and provider records support a refund
 commerce-value-approve-reason = Request and supporting records verified
 commerce-value-cancel-reason = Request withdrawn after review
+
+identity-forgot-password = Forgot your password?
+identity-recover-with-key = Recover your account with a recovery key
+identity-recover-email = Recover your email address

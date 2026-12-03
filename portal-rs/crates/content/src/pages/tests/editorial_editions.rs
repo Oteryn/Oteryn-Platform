@@ -103,7 +103,7 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
         pool.clone(),
         oteryn_admin::web::PortalIdentity::configured(pool.clone()),
     )));
-    let app = router(pool.clone());
+    let app = router_with_support_tickets(pool.clone(), true);
     let start = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
     let start = start.format(&time::format_description::well_known::Rfc3339)?;
     let expected_window = crate::editorial::Window::parse(&start, "")?;

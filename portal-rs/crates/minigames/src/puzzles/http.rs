@@ -67,7 +67,7 @@ pub(super) fn configured_world(pool: PgPool) -> WorldStore {
     WorldStore::new(
         pool,
         WorldOptions {
-            enabled: std::env::var("OTERYN_WORLD_ENABLED").as_deref() == Ok("true"),
+            enabled: oteryn_world::configured_world_enabled(),
         },
     )
 }

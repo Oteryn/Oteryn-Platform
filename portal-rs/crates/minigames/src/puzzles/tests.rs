@@ -1842,3 +1842,73 @@ async fn postgres_staged_publication_can_replace_stale_slots_only_before_release
     tx.rollback().await?;
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_configured_puzzle_reads_honor_world_flags() -> TestResult {
+    const MODE: &str = "PORTAL_TEST_PUZZLE_WORLD_MODE";
+    const TEST: &str = "puzzles::tests::postgres_configured_puzzle_reads_honor_world_flags";
+    let Ok(mode) = std::env::var(MODE) else {
+        for (name, primary, legacy) in [
+            ("primary", Some("true"), None),
+            ("legacy", None, Some("1")),
+            ("legacy-veto", Some("true"), Some("0")),
+            ("primary-veto", Some("false"), Some("1")),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args(["--exact", TEST, "--nocapture"])
+                .env(MODE, name)
+                .env("OTERYN_DAILY_PUZZLES_ENABLED", "true")
+                .env_remove("OTERYN_WORLD_ENABLED")
+                .env_remove("PORTAL_WORLD_ENABLED");
+            if let Some(value) = primary {
+                command.env("OTERYN_WORLD_ENABLED", value);
+            }
+            if let Some(value) = legacy {
+                command.env("PORTAL_WORLD_ENABLED", value);
+            }
+            let output = command.output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{name}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return Ok(());
+    };
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    db.publish(Kind::Quiz).await?;
+    let (cookie, _) = db.login().await?;
+    let route = configured_router(db.pool.clone());
+    for lang in ["en", "pl"] {
+        let response = route
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/puzzles"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let admitted = matches!(mode.as_str(), "primary" | "legacy");
+        assert_eq!(
+            response.status(),
+            if admitted {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+            "{mode} {lang}",
+        );
+        let html = to_bytes(response.into_body(), 65_536).await?;
+        assert_eq!(
+            String::from_utf8_lossy(&html).contains("Which creature lives here?"),
+            admitted
+        );
+    }
+    db.close().await
+}

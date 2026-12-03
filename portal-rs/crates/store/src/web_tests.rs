@@ -470,6 +470,26 @@ async fn catalog(
     Ok(revision)
 }
 
+fn purchase_lookup(key: &str, unit_kinds: &str) -> Option<String> {
+    Some(
+        match key {
+            "OTERYN_SHOP_ENABLED"
+            | "OTERYN_LCFA_ENABLED"
+            | "OTERYN_PREMIUM_ENABLED"
+            | "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED"
+            | "PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED" => "true",
+            "OTERYN_LCFA_SOURCE_AUTHORITY" => "shop-roster",
+            "PRODUCTS_ENTITLEMENTS_STORE_SOURCE_AUTHORITY" => "shop-test",
+            "PRODUCTS_ENTITLEMENTS_STORE_MTLS_CLIENT_IDENTITY" => "shop-test-peer",
+            "PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS" => unit_kinds,
+            "OTERYN_ENV" => "testing",
+            "OTERYN_PUBLIC_ORIGIN" => "https://portal.test",
+            _ => return None,
+        }
+        .into(),
+    )
+}
+
 #[tokio::test]
 async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
@@ -494,26 +514,49 @@ async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
         .await?;
     let (cookie, _) = session(&db.pool, buyer).await?;
 
-    for purchase_flag in [None, Some("false"), Some("true")] {
-        let app = configured_router_from_lookup(db.pool.clone(), None, |key| match key {
-            "OTERYN_SHOP_ENABLED" => Some("true".into()),
-            "PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED" => purchase_flag.map(str::to_owned),
-            _ => None,
+    for (disabled, value) in [
+        (None, None),
+        (Some("PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED"), None),
+        (
+            Some("PRODUCTS_ENTITLEMENTS_STORE_PURCHASE_ENABLED"),
+            Some("false"),
+        ),
+        (
+            Some("PRODUCTS_ENTITLEMENTS_STORE_DELIVERY_ENABLED"),
+            Some("false"),
+        ),
+        (Some("OTERYN_LCFA_SOURCE_AUTHORITY"), None),
+        (Some("OTERYN_PREMIUM_ENABLED"), Some("false")),
+        (
+            Some("PRODUCTS_ENTITLEMENTS_STORE_ENABLED_UNIT_KINDS"),
+            Some(r#"["ITEM"]"#),
+        ),
+    ] {
+        let app = configured_router_from_lookup(db.pool.clone(), None, |key| {
+            if disabled == Some(key) {
+                value.map(str::to_owned)
+            } else {
+                purchase_lookup(key, r#"["PREMIUM_TIME"]"#)
+            }
         });
-        let response = app
-            .oneshot(
-                HttpRequest::get("/en/shop")
-                    .header(header::COOKIE, &cookie)
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), StatusCode::OK);
-        let html = body(response).await?;
-        assert!(html.contains("<h2>premium-time</h2>"));
-        assert_eq!(
-            html.contains("name=\"offer\" value=\"premium-time\""),
-            purchase_flag == Some("true")
-        );
+        for lang in ["en", "pl"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::get(format!("/{lang}/shop"))
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = body(response).await?;
+            assert!(html.contains("<h2>premium-time</h2>"));
+            assert_eq!(
+                html.contains("name=\"offer\" value=\"premium-time\""),
+                disabled.is_none(),
+                "{lang} {disabled:?} {value:?}",
+            );
+        }
     }
     db.close().await
 }
@@ -1401,6 +1444,7 @@ impl TopUps for QuotedCheckout {
                     currency: "PLN".into(),
                 },
                 pending: true,
+                retry_delivery: false,
                 status: "checkout-pending".into(),
                 transferability: self.0,
             }))
@@ -1945,5 +1989,118 @@ async fn postgres_store_checkout_proof_is_bound_to_browser_channel() -> TestResu
         StatusCode::SEE_OTHER,
     );
     assert_eq!(wallet.balance(buyer).await?.available, 250);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_browser_purchase_rechecks_ownership_after_a_concurrent_transfer() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let buyer = Uuid::now_v7();
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+                 VALUES($1,'roster-buyer@example.invalid',now(),'unused-test-hash','active','en')",
+    )
+    .bind(buyer)
+    .execute(&db.pool)
+    .await?;
+    let (cookie, csrf) = session(&db.pool, buyer).await?;
+    let d = domain(db.pool.clone());
+    let revision = catalog(&d).await?;
+    d.wallet
+        .adjust(Uuid::now_v7(), buyer, 1000, Uuid::now_v7(), "fixture")
+        .await?;
+    sqlx::query(
+        "UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+         source_authority='shop-roster',complete_through=floor(extract(epoch FROM clock_timestamp())),
+         observed_at=floor(extract(epoch FROM clock_timestamp())) WHERE id=1",
+    ).execute(&db.pool).await?;
+    sqlx::query(
+        "INSERT INTO account_character_snapshots
+         (account_id,projection_epoch,projection_revision,source_authority,source_observed_at,content_digest)
+         SELECT $1,'1','1','shop-roster',complete_through,decode(repeat('00',32),'hex')
+         FROM account_character_feed WHERE id=1",
+    ).bind(buyer).execute(&db.pool).await?;
+    sqlx::query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+                 VALUES($1,$2,$3,'Aldric','AVAILABLE')",
+    )
+    .bind(buyer)
+    .bind(character)
+    .bind(world)
+    .execute(&db.pool)
+    .await?;
+
+    let app = configured_router_from_lookup(db.pool.clone(), None, |key| {
+        purchase_lookup(key, r#"["ITEM"]"#)
+    });
+    let form = |key: Uuid, target: &str| {
+        format!(
+            "_csrf={csrf}&operation={key}&character={target}&world={world}&revision={revision}&offer=potion-pack-10&price=250&quantity=1"
+        )
+    };
+    let request = |target: &str| post_request("/en/shop", &cookie, form(Uuid::now_v7(), target));
+    let result = app
+        .clone()
+        .oneshot(request(&character.to_string())?)
+        .await?;
+    assert_eq!(result.status(), StatusCode::SEE_OTHER);
+    let result = app.clone().oneshot(request("bad")?).await?;
+    assert_eq!(result.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let mut transfer = db.pool.begin().await?;
+    // Stop the purchase after its browser precheck while the ownership change
+    // remains invisible to that precheck's read.
+    sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
+        .execute(&mut *transfer)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+        .execute(&mut *transfer)
+        .await?;
+    let new_owner = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,
+             target_account_id,binding_json,intent_json,receipt_json,state)
+         VALUES(uuidv7(),uuidv7(),'fixture-transfer','TransferCharacterOwnership',$1,$2,
+             jsonb_build_object('character_id',$3::uuid)::text,'{}',
+             jsonb_build_object('outcome','COMMITTED','result_code','CHAR_CMD_OK',
+                                'character_id',$3::uuid,'from_account_id',$1::uuid,'to_account_id',$2::uuid,
+                                'character_revision','2','projection_epoch','1',
+                                'to_projection_revision','2')::text,'TERMINAL')",
+    )
+    .bind(buyer)
+    .bind(new_owner)
+    .bind(character)
+    .execute(&mut *transfer)
+    .await?;
+    let purchase = tokio::spawn(app.oneshot(request(&character.to_string())?));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype='advisory'
+                 AND classid=29 AND objid=1 AND objsubid=2 AND NOT granted)",
+            )
+            .fetch_one(&db.pool)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    transfer.commit().await?;
+    assert_eq!(purchase.await??.status(), StatusCode::FORBIDDEN);
+    assert_eq!(d.wallet.balance(buyer).await?.available, 750);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM store_orders")
+            .fetch_one(&db.pool)
+            .await?,
+        1
+    );
     db.close().await
 }

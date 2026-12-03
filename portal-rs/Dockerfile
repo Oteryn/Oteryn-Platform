@@ -21,6 +21,7 @@ COPY bin ./bin
 COPY crates ./crates
 COPY migrations ./migrations
 COPY templates ./templates
+COPY static/css/forum.css static/css/events-calendar.css ./static/css/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --locked --release -p oteryn-portal \

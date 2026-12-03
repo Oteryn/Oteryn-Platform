@@ -1,4 +1,4 @@
-use super::{EXPORT_MINUTE_QUOTA, Error};
+use super::{EXPORT_MINUTE_QUOTA, Error, ExportScope};
 use crate::{
     audit::{self, AuditContext, Entry},
     rbac::{self, CheckContext, MutationCheck, Permission},
@@ -223,15 +223,13 @@ pub(super) async fn export(
     authority: &dyn MutationCheck,
     actor: CheckContext,
     day: &str,
+    scope: Option<ExportScope>,
 ) -> Result<Vec<u8>, Error> {
     let read_committed = sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
     let mut tx = pool.begin().await?;
     read_committed.execute(&mut *tx).await?;
     rbac::mutation_budget(&mut tx).await?;
     const PERMISSIONS: &[Permission] = &[Permission::Access, Permission::ViewAudit];
-    for &permission in PERMISSIONS {
-        authority.check(&mut tx, actor, permission).await?;
-    }
     let locked_day = day.to_owned();
     rbac::authorize_mutation_with_resources_domain(
         &mut tx,
@@ -243,6 +241,21 @@ pub(super) async fn export(
     )
     .await?;
     let records = load(&mut tx, day).await?;
+    let restricted = records
+        .iter()
+        .any(|record| record.action == audit::BINDING_ALARM_ACTION);
+    let redact = if restricted {
+        match authority
+            .check(&mut tx, actor, audit::BINDING_ALARM_PERMISSION)
+            .await
+        {
+            Ok(()) => false,
+            Err(rbac::Error::Denied) if matches!(scope, Some(ExportScope::Visible)) => true,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        false
+    };
     let (evidence, digest) = chain(day, &records)?;
     let count = i32::try_from(evidence.entries.len()).map_err(|_| Error::Limit)?;
     let stored: Option<(Vec<u8>, i32)> = sqlx::query_as(
@@ -268,23 +281,18 @@ pub(super) async fn export(
             .await?;
         }
     }
-    let visible = match authority
-        .check(&mut tx, actor, Permission::ReadPlayerdataBindingAlerts)
-        .await
-    {
-        Ok(()) => None,
-        Err(rbac::Error::Denied) => Some(
-            // Keep the permanent seal over the complete day. The download gets
-            // its own verifiable chain over the rows the actor can read.
+    let visible = if redact {
+        Some(
             chain(
                 day,
                 records
                     .iter()
-                    .filter(|record| record.action != audit::PLAYERDATA_BINDING_CONFLICT),
+                    .filter(|record| record.action != audit::BINDING_ALARM_ACTION),
             )?
             .0,
-        ),
-        Err(error) => return Err(error.into()),
+        )
+    } else {
+        None
     };
     let download = visible.as_ref().unwrap_or(&evidence);
     let request_id = Uuid::now_v7();
@@ -302,7 +310,11 @@ pub(super) async fn export(
         },
     )
     .await?;
-    for &permission in PERMISSIONS {
+    for permission in PERMISSIONS
+        .iter()
+        .copied()
+        .chain((restricted && !redact).then_some(audit::BINDING_ALARM_PERMISSION))
+    {
         authority.check(&mut tx, actor, permission).await?;
     }
     let body = serde_json::to_vec(download)?;

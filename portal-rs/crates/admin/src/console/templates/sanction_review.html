@@ -76,7 +76,7 @@
       </section>
     {% endif %}
     {% if (can_write || can_ban) && !confirmed && (!targets.is_empty() || detail) %}
-      <p><a href="/{{ lang }}/account/sudo">{{ self.text("sanctions-confirm") }}</a></p>
+      <p><a href="{{ confirmation_url }}">{{ self.text("sanctions-confirm") }}</a></p>
     {% endif %}
     {% if detail %}
       {% for review in reviews %}
@@ -96,7 +96,7 @@
           <h3>{{ self.text("sanctions-history") }}</h3>
           <ul class="op-stack">
           {% for event in review.events %}
-            <li>{{ self.text(event.action) }}<br>{{ event.actor }}<br><time datetime="{{ event.at }}">{{ event.at }}</time></li>
+            <li>{{ self.text(event.action) }}{% if let Some(reason) = event.reason %} · {{ self.text(reason) }}{% endif %}<br>{{ event.actor }}<br><time datetime="{{ event.at }}">{{ event.at }}</time></li>
           {% endfor %}
           </ul>
           {% if can_read_dossier %}

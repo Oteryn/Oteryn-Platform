@@ -29,6 +29,7 @@ checkout = Bank testowy
 package = Pakiet
 test-banner = TRYB TESTOWY – żadne prawdziwe pieniądze nie są pobierane
 test-pay = Zapłać (test)
+test-retry-delivery = Ponów zaksięgowanie monet
 test-reject = Odrzuć płatność
 test-cancel = Anuluj
 checkout-pending = Wybierz wynik płatności testowej.

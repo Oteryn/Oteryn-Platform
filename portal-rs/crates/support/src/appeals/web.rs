@@ -333,7 +333,15 @@ async fn submit(
         SubmittedAction::Acknowledge => PlayerAction::Acknowledge,
         SubmittedAction::Submit { message } => PlayerAction::Appeal(message),
     };
-    change(&pool, &limiter, source, target, form.version, action).await
+    change(
+        &pool,
+        &limiter,
+        source,
+        target,
+        (form.version, action),
+        &session,
+    )
+    .await
 }
 
 async fn acknowledge(
@@ -351,8 +359,8 @@ async fn acknowledge(
         &limiter,
         source,
         target,
-        form.version,
-        PlayerAction::Acknowledge,
+        (form.version, PlayerAction::Acknowledge),
+        &session,
     )
     .await
 }
@@ -372,8 +380,8 @@ async fn appeal(
         &limiter,
         source,
         target,
-        form.version,
-        PlayerAction::Appeal(&form.message),
+        (form.version, PlayerAction::Appeal(&form.message)),
+        &session,
     )
     .await
 }
@@ -383,8 +391,8 @@ async fn change(
     limiter: &RateLimiter,
     source: ClientSource,
     (locale, owner, id): (Locale, Uuid, Uuid),
-    version: i64,
-    action: PlayerAction<'_>,
+    (version, action): (i64, PlayerAction<'_>),
+    session: &BrowserSession,
 ) -> Result<Redirect, Failure> {
     let policy = match action {
         PlayerAction::Acknowledge => NamedPolicy::SupportEnforcementAcknowledge,
@@ -396,7 +404,7 @@ async fn change(
         .check(policy, &[key])
         .await
         .map_err(|error| Failure::Limits(locale, error))?;
-    player::change(pool, owner, id, version, action)
+    player::change(pool, owner, id, version, action, Some(session))
         .await
         .map_err(|e| match e {
             Error::Conflict => Failure::Stale(locale, id),

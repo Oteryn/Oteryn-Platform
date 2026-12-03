@@ -20,3 +20,7 @@ weeks = Select week
 previous-week = Previous week
 next-week = Next week
 invalid-preference = Check your email preference and try again.
+
+email-withdraw = Withdraw weekly email consent
+email-unavailable = Weekly email delivery is unavailable.
+email-news-required = Turn on News emails in notification settings to receive weekly reports.

@@ -67,6 +67,7 @@
     {% for section in page.sections %}
     <section class="op-stack">
       <h2>{{ section.title }}</h2>
+      {% if let Some(scope) = ledger_scope %}<p>{{ scope }}</p>{% endif %}
       <ul>{% for line in section.lines %}<li><p>{{ line.text }}</p></li>{% endfor %}</ul>
     </section>
     {% endfor %}

@@ -101,9 +101,18 @@ async fn flow(db: &Database) -> Result {
             app.clone().oneshot(approve(cookie)?).await?,
         ] {
             assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .ok_or("location")?
+                .to_str()?;
+            assert_eq!(location.split_once('?').ok_or("query")?.0, "/en/mfa/oauth");
             assert_eq!(
-                response.headers().get(header::LOCATION).ok_or("location")?,
-                "/en/login"
+                query_value(location, "oauth_return")?,
+                format!(
+                    "/oauth/authorize?{}",
+                    serde_urlencoded::to_string(AUTHORIZATION)?
+                )
             );
         }
     }
@@ -476,19 +485,17 @@ async fn challenge_flow(db: &Database) -> Result {
         )
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert_eq!(
-        r.headers().get(header::LOCATION).ok_or("login")?,
-        "/en/login"
-    );
-    // The anonymous session keeps exactly this path and query for the login
-    // to return to (`login_http_tests`: the login side of the same target).
+    let location = r.headers().get(header::LOCATION).ok_or("login")?.to_str()?;
+    assert_eq!(location.split_once('?').ok_or("query")?.0, "/en/login");
+    assert_eq!(query_value(location, "oauth_return")?, target);
+    // The continuation travels with this browser tab, leaving the shared session untouched.
     let guest = set_cookie(&r)?;
     let stored: Option<String> = sqlx::query_scalar(
         "SELECT data->>'oauth_return' FROM web_sessions WHERE account_id IS NULL",
     )
     .fetch_one(&db.pool)
     .await?;
-    assert_eq!(stored.as_deref(), Some(target.as_str()));
+    assert_eq!(stored, None);
     assert!(guest.starts_with("__Host-oteryn_session="));
     let signed_in = cookie;
     let r = app

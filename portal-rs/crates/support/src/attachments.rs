@@ -252,7 +252,7 @@ fn check_capacity(status: &str, count: usize) -> Result<(), AttachmentError> {
 
 pub(super) async fn store(
     tickets: &Tickets,
-    actor: Uuid,
+    (actor, session): (Uuid, Option<&BrowserSession>),
     staff: Option<(CheckContext, &MutationAuthorization)>,
     target: impl Into<Target>,
     request_key: Uuid,
@@ -286,7 +286,9 @@ pub(super) async fn store(
         scope(&mut tx, actor, true, ticket).await?
     } else {
         tickets.lock_account(&mut tx, actor).await?;
-        scope(&mut tx, actor, false, ticket).await?
+        let status = scope(&mut tx, actor, false, ticket).await?;
+        crate::tickets::require_live_owner(session, &mut tx).await?;
+        status
     };
     let original: Option<(Uuid, bool)> = sqlx::query_as(
         "SELECT id, mime_type=$4 AND content=$5
@@ -428,7 +430,7 @@ pub(super) async fn upload(
     };
     match store(
         &tickets,
-        actor,
+        (actor, Some(&session)),
         staff_auth,
         Target {
             ticket,

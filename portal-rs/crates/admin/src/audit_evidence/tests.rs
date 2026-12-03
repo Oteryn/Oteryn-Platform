@@ -97,16 +97,16 @@ async fn daily_evidence_lifecycle() {
         .unwrap();
     assert_eq!(assigned, day);
     assert!(matches!(
-        store::export(&pool, &Auditor::Denied, actor, &day).await,
+        store::export(&pool, &Auditor::Denied, actor, &day, None).await,
         Err(Error::Authorization(rbac::Error::Denied))
     ));
     for invalid_day in [&today, &expired] {
         assert!(matches!(
-            store::export(&pool, &Auditor::Full, actor, invalid_day).await,
+            store::export(&pool, &Auditor::Full, actor, invalid_day, None).await,
             Err(Error::OutsideWindow)
         ));
     }
-    let first = store::export(&pool, &Auditor::Full, actor, &day)
+    let first = store::export(&pool, &Auditor::Full, actor, &day, None)
         .await
         .unwrap();
     let evidence: Value = serde_json::from_slice(&first).unwrap();
@@ -125,7 +125,7 @@ async fn daily_evidence_lifecycle() {
         .await
         .unwrap();
     assert_eq!(assigned, today);
-    let second = store::export(&pool, &Auditor::Full, actor, &day)
+    let second = store::export(&pool, &Auditor::Full, actor, &day, None)
         .await
         .unwrap();
     assert_eq!(first, second);
@@ -138,7 +138,7 @@ async fn daily_evidence_lifecycle() {
         .await
         .unwrap();
     assert!(matches!(
-        store::export(&pool, &Auditor::Full, actor, &second_day).await,
+        store::export(&pool, &Auditor::Full, actor, &second_day, None).await,
         Err(Error::Integrity)
     ));
     close(pool, root, schema).await;
@@ -164,16 +164,22 @@ async fn daily_evidence_filters_binding_alerts_without_changing_the_seal() {
     .await
     .unwrap();
     let actor = CheckContext::new(Uuid::now_v7());
-    let restricted = store::export(&pool, &Auditor::Platform, actor, &day)
-        .await
-        .unwrap();
+    let restricted = store::export(
+        &pool,
+        &Auditor::Platform,
+        actor,
+        &day,
+        Some(ExportScope::Visible),
+    )
+    .await
+    .unwrap();
     let filtered: Value = serde_json::from_slice(&restricted).unwrap();
     let entries = filtered["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["sequence"], 1);
     assert_eq!(entries[0]["record"]["target"], "regular");
     assert_eq!(entries[0]["hash"], filtered["head"]);
-    let full = store::export(&pool, &Auditor::Full, actor, &day)
+    let full = store::export(&pool, &Auditor::Full, actor, &day, None)
         .await
         .unwrap();
     let full: Value = serde_json::from_slice(&full).unwrap();
@@ -195,9 +201,15 @@ async fn daily_evidence_filters_binding_alerts_without_changing_the_seal() {
     assert_eq!(seal.1, 2);
     assert_ne!(filtered["head"], full["head"]);
     assert_eq!(
-        store::export(&pool, &Auditor::Platform, actor, &day)
-            .await
-            .unwrap(),
+        store::export(
+            &pool,
+            &Auditor::Platform,
+            actor,
+            &day,
+            Some(ExportScope::Visible)
+        )
+        .await
+        .unwrap(),
         restricted
     );
     close(pool, root, schema).await;
@@ -224,7 +236,7 @@ async fn daily_evidence_accepts_events_with_a_fixed_snapshot() {
     .await
     .unwrap();
     let actor = CheckContext::new(Uuid::now_v7());
-    let first = store::export(&pool, &Auditor::Full, actor, &day)
+    let first = store::export(&pool, &Auditor::Full, actor, &day, None)
         .await
         .unwrap();
     let event: (String, String) = sqlx::query_as(
@@ -239,7 +251,7 @@ async fn daily_evidence_accepts_events_with_a_fixed_snapshot() {
     .unwrap();
     writer.commit().await.unwrap();
     assert_eq!(event, (today, day.clone()));
-    let second = store::export(&pool, &Auditor::Full, actor, &day)
+    let second = store::export(&pool, &Auditor::Full, actor, &day, None)
         .await
         .unwrap();
     assert_eq!(first, second);
@@ -267,7 +279,8 @@ async fn daily_export_requires_a_matching_seal() {
             &pool,
             &Auditor::Full,
             CheckContext::new(Uuid::now_v7()),
-            &day
+            &day,
+            None,
         )
         .await,
         Err(Error::Integrity)
@@ -299,7 +312,8 @@ async fn oversized_day_remains_unsealed() {
             &pool,
             &Auditor::Full,
             CheckContext::new(Uuid::now_v7()),
-            &day
+            &day,
+            None,
         )
         .await,
         Err(Error::Limit)

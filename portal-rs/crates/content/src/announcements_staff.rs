@@ -71,6 +71,7 @@ struct Page {
     next: u64,
     more: bool,
     csrf: String,
+    request_key: Option<Uuid>,
     action: String,
     links: Vec<(String, String, String)>,
     discovery_id: Option<Uuid>,
@@ -129,6 +130,7 @@ async fn index(
         next: q.next(),
         more: rows.len() == 500,
         csrf: String::new(),
+        request_key: None,
         action: String::new(),
         discovery_id: None,
         version: 0,
@@ -186,6 +188,7 @@ async fn new(
         more: false,
         csrf,
         action: "/admin/announcements".into(),
+        request_key: Some(Uuid::now_v7()),
         discovery_id: None,
         version: 0,
         fields,
@@ -243,6 +246,7 @@ async fn edit(
         version,
         links,
         discovery_id: Some(id),
+        request_key: None,
         fields,
         rows: vec![],
         history: Target::Announcement(id).history_path(),
@@ -277,7 +281,13 @@ async fn restore<A: AccountStateReader + Clone + 'static>(
 ) -> Result<Redirect, StatusCode> {
     let auth = Authorizer::new(pool.clone(), accounts);
     Announcements::new(pool)
-        .save_change(&auth, context, Some(id), Edit::Restore { source, form })
+        .save_change(
+            &auth,
+            context,
+            Some(id),
+            Edit::Restore { source, form },
+            None,
+        )
         .await
         .map_err(status)?;
     Ok(editor_redirect(id))
@@ -325,6 +335,7 @@ fn preview_complete(title: &str, body: &str, url: Option<&str>, label: Option<&s
 
 #[derive(Deserialize)]
 struct Submission {
+    request_key: Option<Uuid>,
     lock_version: i64,
     #[serde(flatten)]
     fields: std::collections::HashMap<String, String>,
@@ -384,7 +395,13 @@ async fn persist<A: AccountStateReader>(
     let input = form.input()?;
     let auth = Authorizer::new(pool.clone(), accounts);
     let id = Announcements::new(pool)
-        .save(&auth, context, id.map(|id| (id, form.lock_version)), input)
+        .save_with_key(
+            &auth,
+            context,
+            id.map(|id| (id, form.lock_version)),
+            input,
+            form.request_key,
+        )
         .await
         .map_err(status)?;
     Ok(editor_redirect(id).into_response())

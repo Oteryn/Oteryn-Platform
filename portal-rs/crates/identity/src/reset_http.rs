@@ -44,9 +44,16 @@ pub fn configured_router(pool: PgPool) -> Router {
         .into_iter()
         .collect();
     let reissue = Enabled(std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true"));
-    router(pool, key, sessions, reissue)
+    let mail_ready = crate::reset_delivery::ready(pool.clone(), key.clone());
+    router(pool, key, sessions, reissue, mail_ready)
 }
-fn router(pool: PgPool, key: DeliveryKey, sessions: SessionLayer, reissue: Enabled) -> Router {
+pub(crate) fn router(
+    pool: PgPool,
+    key: DeliveryKey,
+    sessions: SessionLayer,
+    reissue: Enabled,
+    mail_ready: bool,
+) -> Router {
     let limiter = RateLimiter::new(pool.clone());
     let mut routes = Router::new();
     routes = routes
@@ -95,6 +102,7 @@ fn router(pool: PgPool, key: DeliveryKey, sessions: SessionLayer, reissue: Enabl
                 pool: pool.clone(),
                 key,
                 reissue,
+                mail_ready,
             }))
             .layer(axum::middleware::from_fn_with_state(
                 limiter,
@@ -326,6 +334,7 @@ struct RecoveryState {
     pool: PgPool,
     key: DeliveryKey,
     reissue: Enabled,
+    mail_ready: bool,
 }
 async fn submit_forgot(
     Extension(state): Extension<RecoveryState>,
@@ -339,6 +348,9 @@ async fn submit_forgot(
     (turnstile, admitted): (TurnstileForm, Option<Extension<TurnstileAdmission>>),
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
+    if !state.mail_ready {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     if turnstile.2.is_some() {
         return forgot(Extension(language), Extension(session), turnstile).await;
     }
@@ -415,9 +427,7 @@ async fn submit_reset(
     };
     match reset::complete(&pool, input).await.map_err(unavailable)? {
         reset::Completion::Completed => {
-            session::rotate(&session, session::PrivilegeChange::Logout)
-                .await
-                .map_err(unavailable)?;
+            session.retire(None).await.map_err(unavailable)?;
             return Ok(redirect(language, "login"));
         }
         reset::Completion::Refused => {}

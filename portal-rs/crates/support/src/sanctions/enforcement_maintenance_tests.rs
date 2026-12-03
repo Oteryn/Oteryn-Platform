@@ -75,9 +75,13 @@ impl Database {
     }
 
     async fn migrate_maintenance(&self) -> TestResult {
+        self.migrate_version(20261128130600).await
+    }
+
+    async fn migrate_version(&self, version: i64) -> TestResult {
         let migration = oteryn_db::MIGRATOR
             .iter()
-            .find(|entry| entry.version == 20261128130600)
+            .find(|entry| entry.version == version)
             .ok_or("enforcement maintenance migration missing")?;
         let mut tx = self.pool.begin().await?;
         sqlx::raw_sql(migration.sql.as_ref())
@@ -228,6 +232,9 @@ async fn expiry_processes_one_bounded_batch_per_run() -> TestResult {
         return Ok(());
     };
     db.migrate_maintenance().await?;
+    db.migrate_version(20261202161600).await?;
+    db.migrate_version(20261207200220).await?;
+    db.migrate_version(20261207200221).await?;
     for _ in 0..101 {
         db.record(&timed(Profile::Mute)).await?;
     }
@@ -282,6 +289,9 @@ async fn overdue_alarm_at_five_minutes_for_resultless_operations_only() -> TestR
             db.migrate_maintenance().await?;
         }
     }
+    db.migrate_version(20261202161600).await?;
+    db.migrate_version(20261207200220).await?;
+    db.migrate_version(20261207200221).await?;
     let missing = timed(Profile::Mute);
     db.record(&missing).await?;
     let published: OffsetDateTime = sqlx::query_scalar(
@@ -354,6 +364,7 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new().await?.ok_or("PostgreSQL is required")?;
     db.migrate_maintenance().await?;
+    db.migrate_version(20261202161600).await?;
     let missing = timed(Profile::Mute);
     let replaced = timed(Profile::Mute);
     let receipt = async |command: &Command, command_digest: &str, generation| {
@@ -382,12 +393,12 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
     receipt(&missing, &missing_stored.command_digest, 1).await?;
     receipt(&replaced, &replaced_stored.command_digest, 1).await?;
 
-    let now: OffsetDateTime =
-        sqlx::query_scalar("SELECT statement_timestamp() + interval '5 minutes'")
+    let candidates: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM support_enforcement_result_candidates")
             .fetch_one(&db.pool)
             .await?;
+    assert_eq!(candidates, 0);
     let worker = Maintenance::new(db.pool.clone(), settings("[]"));
-    assert_eq!(worker.alarm_overdue(now).await?, 0);
 
     for (restored, generation) in [(1, 2), (2, 3)] {
         let event = Uuid::now_v7();
@@ -412,18 +423,9 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
 
         if generation == 2 {
             // Apply the fix to a database that already has a restored epoch.
-            let mut tx = db.pool.begin().await?;
-            for migration in [
-                include_str!(
-                    "../../../../migrations/20261207200220_support_enforcement_alarm_epochs.sql"
-                ),
-                include_str!(
-                    "../../../../migrations/20261207200221_enforcement_alarm_epoch_cleanup.sql"
-                ),
-            ] {
-                sqlx::raw_sql(migration).execute(&mut *tx).await?;
+            for version in [20261207200220, 20261207200221] {
+                db.migrate_version(version).await?;
             }
-            tx.commit().await?;
         }
 
         assert!(matches!(
@@ -431,8 +433,16 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
             Err(enforcement::Error::Conflict)
         ));
         receipt(&replaced, &replaced_stored.command_digest, generation).await?;
-        assert_eq!(worker.alarm_overdue(now).await?, 1);
-        assert_eq!(worker.alarm_overdue(now).await?, 0);
+        let boundary: OffsetDateTime = sqlx::query_scalar("SELECT received_at + interval '5 minutes' FROM character_restore_notices WHERE restore_event_id=$1")
+            .bind(event).fetch_one(&db.pool).await?;
+        assert_eq!(
+            worker
+                .alarm_overdue(boundary - Duration::microseconds(1))
+                .await?,
+            0
+        );
+        assert_eq!(worker.alarm_overdue(boundary).await?, 1);
+        assert_eq!(worker.alarm_overdue(boundary).await?, 0);
     }
 
     let alarms: Vec<String> = sqlx::query_scalar(

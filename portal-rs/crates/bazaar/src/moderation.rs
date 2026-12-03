@@ -52,6 +52,9 @@ pub trait PublicViews: Send + Sync {
 /// Debit coins and write the immutable Wallet ledger in this transaction.
 /// The key is the promotion ID; errors roll back the promotion and debit together.
 pub trait PromotionLedger: Send + Sync {
+    /// Whether the installed adapter can settle a promotion.
+    fn available(&self) -> bool;
+
     fn debit(
         &self,
         db: &mut PgConnection,
@@ -80,6 +83,10 @@ impl Accounts for PendingIntegration {
     }
 }
 impl PromotionLedger for PendingIntegration {
+    fn available(&self) -> bool {
+        false
+    }
+
     async fn debit(&self, _: &mut PgConnection, _: Uuid, _: i64, _: Uuid) -> Result<(), Error> {
         Err(Error::Denied)
     }
@@ -213,6 +220,33 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
         tx.commit().await?;
         Ok(input.id)
     }
+    async fn authorize_promotion(&self, tx: &mut PgConnection, actor: Uuid) -> Result<(), Error> {
+        if !self.ledger.available() {
+            return Err(Error::Denied);
+        }
+        self.authorize(tx, actor).await?;
+        if !self
+            .accounts
+            .state(tx, actor)
+            .await?
+            .is_some_and(|s| s.allows_listing())
+        {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
+    async fn can_feature(
+        &self,
+        tx: &mut PgConnection,
+        listing: Uuid,
+        state: State,
+    ) -> Result<bool, Error> {
+        Ok(state == State::Active
+            && !held(tx, listing).await?
+            && self.views.listing_visible(tx, listing).await?)
+    }
+
     pub async fn promotion_quote(
         &self,
         actor: Uuid,
@@ -222,8 +256,36 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
         if !self.flags.promotions {
             return Err(Error::Disabled);
         }
-        sqlx::query_as("SELECT id AS revision,promotion_price AS amount FROM bazaar_fee_revisions WHERE EXISTS (SELECT 1 FROM bazaar_listings WHERE id=$1 AND owner=$2) ORDER BY created_at DESC,id DESC LIMIT 1")
-            .bind(listing).bind(actor).fetch_optional(&self.pool).await?.ok_or(Error::Denied)
+        let mut tx = self.pool.begin().await?;
+        crate::locking::listing_gate(&mut tx).await?;
+        self.authorize_promotion(&mut tx, actor).await?;
+        let (owner, state) = lock_listing(&mut tx, listing)
+            .await
+            .map_err(|error| match error {
+                Error::NotFound => Error::Denied,
+                error => error,
+            })?;
+        if actor != owner || !self.can_feature(&mut tx, listing, state).await? {
+            return Err(Error::Denied);
+        }
+        let already_featured: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM bazaar_promotions WHERE listing_id=$1)",
+        )
+        .bind(listing)
+        .fetch_one(&mut *tx)
+        .await?;
+        if already_featured {
+            return Err(Error::Denied);
+        }
+        let quote = sqlx::query_as(
+            "SELECT id AS revision,promotion_price AS amount FROM bazaar_fee_revisions
+             ORDER BY created_at DESC,id DESC LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Denied)?;
+        tx.commit().await?;
+        Ok(quote)
     }
     pub async fn promote(
         &self,
@@ -239,15 +301,7 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
         valid_id(id)?;
         let mut tx = self.pool.begin().await?;
         crate::locking::listing_gate(&mut tx).await?;
-        self.authorize(&mut tx, actor).await?;
-        if !self
-            .accounts
-            .state(&mut tx, actor)
-            .await?
-            .is_some_and(|s| s.allows_listing())
-        {
-            return Err(Error::Denied);
-        }
+        self.authorize_promotion(&mut tx, actor).await?;
         let (owner, state) = lock_listing(&mut tx, listing).await?;
         if actor != owner {
             return Err(Error::Denied);
@@ -265,10 +319,7 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
                 Err(Error::IdempotencyConflict)
             };
         }
-        if state != State::Active
-            || held(&mut tx, listing).await?
-            || !self.views.listing_visible(&mut tx, listing).await?
-        {
+        if !self.can_feature(&mut tx, listing, state).await? {
             return Err(Error::Denied);
         }
         let (revision, amount): (Uuid,i64) = sqlx::query_as("SELECT id,promotion_price FROM bazaar_fee_revisions ORDER BY created_at DESC,id DESC LIMIT 1").fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;

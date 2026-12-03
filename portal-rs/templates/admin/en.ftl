@@ -488,6 +488,7 @@ audit-evidence-title = Audit evidence
 audit-evidence-description = Verify and download a daily Platform audit chain. The last 90 completed UTC days are available. The export contains sensitive staff activity records.
 audit-evidence-day = Evidence date (UTC)
 audit-evidence-download = Verify and download JSON
+audit-evidence-download-visible = Download only records I can view
 audit-evidence-invalid = Enter a valid date.
 audit-evidence-window = This date is outside the audit evidence window.
 audit-evidence-limit = This day has too many entries for the portal to export.

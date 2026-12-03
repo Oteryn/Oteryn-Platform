@@ -112,6 +112,7 @@ struct Page {
     next: i64,
     more: bool,
     unavailable: bool,
+    kinds: Vec<&'static str>,
 }
 impl Page {
     fn t(&self, id: &str) -> String {
@@ -280,6 +281,13 @@ async fn show(
     let more = hits.len() > 20;
     hits.truncate(20);
     let next = filters.page.unwrap_or(1) + 1;
+    let mut kinds = vec!["news", "pages", "events", "wiki"];
+    if state.world.is_some() {
+        kinds.push("world");
+    }
+    if state.characters.is_some() {
+        kinds.push("characters");
+    }
     let mut response = crate::render(&Page {
         lang,
         filters,
@@ -287,6 +295,7 @@ async fn show(
         next,
         more: more && next <= 1000,
         unavailable,
+        kinds,
     });
     if unavailable && response.status() == StatusCode::OK {
         *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;

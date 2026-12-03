@@ -202,6 +202,8 @@ pub enum SudoReturn {
     StaffRoles,
     #[serde(skip)]
     StaffEnforcement,
+    #[serde(rename = "sanction-reviews")]
+    SanctionReviews,
 }
 
 impl SudoReturn {
@@ -214,6 +216,7 @@ impl SudoReturn {
             Self::NativeDevices => "account/security/native-devices",
             Self::StaffRoles => return "/admin/roles".into(),
             Self::StaffEnforcement => return "/admin/moderation/enforcement/create".into(),
+            Self::SanctionReviews => return format!("/admin/console/sanctions?lang={lang}"),
         };
         format!("/{lang}/{path}")
     }
@@ -227,6 +230,7 @@ impl SudoReturn {
             Self::NativeDevices => "?return_to=native-devices",
             Self::StaffRoles => "?return_to=roles",
             Self::StaffEnforcement => "",
+            Self::SanctionReviews => "?return_to=sanction-reviews",
         }
     }
 

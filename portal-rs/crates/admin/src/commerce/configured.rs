@@ -1,5 +1,6 @@
 //! Production domain composition. Domain flags are independent of the staff route flag.
 use super::*;
+use oteryn_payments::{TestProvider, coin::CoinSettings, provider_webhook::WebhookSettings};
 use oteryn_store::premium;
 use oteryn_wallet as wallet;
 use sqlx::PgConnection;
@@ -62,6 +63,8 @@ impl premium::Accounts for DomainAuthority {
 pub struct ConfiguredPayments {
     legacy: Option<TestPaymentAdapter>,
     pub(super) coin_refunds: Option<oteryn_payments::refund_policy::Dispatch>,
+    browser_receiver: bool,
+    native_receiver: bool,
 }
 
 pub(super) enum RefundRoute {
@@ -110,13 +113,99 @@ pub(super) async fn refund_route_in(
     })
 }
 
+impl ConfiguredPayments {
+    pub(super) fn new(
+        pool: PgPool,
+        legacy: Option<TestPaymentAdapter>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let on = |key| lookup(key).as_deref() == Some("true");
+        Self {
+            legacy,
+            browser_receiver: on("OTERYN_SHOP_ENABLED")
+                && on("OTERYN_SHOP_TOP_UPS_ENABLED")
+                && on("OTERYN_WALLET_ENABLED")
+                && on("OTERYN_PAYMENTS_ENABLED")
+                && TestProvider::configured_browser(&lookup).is_some(),
+            native_receiver: CoinSettings::from_lookup(&lookup).enabled
+                && WebhookSettings::from_lookup(&lookup).is_some(),
+            coin_refunds: oteryn_payments::refund_policy::Dispatch::configured(pool, lookup),
+        }
+    }
+
+    fn browser_refund_route(&self) -> Result<RefundRoute, Error> {
+        self.browser_receiver
+            .then_some(RefundRoute::Legacy)
+            .ok_or(Error::Unavailable)
+    }
+
+    async fn refund_route_in(
+        &self,
+        db: &mut PgConnection,
+        request: &Request,
+    ) -> Result<RefundRoute, Error> {
+        if !matches!(
+            request.command,
+            Command::Refund | Command::RefundCoins { .. }
+        ) {
+            return Err(Error::Invalid);
+        }
+        Ok(
+            match refund_route_in(db, request.target, &request.command).await? {
+                RefundRoute::SandboxPreCredit if !self.native_receiver => {
+                    return Err(Error::Unavailable);
+                }
+                RefundRoute::Legacy => {
+                    let browser_bound: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (
+                    SELECT FROM store_web_topups t JOIN payment_intents i
+                      ON COALESCE(t.payment_intent_id,t.intended_payment_intent_id)=i.id
+                    WHERE i.id=$1 AND i.provider='test' AND t.account_id=i.account_id
+                      AND t.minor_units=i.amount AND t.currency=i.currency
+                )",
+                    )
+                    .bind(request.target)
+                    .fetch_one(db)
+                    .await?;
+                    if !browser_bound {
+                        return Err(Error::Conflict);
+                    }
+                    self.browser_refund_route()?
+                }
+                route => route,
+            },
+        )
+    }
+}
+
+async fn reconcile_in(db: &mut PgConnection, intent: Uuid) -> Result<Value, Error> {
+    // Commerce already retains the payer's account lock. Keep the existing
+    // active-payer check while reading the intent independently of its provider.
+    let (active, review): (bool, Value) = sqlx::query_as(
+        "SELECT a.status='active',
+                jsonb_build_object('account',i.account_id,'amount',i.amount,'currency',i.currency,'state',i.state)
+         FROM payment_intents i JOIN accounts a ON a.id=i.account_id WHERE i.id=$1 FOR SHARE OF i",
+    )
+    .bind(intent)
+    .fetch_optional(db)
+    .await?
+    .ok_or(Error::Invalid)?;
+    if !active {
+        return Err(Error::Denied);
+    }
+    Ok(review)
+}
+
 impl PaymentActions for ConfiguredPayments {
     async fn inspect(
         &self,
         connection: &mut PgConnection,
         request: &Request,
     ) -> Result<Value, Error> {
-        let route = refund_route_in(connection, request.target, &request.command).await?;
+        if matches!(request.command, Command::Reconcile) {
+            return reconcile_in(connection, request.target).await;
+        }
+        let route = self.refund_route_in(connection, request).await?;
         if let RefundRoute::ExactLot(coins) = route {
             let policy = self.coin_refunds.as_ref().ok_or(Error::Disabled)?;
             let quote = policy.preview_in(connection, request.target, coins).await?;
@@ -141,7 +230,15 @@ impl PaymentActions for ConfiguredPayments {
         tx: &mut Transaction<'_, Postgres>,
         request: &Request,
     ) -> Result<Value, Error> {
-        let route = refund_route_in(tx, request.target, &request.command).await?;
+        if matches!(request.command, Command::Reconcile) {
+            let review = reconcile_in(tx, request.target).await?;
+            return Ok(json!({
+                "resolution_code":"reviewed_no_payment_state_change",
+                "state":review["state"],
+                "intent":request.target
+            }));
+        }
+        let route = self.refund_route_in(tx, request).await?;
         if matches!(request.command, Command::Refund) {
             let review: Value = sqlx::query_scalar(
                 "SELECT COALESCE(review,'{}'::jsonb) FROM commerce_operations WHERE id=$1",
@@ -182,12 +279,6 @@ impl PaymentActions for ConfiguredPayments {
 
 pub type ConfiguredEffects =
     LedgerEffects<DomainAuthority, DomainAuthority, DomainAuthority, ConfiguredPayments>;
-
-pub(super) fn configured_coin_refunds(
-    pool: PgPool,
-) -> Option<oteryn_payments::refund_policy::Dispatch> {
-    oteryn_payments::refund_policy::Dispatch::configured(pool, |key| std::env::var(key).ok())
-}
 
 /// Shared by configured HTTP composition and the binary worker. The existing test
 /// provider is available only outside production and only with explicit custody.
@@ -236,9 +327,59 @@ pub fn domain_effects(
             Arc::new(DomainAuthority),
             flags.premium,
         ),
-        payments: ConfiguredPayments {
-            legacy: payments,
-            coin_refunds: configured_coin_refunds(pool),
-        },
+        payments: ConfiguredPayments::new(pool, payments, |key| std::env::var(key).ok()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn browser_refunds_require_mounted_webhook_receiver() -> Result<(), sqlx::Error> {
+        let pool = oteryn_db::lazy_pool("postgres://unused@127.0.0.1:1/unused")?;
+        let configure = |disabled| {
+            ConfiguredPayments::new(pool.clone(), None, |key| {
+                Some(
+                    match key {
+                        "OTERYN_ENV" => "testing",
+                        "OTERYN_SHOP_TEST_PAYMENT_KEY" => "browser-payment-test-key-fixture",
+                        "OTERYN_SHOP_TEST_PAYMENTS_ENABLED"
+                        | "OTERYN_SHOP_ENABLED"
+                        | "OTERYN_SHOP_TOP_UPS_ENABLED"
+                        | "OTERYN_WALLET_ENABLED"
+                        | "OTERYN_PAYMENTS_ENABLED" => {
+                            if Some(key) == disabled {
+                                "false"
+                            } else {
+                                "true"
+                            }
+                        }
+                        _ => return None,
+                    }
+                    .to_owned(),
+                )
+            })
+        };
+        assert!(matches!(
+            configure(None).browser_refund_route(),
+            Ok(RefundRoute::Legacy)
+        ));
+        for flag in [
+            "OTERYN_SHOP_TEST_PAYMENTS_ENABLED",
+            "OTERYN_SHOP_ENABLED",
+            "OTERYN_SHOP_TOP_UPS_ENABLED",
+            "OTERYN_WALLET_ENABLED",
+            "OTERYN_PAYMENTS_ENABLED",
+        ] {
+            assert!(
+                matches!(
+                    configure(Some(flag)).browser_refund_route(),
+                    Err(Error::Unavailable)
+                ),
+                "{flag}"
+            );
+        }
+        Ok(())
     }
 }

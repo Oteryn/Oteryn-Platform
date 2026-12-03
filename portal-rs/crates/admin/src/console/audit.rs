@@ -115,6 +115,7 @@ pub(crate) struct Entry {
 #[template(path = "audit.html", config = "src/console/templates/askama.toml")]
 struct AuditPage {
     page: Page,
+    ledger_scope: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -604,7 +605,7 @@ pub(crate) async fn page<B: Backend>(
     let mut page = Page::new(lang, "audit");
     if platform {
         let binding_alerts = state
-            .check(actor, Permission::ReadPlayerdataBindingAlerts.as_str())
+            .check(actor, crate::audit::BINDING_ALARM_PERMISSION.as_str())
             .await
             .is_ok();
         page.audit_rows = Some(platform_rows(&state.pool, &filter, lang, binding_alerts).await?);
@@ -633,6 +634,7 @@ pub(crate) async fn page<B: Backend>(
         )
         .await?;
     }
+    let ledger_scope = ledger.as_ref().map(|_| tr(lang, "audit-game-page-scope"));
     page.section(
         "game-source",
         ledger.map(|snapshot| {
@@ -676,7 +678,7 @@ pub(crate) async fn page<B: Backend>(
         },
     );
     page.audit_filter = Some(filter);
-    let html = AuditPage { page }
+    let html = AuditPage { page, ledger_scope }
         .render()
         .map_err(|_| Error::Unavailable)?;
     Ok((

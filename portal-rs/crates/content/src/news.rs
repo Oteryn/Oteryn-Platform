@@ -12,6 +12,7 @@ use axum::{
 };
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
+    create_receipt::{self, Receipt},
     rbac::{CheckContext, MutationAuthorization, MutationCheck, Permission},
 };
 use oteryn_web::ratelimit::{self, PublicGameData, RateLimit, RateLimiter};
@@ -133,6 +134,7 @@ enum Kind {
 
 #[derive(Debug, Default, Deserialize)]
 struct Input {
+    request_key: Option<Uuid>,
     #[serde(default)]
     kind: Option<Kind>,
     #[serde(default)]
@@ -232,7 +234,11 @@ fn public_router_at(pool: PgPool, origin: &str) -> Router {
         .layer(axum::middleware::from_fn(headers))
 }
 pub fn admin_router(pool: PgPool) -> Router {
-    let discussions = discussion::staff_routes(pool.clone());
+    admin_router_at(pool, "http://localhost:3000")
+}
+
+fn admin_router_at(pool: PgPool, public_origin: &str) -> Router {
+    let discussions = discussion::staff_routes(pool.clone(), public_origin);
     Router::new()
         .route("/admin/news", get(admin_index).post(create))
         .route("/admin/news/create", get(new))
@@ -254,7 +260,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     oteryn_web::seo::Seo::new(&origin, false)?;
     Ok(
         public_router_at(pool.clone(), &origin).merge(oteryn_admin::web::configured_guard(
-            admin_router(pool.clone()),
+            admin_router_at(pool.clone(), &origin),
             pool,
             Permission::ManageNews,
         )?),
@@ -686,6 +692,12 @@ fn form(
         "<input type=\"hidden\" name=\"expected_revision\" value=\"{}\">",
         escape(&input.expected_revision)
     ));
+    if id.is_none() {
+        html.push_str(&format!(
+            "<input type=\"hidden\" name=\"request_key\" value=\"{}\">",
+            Uuid::now_v7(),
+        ));
+    }
     let (news_selected, changelog_selected) = match input.kind.unwrap_or_default() {
         Kind::News => (" selected", ""),
         Kind::Changelog => ("", " selected"),
@@ -1083,10 +1095,38 @@ async fn save_change(
         })?
         .ok_or(StatusCode::NOT_FOUND)?
     } else {
+        let id = match create_receipt::reserve(
+            &mut tx,
+            "news",
+            context.account,
+            input.request_key,
+            json!([
+                input.slug,
+                input.title,
+                input.body,
+                input.published_at,
+                input.title_pl,
+                input.body_pl,
+                input.translation_published_at,
+                is_changelog.unwrap_or_default(),
+                tags.as_deref().unwrap_or_default(),
+                end,
+                media_id,
+            ]),
+        )
+        .await
+        .map_err(|error| match error {
+            create_receipt::Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
+            create_receipt::Error::Conflict => StatusCode::CONFLICT,
+            create_receipt::Error::Storage(error) => storage(error),
+        })? {
+            Receipt::Fresh(id) => id,
+            Receipt::Replay(id) => return Ok(saved_news(id, input.lang.as_deref())),
+        };
         sqlx::query_as(
-            "INSERT INTO news(slug,title,body,published_at,title_pl,body_pl,translation_published_at,
+            "INSERT INTO news(id,slug,title,body,published_at,title_pl,body_pl,translation_published_at,
                               translation_source_updated_at,is_changelog,tags,expires_at)
-             VALUES($1,$2,$3,NULLIF($4,'')::timestamptz,NULLIF($5,''),NULLIF($6,''),
+             VALUES($11,$1,$2,$3,NULLIF($4,'')::timestamptz,NULLIF($5,''),NULLIF($6,''),
                     NULLIF($7,'')::timestamptz,now(),$8,$9,$10) RETURNING id,is_changelog,tags,to_jsonb(expires_at)#>>'{}'",
         )
         .bind(&input.slug)
@@ -1099,6 +1139,7 @@ async fn save_change(
         .bind(is_changelog.unwrap_or_default())
         .bind(tags.unwrap_or_default())
         .bind(end)
+        .bind(id)
         .fetch_one(&mut *tx)
         .await
         .map_err(storage)?
@@ -1150,19 +1191,23 @@ async fn save_change(
         .await
         .map_err(crate::media::authorization_status)?;
     tx.commit().await.map_err(unavailable)?;
-    let locale = match input.lang.as_deref() {
+    Ok(saved_news(id, input.lang.as_deref()))
+}
+
+fn saved_news(id: Uuid, lang: Option<&str>) -> Response {
+    let locale = match lang {
         Some("en") => "?lang=en",
         Some("pl") => "?lang=pl",
         _ => "",
     };
-    Ok((
+    (
         StatusCode::FOUND,
         [(
             axum::http::header::LOCATION,
             format!("/admin/news/{id}/edit{locale}"),
         )],
     )
-        .into_response())
+        .into_response()
 }
 async fn delete(
     State(pool): State<PgPool>,

@@ -84,6 +84,7 @@ struct Page {
     panel: String,
     day: String,
     download: String,
+    download_visible: String,
     csrf: String,
     first_day: String,
     last_day: String,
@@ -108,6 +109,7 @@ pub(super) async fn page<I: StaffSession, A: AccountStateReader>(
         panel: text(lang, "title"),
         day: text(lang, "audit-evidence-day"),
         download: text(lang, "audit-evidence-download"),
+        download_visible: text(lang, "audit-evidence-download-visible"),
         csrf,
         first_day,
         last_day,
@@ -118,8 +120,15 @@ pub(super) async fn page<I: StaffSession, A: AccountStateReader>(
 #[serde(deny_unknown_fields)]
 pub(super) struct ExportForm {
     day: String,
+    scope: Option<ExportScope>,
     #[serde(default)]
     _csrf: String,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExportScope {
+    Visible,
 }
 
 fn parse_day(day: &str) -> Result<Date, Error> {
@@ -147,7 +156,7 @@ pub(super) async fn export<I: StaffSession, A: AccountStateReader>(
     if let Err(error) = store::charge_export(&state.pool, actor.account).await {
         return error.response(lang);
     }
-    match store::export(&state.pool, &authority, actor, &form.day).await {
+    match store::export(&state.pool, &authority, actor, &form.day, form.scope).await {
         Ok(body) => private(
             (
                 [

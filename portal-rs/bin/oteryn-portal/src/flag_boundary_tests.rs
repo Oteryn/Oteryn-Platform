@@ -1160,8 +1160,6 @@ mod flag_boundary {
         let mut baseline = row_counts(pool).await?;
         let serve = tokio::task::spawn_local(async { crate::run(crate::Role::Serve).await });
         let routes = exercise_routes(&serve).await;
-        serve.abort();
-        let _ = serve.await;
         let mut writes = take_writes(pool).await?;
         writes.retain(|(table, operation, _)| {
             !(observability_tables.contains(&table.as_str())
@@ -1183,6 +1181,10 @@ mod flag_boundary {
                     .collect::<Vec<_>>()
             ));
         }
+        let logout = exercise_logout(pool).await;
+        serve.abort();
+        let _ = serve.await;
+        logout?;
         failures.extend(exercise_jobs(pool).await?);
         failures.extend(exercise_retention_outcomes(pool).await?);
         exercise_referral_callbacks_off(pool, staff).await?;
@@ -1192,6 +1194,21 @@ mod flag_boundary {
         if !failures.is_empty() {
             return Err(failures.join("\n").into());
         }
+        Ok(())
+    }
+
+    async fn exercise_logout(pool: &PgPool) -> TestResult {
+        let public = std::env::var("OTERYN_BIND")?.parse()?;
+        let response = exchange_with_csrf(public, None, "POST", "/en/logout", CSRF).await?;
+        assert!(response.starts_with("HTTP/1.1 302 "), "{response}");
+        let session_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1)",
+        )
+        .bind(Sha256::digest(SESSION).to_vec())
+        .fetch_one(pool)
+        .await?;
+        assert!(!session_exists);
+        assert_eq!(take_writes(pool).await?, [("web_sessions".into(), "DELETE".into(), 1)]);
         Ok(())
     }
 
@@ -2835,6 +2852,32 @@ mod flag_boundary {
         path: &str,
         extra_fields: &str,
     ) -> TestResult<String> {
+        let csrf = if path.ends_with("/account/notifications") || path.ends_with("/logout") {
+            ""
+        } else {
+            CSRF
+        };
+        exchange_form(address, connector, method, path, csrf, extra_fields).await
+    }
+
+    async fn exchange_with_csrf(
+        address: SocketAddr,
+        connector: Option<&tokio_rustls::TlsConnector>,
+        method: &str,
+        path: &str,
+        csrf: &str,
+    ) -> TestResult<String> {
+        exchange_form(address, connector, method, path, csrf, "").await
+    }
+
+    async fn exchange_form(
+        address: SocketAddr,
+        connector: Option<&tokio_rustls::TlsConnector>,
+        method: &str,
+        path: &str,
+        csrf: &str,
+        extra_fields: &str,
+    ) -> TestResult<String> {
         async fn send(
             mut stream: impl AsyncReadExt + AsyncWriteExt + Unpin,
             request: &str,
@@ -2877,13 +2920,12 @@ mod flag_boundary {
         } else if path.ends_with("/account/consents") {
             "&kind=analytics&version=flag-boundary&granted=on"
         } else if path.ends_with("/journal/reports/notes") {
-            "&body=flag-boundary"
+            "&revision=0&body=flag-boundary"
         } else if path.ends_with("/journal/reports/email") {
-            "&enabled=true"
+            "&enabled=true&revision=0"
         } else {
             ""
         };
-        let csrf = if path.ends_with("/account/notifications") { "" } else { CSRF };
         let form = format!("_csrf={csrf}{fields}{extra_fields}");
         let target = if path.ends_with("/journal/reports/notes") {
             format!("{path}?kind=session&id=019ad000-0000-7000-8000-000000000001")

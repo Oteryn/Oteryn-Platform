@@ -22,6 +22,7 @@ pub struct Payments<P, A> {
     accounts: A,
     flags: PaymentFlags,
     browser_refunds: bool,
+    browser_reversals: bool,
     native_refunds: bool,
 }
 
@@ -51,12 +52,14 @@ pub(crate) async fn prepare_intent_account(
 
 impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     pub fn new(pool: PgPool, provider: P, accounts: A, flags: PaymentFlags) -> Self {
+        let browser_reversals = browser_test_payments_enabled();
         Self {
             pool,
             provider,
             accounts,
             flags,
-            browser_refunds: browser_refunds_enabled(),
+            browser_refunds: browser_reversals && oteryn_wallet::coin_maturity_enabled(),
+            browser_reversals,
             native_refunds: native_test_refunds_enabled(),
         }
     }
@@ -262,7 +265,8 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             return Ok(());
         }
         if self.provider.name() == "test" {
-            if self.browser_refunds
+            if self.browser_reversals
+                && (self.browser_refunds || approved_refund_in(db, intent.id).await?)
                 && browser_credit(db, intent.id, intent.account_id, &intent.amount)
                     .await?
                     .is_some()
@@ -276,8 +280,29 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
         Err(Error::IllegalTransition)
     }
 
-    /// A duplicate event is a no-op, including concurrent deliveries. Validation, state change,
-    /// invoice and outbox enqueue either all commit or all roll back.
+    /// A payer can retry a dead, already-paid browser checkout. The payment
+    /// intent lock serializes the retry with credit and provider reversal.
+    pub async fn retry_browser_top_up(&self, intent: Uuid, payer: Uuid) -> Result<(), Error> {
+        self.enabled()?;
+        if self.provider.name() != "test" {
+            return Err(Error::Disabled);
+        }
+        let mut tx = self.pool.begin().await?;
+        if prepare_intent_account(&mut tx, intent, self.provider.name()).await? != payer {
+            return Err(Error::NotFound);
+        }
+        sqlx::query("SELECT id FROM payment_intents WHERE id=$1 FOR UPDATE")
+            .bind(intent)
+            .fetch_one(&mut *tx)
+            .await?;
+        retry_browser_top_up_in(&mut tx, intent, payer, Some(payer)).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Replays preserve the original payment, invoice and job key. A verified
+    /// success replay can return its dead browser credit job to the worker.
+    /// Validation, payment state and outbox changes commit together.
     pub async fn webhook(&self, body: &[u8], signature: &[u8]) -> Result<WebhookOutcome, Error> {
         self.enabled()?;
         if body.len() > 65536 {
@@ -329,6 +354,9 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             if !same {
                 return Err(Error::InvalidInput);
             }
+            if event.state == IntentState::Succeeded && self.provider.name() == "test" {
+                retry_browser_top_up_in(&mut tx, event.intent_id, account_id, None).await?;
+            }
             tx.commit().await?;
             return Ok(WebhookOutcome::Replay);
         }
@@ -344,7 +372,7 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
             .bind(event.intent_id)
             .fetch_one(&mut *tx)
             .await?;
-            if (browser && delivered && !(self.browser_refunds && self.provider.name() == "test"))
+            if (browser && delivered && !(self.browser_reversals && self.provider.name() == "test"))
                 || (!browser && event.state == IntentState::Refunded)
             {
                 return Err(Error::IllegalTransition);
@@ -414,9 +442,63 @@ impl<P: PaymentProvider, A: AccountReader> Payments<P, A> {
     }
 }
 
-fn browser_refunds_enabled() -> bool {
-    oteryn_wallet::coin_maturity_enabled()
-        && std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
+/// Reuse the exact enqueued job and wallet operation key. A dead letter alone
+/// cannot establish that the checkout was paid or that credit is still owed.
+async fn retry_browser_top_up_in(
+    tx: &mut sqlx::PgConnection,
+    intent: Uuid,
+    payer: Uuid,
+    actor: Option<Uuid>,
+) -> Result<(), Error> {
+    let job: Option<Uuid> = sqlx::query_scalar(
+        "SELECT j.id FROM outbox j
+         JOIN payment_intents i ON i.id::text=j.idempotency_key
+         JOIN store_web_topups t ON t.payment_intent_id=i.id AND t.account_id=i.account_id
+            AND t.minor_units=i.amount AND t.currency=i.currency
+         JOIN invoices v ON v.intent_id=i.id AND v.account_id=i.account_id
+            AND v.amount=i.amount AND v.currency=i.currency
+         WHERE i.id=$1 AND i.account_id=$2 AND i.provider='test' AND i.state='succeeded'
+           AND t.coins BETWEEN 1 AND $3
+           AND j.kind='wallet.top_up' AND j.state='dead'
+           AND j.payload=jsonb_build_object('intent_id',i.id,'account_id',i.account_id,
+                                           'amount',i.amount,'currency',i.currency)
+           AND EXISTS (SELECT FROM payment_events e WHERE e.intent_id=i.id
+                       AND e.provider=i.provider AND e.state='succeeded')
+           AND NOT EXISTS (SELECT FROM wallet_operations w WHERE w.id=i.id)
+         FOR UPDATE OF j",
+    )
+    .bind(intent)
+    .bind(payer)
+    .bind(oteryn_wallet::MAX_BALANCE)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(job) = job
+        && !approved_refund_in(tx, intent).await?
+    {
+        sqlx::query(
+            "UPDATE outbox SET state='pending',attempts=0,run_after=now(),
+                               leased_until=NULL,last_error=NULL,updated_at=now()
+             WHERE id=$1",
+        )
+        .bind(job)
+        .execute(&mut *tx)
+        .await?;
+        crate::coin_store::audit_order(
+            tx,
+            actor,
+            "wallet.top_up.requeued",
+            &intent.to_string(),
+            intent,
+            serde_json::json!({"job":job,"state":"dead"}),
+            serde_json::json!({"job":job,"state":"pending"}),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn browser_test_payments_enabled() -> bool {
+    std::env::var("OTERYN_ENV").as_deref() == Ok("testing")
         && std::env::var("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Ok("true")
         && std::env::var("OTERYN_WALLET_ENABLED").as_deref() == Ok("true")
 }
@@ -625,6 +707,7 @@ mod tests {
             PaymentFlags { enabled: true },
         );
         payments.browser_refunds = false;
+        payments.browser_reversals = false;
         let payer = Uuid::now_v7();
         let amount = Amount {
             minor_units: 149,
@@ -679,7 +762,37 @@ mod tests {
             payments.webhook(&refund, &signature).await,
             Err(Error::IllegalTransition)
         ));
-        payments.browser_refunds = true;
+        // The signed browser rail remains enabled after maturity is rolled back.
+        payments.browser_reversals = true;
+        let mut tx = pool.begin().await?;
+        let intent = payments.intent_in(&mut tx, event.intent_id).await?;
+        assert!(matches!(
+            payments.ensure_refundable_credit_in(&mut tx, &intent).await,
+            Err(Error::IllegalTransition)
+        ));
+        tx.rollback().await?;
+        let mut tx = pool.begin().await?;
+        sqlx::query(
+            "WITH approved AS (
+                INSERT INTO commerce_operations(id,actor_id,target_id,command,reason_sha256,
+                                                requires_approval,approved_by,result)
+                VALUES (uuidv7(),uuidv7(),$1,'{}',repeat('0',64),true,uuidv7(),'{}')
+                RETURNING id
+             )
+             INSERT INTO commerce_refunds(operation_id,intent_id,account_id,amount,currency,
+                                          provider,provider_reference,state)
+             SELECT id,$1,$2,$3,$4,'test','dispatched-fixture','done' FROM approved",
+        )
+        .bind(intent.id)
+        .bind(payer)
+        .bind(intent.amount.minor_units)
+        .bind(&intent.amount.currency)
+        .execute(&mut *tx)
+        .await?;
+        payments
+            .ensure_refundable_credit_in(&mut tx, &intent)
+            .await?;
+        tx.commit().await?;
         assert!(matches!(
             payments.webhook(&refund, &[0; 32]).await,
             Err(Error::BadSignature)

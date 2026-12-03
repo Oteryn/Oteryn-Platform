@@ -7,8 +7,9 @@ The feature does not consume or produce a game API message.
 `OTERYN_DAILY_PUZZLES_ENABLED=true` mounts `/pl/puzzles` and `/en/puzzles`,
 their `/{id}/image` reads and `/{id}/answer` form submissions. The flag is
 false by default and accepts only the exact string `true`. Public world reads
-also require `OTERYN_WORLD_ENABLED=true`. Configure `OTERYN_PUBLIC_ORIGIN`
-for browser Origin verification. Authentication uses the existing browser
+use the shared World setting. Set `OTERYN_WORLD_ENABLED=true` or the legacy
+`PORTAL_WORLD_ENABLED=1`. When both flags are set, both must enable reads.
+Configure `OTERYN_PUBLIC_ORIGIN` for browser Origin verification. Authentication uses the existing browser
 session; only active, verified accounts may read or answer puzzles.
 
 A trusted worker publishes a `Definition` with

@@ -183,6 +183,7 @@ async fn can_delegate(
 }
 
 pub(crate) struct NewInvitation<'a> {
+    pub request_key: Option<Uuid>,
     pub email: &'a str,
     pub role: Uuid,
     pub days: i32,
@@ -212,6 +213,22 @@ pub(crate) async fn create(
     if own_email == email || !can_delegate(&mut tx, actor.account, input.role).await? {
         return Err(Error::Denied.into());
     }
+    let id = match crate::create_receipt::reserve(
+        &mut tx,
+        "staff_invitation",
+        actor.account,
+        input.request_key,
+        json!([email, input.role, input.days, input.locale]),
+    )
+    .await
+    .map_err(|error| match error {
+        crate::create_receipt::Error::Invalid => InviteError::Rbac(Error::InvalidInput),
+        crate::create_receipt::Error::Conflict => InviteError::Duplicate,
+        crate::create_receipt::Error::Storage(error) => error.into(),
+    })? {
+        crate::create_receipt::Receipt::Fresh(id) => id,
+        crate::create_receipt::Receipt::Replay(id) => return Ok(id),
+    };
     let (recent, pending, duplicate): (i64, i64, bool) = sqlx::query_as("SELECT
         count(*) FILTER (WHERE created_at>clock_timestamp()-interval '24 hours'),
         count(*) FILTER (WHERE expires_at>clock_timestamp() AND accepted_at IS NULL AND revoked_at IS NULL),
@@ -227,11 +244,12 @@ pub(crate) async fn create(
         return Err(InviteError::Limit);
     }
 
-    let id = Uuid::now_v7();
     let (created, expires): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(
         "WITH issued AS (SELECT clock_timestamp() AS at)
-         INSERT INTO staff_invitations(id,inviter,email,role_id,locale,token_hash,created_at,expires_at)
-         SELECT $1,$2,$3,$4,$5,$6,at,at+($7 * interval '24 hours') FROM issued
+         INSERT INTO staff_invitations(id,inviter,email,role_id,locale,token_hash,created_at,expires_at,recipient_account_id)
+         SELECT $1,$2,$3,$4,$5,$6,at,at+($7 * interval '24 hours'),
+                platform_invitation_mailbox_owner($3,at)
+         FROM issued
          RETURNING created_at,expires_at")
         .bind(id).bind(actor.account).bind(email).bind(input.role).bind(input.locale)
         .bind(token_hash(&key.token(id))).bind(input.days).fetch_one(&mut *tx).await?;

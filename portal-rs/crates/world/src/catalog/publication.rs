@@ -133,16 +133,9 @@ impl Candidate {
         let current_cut = review::cut(&mut *tx, true)
             .await
             .map_err(|_| Error::Unavailable)?;
-        // The row is locked above. An operator rollback selection pauses automatic
-        // publication: only the retained configured pin is accepted, unpublished.
-        let operator_selected: bool = sqlx::query_scalar(
-            "SELECT rollback_selected AND snapshot_id IS NOT NULL
-             FROM world_catalog_publication WHERE singleton",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| Error::Unavailable)?;
-        if operator_selected {
+        // A rollback pauses unreviewed publication. A reviewed refresh must
+        // present the exact cut (including the rollback token) locked above.
+        if current_cut.rollback_selected && observed.is_none() {
             return if current_cut.configured.as_deref() == Some(self.snapshot_id()) {
                 Ok(())
             } else {
@@ -152,7 +145,8 @@ impl Candidate {
         let pin = review::Pin::from(self);
         let approval = if let Some(observed) = observed {
             if &current_cut != observed {
-                if current_cut.active.as_deref() == Some(self.snapshot_id())
+                if !current_cut.rollback_selected
+                    && current_cut.active.as_deref() == Some(self.snapshot_id())
                     && current_cut.configured.as_deref() == Some(self.snapshot_id())
                 {
                     // An equivalent authorized refresh already committed.
@@ -483,12 +477,16 @@ impl CatalogStore {
         Ok(rows)
     }
     pub async fn get_entity(&self, kind: &str, key: &str) -> Result<Option<Entity>> {
+        Ok(self.get_entities(kind, &[key]).await?.pop())
+    }
+
+    pub async fn get_entities(&self, kind: &str, keys: &[&str]) -> Result<Vec<Entity>> {
         let version = self.selected_kind(kind).await?;
-        let entity = sqlx::query_as("SELECT e.version_id,e.kind,e.key,e.data FROM world_entities e JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed JOIN world_catalog_versions cv ON cv.version_id=e.version_id JOIN world_catalog_publication p ON p.snapshot_id=cv.snapshot_id WHERE p.singleton AND e.version_id=$1 AND e.kind=$2 AND e.key=$3 AND e.publishable")
-            .bind(version).bind(kind).bind(key).fetch_optional(&self.pool).await.map_err(|_|Error::Unavailable)?;
+        let entities = sqlx::query_as("SELECT e.version_id,e.kind,e.key,e.data FROM world_entities e JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed JOIN world_catalog_versions cv ON cv.version_id=e.version_id JOIN world_catalog_publication p ON p.snapshot_id=cv.snapshot_id WHERE p.singleton AND e.version_id=$1 AND e.kind=$2 AND e.key=ANY($3) AND e.publishable")
+            .bind(version).bind(kind).bind(keys).fetch_all(&self.pool).await.map_err(|_|Error::Unavailable)?;
         if self.active_version_id().await? != Some(version) {
             return Err(Error::Unavailable);
         }
-        Ok(entity)
+        Ok(entities)
     }
 }

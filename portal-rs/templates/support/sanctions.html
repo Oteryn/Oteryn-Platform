@@ -40,7 +40,7 @@
       <dt>{{ self.text("state") }}</dt><dd>{{ self.text(&row.state) }}</dd>
       {% endif %}
       {% if let Some(character) = row.character_id %}
-      <dt>{{ self.text("character") }}</dt><dd>{{ character }}</dd>
+      <dt>{{ self.text("character") }}</dt><dd>{% if row.category == "MUTE" || row.category == "JAIL" %}<code>{{ character }}</code>{% else %}{{ character }}{% endif %}</dd>
       {% endif %}
       {% if let Some(outcome) = row.game_outcome %}
       <dt>{{ self.text("game-outcome") }}</dt><dd>{{ self.game_outcome(outcome) }}</dd>

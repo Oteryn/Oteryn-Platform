@@ -11,6 +11,14 @@ pub(super) struct Database {
 }
 impl Database {
     pub(super) async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        let Some(db) = Self::new_schema().await? else {
+            return Ok(None);
+        };
+        oteryn_db::migrate(&db.pool).await?;
+        Ok(Some(db))
+    }
+
+    async fn new_schema() -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -39,7 +47,6 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
         Ok(Some(Self {
             pool,
             admin,
@@ -1787,9 +1794,31 @@ async fn lock_order_topup_and_refund_prepare_account_before_intent() -> TestResu
 
 #[tokio::test]
 async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestResult {
-    use oteryn_admin::commerce::*;
-    // A child process supplies enabled configuration without racing global
-    // environment mutation against the rest of the test suite.
+    const RECEIVER: &str = "OTERYN_AUDIT3_REFUND_RECEIVER";
+    const APPROVAL: &str = "OTERYN_AUDIT3_REFUND_APPROVAL";
+    const TEST_KEY: &str = "audit3-only-browser-refund-key-012";
+    // Isolate the paused worker and the receiver-enabled approval from parallel tests.
+    let test = "worker::tests::disabled_consumers_preserve_approved_refund_and_resume_once";
+    if std::env::var_os(RECEIVER).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(RECEIVER, "1")
+            .env("OTERYN_ENV", "testing")
+            .env("OTERYN_SHOP_ENABLED", "true")
+            .env("OTERYN_SHOP_TOP_UPS_ENABLED", "true")
+            .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
+            .env("OTERYN_SHOP_TEST_PAYMENT_KEY", TEST_KEY)
+            .env("OTERYN_WALLET_ENABLED", "false")
+            .env("OTERYN_REFUNDS_ENABLED", "false")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "paused refund fixture failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
     if let Ok(schema) = std::env::var("OTERYN_AUDIT3_REFUND_SCHEMA") {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let pool = outbox::PgPoolOptions::new()
@@ -1806,11 +1835,17 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
             })
             .connect(&url)
             .await?;
-        let registry = configured(pool.clone()).await?;
-        assert!(registry.handlers.contains_key("commerce.refund"));
-        assert!(registry.handlers.contains_key("operations.refresh-statistics"));
-        registry.batch(&pool).await?;
-        registry.batch(&pool).await?;
+        if let Ok(approval) = std::env::var(APPROVAL) {
+            let [staff, approver, intent, operation] = serde_json::from_str(&approval)?;
+            approve_paused_browser_refund(&pool, TEST_KEY, staff, approver, intent, operation)
+                .await?;
+        } else {
+            let registry = configured(pool.clone()).await?;
+            assert!(registry.handlers.contains_key("commerce.refund"));
+            assert!(registry.handlers.contains_key("operations.refresh-statistics"));
+            registry.batch(&pool).await?;
+            registry.batch(&pool).await?;
+        }
         pool.close().await;
         return Ok(());
     }
@@ -1834,51 +1869,19 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         .bind(intent).bind(buyer).bind(format!("test:{intent}")).execute(&db.pool).await?;
     query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id) VALUES(uuidv7(),$1,'fixed',100,100,'PLN',$2)")
         .bind(buyer).bind(intent).execute(&db.pool).await?;
-    let adapter = || -> Result<TestPaymentAdapter, Box<dyn std::error::Error>> {
-        Ok(TestPaymentAdapter::new(
-            db.pool.clone(),
-            oteryn_payments::TestProvider::new(&[7; 32])?,
-            oteryn_payments::PaymentFlags { enabled: true },
-        ))
-    };
-    let flags = Flags {
-        enabled: true,
-        payments: true,
-        refunds: true,
-        premium: false,
-        wallet: false,
-    };
-    let service = Commerce::new(
-        db.pool.clone(),
-        oteryn_admin::web::PortalIdentity::configured(db.pool.clone()),
-        domain_effects(db.pool.clone(), flags, Some(adapter()?)),
-        flags,
-    );
-    let staff_proof = crate::test_staff::proof(&db.pool, staff).await.ok();
-    let approver_proof = crate::test_staff::proof(&db.pool, approver).await.ok();
-    let context = |account| oteryn_admin::rbac::CheckContext {
-        account,
-        require_staff_mfa: true,
-        mfa_verified: true,
-        session_proof: if account == staff {
-            staff_proof
-        } else {
-            approver_proof
-        },
-    };
     let operation = Uuid::now_v7();
-    service
-        .submit(
-            context(staff),
-            Request {
-                request_id: operation,
-                target: intent,
-                reason: "Approved customer refund request".into(),
-                command: Command::Refund,
-            },
-        )
-        .await?;
-    service.approve(context(approver), operation).await?;
+    // The receiver requires Wallet and Payments, which would also register
+    // wallet.top_up in the process that exercises the paused worker.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env("OTERYN_AUDIT3_REFUND_SCHEMA", &db.schema)
+        .env(APPROVAL, serde_json::to_string(&[staff, approver, intent, operation])?)
+        .env("OTERYN_WALLET_ENABLED", "true")
+        .env("OTERYN_PAYMENTS_ENABLED", "true")
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("browser refund approval failed: {}", String::from_utf8_lossy(&output.stderr)).into());
+    }
     let registry = configured(db.pool.clone()).await?;
     assert!(
         registry.disabled.iter().any(|k| k == "commerce.refund"),
@@ -1945,12 +1948,9 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
     assert_eq!(dead, 0);
     assert_eq!(outbox::counts(&db.pool).await?.dead, 1);
     let key_file = tempfile::NamedTempFile::new()?;
-    std::fs::write(key_file.path(), [7u8; 32])?;
+    std::fs::write(key_file.path(), TEST_KEY)?;
     let output = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "worker::tests::disabled_consumers_preserve_approved_refund_and_resume_once",
-        ])
+        .args(["--exact", test, "--nocapture"])
         .env("OTERYN_AUDIT3_REFUND_SCHEMA", &db.schema)
         .env("OTERYN_ADMIN_COMMERCE", "true")
         .env("OTERYN_ADMIN_PANEL", "true")
@@ -1981,7 +1981,7 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         crate::account_lifecycle_http::request_test_termination(&db.pool, buyer).await?,
         Err(oteryn_identity::termination::Error::UnknownState)
     ));
-    let provider = oteryn_payments::TestProvider::new(&[7; 32])?;
+    let provider = oteryn_payments::TestProvider::new(TEST_KEY.as_bytes())?;
     let payments = oteryn_payments::Payments::new(
         db.pool.clone(), provider.clone(), crate::shop_web::Accounts(db.pool.clone()),
         oteryn_payments::PaymentFlags { enabled: true },
@@ -2001,6 +2001,60 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         "PG disabled_consumers_preserve_approved_refund_and_resume_once duration={:.3}s",
         started.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+async fn approve_paused_browser_refund(
+    pool: &PgPool,
+    signing_key: &str,
+    staff: Uuid,
+    approver: Uuid,
+    intent: Uuid,
+    operation: Uuid,
+) -> TestResult {
+    use oteryn_admin::commerce::*;
+    let adapter = TestPaymentAdapter::new(
+        pool.clone(),
+        oteryn_payments::TestProvider::new(signing_key.as_bytes())?,
+        oteryn_payments::PaymentFlags { enabled: true },
+    );
+    let flags = Flags {
+        enabled: true,
+        payments: true,
+        refunds: true,
+        premium: false,
+        wallet: false,
+    };
+    let service = Commerce::new(
+        pool.clone(),
+        oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+        domain_effects(pool.clone(), flags, Some(adapter)),
+        flags,
+    );
+    let staff_proof = crate::test_staff::proof(pool, staff).await.ok();
+    let approver_proof = crate::test_staff::proof(pool, approver).await.ok();
+    let context = |account| oteryn_admin::rbac::CheckContext {
+        account,
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: if account == staff {
+            staff_proof
+        } else {
+            approver_proof
+        },
+    };
+    service
+        .submit(
+            context(staff),
+            Request {
+                request_id: operation,
+                target: intent,
+                reason: "Approved customer refund request".into(),
+                command: Command::Refund,
+            },
+        )
+        .await?;
+    service.approve(context(approver), operation).await?;
     Ok(())
 }
 
@@ -2370,23 +2424,19 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(alarms.clone()))?;
 
     let overdue = Uuid::now_v7();
-    let older_due: Vec<_> = (1..=64).map(|_| Uuid::now_v7()).collect();
-    let mut expected: Vec<_> = older_due.iter().chain([&overdue]).map(Uuid::to_string).collect();
-    expected.sort();
-    // Neither a page of settled history nor the former 64-row cursor limit
-    // should delay an alarm when all due candidates fit in one batch.
-    let settled_history =
-        (1i64..=1024).map(|position| (position, Uuid::now_v7(), 900, Some(("APPLIED", "OK"))));
-    let recent = (1025..=2048).map(|position| (position, Uuid::now_v7(), 0, None));
-    let older_due = (2049..=2112).zip(older_due).map(|(position, id)| (position, id, 600, None));
-    for (position, operation_id, age, result) in settled_history.chain(recent).chain(older_due).chain([
-        (2113, overdue, 300, None),
-        (2114, Uuid::now_v7(), 240, None),
-        (2115, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
+    // More than a full journal page can precede the first due operation.
+    // These fresh publications must not consume the deadline scan's batch.
+    let late = Uuid::now_v7();
+    let recent = (1..=1024).map(|position| (position, Uuid::now_v7(), 0, None));
+    for (position, operation_id, age, result) in recent.chain([
+        (1025i64, overdue, 300, None),
+        (1026, Uuid::now_v7(), 240, None),
+        (1027, late, 360, Some(("APPLIED", "OK"))),
+        (1029, Uuid::now_v7(), 240, Some(("APPLIED", "OK"))),
         (
             2116,
             Uuid::now_v7(),
-            300,
+            240,
             Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),
         ),
     ]) {
@@ -2459,31 +2509,10 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
             .fetch_one(&db.pool)
             .await?;
     assert_eq!(state, "done");
-    let logged = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        let mut operations = alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?.clone();
-        operations.sort();
-        Ok(operations)
-    };
-    assert_eq!(logged()?, expected);
-    assert_eq!(journal().await?, before);
-
-    // A queued legacy invocation after a worker restart shares the same
-    // durable claim and cannot raise the alarm again.
-    let restarted = configured(db.pool.clone()).await?;
-    let legacy = db.enqueue(LEGACY_KIND, "queued-legacy-alarm", 1).await?;
-    assert_eq!(restarted.batch(&db.pool).await?, 1);
-    let state: String = query_scalar("SELECT state FROM outbox WHERE id = $1")
-        .bind(legacy)
-        .fetch_one(&db.pool)
-        .await?;
-    assert_eq!(state, "done");
-    let mut targets: Vec<String> = query_scalar("SELECT target FROM audit_log WHERE action = $1")
-        .bind(ALARM)
-        .fetch_all(&db.pool)
-        .await?;
-    targets.sort();
-    assert_eq!(targets, expected);
-    assert_eq!(logged()?, expected);
+    assert_eq!(
+        *alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?,
+        [late.to_string(), overdue.to_string()]
+    );
     assert_eq!(journal().await?, before);
     db.close().await
 }
@@ -2696,6 +2725,182 @@ async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> Tes
     db.close().await
 }
 
+#[derive(Debug, Default)]
+struct AcceptedWithoutReply(oteryn_notify::CaptureSender);
+
+impl oteryn_notify::EmailSender for AcceptedWithoutReply {
+    fn send<'a>(&'a self, email: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            self.0.send(email).await?;
+            Err("SMTP accepted the email but its acknowledgment was lost".into())
+        })
+    }
+}
+
+async fn weekly_worker_fixture(
+    db: &Database,
+) -> Result<(Uuid, reports::Reports), Box<dyn std::error::Error>> {
+    let account: Uuid = query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('weekly@example.test','x','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,true)")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    query("INSERT INTO account_notification_prefs(account_id,category,email_enabled) VALUES($1,'news',true)")
+        .bind(account).execute(&db.pool).await?;
+    Ok((
+        account,
+        reports::Reports {
+            pool: db.pool.clone(),
+            source: Arc::new(WeeklyTestSource {
+                unavailable: vec![],
+            }),
+            flags: reports::Flags {
+                enabled: true,
+                weekly_email: true,
+            },
+        },
+    ))
+}
+
+fn weekly_worker(
+    reports: reports::Reports,
+    sender: Arc<dyn oteryn_notify::EmailSender>,
+) -> Result<Registry, Box<dyn std::error::Error>> {
+    let mut registry = Registry::default();
+    let origin = "https://portal.example.test";
+    let unsubscribe =
+        oteryn_notify::Unsubscribe::new(vec![42; 32], format!("{origin}/unsubscribe"))
+            .map_err(|e| e.to_string())?;
+    register_weekly_reports(&mut registry, reports, sender, unsubscribe, origin.into())?;
+    Ok(registry)
+}
+
+async fn queue_weekly_delivery(db: &Database, registry: &mut Registry) -> TestResult {
+    registry.disabled.push(weekly::DELIVERY_JOB.into());
+    db.enqueue(weekly::SCHEDULE_JOB, "weekly-test", 2).await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    registry.disabled.clear();
+    Ok(())
+}
+
+async fn advance_weekly_retry(db: &Database) -> TestResult {
+    assert_eq!(
+        query("UPDATE outbox SET run_after=now() WHERE kind=$1 AND state='pending'")
+            .bind(weekly::DELIVERY_JOB)
+            .execute(&db.pool)
+            .await?
+            .rows_affected(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_weekly_worker_retries_source_outage_before_handoff() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (account, reports) = weekly_worker_fixture(&db).await?;
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    let mut recovered = weekly_worker(reports.clone(), sender.clone())?;
+    queue_weekly_delivery(&db, &mut recovered).await?;
+    let outage = weekly_worker(
+        reports::Reports {
+            source: Arc::new(WeeklyTestSource {
+                unavailable: vec![account],
+            }),
+            ..reports
+        },
+        sender.clone(),
+    )?;
+    assert_eq!(outage.batch(&db.pool).await?, 1);
+    assert!(sender.emails.lock().map_err(|e| e.to_string())?.is_empty());
+    advance_weekly_retry(&db).await?;
+    assert_eq!(recovered.batch(&db.pool).await?, 1);
+    assert_eq!(sender.emails.lock().map_err(|e| e.to_string())?.len(), 1);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 2);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_worker_never_resubmits_ambiguous_smtp_handoff() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (_, reports) = weekly_worker_fixture(&db).await?;
+    let sender = Arc::new(AcceptedWithoutReply::default());
+    let mut registry = weekly_worker(reports, sender.clone())?;
+    queue_weekly_delivery(&db, &mut registry).await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    for _ in 0..4 {
+        advance_weekly_retry(&db).await?;
+        assert_eq!(registry.batch(&db.pool).await?, 1);
+    }
+    assert_eq!(sender.0.emails.lock().map_err(|e| e.to_string())?.len(), 1);
+    let status: (String, String) =
+        sqlx::query_as("SELECT state,last_error FROM outbox WHERE kind=$1")
+            .bind(weekly::DELIVERY_JOB)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(status, ("dead".into(), "UnconfirmedHandoff".into()));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_worker_quarantines_legacy_attempts_on_upgrade() -> TestResult {
+    let Some(db) = Database::new_schema().await? else {
+        return Ok(());
+    };
+    let prior = oteryn_db::MIGRATOR
+        .iter()
+        .filter(|migration| migration.version < 20261202160000)
+        .map(|migration| migration.version)
+        .max()
+        .ok_or("missing pre-upgrade migration")?;
+    oteryn_db::MIGRATOR.run_to(prior, &db.pool).await?;
+
+    let (_, reports) = weekly_worker_fixture(&db).await?;
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    let mut registry = weekly_worker(reports, sender.clone())?;
+    queue_weekly_delivery(&db, &mut registry).await?;
+    // A legacy worker could have called SMTP before losing its lease.
+    let [job]: [Job; 1] = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "missing legacy weekly claim")?;
+    assert_eq!(job.kind, weekly::DELIVERY_JOB);
+    query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(job.id)
+        .execute(&db.pool)
+        .await?;
+    let unclaimed = db.enqueue(weekly::DELIVERY_JOB, "unclaimed", 5).await?;
+    query("UPDATE outbox SET run_after=now()+interval '1 day' WHERE id=$1")
+        .bind(unclaimed)
+        .execute(&db.pool)
+        .await?;
+    oteryn_db::migrate(&db.pool).await?;
+    let untouched: (String, i32, i32) =
+        sqlx::query_as("SELECT state,attempts,max_attempts FROM outbox WHERE id=$1")
+            .bind(unclaimed)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(untouched, ("pending".into(), 0, 5));
+
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    assert!(sender.emails.lock().map_err(|e| e.to_string())?.is_empty());
+    let error: String = query_scalar("SELECT last_error FROM outbox WHERE id=$1")
+        .bind(job.id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(error, "UnconfirmedHandoff");
+    db.close().await
+}
+
 #[tokio::test]
 async fn retired_support_cleanup_stops_scheduling_and_retires_claimable_work() -> TestResult {
     let Some(db) = Database::new().await? else {
@@ -2902,6 +3107,10 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
     .into_iter()
     .enumerate()
     {
+        if index == 1 {
+            query("ALTER TABLE support_enforcement_commands ALTER COLUMN created_at SET DEFAULT clock_timestamp()-interval '4 minutes'")
+                .execute(&mut *tx).await?;
+        }
         if index == 2 {
             query("ALTER TABLE support_enforcement_commands ALTER COLUMN created_at SET DEFAULT clock_timestamp()")
                 .execute(&mut *tx).await?;
@@ -3481,5 +3690,205 @@ async fn configured_worker_schedules_and_cancels_unpaid_coin_orders() -> TestRes
          FROM coin_purchase_orders WHERE id=$1",
     ).bind(older).fetch_one(&db.pool).await?;
     assert_eq!((code.as_str(), checkout_url, audits), ("COIN_ORDER_CANCELLED", None, 1));
+    db.close().await
+}
+
+
+#[tokio::test]
+async fn configured_enforcement_alarm_scans_history_and_recovers_after_restart() -> TestResult {
+    use oteryn_internal_api::canonical;
+    use oteryn_support::sanctions::enforcement::{
+        Command, Intent, Profile, Receipt, digest, ingest,
+    };
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    const KIND: &str = "support.enforcement.result-overdue";
+    const LEGACY_KIND: &str = "support.enforcement-result-overdue";
+    const ALARM: &str = "support.enforcement_result_overdue";
+    const FLAG: &str = "PORTAL_GAME_ENFORCEMENT_ENABLED";
+    const CHILD: &str = "PORTAL_TEST_ENFORCEMENT_ALARM_CHILD";
+    const TEST: &str =
+        "worker::tests::configured_enforcement_alarm_scans_history_and_recovers_after_restart";
+    let mode = std::env::var(CHILD).ok();
+    if mode.is_none() {
+        if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+            eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+            return Ok(());
+        }
+        for mode in ["true", "off"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, mode)
+                .env_remove(FLAG)
+                .envs((mode == "true").then_some((FLAG, mode)))
+                .output()?;
+            assert!(
+                output.status.success(),
+                "flag {mode}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
+        }
+        return Ok(());
+    }
+
+    #[derive(Clone, Default)]
+    struct Alarms(Arc<std::sync::Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> Layer<S> for Alarms {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().name() == ALARM
+                && let Ok(mut alarms) = self.0.lock()
+            {
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        if field.name() == "operation_ref" {
+                            alarms.push(format!("{value:?}"));
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let mut registry = configured(db.pool.clone()).await?;
+    if mode.as_deref() == Some("off") {
+        for kind in [KIND, LEGACY_KIND] {
+            assert!(!registry.schedules.contains_key(kind));
+            assert!(!registry.handlers.contains_key(kind));
+            assert!(registry.disabled.iter().any(|disabled| disabled == kind));
+        }
+        return db.close().await;
+    }
+    assert!(
+        registry.schedules.contains_key(KIND),
+        "enforcement alarm must be scheduled"
+    );
+    assert!(!registry.schedules.contains_key(LEGACY_KIND));
+    assert!(registry.handlers.contains_key(LEGACY_KIND));
+    registry.schedules.retain(|kind, _| kind == KIND);
+    let alarms = Alarms::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(alarms.clone()))?;
+
+    let overdue = Uuid::now_v7();
+    let older_due: Vec<_> = (1..=64).map(|_| Uuid::now_v7()).collect();
+    let mut expected: Vec<_> = older_due.iter().chain([&overdue]).map(Uuid::to_string).collect();
+    expected.sort();
+    // Neither a page of settled history nor the former 64-row cursor limit
+    // should delay an alarm when all due candidates fit in one batch.
+    let settled_history =
+        (1i64..=1024).map(|position| (position, Uuid::now_v7(), 900, Some(("APPLIED", "OK"))));
+    let recent = (1025..=2048).map(|position| (position, Uuid::now_v7(), 0, None));
+    let older_due = (2049..=2112).zip(older_due).map(|(position, id)| (position, id, 600, None));
+    for (position, operation_id, age, result) in settled_history.chain(recent).chain(older_due).chain([
+        (2113, overdue, 300, None),
+        (2114, Uuid::now_v7(), 240, None),
+        (2115, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
+        (
+            2116,
+            Uuid::now_v7(),
+            300,
+            Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),
+        ),
+    ]) {
+        let command = Command {
+            operation_id,
+            sanction_stream_id: Uuid::now_v7(),
+            intent: Intent::Apply,
+            profile: Profile::Mute,
+            decision_revision: 1,
+            prior_decision_revision: None,
+            policy_revision: 1,
+            account_id: Uuid::now_v7(),
+            character_id: Uuid::now_v7(),
+            effective_at_ms: Some(1_700_000_000_000),
+            expires_at_ms: Some(1_700_003_600_000),
+            reason_code: Some(1),
+            decided_at_ms: 1_700_000_000_000,
+            audit_ref: Uuid::now_v7(),
+            correlation_id: Uuid::now_v7(),
+        };
+        let bytes = command.encode()?;
+        let command_digest = digest(&bytes);
+        query("INSERT INTO support_enforcement_commands
+            (position,operation_id,sanction_stream_id,decision_revision,intent,profile,account_id,
+             character_id,command,command_digest,created_at)
+            VALUES ($1,$2,$3,1,'APPLY','MUTE',$4,$5,$6,$7,statement_timestamp()-make_interval(secs=>$8))")
+            .bind(position).bind(operation_id).bind(command.sanction_stream_id)
+            .bind(command.account_id).bind(command.character_id).bind(bytes).bind(&command_digest)
+            .bind(f64::from(age)).execute(&db.pool).await?;
+        if let Some((state, code)) = result {
+            let receipt = include_str!(
+                "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/result-applied.json"
+            )
+            .trim_end()
+            .replace(
+                "019a0000-0000-7000-8000-000000000101",
+                &operation_id.to_string(),
+            )
+            .replace(
+                "019a0000-0000-7000-8000-000000000201",
+                &command.sanction_stream_id.to_string(),
+            )
+            .replace(
+                "54184dd57a532cf775eb9096898f9ca22c2f258e33f5693afc3af40a3511035f",
+                &command_digest,
+            )
+            .replace("\"APPLIED\"", &format!("\"{state}\""))
+            .replace("\"OK\"", &format!("\"{code}\""));
+            let value = canonical::decode(receipt.as_bytes(), 1024, 4)?;
+            ingest(&db.pool, &Receipt::decode(&value)?, receipt.as_bytes()).await?;
+        }
+    }
+    let journal = async || -> Result<_, sqlx::Error> {
+        let commands: Vec<serde_json::Value> = query_scalar(
+            "SELECT to_jsonb(c) FROM support_enforcement_commands c ORDER BY position",
+        )
+        .fetch_all(&db.pool)
+        .await?;
+        let results: Vec<serde_json::Value> = query_scalar(
+            "SELECT to_jsonb(r) FROM support_enforcement_results r ORDER BY operation_id,receipt_revision",
+        ).fetch_all(&db.pool).await?;
+        Ok((commands, results))
+    };
+    let before = journal().await?;
+    registry.schedule(&db.pool).await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    let state: String =
+        query_scalar("SELECT state FROM outbox WHERE kind=$1 AND schedule_slot IS NOT NULL")
+            .bind(KIND)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(state, "done");
+    let logged = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut operations = alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?.clone();
+        operations.sort();
+        Ok(operations)
+    };
+    assert_eq!(logged()?, expected);
+    assert_eq!(journal().await?, before);
+
+    // A queued legacy invocation after a worker restart shares the same
+    // durable claim and cannot raise the alarm again.
+    let restarted = configured(db.pool.clone()).await?;
+    let legacy = db.enqueue(LEGACY_KIND, "queued-legacy-alarm", 1).await?;
+    assert_eq!(restarted.batch(&db.pool).await?, 1);
+    let state: String = query_scalar("SELECT state FROM outbox WHERE id = $1")
+        .bind(legacy)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(state, "done");
+    let mut targets: Vec<String> = query_scalar("SELECT target FROM audit_log WHERE action = $1")
+        .bind(ALARM)
+        .fetch_all(&db.pool)
+        .await?;
+    targets.sort();
+    assert_eq!(targets, expected);
+    assert_eq!(logged()?, expected);
+    assert_eq!(journal().await?, before);
     db.close().await
 }

@@ -285,6 +285,7 @@ async fn run_configured(
                 .enabled(oteryn_support::sanctions::enforcement::Profile::Mute)
                 || enforcement_profiles
                     .enabled(oteryn_support::sanctions::enforcement::Profile::Jail);
+            let internal_tls_config = internal_tls::Config::from_env()?;
             let catalog_db = db.clone();
             let catalog_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let refresh_ready = catalog_ready.clone();
@@ -394,7 +395,14 @@ async fn run_configured(
             let app = app.merge(oteryn_payments::account::configured_router(db.clone()));
             let app = app.merge(oteryn_store::web_orders::mount(db.clone()));
             let app = app.merge(coin_purchases::configured_router(db.clone()));
-            let app = app.merge(oteryn_atlas::web::configured_router(db.clone()));
+            let wiki =
+                oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone());
+            let wiki_links: std::sync::Arc<dyn oteryn_atlas::web::WikiLinks> =
+                std::sync::Arc::new(wiki.clone());
+            let app = app.merge(
+                oteryn_atlas::web::configured_router(db.clone())
+                    .layer(axum::Extension(wiki_links.clone())),
+            );
             let app = app.merge(login_http::configured_router(db.clone()));
             let app = app.merge(oteryn_content::pages::configured_router(db.clone())?);
             let app = app.merge(oteryn_content::events::web::configured_router(db.clone())?);
@@ -417,7 +425,10 @@ async fn run_configured(
             )));
             let app = app.merge(oteryn_support::reports::configured_router(db.clone()));
             let app = app.merge(oteryn_support::appeals::router(db.clone(), &origin));
-            let app = app.merge(oteryn_admin::players::http::configured_router(db.clone())?);
+            let app = app.merge(oteryn_admin::players::http::configured_router(
+                db.clone(),
+                internal_tls_config.is_some(),
+            )?);
             let wizard_pool = db.clone();
             let wizard = oteryn_identity::security_wizard::configured(wizard_pool.clone())
                 .layer(axum::middleware::from_fn(
@@ -445,12 +456,11 @@ async fn run_configured(
                 None => oteryn_bazaar::characters::http::configured_router(),
             });
             let app = app.merge(oteryn_bazaar::history::router(db.clone(), &origin));
-            let app = app.merge(reset_http::configured_router(db.clone()));
+            let reset = reset_http::configured_router(db.clone());
+            let password_recovery = reset.has_routes();
+            let app = app.merge(reset);
             let app = app.merge(passkeys_http::configured_router(db.clone())?);
-            let app = oteryn_wiki::entities::mount(
-                app,
-                oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone()),
-            );
+            let app = oteryn_wiki::entities::mount(app, wiki);
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
             let (credentials, password_confirmation) = credentials_http::configured_router(
                 db.clone(),
@@ -499,7 +509,10 @@ async fn run_configured(
                 .merge(oteryn_playerdata::dashboard::configured_router(db.clone()))
                 .layer(axum::Extension(account_reads));
             let app = app.merge(support_routes(db.clone(), &origin, enforcement_profiles)?);
-            let app = app.merge(oteryn_atlas::spawns::configured_router(db.clone()));
+            let app = app.merge(
+                oteryn_atlas::spawns::configured_router(db.clone())
+                    .layer(axum::Extension(wiki_links)),
+            );
             let app = app.layer(axum::middleware::from_fn(
                 oteryn_atlas::spawns::viewer_policy,
             ));
@@ -517,19 +530,27 @@ async fn run_configured(
                     oteryn_admin::rbac::Permission::Access,
                 )?);
             let app = app.merge(oteryn_playerdata::items::configured_router(db.clone()));
-            let app = app.merge(oteryn_playerdata::reminders::push::router(db.clone()));
+            // The worker has no journal Web Push dispatch loop.
+            let app = app.merge(oteryn_playerdata::reminders::push::router(db.clone(), None));
             let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
             let app = owner_surfaces::mount(app, db.clone());
             let route_report = (config.environment == oteryn_core::Environment::Testing)
                 .then(|| std::env::var_os("PORTAL_E2E_ROUTE_REPORT"))
                 .flatten();
             let mut fallback_routes = route_report.as_ref().map(|_| String::new());
-            let app = mfa_http::configured(app, db.clone(), fallback_routes.as_mut())?;
+            let app = mfa_http::configured(app, db.clone(), fallback_routes.as_mut())?.layer(
+                axum::Extension(login_http::RecoveryLinks {
+                    password: password_recovery,
+                    email: email_change_enabled,
+                    ..Default::default()
+                }),
+            );
             let app = app.merge(oteryn_web::search::routes(
                 oteryn_web::search::SearchState {
                     pool: db.clone(),
                     characters: oteryn_community::profiles::configured_search(db.clone()),
-                    world: Some(std::sync::Arc::new({
+                    world: (std::env::var("PORTAL_WIKI_ENTITIES_ENABLED").as_deref() == Ok("true"))
+                        .then::<oteryn_web::search::Provider, _>(|| std::sync::Arc::new({
                         let pool = db.clone();
                         let catalog = oteryn_world::catalog::publication_enabled().then(||
                             oteryn_world::catalog::CatalogStore::configured(pool.clone(), catalog_ready.clone()));
@@ -537,11 +558,6 @@ async fn run_configured(
                             let pool = pool.clone();
                             let catalog = catalog.clone();
                             Box::pin(async move {
-                                if std::env::var("PORTAL_WIKI_ENTITIES_ENABLED").as_deref()
-                                    != Ok("true")
-                                {
-                                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
-                                }
                                 let world = oteryn_world::WorldStore::new(
                                     pool.clone(),
                                     oteryn_world::WorldOptions { enabled: true },
@@ -599,7 +615,10 @@ async fn run_configured(
             ));
             let app = app.merge(oteryn_admin::bazaar::configured_router(db.clone())?);
             let app = app.merge(oteryn_bazaar::activity::configured_router(db.clone()));
-            let app = app.merge(oteryn_playerdata::places::configured_router(db.clone()));
+            let app = app.merge(oteryn_playerdata::places::configured_router(
+                db.clone(),
+                oteryn_atlas::web::configured_viewer_mounted(),
+            ));
             let app = app.merge(oteryn_playerdata::reports::http::configured_router(
                 db.clone(),
             ));
@@ -613,7 +632,10 @@ async fn run_configured(
                 operator_routes::mount_configured(app, db.clone(), &|key| std::env::var(key).ok())?;
             let app = app.merge(oteryn_minigames::collection::configured_router(db.clone()));
             let app = app.merge(oteryn_admin::control_http::configured_router(db.clone())?);
-            let app = app.merge(oteryn_atlas::bestiary::web::configured_router(db.clone()));
+            let app = app.merge(oteryn_atlas::bestiary::web::configured_router(
+                db.clone(),
+                oteryn_wiki::places::sample_catalog_enabled(),
+            ));
             #[cfg(not(test))]
             let listener = tokio::net::TcpListener::bind(config.bind).await?;
             #[cfg(test)]
@@ -769,7 +791,8 @@ async fn run_configured(
             #[cfg(test)]
             record_route_registrations("public", &public_app)?;
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
-            let internal_listener = internal_tls::start(app, game_ingress).await?;
+            let internal_listener =
+                internal_tls::start(app, game_ingress, internal_tls_config).await?;
             let app = public_app
                 .layer(axum::Extension(
                     oteryn_admin::operations::AccountExportReachable(export_enabled),
@@ -873,7 +896,7 @@ type ListenerCompletion = (
 
 fn register_private_listeners(
     handles: [(&'static str, Option<tokio::task::JoinHandle<()>>); 2],
-    admission: tokio::task::JoinHandle<std::io::Result<()>>,
+    admission: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 ) -> tokio::task::JoinSet<ListenerCompletion> {
     let mut listeners = tokio::task::JoinSet::new();
     for (name, handle) in handles {
@@ -881,7 +904,9 @@ fn register_private_listeners(
             listeners.spawn(async move { (name, handle.await.map(|()| Ok(()))) });
         }
     }
-    listeners.spawn(async move { ("admission", admission.await) });
+    if let Some(admission) = admission {
+        listeners.spawn(async move { ("admission", admission.await) });
+    }
     listeners
 }
 
@@ -1009,7 +1034,7 @@ mod tests {
             });
             let listeners = register_private_listeners(
                 [("internal-mtls", None), ("native-tls", None)],
-                admission,
+                Some(admission),
             );
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(1),

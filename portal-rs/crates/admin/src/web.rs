@@ -12,7 +12,7 @@ use crate::{
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{OriginalUri, Query, Request, State},
+    extract::{OriginalUri, Path, Query, Request, State},
     http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
@@ -155,7 +155,7 @@ impl PanelConfig {
             && hosts
                 .next()
                 .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.eq_ignore_ascii_case(&self.host))
+                .is_some_and(|value| self.matches_authority(value))
             && hosts.next().is_none()
     }
 
@@ -164,9 +164,35 @@ impl PanelConfig {
             .then(|| format!("{}/admin", self.csrf_origin()))
     }
 
-    pub fn csrf_origin(&self) -> String {
-        format!("https://{}", self.host.to_ascii_lowercase())
+    pub fn matches_authority(&self, authority: &str) -> bool {
+        https_authority(&self.host)
+            .zip(https_authority(authority))
+            .is_some_and(|((expected, expected_port), (host, port))| {
+                expected_port == port && expected.eq_ignore_ascii_case(host)
+            })
     }
+
+    pub fn csrf_origin(&self) -> String {
+        match https_authority(&self.host) {
+            Some((host, 443)) => format!("https://{}", host.to_ascii_lowercase()),
+            Some((host, port)) => format!("https://{}:{port}", host.to_ascii_lowercase()),
+            None => String::new(),
+        }
+    }
+}
+
+fn https_authority(value: &str) -> Option<(&str, u16)> {
+    let authority = value.parse::<axum::http::uri::Authority>().ok()?;
+    let (host, suffix) = value.split_at(authority.host().len());
+    if value.contains('@') || host.is_empty() {
+        return None;
+    }
+    let port = if suffix.is_empty() {
+        443
+    } else {
+        authority.port_u16()?
+    };
+    Some((host, port))
 }
 
 pub(crate) struct Panel<I, A> {
@@ -203,10 +229,10 @@ pub(crate) fn config_from(
 
 /// Links to other staff routes composed by the portal.
 #[derive(Clone, Copy)]
-struct PortalNavigation {
+pub(crate) struct PortalNavigation {
     reports_enabled: bool,
     console_enabled: bool,
-    tickets_enabled: bool,
+    pub(crate) tickets_enabled: bool,
     commerce_enabled: bool,
 }
 
@@ -220,14 +246,17 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         })
         && std::env::var("OTERYN_REPORTS_UNJUSTIFIED_LIMIT")
             .map_or(true, |v| v.parse::<u8>().is_ok_and(|n| n > 0));
+    let config = config_from_env()?;
     let router = panel_router(
         pool.clone(),
-        config_from_env()?,
+        config.clone(),
         PortalIdentity::configured(pool.clone()),
         PortalIdentity::configured(pool.clone()),
         std::env::var("OTERYN_ADMIN_PLAYERS").is_ok_and(|value| value == "true"),
+        std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true"),
     );
-    let router = router.merge(invitations::acceptance_router(pool.clone()));
+    let router = router.merge(invitations::acceptance_router(pool.clone(), config.clone()));
+    let router = router.merge(character_services_router(pool.clone(), config));
     let router = router.merge(crate::errors::configured_router(pool.clone())?);
     let router = router.merge(crate::newsletter::configured_router(pool)?);
     let router = if std::env::var("OTERYN_ADMIN_PRIVILEGED_GRANTS").as_deref() == Ok("true") {
@@ -241,6 +270,36 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         tickets_enabled: std::env::var("OTERYN_SUPPORT_TICKETS").as_deref() == Ok("true"),
         commerce_enabled: std::env::var("OTERYN_ADMIN_COMMERCE").as_deref() == Ok("true"),
     })))
+}
+
+fn character_services_router(pool: PgPool, config: PanelConfig) -> Router {
+    Router::new()
+        .route(
+            "/{lang}/admin/character-services",
+            get(character_services_status),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            SessionLayer::new(pool.clone()),
+            oteryn_web::session::middleware,
+        ))
+        .route_layer(middleware::from_fn_with_state((config, true), host_guard))
+        .with_state(pool)
+}
+
+async fn character_services_status(
+    State(pool): State<PgPool>,
+    Path(lang): Path<String>,
+    Extension(session): Extension<BrowserSession>,
+) -> Response {
+    let grant = session
+        .get(oteryn_web::session::SessionKey::<String>::new(
+            oteryn_identity::mfa::SESSION_GRANT_KEY,
+        ))
+        .await
+        .ok()
+        .flatten();
+    oteryn_characters::services::operator_status(&pool, session.account_id().await, grant, &lang)
+        .await
 }
 
 /// [`guarded`] with the panel's environment configuration and the server-side
@@ -535,15 +594,16 @@ pub fn router<I: StaffSession, A: AccountStateReader + 'static>(
     identity: I,
     accounts: A,
 ) -> Router {
-    panel_router(pool, config, identity, accounts, false)
+    panel_router(pool, config, identity, accounts, false, false)
 }
 
-fn panel_router<I: StaffSession, A: AccountStateReader + 'static>(
+pub(crate) fn panel_router<I: StaffSession, A: AccountStateReader + 'static>(
     pool: PgPool,
     config: PanelConfig,
     identity: I,
     accounts: A,
     players_enabled: bool,
+    console_enabled: bool,
 ) -> Router {
     panel_router_with_confirmation(
         pool,
@@ -551,6 +611,7 @@ fn panel_router<I: StaffSession, A: AccountStateReader + 'static>(
         identity,
         accounts,
         players_enabled,
+        console_enabled,
         oteryn_identity::navigation::sudo_enabled(),
     )
 }
@@ -561,6 +622,7 @@ pub(crate) fn panel_router_with_confirmation<I: StaffSession, A: AccountStateRea
     identity: I,
     accounts: A,
     players_enabled: bool,
+    console_enabled: bool,
     grant_confirmation: bool,
 ) -> Router {
     let mut session = SessionLayer::new(pool.clone());
@@ -573,7 +635,12 @@ pub(crate) fn panel_router_with_confirmation<I: StaffSession, A: AccountStateRea
         players_enabled,
         grant_confirmation,
         identity,
-        auth: Arc::new(Authorizer::new(pool.clone(), accounts)),
+        auth: Arc::new(Authorizer::new(pool.clone(), accounts).with_game_flags(
+            crate::rbac::GamePermissionFlags {
+                enabled: console_enabled,
+                deploy: false,
+            },
+        )),
         pool: pool.clone(),
     });
     Router::new()
@@ -1104,6 +1171,7 @@ struct Page {
     editorial_links: Vec<(&'static str, String)>,
     section_links: Vec<(&'static str, String)>,
     privileged_grants: Option<Vec<PendingGrant>>,
+    request_key: Uuid,
     grant_viewer: Uuid,
     next_grant: Option<Uuid>,
     enforcement_link: Option<String>,
@@ -1517,6 +1585,7 @@ async fn page<I: StaffSession, A: AccountStateReader>(
     oteryn_web::render(&Page {
         section_links,
         privileged_grants,
+        request_key: Uuid::now_v7(),
         grant_viewer: context.account,
         next_grant,
         pages_link,
@@ -1647,6 +1716,7 @@ async fn section_links<A: AccountStateReader>(
 
 #[derive(Deserialize)]
 struct RoleForm {
+    request_key: Option<Uuid>,
     #[serde(default)]
     account: Uuid,
     #[serde(default)]
@@ -1723,7 +1793,13 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
                 };
             if form.action == "request-grant" {
                 s.auth
-                    .request_privileged_grant(context, form.account, form.role, reason)
+                    .request_privileged_grant(
+                        context,
+                        form.account,
+                        form.role,
+                        reason,
+                        form.request_key,
+                    )
                     .await
             } else {
                 s.auth
@@ -1987,6 +2063,9 @@ mod landing_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "staff_review_tests.rs"]
+mod staff_review_tests;
 #[cfg(test)]
 #[path = "web_tests.rs"]
 mod web_tests;

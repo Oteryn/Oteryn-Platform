@@ -23,7 +23,14 @@ fn review_lifecycle_requires_current_revision_and_independent_approval() {
     let requester = Uuid::now_v7();
     let reviewer = Uuid::now_v7();
     let advance = |stage, revision, action, actor, eligible| {
-        transition(stage, revision, action, requester, actor, eligible)
+        transition(
+            (stage, i32::from(stage)),
+            revision,
+            action,
+            requester,
+            actor,
+            eligible,
+        )
     };
     assert_eq!(advance(1, 1, Action::Approve, reviewer, true), Ok(2));
     assert_eq!(advance(2, 2, Action::Lift, requester, true), Ok(3));
@@ -218,9 +225,128 @@ async fn exercise_review(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>
     .fetch_all(pool)
     .await?;
     assert_eq!(revisions, ["1", "2", "3", "4"]);
+    restart_expired_reviews(pool, target, subject, proposer, reviewer).await?;
     let game_commands: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM support_enforcement_commands) + (SELECT count(*) FROM admin_control_requests)",
     ).fetch_one(pool).await?;
     assert_eq!(game_commands, 0);
+    Ok(())
+}
+
+async fn restart_expired_reviews(
+    pool: &PgPool,
+    target: Uuid,
+    subject: Uuid,
+    proposer: CheckContext,
+    reviewer: CheckContext,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let report: Uuid = sqlx::query_scalar(
+        "INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,target_reference)
+         VALUES($1,uuidv7(),'player','conduct',($1::uuid)::text) RETURNING id",
+    ).bind(subject).fetch_one(pool).await?;
+    let app = routes(
+        pool.clone(),
+        crate::web::PortalIdentity::configured(pool.clone()),
+    );
+    let submit = |actor, path: String, form: String| {
+        let app = app.clone().layer(Extension(actor));
+        async move {
+            let request = Request::post(path)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(form))?;
+            Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?)
+        }
+    };
+    let propose = |actor| {
+        submit(
+            actor,
+            PATH.into(),
+            format!(
+                "_csrf=test&lang=en&target={target}&report={report}&kind=ban&reason=conduct&expires="
+            ),
+        )
+    };
+    let response = propose(proposer).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let expired: Uuid = response.headers()[header::LOCATION]
+        .to_str()?
+        .split_once("&id=")
+        .ok_or("missing review id")?
+        .1
+        .parse()?;
+    sqlx::query(
+        "UPDATE admin_sanction_reviews SET created_at=now()-interval '31 minutes' WHERE id=$1",
+    )
+    .bind(expired)
+    .execute(pool)
+    .await?;
+    let advance = |actor, id, revision, action: &str, reason: &str| {
+        submit(
+            actor,
+            format!("{PATH}/{id}"),
+            format!("_csrf=test&lang=en&revision={revision}&action={action}{reason}"),
+        )
+    };
+    let approve = |actor, id, revision| advance(actor, id, revision, "approve", "");
+    assert_eq!(
+        approve(reviewer, expired, 1).await?.status(),
+        StatusCode::CONFLICT
+    );
+    let response = propose(proposer).await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let id = response.headers()[header::LOCATION]
+        .to_str()?
+        .split_once("&id=")
+        .ok_or("missing replacement id")?
+        .1
+        .parse::<Uuid>()?;
+    assert_ne!(expired, id);
+    assert_eq!(propose(reviewer).await?.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        approve(reviewer, expired, 1).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        approve(reviewer, id, 1).await?.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        advance(proposer, id, 2, "lift", "&reason=appeal")
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    sqlx::query("UPDATE admin_sanction_reviews SET lift_requested_at=now()-interval '31 minutes' WHERE id=$1")
+        .bind(id).execute(pool).await?;
+    assert_eq!(
+        approve(reviewer, id, 3).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        advance(reviewer, id, 3, "lift", "&reason=correction")
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        approve(proposer, id, 3).await?.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        approve(reviewer, id, 4).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        approve(proposer, id, 4).await?.status(),
+        StatusCode::SEE_OTHER
+    );
+    let historical: (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT FROM admin_sanction_reviews WHERE id=$1 AND superseded_at IS NOT NULL AND apply_approved_by IS NULL),
+                EXISTS(SELECT FROM admin_sanction_review_expired_lifts WHERE review_id=$2 AND revision=3 AND requested_by=$3 AND reason='appeal')",
+    ).bind(expired).bind(id).bind(proposer.account).fetch_one(pool).await?;
+    assert_eq!(historical, (true, true));
     Ok(())
 }
