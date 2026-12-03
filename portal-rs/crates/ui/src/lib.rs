@@ -44,6 +44,11 @@ pub fn missing_game_data(mut response: Response) -> Response {
 
 /// Resolve a browser locale from its portal preference and Accept-Language.
 pub fn preferred_language(headers: &HeaderMap) -> &'static str {
+    requested_language(headers).unwrap_or("pl")
+}
+
+/// Return a supported browser preference, leaving the caller's fallback intact.
+pub fn requested_language(headers: &HeaderMap) -> Option<&'static str> {
     fn supported(value: &str) -> Option<&'static str> {
         match value {
             "en" => Some("en"),
@@ -57,7 +62,7 @@ pub fn preferred_language(headers: &HeaderMap) -> &'static str {
                 if let Some(("portal_language", value)) = part.trim().split_once('=')
                     && let Some(lang) = supported(value)
                 {
-                    return lang;
+                    return Some(lang);
                 }
             }
         }
@@ -87,7 +92,7 @@ pub fn preferred_language(headers: &HeaderMap) -> &'static str {
         }
     }
     candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    candidates.first().map_or("pl", |item| item.2)
+    candidates.first().map(|item| item.2)
 }
 
 /// An explicit locale prefix takes precedence over browser preferences.
@@ -252,6 +257,7 @@ impl Registry {
                 };
                 let section_path = route.trim_start_matches('/');
                 let current = suffix == section_path
+                    || (e.section == "account-passkeys" && suffix == "account/passkeys")
                     || suffix
                         .strip_prefix(section_path)
                         .is_some_and(|tail| tail.starts_with('/'));
@@ -1176,6 +1182,40 @@ mod tests {
                         .any(|link| link.url == route),
                     passkeys_eligible,
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn passkey_landing_and_management_share_the_current_destination() {
+        let mut registry = Registry::default();
+        registry.section(
+            true,
+            "account-overview",
+            "shell-account-overview",
+            "/account",
+            Group::Account,
+            false,
+        );
+        registry.section(
+            true,
+            "account-passkeys",
+            "shell-account-passkeys",
+            "account/passkeys/manage",
+            Group::Account,
+            false,
+        );
+        for lang in ["pl", "en"] {
+            for path in ["account/passkeys", "account/passkeys/manage"] {
+                let chrome = registry.chrome(
+                    lang,
+                    &format!("/{lang}/{path}"),
+                    Account::SignedIn {
+                        csrf: String::new(),
+                        passkeys_eligible: true,
+                    },
+                );
+                assert_eq!(chrome.current_section, "account-passkeys");
             }
         }
     }

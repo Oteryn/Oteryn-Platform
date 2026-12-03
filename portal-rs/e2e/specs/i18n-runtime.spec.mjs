@@ -7,6 +7,7 @@ import { login, pool, seedPasswordRange, submit, waitForWikiBudget } from '../he
 import { loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
 import { seedPlayer, signInPlayer, withFreshCommercePortal } from '../commerce-helpers.mjs';
 import { uuid7 } from '../support/bazaar-game.mjs';
+import { staffLogin } from '../staff-login.mjs';
 
 const promotionRoute = '/{lang}/account/bazaar/{listing}/promote';
 const collectionRoutes = [
@@ -16,9 +17,12 @@ const collectionRoutes = [
 ];
 
 const read = name => JSON.parse(fs.readFileSync(new URL(`../${name}.json`, import.meta.url), 'utf8'));
-const routes = read('inventory').routes.filter(route => route.methods.includes('GET'));
+const routeKey = route => route.replaceAll('{locale}', '{lang}').replace(/^\/\{code\}/u, '/{lang}')
+  .replaceAll('{DISABLE_PATH}', '/mfa/disable');
+const routes = [...new Set(read('inventory').routes.filter(route => route.methods.includes('GET'))
+  .map(({ route }) => routeKey(route)))];
 const expectations = new Map(read('route-expectations').filter(row => row.method === 'GET')
-  .map(row => [row.route, row]));
+  .map(row => [routeKey(row.route), row]));
 // These routes are in the refreshed source inventory. The character families
 // use cold or missing projections and the referral/checkout IDs do not exist.
 for (const prefix of ['', '/{lang}']) {
@@ -34,6 +38,26 @@ for (const [route, actor, status] of [
   ['/admin/announcements', 'staff', 200],
   ['/admin/announcements/create', 'staff', 200],
   ['/admin/announcements/{id}/edit', 'staff', 404],
+  ['/admin/charts/{file}', 'staff', 404],
+  ['/admin/console/{title}', 'staff', 404],
+  ['/denied', 'anonymous', 404],
+  ['/invalid', 'anonymous', 404],
+  ['/admin/support/tickets', 'staff', 200],
+  ['/admin/support/tickets/{id}', 'staff', 404],
+  ['/{lang}/faq', 'anonymous', 200],
+  ['/{lang}/faq/{slug}', 'anonymous', 404],
+  ['/{lang}/start', 'anonymous', 200],
+  ['/{lang}/download/{platform}', 'anonymous', 200],
+  ['/{lang}/account/security/native-devices', 'player', 200],
+  ['/{lang}/email-change/recover', 'anonymous', 200],
+  ['/mfa/disable', 'anonymous', 200],
+  ['/{lang}/mfa/disable', 'anonymous', 200],
+  ['/{lang}/download/{channel}', 'anonymous', 404],
+  ['/{lang}/verify-email/correct', 'anonymous', 200],
+  ['/oauth/challenge', 'anonymous', 404],
+  ['/{lang}/account/journal/reminders', 'player', 404],
+  ['/journal-reminders/worker.js', 'player', 404],
+  ['/metrics', 'player', 404],
   ['/forgot-password', 'player', 200],
   ['/{lang}/shop/test-checkout/{intent}', 'player', 404],
   ['/{lang}/account/consents', 'player', 200],
@@ -42,6 +66,20 @@ for (const [route, actor, status] of [
   ['/{lang}/collection/{character}', 'player', 403],
 ]) {
   expectations.set(route, { actor, status });
+}
+
+// Use the audited browser access matrix for newly inventoried routes as well
+// as the exact terminal responses already pinned by the route suite.
+const browserBoundaries = new Map(read('authz/browser-boundaries')
+  .filter(row => row.method === 'GET' && !row.profile)
+  .map(row => [routeKey(row.path), row]));
+for (const row of read('authz/protected-reads')) {
+  const key = routeKey(row.path);
+  if (!expectations.has(key)) expectations.set(key, { actor: 'player', status: row.status, target: row.target });
+}
+for (const row of read('authz/public-reads').filter(row => row.method === 'GET')) {
+  const key = routeKey(row.path);
+  if (!expectations.has(key)) expectations.set(key, { actor: 'anonymous', entryStatus: row.status, target: row.target });
 }
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const normalize = text => text.replace(/\s+/gu, ' ').trim();
@@ -93,6 +131,9 @@ function targetFor(route, locale) {
   return route.replaceAll('{lang}', locale)
     .replaceAll('{kind}', route.includes('stats/rankings') ? 'yesterday' : route.includes('rankings') ? 'experience' : 'items')
     .replaceAll('{tab}', 'experience')
+    .replaceAll('{platform}', 'windows')
+    .replaceAll('{asset}', 'status.css')
+    .replaceAll('{file}', 'not-a-chart.csv')
     .replaceAll('{slug}', route.startsWith('/admin/pages/') ? 'rules' : 'missing-e2e')
     .replace(/\{(?:floor|zoom|x|y)\}/gu, '0')
     .replace(/\{(?:name|slug|key|family|channel|filename|\*target)\}/gu, 'missing-e2e')
@@ -298,12 +339,13 @@ test('locale parity across the GET route inventory', async ({ browser, page: ano
   try {
     for (const [actor, page] of [['anonymous', anonymous], ['player', player], ['staff', staff]]) {
       let documents = 0;
-      for (const { route } of routes) {
+      for (const route of routes) {
         // The isolated fixture checks the configured route before and after fee insertion.
         if (actor === 'player' && route === promotionRoute) continue;
         const expected = expectations.get(route);
-        expect(expected, `GET inventory route requires a harness expectation: ${route}`).toBeDefined();
-        const target = new URL(targetFor(route, locale), process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443');
+        const boundary = browserBoundaries.get(route);
+        expect(expected ?? boundary, `GET inventory route requires a harness expectation: ${route}`).toBeDefined();
+        const target = new URL(targetFor(expected?.target ?? route, locale), process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443');
         const witness = `${actor} ${locale} ${route}`;
         await test.step(witness, async () => {
           if (actor === 'player' && route.endsWith('/account/characters/{name}/profile')) {
@@ -320,7 +362,20 @@ test('locale parity across the GET route inventory', async ({ browser, page: ano
           try {
             const status = entry.status();
             const redirect = status >= 300 && status < 400 && entry.headers().location;
-            if (actor !== expected.actor) {
+            if (!expected && boundary && actor !== 'staff') {
+              const access = actor === 'anonymous' ? 'guest' : 'player';
+              expect.soft(status, witness).toBe(boundary[access]);
+              const location = boundary[access + 'Location'];
+              if (location) {
+                expect.soft(entry.headers().location, witness).toBe(location === 'staff-login'
+                  ? staffLogin('GET', target.pathname + target.search)
+                  : location.replaceAll('{locale}', locale));
+              }
+            }
+            if (actor === expected?.actor && expected.entryStatus !== undefined) {
+              expect.soft(status, witness).toBe(expected.entryStatus);
+            }
+            if (actor !== expected?.actor) {
               const path = redirect && new URL(redirect, target.href).pathname;
               const loginGate = path && /^\/(?:pl\/|en\/)?(?:login|mfa\/(?:login|challenge))$/u.test(path);
               // The route itself is inaccessible to this actor. Its login
@@ -328,7 +383,9 @@ test('locale parity across the GET route inventory', async ({ browser, page: ano
               if (status === 401 || status === 403 || loginGate) return;
             }
             if (redirect) probe = await page.request.get(target.href, options);
-            if (actor === expected.actor) expect.soft(probe.status(), witness).toBe(expected.status);
+            if (actor === expected?.actor && expected.status !== undefined) {
+              expect.soft(probe.status(), witness).toBe(expected.status);
+            }
             expect.soft(probe.status(), witness).not.toBe(429);
             expect.soft(probe.status() < 500 || probe.status() === 503, witness).toBe(true);
             if (!probe.headers()['content-type']?.startsWith('text/html')) return;

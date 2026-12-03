@@ -31,7 +31,7 @@ test('sudo and password change reject wrong passwords, and change rejects mismat
   await page.goto(sudo);
   await localizedPage(page, locale, t('Confirm your password', 'Potwierdź hasło'));
   await submit(page, 'main form', { current_password: password() });
-  await expect(page.locator('main [role=alert]')).toHaveText(refused);
+  await expect(page.locator('main [role=alert]')).toHaveText(t('Check your current password.', 'Sprawdź obecne hasło.'));
   await submit(page, 'main form', { current_password: account.password });
   await expect(page).not.toHaveURL(sudo);
   await page.goto(path);
@@ -140,8 +140,8 @@ test('email change checks recovery proof, confirms a new address, reverts it and
   expect(await state()).toBe(account.email);
   await submit(page, 'main form', values);
   await expect(status).toHaveText(t(
-    'Check both email addresses for confirmation and cancellation links.',
-    'Sprawdź oba adresy e-mail, aby potwierdzić lub anulować zmianę.',
+    'Check your new email address for the confirmation link. We will send a cancellation link to the current address.',
+    'Sprawdź nowy adres e-mail, aby potwierdzić zmianę. Link do anulowania wyślemy na obecny adres.',
   ));
   const confirm = await mailLink(page, email,
     /https:\/\/localhost:18443\/email-change\/confirm\/[a-f0-9]{64}/, 75_000);

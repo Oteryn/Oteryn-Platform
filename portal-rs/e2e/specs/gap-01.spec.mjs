@@ -43,6 +43,8 @@ const test = base.extend({
         PORTAL_E2E_BINARY: wrapper,
         PORTAL_E2E_OUT: output,
         PORTAL_E2E_KEEP_DATABASE: '0',
+        PORTAL_E2E_BROWSER_HTTPS_PORT: '',
+        PORTAL_E2E_GM_ENFORCE: '0',
         PORTAL_E2E_HTTP_PORT: String(port),
         PORTAL_E2E_INTERNAL_PORT: String(port + 1),
         PORTAL_E2E_ADMISSION_PORT: String(port + 2),
@@ -51,6 +53,8 @@ const test = base.extend({
         PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY: flags.OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY,
         OTERYN_LCFA_ENABLED: 'true',
         OTERYN_LCFA_SOURCE_AUTHORITY: flags.OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY,
+        OTERYN_ADMIN_PANEL: 'false',
+        OTERYN_ADMIN_CONSOLE: 'false',
       },
       stdio: ['ignore', 'pipe', 'inherit'],
     });

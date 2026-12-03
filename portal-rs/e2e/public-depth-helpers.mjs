@@ -78,7 +78,7 @@ export async function seedPlayer(locale) {
   const pass = password();
   const result = await seed('account', { email, password: pass, locale });
   expect(result.status).toBe('active');
-  return { email, password: pass };
+  return { id: result.accountId, email, password: pass };
 }
 
 export async function seedWorld() {

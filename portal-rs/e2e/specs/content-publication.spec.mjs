@@ -71,7 +71,7 @@ test('announcements draft, severity, expired window, approval and public action'
   const heading = t(locale, `Ostrzeżenie: ${values.title_pl}`, `Warning: ${values.title}`);
   await expect(anonymous.page.locator('body')).toContainText(heading);
   await visit(anonymous.page, `/${locale}/today`);
-  await title(anonymous.page, t(locale, 'Dziś', 'Today'), locale);
+  await title(anonymous.page, t(locale, 'Dzisiaj w Oterynie', 'Today in Oteryn'), locale);
   await expect(anonymous.page.locator('main')).toContainText(heading);
   await visit(anonymous.page, `/${locale}/`);
   const banner = anonymous.page.getByRole('complementary', { name: t(locale, 'Ogłoszenia', 'Announcements') });
@@ -83,7 +83,7 @@ test('announcements draft, severity, expired window, approval and public action'
  await visit(anonymous.page, `/announcements/ticker?lang=${lang}`);
  await expect(anonymous.page.locator('body')).toContainText(slug);
  await visit(anonymous.page, `/today?lang=${lang}`);
- await title(anonymous.page, t(lang, 'Dziś', 'Today'), lang);
+ await title(anonymous.page, t(lang, 'Dzisiaj w Oterynie', 'Today in Oteryn'), lang);
  await submitForm(mainForm(page), { severity: 'maintenance', body: 'Updated English announcement.' });
  await visit(anonymous.page, ticker('pl'));
  await expect(anonymous.page.locator('body')).not.toContainText(slug);

@@ -2,6 +2,7 @@ import {test,expect} from '../fixtures.mjs';
 import fs from 'node:fs';
 import {register,login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
+import {publishFixturePortfolio} from '../game-sim-helpers.mjs';
 import {query, seededAccount, seededStaff} from '../staff-rbac-helpers.mjs';
 const rows=JSON.parse(fs.readFileSync(new URL('../route-expectations.json',import.meta.url),'utf8'));
 export const sample=(route,lang)=>route.replaceAll('{lang}',lang).replaceAll('{kind}',route.includes('stats/rankings')?'yesterday':route.includes('rankings')?'experience':'items').replaceAll('{tab}','experience').replaceAll('{slug}',route.startsWith('/admin/pages/')?'rules':'missing-e2e').replaceAll('{action}','approve').replace(/\{(?:floor|zoom|x|y)\}/g,'0').replace(/\{(?:name|slug|key|family|channel|filename|\*target|\*rest)\}/g,'missing-e2e').replace(/\{[^}]+\}/g,'019a541b-a000-7000-8000-000000000001');
@@ -61,16 +62,7 @@ async function verify(row, page, info) {
    // Keep the ownership feed current with a portfolio on a separate fixture account;
    // a shard may run this file before any other spec publishes one.
    const owner = await seededAccount(lang);
-   const [portfolio] = await query(
-     "SELECT uuidv7() AS character_id, id AS world_id FROM world_status WHERE name='Local Bazaar World'",
-   );
-   expect(portfolio, 'the fixture world is present').toBeDefined();
-   const publication = await fetch(`${process.env.PORTAL_E2E_GAME_CLOSURE_CONTROL_URL}/portfolio`, {
-     method: 'POST',
-     headers: {'content-type': 'application/json'},
-     body: JSON.stringify({account_id: owner.id, ...portfolio}),
-   });
-   expect(publication.status, 'ownership fixture is published').toBe(200);
+   await publishFixturePortfolio(owner.id);
  }
  const errors=[];
  let documentPath=new URL(target,'https://localhost:18443').pathname;
@@ -106,6 +98,10 @@ async function verify(row, page, info) {
      expect(new URL(page.url()).searchParams.get('return_to')).toBe('export');
    }
    expect(new URL(page.url()).pathname).toBe(documentPath);
+   if (expectedStatus === 404 && row.route.endsWith('/services')) {
+     await expect(page.locator('main h1')).toHaveText(lang === 'pl' ? 'Nie znaleziono strony' : 'Page not found');
+     await expect(page.locator('main form')).toHaveCount(0);
+   }
    await assertShell(page,{status:expectedStatus});
  }
  if(row.route==='/oauth/token') {

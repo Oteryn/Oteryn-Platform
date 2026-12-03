@@ -5,7 +5,7 @@ import * as OTPAuth from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { login, pool, register, seedPasswordRange, submit, waitForWikiBudget } from '../helpers.mjs';
 import { catalogCommand, importGameCatalog, uuid7 } from '../staff-commerce-helpers.mjs';
-import { action, isolatedAdmin, loginWithRecoveryCode, player, query, unique } from '../staff-rbac-helpers.mjs';
+import { action, isolatedAdmin, loginWithRecoveryCode, player, query, seedAccount, unique } from '../staff-rbac-helpers.mjs';
 
 const read = (path) => fs.readFileSync(new URL(path, import.meta.url), 'utf8');
 const inventory = JSON.parse(read('../inventory.json'));
@@ -154,6 +154,36 @@ async function assertDocument(page, locale, target, actor = 'anonymous') {
 
 // The shell and checkout expectations are pinned independently of the catalogs.
 const shellCopy = {
+  "onboarding-guide": ["Jak zainstalować klienta", "Client setup guide"],
+  "service-status": ["Status usług", "Service status"],
+  "shell-account-badges": ["Odznaki profilu", "Profile badges"],
+  "shell-account-closure": ["Zamknij konto", "Close account"],
+  "shell-account-consents": ["Zgody opcjonalne", "Optional consents"],
+  "shell-account-dashboard": ["Pulpit konta", "Account dashboard"],
+  "shell-account-display": ["Ustawienia wyświetlania konta", "Account display settings"],
+  "shell-account-email-change": ["Zmień adres e-mail", "Change email address"],
+  "shell-account-export": ["Pobierz dane konta", "Download account data"],
+  "shell-account-export-start": ["Przygotuj eksport danych konta", "Prepare an account data export"],
+  "shell-account-mfa": ["Uwierzytelnianie dwuskładnikowe", "Two-factor authentication"],
+  "shell-account-native-devices": ["Zapamiętane urządzenia klienta gry", "Native remembered devices"],
+  "shell-account-remembered-devices": ["Zapamiętane urządzenia", "Remembered devices"],
+  "shell-atlas-bestiary": ["Mój bestiariusz i bossowie", "My bestiary and bosses"],
+  "shell-collection-pvp": ["Walki i zestawy kolekcji", "Collection battles and sets"],
+  "shell-downloads": ["Pobierz klienta", "Client downloads"],
+  "shell-faq": ["FAQ", "FAQ"],
+  "shell-forum": ["Forum społeczności", "Community forum"],
+  "shell-item-journal": ["Przedmioty i historia", "Inventory and history"],
+  "shell-login": ["Zaloguj się", "Sign in"],
+  "shell-player-journal": ["Dziennik gracza", "Player journal"],
+  "shell-public-characters": ["Postacie", "Characters"],
+  "shell-referrals": ["Polecenia", "Referrals"],
+  "shell-sanctions": ["Historia kar", "Sanction history"],
+  "shell-sandbox-coin-checkout": ["Testowy zakup coinów", "Sandbox coin checkout"],
+  "shell-staff-dashboard": ["Panel administracyjny", "Staff dashboard"],
+  "shell-stats-readiness": ["Dostępność statystyk", "Statistics availability"],
+  "shell-stats-watch-access": ["Dostęp do API obserwacji", "Watch API access"],
+  "shell-weekly-notes": ["Prywatne notatki tygodniowe", "Private weekly notes"],
+  "shell-wiki-places": ["Miejsca polowań", "Hunting places"],
   "shell-appeals": ["Odwołania od sankcji", "Sanction appeals"],
   "home-link": ["Strona główna", "Home"],
   "navigation": ["Nawigacja główna", "Main navigation"],
@@ -246,6 +276,8 @@ for (const [path, key] of Object.entries({
   '/rankings/experience': 'thais-nav-experience',
   '/support/appeals': 'shell-appeals',
   '/support/report-a-bug': 'thais-foot-report',
+  '/status': 'service-status',
+  '/support': 'thais-foot-report',
   '/today': 'thais-home-today',
   '/wiki/creatures': 'thais-nav-bestiary',
 })) shellLinkKeys.set(path, key);
@@ -279,7 +311,7 @@ const shellControls = [
   ['#podglad-konta .account-close', 'thais-account-close', 'aria-label'],
   ['#podglad-konta .account-grid, header#portal-header .account-grid', 'thais-account-nav', 'aria-label'],
   [shellHeading(':is(#podglad-konta, #portal-header) .account-grid section', ['/account/characters/new', '/panel/hirelings', '/account/hunts', '/account/journal/reports', '/account/bazaar', '/account/game-logins'], 'h3'), 'thais-account-play'],
-  [shellHeading(':is(#podglad-konta, #portal-header) .account-grid section', ['/password/change', '/account/security/wizard', '/account/passkeys', '/account/recovery-key', '/account/sessions'], 'h3'), 'thais-account-security'],
+  [shellHeading(':is(#podglad-konta, #portal-header) .account-grid section', ['/password/change', '/account/security/wizard', '/account/passkeys', '/account/passkeys/manage', '/account/recovery-key', '/account/sessions'], 'h3'), 'thais-account-security'],
   [shellHeading(':is(#podglad-konta, #portal-header) .account-grid section', ['/account/privacy', '/account/notifications', '/panel/premium', '/panel/payments'], 'h3'), 'thais-account-settings'],
   [shellHeading(':is(#podglad-konta, #portal-header) .account-grid section', ['/support/tickets', '/support/reports'], 'h3'), 'thais-account-requests'],
   ['#podglad-konta form[action$="/logout"] button, header#portal-header form[action$="/logout"] button', 'shell-logout'],
@@ -336,17 +368,17 @@ async function assertShellCopy(page, locale, target, actor) {
       [...document.querySelectorAll(selector)].map((node) =>
         [key, attribute ? node.getAttribute(attribute) : node.textContent]));
     const links = [...document.querySelectorAll('header#portal-header a[href], #podglad-konta a[href], footer.foot a[href]')].map((link) => {
-      const { pathname, hash } = new URL(link.href);
+      const { pathname, search, hash } = new URL(link.href);
       let key;
       let text = link.textContent;
       if (link.matches('.brand')) {
         key = 'home-link';
         text = link.getAttribute('aria-label');
       } else if (link.matches('.om-shop')) key = 'shell-shop';
-      else if (link.matches('.om-login')) key = link.hasAttribute('data-account-link') ? 'stage-my-account' : 'stage-login';
+      else if (link.matches('.om-login')) key = link.hasAttribute('data-account-link') ? 'stage-my-account' : 'shell-login';
       else if (link.matches('.om-mobile-only')) key = 'worlds-title';
       else if (link.closest('.foot-social')) key = 'thais-foot-twitch';
-      return { pathname, hash, key, text, language: link.getAttribute('hreflang'), legal: Boolean(link.closest('footer.foot .foot-legal')) };
+      return { pathname, search, hash, key, text, language: link.getAttribute('hreflang'), legal: Boolean(link.closest('footer.foot .foot-legal')) };
     });
     return { missing, captions, links };
   }, { controls: shellControls, home, mobile, signedIn: actor !== 'anonymous', interiorWorld, interiorCommunity });
@@ -358,11 +390,12 @@ async function assertShellCopy(page, locale, target, actor) {
   };
   for (const [key, text] of shell.captions) compare(key, text, caption(key));
   const legalLinks = new Set();
-  for (const { pathname, hash, key, text, language, legal } of shell.links) {
+  for (const { pathname, search, hash, key, text, language, legal } of shell.links) {
     const route = pathname.replace(/^\/(?:pl|en)(?=\/|$)/u, '');
-    const label = key ?? (hash ? shellFragmentKeys.get(hash) : shellLinkKeys.get(route));
+    const label = key ?? shellLinkKeys.get(route + search + hash)
+      ?? (hash ? shellFragmentKeys.get(hash) : shellLinkKeys.get(route));
     const expected = language?.toUpperCase() ?? (label === 'home-link' ? 'Oteryn · ' + caption(label) : caption(label));
-    compare(pathname + hash, text, expected);
+    compare(pathname + search + hash, text, expected);
     if (legal) legalLinks.add(route);
   }
   expect.soft([...legalLinks].sort(), target + ': shared legal links').toEqual(['/legal/privacy', '/legal/terms']);
@@ -516,6 +549,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (target === '/') pathname = `/${locale}/`;
   if (target === '/forgot-password' || /^\/events(?:\/|$)/u.test(target)) pathname = `/${locale}${target}`;
   if (actor === 'anonymous') {
+    if (route === '/console') return { status: 200, pathname: '/login', document: true };
     if (signInRequired.test(route) || route === '/password/change') {
       return { status: 200, pathname: route === '/password/change' ? '/login' : `/${lang}/login`, document: true };
     }
@@ -523,6 +557,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
     if (route === '/atlas/places/participation' || route === '/bazaar/items/new' || route.startsWith('/support/appeals')) status = 403;
   }
   if (actor === 'player') {
+    if (route === '/console') status = 403;
     if (route === '/mfa/challenge') pathname = `/${lang}/`;
     if (route === '/register') pathname = '/account';
     if (route === '/account/security') pathname = `/${lang}/password/change`;
@@ -1094,7 +1129,8 @@ test('panel detail forms return localized server validation', async ({ page, bro
     await test.step('catalog price staging and activation', async () => {
       const offer = `parity.${unique()}`;
       const current = importGameCatalog(staffId, offer, 21);
-      const candidate = importGameCatalog(staffId, offer, 41);
+      const { accountId: importer } = await seedAccount(locale, 'platform_admin');
+      const candidate = importGameCatalog(importer, offer, 41);
       const [previous] = await query('SELECT catalog_revision, activated_by, updated_at::text FROM store_active_catalog WHERE id=1');
       catalogCommand(['activate', current], staffId);
       try {
@@ -1359,7 +1395,7 @@ test('raw Fluent tokens distinguish leaks from approved prose', () => {
   expect(rawKeysIn('search', '/en/atlas')).toEqual([]);
   expect(rawKeysIn('Use search', '/en/search')).toEqual([]);
   for (const prefix of ['', '/pl', '/en']) {
-    expect(rawKeysIn('Fields: login-email, mfa-password', prefix + '/login')).toEqual(['login-email', 'mfa-password']);
+    expect(rawKeysIn('Fields: register-email, mfa-password', prefix + '/login')).toEqual(['register-email', 'mfa-password']);
     const profile = prefix + '/account/characters/Parity%20Fixture/profile';
     expect(rawKeysIn('Settings: hide-all and online-time', profile)).toEqual(['hide-all', 'online-time']);
   }

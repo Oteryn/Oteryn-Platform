@@ -215,7 +215,8 @@ test('staff console forms use the authenticated Admin Agent channel', async ({ p
         const admitted = await navigation(page, () => submit(page, selector), 'POST');
         expect(admitted.status()).toBe(303);
         const scope = area === 'worlds' ? { world_id: worldId } : area === 'database' ? {} : node;
-        const request = await received(agent, operation, scope);
+        const params = ['world.list', 'node.list', 'db.migrations.list'].includes(operation) ? {limit: 100} : {};
+        const request = await received(agent, operation, scope, params);
         await expect(page).toHaveURL(url(route, { lang, agent: agentId, target, request: request.request_id }));
         await expect(form.locator('..').locator('.op-badge')).toHaveText(`R0 · ${copy.pending}`);
         await agent.answer(request, 'success');
@@ -242,7 +243,8 @@ test('staff console forms use the authenticated Admin Agent channel', async ({ p
       await post(page, players, { ...data, q: '<bad>' }, 400);
       expect((await agent.poll()).map(request => request.operation)).toEqual([]);
       expect((await navigation(page, () => submit(page, selector), 'POST')).status()).toBe(303);
-      const request = await received(agent, 'player.search', node, { query: data.q });
+      const world = { world_id: worldId };
+      const request = await received(agent, 'player.search', world, { limit: 100, name_prefix: data.q });
       await agent.answer(request, 'success');
       expect((await page.reload()).status()).toBe(200);
       await expect(page.locator('main > h1 + p')).toContainText(copy.source);
@@ -258,7 +260,7 @@ test('staff console forms use the authenticated Admin Agent channel', async ({ p
       expect((await page.goto(url(players, { lang }))).status()).toBe(200);
       await form.locator('[name=character]').fill(characterId);
       expect((await navigation(page, () => form.getByRole('button').click())).status()).toBe(200);
-      const target = { ...node, character_id: characterId };
+      const target = { world_id: worldId, character_id: characterId };
       await agent.answer(await received(agent, 'player.character.get', target), 'success');
       expect((await page.reload()).status()).toBe(200);
       const requests = await agent.poll(3);
@@ -284,8 +286,14 @@ test('staff console forms use the authenticated Admin Agent channel', async ({ p
       }
       expect((await navigation(auditPage, () => form.getByRole('button').click())).status()).toBe(200);
       await expect(auditPage).toHaveURL(auditFilter);
-      const request = await received(agent, 'admin.ledger.query', node, {
-        request_id: requestIds.get('world.get'), admin_id: actor, operation: 'world.get', target: worldId,
+      // The agent returns a bounded ledger window. The browser console filters
+      // the signed rows by exact request ID and target before rendering.
+      const utcDay = new Date().toISOString().slice(0, 10);
+      const midnight = Date.parse(utcDay);
+      const day = 86_400_000;
+      const timestamp = days => new Date(midnight + days * day).toISOString().replace('.000Z', 'Z');
+      const request = await received(agent, 'admin.ledger.query', { world_id: worldId }, {
+        limit: 100, admin_id: actor, operation: 'world.get', from: timestamp(-30), to: timestamp(1),
       });
       await agent.answer(request, 'success');
       expect((await auditPage.reload()).status()).toBe(200);

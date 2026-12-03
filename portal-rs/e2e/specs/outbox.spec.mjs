@@ -233,9 +233,9 @@ test('character services retain pending commands, reconcile receipts and settle 
   await page.goto(`/${lang}/account/sudo`);
   await submit(page, 'main form', { current_password: account.password });
   await publishState('1', '8');
-  expect((await page.goto(url)).status()).toBe(404);
-  await expect(page.locator('main h1')).toHaveText(lang === 'pl' ? 'Nie znaleziono strony' : 'Page not found');
-  await expect(page.locator('main form')).toHaveCount(0);
+  // The disabled-route case lives in routes.spec. Here both owner and service
+  // publications have been accepted, so the same owner can open the form.
+  expect((await page.goto(url)).status()).toBe(200);
   const renamed = 'Aldric Vale';
   const rename = await request('rename', 'RenameCharacter', { name: renamed, acceptedPrice: '70' });
   const financialState = async () => query(

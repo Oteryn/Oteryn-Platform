@@ -64,7 +64,7 @@ test('news draft, translation review, public links, update and both delete metho
  await title(anonymous.page, titles[lang], lang);
  await request(page, row, 'PUT', 403, { form: {} });
  const stale = await mainForm(page).locator('[name="expected_revision"]').inputValue();
- await send(mainForm(page), { body: 'Updated English text.' }, 302, 'PUT');
+ await send(mainForm(page), { body: 'Updated English text.' }, 303, 'PUT');
  await send(mainForm(page), { expected_revision: stale, body: 'Stale editor text.' }, 409);
  await visit(anonymous.page, `/pl/news/${slug}`, 404);
  await visit(anonymous.page, `/en/news/${slug}`);
@@ -79,7 +79,7 @@ test('news draft, translation review, public links, update and both delete metho
  await saveNews({ slug, title: titles.en, body: 'A second draft.' });
  const second = editPath(page).slice(0, -5);
  await request(page, second, 'DELETE', 403);
- await send(formFor(page, '/delete'), {}, 302, 'DELETE', second);
+ await send(formFor(page, '/delete'), {}, 303, 'DELETE', second);
  await visit(page, `${second}/edit`, 404);
 });
 
@@ -333,7 +333,7 @@ test('custom page requires an English source and can be deleted through the form
    await title(anonymous.page, t(locale, ...heading), locale);
    if (helpLinks) {
     for (const [path, pl, en] of [
-     ['support/tickets/create', 'Wyślij zgłoszenie do pomocy', 'Submit a support ticket'],
+     ['support/tickets/create', 'wyślij zgłoszenie do pomocy', 'submit a support ticket'],
      ['forgot-password', 'odzyskiwania dostępu do konta', 'account recovery'],
     ]) {
      await expect(anonymous.page.getByRole('link', {name: t(locale, pl, en), exact: true}))

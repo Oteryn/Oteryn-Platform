@@ -205,8 +205,10 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
     let verifier = oteryn_identity::abuse::turnstile::Verifier::from_env()?;
     assert!(!format!("{verifier:?}").contains(SECRET));
     assert_eq!(verifier.is_some(), !mode.starts_with("off"));
-    let address: SocketAddr = std::env::var("OTERYN_BIND")?.parse()?;
-    let verify_listener = tokio::net::TcpListener::bind(std::env::var(RETIRED_BINDS[0])?).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let verify_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let verify_address = verify_listener.local_addr()?;
     let calls = VerificationCalls::default();
     let server_calls = calls.clone();
     let stub = tokio::spawn(async move {
@@ -225,7 +227,9 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
         .await
     });
     let account = seed(pool).await?;
-    let serve = tokio::task::spawn_local(async { crate::run(crate::Role::Serve).await });
+    let serve = tokio::task::spawn_local(async move {
+        crate::run_configured(crate::Role::Serve, Some((listener, verify_address))).await
+    });
     let result = async {
         wait_for_serve(&serve, address).await?;
         let reset = http(address, "GET", "/en/reset-password", "", "", "").await?;

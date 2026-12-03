@@ -4,7 +4,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {test, expect} from '../fixtures.mjs';
 import {login, password, pool, submit, waitForWikiBudget} from '../helpers.mjs';
-import {listing, uuid7} from '../game-sim-helpers.mjs';
+import {gamePost, listing, publishFixturePortfolio, uuid7} from '../game-sim-helpers.mjs';
 import {loginWithRecoveryCode, query} from '../staff-rbac-helpers.mjs';
 
 const unknown = 'e2e-unknown-query-value';
@@ -17,7 +17,8 @@ const huge = '999999999999999999999999999999999999';
 const invalidPage = new Set(['-1', '0', '2147483647', huge, unknown, overlong, unicode,
   markup, sqlPunctuation]);
 const world = '019b0760-0000-7000-8000-000000000001';
-const statsDates = {world, start: '2026-01-01', end: '2026-01-01'};
+// local.mjs mounts this world even when no statistics producer is connected.
+const statsDates = {world: '0192a000-0000-7000-8000-000000000012', start: '2026-01-01', end: '2026-01-01'};
 const comparison = {
   ids: `${world},019b0760-0000-7000-8000-000000000002`,
   metric: 'level', start: statsDates.start, end: statsDates.end,
@@ -145,6 +146,10 @@ const invalidMessages = [
   [/^(?:stats\/rankings\/|atlas\/delivery$)/, {pl: 'Nieprawidłowe filtry', en: 'Invalid filters'}],
   [/^stats\/compare$/, {pl: 'Nieprawidłowe zapytanie o statystyki', en: 'Invalid statistics request'}],
   [/^shop\/history$/, {pl: 'Sprawdź przesłane wartości.', en: 'Check the submitted values.'}],
+  [/^wiki\/places$/, {
+    pl: 'Wybierz obsługiwany cel, liczbę graczy i sposób sortowania.',
+    en: 'Choose a supported purpose, party size and sort order.',
+  }],
   [/^wiki(?:$|\/(?!places$))/, {pl: 'Nieprawidłowe filtry lub zapytanie', en: 'Invalid filters or search query'}],
 ];
 
@@ -201,14 +206,12 @@ async function readResponse(page, target, locale, browserNavigation, accept) {
 }
 const freeText = new Set(['q', 'item', 'creature', 'city']);
 const boundedText = ['unknown', 'unicode', 'SQL punctuation', 'HTML punctuation'];
-const singleValue = [...boundedText, 'overlong'];
 const clampedPage = ['zero', 'large integer'];
 
 // Every other malformed probe must be rejected. These routes accept bounded
 // text, clamp paging, or fall back to a default when a selector is unknown.
 const acceptedProbes = new Map([
   ['events', {page: clampedPage}],
-  ['today', {lang: [...singleValue, 'repeated']}],
   ['search', {q: boundedText}],
   ['wiki/search', {q: boundedText, category: boundedText, classification: boundedText}],
   ['wiki/items', {q: boundedText, category: boundedText, classification: boundedText}],
@@ -485,17 +488,34 @@ async function partyControl(page, locale) {
       [world, 'hunt', 50, 150, 'paladin'],
       [uuid7(), 'hunt', 50, 150, 'any'],
     ];
+    const [{ epoch }] = await query("SELECT COALESCE(highest_epoch,1)::text AS epoch FROM public_projection_state WHERE id=1");
+    const authority = process.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY;
+    const now = () => String(Math.floor(Date.now() / 1000));
+    const publish = async (route, operation, fields) => {
+      const response = await gamePost(`/internal/v1/game-public/${route}`, {
+        contract_version: 1, operation, source_authority: authority, projection_epoch: epoch, ...fields,
+      }, 'panel-public-projections');
+      expect(response.status, operation).toBe(200);
+    };
+    const portfolios = [];
     for (const [index, [worldId, purpose, min, max, profession]] of fixtures.entries()) {
-      const character = uuid7();
-      const name = `${marker} ${index}`;
-      await query(`WITH character AS (
-        INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
-        VALUES($1,$2,$3,$4,'AVAILABLE') RETURNING character_id
-      )
-      INSERT INTO pd_party_posts(account_id,character_id,character_name,world_id,purpose,min_level,max_level,profession,note,starts_at,expires_at)
-      SELECT $1,character_id,$4,$3,$5,$6,$7,$8,$4,now(),now()+interval '1 day' FROM character`,
-      [id, character, worldId, name, purpose, min, max, profession]);
+      const {character, name} = await publishFixturePortfolio(id, uuid7(), worldId);
+      portfolios.push({character, name, worldId});
+      await query(`INSERT INTO pd_party_posts(account_id,character_id,character_name,world_id,purpose,
+        min_level,max_level,profession,note,starts_at,expires_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),now()+interval '1 day')`,
+      [id, character, name, worldId, purpose, min, max, profession, `${marker} ${index}`]);
     }
+    for (const {character, name, worldId} of portfolios) {
+      await publish('character-profile', 'PublishCharacterProfileV1', {
+        character_id: character, projection_revision: '1', source_observed_at: now(),
+        profile: [{world_id: worldId, name, vocation: 4, level: '100', guild: [], guild_visible: false}],
+      });
+    }
+    const complete = now();
+    await publish('watermark', 'PublishPublicProjectionWatermarkV1', {
+      family: 'character_profile', complete_through: complete, observed_at: complete,
+    });
     const path = `/${locale}/party`;
     const unfiltered = await result(page, path, locale);
     for (const index of fixtures.keys()) {
@@ -508,7 +528,6 @@ async function partyControl(page, locale) {
     }
   } finally {
     await query('DELETE FROM pd_party_posts WHERE account_id=$1', [id]);
-    await query('DELETE FROM account_characters WHERE account_id=$1', [id]);
   }
 }
 

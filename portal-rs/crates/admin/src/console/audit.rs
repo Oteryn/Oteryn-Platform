@@ -206,8 +206,21 @@ async fn platform_rows(
             .into_iter()
             .map(|event| Entry {
                 details: format!(
-                    "{} · {} · {} · {}",
-                    event.request_id, event.admin, event.operation, event.target
+                    "{} · {} · {} · {}{}",
+                    event.request_id,
+                    event.admin,
+                    event.operation,
+                    event.target,
+                    match event.action.as_str() {
+                        "rbac.role.granted" | "rbac.role.revoked" => event
+                            .after
+                            .get("role")
+                            .and_then(|role| Field::Role.value(role))
+                            .map_or_else(String::new, |role| {
+                                format!(" · {} {role}", tr(lang, "audit-field-role"))
+                            }),
+                        _ => String::new(),
+                    }
                 ),
                 changes: changes(
                     lang,

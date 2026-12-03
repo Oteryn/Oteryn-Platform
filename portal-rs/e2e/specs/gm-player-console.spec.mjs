@@ -59,7 +59,7 @@ async function navigate(page, method, trigger) {
   return response;
 }
 
-function expectRequest(request, operation, actor, target = null, params = {}) {
+function expectRequest(request, operation, actor, target = null, params = ['player.inventory.get', 'sanction.list'].includes(operation) ? {limit: 100} : {}) {
   expect(request).toMatchObject({
     operation, operation_version: 1, kind: 'query', risk_class: 'R1', dry_run: false,
     actor: {
@@ -203,7 +203,7 @@ test('GM player reads use signed results from the mTLS Admin Agent', async ({pag
     expect((await navigate(page, 'POST', () => submit(page, searchForm))).status()).toBe(303);
     const found = await agent.poll(3);
     expect(found).toHaveLength(1);
-    expectRequest(found[0], 'player.search', gm.accountId, null, {query: fields.q});
+    expectRequest(found[0], 'player.search', gm.accountId, null, {limit: 100, name_prefix: fields.q});
     await expect(page.getByText(copy.unavailable, {exact: true}).first()).toBeVisible();
     await agent.answer(found[0], 'success');
     expect((await page.reload()).status()).toBe(200);
@@ -362,7 +362,7 @@ test('GM player reads use signed results from the mTLS Admin Agent', async ({pag
     expect((await navigate(page, 'POST', () => submit(page, searchForm, {q: 'Rejected search'}))).status()).toBe(303);
     const refused = await agent.poll(3);
     expect(refused).toHaveLength(1);
-    expectRequest(refused[0], 'player.search', gm.accountId, null, {query: 'Rejected search'});
+    expectRequest(refused[0], 'player.search', gm.accountId, null, {limit: 100, name_prefix: 'Rejected search'});
     await agent.answer(refused[0], 'refusal');
     expect((await page.reload()).status()).toBe(200);
     await expect(page.getByText(copy.unavailable, {exact: true}).first()).toBeVisible();

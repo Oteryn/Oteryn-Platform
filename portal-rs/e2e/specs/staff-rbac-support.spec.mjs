@@ -37,7 +37,7 @@ test('report moderation issues and lifts a persisted sanction and publishes the 
   const row=(await query('SELECT account_id,status,public_reason,extract(epoch FROM expires_at-effective_at)::int AS duration_seconds FROM sanctions WHERE id=$1',[sanction]))[0];expect(row).toMatchObject({account_id:account.id,status:'active',public_reason:reason,duration_seconds:3600});
   await expect.poll(async()=>{const response=await page.request.get('/__mail');return (await response.json()).some(m=>m.to.includes(account.email)&&m.raw.replace(/=\r?\n/g,'').includes(reason));},{message:'player receives sanction reason through real support mail',timeout:90000}).toBe(true);
   expect(Number((await query('SELECT count(*) n FROM support_enforcement_results r JOIN support_enforcement_commands c USING(operation_id) WHERE c.account_id=$1',[account.id]))[0].n),'Game enforcement remains unavailable without producer receipts').toBe(0);
-  await audit(s.page,'support.enforcement_created',sanction);
+  await audit(s.page,'support.enforcement_sanction_applied',sanction);
   await s.page.goto(`/admin/moderation/reports/${report}`);await action(s.page,'form:has(input[value=moderate])',{status:'actioned',public_outcome:outcome,moderator_notes:`Sanction ${sanction}`});
   await page.goto(playerPath);await expect(page.locator('main'),'player sees public enforcement outcome').toContainText(outcome);
   // No local fake producer supplies enforcement results. Do not invent a Game receipt:
@@ -45,6 +45,6 @@ test('report moderation issues and lifts a persisted sanction and publishes the 
   await s.page.goto(`/admin/moderation/enforcement/${sanction}`);await action(s.page,'form:has(input[value=revoke_sanction])',{public_reason:lift});
   expect((await query('SELECT status FROM sanctions WHERE id=$1',[sanction]))[0].status,'staff lift persists').toBe('revoked');
   await expect.poll(async()=>{const response=await page.request.get('/__mail');return (await response.json()).some(m=>m.to.includes(account.email)&&m.raw.replace(/=\r?\n/g,'').includes(lift));},{message:'player receives lift notification',timeout:90000}).toBe(true);
-  await audit(s.page,'support.enforcement_updated',sanction);await audit(s.page,'support.report_status_changed',report);
+  await audit(s.page,'support.enforcement_sanction_revoked',sanction);await audit(s.page,'support.report_status_changed',report);
  }finally{await s.context.close();}
 });

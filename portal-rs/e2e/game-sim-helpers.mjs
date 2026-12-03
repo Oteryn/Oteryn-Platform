@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import https from 'node:https';
 import path from 'node:path';
 import {TOTP,Secret} from 'otpauth';
 import {expect} from './fixtures.mjs';
 import {register,login,submit,pool,csrfRejected} from './helpers.mjs';
-import {enrollMfa,seededStaff,staffState} from './staff-rbac-helpers.mjs';
+import {enrollMfa,query,seededStaff,staffState} from './staff-rbac-helpers.mjs';
 import {uuid7} from './support/bazaar-game.mjs';
 export {uuid7};
 export async function actor(browser,info,{staff=false,mfa=false,funded=false}={}) {
@@ -54,4 +56,47 @@ export async function post(page,target,fields) {
  await csrfRejected(page,target,fields);
  const token=await page.locator('input[name=_csrf]').first().inputValue();
  return page.request.post(target,{form:{...fields,_csrf:token},headers:{origin:new URL(page.url()).origin},maxRedirects:0});
+}
+
+export async function gamePost(route, payload, identity) {
+  const origin = new URL(process.env.PORTAL_ACCOUNT_CLOSURE_BASE_URL);
+  expect(origin.hostname).toBe('127.0.0.1');
+  const directory = path.dirname(process.env.OTERYN_INTERNAL_TLS_CERT_FILE);
+  const raw = JSON.stringify(payload);
+
+  return new Promise((resolve, reject) => {
+    const request = https.request(new URL(route, origin), {
+      method: 'POST',
+      ca: fs.readFileSync(process.env.OTERYN_INTERNAL_TLS_CLIENT_CA_FILE),
+      cert: fs.readFileSync(path.join(directory, identity + '.pem')),
+      key: fs.readFileSync(path.join(directory, identity + '-key.pem')),
+      minVersion: 'TLSv1.3',
+      maxVersion: 'TLSv1.3',
+      ALPNProtocols: ['http/1.1'],
+      headers: {'content-type': 'application/json', 'content-length': Buffer.byteLength(raw)},
+      timeout: 5000,
+    }, response => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', chunk => { body += chunk; });
+      response.on('end', () => resolve({status: response.statusCode, body}));
+    });
+    request.on('error', reject);
+    request.on('timeout', () => request.destroy(new Error('Local Game exchange timed out')));
+    request.end(raw);
+  });
+}
+
+export async function publishFixturePortfolio(account, character = uuid7(), world) {
+ const [{ id }] = world ? [{ id: world }] : await query(
+  "SELECT id FROM world_status WHERE name='Local Bazaar World'",
+ );
+ const response = await fetch(new URL('/portfolio', process.env.PORTAL_E2E_GAME_CLOSURE_CONTROL_URL), {
+  method: 'POST',
+  headers: {'content-type': 'application/json'},
+  body: JSON.stringify({account_id: account, character_id: character, world_id: id}),
+ });
+ expect(response.status, 'ownership fixture is published').toBe(200);
+ const { name } = await response.json();
+ return { character, world: id, name };
 }

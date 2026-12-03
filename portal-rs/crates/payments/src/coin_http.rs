@@ -288,7 +288,8 @@ impl CheckoutQuery {
         Locale::parse(
             self.lang
                 .as_deref()
-                .unwrap_or_else(|| oteryn_ui::preferred_language(headers)),
+                .or_else(|| oteryn_ui::requested_language(headers))
+                .unwrap_or("en"),
         )
     }
     fn target(&self, order: Uuid, locale: Locale) -> String {
@@ -459,6 +460,42 @@ fn refund_refusal(locale: Locale, error: crate::refund_policy::Refusal) -> Respo
 mod tests {
     use super::*;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn native_checkout_locale_preserves_english_without_browser_preference()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut query = CheckoutQuery {
+            lang: None,
+            stripe_return: None,
+        };
+        let mut headers = HeaderMap::new();
+        let locale = query
+            .locale(&headers)
+            .map_err(|status| status.to_string())?;
+        assert_eq!(locale.0, "en");
+        let refusal = refund_refusal(
+            locale,
+            crate::refund_policy::Refusal::ExceedsUnspent { available: 1 },
+        );
+        assert_eq!(refusal.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(refusal.into_body(), 4096).await?;
+        assert!(
+            std::str::from_utf8(&body)?.contains("exceeds the unspent coins from this purchase")
+        );
+        headers.insert(
+            header::ACCEPT_LANGUAGE,
+            HeaderValue::from_static("pl,en;q=0.5"),
+        );
+        assert_eq!(query.locale(&headers).map(|locale| locale.0), Ok("pl"));
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("portal_language=en"),
+        );
+        assert_eq!(query.locale(&headers).map(|locale| locale.0), Ok("en"));
+        query.lang = Some("pl".into());
+        assert_eq!(query.locale(&headers).map(|locale| locale.0), Ok("pl"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn catalogue_head_never_enters_quote_issuance() -> Result<(), axum::http::Error> {

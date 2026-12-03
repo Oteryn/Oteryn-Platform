@@ -1,10 +1,8 @@
 import { escapeRegex } from '../../regex.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import https from 'node:https';
-import path from 'node:path';
 import {test, expect} from '../../fixtures.mjs';
-import {uuid7} from '../../game-sim-helpers.mjs';
+import {gamePost, uuid7} from '../../game-sim-helpers.mjs';
 import {csrfRejected, login, pool, submit} from '../../helpers.mjs';
 import {otherBrowser, seedAccount} from '../../security/auth-fixtures.mjs';
 
@@ -13,35 +11,6 @@ const stamp = () => String(Math.floor(Date.now() / 1000));
 const transferFixture = new URL('../../../crates/characters/src/commands/fixtures/transfer-intent.json', import.meta.url);
 const receiptFixture = new URL('../../../crates/characters/src/commands/fixtures/create-receipt.json', import.meta.url);
 const outfitFixture = new URL('../../../../docs/contracts/fixtures/public-game-families-v2/valid-character-outfit.json', import.meta.url);
-
-async function gamePost(route, payload, identity) {
-  const origin = new URL(process.env.PORTAL_ACCOUNT_CLOSURE_BASE_URL);
-  expect(origin.hostname).toBe('127.0.0.1');
-  const directory = path.dirname(process.env.OTERYN_INTERNAL_TLS_CERT_FILE);
-  const raw = JSON.stringify(payload);
-
-  return new Promise((resolve, reject) => {
-    const request = https.request(new URL(route, origin), {
-      method: 'POST',
-      ca: fs.readFileSync(process.env.OTERYN_INTERNAL_TLS_CLIENT_CA_FILE),
-      cert: fs.readFileSync(path.join(directory, identity + '.pem')),
-      key: fs.readFileSync(path.join(directory, identity + '-key.pem')),
-      minVersion: 'TLSv1.3',
-      maxVersion: 'TLSv1.3',
-      ALPNProtocols: ['http/1.1'],
-      headers: {'content-type': 'application/json', 'content-length': Buffer.byteLength(raw)},
-      timeout: 5000,
-    }, response => {
-      let body = '';
-      response.setEncoding('utf8');
-      response.on('data', chunk => { body += chunk; });
-      response.on('end', () => resolve({status: response.statusCode, body}));
-    });
-    request.on('error', reject);
-    request.on('timeout', () => request.destroy(new Error('Local Game exchange timed out')));
-    request.end(raw);
-  });
-}
 
 async function publishCreation(operation, account, character, world, name) {
   const peer = 'panel-character-commands';

@@ -186,6 +186,18 @@ fn parse_legal_edition_args(
 }
 
 async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
+    run_configured(
+        role,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn run_configured(
+    role: Role,
+    #[cfg(test)] test_listener: Option<(tokio::net::TcpListener, std::net::SocketAddr)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let legal_profile = std::env::var("OTERYN_ENV").ok();
     if role == Role::InstallLegalPages && !legal::permits_install(legal_profile.as_deref()) {
         return Err(
@@ -241,7 +253,20 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             tokio::signal::ctrl_c().await?;
         }
         Role::Serve => {
-            let turnstile = oteryn_identity::abuse::turnstile::Verifier::from_env()?;
+            use oteryn_identity::abuse::turnstile::Verifier;
+            #[cfg(not(test))]
+            let turnstile = Verifier::from_env()?;
+            #[cfg(test)]
+            let turnstile = match &test_listener {
+                Some((_, verify_address)) => Verifier::from_lookup(|name| {
+                    if name == "OTERYN_TURNSTILE_VERIFY_URL" {
+                        Some(format!("http://{verify_address}/siteverify"))
+                    } else {
+                        std::env::var(name).ok()
+                    }
+                })?,
+                None => Verifier::from_env()?,
+            };
             let proxies = oteryn_web::ratelimit::TrustedProxies::configured()?;
             let internal_configuration = game_routes::Configuration::from_env()?;
             let lcfa_settings = oteryn_characters::overview::configured_projection();
@@ -589,8 +614,14 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_minigames::collection::configured_router(db.clone()));
             let app = app.merge(oteryn_admin::control_http::configured_router(db.clone())?);
             let app = app.merge(oteryn_atlas::bestiary::web::configured_router(db.clone()));
+            #[cfg(not(test))]
             let listener = tokio::net::TcpListener::bind(config.bind).await?;
-            tracing::info!(bind = %config.bind, environment = ?config.environment, "serving");
+            #[cfg(test)]
+            let listener = match test_listener {
+                Some((listener, _)) => listener,
+                None => tokio::net::TcpListener::bind(config.bind).await?,
+            };
+            tracing::info!(bind = %listener.local_addr()?, environment = ?config.environment, "serving");
             let app = app.merge(oteryn_atlas::delivery::configured_router(db.clone()));
             let app = oteryn_community::today::configured_mount(app, db.clone())?;
             let mut navigation = oteryn_ui::Registry::default();

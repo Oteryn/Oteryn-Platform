@@ -499,7 +499,7 @@ fn render_ticket_queue(
         title: text(lang, "title"),
         error: None,
         queue: Some(Queue {
-            heading: text(lang, area_key(Area::Tickets)),
+            heading: text(lang, "tickets-title"),
             base: path,
             administration: text(lang, "administration"),
             filters: QueueFilters {
@@ -891,7 +891,10 @@ async fn render_record(
         ));
     }
     let mut actions: Vec<(&str, &[&str])> = match area {
-        Area::Tickets => vec![("reply", &["body"]), ("ticket_status", &["status"])],
+        Area::Tickets => vec![
+            ("reply", &["body", "reason"]),
+            ("ticket_status", &["status", "reason"]),
+        ],
         Area::Reports if report_status_choices(&record.status).is_empty() => vec![],
         Area::Reports => vec![("moderate", &["status", "public_outcome", "moderator_notes"])],
         Area::Enforcement => {
@@ -1019,6 +1022,11 @@ async fn render_record(
                 body.push_str(&format!(
                     "<p><label>{}<br><input class=\"op-input\" type=\"number\" name=\"duration_hours\" min=\"1\" max=\"{}\" required></label></p>",
                     text(lang, field), super::MAX_SANCTION_DURATION_HOURS
+                ));
+            } else if *field == "reason" {
+                body.push_str(&format!(
+                    "<p><label>{}<br><textarea class=\"op-input\" name=\"reason\" rows=\"3\" cols=\"24\" minlength=\"8\" maxlength=\"500\"></textarea></label></p>",
+                    text(lang, field)
                 ));
             } else if choices.is_empty() {
                 body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\">{}</textarea></label></p>",text(lang,field),escape(&value)));

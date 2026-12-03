@@ -16,8 +16,13 @@ test('staff reconciles a paid test intent and records the audit; bad intent refu
   await review.click();
   const lookup=admin.locator('form[method=get]');
   await lookup.locator('[name=id]').fill(paid.payment_intent_id);
-  await lookup.getByRole('button').click();
-  const selector='form[action^="/admin/commerce/reconcile?"]';
+  const [lookupResponse]=await Promise.all([
+   admin.waitForResponse(response=>response.request().isNavigationRequest()
+    && new URL(response.url()).searchParams.get('id')===paid.payment_intent_id),
+   lookup.getByRole('button').click(),
+  ]);
+  expect(lookupResponse.status()).toBe(200);
+  const selector='form[method=post][action^="/admin/commerce/reconcile?"]';
   const form=admin.locator(selector);
   await expect(form.locator('[name=version]')).toHaveValue(/^[a-f0-9]{64}$/);
   const request=await form.locator('[name=request_id]').inputValue();

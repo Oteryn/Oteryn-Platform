@@ -55,7 +55,7 @@ const results = {
     migrations: [{ version: 'e2e-migration-42', description: 'Fixture migration', applied: true, checksum_drift: false }],
   }),
   'player.search': ({ params }) => ({
-    players: characterName.startsWith(params.query) ? [player] : [],
+    players: characterName.startsWith(params.name_prefix) ? [player] : [],
   }),
   'player.character.get': ({ target }) => ({
     ...player,

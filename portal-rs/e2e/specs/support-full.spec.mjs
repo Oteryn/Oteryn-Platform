@@ -188,9 +188,10 @@ test('report creation, validation, staff decisions and public history', async ({
       await staff.locator(`a[href="${staffReports}/${reports[0]}"]`).click();
       await labels(staff, [a.title, a.submitted, a.status, a.public_outcome, a.moderator_notes, a.moderate]);
       const form = staffForm(staff, 'moderate');
-      for (const state of ['submitted', 'reviewing', 'actioned', 'rejected', 'closed']) {
+      for (const state of ['submitted', 'reviewing', 'actioned', 'rejected']) {
         await expect(form.locator(`option[value=${state}]`)).toHaveText(a[state]);
       }
+      await expect(form.locator('option[value=closed]')).toHaveCount(0);
       const workflows = [
         ['submitted', 'reviewing', 'reviewing', 'actioned', 'closed'],
         ['rejected', 'closed'],
@@ -199,7 +200,12 @@ test('report creation, validation, staff decisions and public history', async ({
       ];
       for (const [index, workflow] of workflows.entries()) {
         await open(staff, `${staffReports}/${reports[index]}`);
+        let closingFields;
         for (const state of workflow) {
+          if (state === 'closed') {
+            await expect(form.locator('select[name=status] option')).toHaveText([a.closed]);
+            closingFields = await form.evaluate(element => Object.fromEntries(new FormData(element)));
+          }
           const outcome = `Public decision ${state}`;
           await submitForm(form, { status: state, public_outcome: outcome, moderator_notes: 'Staff-only report note' }, {
             bad: { status: 'invalid' },
@@ -209,8 +215,11 @@ test('report creation, validation, staff decisions and public history', async ({
           await labels(player, [r[state], r.outcome, outcome]);
           await expect(player.locator('main')).not.toContainText('Staff-only report note');
         }
-        const fields = await form.evaluate(element => Object.fromEntries(new FormData(element)));
-        await mutation(staff, detail(staff), { ...fields, status: 'reviewing' }, 409);
+        await expect(form).toHaveCount(0);
+        const closedVersion = String(Number(closingFields.lock_version) + 1);
+        await mutation(staff, detail(staff), {
+          ...closingFields, lock_version: closedVersion, status: 'reviewing',
+        }, 409);
       }
       await open(staff, enforcement, 403);
     });
@@ -233,9 +242,12 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
   test.setTimeout(420_000);
   const lang = info.project.metadata.locale;
   const a = copy('moderation', lang);
+  await actor(browser, info, 'game_support', async gameSupport => {
+    await open(gameSupport, staffReports, 403);
+  });
   await actor(browser, info, null, async (player, account) => {
     await actor(browser, info, 'moderator', async staff => {
-      await open(staff, staffReports, 403);
+      await open(staff, staffReports);
       await open(staff, staffTickets, 403);
       const now = Math.floor(Date.now() / 1000);
       const values = {
@@ -325,14 +337,17 @@ test('support searches players, adds notes, revokes sessions and requests a two-
       await expect(staff.locator(`main a[href="${path}"]`)).toHaveCount(1);
       await staff.locator(`main a[href="${path}"]`).click();
       await labels(staff, [account.id, p.status, p['status-active'], p.locale, p.verified, p.yes,
-        p.sessions, p.characters, p.notes, p['add-note'], p.logout, p.kick, p.reason,
+        p.sessions, p.characters, p.notes, p['add-note'], p.logout, p.reason,
         p.reset, p.approve, p.evidence, p.request]);
       await expect(staff.getByRole('heading', { name: p.characters }).locator('..')).toContainText(p.unavailable);
       await expect(staff.getByRole('heading', { name: p.sessions }).locator('..').getByRole('listitem'))
         .toHaveCount(1);
       await open(staff, players + '?q=bad-search', 400);
       await open(staff, path);
-      await submitForm(playerForm(staff, 'note'), { body: 'New internal player note' }, { bad: { body: ' ', expected: 400 } });
+      const note = playerForm(staff, 'note');
+      await submitForm(note, { body: 'New internal player note', reason: 'support_case' }, {
+        bad: { body: ' ', expected: 400 },
+      });
       await expect(staff.getByRole('heading', { name: p.notes }).locator('..').getByRole('listitem'))
         .toHaveText('New internal player note');
       if (lang === 'pl') {
@@ -342,7 +357,8 @@ test('support searches players, adds notes, revokes sessions and requests a two-
           .toHaveText('Identyfikator potwierdzonej weryfikacji zespołu pomocy');
       }
       const kick = playerForm(staff, 'kick');
-      const csrf = await kick.locator('[name=_csrf]').inputValue();
+      await expect(kick).toHaveCount(0);
+      const csrf = await note.locator('[name=_csrf]').inputValue();
       await mutation(staff, path, { _csrf: csrf, action: 'kick', reason: 'Support has no kick permission' }, 403);
       await submitForm(playerForm(staff, 'logout'), { reason: 'Verified player requests session revocation' }, {
         bad: { reason: ' ', expected: 400 },
@@ -395,7 +411,7 @@ test('moderator kick-only view advances Game revocation and game_support is refu
       await submitForm(playerForm(moderator, 'kick'), { reason: 'Verified Game session disconnect' }, {
         bad: { reason: ' ', expected: 400 },
       });
-      await expect(moderator).toHaveURL(new RegExp(`${path}$`));
+      await expect(moderator).toHaveURL(new RegExp(`${path}#game-revocations$`));
       const [event] = await query(
         'SELECT native_security_generation FROM identity_security_revocations WHERE account_id=$1 ORDER BY position DESC LIMIT 1',
         [account.id],

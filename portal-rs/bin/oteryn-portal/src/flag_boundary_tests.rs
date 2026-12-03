@@ -480,14 +480,9 @@ mod flag_boundary {
 
         if test.starts_with("turnstile::") {
             turnstile::configure_child(&mut command, route_profile);
-            let verify = LISTENER_SETTINGS
-                .iter()
-                .zip(&listeners)
-                .find(|(setting, _)| **setting == RETIRED_BINDS[0])
-                .ok_or("missing Siteverify listener reservation")?
-                .1
-                .local_addr()?;
-            command.env("OTERYN_TURNSTILE_VERIFY_URL", format!("http://{verify}/siteverify"));
+            // This profile only contacts the public and Siteverify listeners.
+            // Optional listeners must also bind their own ports in the child.
+            command.envs(LISTENER_SETTINGS.iter().map(|key| (*key, "127.0.0.1:0")));
         }
         if test == "game_staff_browser_permissions" {
             enable_route_profile(&mut command, tls.path())?;
