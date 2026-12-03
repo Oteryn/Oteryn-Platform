@@ -11,6 +11,9 @@ use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const END_MS: i64 = 1_700_007_200_000;
+const INITIAL_MAINTENANCE: i64 = 20261128130600;
+const ALARM_EPOCHS: i64 = 20261204107000;
+const MAINTENANCE_UPGRADES: [i64; 3] = [20261204107001, 20261204109001, 20261205091300];
 
 struct Database {
     pool: PgPool,
@@ -75,13 +78,14 @@ impl Database {
     }
 
     async fn migrate_maintenance(&self) -> TestResult {
+        let [reconcile, rebuild, late_receipts] = MAINTENANCE_UPGRADES;
+        self.migrate(&[INITIAL_MAINTENANCE, reconcile, rebuild, late_receipts])
+            .await
+    }
+
+    async fn migrate(&self, versions: &[i64]) -> TestResult {
         let mut tx = self.pool.begin().await?;
-        for version in [
-            20261128130600,
-            20261204107001,
-            20261204109001,
-            20261205091300,
-        ] {
+        for &version in versions {
             let migration = oteryn_db::MIGRATOR
                 .iter()
                 .find(|entry| entry.version == version)
@@ -385,28 +389,30 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
     )
     .execute(&db.pool)
     .await?;
-    db.migrate_maintenance().await?;
+    db.migrate(&[INITIAL_MAINTENANCE]).await?;
     let settled = timed(Profile::Mute);
     db.record(&settled).await?;
+    // Append after the backfilled history and settle only the new batch.
     sqlx::query(
         "INSERT INTO support_enforcement_commands
              (position, operation_id, sanction_stream_id, decision_revision, intent,
               profile, account_id, character_id, command, command_digest)
-         SELECT n, uuidv7(), uuidv7(), decision_revision, intent, profile,
+         SELECT position + n, uuidv7(), uuidv7(), decision_revision, intent, profile,
                 account_id, character_id, command, command_digest
-         FROM support_enforcement_commands CROSS JOIN generate_series(2, 1024) n
+         FROM support_enforcement_commands CROSS JOIN generate_series(1, 1023) n
          WHERE operation_id=$1",
     )
     .bind(settled.operation_id)
     .execute(&db.pool)
     .await?;
     sqlx::raw_sql(
-        r#"UPDATE support_enforcement_counter SET position=1024;
+        r#"UPDATE support_enforcement_counter SET position=(SELECT max(position) FROM support_enforcement_commands);
          INSERT INTO support_enforcement_results
              (operation_id, receipt_revision, state, terminal, result, result_digest)
          SELECT operation_id, 1, 'APPLIED', true,
                 convert_to('{"recovery_generation":1}', 'UTF8'), repeat('a', 64)
-         FROM support_enforcement_commands;"#,
+         FROM support_enforcement_commands c
+         WHERE NOT EXISTS (SELECT 1 FROM support_enforcement_results r WHERE r.operation_id=c.operation_id);"#,
     )
     .execute(&db.pool)
     .await?;
@@ -443,13 +449,7 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
     // A pre-existing reopen must be backfilled even though its original receipt
     // preceded deployment. Leave all other settled history out of the scan.
     reopened(2).await?;
-    let mut upgrade = db.pool.begin().await?;
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261204107000_support_enforcement_alarm_epochs.sql"
-    ))
-    .execute(&mut *upgrade)
-    .await?;
-    upgrade.commit().await?;
+    db.migrate(&[ALARM_EPOCHS]).await?;
     let scan = Scan::new(db.pool.clone());
     assert_eq!(scan.overdue().await?, [settled.operation_id]);
 
@@ -476,7 +476,7 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
     let young = timed(Profile::Mute);
     db.record(&young).await?;
 
-    db.migrate_maintenance().await?;
+    db.migrate(&MAINTENANCE_UPGRADES).await?;
     let first_worker = Scan::new(db.pool.clone());
     let second_worker = Scan::new(db.pool.clone());
     let (first, second) = tokio::join!(first_worker.overdue(), second_worker.overdue());

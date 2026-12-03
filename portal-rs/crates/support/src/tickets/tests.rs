@@ -383,38 +383,38 @@ async fn postgres_notification_failure_rolls_back_and_preferences_apply() -> Tes
     let owner = db.account("en").await?;
     let actor = db.account("en").await?;
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(actor).execute(&db.pool).await?;
-    let mut t = db.tickets(10)?;
+    let t = db.tickets(10)?;
     let ticket = t
         .create(owner, Uuid::now_v7(), "payment", "Help", "body")
         .await?;
-    t.notifications = Arc::new(Notifications {
-        pool: db.pool.clone(),
-        accounts: Arc::new(oteryn_notify::DenyAccounts),
-        unsubscribe: oteryn_notify::Unsubscribe::new(
-            vec![7; 32],
-            "https://portal.example.test/unsubscribe".into(),
-        )?,
-    });
-    assert!(matches!(
-        t.change(
+    // Support enqueues from the transaction's recipient snapshot. Fail the
+    // actual notification write inside this test's schema.
+    sqlx::query(
+        "ALTER TABLE notifications ADD CONSTRAINT reject_support_notice CHECK (category <> 'support')",
+    )
+    .execute(&db.pool)
+    .await?;
+    let reply = t
+        .change(
             actor,
             staff(&db.pool, actor).await,
             ticket.id,
             1,
             Change::Reply {
                 body: "answer",
-                internal: false
-            }
+                internal: false,
+            },
         )
-        .await,
-        Err(Error::Notification)
-    ));
+        .await;
+    assert!(matches!(reply, Err(Error::Notification)), "{reply:?}");
     assert_eq!(t.list(owner, false, 0).await?[0].lock_version, 1);
     let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log")
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(audits, 0);
-    let t = db.tickets(10)?;
+    sqlx::query("ALTER TABLE notifications DROP CONSTRAINT reject_support_notice")
+        .execute(&db.pool)
+        .await?;
     sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'support',true,false)").bind(owner).execute(&db.pool).await?;
     t.change(
         actor,
