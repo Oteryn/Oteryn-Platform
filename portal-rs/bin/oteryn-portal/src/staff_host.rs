@@ -49,7 +49,8 @@ fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
         && origin
             .authority()
             .and_then(|authority| canonical_authority(authority.as_str()))
-            .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+            .zip(canonical_authority(host))
+            .is_some_and(|(public, staff)| public == staff)
 }
 
 fn layer(app: Router, config: PanelConfig, public_origin: Option<&str>) -> Router {

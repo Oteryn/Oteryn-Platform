@@ -402,7 +402,7 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
             };
             oteryn_identity::consents::http::submit(&state.db, &config, session.account_id().await, &lang, input, &csrf).await
         }))
-        .merge(register::routes())
+        .merge(register::configured_routes(state.db.clone()))
         .merge(verify::routes())
         .merge(
             oteryn_identity::recovery_key_http::routes(state.db.clone()).route_layer(

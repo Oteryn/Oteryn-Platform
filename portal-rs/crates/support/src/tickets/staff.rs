@@ -338,10 +338,7 @@ impl Backend for StaffSupport {
             | Command::LinkSanction { .. } => {
                 "SELECT id FROM player_reports WHERE id=$1 FOR UPDATE"
             }
-            Command::Sanction { create: true, .. }
-            | Command::ApplySanction { .. }
-            | Command::CharacterSanction { create: true, .. }
-            | Command::IssueGameSanction(_) => {
+            Command::CharacterSanction { create: true, .. } | Command::IssueGameSanction(_) => {
                 "SELECT id FROM sanctions WHERE false AND id=$1 FOR UPDATE"
             }
             _ => "SELECT id FROM sanctions WHERE id=$1 FOR UPDATE",
@@ -849,16 +846,6 @@ pub(crate) async fn notify(
     recipient: Uuid,
     body: impl FnOnce(oteryn_notify::Locale) -> String,
 ) -> std::result::Result<(), StaffError> {
-    notify_recipient(tx, notifications, recipient, false, body).await
-}
-
-pub(super) async fn notify_recipient(
-    tx: &mut Transaction<'_, Postgres>,
-    notifications: Option<&Notifications>,
-    recipient: Uuid,
-    active_email_only: bool,
-    body: impl FnOnce(oteryn_notify::Locale) -> String,
-) -> std::result::Result<(), StaffError> {
     let (email, locale, verified, status): (String, String, bool, String) = sqlx::query_as(
         "SELECT email,locale,email_verified_at IS NOT NULL,status FROM accounts WHERE id=$1",
     )
@@ -874,8 +861,7 @@ pub(super) async fn notify_recipient(
     }
     let locale = notification_locale(&locale)?;
     let template = EmailTemplate::Support { body: body(locale) };
-    let email_eligible =
-        verified && status != "closed" && (!active_email_only || status == "active");
+    let email_eligible = verified && status != "closed";
     if !email_eligible || notifications.is_none() {
         let (email, portal) = sqlx::query_as(
             "SELECT email_enabled,portal_enabled FROM account_notification_prefs

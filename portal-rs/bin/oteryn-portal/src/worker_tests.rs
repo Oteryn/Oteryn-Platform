@@ -3775,25 +3775,28 @@ async fn configured_enforcement_alarm_scans_history_and_recovers_after_restart()
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(alarms.clone()))?;
 
     let overdue = Uuid::now_v7();
+    let late_applied = Uuid::now_v7();
+    let late_pending = Uuid::now_v7();
     let older_due: Vec<_> = (1..=64).map(|_| Uuid::now_v7()).collect();
-    let mut expected: Vec<_> = older_due.iter().chain([&overdue]).map(Uuid::to_string).collect();
+    let mut expected: Vec<_> = older_due
+        .iter()
+        .chain([&overdue, &late_applied, &late_pending])
+        .map(Uuid::to_string)
+        .collect();
     expected.sort();
     // Neither a page of settled history nor the former 64-row cursor limit
     // should delay an alarm when all due candidates fit in one batch.
-    let settled_history =
-        (1i64..=1024).map(|position| (position, Uuid::now_v7(), 900, Some(("APPLIED", "OK"))));
+    const SETTLED_HISTORY_AGE: i32 = 900;
+    let settled_history = (1i64..=1024).map(|position| {
+        (position, Uuid::now_v7(), SETTLED_HISTORY_AGE, Some(("APPLIED", "OK")))
+    });
     let recent = (1025..=2048).map(|position| (position, Uuid::now_v7(), 0, None));
     let older_due = (2049..=2112).zip(older_due).map(|(position, id)| (position, id, 600, None));
     for (position, operation_id, age, result) in settled_history.chain(recent).chain(older_due).chain([
         (2113, overdue, 300, None),
         (2114, Uuid::now_v7(), 240, None),
-        (2115, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
-        (
-            2116,
-            Uuid::now_v7(),
-            300,
-            Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),
-        ),
+        (2115, late_applied, 300, Some(("APPLIED", "OK"))),
+        (2116, late_pending, 300, Some(("ACCEPTED_PENDING", "PENDING_RUNTIME"))),
     ]) {
         let command = Command {
             operation_id,
@@ -3841,7 +3844,23 @@ async fn configured_enforcement_alarm_scans_history_and_recovers_after_restart()
             .replace("\"APPLIED\"", &format!("\"{state}\""))
             .replace("\"OK\"", &format!("\"{code}\""));
             let value = canonical::decode(receipt.as_bytes(), 1024, 4)?;
-            ingest(&db.pool, &Receipt::decode(&value)?, receipt.as_bytes()).await?;
+            let decoded = Receipt::decode(&value)?;
+            if age == SETTLED_HISTORY_AGE {
+                query("INSERT INTO support_enforcement_results
+                    (operation_id, receipt_revision, state, terminal, result, result_digest, received_at)
+                    SELECT operation_id, $2, $3, $4, $5, $6, created_at + interval '1 minute'
+                    FROM support_enforcement_commands WHERE operation_id = $1")
+                    .bind(operation_id)
+                    .bind(decoded.receipt_revision)
+                    .bind(&decoded.state)
+                    .bind(decoded.terminal())
+                    .bind(receipt.as_bytes())
+                    .bind(digest(receipt.as_bytes()))
+                    .execute(&db.pool)
+                    .await?;
+            } else {
+                ingest(&db.pool, &decoded, receipt.as_bytes()).await?;
+            }
         }
     }
     let journal = async || -> Result<_, sqlx::Error> {

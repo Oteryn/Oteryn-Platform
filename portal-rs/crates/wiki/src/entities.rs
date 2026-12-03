@@ -3,7 +3,7 @@
 use askama::Template;
 use axum::{
     Router,
-    extract::{OriginalUri, Path, Query, Request, State, rejection::PathRejection},
+    extract::{MatchedPath, OriginalUri, Path, Query, Request, State, rejection::PathRejection},
     http::{HeaderMap, StatusCode, header},
     middleware::{Next, from_fn_with_state},
     response::{Html, IntoResponse, Response},
@@ -523,12 +523,6 @@ async fn list(
         Err(s) => return error(s, "en"),
     };
     if !KINDS.contains(&kind.as_str()) {
-        if uri.path().starts_with("/wiki/") {
-            let legacy = oteryn_web::redirects::redirect(OriginalUri(uri), headers).await;
-            if legacy.status() == StatusCode::MOVED_PERMANENTLY {
-                return legacy;
-            }
-        }
         return error(StatusCode::NOT_FOUND, lang);
     }
     let mut filters = match query {
@@ -554,12 +548,22 @@ async fn dispatch(
         KINDS.contains(&suffix)
             || params.is_ok_and(|Path(params)| KINDS.contains(&params.kind.as_str()))
     });
-    if !matches!(
+    let read = matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD
-    ) || !state.enabled
-        || (!home && !search && !entity)
+    );
+    if read
+        && request.extensions().get::<MatchedPath>().is_none()
+        && !search
+        && !entity
+        && path
+            .strip_prefix("/wiki/")
+            .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'))
     {
+        let (parts, _) = request.into_parts();
+        return oteryn_web::redirects::redirect(OriginalUri(parts.uri), parts.headers).await;
+    }
+    if !read || !state.enabled || (!home && !search && !entity) {
         return next.run(request).await;
     }
     let lang = match language(request.uri(), request.headers()) {

@@ -461,27 +461,21 @@ impl Tickets {
             .map_err(|_| Error::Denied)?;
         }
         if notify {
-            staff::notify_recipient(
-                tx,
-                Some(&self.notifications),
-                ticket.account_id,
-                matches!(source, MutationSource::Direct(_)),
-                |locale| {
-                    let locale = match locale {
-                        oteryn_notify::Locale::Pl => "pl",
-                        oteryn_notify::Locale::En => "en",
-                    };
-                    let message = text::text(
-                        locale,
-                        if reply {
-                            "notification-reply"
-                        } else {
-                            "notification-status"
-                        },
-                    );
-                    format!("{message} /{locale}/support/tickets/{id}")
-                },
-            )
+            staff::notify(tx, Some(&self.notifications), ticket.account_id, |locale| {
+                let locale = match locale {
+                    oteryn_notify::Locale::Pl => "pl",
+                    oteryn_notify::Locale::En => "en",
+                };
+                let message = text::text(
+                    locale,
+                    if reply {
+                        "notification-reply"
+                    } else {
+                        "notification-status"
+                    },
+                );
+                format!("{message} /{locale}/support/tickets/{id}")
+            })
             .await
             .map_err(|_| Error::Notification)?;
         }

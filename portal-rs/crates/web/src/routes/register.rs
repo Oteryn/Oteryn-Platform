@@ -7,9 +7,11 @@ use crate::{
 use askama::Template;
 use axum::{
     Extension, Router,
-    extract::{ConnectInfo, RawForm, State, rejection::RawFormRejection},
+    extract::{ConnectInfo, RawForm, Request, State, rejection::RawFormRejection},
     http::StatusCode,
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
+    routing::MethodRouter,
 };
 use oteryn_characters::{
     commands::{Sex, Vocation},
@@ -26,13 +28,47 @@ use std::{collections::BTreeMap, net::SocketAddr};
 mod character;
 
 pub fn routes() -> Router<AppState> {
+    signup_routes(crate::html::get(show))
+}
+
+pub(crate) fn configured_routes(pool: sqlx::PgPool) -> Router<AppState> {
+    signup_routes(
+        crate::html::get(show)
+            .route_layer(middleware::from_fn_with_state(pool, signup_availability)),
+    )
+}
+
+fn signup_routes(signup: MethodRouter<AppState>) -> Router<AppState> {
+    let signup = signup.post(submit);
     Router::new()
-        .route("/register", crate::html::get(show).post(submit))
-        .route("/pl/register", crate::html::get(show).post(submit))
-        .route("/en/register", crate::html::get(show).post(submit))
+        .route("/register", signup.clone())
+        .route("/pl/register", signup.clone())
+        .route("/en/register", signup)
         .route("/register/check-inbox", crate::html::get(inbox))
         .route("/pl/register/check-inbox", crate::html::get(inbox))
         .route("/en/register/check-inbox", crate::html::get(inbox))
+}
+
+async fn signup_availability(
+    State(pool): State<sqlx::PgPool>,
+    Extension(language): Extension<Language>,
+    config: Option<Extension<ConsentConfig>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !oteryn_ui::accepts_html(request.headers())
+        && crate::surface::error_representation(request.headers())
+            == crate::surface::ErrorRepresentation::Json
+        && config
+            .map(|Extension(config)| config)
+            .unwrap_or_default()
+            .check_publication(&pool, language.code())
+            .await
+            .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    next.run(request).await
 }
 #[derive(Template)]
 #[template(path = "account/register.html")]
@@ -54,28 +90,25 @@ impl RegisterPage {
     fn error(&self, field: &str) -> &str {
         self.errors.get(field).map_or("", String::as_str)
     }
-    fn sexes(&self) -> [(&'static str, &'static str); 2] {
+    fn sexes(&self) -> [(&'static str, String); 2] {
         Sex::ALL.map(|sex| {
-            let label = match (self.lang, sex) {
-                ("pl", Sex::Female) => "Kobieta",
-                ("pl", Sex::Male) => "Mężczyzna",
-                (_, Sex::Female) => "Female",
-                (_, Sex::Male) => "Male",
+            let key = match sex {
+                Sex::Female => "register-sex-female",
+                Sex::Male => "register-sex-male",
             };
-            (sex.wire(), label)
+            (sex.wire(), self.text(key))
         })
     }
-    fn vocations(&self) -> [(&'static str, &'static str); 5] {
+    fn vocations(&self) -> [(&'static str, String); 5] {
         Vocation::ALL.map(|vocation| {
-            let label = match (self.lang, vocation) {
-                ("pl", Vocation::Knight) => "Rycerz",
-                ("pl", Vocation::Paladin) => "Paladyn",
-                ("pl", Vocation::Sorcerer) => "Czarodziej",
-                ("pl", Vocation::Druid) => "Druid",
-                ("pl", Vocation::Monk) => "Mnich",
-                _ => vocation.wire(),
+            let key = match vocation {
+                Vocation::Knight => "register-vocation-knight",
+                Vocation::Paladin => "register-vocation-paladin",
+                Vocation::Sorcerer => "register-vocation-sorcerer",
+                Vocation::Druid => "register-vocation-druid",
+                Vocation::Monk => "register-vocation-monk",
             };
-            (vocation.wire(), label)
+            (vocation.wire(), self.text(key))
         })
     }
 }

@@ -419,7 +419,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?;
     assert_eq!(admin.status(), StatusCode::OK);
     staff_links_use_public_origin(&app, pool, account, &cookie).await?;
-    postgres_staff_sanction_confirmation(&app, pool, account, cookie.clone()).await?;
+    let cookie = postgres_staff_sanction_confirmation(&app, pool, account, cookie).await?;
 
     let path = "/admin/roles?view=active";
     let response = app
@@ -490,6 +490,14 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             .header(header::COOKIE, &cookie)
             .body(Body::empty())
     };
+    let removed = sqlx::query(
+        "DELETE FROM account_roles WHERE account_id=$1
+         AND role_id=(SELECT id FROM roles WHERE key='game_master_senior')",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    assert_eq!(removed.rows_affected(), 1);
     assert_eq!(
         app.clone().oneshot(get(path, STAFF)?).await?.status(),
         StatusCode::FORBIDDEN
@@ -653,7 +661,7 @@ async fn postgres_staff_sanction_confirmation(
     pool: &PgPool,
     account: uuid::Uuid,
     mut cookie: String,
-) -> TestResult {
+) -> TestResult<String> {
     let (target, report): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
         "WITH subject AS (
              INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
@@ -760,7 +768,7 @@ async fn postgres_staff_sanction_confirmation(
                 .await?;
         }
     }
-    Ok(())
+    Ok(cookie)
 }
 
 #[test]

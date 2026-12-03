@@ -552,7 +552,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(
     )
     .route_layer(middleware::from_fn_with_state(state, gate))
     .route_layer(middleware::from_fn(normalize))
-    .route_layer(middleware::from_fn(no_cache))
+    .route_layer(middleware::from_fn(status_cache_policy))
 }
 
 async fn gate(State(state): State<Runtime>, mut request: Request, next: Next) -> Response {
@@ -845,14 +845,29 @@ pub(crate) fn configuration(lookup: impl Fn(&str) -> Option<String>) -> Option<C
 
 pub(crate) async fn no_cache(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
+    set_no_cache(&mut response, "no-store, private");
+    response
+}
+
+pub(crate) async fn status_cache_policy(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let policy = if response.status().is_success() {
+        "no-store, private"
+    } else {
+        "no-store"
+    };
+    set_no_cache(&mut response, policy);
+    response
+}
+
+fn set_no_cache(response: &mut Response, policy: &'static str) {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store, private"),
+        header::HeaderValue::from_static(policy),
     );
     response
         .headers_mut()
         .insert(header::PRAGMA, header::HeaderValue::from_static("no-cache"));
-    response
 }
 /// Additional native HTTP envelope rules absent from the shared T15 body guard.
 /// Body collection, identity verification and JSON decoding stay in T15.

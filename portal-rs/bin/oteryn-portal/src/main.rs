@@ -392,7 +392,6 @@ async fn run_configured(
                 app
             };
             let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
-            let app = app.merge(oteryn_payments::account::configured_router(db.clone()));
             let app = app.merge(oteryn_store::web_orders::mount(db.clone()));
             let app = app.merge(coin_purchases::configured_router(db.clone()));
             let wiki =

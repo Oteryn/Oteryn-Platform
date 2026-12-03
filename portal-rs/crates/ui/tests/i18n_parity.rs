@@ -379,14 +379,18 @@ fn owner(path: &Path) -> Result<&str, String> {
             "atlas" => "atlas",
             "bazaar" => "bazaar",
             "badges" | "profile" | "services" => "characters",
-            "guilds" | "houses" | "profiles" | "today" => "community",
+            "community" | "guilds" | "houses" | "profiles" | "today" | "world_directories" => {
+                "community"
+            }
             "content" | "events" | "pages" => "content",
+            "forum" => "forum",
             "oauth" => "gameauth",
             "pass" => "minigames",
             "playerdata" => "playerdata",
             "stats" => "stats",
+            "store" => "store",
             "wiki" => "wiki",
-            "admin" => "admin",
+            "admin" | "status" => "admin",
             _ => return Err(unclassified()),
         },
         "static" => "design gallery",

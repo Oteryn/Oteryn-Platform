@@ -33,6 +33,22 @@ impl std::fmt::Debug for StaffDashboard {
     }
 }
 
+impl StaffDashboard {
+    fn link(&self, headers: &axum::http::HeaderMap) -> String {
+        let same_host = self
+            .url
+            .strip_prefix("https://")
+            .and_then(|url| url.strip_suffix("/admin"))
+            .and_then(crate::staff_host::canonical_authority)
+            .is_some_and(|host| crate::staff_host::matches(headers, &host));
+        if same_host {
+            "/admin".to_owned()
+        } else {
+            self.url.clone()
+        }
+    }
+}
+
 pub type OwnerAccess = std::sync::Arc<
     dyn for<'a> Fn(
             sqlx::types::Uuid,
@@ -196,7 +212,7 @@ pub async fn with_chrome(
         && let Some(dashboard) = request.extensions().get::<StaffDashboard>()
         && (dashboard.allows)(account_id).await
     {
-        chrome.staff_dashboard = Some(dashboard.url.clone());
+        chrome.staff_dashboard = Some(dashboard.link(request.headers()));
     }
     let deadline = request
         .extensions()
@@ -226,7 +242,7 @@ pub async fn with_chrome(
     }
     customize(&mut chrome);
     request.extensions_mut().insert(chrome.clone());
-    let browser = accepts_html(&request);
+    let browser = explicitly_accepts_browser_html(&request);
     let mut response = next.run(request).await;
     // Range offsets describe the original representation.
     if response.status() == axum::http::StatusCode::PARTIAL_CONTENT
@@ -234,10 +250,12 @@ pub async fn with_chrome(
     {
         return response;
     }
+    let refusal = response.status().is_client_error() || response.status().is_server_error();
+    if refusal {
+        ensure_no_store(response.headers_mut());
+    }
     let ticket_conflict = response.extensions().get::<TicketConflict>();
-    if (browser || ticket_conflict.is_some())
-        && (response.status().is_client_error() || response.status().is_server_error())
-    {
+    if refusal && (browser || ticket_conflict.is_some()) {
         let html = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -301,7 +319,10 @@ pub async fn with_chrome(
                     .entry(axum::http::HeaderName::from_static(name))
                     .or_insert(axum::http::HeaderValue::from_static(value));
             }
-            ensure_no_store(replacement.headers_mut());
+            replacement
+                .headers_mut()
+                .entry(header::CONTENT_LANGUAGE)
+                .or_insert(axum::http::HeaderValue::from_static(lang));
             response = replacement;
         }
     }
@@ -327,14 +348,13 @@ pub async fn with_chrome(
 
 /// Whether this request expects the shared browser document.
 pub fn accepts_html(request: &Request) -> bool {
-    request.method() == axum::http::Method::GET
-        && !request.uri().path().starts_with("/api/")
-        && !request.uri().path().starts_with("/internal/")
-        && request
-            .headers()
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("text/html"))
+    request.method() == axum::http::Method::GET && explicitly_accepts_browser_html(request)
+}
+
+fn explicitly_accepts_browser_html(request: &Request) -> bool {
+    crate::surface::browser_path(request.uri().path())
+        && crate::surface::error_representation(request.headers())
+            == crate::surface::ErrorRepresentation::Html
 }
 
 // The shell requires only local fonts and images. Preserve every existing explicit
@@ -381,6 +401,9 @@ async fn wrap_document(
         let lang = document_locale(page);
         let localized = lang.filter(|lang| *lang != chrome.lang).map(|lang| {
             let mut localized = registry.chrome(lang, path, chrome.account.clone());
+            localized
+                .staff_dashboard
+                .clone_from(&chrome.staff_dashboard);
             customize(&mut localized);
             localized
         });
@@ -404,17 +427,18 @@ async fn wrap_document(
 
 // Standalone portal templates declare their effective locale on the opening HTML tag.
 fn document_locale(page: &str) -> Option<&'static str> {
-    let (before, rest) = page.split_once("<html")?;
-    if before.contains("<body") {
+    let lower = page.to_ascii_lowercase();
+    let (before, _) = lower.split_once("<html")?;
+    let rest = &page[before.len() + "<html".len()..];
+    if before.contains("<body") || !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
     let (tag, _) = rest.split_once('>')?;
-    tag.split_ascii_whitespace()
-        .find_map(|attribute| match attribute {
-            "lang=\"pl\"" | "lang='pl'" => Some("pl"),
-            "lang=\"en\"" | "lang='en'" => Some("en"),
-            _ => None,
-        })
+    match attribute(tag, "lang")? {
+        lang if lang.eq_ignore_ascii_case("pl") => Some("pl"),
+        lang if lang.eq_ignore_ascii_case("en") => Some("en"),
+        _ => None,
+    }
 }
 
 /// Insert the shell into a complete HTML document. Returns None when the page already has

@@ -573,6 +573,31 @@ fn named_policies_match_the_existing_portal_limits() -> TestResult {
     assert_eq!(challenge.window_seconds(), 60);
     for (policy, name, limit, period) in [
         (
+            NamedPolicy::StaffInviteManageAccount,
+            "staff-invite-manage-account",
+            12,
+            60,
+        ),
+        (
+            NamedPolicy::StaffInviteAcceptAccount,
+            "staff-invite-accept-account",
+            12,
+            60,
+        ),
+        (
+            NamedPolicy::StaffInviteManage,
+            "staff-invite-manage",
+            12,
+            60,
+        ),
+        (NamedPolicy::StaffInviteLink, "staff-invite-link", 60, 60),
+        (
+            NamedPolicy::StaffInviteAccept,
+            "staff-invite-accept",
+            12,
+            60,
+        ),
+        (
             NamedPolicy::IdentityDataExport,
             "identity-data-export",
             3,

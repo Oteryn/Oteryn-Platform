@@ -349,7 +349,7 @@ pub fn router<S: Clone + Send + Sync + 'static>(
         JsonRule::Canonical(&REVOCATION_SHAPE),
     ))
     .route_layer(middleware::from_fn(runtime::normalize))
-    .route_layer(middleware::from_fn(runtime::no_cache))
+    .route_layer(middleware::from_fn(runtime::status_cache_policy))
 }
 async fn gate(State(state): State<HttpState>, mut request: Request, next: Next) -> Response {
     let mut peer = None;

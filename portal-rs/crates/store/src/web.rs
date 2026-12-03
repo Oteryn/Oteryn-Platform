@@ -406,13 +406,11 @@ pub fn gift_code_page(
         return StatusCode::NOT_FOUND.into_response();
     };
     let success = outcome == Some(StatusCode::OK);
-    let message = match (outcome, locale.0) {
-        (None, _) => String::new(),
-        (Some(StatusCode::OK), "pl") => "Kod został zrealizowany.".into(),
-        (Some(StatusCode::OK), _) => "Gift code redeemed.".into(),
-        (Some(StatusCode::SERVICE_UNAVAILABLE), _) => locale.text("unavailable"),
-        (Some(_), "pl") => "Nie udało się zrealizować kodu.".into(),
-        (Some(_), _) => "The gift code could not be redeemed.".into(),
+    let message = match outcome {
+        None => String::new(),
+        Some(StatusCode::OK) => locale.text("gift-code-redeemed"),
+        Some(StatusCode::SERVICE_UNAVAILABLE) => locale.text("unavailable"),
+        Some(_) => locale.text("gift-code-refused"),
     };
     let mut response = oteryn_web::render(&GiftCodePage {
         lang: locale.0,
