@@ -59,60 +59,73 @@ async fn eligible(tx: &mut Transaction<'_, Postgres>, account: Uuid, lock: bool)
 }
 
 impl<A: Authority> League<A> {
+    #[cfg(test)]
     pub(super) async fn overview(&self, account: Option<Uuid>) -> Result<Overview> {
+        self.overview_before(account, crate::browser::landing_deadline())
+            .await
+    }
+
+    pub(super) async fn overview_before(
+        &self,
+        account: Option<Uuid>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Overview> {
         self.check_public_policy()?;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            let mut tx = store::begin(&self.pool).await?;
-            let (fence, watermarks, now) = self.serving_fence(&mut tx).await?;
-            let decisions = self.read_decisions(&mut tx, fence, watermarks, now).await?;
-            let fence = Fence {
-                complete_through: watermarks[0],
-                ..fence
-            };
-            let active = self
-                .authority
-                .prediction_events(&mut tx, fence, now, None)
-                .await?;
-            let mut choices = HashMap::new();
-            let mut can_predict = false;
-            if let Some(account) = account {
-                can_predict = eligible(&mut tx, account, false).await?;
-                if can_predict {
-                    let events = decisions.iter().filter_map(|s| match s {
-                        Snapshot::Event(e) => Some(e),
-                        Snapshot::Season(_) => None,
-                    });
-                    let ids = active
-                        .iter()
-                        .chain(events)
-                        .map(|event| schema::id(&event.event_id))
-                        .collect::<Result<Vec<_>>>()?;
-                    let rows: Vec<(String, Uuid, Uuid, String)> = sqlx::query_as(
-                        "SELECT authority,world_id,event_id,choice FROM league_predictions
-                         WHERE account_id=$1 AND event_id=ANY($2) AND expires_at>$3",
-                    )
-                    .bind(account)
-                    .bind(ids)
-                    .bind(i64::try_from(now).map_err(|_| Error::Unavailable)?)
-                    .fetch_all(&mut *tx)
+        oteryn_db::with_transaction_deadline(
+            &self.pool,
+            deadline,
+            Duration::from_millis(400),
+            Duration::from_secs(2),
+            async |tx| {
+                let (fence, watermarks, now) = self.serving_fence(tx).await?;
+                let decisions = self.read_decisions(tx, fence, watermarks, now).await?;
+                let fence = Fence {
+                    complete_through: watermarks[0],
+                    ..fence
+                };
+                let active = self
+                    .authority
+                    .prediction_events(tx, fence, now, None)
                     .await?;
-                    choices.extend(rows.into_iter().map(|(authority, world, event, choice)| {
-                        ((authority, world, event), choice)
-                    }));
+                let mut choices = HashMap::new();
+                let mut can_predict = false;
+                if let Some(account) = account {
+                    can_predict = eligible(tx, account, false).await?;
+                    if can_predict {
+                        let events = decisions.iter().filter_map(|s| match s {
+                            Snapshot::Event(e) => Some(e),
+                            Snapshot::Season(_) => None,
+                        });
+                        let ids = active
+                            .iter()
+                            .chain(events)
+                            .map(|event| schema::id(&event.event_id))
+                            .collect::<Result<Vec<_>>>()?;
+                        let rows: Vec<(String, Uuid, Uuid, String)> = sqlx::query_as(
+                            "SELECT authority,world_id,event_id,choice FROM league_predictions
+                         WHERE account_id=$1 AND event_id=ANY($2) AND expires_at>$3",
+                        )
+                        .bind(account)
+                        .bind(ids)
+                        .bind(i64::try_from(now).map_err(|_| Error::Unavailable)?)
+                        .fetch_all(&mut **tx)
+                        .await?;
+                        choices.extend(rows.into_iter().map(
+                            |(authority, world, event, choice)| ((authority, world, event), choice),
+                        ));
+                    }
                 }
-            }
-            tx.commit().await?;
-            Ok(Overview {
-                decisions,
-                active,
-                choices,
-                eligible: can_predict,
-                now,
-                generation: fence.recovery_generation,
-            })
-        })
+                Ok(Overview {
+                    decisions,
+                    active,
+                    choices,
+                    eligible: can_predict,
+                    now,
+                    generation: fence.recovery_generation,
+                })
+            },
+        )
         .await
-        .map_err(|_| Error::Unavailable)?
     }
 
     pub(super) async fn predict(&self, account: Uuid, form: Form) -> Result<()> {

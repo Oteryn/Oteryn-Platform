@@ -43,6 +43,12 @@ async function verify(row, page, info) {
  const disabled=row.disabled && process.env[row.disabled.flag]==='false';
  const expectedStatus=disabled ? row.disabled.status : row.status;
  let target=sample(row.route,lang)+(gmRoute?`?lang=${lang}`:'');
+ if (row.crate === 'wiki' && row.method === 'GET' && expectedStatus === 503
+     && ['/wiki', '/{lang}/wiki'].includes(row.route)) {
+   // Select the Game catalogue explicitly. Published editorial guides can
+   // keep the mixed index available while its catalogue is cold.
+   target += '?kind=items';
+ }
  const redirect = disabled ? undefined : row.redirect;
  if (row.route==='/admin/control/step-up' && row.method==='GET') {
    expect((await page.request.get(target)).status()).toBe(422);

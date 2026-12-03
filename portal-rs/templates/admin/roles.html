@@ -7,7 +7,7 @@
 {% for (href, label) in section_links %}<a href="{{ href }}">{{ label }}</a>{% endfor %}
 {% if moderate_reports %}<a href="/admin/moderation/reports">{{ reports_label }}</a>{% endif %}
 {% if let Some(label) = mail_link %}<a href="/admin/mail-outbox">{{ label }}</a>{% endif %}
-{% if let Some(label) = invitations_label %}<a href="/admin/roles/invitations">{{ label }}</a>{% endif %}
+{% if let Some(label) = invitations_label %}<a href="{% if manage %}/admin/staff-invites{% else %}/admin/roles/invitations{% endif %}?lang={{ lang }}">{{ label }}</a>{% endif %}
 {% if let Some(label) = registration_policy_label %}<a href="/admin/registration-policy?lang={{ lang }}">{{ label }}</a>{% endif %}
 {% if let Some(label) = errors_label %}<a href="/admin/errors">{{ label }}</a>{% endif %}
 {% if let Some(label) = system_label %}<a href="/admin/system">{{ label }}</a>{% endif %}

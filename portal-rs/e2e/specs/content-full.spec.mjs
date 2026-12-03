@@ -50,7 +50,7 @@ test('news draft, translation review, public links, update and both delete metho
  for (const method of ['POST', 'PUT', 'DELETE']) await refuse(content, row, method);
  await refuse(content, `${row}/delete`, 'POST');
  await visit(page, `${create}?lang=${lang}`);
- await link(page, `${edit}?lang=${lang}`, titles.en);
+ await link(page, `${edit}?lang=${lang}`, titles[lang]);
  await send(mainForm(page), { published_at: 'bad date' }, 422);
  await saveNews({ published_at: stamp(-10), translation_published_at: stamp(-9) });
  for (const locale of locales) {
@@ -143,7 +143,7 @@ test('events draft, featured edit, schedule, publish and archive', async ({conte
    t(lang, 'Szkic', 'Draft'), t(lang, 'Zaplanowane', 'Scheduled'),
    t(lang, 'Opublikowane', 'Published'), t(lang, 'Zarchiwizowane', 'Archived'),
   ]);
- await expect(status.locator('option[value=""]')).toBeDisabled();
+ await expect(status.locator('option[value=""]')).toHaveJSProperty('disabled', true);
  await expect(status.getByRole('button')).toHaveText(t(lang, 'Zmień status', 'Change status'));
  await send(status, { status: 'unknown', reason }, 422);
  await request(page, `${row}/status`, 'PUT', 403, { form: {} });
@@ -222,6 +222,11 @@ for (const [slug, route] of legalPages) {
   const translation = { ...values, title: `Polski dokument ${version}`, body: '## Polska polityka' };
   const save = 'button[value="save"]';
   const unpublished = 'Ta strona nie została jeszcze opublikowana.';
+  const assertUnpublished = async () => {
+   await title(anonymous.page, slug === 'terms-of-service' ? 'Regulamin Oteryn' : unpublished, 'pl');
+   await expect(anonymous.page.locator('main')).toContainText(unpublished);
+   await expect(anonymous.page.locator('main')).not.toContainText(translation.title);
+  };
   await refuse(content, listing);
   for (const target of [en, pl]) {
    await refuse(content, target);
@@ -243,7 +248,7 @@ for (const [slug, route] of legalPages) {
   await title(anonymous.page, values.title, 'en');
   await expect(anonymous.page.locator('main')).toContainText(`${version} 2026-01-01`);
   await visit(anonymous.page, publicPath('pl'));
-  await title(anonymous.page, unpublished, 'pl');
+  await assertUnpublished();
   await visit(page, pl);
   await labels(mainForm(page), 'pl', [
    ['title', 'Tytuł', 'Title'], ['body', 'Treść (Markdown)', 'Content (Markdown)'],
@@ -272,7 +277,7 @@ for (const [slug, route] of legalPages) {
    body: '## Updated policy', legal_version: `${version}-2`, legal_effective_date: '2026-02-01',
   }, save);
   await visit(anonymous.page, publicPath('pl'));
-  await title(anonymous.page, unpublished, 'pl');
+  await assertUnpublished();
   await visit(anonymous.page, publicPath('en'));
   await expect(anonymous.page.getByRole('heading', {name: 'Updated policy'})).toBeVisible();
   await expect(anonymous.page.locator('main')).toContainText(`${version}-2 2026-02-01`);
@@ -316,26 +321,28 @@ test('custom page requires an English source and can be deleted through the form
   await expect(anonymous.page.locator('main h1')).toHaveText(t(locale,
    'Ta strona jest obecnie niedostępna.', 'This page is currently unavailable.'));
  }
- for (const [route, reserved, helpTitle] of [
-  ['rules', 'rules'],
-  ['help', 'support', ['Pomoc dla graczy', 'Player support']],
-  ['support', 'support', ['Pomoc dla graczy', 'Player support']],
-  ['server-information', 'server-information'],
+ for (const [route, reserved, heading, helpLinks] of [
+  ['rules', 'rules', ['Zasady społeczności', 'Community rules']],
+  ['help', 'support', ['Pomoc dla graczy', 'Player support'], true],
+  ['support', 'support', ['Pomoc dla graczy', 'Player support'], true],
+  ['server-information', 'server-information', ['Informacje o serwerach', 'Server information']],
   ['support/report-a-bug', 'report-a-bug', ['Zgłoś błąd', 'Report a bug']],
  ]) {
   for (const locale of locales) {
    await visit(anonymous.page, `/${locale}/${route}`);
-   const heading = helpTitle ? t(locale, ...helpTitle) : t(locale,
-    'Ta strona nie została jeszcze opublikowana.', 'This page has not been published yet.');
-   await title(anonymous.page, heading, locale);
-   if (helpTitle) {
+   await title(anonymous.page, t(locale, ...heading), locale);
+   if (helpLinks) {
     for (const [path, pl, en] of [
      ['support/tickets/create', 'Wyślij zgłoszenie do pomocy', 'Submit a support ticket'],
-     ['forgot-password', 'Odzyskaj dostęp do konta', 'Recover access to your account'],
+     ['forgot-password', 'odzyskiwania dostępu do konta', 'account recovery'],
     ]) {
      await expect(anonymous.page.getByRole('link', {name: t(locale, pl, en), exact: true}))
       .toHaveAttribute('href', `/${locale}/${path}`);
     }
+   }
+   if (reserved === 'report-a-bug') {
+    await expect(anonymous.page.getByRole('link', {name: t(locale, 'Utwórz zgłoszenie do pomocy', 'Open a support ticket'), exact: true}))
+     .toHaveAttribute('href', `/${locale}/support/tickets/create`);
    }
    await visit(anonymous.page, `/${locale}/pages/${reserved}`, 404);
   }

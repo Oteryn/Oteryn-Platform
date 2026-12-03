@@ -290,10 +290,31 @@ test('payment review supports scoped search, reconciliation, and four-eyes refun
     await open(admin, `${base}&id=${nativeRefund.reversed}`);
     await expect(admin.locator('main')).toContainText(lang === 'pl' ? 'Oczekuje na drugą osobę zatwierdzającą' : 'Awaiting second reviewer');
     const exactVersion = await admin.locator('input[name=version]').inputValue();
-    await query(`INSERT INTO outbox(kind,idempotency_key,state,attempts,payload)
-      VALUES('payments.coin_refund',$1,'dead',3,jsonb_build_object('order',$1::text,'intent',$2::uuid,
-        'request_id',$3::uuid,'coins',25,'amount',jsonb_build_object('minor_units',250,'currency','EUR')))`,
-      [nativeRefund.order, nativeRefund.reversed, refundOperation]);
+    await query(`INSERT INTO wallet_accounts(account_id) VALUES($1) ON CONFLICT DO NOTHING`, [account]);
+    // An exhausted delivery is reviewable only when its request, order and
+    // amount are backed by the corresponding purchase-lot debit.
+    await query(`WITH operations AS (
+        INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+        VALUES ($2,'top_up',$4,25,$1,'coin-purchase'),
+               ($3,'adjustment',$4,-25,$1,'coin-purchase-refund')
+        RETURNING id,account_id,amount
+      ), entries AS (
+        INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+        SELECT uuidv7(),id,account_id,amount,0 FROM operations
+      ), lot AS (
+        INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,
+          capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+        SELECT $1,account_id,id,'test',id::text,'sandbox',true,now(),now(),0,'e2e',25,0
+        FROM operations WHERE id=$2 RETURNING purchase_id
+      ), allocation AS (
+        INSERT INTO wallet_lot_allocations(operation_id,position,purchase_id,coins,was_pending)
+        SELECT operations.id,1,lot.purchase_id,25,false FROM operations CROSS JOIN lot
+        WHERE operations.id=$3 RETURNING operation_id
+      )
+      INSERT INTO outbox(kind,idempotency_key,state,attempts,payload)
+      SELECT 'payments.coin_refund',$1::uuid::text,'dead',3,jsonb_build_object('order',$1::uuid,'intent',$2::uuid,
+        'request_id',operation_id,'coins',25,'amount',jsonb_build_object('minor_units',250,'currency','EUR'))
+      FROM allocation`, [nativeRefund.order, nativeRefund.reversed, refundOperation, account]);
     await open(admin, `${base}&queue=true`);
     await admin.getByRole('link', {name: nativeRefund.reversed}).click();
     await expect(admin.locator('main')).toContainText(lang === 'pl' ? 'Wyczerpano próby przekazania zwrotu operatorowi' : 'Provider delivery attempts exhausted');

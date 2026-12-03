@@ -347,6 +347,24 @@
   {
     "template": "crates/admin/src/commerce/panels/payments.html",
     "line": 21,
+    "action": "/admin/commerce/reconcile",
+    "method": "GET",
+    "route_pattern": "/admin/commerce/reconcile",
+    "crate": "admin",
+    "fields": [
+      "account",
+      "id",
+      "lang",
+      "order",
+      "queue"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "crates/admin/src/commerce/panels/payments.html",
+    "line": 21,
     "action": "/admin/payment-review",
     "method": "GET",
     "route_pattern": "/admin/payment-review",
@@ -4981,7 +4999,7 @@
   },
   {
     "template": "templates/minigames/league.html",
-    "line": 37,
+    "line": 38,
     "action": "/{lang}/league/prediction",
     "method": "POST",
     "route_pattern": "/{lang}/league/prediction",

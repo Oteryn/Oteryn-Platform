@@ -73,7 +73,7 @@ test('Atlas reports appear in staff moderation and return decisions to their rep
     }
 
     const other = await otherContext.newPage();
-    await seededStaff(other, lang, 'moderator');
+    await seededStaff(other, lang, 'content_editor');
     const refusal = await other.request.get(`${history}/${id}`);
     expect(refusal.status()).toBe(404);
     expect(await refusal.text()).not.toContain(outcome);

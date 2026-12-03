@@ -53,7 +53,12 @@ test('player updates Atlas participation while the aggregate page is unavailable
   await login(page, lang, await register(page, lang));
   const places = `/${lang}/atlas/places`;
   const preference = `${places}/participation`;
-  expect((await page.goto(places)).status()).toBe(503);
+  const unavailable = await page.goto(places);
+  expect(unavailable.status()).toBe(200);
+  expect(unavailable.headers()['cache-control']).toContain('no-store');
+  await expect(page.locator('main [role=status]')).toHaveText(lang === 'pl'
+    ? 'Dane o łowiskach są niedostępne.' : 'Hunting-place data is unavailable.');
+  await expect(page.locator('main .places li')).toHaveCount(0);
   expect((await page.goto(`/${lang}/account/privacy`)).status()).toBe(200);
   const csrf = await page.locator('main form [name=_csrf]').inputValue();
   const headers = {origin: new URL(page.url()).origin};

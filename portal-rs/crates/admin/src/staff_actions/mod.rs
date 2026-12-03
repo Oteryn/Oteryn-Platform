@@ -73,7 +73,7 @@ impl Error {
             oteryn_ui::error_with_message(
                 chrome,
                 status,
-                &chrome.text("staff-action-approved-reason-required"),
+                &chrome.text("staff-action-reason-invalid"),
             )
         } else if matches!(self, Self::StepUp) {
             oteryn_ui::error_with_message(

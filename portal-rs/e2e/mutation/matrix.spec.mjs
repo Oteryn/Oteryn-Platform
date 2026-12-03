@@ -11,6 +11,7 @@ import { action, enrollMfa, query, rolePage, seededStaff } from '../staff-rbac-h
 import { escapeRegex } from '../regex.mjs';
 import { uuid7 } from '../game-sim-helpers.mjs';
 import { paidTopup } from '../staff-commerce-helpers.mjs';
+import { withAtlasPublication } from '../public-depth-helpers.mjs';
 
 import { prepare, sendForm, useFormMethod, rejected, wrongActor, invalid, signInWithRecoveryCode } from './matrix-helpers.mjs';
 import './publisher-cases.mjs';
@@ -781,13 +782,14 @@ test('support ticket reply and resolution require the support permission', async
     expect((await support.goto(staffPath)).status()).toBe(200);
     const replySelector = 'main form[action$="/reply"]';
     const body = 'Visible support reply';
-    const reply = await verifyRefusals(replySelector, { body }, [
+    const replyFields = { body, reason: 'Answer the account question' };
+    const reply = await verifyRefusals(replySelector, replyFields, [
       { name: 'empty reply', patch: { body: '' } },
       { name: 'overlong reply', patch: { body: 'x'.repeat(8001) } },
       { name: 'wrong internal flag type', patch: { internal: 'bad' } },
       { name: 'version below one', patch: { lock_version: '0' } },
     ]);
-    await submit(support, replySelector, { body });
+    await submit(support, replySelector, replyFields);
     await expect(support.locator('main')).toContainText(body);
     const replied = [
       { status: 'waiting_user', lock_version: '2', unread_reply: true, author_kind: 'user', body: 'Player original' },
@@ -804,9 +806,10 @@ test('support ticket reply and resolution require the support permission', async
       { name: 'wrong version type', patch: { lock_version: 'x' } },
       { name: 'version below one', patch: { lock_version: '0' } },
     ];
-    const statusUpdate = await verifyRefusals(statusSelector, { status: 'resolved' }, statusSamples);
+    const statusFields = { status: 'resolved', reason: 'Resolve the support request' };
+    const statusUpdate = await verifyRefusals(statusSelector, statusFields, statusSamples);
     await support.locator(`${statusSelector} select[name=status]`).selectOption('resolved');
-    await submit(support, statusSelector);
+    await submit(support, statusSelector, { reason: statusFields.reason });
     await page.goto(ownerPath);
     await expect(page.locator('main')).toContainText(body);
     await expect(page.locator('main')).toContainText(lang === 'pl' ? 'Rozwiązane' : 'Resolved');
@@ -1371,7 +1374,10 @@ test('notification preferences and signed browser unsubscribe keep one owner pre
     await expect(page.locator('[name=news_email]')).toBeChecked();
     await expect(page.locator('[name=support_portal]')).not.toBeChecked();
     const subscribed = [
+      { category: 'events', email_enabled: false, portal_enabled: true },
+      { category: 'forum_digest', email_enabled: false, portal_enabled: true },
       { category: 'news', email_enabled: true, portal_enabled: true },
+      { category: 'operational', email_enabled: false, portal_enabled: false },
       { category: 'support', email_enabled: true, portal_enabled: false },
     ];
     expect(await state()).toEqual(subscribed);
@@ -1410,10 +1416,8 @@ test('notification preferences and signed browser unsubscribe keep one owner pre
     expect((await reader.goto(target.href)).status()).toBe(200);
     await reader.locator(`${formSelector} button`).click();
     await expect(reader.locator('main h1')).toHaveText(lang === 'pl' ? 'Opcjonalne wiadomości e-mail są wyłączone.' : 'Optional e-mail disabled.');
-    const unsubscribed = [
-      { ...subscribed[0], email_enabled: false },
-      subscribed[1],
-    ];
+    const unsubscribed = subscribed.map(row => row.category === 'news'
+      ? { ...row, email_enabled: false } : row);
     expect(await state()).toEqual(unsubscribed);
     expect((await sendForm(reader, target.href, form)).status()).toBe(200);
     expect(await state()).toEqual(unsubscribed);
@@ -1479,7 +1483,7 @@ test('unpublished Game content leaves legacy item trade, atlas and recruitment c
 });
 
 
-test('atlas participation API persists owner choice while the source-dependent form is unavailable', async ({ page, browser }, info) => {
+test('atlas participation API persists owner choice while the Game aggregates are unavailable', async ({ page, browser }, info) => {
   test.setTimeout(240_000);
   const lang = info.project.metadata.locale;
   const context = await browser.newContext({
@@ -1491,9 +1495,12 @@ test('atlas participation API persists owner choice while the source-dependent f
     const anonymous = await context.newPage();
     const path = `/${lang}/atlas/places`;
     const unavailable = await page.goto(path);
-    expect(unavailable.status()).toBe(503);
+    expect(unavailable.status()).toBe(200);
     expect(unavailable.headers()['cache-control']).toContain('no-store');
-    await expect(page.locator(formSelector)).toHaveCount(0);
+    await expect(page.locator('main [role=status]')).toHaveText(lang === 'pl'
+      ? 'Dane o łowiskach są niedostępne.' : 'Hunting-place data is unavailable.');
+    await expect(page.locator('main .places li')).toHaveCount(0);
+    await expect(page.locator(`main form[action="${path}/participation"]`)).toHaveCount(1);
     await page.goto(`/${lang}/account/privacy`);
     const privacy = await prepare(page, formSelector);
     const url = new URL(`${path}/participation`, privacy.url).href;
@@ -1522,7 +1529,7 @@ test('atlas participation API persists owner choice while the source-dependent f
   }
 });
 
-test('atlas annotation API writes owner data while the unavailable atlas hides its forms', async ({ page, browser }, info) => {
+test('atlas annotation API requires a map publication and isolates owner data', async ({ page, browser }, info) => {
   test.setTimeout(240_000);
   const lang = info.project.metadata.locale;
   const contexts = [];
@@ -1548,64 +1555,66 @@ test('atlas annotation API writes owner data while the unavailable atlas hides i
       method, data,
       headers: { origin, ...(token === undefined ? {} : { 'x-csrf-token': token }) },
     });
-    const snapshot = async () => ({
-      markers: await query('SELECT id,x,y,floor,label FROM atlas_private_markers WHERE account_id=$1', [owner.id]),
-      reports: await query(
-        'SELECT x,y,floor,description,status FROM atlas_map_reports WHERE account_id=$1',
-        [owner.id],
-      ),
-    });
-    const baseline = { markers: [], reports: [] };
-    expect(await snapshot()).toEqual(baseline);
-    const text = 'Local atlas annotation';
-    const values = { x: 42, y: 86, floor: 7, text };
-    const sampleIds = outsiders.map(({ account }) => account.id);
-    const outsiderState = () => query(
-      `SELECT account_id FROM atlas_private_markers WHERE account_id=ANY($1::uuid[])
-       UNION ALL SELECT account_id FROM atlas_map_reports WHERE account_id=ANY($1::uuid[])`, [sampleIds],
-    );
-    for (const [path, max] of [[markerPath, 80], [reportPath, 2000]]) {
-      for (const token of [undefined, 'invalid']) {
-        expect((await request(page, path, 'POST', values, token)).status()).toBe(403);
-        expect(await snapshot()).toEqual(baseline);
+    await withAtlasPublication(async version => {
+      const snapshot = async () => ({
+        markers: await query('SELECT id,x,y,floor,label,world_version_id AS version FROM atlas_private_markers WHERE account_id=$1', [owner.id]),
+        reports: await query(
+          'SELECT x,y,floor,description,status,world_version_id AS version FROM atlas_map_reports WHERE account_id=$1',
+          [owner.id],
+        ),
+      });
+      const baseline = { markers: [], reports: [] };
+      expect(await snapshot()).toEqual(baseline);
+      const text = 'Local atlas annotation';
+      const values = { version, x: 42, y: 86, floor: 7, text };
+      const sampleIds = outsiders.map(({ account }) => account.id);
+      const outsiderState = () => query(
+        `SELECT account_id FROM atlas_private_markers WHERE account_id=ANY($1::uuid[])
+         UNION ALL SELECT account_id FROM atlas_map_reports WHERE account_id=ANY($1::uuid[])`, [sampleIds],
+      );
+      for (const [path, max] of [[markerPath, 80], [reportPath, 2000]]) {
+        for (const token of [undefined, 'invalid']) {
+          expect((await request(page, path, 'POST', values, token)).status()).toBe(403);
+          expect(await snapshot()).toEqual(baseline);
+        }
+        for (const invalid of [
+          { text: '' }, { text: 'x'.repeat(max + 1) }, { x: '42' }, { floor: 256 },
+        ]) {
+          expect((await request(page, path, 'POST', { ...values, ...invalid }, ownMarkers.csrf_token)).status()).toBe(422);
+          expect(await snapshot()).toEqual(baseline);
+        }
+        for (const { screen, csrf } of outsiders) {
+          expect((await request(screen, path, 'POST', { ...values, account_id: owner.id }, csrf)).status()).toBe(422);
+          expect(await snapshot()).toEqual(baseline);
+          expect(await outsiderState()).toEqual([]);
+        }
       }
-      for (const invalid of [
-        { text: '' }, { text: 'x'.repeat(max + 1) }, { x: '42' }, { floor: 256 },
-      ]) {
-        expect((await request(page, path, 'POST', { ...values, ...invalid }, ownMarkers.csrf_token)).status()).toBe(422);
-        expect(await snapshot()).toEqual(baseline);
+      const created = await request(page, markerPath, 'POST', values, ownMarkers.csrf_token);
+      expect(created.status()).toBe(201);
+      const marker = { id: (await created.json()).id, x: 42, y: 86, floor: 7, label: text, version };
+      expect(await snapshot()).toEqual({ ...baseline, markers: [marker] });
+      expect((await (await page.request.get(markerPath)).json()).markers).toEqual([marker]);
+      const target = `${markerPath}/${marker.id}`;
+      for (const token of [undefined, 'invalid']) {
+        expect((await request(page, target, 'DELETE', undefined, token)).status()).toBe(403);
+        expect(await snapshot()).toEqual({ ...baseline, markers: [marker] });
       }
       for (const { screen, csrf } of outsiders) {
-        expect((await request(screen, path, 'POST', { ...values, account_id: owner.id }, csrf)).status()).toBe(422);
-        expect(await snapshot()).toEqual(baseline);
-        expect(await outsiderState()).toEqual([]);
+        expect((await (await screen.request.get(markerPath)).json()).markers).toEqual([]);
+        expect((await request(screen, target, 'DELETE', undefined, csrf)).status()).toBe(404);
+        expect(await snapshot()).toEqual({ ...baseline, markers: [marker] });
       }
-    }
-    const created = await request(page, markerPath, 'POST', values, ownMarkers.csrf_token);
-    expect(created.status()).toBe(201);
-    const marker = { id: (await created.json()).id, x: 42, y: 86, floor: 7, label: text };
-    expect(await snapshot()).toEqual({ ...baseline, markers: [marker] });
-    expect((await (await page.request.get(markerPath)).json()).markers).toEqual([marker]);
-    const target = `${markerPath}/${marker.id}`;
-    for (const token of [undefined, 'invalid']) {
-      expect((await request(page, target, 'DELETE', undefined, token)).status()).toBe(403);
-      expect(await snapshot()).toEqual({ ...baseline, markers: [marker] });
-    }
-    for (const { screen, csrf } of outsiders) {
-      expect((await (await screen.request.get(markerPath)).json()).markers).toEqual([]);
-      expect((await request(screen, target, 'DELETE', undefined, csrf)).status()).toBe(404);
-      expect(await snapshot()).toEqual({ ...baseline, markers: [marker] });
-    }
-    expect((await request(page, target, 'DELETE', undefined, ownMarkers.csrf_token)).status()).toBe(204);
-    expect((await (await page.request.get(markerPath)).json()).markers).toEqual([]);
-    expect((await request(page, target, 'DELETE', undefined, ownMarkers.csrf_token)).status()).toBe(404);
-    expect(await snapshot()).toEqual(baseline);
+      expect((await request(page, target, 'DELETE', undefined, ownMarkers.csrf_token)).status()).toBe(204);
+      expect((await (await page.request.get(markerPath)).json()).markers).toEqual([]);
+      expect((await request(page, target, 'DELETE', undefined, ownMarkers.csrf_token)).status()).toBe(404);
+      expect(await snapshot()).toEqual(baseline);
 
-    expect((await request(page, reportPath, 'POST', { ...values, text: 'x'.repeat(9) }, ownMarkers.csrf_token)).status()).toBe(422);
-    expect(await snapshot()).toEqual(baseline);
-    expect((await request(page, reportPath, 'POST', values, ownMarkers.csrf_token)).status()).toBe(201);
-    expect(await snapshot()).toEqual({
-      ...baseline, reports: [{ x: 42, y: 86, floor: 7, description: text, status: 'pending' }],
+      expect((await request(page, reportPath, 'POST', { ...values, text: 'x'.repeat(9) }, ownMarkers.csrf_token)).status()).toBe(422);
+      expect(await snapshot()).toEqual(baseline);
+      expect((await request(page, reportPath, 'POST', values, ownMarkers.csrf_token)).status()).toBe(201);
+      expect(await snapshot()).toEqual({
+        ...baseline, reports: [{ x: 42, y: 86, floor: 7, description: text, status: 'pending', version }],
+      });
     });
   } finally {
     await Promise.all(contexts.map(context => context.close()));
@@ -1752,6 +1761,7 @@ test('OAuth consent form approves or denies the checked client and binds its cod
       code_challenge_method: 'S256',
     };
     const consent = `${oauth}?${new URLSearchParams(request)}`;
+    await waitForLoginBudget(3);
     expect((await page.goto(consent)).status()).toBe(200);
     const choice = 'main form:has(button[name=decision])';
     const { url, fields } = await prepare(page, choice, { decision: 'approve' });
@@ -1759,6 +1769,7 @@ test('OAuth consent form approves or denies the checked client and binds its cod
     await rejected({ page, url, fields, snapshot: readCodes, baseline: [] });
     await wrongActor({ page: anonymous, lang, url, fields, status: 400, snapshot: readCodes, baseline: [] });
     for (const { screen, account, csrf } of await foreignActors(browser, info.project, lang, contexts, 'content_editor')) {
+      await waitForLoginBudget(2);
       for (const decision of ['approve', 'deny']) {
         const attempt = await sendForm(screen, url, { ...fields, _csrf: csrf, decision, account_id: owner.id });
         expect(attempt.status()).toBe(400);
@@ -1777,6 +1788,8 @@ test('OAuth consent form approves or denies the checked client and binds its cod
       }
     }
 
+    // Consent and token exchange share the browser login source budget.
+    await waitForLoginBudget(9);
     for (const patch of [
       { decision: '' }, { decision: 'a'.repeat(513) },
       { response_type: '1' }, { code_challenge: 'a'.repeat(42) },
@@ -1938,6 +1951,7 @@ test('native account checkout applies the locked test-provider decision only onc
       code_challenge: createHash('sha256').update(verifier).digest('base64url'),
       code_challenge_method: 'S256',
     });
+    await waitForLoginBudget(3);
     expect((await page.goto(`/oauth/authorize?${authorization}`)).status()).toBe(200);
     await page.locator('main button[name=decision][value=approve]').click();
     await expect(page).toHaveURL(/\/__oauth\/callback\?/);
@@ -2412,10 +2426,11 @@ test('staff roles create, edit, grant and revoke only under admin.roles.manage',
       [{ permissions: 'x'.repeat(500) }, 400],
       [{ permissions: '42' }, 400],
     ];
-    await verify(create, { action: 'create', key, permissions: first }, [
+    const roleReason = { reason: 'role_assignment' };
+    await verify(create, { action: 'create', key, permissions: first, ...roleReason }, [
       [{ key: '' }, 400], [{ key: 'x'.repeat(129) }, 400], ...invalidPermissions,
     ]);
-    await submit(page, create, { key, permissions: first });
+    await submit(page, create, { key, permissions: first, ...roleReason });
     await expect(page).toHaveURL(url);
     const created = await state();
     expect(created).toEqual({ id: expect.any(String), permissions: [first], members: [] });
@@ -2424,11 +2439,11 @@ test('staff roles create, edit, grant and revoke only under admin.roles.manage',
 
     const edit = 'main form:has(select[name=role]):has([name=permissions])';
     const next = 'admin.access audit.view';
-    await verify(edit, { action: 'set-permissions', role: created.id, permissions: next }, [
+    await verify(edit, { action: 'set-permissions', role: created.id, permissions: next, ...roleReason }, [
       ...invalidPermissions, [{ role: 'x' }, 422],
       [{ role: '00000000-0000-0000-0000-000000000000' }, 400],
     ]);
-    await action(page, edit, { role: created.id, permissions: next }, 'set-permissions');
+    await action(page, edit, { role: created.id, permissions: next, ...roleReason }, 'set-permissions');
     await rolePage(page, created.id);
     const amended = { ...created, permissions: [first, 'audit.view'] };
     expect(await state()).toEqual(amended);
@@ -2436,12 +2451,11 @@ test('staff roles create, edit, grant and revoke only under admin.roles.manage',
 
     const membership = 'main form:has([name=account])';
     for (const operation of ['grant', 'revoke']) {
-      const reason = operation === 'grant' ? { reason: 'role_assignment' } : {};
-      await verify(membership, { action: operation, account: target.player.id, role: created.id, ...reason }, [
+      await verify(membership, { action: operation, account: target.player.id, role: created.id, ...roleReason }, [
         [{ action: '' }, 400], [{ action: 'x'.repeat(129) }, 400],
         [{ role: 'x' }, 422], [{ account: '00000000-0000-0000-0000-000000000000' }, 400],
       ]);
-      await action(page, membership, { account: target.player.id, role: created.id, ...reason }, operation);
+      await action(page, membership, { account: target.player.id, role: created.id, ...roleReason }, operation);
       await rolePage(page, created.id);
       expect(await state()).toEqual({ ...amended, members: operation === 'grant' ? [target.player.id] : [] });
       await expect(page.locator('main')).toContainText(key);
@@ -2488,6 +2502,7 @@ for (const [prefix, changeMethod] of [
       expect(first.sessions).toHaveLength(1);
       const error = lang === 'pl' ? 'Sprawdź obecne hasło oraz pola nowego hasła.'
         : 'Check your current password and the new password fields.';
+      const sudoError = lang === 'pl' ? 'Sprawdź obecne hasło.' : 'Check your current password.';
       const prefixPath = prefix === 'locale' ? `/${lang}` : '';
       const sudo = `/${lang}/account/sudo`;
       const change = `/${lang}/password/change`;
@@ -2507,7 +2522,7 @@ for (const [prefix, changeMethod] of [
             expect(denied.status()).toBe(expectedRedirect);
             expect(denied.headers().location).toBe(path);
             await page.goto(path);
-            await expect(page.getByRole('alert')).toHaveText(error);
+            await expect(page.getByRole('alert')).toHaveText(path === sudo ? sudoError : error);
             expect(await snapshot()).toEqual(baseline);
           });
         }

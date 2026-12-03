@@ -87,10 +87,18 @@ const growthUnavailable = {
     en: 'Statistics are unavailable. Please try again later.',
   },
 };
+const unsupportedRanking = {
+  ...growthUnavailable,
+  notice: {
+    pl: 'Skonfigurowane źródła nie obsługują tego rankingu.',
+    en: 'This ranking is unsupported by the configured sources.',
+  },
+};
 const gatedListings = new Map([
   ...rankings.map(kind => [`rankings/${kind}`, ranksUnavailable]),
   ['/highscores', ranksUnavailable],
   ...growth.map(kind => [`stats/rankings/${kind}`, growthUnavailable]),
+  ...['oldest', 'anniversaries', 'sold'].map(kind => [`stats/rankings/${kind}`, unsupportedRanking]),
   ['online', {
     control: {sort: 'level'},
     notice: {pl: 'Tymczasowo niedostępne.', en: 'Temporarily unavailable.'},
@@ -123,7 +131,7 @@ const gatedListings = new Map([
   }],
   ['wiki/places', {
     notice: {pl: 'Brak zatwierdzonych danych.', en: 'No qualified data available.'},
-    noticeSelector: 'main > p:last-child',
+    noticeSelector: 'main > p[role=status]',
   }],
 ]);
 
@@ -199,7 +207,6 @@ const clampedPage = ['zero', 'large integer'];
 // Every other malformed probe must be rejected. These routes accept bounded
 // text, clamp paging, or fall back to a default when a selector is unknown.
 const acceptedProbes = new Map([
-  ['news', {lang: singleValue}],
   ['events', {page: clampedPage}],
   ['today', {lang: [...singleValue, 'repeated']}],
   ['search', {q: boundedText}],

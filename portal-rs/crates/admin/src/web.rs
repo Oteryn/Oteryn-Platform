@@ -1839,7 +1839,7 @@ async fn change<I: StaffSession, A: AccountStateReader + 'static>(
         },
         Err(Error::InvalidInput | Error::RoleNotFound) => invalid(),
         Err(Error::Conflict) => StatusCode::CONFLICT.into_response(),
-        Err(Error::ReasonRequired) => staff_actions::Error::Invalid.response(chrome),
+        Err(Error::ReasonRequired) => staff_actions::Error::Reason.response(chrome),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }

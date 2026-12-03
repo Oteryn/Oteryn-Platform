@@ -156,14 +156,16 @@ editorial('editorial library pagination reaches entries beyond each first-page l
    [publicPage, `/${lang}/events`, `a[href^="/${lang}/events/"]`, events.map(row => row.slug)],
   ];
   for (const [subject, path, selector, records] of cases) {
-   await visit(subject, path);
+   await visit(subject, path.startsWith('/admin/') ? `${path}?lang=${lang}` : path);
    const entries = () => subject.locator(`main ${selector}`).evaluateAll(
     links => links.map(entry => entry.getAttribute('href') || entry.getAttribute('src')),
    );
    const first = await entries();
    const label = path.endsWith('/events') ? t(lang, 'Następna', 'Next') : next;
    const pageNumber = path.endsWith('/news') ? '2' : '1';
-   const continuation = new RegExp(`[?]page=${escapeRegex(pageNumber)}(?:&lang=[a-z]+)?$`);
+   const continuation = url => url.pathname === path && [
+    `?page=${pageNumber}`, `?page=${pageNumber}&lang=${lang}`, `?lang=${lang}&page=${pageNumber}`,
+   ].includes(url.search);
    await Promise.all([
     subject.waitForURL(continuation, { waitUntil: 'domcontentloaded' }),
     subject.locator('main').getByRole('link', { name: label, exact: true }).click(),

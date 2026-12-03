@@ -19,7 +19,6 @@
 .league-page section {
   display: grid;
   gap: 1rem;
-  grid-template-columns: repeat(auto-fit,minmax(min(100%,22rem),1fr));
 }
 
 .league-page table {

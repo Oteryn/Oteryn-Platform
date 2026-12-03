@@ -41,6 +41,8 @@ async function privacyJourney(page, info, checkFilters) {
    await db.query("INSERT INTO public_snapshots(family,subject,epoch,version,watermark,payload) VALUES('character_profile',$1,$2,1,$3,$4)", [entry.id, publicEpoch, stamp(), extraProfile]);
   }
   if (checkFilters) {
+   await db.query('INSERT INTO world_status(id,name) VALUES ($1,$2),($3,$4)',
+    [world, `Roster ${world}`, otherWorld, `Roster ${otherWorld}`]);
    online.characters.unshift({name: higher.name, vocation: 4, level: higher.level});
    await db.query("UPDATE public_snapshots SET payload=$2 WHERE family='world_online' AND NOT is_watermark AND subject=$1", [world, online]);
    const secondRoster = {...online, world_id: otherWorld, characters: [{name: visitor.name, vocation: 4, level: visitor.level}]};
@@ -122,6 +124,7 @@ async function privacyJourney(page, info, checkFilters) {
   await db.query("DELETE FROM public_snapshots WHERE family IN ('character_profile','world_online') AND is_watermark AND subject=''");
   for(const w of watermarks)await db.query('INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload,previous_snapshot) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(family,subject,is_watermark) DO UPDATE SET epoch=$4,version=$5,watermark=$6,payload=$7,previous_snapshot=$8',[w.family,w.subject,w.is_watermark,w.epoch,w.version,w.watermark,w.payload,w.previous_snapshot]);
   await db.query('DELETE FROM accounts WHERE id=$1',[foreign]);
+  if (checkFilters) await db.query('DELETE FROM world_status WHERE id=ANY($1)', [[world, otherWorld]]);
   if(baseline)await db.query('UPDATE account_character_feed SET highest_epoch=$1,watermark_epoch=$2,source_authority=$3,complete_through=$4,observed_at=$5 WHERE id=1',[baseline.highest_epoch,baseline.watermark_epoch,baseline.source_authority,baseline.complete_through,baseline.observed_at]);
   if(publicState!==undefined)await db.query('UPDATE public_projection_state SET highest_epoch=$1 WHERE id=1',[publicState]);
   await db.end();

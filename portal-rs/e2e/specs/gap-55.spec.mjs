@@ -74,8 +74,12 @@ test('players manage recruitment listings and staff resolve recruitment reports'
     await filter.getByRole('button').click();
     await expect(filter.locator('[name=purpose]')).toHaveValue('hunt');
     await expect(filter.locator('[name=level]')).toHaveValue('50');
-    expect((await page.request.get(`${board}?level=-1`)).status()).toBe(422);
-    expect((await page.request.get(`${board}?page=101`)).status()).toBe(422);
+    for (const query of ['level=-1', 'page=101']) {
+      const refused = await page.request.get(`${board}?${query}`);
+      expect(refused.status()).toBe(400);
+      expect(await refused.text()).toContain(lang === 'pl'
+        ? 'Sprawdź żądanie i spróbuj ponownie.' : 'Check the request and try again.');
+    }
 
     const unavailable = page.locator('section[aria-labelledby=party-create] [role=status]');
     await expect(unavailable).toHaveText(lang === 'pl'

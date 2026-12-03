@@ -9,7 +9,7 @@ import { trustHarnessCa } from '../trust.mjs';
 import { login, password, submit } from '../helpers.mjs';
 import { confirmStaffPassword, loginWithRecoveryCode, membership, query, role } from '../staff-rbac-helpers.mjs';
 import {
-  accountSanctionId, adminAgent, characterId, characterName, itemId, nodeId, sanctionId,
+  accountSanctionId, adminAgent, characterId, characterName, itemId, sanctionId, worldId,
   publishStaffPortfolio, startStaffConsoleHarness, wrongAccountSanctionCharacterId, wrongCharacterId, wrongSanctionCharacterId,
 } from '../admin-agent.mjs';
 
@@ -69,7 +69,7 @@ function expectRequest(request, operation, actor, target = null, params = {}) {
       mfa_at: expect.any(String),
     },
   });
-  expect(request.target).toEqual({ world_id: null, node_id: nodeId, character_id: target, account_ref: null });
+  expect(request.target).toEqual({ world_id: worldId, node_id: null, character_id: target, account_ref: null });
   expect(request.params).toEqual(params);
   expect(request.admin_operation_id).toBe(request.request_id);
 }

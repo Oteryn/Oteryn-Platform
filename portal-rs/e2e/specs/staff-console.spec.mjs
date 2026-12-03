@@ -214,7 +214,8 @@ test('staff console forms use the authenticated Admin Agent channel', async ({ p
         expect((await agent.poll()).map(request => request.operation)).toEqual([]);
         const admitted = await navigation(page, () => submit(page, selector), 'POST');
         expect(admitted.status()).toBe(303);
-        const request = await received(agent, operation, target === worldId ? { world_id: worldId } : node);
+        const scope = area === 'worlds' ? { world_id: worldId } : area === 'database' ? {} : node;
+        const request = await received(agent, operation, scope);
         await expect(page).toHaveURL(url(route, { lang, agent: agentId, target, request: request.request_id }));
         await expect(form.locator('..').locator('.op-badge')).toHaveText(`R0 · ${copy.pending}`);
         await agent.answer(request, 'success');

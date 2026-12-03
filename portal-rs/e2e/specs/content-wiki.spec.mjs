@@ -102,10 +102,16 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
   const article = `${home}/articles/${slug}`;
   await waitForWikiBudget(home, 5);
   if (catalogEnabled) {
-   // The prepared external catalogue deliberately has no accepted Game data.
-   await unavailable(home, locale);
-   await unavailable(`${home}/search?q=${slug}`, locale);
-   await visit(anonymous.page, article);
+   // Entity-only requests stay closed without accepted Game data. The same
+   // mixed index still serves the independently published editorial guide.
+   await unavailable(`${home}?kind=items`, locale);
+   await unavailable(`${home}/search?kind=items&q=${slug}`, locale);
+   await visit(anonymous.page, home);
+   await title(anonymous.page, t(locale, 'Wiki świata', 'World wiki'), locale);
+   await expect(anonymous.page.locator('main')).toContainText(t(locale,
+    'Dane świata są obecnie niedostępne.', 'World data is currently unavailable.'));
+   await visit(anonymous.page, `${home}/search?q=${slug}`);
+   await link(anonymous.page, article, values[`${locale}_title`]);
   } else {
    await visit(anonymous.page, home);
    const search = formFor(anonymous.page, '/wiki/search');
@@ -120,13 +126,16 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
   await anonymous.page.locator(`a[hreflang="${locale}"][href="${home}"]`).click();
   await expect(anonymous.page).toHaveURL(new RegExp(`${escapeRegex(home)}$`));
   await title(anonymous.page, catalogEnabled
-   ? t(locale, 'Dane świata są obecnie niedostępne.', 'World data is currently unavailable.')
+   ? t(locale, 'Wiki świata', 'World wiki')
    : 'Wiki', locale);
  }
  await waitForWikiBudget('/wiki', 4);
  if (catalogEnabled) {
-  await unavailable('/wiki', lang);
-  await unavailable(`/wiki/search?q=${slug}`, lang);
+  await unavailable('/wiki?kind=items', lang);
+  await unavailable(`/wiki/search?kind=items&q=${slug}`, lang);
+  await visit(anonymous.page, '/wiki');
+  await visit(anonymous.page, `/wiki/search?q=${slug}`);
+  await link(anonymous.page, `/${lang}/wiki/articles/${slug}`, values[`${lang}_title`]);
  } else {
   await visit(anonymous.page, '/wiki');
   await visit(anonymous.page, `/wiki/search?q=${slug}`);

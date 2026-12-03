@@ -243,7 +243,8 @@ test('staff confirmation and role creation keep their own credentials boundary',
 
     const ordinary = staff.page.locator('form:has(button[value=create])');
     const privileged = staff.page.locator('form:has(button[value=create-grant-role])');
-    await expect(ordinary.locator('[name=reason]')).toHaveCount(0);
+    await expect(ordinary.getByLabel(labels[lang].reason)).toBeVisible();
+    await expect(ordinary.locator('[name=reason] option[value=role_assignment]')).toHaveCount(1);
     await expect(privileged.getByLabel(labels[lang].reason)).toBeVisible();
     const key = unique();
     const token = await privileged.locator('[name=_csrf]').inputValue();
@@ -252,6 +253,8 @@ test('staff confirmation and role creation keep their own credentials boundary',
     const post = (form) => staff.page.request.post('/admin/roles', {
       form: {...form, _csrf: token}, headers: {origin}, maxRedirects: 0,
     });
+    expect((await post({ action: 'create', key, permissions: 'admin.access' })).status()).toBe(422);
+    expect(await query('SELECT id FROM roles WHERE key=$1', [key])).toEqual([]);
     expect((await post(fields)).status()).toBe(422);
     expect(await query('SELECT id FROM roles WHERE key=$1', [key])).toEqual([]);
     expect((await post({...fields, reason: 'role_assignment'})).status()).toBe(303);

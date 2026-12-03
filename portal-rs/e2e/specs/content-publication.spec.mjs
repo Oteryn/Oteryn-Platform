@@ -32,8 +32,8 @@ test('announcements draft, severity, expired window, approval and public action'
  await expect(mainForm(page).getByLabel(t(lang, 'Publikacja', 'Publication')).locator('option'))
   .toHaveText([t(lang, 'Szkic', 'Draft'), t(lang, 'Opublikowane', 'Published')]);
  await expect(mainForm(page).getByLabel(t(lang, 'Ważność', 'Severity')).locator('option'))
-  .toHaveText([t(lang, 'Informacja', 'Information'), t(lang, 'Przerwa techniczna', 'Maintenance'), t(lang, 'Ostrzeżenie', 'Warning')]);
- await expect(mainForm(page).getByRole('button')).toHaveText(t(lang, 'Zapisz', 'Save'));
+  .toHaveText([t(lang, 'Informacja', 'Information'), t(lang, 'Prace techniczne', 'Maintenance'), t(lang, 'Ostrzeżenie', 'Warning')]);
+ await expect(mainForm(page).getByRole('button')).toHaveText(t(lang, 'Zapisz ogłoszenie', 'Save announcement'));
  await labels(mainForm(page), lang, [
   ['starts_at', 'Początek (UTC)', 'Starts at (UTC)'],
   ['ends_at', 'Koniec (UTC, opcjonalny)', 'Ends at (UTC, optional)'],

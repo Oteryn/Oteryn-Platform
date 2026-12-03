@@ -114,7 +114,7 @@ test('Game-backed recruitment permits owner, reporter and staff actions under se
     };
     await refresh();
     const board = `/${lang}/party`;
-    const create = `main form[action="${board}"]`;
+    const create = `main form[method=post][action="${board}"]`;
     expect((await page.goto(board)).status()).toBe(200);
     const memo = `Local recruitment mutation evidence ${randomUUID()}`;
     const durable = () => query(

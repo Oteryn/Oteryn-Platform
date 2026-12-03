@@ -244,6 +244,7 @@ async fn reconcile(
 #[template(path = "coin/checkout.html")]
 struct CheckoutPage {
     locale: Locale,
+    explicit_language: bool,
     browser: bool,
     review: bool,
     csrf: String,
@@ -283,8 +284,12 @@ struct CheckoutQuery {
     stripe_return: Option<String>,
 }
 impl CheckoutQuery {
-    fn locale(&self) -> Result<Locale, StatusCode> {
-        Locale::parse(self.lang.as_deref().unwrap_or("en"))
+    fn locale(&self, headers: &HeaderMap) -> Result<Locale, StatusCode> {
+        Locale::parse(
+            self.lang
+                .as_deref()
+                .unwrap_or_else(|| oteryn_ui::preferred_language(headers)),
+        )
     }
     fn target(&self, order: Uuid, locale: Locale) -> String {
         let path = checkout_path(order);
@@ -301,8 +306,9 @@ async fn page(
     Extension(session): Extension<BrowserSession>,
     Path(order): Path<String>,
     Query(query): Query<CheckoutQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    let Ok(locale) = query.locale() else {
+    let Ok(locale) = query.locale(&headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(order) = canonical_id(&order) else {
@@ -315,8 +321,7 @@ async fn page(
         if session.set(RETURN_KEY, &target).await.is_err() {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
-            .into_response();
+        return Redirect::to(&format!("/{}/login", locale.0)).into_response();
     };
     let CheckoutStatus {
         order,
@@ -334,6 +339,7 @@ async fn page(
     let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
     CheckoutPage {
         locale,
+        explicit_language: query.lang.is_some(),
         browser: sandbox && order.character_id.is_none(),
         review: order.review_required,
         csrf,
@@ -389,12 +395,11 @@ async fn act(
     headers: HeaderMap,
     Form(decision): Form<Decision>,
 ) -> Response {
-    let Ok(locale) = query.locale() else {
+    let Ok(locale) = query.locale(&headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(account) = session.account_id().await else {
-        return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
-            .into_response();
+        return Redirect::to(&format!("/{}/login", locale.0)).into_response();
     };
     let Some(order) = canonical_id(&order) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -503,6 +508,7 @@ mod tests {
     fn checkout_form_keeps_the_origin_for_csrf_verification() {
         let response = CheckoutPage {
             locale: Locale("en"),
+            explicit_language: false,
             browser: true,
             review: false,
             sandbox: true,

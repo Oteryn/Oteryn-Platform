@@ -2376,7 +2376,7 @@
       ]
     },
     {
-      "source": "templates/minigames/league.html:37",
+      "source": "templates/minigames/league.html:38",
       "ordinal": 1,
       "action": "/{{ lang }}/league/prediction",
       "actionVariants": [],
@@ -4183,8 +4183,11 @@
     {
       "source": "crates/payments/templates/coin/checkout.html:23",
       "ordinal": 1,
-      "action": "/native-account/coin-checkout/{{ order_id }}",
-      "actionVariants": [],
+      "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
+      "actionVariants": [
+        "/native-account/coin-checkout/{{ order_id }}?lang={{ locale.0 }}",
+        "/native-account/coin-checkout/{{ order_id }}"
+      ],
       "fields": [
         "_csrf",
         "action"
@@ -4200,8 +4203,11 @@
     {
       "source": "crates/payments/templates/coin/checkout.html:28",
       "ordinal": 1,
-      "action": "/native-account/coin-checkout/{{ order_id }}",
-      "actionVariants": [],
+      "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
+      "actionVariants": [
+        "/native-account/coin-checkout/{{ order_id }}?lang={{ locale.0 }}",
+        "/native-account/coin-checkout/{{ order_id }}"
+      ],
       "fields": [
         "_csrf",
         "action"
@@ -4217,8 +4223,11 @@
     {
       "source": "crates/payments/templates/coin/checkout.html:36",
       "ordinal": 1,
-      "action": "/native-account/coin-checkout/{{ order_id }}",
-      "actionVariants": [],
+      "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
+      "actionVariants": [
+        "/native-account/coin-checkout/{{ order_id }}?lang={{ locale.0 }}",
+        "/native-account/coin-checkout/{{ order_id }}"
+      ],
       "fields": [
         "_csrf",
         "action"
@@ -4234,8 +4243,11 @@
     {
       "source": "crates/payments/templates/coin/checkout.html:43",
       "ordinal": 1,
-      "action": "/native-account/coin-checkout/{{ order_id }}",
-      "actionVariants": [],
+      "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
+      "actionVariants": [
+        "/native-account/coin-checkout/{{ order_id }}?lang={{ locale.0 }}",
+        "/native-account/coin-checkout/{{ order_id }}"
+      ],
       "fields": [
         "_csrf",
         "action",
@@ -6701,7 +6713,7 @@
       "route": "/{lang}/league/prediction",
       "sources": [
         {
-          "source": "crates/minigames/src/league/web.rs:267",
+          "source": "crates/minigames/src/league/web.rs:283",
           "handler": "submit::"
         }
       ]

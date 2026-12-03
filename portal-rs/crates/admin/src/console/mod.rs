@@ -735,27 +735,17 @@ async fn render<P: Permissions, C: Channel>(
             sections.push(character_creation::section(&s.pool, language).await);
         }
     }
-    let mut nav = Vec::new();
-    for op in [
-        Operation::Overview,
-        Operation::Worlds,
-        Operation::Nodes,
-        Operation::Database,
-    ] {
-        if s.permissions.check(context, op).await.is_ok() {
-            nav.push((
-                format!("/console/{}?lang={language}", op.page()),
-                text(language, op.title()),
-            ));
-            if matches!(op, Operation::Worlds) {
-                nav.push((
-                    format!("/admin/{language}/world-directories"),
-                    text(language, "world-directories"),
-                ));
-            }
-        }
+    let mut nav = navigation(&s.permissions, context, language).await;
+    if s.permissions
+        .check(context, Operation::Worlds)
+        .await
+        .is_ok()
+    {
+        nav.push(panels::Link {
+            url: format!("/admin/{language}/world-directories"),
+            label: text(language, "world-directories"),
+        });
     }
-    let nav = navigation(&s.permissions, context, language).await;
     let op = operations[0];
     let path = format!("/console/{}", op.page());
     let poll = format!(
