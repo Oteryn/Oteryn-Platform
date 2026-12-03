@@ -78,7 +78,10 @@ impl Cleanup for EnforcementOverdue {
                     return Ok(());
                 }
                 for operation_ref in operations {
-                    tracing::warn!(name: ENFORCEMENT_OVERDUE_ALARM, %operation_ref, operation_id = %operation_ref, "{ENFORCEMENT_OVERDUE_ALARM}");
+                    tracing::warn!(
+                        name: ENFORCEMENT_OVERDUE_ALARM, %operation_ref,
+                        operation_id = %operation_ref, "{ENFORCEMENT_OVERDUE_ALARM}"
+                    );
                 }
             }
         })
@@ -512,10 +515,7 @@ fn register_playerdata_jobs(
     pool: &PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     register_journal_cleanup(registry, pool)?;
-    let flags = reports::Flags {
-        enabled: std::env::var("OTERYN_JOURNAL_REPORTS_ENABLED").as_deref() == Ok("true"),
-        weekly_email: std::env::var(weekly::DELIVERY_MODE_ENV).as_deref() == Ok("smtp"),
-    };
+    let flags = reports::Flags::from_lookup(|key| std::env::var(key).ok());
     if !flags.enabled || !flags.weekly_email {
         registry
             .disabled
@@ -545,7 +545,7 @@ impl Handler for weekly::WeeklyEmail {
 
     fn deliver<'a>(&'a self, job: &'a Job) -> DeliveryFuture<'a> {
         Box::pin(async move {
-            match weekly::WeeklyEmail::deliver(self, job).await {
+            match weekly::WeeklyEmail::deliver_queued(self, job).await {
                 Ok(weekly::Delivery::Complete) => Ok(DeliveryOutcome::Complete),
                 Ok(weekly::Delivery::SourceUnavailable) => Ok(DeliveryOutcome::Deferred),
                 Err(error) => Err(error.to_string()),
@@ -1025,6 +1025,89 @@ mod tests {
                 assert_eq!(actual, state, "{phase}");
                 assert_eq!(attempts, i32::from(phase == "resume"), "{phase}");
                 assert_eq!(*slot.get_or_insert(id), id);
+            }
+            db.close().await
+        })
+    }
+
+    #[test]
+    fn postgres_legacy_invitation_mail_survives_panel_disable() -> TestResult {
+        const CHILD: &str = "PORTAL_TEST_LEGACY_INVITATION_PHASE";
+        const TEST: &str = "worker::tests::postgres_legacy_invitation_mail_survives_panel_disable";
+        const JOB: &str = oteryn_admin::rbac::staff::MAIL_JOB;
+        if let Ok(phase) = std::env::var(CHILD) {
+            return tokio::runtime::Runtime::new()?.block_on(async {
+                let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+                let schema = std::env::var("PORTAL_TEST_LEGACY_INVITATION_SCHEMA")?;
+                let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+                let pool = outbox::PgPoolOptions::new()
+                    .connect_with(options.options([("search_path", schema)]))
+                    .await?;
+                let registry = configured(pool.clone()).await?;
+                assert!(registry.handlers.contains_key("email.verify"));
+                let enabled = phase == "resume";
+                assert_eq!(registry.handlers.contains_key(JOB), enabled);
+                assert_eq!(registry.batch(&pool).await?, usize::from(enabled));
+                Ok(())
+            });
+        }
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let _guard = oteryn_db::test_support::global_lock_guard().await?;
+            let db = Database::new().await?.ok_or("PostgreSQL required")?;
+            let mut tx = db.pool.begin().await?;
+            let inviter: Uuid = query_scalar(
+                "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                 VALUES('inviter@example.invalid','fixture','active','en',now()) RETURNING id",
+            )
+            .fetch_one(&mut *tx).await?;
+            let invitation: Uuid = query_scalar(
+                "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,expires_at)
+                 SELECT $1,'invited@example.invalid',id,'en',sha256('fixture'::bytea),now()+interval '1 day'
+                 FROM roles WHERE key='support' RETURNING id",
+            )
+            .bind(inviter).fetch_one(&mut *tx).await?;
+            let job = outbox::enqueue(
+                &mut tx,
+                JOB,
+                &serde_json::json!({"invitation": invitation}).to_string(),
+                &invitation.to_string(),
+                OffsetDateTime::now_utc(),
+                5,
+            )
+            .await?;
+            tx.commit().await?;
+            for (phase, flag, state, attempts) in [
+                ("off", "false", "pending", 0),
+                ("resume", "true", "done", 1),
+            ] {
+                if phase == "resume" {
+                    // A pending delivery can become stale while the panel is paused.
+                    query("UPDATE staff_invitations SET revoked_at=now() WHERE id=$1")
+                        .bind(invitation).execute(&db.pool).await?;
+                }
+                let output = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(CHILD, phase)
+                    .env("PORTAL_TEST_LEGACY_INVITATION_SCHEMA", &db.schema)
+                    .env("OTERYN_ENV", "testing")
+                    .env("OTERYN_ADMIN_PANEL", flag)
+                    .env("OTERYN_ADMIN_HOST", "staff.example.test")
+                    .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+                    .env("OTERYN_MFA_KEY", "07".repeat(32))
+                    .env("OTERYN_SMTP_HOST", "localhost")
+                    .env("OTERYN_SMTP_TLS_MODE", "starttls")
+                    .env("OTERYN_SMTP_PORT", "587")
+                    .env("OTERYN_SMTP_USERNAME", "fixture")
+                    .env("OTERYN_SMTP_PASSWORD", "fixture")
+                    .env("OTERYN_SMTP_FROM", "portal@example.test")
+                    .env("OTERYN_MAIL_FROM", "portal@example.test")
+                    .output()?;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(output.status.success() && stdout.contains("1 passed"),
+                    "{phase}: {stdout}{}", String::from_utf8_lossy(&output.stderr));
+                let actual: (String, i32) = outbox::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+                    .bind(job).fetch_one(&db.pool).await?;
+                assert_eq!(actual, (state.to_owned(), attempts));
             }
             db.close().await
         })

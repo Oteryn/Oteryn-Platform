@@ -142,6 +142,14 @@ impl EntityState {
             return None;
         }
         let link = oteryn_atlas::delivery::wiki_map_link(lang, kind, &entity.key).ok()?;
+        if !self
+            .world
+            .public_snapshot_contains(&entity.kind, &entity.key)
+            .await
+            .ok()?
+        {
+            return None;
+        }
         // Delivery reads the legacy world publication and its own visibility cut.
         let target = self
             .world
@@ -152,6 +160,40 @@ impl EntityState {
             .then(|| format!("{link}&version={}", target.version_id))
     }
 }
+impl oteryn_atlas::web::WikiLinks for EntityState {
+    fn visible_keys<'a>(
+        &'a self,
+        kind: &'a str,
+        keys: &'a [&'a str],
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::collections::HashSet<String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if !self.enabled || !KINDS.contains(&kind) {
+                return Default::default();
+            }
+            let keys: Vec<_> = keys
+                .iter()
+                .copied()
+                .filter(|key| domain::world_key(key) && !matches!(*key, "." | ".."))
+                .collect();
+            if keys.is_empty() {
+                return Default::default();
+            }
+            let kind = world_kind(kind);
+            let entities = match &self.catalog {
+                Some(c) => c.get_entities(kind, &keys).await.unwrap_or_default(),
+                None => self
+                    .world
+                    .get_entities(kind, &keys)
+                    .await
+                    .unwrap_or_default(),
+            };
+            entities.into_iter().map(|entity| entity.key).collect()
+        })
+    }
+}
+
 /// Mounts entity routes and extends the existing home/search without replacing T13 routes.
 pub fn mount(app: Router, state: EntityState) -> Router {
     let mut entities = Router::new()
@@ -741,7 +783,7 @@ async fn detail(
     }
     let kind = params.get("kind").map(String::as_str).unwrap_or_default();
     let key = params.get("key").map(String::as_str).unwrap_or_default();
-    if !KINDS.contains(&kind) || !domain::world_key(key) {
+    if !KINDS.contains(&kind) || !domain::world_key(key) || matches!(key, "." | "..") {
         return error(StatusCode::NOT_FOUND, lang);
     }
     let entity = match state.get_entity(world_kind(kind), key).await {
@@ -785,7 +827,8 @@ async fn detail(
             facts.push((t(lang, field), value.to_string()));
         }
     }
-    // Resolve only the current published revision; multiple bindings are ambiguous.
+    // Resolve only the current published revision. Older publications may
+    // contain ambiguous bindings, so reject them without editorial prose.
     let markdown: Result<Vec<String>, _> = sqlx::query_scalar(
         "SELECT r.markdown FROM wiki_guides g
          JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
@@ -797,9 +840,9 @@ async fn detail(
     .fetch_all(&state.pool)
     .await;
     let editorial = match markdown.as_deref() {
-        Ok([]) => String::new(),
         Ok([source]) => domain::render(source),
-        _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
+        Ok([]) => String::new(),
+        Ok(_) | Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
     let delivery_link = state.delivery_link(lang, kind, &entity).await;
     // Recheck after editorial and delivery I/O so a world switch or visibility denial cannot mix versions.

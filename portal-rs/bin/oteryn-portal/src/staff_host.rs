@@ -24,18 +24,24 @@ struct LoginQuery {
 pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Error>> {
     let config = PanelConfig::configured()?;
     let public = std::env::var("OTERYN_PUBLIC_ORIGIN").ok();
-    if shares_public_host(&config.host, public.as_deref()) {
+    if shares_public_host(&config, public.as_deref()) {
         // The panel on the public host is not a dedicated staff host.
         return Ok(app);
     }
     Ok(layer(app, config))
 }
 
-fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
+fn shares_public_host(config: &PanelConfig, public_origin: Option<&str>) -> bool {
     public_origin
         .and_then(|origin| origin.split_once("://"))
-        .map(|(_, authority)| authority.trim_end_matches('/'))
-        .is_some_and(|authority| !host.is_empty() && authority.eq_ignore_ascii_case(host))
+        .is_some_and(|(scheme, authority)| {
+            let authority = authority.trim_end_matches('/');
+            if scheme.eq_ignore_ascii_case("https") {
+                config.matches_authority(authority)
+            } else {
+                !config.host.is_empty() && authority.eq_ignore_ascii_case(&config.host)
+            }
+        })
 }
 
 fn layer(app: Router, config: PanelConfig) -> Router {
@@ -55,7 +61,10 @@ async fn boundary(State(config): State<PanelConfig>, mut request: Request, next:
     {
         return Redirect::to("/admin").into_response();
     }
-    if auth_path(path) {
+    if auth_path(path)
+        || (unlocalized(path) == "/account/sudo"
+            && crate::credentials_http::is_sanction_confirmation(request.uri()))
+    {
         let destination = if login_path(path) {
             request.uri().query().map(|query| {
                 serde_urlencoded::from_str::<LoginQuery>(query)
@@ -137,14 +146,14 @@ pub(crate) async fn shell(
 }
 
 impl StaffHost {
-    pub(crate) fn destination(&self) -> Option<&str> {
-        self.destination.as_deref()
-    }
-
     pub(crate) fn login_query(&self) -> String {
         self.destination()
             .and_then(|target| serde_urlencoded::to_string([("next", target)]).ok())
             .map_or_else(String::new, |query| format!("?{query}"))
+    }
+
+    pub(crate) fn destination(&self) -> Option<&str> {
+        self.destination.as_deref()
     }
 }
 

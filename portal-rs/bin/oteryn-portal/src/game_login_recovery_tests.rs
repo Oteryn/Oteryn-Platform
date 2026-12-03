@@ -1176,3 +1176,89 @@ async fn pg_recovery_binding_without_devices_keeps_logins_and_refuses_recovery()
     assert_eq!(handles_of().await?, before);
     r.close().await
 }
+
+#[tokio::test]
+async fn pg_bad_recovery_wrapping_key_keeps_fresh_login_available() -> TestResult {
+    let fixture = Recovery::open().await?.ok_or("PostgreSQL required")?;
+    let missing = fixture._dir.path().join("missing-wrapping");
+    let custody = fixture._dir.path().join("custody");
+    let issuer = recovery_issuer(
+        fixture.db.pool.clone(),
+        &fixture.grants.issuance,
+        Some(&fixture.protocol3),
+        &Database::projection_settings(),
+        fixture.grants.lookup(&[
+            (
+                admission::RECOVERY_KEY_CUSTODY_FILE,
+                custody.to_str().ok_or("custody path")?,
+            ),
+            (
+                admission::RECOVERY_KEY_WRAPPING_FILE,
+                missing.to_str().ok_or("wrapping path")?,
+            ),
+        ]),
+    )?
+    .ok_or("configured recovery issuer")?;
+    let app = fixture.app_with(Some(fixture.protocol3.clone()), Some(issuer))?;
+    let attempt = Uuid::now_v7();
+    assert_refused(
+        &fixture.recover(app.clone(), attempt).await?,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "NATIVE_LOGIN_UNAVAILABLE",
+        "TEMPORARILY_UNAVAILABLE",
+        attempt,
+    );
+    let (status, body) = admit(
+        app,
+        SERVICE,
+        login3(
+            &fixture.db.native_ticket(fixture.account).await?,
+            Uuid::now_v7(),
+            None,
+        ),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    fixture.db.close().await
+}
+
+#[tokio::test]
+async fn pg_protocol3_release_readiness_requires_an_active_recovery_key() -> TestResult {
+    let fixture = Recovery::open().await?.ok_or("PostgreSQL required")?;
+    let config = admission::AdmissionConfig {
+        protocol3: Some(fixture.protocol3.clone()),
+        recovery: Some(fixture.issuer.clone()),
+        ..release_config(&fixture.grants)?
+    };
+    let app = |config: &admission::AdmissionConfig| {
+        crate::readiness::issuer_routes(
+            fixture.db.pool.clone(),
+            &fixture.grants.issuance,
+            &Database::projection_settings(),
+            config,
+        )
+    };
+    let response =
+        |app: Router, path| async move { send(app, bearer("GET", path, SERVICE, "")).await };
+    assert_eq!(
+        response(app(&config), "/release-protocol3/health").await?.0,
+        StatusCode::OK
+    );
+    let mut inactive = config;
+    inactive.recovery.as_mut().ok_or("recovery issuer")?.signer = Some(inactive_custody(
+        &fixture.db,
+        &fixture.grants,
+        keys::Scope::Recovery,
+    )?);
+    assert_eq!(
+        response(app(&inactive), "/release/health").await?.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        response(app(&inactive), "/release-protocol3/health")
+            .await?
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fixture.db.close().await
+}

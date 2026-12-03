@@ -19,7 +19,6 @@ use oteryn_identity::{
     password, reset, verify,
 };
 use serde::Deserialize;
-const FLASH: SessionKey<String> = SessionKey::new("identity.verification_flash");
 /// Pending referral code set by the community referral link (anonymous browsers).
 const REFERRAL: SessionKey<serde_json::Value> = SessionKey::new("referral.code");
 const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
@@ -215,7 +214,7 @@ async fn verification(
         .await);
     };
     // Activation has committed. Browser session storage cannot change the result.
-    let native_query = match refresh_verified_session(&session, id, language).await {
+    let native_query = match refresh_verified_session(&session, id).await {
         Ok(query) => query,
         Err(_) => {
             tracing::warn!("verification browser session cleanup or continuation failed");
@@ -234,7 +233,6 @@ async fn verification(
 async fn refresh_verified_session(
     session: &BrowserSession,
     id: AccountId,
-    language: Language,
 ) -> Result<String, sqlx::Error> {
     let Some(mut data) = crate::session::logout_for_verification(session, id).await? else {
         return Ok(String::new());
@@ -296,13 +294,6 @@ async fn refresh_verified_session(
     } else {
         String::new()
     };
-    if session
-        .set(FLASH, &language.text("verify-success"))
-        .await
-        .is_err()
-    {
-        tracing::warn!("verification success flash write failed");
-    }
     Ok(native_query)
 }
 

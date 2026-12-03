@@ -4,6 +4,7 @@
 #[path = "../../../test-support/rate_clock.rs"]
 mod rate_clock;
 
+mod account_sweep;
 pub mod accounts;
 pub mod consents;
 pub mod password;

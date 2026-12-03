@@ -82,8 +82,10 @@ impl Database {
         sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,'test-hash','active','en',now()) RETURNING id")
             .bind(format!("{}@example.test", Uuid::now_v7())).fetch_one(&self.pool).await
     }
-    /// Authorization code + PKCE exchange, as the native client performs it.
-    async fn access_token(&self, account: Uuid) -> Result<String, Box<dyn std::error::Error>> {
+    async fn approve_code(
+        &self,
+        account: Uuid,
+    ) -> Result<oauth::TokenRequest, Box<dyn std::error::Error>> {
         let verifier = "v".repeat(43);
         let request = oauth::Authorization {
             response_type: "code".into(),
@@ -95,20 +97,21 @@ impl Database {
             code_challenge_method: "S256".into(),
         };
         let code = oauth::authorize(&self.pool, &self.config, account, &request).await?;
-        let tokens = oauth::exchange(
-            &self.pool,
-            &self.config,
-            &oauth::TokenRequest {
-                grant_type: "authorization_code".into(),
-                client_id: self.client.to_string(),
-                redirect_uri: REDIRECT.into(),
-                code,
-                code_verifier: verifier,
-                ..Default::default()
-            },
-        )
-        .await?;
-        Ok(tokens.access_token)
+        Ok(oauth::TokenRequest {
+            grant_type: "authorization_code".into(),
+            client_id: self.client.to_string(),
+            redirect_uri: REDIRECT.into(),
+            code,
+            code_verifier: verifier,
+            ..Default::default()
+        })
+    }
+    /// Authorization code + PKCE exchange, as the native client performs it.
+    async fn access_token(&self, account: Uuid) -> Result<String, Box<dyn std::error::Error>> {
+        let input = self.approve_code(account).await?;
+        Ok(oauth::exchange(&self.pool, &self.config, &input)
+            .await?
+            .access_token)
     }
     fn projection_settings() -> lcfa::Settings {
         lcfa::Settings {
@@ -1505,45 +1508,70 @@ async fn check_release_issuer(db: &Database) -> TestResult {
     let grants = db.grants().await?;
     let projection = Database::projection_settings();
     let pool = db.pool.clone();
-    let route = |pool, flags: fn(&str) -> Option<String>| {
-        crate::readiness::issuer_routes(pool, &grants.issuance, &projection, None, None, flags)
-    };
-    fn good_flags(key: &str) -> Option<String> {
-        match key {
-            "PORTAL_NATIVE_ADMISSIONS_ENABLED" => Some("true".into()),
-            "PORTAL_GATEWAY_TOKEN_SHA256_FILE" => Some("already-validated-by-issuer".into()),
-            _ => None,
-        }
-    }
+    let config = release_config(&grants)?;
+    let route =
+        |pool| crate::readiness::issuer_routes(pool, &grants.issuance, &projection, &config);
     let status = |app: Router| async move {
         let response = app
-            .oneshot(Request::get("/release/health").body(Body::empty())?)
+            .oneshot(bearer("GET", "/release/health", SERVICE, ""))
             .await?;
         Ok::<_, Box<dyn std::error::Error>>(response.status())
     };
+    assert_eq!(status(route(pool.clone())).await?, StatusCode::OK);
+    let disabled = admission::AdmissionConfig {
+        enabled: false,
+        ..config.clone()
+    };
     assert_eq!(
-        status(route(pool.clone(), good_flags)).await?,
-        StatusCode::OK
-    );
-    assert_eq!(
-        status(route(pool.clone(), |_| None)).await?,
+        status(crate::readiness::issuer_routes(
+            pool.clone(),
+            &grants.issuance,
+            &projection,
+            &disabled
+        ))
+        .await?,
         StatusCode::NOT_FOUND
     );
-    let invalid_budget = crate::readiness::issuer_routes(
-        pool.clone(),
-        &grants.issuance,
-        &projection,
-        None,
-        None,
-        |key| match key {
-            "PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE" => Some("0".into()),
-            _ => good_flags(key),
-        },
-    );
+    let invalid_budget = admission::AdmissionConfig {
+        requests_per_minute: 0,
+        ..config.clone()
+    };
     assert_eq!(
-        status(invalid_budget).await?,
+        status(crate::readiness::issuer_routes(
+            pool.clone(),
+            &grants.issuance,
+            &projection,
+            &invalid_budget
+        ))
+        .await?,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let mut inactive = grants.issuance.clone();
+    inactive.signer = Some(inactive_custody(
+        db,
+        &grants,
+        oteryn_gameauth::keys::Scope::Fresh,
+    )?);
+    assert_eq!(
+        status(crate::readiness::issuer_routes(
+            pool.clone(),
+            &inactive,
+            &projection,
+            &config
+        ))
+        .await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    db.execute("UPDATE native_game_signing_trust_key_versions SET trusted_at=clock_timestamp()+interval '1 minute'")
+        .await?;
+    assert_eq!(
+        status(route(pool.clone())).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    db.execute("UPDATE native_game_signing_trust_key_versions SET trusted_at=clock_timestamp()-interval '10 seconds'")
+        .await?;
+    assert_eq!(status(route(pool.clone())).await?, StatusCode::OK);
 
     let mut lock = pool.begin().await?;
     sqlx::query("LOCK TABLE native_admissions IN ACCESS EXCLUSIVE MODE")
@@ -1551,29 +1579,23 @@ async fn check_release_issuer(db: &Database) -> TestResult {
         .await?;
     let before = std::time::Instant::now();
     assert_eq!(
-        status(route(pool.clone(), good_flags)).await?,
+        status(route(pool.clone())).await?,
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert!(before.elapsed() < std::time::Duration::from_secs(4));
     lock.rollback().await?;
 
-    // The running signer caches its last successful self-check briefly.
     db.execute("UPDATE native_game_signing_trust_profiles SET issuer_revision=issuer_revision+1")
         .await?;
-    let start = std::time::Instant::now();
-    loop {
-        let observed = status(route(pool.clone(), good_flags)).await?;
-        if observed == StatusCode::SERVICE_UNAVAILABLE {
-            break;
-        }
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    assert_eq!(
+        status(route(pool.clone())).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     db.execute("UPDATE native_game_signing_trust_profiles SET issuer_revision=issuer_revision-1")
         .await?;
-    let app = route(pool.clone(), good_flags);
+    let app = route(pool.clone());
     assert_eq!(status(app.clone()).await?, StatusCode::OK);
-    check_release_recovery(db, &grants, &projection, good_flags).await?;
+    check_release_recovery(db, &grants, &projection, &config).await?;
 
     let witness = grants.lookup(&[])(admission::WITNESS_DIRECTORY).ok_or("missing witness")?;
     let registry = oteryn_gameauth::keys::PublicTrustRegistry::new(
@@ -1596,7 +1618,7 @@ async fn check_release_recovery(
     db: &Database,
     grants: &Grants,
     projection: &lcfa::Settings,
-    flags: fn(&str) -> Option<String>,
+    config: &admission::AdmissionConfig,
 ) -> TestResult {
     use oteryn_gameauth::keys::{self, Scope};
     use std::os::unix::fs::PermissionsExt;
@@ -1649,13 +1671,15 @@ async fn check_release_recovery(
             db.pool.clone(),
             &grants.issuance,
             projection,
-            Some(&protocol3),
-            Some(&recovery),
-            flags,
+            &admission::AdmissionConfig {
+                protocol3: Some(protocol3.clone()),
+                recovery: Some(recovery),
+                ..config.clone()
+            },
         )
     };
     let status = |app: Router, path: &'static str| async move {
-        let response = app.oneshot(Request::get(path).body(Body::empty())?).await?;
+        let response = app.oneshot(bearer("GET", path, SERVICE, "")).await?;
         Ok::<_, Box<dyn std::error::Error>>(response.status())
     };
     let staged = routes(ring);
@@ -1674,4 +1698,217 @@ async fn check_release_recovery(
     registry.revoke(kid).await?;
     assert_eq!(status(active, path).await?, StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
+}
+
+fn secret_fixture(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, bytes)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+fn release_config(grants: &Grants) -> Result<admission::AdmissionConfig, std::io::Error> {
+    let current = grants._dir.path().join("release-current");
+    let previous = grants._dir.path().join("release-previous");
+    secret_fixture(
+        &current,
+        format!("{:x}", Sha256::digest(SERVICE.as_bytes())),
+    )?;
+    secret_fixture(
+        &previous,
+        format!("{:x}", Sha256::digest(b"previous-test-credential")),
+    )?;
+    Ok(admission::AdmissionConfig {
+        enabled: true,
+        tokens: Some(admission::ServiceTokens::from_files(
+            &current,
+            Some(&previous),
+        )?),
+        ..Default::default()
+    })
+}
+
+fn inactive_custody(
+    db: &Database,
+    grants: &Grants,
+    scope: oteryn_gameauth::keys::Scope,
+) -> Result<Arc<dyn admission::GrantSigner>, Box<dyn std::error::Error>> {
+    use oteryn_gameauth::keys;
+    let lookup = grants.lookup(&[]);
+    let custody = grants._dir.path().join("inactive-custody");
+    let wrapping = lookup(admission::KEY_WRAPPING_FILE).ok_or("wrapping")?;
+    let witness = lookup(admission::WITNESS_DIRECTORY).ok_or("witness")?;
+    let settings = keys::Settings {
+        enabled: true,
+        key_purpose: match scope {
+            keys::Scope::Fresh => PURPOSE.into(),
+            keys::Scope::Recovery => keys::RECOVERY_KEY_PURPOSE.into(),
+        },
+        clock_uncertainty_seconds: 1,
+    };
+    let registry = keys::PublicTrustRegistry::new_scoped(
+        db.pool.clone(),
+        settings.clone(),
+        scope,
+        witness.into(),
+    )?;
+    let ring = keys::Keyring::create_scoped(
+        settings,
+        scope,
+        keys::EncryptedFileStorage::from_key_file(custody, std::path::Path::new(&wrapping))?,
+    )?;
+    Ok(match scope {
+        keys::Scope::Fresh => Arc::new(admission::KeyringSigner::new(ring, registry)),
+        keys::Scope::Recovery => Arc::new(admission::KeyringSigner::recovery(ring, registry)),
+    })
+}
+
+#[tokio::test]
+async fn pg_gateway_release_readiness_authenticates_both_rotation_slots() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let grants = db.grants().await?;
+    let mut admission = release_config(&grants)?;
+    admission.protocol3 = Some(admission::Protocol3 {
+        runtime: grants.issuance.runtime.clone(),
+        handles: admission::Handles::Off,
+    });
+    let app = crate::readiness::issuer_routes(
+        db.pool.clone(),
+        &grants.issuance,
+        &Database::projection_settings(),
+        &admission,
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let token_file = grants._dir.path().join("gateway-bearer");
+    for (token, expected) in [
+        (SERVICE, true),
+        ("previous-test-credential", true),
+        ("mismatched-test-credential", false),
+    ] {
+        secret_fixture(&token_file, token)?;
+        for protocol3 in [false, true] {
+            let gateway = oteryn_gateway::config::Config::from_lookup(|key| match key {
+                "OTERYN_ENV" => Some("testing".into()),
+                "GATEWAY_NATIVE_LOGIN_ENABLED" => Some("true".into()),
+                "GATEWAY_NATIVE_PROTOCOL3_ENABLED" => Some(protocol3.to_string()),
+                "OTERYN_PLATFORM_BASE_URL" => Some(base_url.clone()),
+                "OTERYN_PLATFORM_SERVICE_TOKEN_FILE" => Some(token_file.display().to_string()),
+                _ => None,
+            })?;
+            let issuer = oteryn_gateway::issuer::IssuerClient::from_config(&gateway)?;
+            assert_eq!(
+                crate::readiness::gateway(&issuer, gateway.enabled, protocol3).await,
+                expected
+            );
+        }
+    }
+    server.abort();
+    db.close().await
+}
+
+#[tokio::test]
+async fn disabled_admission_listener_tolerates_stale_files_and_unavailable_bind() -> TestResult {
+    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+    let blocked = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = blocked.local_addr()?;
+    let missing = tempfile::tempdir()?.path().join("missing");
+    let lookup = |enabled: bool| {
+        let missing = &missing;
+        move |key: &str| match key {
+            "PORTAL_NATIVE_ADMISSIONS_ENABLED" => Some(enabled.to_string().into()),
+            "PORTAL_NATIVE_ADMISSION_BIND" => Some(address.to_string().into()),
+            "PORTAL_GATEWAY_TOKEN_SHA256_FILE"
+            | admission::KEY_CUSTODY_FILE
+            | admission::KEY_WRAPPING_FILE
+            | admission::WITNESS_DIRECTORY => Some(missing.clone().into()),
+            "OTERYN_ENV" => Some("testing".into()),
+            admission::GRANTS_ENABLED => Some("true".into()),
+            _ => None,
+        }
+    };
+    assert!(
+        start_admission_listener_with(pool.clone(), Default::default(), lookup(false))
+            .await?
+            .is_none()
+    );
+    drop(blocked);
+    let listener = start_admission_listener_with(pool.clone(), Default::default(), lookup(false))
+        .await?
+        .ok_or("disabled health listener")?;
+    let client = oteryn_gateway::issuer::IssuerClient::new(
+        &format!("http://{address}"),
+        SERVICE.into(),
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(1),
+    )?;
+    assert!(client.ready().await);
+    assert!(!client.release_ready(false).await);
+    listener.abort();
+    assert!(
+        start_admission_listener_with(pool, Default::default(), lookup(true))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_pending_oauth_codes_end_at_passkey_removal_and_staff_kick() -> TestResult {
+    let db = Database::open().await?.ok_or("PostgreSQL required")?;
+    let account = db.account().await?;
+    let binding = "a".repeat(64);
+    let generation: i64 =
+        sqlx::query_scalar("SELECT native_security_generation FROM accounts WHERE id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) VALUES($1,$2,$3,'passkey test',now()+interval '1 minute',now()+interval '2 minutes',$4)")
+        .bind(vec![0u8;32]).bind(account).bind(&binding).bind(generation).execute(&db.pool).await?;
+    let passkey = sqlx::query_scalar("INSERT INTO account_passkeys(account_id,credential_id,credential) VALUES($1,decode('00','hex'),'{}'::jsonb) RETURNING id")
+        .bind(account).fetch_one(&db.pool).await?;
+    let keys = oteryn_identity::passkeys::Passkeys::new(
+        db.pool.clone(),
+        "example.test",
+        "https://example.test",
+    )
+    .map_err(|error| format!("passkey setup: {error:?}"))?;
+
+    let original = db.approve_code(account).await?;
+    let proof = oteryn_identity::login::Authorization {
+        account,
+        generation,
+    };
+    keys.remove_authorized(&binding, proof, passkey)
+        .await
+        .map_err(|error| format!("passkey removal: {error:?}"))?;
+    assert_eq!(
+        oauth::exchange(&db.pool, &db.config, &original).await.err(),
+        Some(oauth::Error::InvalidGrant)
+    );
+    assert!(db.access_token(account).await.is_ok());
+
+    let original = db.approve_code(account).await?;
+    let mut tx = db.pool.begin().await?;
+    let generation_after_kick =
+        oteryn_identity::security_revocations::staff_kick(&mut tx, account).await?;
+    assert_eq!(generation_after_kick, Some(generation + 2));
+    tx.commit().await?;
+    assert_eq!(
+        oauth::exchange(&db.pool, &db.config, &original).await.err(),
+        Some(oauth::Error::InvalidGrant)
+    );
+
+    let legacy = db.approve_code(account).await?;
+    sqlx::query("UPDATE oauth_authorization_codes SET native_generation=NULL WHERE code_hash=$1")
+        .bind(&Sha256::digest(legacy.code.as_bytes())[..])
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(
+        oauth::exchange(&db.pool, &db.config, &legacy).await.err(),
+        Some(oauth::Error::InvalidGrant)
+    );
+    let fresh = db.native_ticket(account).await?;
+    assert!(!fresh.is_empty());
+    db.close().await
 }

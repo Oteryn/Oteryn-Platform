@@ -499,10 +499,28 @@ async fn db_retained_attempt_denies_stale_generation_and_preserves_conflict() ->
     assert_eq!(admitted.0, StatusCode::OK);
     assert_eq!(retry.0, StatusCode::OK);
     assert!(wire::token(&admitted.1)? == wire::token(&retry.1)?);
-    // Model the Identity writer advancing authorization while retaining the binding.
+    let original_expiry: i64 = sqlx::query_scalar("SELECT expires_at_ms FROM native_admissions")
+        .fetch_one(&db.pool)
+        .await?;
+    // Run the production trigger body against the reduced account fixture.
+    sqlx::raw_sql("ALTER TABLE accounts ADD COLUMN password_hash text, ADD COLUMN status text, ADD COLUMN email text, ADD COLUMN login_mfa_required boolean")
+        .execute(&db.pool).await?;
+    sqlx::raw_sql(include_str!(
+        "../../../../migrations/20261128120500_gap_id_6_retain_admission_attempts.sql"
+    ))
+    .execute(&db.pool)
+    .await?;
+    sqlx::raw_sql("CREATE TRIGGER account_credential_invalidation AFTER UPDATE ON accounts FOR EACH ROW EXECUTE FUNCTION invalidate_mfa_credentials()")
+        .execute(&db.pool).await?;
     sqlx::query("UPDATE accounts SET native_security_generation=native_security_generation+1")
         .execute(&db.pool)
         .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT expires_at_ms FROM native_admissions")
+            .fetch_one(&db.pool)
+            .await?,
+        0
+    );
     let changed = body().replace_bytes(TICKET.as_bytes(), b"another-synthetic-ticket");
     assert_eq!(
         send(app.clone(), CURRENT, changed).await?,
@@ -511,6 +529,19 @@ async fn db_retained_attempt_denies_stale_generation_and_preserves_conflict() ->
             Error::AttemptConflict.body(Some(ATTEMPT))
         )
     );
+    assert_eq!(
+        send(app.clone(), CURRENT, body()).await?,
+        (
+            StatusCode::CONFLICT,
+            Error::GrantExpired.body(Some(ATTEMPT))
+        )
+    );
+    // Even an attempt whose expiry was not cleared must pass the generation
+    // fence before the issuer re-signs its retained grant.
+    sqlx::query("UPDATE native_admissions SET expires_at_ms=$1")
+        .bind(original_expiry)
+        .execute(&db.pool)
+        .await?;
     let stale = send(app, CURRENT, body()).await?;
     assert_eq!(db.count().await?, 1);
     db.close().await?;

@@ -429,6 +429,27 @@ async fn native_signup_verification_resumes_the_registered_attempt()
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     let verified = app.oneshot(verification(&csrf)?).await?;
     assert_eq!(verified.status(), StatusCode::OK);
+    let replacement = verified.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("replacement session cookie")?;
+    assert_ne!(replacement, registered);
+    let (_, old_token) = registered.split_once('=').ok_or("signup session token")?;
+    let (remembered, old_is_live, csrf_rotated): (bool, bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT FROM web_session_cookie_history h
+                       JOIN web_sessions s ON s.session_id=h.successor_id
+                       WHERE h.id_hash=sha256($1::bytea)),
+                EXISTS(SELECT FROM web_sessions WHERE id_hash=sha256($1::bytea)),
+                EXISTS(SELECT FROM web_sessions WHERE csrf_token<>$2)",
+    )
+    .bind(old_token.as_bytes())
+    .bind(&csrf)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(remembered);
+    assert!(!old_is_live);
+    assert!(csrf_rotated);
     let html = String::from_utf8(
         axum::body::to_bytes(verified.into_body(), 65536)
             .await?

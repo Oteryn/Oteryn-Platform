@@ -347,7 +347,15 @@ async fn submit(
         SubmittedAction::Acknowledge => PlayerAction::Acknowledge,
         SubmittedAction::Submit { message } => PlayerAction::Appeal(message),
     };
-    change(&routes, &limiter, source, target, form.version, action).await
+    change(
+        &routes,
+        &limiter,
+        source,
+        target,
+        (form.version, action),
+        &session,
+    )
+    .await
 }
 
 async fn acknowledge(
@@ -365,8 +373,8 @@ async fn acknowledge(
         &limiter,
         source,
         target,
-        form.version,
-        PlayerAction::Acknowledge,
+        (form.version, PlayerAction::Acknowledge),
+        &session,
     )
     .await
 }
@@ -386,8 +394,8 @@ async fn appeal(
         &limiter,
         source,
         target,
-        form.version,
-        PlayerAction::Appeal(&form.message),
+        (form.version, PlayerAction::Appeal(&form.message)),
+        &session,
     )
     .await
 }
@@ -397,8 +405,8 @@ async fn change(
     limiter: &RateLimiter,
     source: ClientSource,
     (locale, owner, id): (Locale, Uuid, Uuid),
-    version: i64,
-    action: PlayerAction<'_>,
+    (version, action): (i64, PlayerAction<'_>),
+    session: &BrowserSession,
 ) -> Result<Redirect, Failure> {
     let policy = match action {
         PlayerAction::Acknowledge => NamedPolicy::SupportEnforcementAcknowledge,
@@ -413,7 +421,7 @@ async fn change(
     if matches!(action, PlayerAction::Appeal(_)) && !routes.appeals_enabled {
         return Err(Failure::Sanction(locale, Error::Disabled));
     }
-    player::change(&routes.pool, owner, id, version, action)
+    player::change(&routes.pool, owner, id, version, action, Some(session))
         .await
         .map_err(|e| match e {
             Error::Conflict => Failure::Stale(locale, id),

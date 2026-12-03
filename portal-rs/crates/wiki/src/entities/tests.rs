@@ -111,11 +111,14 @@ impl Database {
         mount(crate::web::public_router(self.pool.clone()), state)
     }
     async fn get(&self, url: &str, enabled: bool) -> (StatusCode, String) {
+        Self::get_from(&self.app(enabled), url).await
+    }
+    async fn get_from(app: &Router, url: &str) -> (StatusCode, String) {
         let mut request = Request::builder().uri(url).body(Body::empty()).unwrap();
         request.extensions_mut().insert(ConnectInfo(
             "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
         ));
-        let response = self.app(enabled).oneshot(request).await.unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert!(response.headers().contains_key("content-security-policy"));
         let status = response.status();
@@ -743,9 +746,11 @@ async fn postgres_ambiguous_editorial_binding_denies() {
         .execute(&db.pool)
         .await
         .unwrap();
-    let (status, body) = db.get("/en/wiki/items/test", true).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(!body.contains("Uncertain prose"));
+    for lang in ["pl", "en"] {
+        let (status, body) = db.get(&format!("/{lang}/wiki/items/test"), true).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!body.contains("Uncertain prose"));
+    }
     db.close().await;
 }
 
@@ -789,25 +794,28 @@ async fn entity_refusals_are_localized_documents_with_unchanged_status() {
 }
 
 // Synthetic input only; publication below calls the production API unchanged.
+fn fixture_source(fixture: &catalog_fixture::Fixture) -> oteryn_world::catalog::Source {
+    use oteryn_world::catalog::{Fence, Source};
+    Source::local(
+        std::path::PathBuf::from("test-only.json"),
+        Fence {
+            source_revision: fixture.text("source_revision"),
+            authority_epoch: fixture.text("authority_epoch"),
+            ruleset_id: fixture.text("ruleset_id"),
+            content_profile_id: fixture.text("content_profile_id"),
+            snapshot_id: fixture.text("snapshot_id"),
+        },
+        fixture.sha256(),
+    )
+}
+
 #[tokio::test]
 async fn postgres_native_export_cache_refuses_unknown_and_proves_synthetic_200() {
-    use oteryn_world::catalog::{CatalogStore, Fence, Source};
+    use oteryn_world::catalog::CatalogStore;
     let Some(mut db) = Database::open().await else {
         return;
     };
-    let source = |fixture: &catalog_fixture::Fixture| {
-        Source::local(
-            std::path::PathBuf::from("test-only.json"),
-            Fence {
-                source_revision: fixture.text("source_revision"),
-                authority_epoch: fixture.text("authority_epoch"),
-                ruleset_id: fixture.text("ruleset_id"),
-                content_profile_id: fixture.text("content_profile_id"),
-                snapshot_id: fixture.text("snapshot_id"),
-            },
-            fixture.sha256(),
-        )
-    };
+    let source = fixture_source;
     let candidate = |fixture: &catalog_fixture::Fixture| {
         oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &source(fixture).fence)
             .unwrap()
@@ -942,6 +950,15 @@ async fn postgres_native_export_cache_refuses_unknown_and_proves_synthetic_200()
         .execute(&db.pool)
         .await
         .unwrap();
+    let mut atlas_state = EntityState::new(db.pool.clone(), true);
+    atlas_state.delivery = true;
+    let atlas_app = mount(crate::web::public_router(db.pool.clone()), atlas_state);
+    let link = oteryn_atlas::delivery::wiki_map_link("en", "items", key).unwrap();
+    let (_, native) = Database::get_from(&app, &detail).await;
+    assert!(!native.contains("/atlas/delivery?"));
+    let (status, atlas) = Database::get_from(&atlas_app, &detail).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(atlas.contains(&format!(r#"href="{link}&#38;version={}""#, db.version)));
     db.world().deny("Item", key).await.unwrap();
     assert_eq!(db.get(&detail, true).await.0, StatusCode::NOT_FOUND);
     assert!(
@@ -1262,50 +1279,74 @@ async fn canonical_atlas_markers_follow_wiki_through_merged_router() {
         .unwrap(),
     )
     .unwrap();
-    let app = db
-        .app(true)
-        .merge(oteryn_atlas::spawns::router(db.pool.clone(), true, true))
-        .merge(oteryn_atlas::web::router(oteryn_atlas::web::Viewer {
-            enabled: true,
-            directory: directory.clone(),
-            world: db.world(),
-        }));
-    for (uri, marker) in [
+    let app = |state: EntityState| {
+        let wiki: std::sync::Arc<dyn oteryn_atlas::web::WikiLinks> =
+            std::sync::Arc::new(state.clone());
+        mount(crate::web::public_router(db.pool.clone()), state)
+            .merge(oteryn_atlas::spawns::router(db.pool.clone(), true, true))
+            .merge(oteryn_atlas::web::router(oteryn_atlas::web::Viewer {
+                enabled: true,
+                directory: directory.clone(),
+                world: db.world(),
+            }))
+            .layer(axum::Extension(wiki))
+    };
+    let state = EntityState::new(db.pool.clone(), true);
+    let legacy = app(state.clone());
+    let fixture = catalog_fixture::supported();
+    let source = fixture_source(&fixture);
+    let publication =
+        oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &source.fence).unwrap();
+    publication.persist_inactive(&db.pool).await.unwrap();
+    publication.publish(&db.pool).await.unwrap();
+    let mut native_state = state;
+    native_state.catalog = Some(oteryn_world::catalog::CatalogStore::new(
+        db.pool.clone(),
+        Some(source),
+    ));
+    let native = app(native_state);
+    for (uri, marker, linked, unlinked) in [
         (
             format!(
                 "/atlas/spawns?version={version}&floor=7&min_x=100&min_y=200&max_x=101&max_y=201"
             ),
             "rat",
+            r#""wiki_link":true"#,
+            r#""wiki_link":false"#,
         ),
-        ("/en/atlas?x=100&y=200&z=7&zoom=0".into(), "guide"),
+        (
+            "/en/atlas?x=100&y=200&z=7&zoom=0".into(),
+            "guide",
+            r#""wiki_npcs":["guide"]"#,
+            r#""wiki_npcs":[]"#,
+        ),
     ] {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get(uri)
-                    .extension(ConnectInfo(
-                        "127.0.0.1:12345".parse::<std::net::SocketAddr>().unwrap(),
-                    ))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let html = String::from_utf8(
-            to_bytes(response.into_body(), 1_000_000)
+        for (router, expected) in [(&legacy, linked), (&native, unlinked)] {
+            let response = router
+                .clone()
+                .oneshot(Request::get(&uri).body(Body::empty()).unwrap())
                 .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(
-            html.contains(marker),
-            "missing canonical marker {marker}: {html}"
-        );
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 1_000_000)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert!(
+                html.contains(marker),
+                "missing canonical marker {marker}: {html}"
+            );
+            assert!(
+                html.replace("&#34;", "\"").contains(expected),
+                "missing {expected}: {html}"
+            );
+        }
     }
     for uri in ["/en/wiki/creatures/rat", "/en/wiki/npcs/guide"] {
-        let response = app
+        let response = legacy
             .clone()
             .oneshot(
                 Request::get(uri)

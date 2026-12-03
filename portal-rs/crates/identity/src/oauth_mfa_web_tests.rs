@@ -503,23 +503,33 @@ async fn challenge_flow(db: &Database) -> Result {
         )
         .await?;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert!(
-        r.headers()
-            .get(header::LOCATION)
-            .ok_or("login")?
-            .to_str()?
-            .starts_with("/en/login?native_login=")
-    );
-    // The anonymous session keeps exactly this path and query for the login
-    // to return to (`login_http_tests`: the login side of the same target).
+    let location = r.headers().get(header::LOCATION).ok_or("login")?.to_str()?;
+    let selector = location
+        .strip_prefix("/en/login?native_login=")
+        .ok_or("native login selector")?;
+    let _: uuid::Uuid = selector.parse()?;
     let guest = set_cookie(&r)?;
-    let stored: Option<String> = sqlx::query_scalar(
-        "SELECT data->'native_login_attempts'->0->>'target' FROM web_sessions WHERE account_id IS NULL",
+    assert!(guest.starts_with("__Host-oteryn_native_"));
+    assert!(r.headers().get_all(header::SET_COOKIE).iter().all(|value| {
+        value
+            .to_str()
+            .is_ok_and(|value| !value.starts_with("__Host-oteryn_session="))
+    }));
+    let (stored, rollback): (String, String) = sqlx::query_as(
+        "SELECT attempt->>'target', data->>'oauth_return' FROM web_sessions,
+         jsonb_array_elements(data->'native_login_attempts') AS attempt
+         WHERE account_id IS NULL AND attempt->>'id'=$1",
     )
+    .bind(selector)
     .fetch_one(&db.pool)
     .await?;
-    assert_eq!(stored.as_deref(), Some(target.as_str()));
-    assert!(guest.starts_with("__Host-oteryn_native_"));
+    assert_eq!(stored, target);
+    assert_eq!(rollback, target);
+    assert!(!sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT FROM web_sessions WHERE account_id IS NOT NULL AND data ? 'oauth_return')",
+    )
+    .fetch_one(&db.pool)
+    .await?);
     let signed_in = cookie;
     let r = app
         .clone()

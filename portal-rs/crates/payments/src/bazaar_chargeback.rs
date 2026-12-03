@@ -171,7 +171,7 @@ impl CoinPurchases {
             pool: pool.clone(),
             provider: provider.clone(),
             refunds: (settings.enabled
-                && std::env::var("OTERYN_REFUNDS_ENABLED").as_deref() == Ok("true"))
+                && crate::refund_policy::booking_enabled(|key| std::env::var(key).ok()))
             .then(|| Self::refund_dispatch(pool.clone(), settings.environment.clone(), &provider)),
             enabled: settings.enabled,
             bazaar_reversals: oteryn_wallet::coin_maturity_enabled()
@@ -216,6 +216,9 @@ impl CoinPurchases {
         let Some(refunds) = &self.refunds else {
             return Ok(0);
         };
+        if refunds.bound_orders(&self.pool, &[order]).await?.is_empty() {
+            return Ok(0);
+        }
         let environment = refunds.claim_scope().environment;
         let coins = sqlx::query_scalar(
             "SELECT remaining FROM refundable_coin_purchase_lots
@@ -229,6 +232,10 @@ impl CoinPurchases {
         .await
         .map_err(|_| CoinError::Unavailable)?;
         Ok(coins.unwrap_or(0))
+    }
+
+    pub(crate) fn refund_dispatch_for_order(&self) -> Option<&crate::refund_policy::Dispatch> {
+        self.refunds.as_ref()
     }
 
     pub async fn refund_order(
@@ -389,8 +396,9 @@ impl CoinPurchases {
             Ok(voluntary) => voluntary,
             Err(Error::Unavailable)
                 if qualified
-                    && matches!(phase, CapturePhase::Refund)
-                    && (minor == order.minor_units || payout.is_some()) =>
+                    && (matches!(phase, CapturePhase::Lost(..))
+                        || (matches!(phase, CapturePhase::Refund)
+                            && (minor == order.minor_units || payout.is_some()))) =>
             {
                 let needs_dispute_proof = minor < order.minor_units
                     && (1..order.minor_units).contains(&totals.unproven_disputed)
@@ -404,6 +412,7 @@ impl CoinPurchases {
                         event.intent_id,
                         &event.event_id,
                         payout,
+                        minor == order.minor_units,
                     )
                     .await?
                 {
@@ -784,9 +793,11 @@ async fn capture_totals(
                    w.id IS NOT NULL AS reinstated,
                    COALESCE(c.gross,0) AS compensated
             FROM coin_capture_reversals r
-            LEFT JOIN stripe_dispute_reinstatements w USING (order_id,dispute_id)
+            LEFT JOIN stripe_dispute_credit_compensations w USING (order_id,dispute_id)
             LEFT JOIN coin_reversal_compensations c ON c.reversal_id=r.id
             WHERE r.order_id=$1
+              AND NOT EXISTS (SELECT FROM stripe_dispute_reinstatements retired
+                              WHERE retired.reversal_id=r.id AND retired.order_id=r.order_id)
          ), losses AS (
             SELECT dispute_id,max(minor_units) AS minor_units,bool_or(dispute_debit_proven) AS proven
             FROM reversals WHERE effective_phase='lost' AND dispute_id IS DISTINCT FROM $4
@@ -906,7 +917,7 @@ async fn reinstate_dispute(
         .min(dispute_reversed);
     let key = oteryn_core::new_id();
     let inserted = sqlx::query(
-        "INSERT INTO stripe_dispute_reinstatements(id,order_id,dispute_id,event_id,coins)
+        "INSERT INTO stripe_dispute_credit_compensations(id,order_id,dispute_id,event_id,coins)
          VALUES($1,$2,$3,$4,$5) ON CONFLICT(order_id,dispute_id) DO NOTHING",
     )
     .bind(key)

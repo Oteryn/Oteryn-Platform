@@ -21,7 +21,7 @@ pub fn register(registry: &mut Registry) {
         Group::World,
         false,
     );
-    register_places(registry, crate::places::enabled());
+    register_places(registry, crate::places::sample_catalog_enabled());
 }
 
 fn register_places(registry: &mut Registry, enabled: bool) {

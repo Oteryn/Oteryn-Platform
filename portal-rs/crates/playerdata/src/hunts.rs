@@ -348,6 +348,10 @@ fn split_party(
     Ok(transfers)
 }
 
+const MAX_HUNT_OFFSET: i64 = 10_000;
+const JOURNAL_PAGE_SIZE: i64 = 20;
+const PROJECTED_PAGE_SIZE: i64 = 50;
+
 /// Strictly bounded list filters; timestamps are UTC Unix seconds, end exclusive.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -386,7 +390,9 @@ impl Filter {
             || self.from.is_some_and(|n| !(1..=253402300799).contains(&n))
             || self.until.is_some_and(|n| !(1..=253402300799).contains(&n))
             || matches!((self.from, self.until), (Some(a), Some(b)) if a >= b)
-            || self.offset.is_some_and(|n| !(0..=10000).contains(&n))
+            || self
+                .offset
+                .is_some_and(|n| !(0..=MAX_HUNT_OFFSET).contains(&n))
         {
             return Err(Error::Invalid);
         }

@@ -30,17 +30,19 @@ pub fn configured_router(pool: PgPool) -> Router {
     sessions.csrf.trusted_origins = oteryn_notify::smtp::configured_public_origin()
         .into_iter()
         .collect();
-    if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST")
-        && let Ok(authority) = host.parse::<axum::http::uri::Authority>()
-    {
-        sessions
-            .csrf
-            .trusted_origins
-            .push(format!("https://{authority}"));
+    if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST") {
+        let origin = oteryn_admin::web::PanelConfig {
+            admin_panel: true,
+            host,
+        }
+        .csrf_origin();
+        if !origin.is_empty() {
+            sessions.csrf.trusted_origins.push(origin);
+        }
     }
     router(pool, enabled, sessions)
 }
-fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
+pub(crate) fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
     let limiter = RateLimiter::new(pool.clone());
     let login = if enabled {
         Router::new()
@@ -71,6 +73,26 @@ fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Router {
         .with_state(pool);
     oteryn_web::ratelimit::finish_routes(routes)
 }
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RecoveryLinks {
+    pub password: bool,
+    pub email: bool,
+    pub key: bool,
+}
+
+impl RecoveryLinks {
+    pub(crate) fn for_login(
+        configured: Option<Extension<Self>>,
+        flags: Option<&oteryn_identity::recovery_key::FeatureFlags>,
+        staff: bool,
+    ) -> Self {
+        let mut links = configured.map(|Extension(links)| links).unwrap_or_default();
+        links.email &= !staff;
+        links.key = crate::mfa_http::recovery_enabled(flags);
+        links
+    }
+}
+
 #[derive(Template)]
 #[template(
     path = "identity/login.html",
@@ -85,6 +107,7 @@ struct LoginPage {
     failed: bool,
     passkeys_enabled: bool,
     native_query: String,
+    recovery_links: RecoveryLinks,
     recovery_notice: String,
     turnstile: Widget,
 }
@@ -126,10 +149,10 @@ impl LoginPage {
     }
 }
 async fn page(
-    language: Language,
-    session: &BrowserSession,
+    (language, session): (Language, &BrowserSession),
     failed: bool,
     passkeys_enabled: bool,
+    recovery_links: RecoveryLinks,
     turnstile: Widget,
     form_query: String,
     (staff, signup): LoginSurface,
@@ -146,6 +169,7 @@ async fn page(
         failed,
         passkeys_enabled,
         native_query: form_query,
+        recovery_links,
         recovery_notice: if turnstile.error.is_empty() {
             take_recovery_notice(session, language).await?
         } else {
@@ -181,13 +205,18 @@ pub(crate) async fn take_recovery_notice(
         language.code(),
     ))
 }
+pub(crate) type RecoverySurface = (
+    Option<Extension<RecoveryLinks>>,
+    Option<Extension<oteryn_identity::recovery_key::FeatureFlags>>,
+);
+
 async fn show(
-    Extension(language): Extension<Language>,
-    Extension(session): Extension<BrowserSession>,
+    (Extension(language), Extension(session)): LoginBrowser,
     uri: Uri,
     headers: HeaderMap,
     Extension(nonce): Extension<CspNonce>,
     verifier: Option<Extension<Verifier>>,
+    (links, flags): RecoverySurface,
     (staff, signup): LoginSurface,
 ) -> Result<Response, StatusCode> {
     let attempt = LoginAttempt::parse(&uri, staff.is_some())?;
@@ -207,6 +236,13 @@ async fn show(
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         }
     }
+    if staff.is_none() && target.is_none() {
+        remember_weekly_report(&session, &uri).await?;
+    }
+    session
+        .csrf_token()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let failed = session
         .get(LOGIN_FAILED)
         .await
@@ -219,10 +255,10 @@ async fn show(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     }
     page(
-        language,
-        &session,
+        (language, &session),
         failed,
         staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
+        RecoveryLinks::for_login(links, flags.as_deref(), staff.is_some()),
         Widget::new(verifier.as_deref(), Some(&nonce.0), false, language.code()),
         form_query(attempt, staff.as_deref()),
         (staff, signup),
@@ -233,6 +269,8 @@ pub(crate) type LoginSurface = (
     Option<Extension<StaffHost>>,
     Option<Extension<SignupAvailable>>,
 );
+
+type LoginBrowser = (Extension<Language>, Extension<BrowserSession>);
 
 pub(crate) type TurnstileForm = (
     Extension<CspNonce>,
@@ -247,8 +285,7 @@ pub(crate) struct TurnstileAdmission;
 
 async fn submit(
     State(pool): State<PgPool>,
-    Extension(language): Extension<Language>,
-    Extension(session): Extension<BrowserSession>,
+    (Extension(language), Extension(session)): LoginBrowser,
     (Extension(limiter), peer, headers, uri): (
         Extension<RateLimiter>,
         Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -256,6 +293,7 @@ async fn submit(
         Uri,
     ),
     ((Extension(nonce), verifier, rejection), admitted): AdmittedTurnstileForm,
+    (links, flags): RecoverySurface,
     (staff, signup): LoginSurface,
     form: Result<Form<Credentials>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
@@ -264,10 +302,10 @@ async fn submit(
     if rejection.is_some() {
         attempt.target(&session).await?;
         return page(
-            language,
-            &session,
+            (language, &session),
             false,
             staff.is_none() && crate::passkeys_http::sign_in_available(&uri, &headers),
+            RecoveryLinks::for_login(links, flags.as_deref(), staff.is_some()),
             Widget::new(verifier.as_deref(), Some(&nonce.0), true, language.code()),
             form_query(attempt, staff.as_deref()),
             (staff, signup),
@@ -455,18 +493,22 @@ async fn establish(
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let valid = proof.current(pool).await;
     if !matches!(valid, Ok(true)) {
-        session::rotate(session, PrivilegeChange::Logout)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if valid.is_err() {
+            session
+                .retire(None)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        return refuse(
-            language,
-            session,
-            &form_query(LoginAttempt::default(), staff),
-        )
-        .await;
+        session
+            .retire_with(LOGIN_FAILED, true)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        return Ok(redirect(&format!(
+            "/{}/login{}",
+            language.code(),
+            form_query(LoginAttempt::default(), staff)
+        )));
     }
     crate::sessions_http::complete_login(pool, session, id).await?;
     if let Some(staff) = staff {
@@ -540,6 +582,29 @@ fn accepted_return(target: &str) -> bool {
     login::authorize_return(target)
         || oteryn_payments::coin::is_checkout_return(target)
         || create_return(target)
+        || login::weekly_report_return(target)
+}
+
+pub(crate) async fn remember_weekly_report(
+    session: &BrowserSession,
+    uri: &Uri,
+) -> Result<(), StatusCode> {
+    #[derive(serde::Deserialize)]
+    struct ReportReturn {
+        report: String,
+    }
+
+    if let Some(query) = uri.query().filter(|query| query.len() <= 512)
+        && let Ok(query) = serde_urlencoded::from_str::<ReportReturn>(query)
+        && login::weekly_report_return(&query.report)
+        && session.account_id().await.is_none()
+    {
+        session
+            .set(RETURN, &Some(query.report))
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    }
+    Ok(())
 }
 
 fn create_return(target: &str) -> bool {

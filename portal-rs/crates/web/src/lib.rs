@@ -162,7 +162,13 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     .map_or("pl", |_| "en")
                     .to_owned();
                 let account = session.account_id().await;
-                let csrf = if account.is_some() {
+                let superseded = request
+                    .extensions()
+                    .get::<session::SupersededOAuthAuthorization>()
+                    .is_some();
+                let authorize_get = request.method() == axum::http::Method::GET
+                    && request.uri().path() == "/oauth/authorize";
+                let csrf = if !superseded && (account.is_some() || authorize_get) {
                     match session.csrf_token().await {
                         Ok(v) => v,
                         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -203,6 +209,7 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                 if let Some(pending) = response
                     .extensions_mut()
                     .remove::<oteryn_gameauth::oauth::PendingLogin>()
+                    && !superseded
                     && session
                         .store_native_login(pending.id, &pending.target, pending.step_up)
                         .await
@@ -289,7 +296,10 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     return error.response(lang, false);
                 }
             }
-            oteryn_characters::profile::update(&state.db, account, lang.code(), &name, body).await
+            let csrf = session.existing_csrf_token().await.unwrap_or_default();
+            let browser = account.zip(session.identity_hash().await);
+            oteryn_characters::profile::update(&state.db, browser, lang.code(), &name, body, &csrf)
+                .await
         },
     );
     let badge_routes = get(
@@ -405,14 +415,10 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                                     let flash_key = flash_key.clone();
                                     Box::pin(async move {
                                         if recovered.is_some() && (account.is_none() || account == recovered) {
-                                            session::rotate(
-                                                &session,
-                                                session::PrivilegeChange::Logout,
-                                            )
-                                            .await
-                                            .map_err(
-                                                |_| StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                                            )?;
+                                            return session
+                                                .retire_with(flash_key, key.to_owned())
+                                                .await
+                                                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response());
                                         }
                                         session
                                             .set(flash_key.clone(), &key.to_owned())
@@ -476,7 +482,6 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
         )
         .route("/en/account/characters/{name}/profile", profile_routes)
         .route("/{lang}/account/characters/{character}/services", get(|State(state): State<AppState>, axum::extract::Path((lang, character)): axum::extract::Path<(String, String)>, axum::Extension(session): axum::Extension<session::BrowserSession>| async move { oteryn_characters::services::show(&state.db, session.account_id().await, &character, &lang, session.csrf_token().await.unwrap_or_default()).await }).post(|State(state): State<AppState>, axum::extract::Path((lang, character)): axum::extract::Path<(String, String)>, axum::Extension(session): axum::Extension<session::BrowserSession>, headers: axum::http::HeaderMap, axum::Form(fields): axum::Form<Vec<(String, String)>>| async move { let actor = session.account_id().await; let recent = oteryn_characters::services::recent(&state.db, actor, &headers).await; oteryn_characters::services::submit(&state.db, actor, &character, &lang, recent, fields).await }))
-        .route("/{lang}/admin/character-services", get(|State(state): State<AppState>, axum::extract::Path(lang): axum::extract::Path<String>, axum::Extension(session): axum::Extension<session::BrowserSession>| async move { let grant = session.get(session::SessionKey::<String>::new(oteryn_identity::mfa::SESSION_GRANT_KEY)).await.ok().flatten(); oteryn_characters::services::operator_status(&state.db, session.account_id().await, grant, &lang).await }))
         .route_layer(axum::middleware::from_fn_with_state(
             state.db.clone(),
             oteryn_identity::abuse::http::protect,

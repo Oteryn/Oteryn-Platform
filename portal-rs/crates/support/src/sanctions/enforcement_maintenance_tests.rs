@@ -83,6 +83,17 @@ impl Database {
             .await
     }
 
+    async fn finalize_alarm_windows(&self) -> TestResult {
+        self.migrate(&[
+            20261202161600,
+            20261207200219,
+            20261207200220,
+            20261207200221,
+            20261207200224,
+        ])
+        .await
+    }
+
     async fn migrate(&self, versions: &[i64]) -> TestResult {
         let mut tx = self.pool.begin().await?;
         for &version in versions {
@@ -239,6 +250,7 @@ async fn expiry_processes_one_bounded_batch_per_run() -> TestResult {
         return Ok(());
     };
     db.migrate_maintenance().await?;
+    db.finalize_alarm_windows().await?;
     for _ in 0..101 {
         db.record(&timed(Profile::Mute)).await?;
     }
@@ -293,6 +305,7 @@ async fn overdue_alarm_at_five_minutes_for_resultless_operations_only() -> TestR
             db.migrate_maintenance().await?;
         }
     }
+    db.finalize_alarm_windows().await?;
     let missing = timed(Profile::Mute);
     db.record(&missing).await?;
     let published: OffsetDateTime = sqlx::query_scalar(
@@ -376,9 +389,9 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
          FROM generate_series(1,1024) position;
          UPDATE support_enforcement_counter SET position=1024;
          INSERT INTO support_enforcement_results
-             (operation_id,receipt_revision,state,terminal,result,result_digest)
+             (operation_id,receipt_revision,state,terminal,result,result_digest,received_at)
          SELECT operation_id,1,'REVOKED',true,
-                jsonb_build_object('recovery_generation',1)::text::bytea,repeat('0',64)
+                jsonb_build_object('recovery_generation',1)::text::bytea,repeat('0',64),created_at
          FROM support_enforcement_commands",
     )
     .execute(&db.pool)
@@ -408,9 +421,9 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
     sqlx::raw_sql(
         r#"UPDATE support_enforcement_counter SET position=(SELECT max(position) FROM support_enforcement_commands);
          INSERT INTO support_enforcement_results
-             (operation_id, receipt_revision, state, terminal, result, result_digest)
+             (operation_id, receipt_revision, state, terminal, result, result_digest, received_at)
          SELECT operation_id, 1, 'APPLIED', true,
-                convert_to('{"recovery_generation":1}', 'UTF8'), repeat('a', 64)
+                convert_to('{"recovery_generation":1}', 'UTF8'), repeat('a', 64), created_at
          FROM support_enforcement_commands c
          WHERE NOT EXISTS (SELECT 1 FROM support_enforcement_results r WHERE r.operation_id=c.operation_id);"#,
     )
@@ -425,11 +438,12 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
             let mut tx = pool.begin().await?;
             sqlx::query(
                 "INSERT INTO character_restore_notices
-                    (restore_event_id, notice_json, new_recovery_generation, reopened_count)
-                 VALUES ($1, '{}', $2, 1)",
+                    (restore_event_id, notice_json, new_recovery_generation, reopened_count, received_at)
+                 VALUES ($1, '{}', $2, 1, clock_timestamp() - CASE WHEN $3 = 2 THEN interval '5 minutes' ELSE interval '0' END)",
             )
             .bind(event)
             .bind(stamp)
+            .bind(generation)
             .execute(&mut *tx)
             .await?;
             sqlx::query("INSERT INTO support_enforcement_restore_events VALUES ($1,$2,$3)")
@@ -450,6 +464,8 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
     // preceded deployment. Leave all other settled history out of the scan.
     reopened(2).await?;
     db.migrate(&[ALARM_EPOCHS]).await?;
+    db.migrate(&MAINTENANCE_UPGRADES).await?;
+    db.finalize_alarm_windows().await?;
     let scan = Scan::new(db.pool.clone());
     assert_eq!(scan.overdue().await?, [settled.operation_id]);
 
@@ -476,7 +492,6 @@ async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
     let young = timed(Profile::Mute);
     db.record(&young).await?;
 
-    db.migrate(&MAINTENANCE_UPGRADES).await?;
     let first_worker = Scan::new(db.pool.clone());
     let second_worker = Scan::new(db.pool.clone());
     let (first, second) = tokio::join!(first_worker.overdue(), second_worker.overdue());
@@ -516,6 +531,7 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new().await?.ok_or("PostgreSQL is required")?;
     db.migrate_maintenance().await?;
+    db.finalize_alarm_windows().await?;
     sqlx::query(
         "ALTER TABLE support_enforcement_commands
          ALTER COLUMN created_at SET DEFAULT clock_timestamp() - interval '6 minutes'",
@@ -535,8 +551,8 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
     let reopen = async |restored, generation| -> TestResult {
         let event = Uuid::now_v7();
         let mut tx = db.pool.begin().await?;
-        sqlx::query("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation)
-                     VALUES($1,'{}',$2)")
+        sqlx::query("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,received_at)
+                     VALUES($1,'{}',$2,clock_timestamp()-interval '5 minutes')")
             .bind(event).bind(format!("{generation:020}")).execute(&mut *tx).await?;
         assert_eq!(
             enforcement::reopen_in_tx(&mut tx, event, restored, generation).await?,
@@ -598,6 +614,7 @@ async fn overdue_alarm_survives_late_first_receipt_between_scans() -> TestResult
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new().await?.ok_or("PostgreSQL is required")?;
     db.migrate_maintenance().await?;
+    db.finalize_alarm_windows().await?;
     sqlx::query(
         "ALTER TABLE support_enforcement_commands
          ALTER COLUMN created_at SET DEFAULT clock_timestamp() - interval '5 minutes'",

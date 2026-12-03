@@ -62,7 +62,8 @@ test('an assigned investigator finds the incident response timeline', async ({ p
     );
 
     await page.goto(index);
-    const search = page.locator('form[method=get]');
+    const search = page.locator(`form[method="get"][action="${index}"]:has(input[name="case_id"])`);
+    await expect(search).toHaveCount(1);
     await search.locator('[name=case_id]').fill(caseId);
     await search.getByRole('button').click();
     await expect(page).toHaveURL(new RegExp(`/${caseId}$`));

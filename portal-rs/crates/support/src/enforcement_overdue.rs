@@ -1,4 +1,4 @@
-//! Durable E7 operator alarms for commands missing a result in their current epoch.
+//! Durable deadline queue for one E7 operator alarm per receipt window.
 
 use crate::sanctions::enforcement::{Error, lock_restore};
 use sqlx::PgPool;
@@ -29,54 +29,49 @@ impl Scan {
             .execute(&mut *tx)
             .await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        // Match the receipt lock order and hold the epoch steady until commit.
+        // Match receipt admission's lock order, and exclude restores while
+        // locking operations and claiming the specific receipt windows.
         lock_restore(&mut tx, false).await?;
-        let locked: Vec<Uuid> = sqlx::query_scalar(
-            "WITH due AS MATERIALIZED (
-                 SELECT operation_id FROM support_enforcement_result_candidates
-                 WHERE published_at<=coalesce($1, statement_timestamp())-interval '5 minutes'
-                 ORDER BY published_at, operation_id LIMIT $2
-             )
-             SELECT locked.operation_id FROM due
+        let windows: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT locked.operation_id, due.result_epoch
+             FROM support_enforcement_result_candidates due
              CROSS JOIN LATERAL (
                  SELECT operation_id FROM support_enforcement_commands
                  WHERE operation_id=due.operation_id FOR UPDATE SKIP LOCKED
-             ) locked",
+             ) locked
+             WHERE due.published_at <= coalesce($1::timestamptz, statement_timestamp()) - interval '5 minutes'
+             ORDER BY due.published_at, due.operation_id, due.result_epoch LIMIT $2",
         )
         .bind(now)
         .bind(BATCH_SIZE)
         .fetch_all(&mut *tx)
         .await?;
-        if locked.is_empty() {
+        if windows.is_empty() {
             return Ok(Vec::new());
         }
+        let (operations, epochs): (Vec<_>, Vec<_>) = windows.into_iter().unzip();
 
-        // The new snapshot sees receipts and alarms committed before we got
-        // the command lock. Retire the candidate and write the alarm together.
+        // Recheck the queue in a new snapshot after locking. A receipt may
+        // have retired a window before the operation lock was acquired.
         let alarms = sqlx::query_scalar(
-            "WITH retired AS (
-                 DELETE FROM support_enforcement_result_candidates
-                 WHERE operation_id=ANY($1) RETURNING operation_id,published_at
+            "WITH claimed AS (
+                 DELETE FROM support_enforcement_result_candidates c
+                 USING unnest($1::uuid[], $2::bigint[]) AS due(operation_id, result_epoch)
+                 WHERE c.operation_id=due.operation_id AND c.result_epoch=due.result_epoch
+                 RETURNING c.operation_id, c.result_epoch, c.published_at
              ), alarms AS (
-                 INSERT INTO audit_log(action,target,before,after,request_id,created_at)
-                 SELECT 'support.enforcement_result_overdue', c.operation_id::text, 'null'::jsonb,
-                        jsonb_build_object('published_at',c.published_at,'result_epoch',epoch.value),
-                        c.operation_id, coalesce($2,statement_timestamp())
-                 FROM retired c
-                 CROSS JOIN LATERAL (
-                     SELECT coalesce(max(new_generation),0) AS value
-                     FROM support_enforcement_reopens WHERE operation_id=c.operation_id
-                 ) epoch
-                 WHERE NOT EXISTS (SELECT FROM support_enforcement_current_results r
-                                   WHERE r.operation_id=c.operation_id)
-                   AND NOT EXISTS (SELECT FROM audit_log a WHERE a.target=c.operation_id::text
-                                   AND a.action='support.enforcement_result_overdue'
-                                   AND coalesce(a.after->>'result_epoch','0')=epoch.value::text)
-                 RETURNING id,request_id
+                 INSERT INTO audit_log (action, target, before, after, request_id, created_at)
+                 SELECT 'support.enforcement_result_overdue', operation_id::text, 'null'::jsonb,
+                        jsonb_build_object('published_at', published_at, 'result_epoch', result_epoch),
+                        operation_id, coalesce($3, statement_timestamp())
+                 FROM claimed RETURNING id, target, after
              )
-             SELECT request_id, pg_notify('oteryn_operator_alerts',id::text) FROM alarms",
+             SELECT target::uuid FROM alarms
+             CROSS JOIN LATERAL pg_notify('oteryn_operator_alerts', id::text)
+             ORDER BY (after->>'published_at')::timestamptz, target",
         )
-        .bind(&locked)
+        .bind(&operations)
+        .bind(&epochs)
         .bind(now)
         .fetch_all(&mut *tx)
         .await?;

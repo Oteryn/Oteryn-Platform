@@ -52,6 +52,8 @@ requested = Awaiting appeal review
 none = No appeal
 permanent = No expiry
 expiry_hint = Leave the expiry blank for a permanent sanction. A second staff member must approve it.
+withdrawn = Withdrawn
+withdraw_sanction = Withdraw permanent sanction proposal
 approve_sanction = Approve permanent sanction
 appeal_queue = Appeal queue
 appeal_queue_empty = No appeals awaiting review.
@@ -64,12 +66,17 @@ reason_code = Public reason code
 game_public_reason = Public reason (up to 120 UTF-8 bytes)
 
 character_sanction = Save character sanction
+revoke_character_sanction = Revoke character sanction
 character-sanction-title = Character enforcement
 character_id = Target character UUID
 platform-decision = Platform decision
 platform-local = Platform only · Not enforced in Game
 game-pending = Awaiting Game confirmation
-game-confirmed = Decision confirmed by Game
+game-applied = Game applied the sanction
+game-replaced = Game replaced the sanction
+game-revoked = Game revoked the sanction
+game-expired = Game confirmed the sanction expired
 game-rejected = Game rejected the command
 
 map-publication = Map publication
+game-confirmed = Decision confirmed by Game

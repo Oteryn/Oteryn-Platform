@@ -1,16 +1,17 @@
 <!doctype html>
 <html lang="{{ lang }}" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"><link rel="stylesheet" href="/static/playerdata/hunts.css"></head>
 <body class="op-theme"><main class="hunts"><h1>{{ title }}</h1><p>{{ unavailable }}</p><p role="status">{{ state }}</p>
-{% if list %}
+{% if let Some(step) = page_size %}
 <form method="get" action="/{{ lang }}/account/hunts">
 <p><label for="character">{{ character }}</label><input id="character" name="character" class="op-input" type="text"></p>
 <p><label for="place">{{ place }}</label><input id="place" name="place" class="op-input" type="text"></p>
 <p><label for="from">{{ from }}</label><input id="from" name="from" type="number" min="1" class="op-input"></p>
 <p><label for="until">{{ until }}</label><input id="until" name="until" type="number" min="1" class="op-input"></p>
 <p><label for="party">{{ party }}</label><select class="op-input" id="party" name="party"><option value="">{{ all }}</option><option value="false">{{ no }}</option><option value="true">{{ yes }}</option></select></p>
-<p><label for="offset">{{ offset }}</label><input class="op-input" id="offset" name="offset" type="number" min="0" max="10000" step="50"></p>
+<p><label for="offset">{{ offset }}</label><input class="op-input" id="offset" name="offset" type="number" min="0" max="10000" step="{{ step }}"></p>
 <button class="op-button" type="submit">{{ apply }}</button> <a href="/{{ lang }}/account/hunts">{{ all }}</a>
 </form>
+{% if let Some(query) = next_page %}<p><a rel="next" href="?{{ query }}">{{ next_label }}</a></p>{% endif %}
 {% if cards.len() > 1 %}
 <form method="get" action="/{{ lang }}/account/hunts/compare">
 <label for="first">{{ first }}</label>
@@ -34,7 +35,7 @@
 {% if card.drops.is_empty() %}<p>{{ empty }}</p>{% else %}
 <ul>{% for drop in card.drops %}<li>{{ drop }}</li>{% endfor %}</ul>{% endif %}
 {% endif %}
-{% if !list && cards.len() == 1 %}
+{% if page_size.is_none() && cards.len() == 1 %}
 {% if card.journal %}<p><a href="/{{ lang }}/account/hunts/{{ card.id }}/share">{{ private_link }}</a></p>{% endif %}
 <form method="get" action="/{{ lang }}/account/hunts/{{ card.id }}">
 <label for="prices">{{ price_label }}</label>

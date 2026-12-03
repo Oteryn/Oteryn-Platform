@@ -84,6 +84,7 @@ impl From<rbac::Error> for Error {
 pub(super) struct Search {
     case_id: Option<Uuid>,
     receipt: Option<Uuid>,
+    assign_case_id: Option<Uuid>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -201,6 +202,7 @@ fn optional_uuid(value: &str) -> Result<Option<Uuid>, Error> {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Create {
+    request_key: Option<Uuid>,
     investigator: Uuid,
     world_id: String,
     node_id: String,
@@ -226,6 +228,7 @@ impl Create {
 #[derive(Deserialize)]
 pub(super) struct Assign {
     case_id: Uuid,
+    revision: i64,
     investigator: Uuid,
 }
 
@@ -282,10 +285,12 @@ struct Page {
     cases: Vec<CaseSummary>,
     detail: Option<(Case, Window)>,
     receipt: Option<Uuid>,
+    assignment: Option<(Uuid, i64)>,
     events: Vec<Event>,
     next: Option<String>,
     more: bool,
     csrf: Option<String>,
+    request_key: Uuid,
     unavailable: String,
 }
 
@@ -298,10 +303,12 @@ impl Page {
             cases: Vec::new(),
             detail: None,
             receipt: None,
+            assignment: None,
             events: Vec::new(),
             next: None,
             more: false,
             csrf: None,
+            request_key: Uuid::now_v7(),
             unavailable: crate::console::access::tr(lang, "unavailable"),
         })
     }
@@ -387,6 +394,19 @@ pub(super) async fn index<I: StaffSession, A: AccountStateReader + 'static>(
         &[Permission::Access, Permission::ViewAudit],
     )
     .await?;
+    let assignment = if let Some(id) = query.assign_case_id {
+        rbac::MutationCheck::check(&auth, &mut tx, context, Permission::ManageRoles).await?;
+        let id = case_id(id)?;
+        let revision =
+            sqlx::query_scalar("SELECT assignment_revision FROM admin_incident_cases WHERE id=$1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or(Error::Missing)?;
+        Some((id, revision))
+    } else {
+        None
+    };
     let receipt = if let Some(id) = query.receipt {
         let id = case_id(id)?;
         let recorded: bool = sqlx::query_scalar(
@@ -416,6 +436,7 @@ pub(super) async fn index<I: StaffSession, A: AccountStateReader + 'static>(
     let mut page = Page::new(&headers)?;
     page.csrf = csrf;
     page.receipt = receipt;
+    page.assignment = assignment;
     page.more = cases.len() > CASE_LIMIT;
     cases.truncate(CASE_LIMIT);
     page.cases = cases;
@@ -586,17 +607,43 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader + 'static>(
             return Err(Error::Invalid);
         }
     }
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO admin_incident_cases (investigator, world_id, node_id, character_id, account_ref, alarm_id)
-         VALUES($1,$2,NULLIF($3,''),NULLIF($4,''),$5,$6) RETURNING id",
+    let id = match crate::create_receipt::reserve(
+        &mut tx,
+        "incident",
+        context.account,
+        form.request_key,
+        json!([
+            form.investigator,
+            form.world_id,
+            form.node_id,
+            form.character_id,
+            account_ref,
+            alarm_id
+        ]),
     )
+    .await
+    .map_err(|error| match error {
+        crate::create_receipt::Error::Invalid => Error::Invalid,
+        crate::create_receipt::Error::Conflict => Error::Conflict,
+        crate::create_receipt::Error::Storage(error) => error.into(),
+    })? {
+        crate::create_receipt::Receipt::Fresh(id) => id,
+        crate::create_receipt::Receipt::Replay(id) => {
+            return Ok(create_redirect(id, context.account, form.investigator));
+        }
+    };
+    sqlx::query(
+        "INSERT INTO admin_incident_cases (id, investigator, world_id, node_id, character_id, account_ref, alarm_id)
+         VALUES($1,$2,$3,NULLIF($4,''),NULLIF($5,''),$6,$7)",
+    )
+    .bind(id)
     .bind(form.investigator)
     .bind(form.world_id)
     .bind(form.node_id)
     .bind(form.character_id)
     .bind(account_ref)
     .bind(alarm_id)
-    .fetch_one(&mut *tx)
+    .execute(&mut *tx)
     .await?;
     record(
         &mut tx,
@@ -608,10 +655,14 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader + 'static>(
     )
     .await?;
     tx.commit().await?;
-    if form.investigator == context.account {
-        Ok(Redirect::to(&format!("/admin/incidents/{id}")))
+    Ok(create_redirect(id, context.account, form.investigator))
+}
+
+fn create_redirect(id: Uuid, actor: Uuid, investigator: Uuid) -> Redirect {
+    if actor == investigator {
+        Redirect::to(&format!("/admin/incidents/{id}"))
     } else {
-        Ok(Redirect::to(&format!("/admin/incidents?receipt={id}")))
+        Redirect::to(&format!("/admin/incidents?receipt={id}"))
     }
 }
 
@@ -623,7 +674,7 @@ pub(super) async fn assign<I: StaffSession, A: AccountStateReader + 'static>(
 ) -> Result<Redirect, Error> {
     charge(&state.pool, context.account, Quota::Change).await?;
     let id = case_id(form.case_id)?;
-    if form.investigator.is_nil() {
+    if form.investigator.is_nil() || form.revision < 1 {
         return Err(Error::Invalid);
     }
     let mut tx = state.pool.begin().await?;
@@ -646,20 +697,24 @@ pub(super) async fn assign<I: StaffSession, A: AccountStateReader + 'static>(
     )
     .await?;
     eligible(&mut tx, &state.auth, form.investigator).await?;
-    let previous: Uuid =
-        sqlx::query_scalar("SELECT investigator FROM admin_incident_cases WHERE id=$1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error::Missing)?;
-    if previous == form.investigator {
+    let (previous, revision): (Uuid, i64) = sqlx::query_as(
+        "SELECT investigator, assignment_revision FROM admin_incident_cases WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::Missing)?;
+    if revision != form.revision || previous == form.investigator {
         return Err(Error::Conflict);
     }
-    sqlx::query("UPDATE admin_incident_cases SET investigator=$2 WHERE id=$1")
-        .bind(id)
-        .bind(form.investigator)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE admin_incident_cases
+         SET investigator=$2, assignment_revision=assignment_revision+1 WHERE id=$1",
+    )
+    .bind(id)
+    .bind(form.investigator)
+    .execute(&mut *tx)
+    .await?;
     record(
         &mut tx,
         context.account,

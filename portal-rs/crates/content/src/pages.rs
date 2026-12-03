@@ -363,7 +363,7 @@ async fn show_page(
                             .is_some_and(|chrome| chrome.registration_mounted),
                     )
                 }
-                _ => render_markdown(&body),
+                _ => render_markdown_with_tickets(&body, actions.tickets),
             };
             (
                 StatusCode::OK,
@@ -471,9 +471,35 @@ fn edition_line(version: &str, effective: &str) -> String {
 }
 
 fn render_markdown(markdown: &str) -> String {
+    render_markdown_with_tickets(markdown, true)
+}
+
+fn render_markdown_with_tickets(markdown: &str, tickets_enabled: bool) -> String {
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, pulldown_cmark::Parser::new(markdown));
-    ammonia::clean(&html)
+    if tickets_enabled {
+        return ammonia::clean(&html);
+    }
+    ammonia::Builder::default()
+        .attribute_filter(|element, attribute, value| {
+            if element == "a" && attribute == "href" {
+                let path = value.split(['?', '#']).next().unwrap_or_default();
+                if ["/en/support/tickets", "/pl/support/tickets"]
+                    .into_iter()
+                    .any(|base| {
+                        path == base
+                            || path
+                                .strip_prefix(base)
+                                .is_some_and(|tail| tail.starts_with('/'))
+                    })
+                {
+                    return None;
+                }
+            }
+            Some(std::borrow::Cow::Borrowed(value))
+        })
+        .clean(&html)
+        .to_string()
 }
 
 /// Omit instructions containing a disabled action at the paragraph or list

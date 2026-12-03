@@ -95,8 +95,10 @@ async fn assert_message_binding(pool: &PgPool) -> TestResult {
     let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
     let csrf = "a".repeat(64);
     sqlx::query(
-        "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
-         VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')",
+        "INSERT INTO web_sessions
+            (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation)
+         SELECT $1,id,$3,'test',now()+interval '1 hour',now()+interval '1 day',native_security_generation
+         FROM accounts WHERE id=$2",
     )
     .bind(Sha256::digest(token.as_bytes()).to_vec())
     .bind(owner)

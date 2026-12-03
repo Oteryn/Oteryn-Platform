@@ -485,3 +485,100 @@ async fn pg_protocol3_uses_channel_key_from_route_publisher() -> TestResult {
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn published_registry_key_enables_existing_protocol3_channel() -> TestResult {
+    let db = Database::open()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let grants = db.grants().await?;
+    let account = db.account().await?;
+    db.publish(account).await?;
+    let app = db.protocol3_app(&grants, admission::Handles::Off)?;
+    let ticket = db.native_ticket(account).await?;
+    let attempt = Uuid::now_v7();
+    let login = login3(&ticket, attempt, None);
+    let (status, body) = admit(app.clone(), SERVICE, login.clone()).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        String::from_utf8(body)?,
+        refusal3(
+            "NATIVE_LOGIN_ROUTE_UNAVAILABLE",
+            "TEMPORARILY_UNAVAILABLE",
+            attempt,
+            &[],
+        )
+    );
+    assert!(!db.ticket_used(&ticket).await?);
+
+    let native = db.native_ticket(account).await?;
+    let raw = login3(&native, Uuid::now_v7(), Some(CHANNEL));
+    assert_eq!(
+        admit(app.clone(), SERVICE, raw.clone()).await?.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    let mut route = serde_json::json!({
+        "worldId": WORLD, "channelId": CHANNEL, "channelKey": "oteryn-staging-1",
+        "host": ROUTE_HOST, "port": 7172, "tlsServerName": ROUTE_HOST, "version": 1
+    });
+    let mut publish = route.clone();
+    publish["name"] = "Staging".into();
+    assert_eq!(
+        crate::game_route_cli::execute(&db.pool, account, &publish).await,
+        Err(crate::game_route_cli::PublishError::Denied)
+    );
+    let role = Uuid::now_v7();
+    sqlx::query("INSERT INTO roles(id,key,built_in) VALUES ($1,'route_operator',false)")
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,'game.world.admin')")
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+        .bind(account)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    let published = crate::game_route_cli::execute(&db.pool, account, &publish).await?;
+    assert_eq!(published["channelKey"], "oteryn-staging-1");
+    assert_eq!(published["routeRevision"], grants.revision.as_str());
+    assert_eq!(
+        crate::game_route_cli::execute(&db.pool, account, &publish).await?,
+        published
+    );
+
+    let (status, body) = admit(app, SERVICE, raw.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(keys(&success3(&body, &raw)?), ["oteryn-staging-1"]);
+
+    let (status, body) = admit(
+        db.protocol3_app(&grants, admission::Handles::Off)?,
+        SERVICE,
+        login.clone(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(keys(&success3(&body, &login)?), ["oteryn-staging-1"]);
+
+    let settings = crate::seed::Settings::default();
+    route["channelId"] = OBSCURA.into();
+    route["host"] = "obscura.example.test".into();
+    assert!(matches!(
+        crate::seed::execute(&db.pool, &settings, "route", &route).await,
+        Err(crate::seed::SeedError::Conflict(_))
+    ));
+    route["channelKey"] = "INVALID".into();
+    assert!(matches!(
+        crate::seed::execute(&db.pool, &settings, "route", &route).await,
+        Err(crate::seed::SeedError::BadInput(_))
+    ));
+    route["channelKey"] = "obscura".into();
+    assert_eq!(
+        crate::seed::execute(&db.pool, &settings, "route", &route).await?["channelKey"],
+        "obscura"
+    );
+    db.close().await
+}

@@ -45,6 +45,7 @@ impl HttpTransport {
 impl Transport for HttpTransport {
     fn send(&self, request: Request<String>) -> Reply<'_> {
         Box::pin(async move {
+            let refund_post = request.method() == "POST" && request.uri().path() == "/v1/refunds";
             let request = request.map(|body| Full::new(Bytes::from(body)));
             let response = self
                 .0
@@ -53,6 +54,19 @@ impl Transport for HttpTransport {
                 .map_err(|_| Error::Unavailable)?;
             if response.status() == axum::http::StatusCode::NOT_FOUND {
                 return Err(Error::NotFound);
+            }
+            if refund_post && response.status() == axum::http::StatusCode::BAD_REQUEST {
+                let body = to_bytes(Body::new(response.into_body()), 256 * 1024)
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                let error: serde_json::Value =
+                    serde_json::from_slice(&body).map_err(|_| Error::Unavailable)?;
+                if error["error"]["type"] == "invalid_request_error"
+                    && error["error"]["code"] == "charge_disputed"
+                {
+                    return Err(Error::StripeChargeDisputed);
+                }
+                return Err(Error::Unavailable);
             }
             if !response.status().is_success() {
                 return Err(Error::Unavailable);

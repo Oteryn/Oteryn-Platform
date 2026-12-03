@@ -1,11 +1,12 @@
 //! Shared portal presentation. No module, database or session dependencies.
 use askama::Template;
 use axum::{
-    http::StatusCode,
+    extract::Query,
+    http::{StatusCode, Uri},
     response::{Html, IntoResponse, Response},
 };
 use fluent_bundle::{FluentResource, concurrent::FluentBundle};
-use std::sync::LazyLock;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 type Catalogue = FluentBundle<FluentResource>;
 
@@ -131,6 +132,19 @@ impl Registry {
                     clean.trim_start_matches('/')
                 }
             });
+        // Only the numeric week is shared by the report view and note editor.
+        // Export selectors and unrelated query parameters are route-specific.
+        let week = if matches!(
+            suffix,
+            "account/journal/reports" | "account/journal/reports/weekly-note"
+        ) {
+            path.parse::<Uri>()
+                .ok()
+                .and_then(|uri| Query::<BTreeMap<String, String>>::try_from_uri(&uri).ok())
+                .and_then(|params| params.get("week")?.parse::<i64>().ok())
+        } else {
+            None
+        };
         let mut entries: Vec<NavLink> = self
             .entries
             .iter()
@@ -182,6 +196,11 @@ impl Registry {
             .unwrap_or_default();
         for entry in &mut entries {
             entry.current = entry.section == current_section;
+            if let Some(week) =
+                week.filter(|_| matches!(entry.section.as_str(), "reports" | "weekly-notes"))
+            {
+                entry.url.push_str(&format!("?week={week}"));
+            }
         }
         let groups = [Group::Play, Group::Community, Group::World, Group::Account]
             .into_iter()
@@ -215,7 +234,10 @@ impl Registry {
                 || clean.starts_with("/en/")
                 || matches!(clean, "/" | "/pl" | "/en")
             {
-                format!("/{other}/{suffix}")
+                match week {
+                    Some(week) => format!("/{other}/{suffix}?week={week}"),
+                    None => format!("/{other}/{suffix}"),
+                }
             } else {
                 // Unprefixed endpoints do not all have a translated route alias.
                 format!("/language/{other}")

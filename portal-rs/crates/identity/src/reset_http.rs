@@ -43,7 +43,7 @@ pub fn configured_router(pool: PgPool) -> Router {
     router(pool, key, sessions, reissue, requests_enabled)
         .layer(Extension(BrowserLogin::configured()))
 }
-fn router(
+pub(crate) fn router(
     pool: PgPool,
     key: Option<DeliveryKey>,
     sessions: SessionLayer,
@@ -52,16 +52,15 @@ fn router(
 ) -> Router {
     let limiter = RateLimiter::new(pool.clone());
     let mut routes = Router::new().route("/reset-password", get(show_reset).post(submit_reset));
-    if requests_enabled {
-        routes = routes.route("/forgot-password", axum::routing::post(submit_forgot));
-    }
+    let forgot_post = axum::routing::post(submit_forgot);
+    routes = routes.route("/forgot-password", forgot_post.clone());
     for prefix in ["/pl", "/en"] {
-        if requests_enabled {
-            routes = routes.route(
-                &format!("{prefix}/forgot-password"),
-                get(forgot).post(submit_forgot),
-            );
-        }
+        let forgot_route = if requests_enabled {
+            forgot_post.clone().get(forgot)
+        } else {
+            forgot_post.clone()
+        };
+        routes = routes.route(&format!("{prefix}/forgot-password"), forgot_route);
         routes = routes
             .route(
                 &format!("{prefix}/reset-password"),
@@ -355,6 +354,9 @@ async fn submit_forgot(
     ),
     form: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
+    if !state.requests_enabled {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     if turnstile.2.is_some() {
         return forgot(Extension(language), Extension(session), login, turnstile).await;
     }
@@ -432,9 +434,7 @@ async fn submit_reset(
     };
     match reset::complete(&pool, input).await.map_err(unavailable)? {
         reset::Completion::Completed => {
-            session::rotate(&session, session::PrivilegeChange::Logout)
-                .await
-                .map_err(unavailable)?;
+            session.retire(None).await.map_err(unavailable)?;
             return if login.0 {
                 Ok(redirect(language, "login"))
             } else {

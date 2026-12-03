@@ -39,31 +39,32 @@ fn enabled(flags: Flags) -> bool {
     flags.reminders && flags.web_push
 }
 
-pub fn router(pool: PgPool) -> Router {
-    let flags = configured_flags();
-    match WebPushTransport::configured() {
-        Ok(Some(transport)) => browser_router(
-            pool,
-            flags,
-            &transport.contact,
-            URL_SAFE_NO_PAD.encode(transport.key.public_key()),
-        ),
-        _ => Router::new(),
-    }
+/// The composition root supplies a transport only when reminder delivery is running.
+pub fn router(pool: PgPool, delivery: Option<&WebPushTransport>) -> Router {
+    let Ok(Some(configured)) = WebPushTransport::configured() else {
+        return Router::new();
+    };
+    browser_router(
+        pool,
+        configured_flags(),
+        &configured.contact,
+        delivery.map(|transport| URL_SAFE_NO_PAD.encode(transport.key.public_key())),
+    )
 }
 
 #[derive(Clone)]
 struct BrowserState {
     pool: PgPool,
-    public_key: String,
+    public_key: Option<String>,
 }
 
-fn browser_router(pool: PgPool, flags: Flags, origin: &str, public_key: String) -> Router {
+fn browser_router(pool: PgPool, flags: Flags, origin: &str, public_key: Option<String>) -> Router {
     if !enabled(flags) {
         return Router::new();
     }
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = vec![origin.into()];
+    let delivery_available = public_key.is_some();
     let settings = Router::new()
         .route(
             "/{lang}/account/journal/reminders",
@@ -75,9 +76,12 @@ fn browser_router(pool: PgPool, flags: Flags, origin: &str, public_key: String) 
             session::middleware,
         ))
         .with_state(BrowserState { pool, public_key });
-    settings
-        .route("/journal-reminders/worker.js", get(worker))
-        .layer(middleware::from_fn(private))
+    let settings = if delivery_available {
+        settings.route("/journal-reminders/worker.js", get(worker))
+    } else {
+        settings
+    };
+    settings.layer(middleware::from_fn(private))
 }
 
 async fn private(request: Request, next: Next) -> Response {
@@ -112,7 +116,8 @@ async fn worker() -> impl IntoResponse {
 <title>{{ title }}</title></head>
 <body><main id="journal-reminders" data-csrf="{{ csrf }}" data-key="{{ public_key }}">
 <h1>{{ title }}</h1>
-<button type="button" id="push-enable">{{ enable }}</button>
+{% if !public_key.is_empty() %}<button type="button" id="push-enable">{{ enable }}</button>
+{% else %}<p>{{ unavailable }}</p>{% endif %}
 <button type="button" id="push-revoke">{{ revoke }}</button>
 <p id="push-status" role="status"></p>
 <script type="module" src="/static/js/journal-reminders.js"></script>
@@ -123,6 +128,7 @@ struct Settings<'a> {
     lang: &'a str,
     title: &'static str,
     enable: &'static str,
+    unavailable: &'static str,
     revoke: &'static str,
     csrf: String,
     public_key: &'a str,
@@ -152,17 +158,19 @@ async fn page(
     Extension(session): Extension<BrowserSession>,
 ) -> HttpResult<Html<String>> {
     owner(&state, &session, &lang).await?;
-    let (title, enable, revoke) = if lang == "pl" {
+    let (title, enable, revoke, unavailable) = if lang == "pl" {
         (
             "Przypomnienia dziennika",
             "Włącz powiadomienia",
             "Wyłącz powiadomienia",
+            "Wysyłka powiadomień w przeglądarce jest niedostępna.",
         )
     } else {
         (
             "Journal reminders",
             "Enable browser reminders",
             "Revoke browser reminders",
+            "Browser reminder delivery is unavailable.",
         )
     };
     let csrf = session
@@ -175,7 +183,8 @@ async fn page(
         enable,
         revoke,
         csrf,
-        public_key: &state.public_key,
+        unavailable,
+        public_key: state.public_key.as_deref().unwrap_or_default(),
     }
     .render()
     .map(Html)
@@ -232,6 +241,9 @@ async fn subscribe(
     Json(subscription): Json<Subscription>,
 ) -> HttpResult<StatusCode> {
     let owner = owner(&state, &session, &lang).await?;
+    if state.public_key.is_none() {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let valid_key = URL_SAFE_NO_PAD
         .decode(&subscription.keys.p256dh)
         .is_ok_and(|bytes| {

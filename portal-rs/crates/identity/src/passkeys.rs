@@ -126,7 +126,7 @@ impl Passkeys {
             .bind(account)
             .fetch_optional(&self.pool)
             .await?;
-        let verified = crate::login::authenticate_authorized(
+        let verified = crate::login::confirm_authorized(
             &self.pool,
             crate::login::Credentials {
                 email: email.ok_or(Error::Refused)?,

@@ -214,7 +214,7 @@ impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
                 let _permit = permit;
                 ring.lock()
                     .map_err(|_| Error::Unavailable)?
-                    .check_active_key(snapshot.observed_at(), &snapshot)
+                    .check_active(&snapshot)
                     .map_err(|error| signing_refusal(error, Error::Unavailable))
             })
             .await

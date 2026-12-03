@@ -208,8 +208,9 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
     );
     assert_eq!(usize::from(a?.is_some()) + usize::from(b?.is_some()), 1);
     let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
-    let (_, old) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
-    let (_, email) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
+    let (_, old, _) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
+    mfa.email_delivered(&challenge.token, &old).await?;
+    let (_, email, _) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
     mfa.email_delivered(&challenge.token, &email).await?;
     assert!(mfa.complete(&challenge.token, &old, false).await?.is_none());
     let other = mfa.begin_login(&creds).await?.ok_or("challenge")?;
@@ -239,7 +240,7 @@ async fn postgres_mfa_recovery_email_and_concurrent_consumption()
             .is_none()
     );
     let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
-    let (_, email) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
+    let (_, email, _) = mfa.email_code(&challenge.token).await?.ok_or("email")?;
     sqlx::query(
         "UPDATE account_mfa_tokens SET expires_at=now()-interval '1 second' WHERE purpose='email'",
     )
@@ -721,11 +722,12 @@ async fn preparing_email_resend_preserves_delivered_code_until_acceptance()
         .begin_login(&credentials("resend@example.test", "test password"))
         .await?
         .ok_or("challenge")?;
-    let (_, delivered) = mfa
+    let (_, delivered, _) = mfa
         .email_code(&challenge.token)
         .await?
         .ok_or("first email")?;
-    let (_, undelivered) = mfa.email_code(&challenge.token).await?.ok_or("resend")?;
+    mfa.email_delivered(&challenge.token, &delivered).await?;
+    let (_, undelivered, _) = mfa.email_code(&challenge.token).await?.ok_or("resend")?;
     assert!(
         mfa.complete(&challenge.token, &delivered, false)
             .await?
@@ -760,7 +762,7 @@ async fn r2_mfa_email_and_challenge_share_deadline() -> Result<(), Box<dyn std::
     .bind(&parent)
     .fetch_one(&db.pool)
     .await?;
-    let (_, email_code) = mfa
+    let (_, email_code, _) = mfa
         .email_code(&challenge.token)
         .await?
         .ok_or("email code")?;
@@ -775,7 +777,7 @@ async fn r2_mfa_email_and_challenge_share_deadline() -> Result<(), Box<dyn std::
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(parent_deadline, code_deadline);
-    assert!(code_deadline > original);
+    assert!(code_deadline <= original);
     sqlx::query(
         "UPDATE account_mfa_tokens SET created_at=clock_timestamp()-interval '6 minutes'
                  WHERE token_hash=$1",
@@ -839,7 +841,7 @@ async fn postgres_mfa_email_respects_browser_deadline() -> Result<(), Box<dyn st
         .await?,
         0
     );
-    let (_, code) = mfa
+    let (_, code, _) = mfa
         .email_code_until(&challenge.token, Some(deadline))
         .await?
         .ok_or("code")?;
@@ -858,6 +860,90 @@ async fn postgres_mfa_email_respects_browser_deadline() -> Result<(), Box<dyn st
         mfa.complete(&challenge.token, &code, false)
             .await?
             .is_some()
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn mfa_email_uses_the_challenge_deadline() -> Result<(), Box<dyn std::error::Error>> {
+    use sqlx::types::time::OffsetDateTime;
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let email = "deadline@example.test";
+    ready(&mfa, account(&db.pool, email).await?).await?;
+    let creds = credentials(email, "test password");
+    for expires in [false, true] {
+        let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
+        let parent_expiry: OffsetDateTime = sqlx::query_scalar(
+            "UPDATE account_mfa_tokens SET expires_at=clock_timestamp()+interval '30 seconds'
+             WHERE token_hash=$1 RETURNING expires_at",
+        )
+        .bind(digest(&challenge.token))
+        .fetch_one(&db.pool)
+        .await?;
+        let delivery = mfa.email_code(&challenge.token).await?.ok_or("email")?;
+        let child_expiry: OffsetDateTime =
+            sqlx::query_scalar("SELECT expires_at FROM account_mfa_tokens WHERE token_hash=$1")
+                .bind(digest(&delivery.1))
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(child_expiry, parent_expiry);
+
+        if expires {
+            sqlx::query(
+                "UPDATE account_mfa_tokens SET expires_at=clock_timestamp()-interval '1 second'
+                 WHERE token_hash=$1 OR parent_hash=$1",
+            )
+            .bind(digest(&challenge.token))
+            .execute(&db.pool)
+            .await?;
+            assert!(mfa.email_code(&challenge.token).await?.is_none());
+        }
+        assert_eq!(
+            mfa.complete(&challenge.token, &delivery.1, false)
+                .await?
+                .is_some(),
+            !expires
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn concurrent_mfa_emails_survive_out_of_order_acceptance()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let mfa = Mfa::new(db.pool.clone(), [7; 32]);
+    let email = "concurrent@example.test";
+    ready(&mfa, account(&db.pool, email).await?).await?;
+    let creds = credentials(email, "test password");
+    let challenge = mfa.begin_login(&creds).await?.ok_or("challenge")?;
+    let first = mfa.email_code(&challenge.token).await?.ok_or("first")?;
+    let second = mfa.email_code(&challenge.token).await?.ok_or("second")?;
+
+    // The second request's transport returns while the first send is in flight.
+    mfa.email_delivered(&challenge.token, &second.1).await?;
+    mfa.email_delivered(&challenge.token, &first.1).await?;
+    let foreign = mfa.begin_login(&creds).await?.ok_or("foreign challenge")?;
+    assert!(
+        mfa.complete(&foreign.token, &first.1, false)
+            .await?
+            .is_none()
+    );
+    assert!(
+        mfa.complete(&challenge.token, &first.1, false)
+            .await?
+            .is_some()
+    );
+    assert!(
+        mfa.complete(&challenge.token, &second.1, false)
+            .await?
+            .is_none()
     );
     db.close().await
 }

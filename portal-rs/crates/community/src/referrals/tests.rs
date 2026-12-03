@@ -3138,6 +3138,55 @@ async fn emailed_invitation_expires_for_browser_and_signup() {
     .await
     .unwrap();
     assert_eq!(rewards, 1);
+
+    // A player accepting the emailed code after signup also supplies exact
+    // recipient evidence. A recycled address cannot claim the same invitation.
+    let direct = db.account().await;
+    let later = db.account().await;
+    let original = db.email(direct).await;
+    let direct_code: Uuid = sqlx::query_scalar(
+        "INSERT INTO referral_email_invitations(inviter_id,recipient,kind,created_at)
+         SELECT $1,email,'new',created_at FROM accounts WHERE id=$2 RETURNING id",
+    )
+    .bind(owner)
+    .bind(direct)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    db.campaign.accept(direct, direct_code).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "SELECT recipient_account_id FROM referral_email_invitations WHERE id=$1"
+        )
+        .bind(direct_code)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        Some(direct)
+    );
+    sqlx::query("UPDATE accounts SET email='former-recipient@example.test' WHERE id=$1")
+        .bind(direct)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE accounts SET email=$2 WHERE id=$1")
+        .bind(later)
+        .bind(original)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.campaign.accept(later, direct_code).await,
+        Err(Error::Denied)
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT referral_campaign_signup($1,$2)")
+            .bind(later)
+            .bind(direct_code.to_string())
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    );
     db.close().await;
 }
 

@@ -7,6 +7,7 @@
 //! public account and browser-session APIs, not ticket internals.
 
 use oteryn_identity::AccountId;
+use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -179,9 +180,23 @@ impl Reports {
         }
     }
     pub async fn submit(&self, owner: AccountId, input: Submission) -> Result<Report, Error> {
+        self.submit_with_session(owner, input, None).await
+    }
+
+    async fn submit_with_session(
+        &self,
+        owner: AccountId,
+        input: Submission,
+        session: Option<&BrowserSession>,
+    ) -> Result<Report, Error> {
         self.available()?;
         let mut tx = self.pool.begin().await?;
         Self::account(&mut tx, owner).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Forbidden);
+        }
         let result = self.submit_in(&mut tx, owner, input, None).await;
         if !matches!(result, Err(Error::Storage(_))) {
             tx.commit().await?;
@@ -359,7 +374,7 @@ impl Reports {
         actor: Uuid,
         binding: (Uuid, i64),
         command: &oteryn_admin::support::Command,
-        notifications: &oteryn_notify::Notifications,
+        notifications: Option<&oteryn_notify::Notifications>,
     ) -> Result<(serde_json::Value, serde_json::Value), oteryn_admin::support::Error> {
         use oteryn_admin::support::{Command, Error as StaffError};
         let Command::Moderate {

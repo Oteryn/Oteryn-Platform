@@ -180,6 +180,7 @@ pub(super) async fn preview(
         json!({"audience":draft.audience.key(),"eligible":recipients}),
     )
     .await?;
+    rbac::MutationCheck::check(auth, &mut tx, actor, Permission::ComposeOperationalMail).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -258,6 +259,7 @@ pub(super) async fn review(
         return Err(Error::Conflict);
     }
     record(&mut tx, actor.account, id, action, json!({"queued":queued})).await?;
+    rbac::MutationCheck::check(auth, &mut tx, actor, Permission::ReviewOperationalMail).await?;
     tx.commit().await?;
     Ok(())
 }

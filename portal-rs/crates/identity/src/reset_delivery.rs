@@ -5,7 +5,7 @@ use crate::{
 };
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::SinglePart};
 use oteryn_identity::{
-    reset::{DeliveryConfig, DeliveryKey, audit},
+    reset::{DeliveryConfig, DeliveryKey, SMTP_REJECTED, audit},
     verify::token_hash,
 };
 use oteryn_web::Language;
@@ -44,6 +44,7 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
     )?;
     Ok(())
 }
+
 #[derive(serde::Deserialize)]
 struct Payload {
     account_id: uuid::Uuid,
@@ -58,7 +59,6 @@ impl Handler for Mailer {
                 return Ok(());
             };
             let delivery = self.smtp.send(message).await;
-            let sent = delivery.is_ok();
             let mut tx = self
                 .pool
                 .begin()
@@ -68,7 +68,7 @@ impl Handler for Mailer {
             // unclassified or lost attempt permanently breaks the prefix.
             if delivery
                 .as_ref()
-                .is_err_and(|error| error.is_transient() || error.is_permanent())
+                .is_err_and(|error| error.status().is_some())
             {
                 sqlx::query(
                     "UPDATE outbox SET mail_reset_rejected_attempts=$2
@@ -85,7 +85,7 @@ impl Handler for Mailer {
             audit(
                 &mut tx,
                 Some(payload.account_id),
-                if sent {
+                if delivery.is_ok() {
                     "identity.password_reset_mail_sent"
                 } else {
                     "identity.password_reset_mail_failed"
@@ -94,11 +94,13 @@ impl Handler for Mailer {
             .await
             .map_err(|_| "reset audit unavailable")?;
             tx.commit().await.map_err(|_| "reset audit unavailable")?;
-            if sent {
-                Ok(())
-            } else {
-                Err("reset delivery failed".into())
-            }
+            delivery.map(|_| ()).map_err(|error| {
+                if error.status().is_some() {
+                    SMTP_REJECTED.into()
+                } else {
+                    "reset delivery failed".into()
+                }
+            })
         })
     }
 }

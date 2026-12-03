@@ -19,3 +19,6 @@ report-unavailable = Tygodniowe dane z gry są niedostępne.
 weeks = Wybierz tydzień
 previous-week = Poprzedni tydzień
 next-week = Następny tydzień
+email-withdraw = Wycofaj zgodę na e-maile tygodniowe
+email-unavailable = Wysyłka raportów tygodniowych jest niedostępna.
+email-news-required = Włącz e-maile z aktualnościami w ustawieniach powiadomień, aby otrzymywać raporty tygodniowe.

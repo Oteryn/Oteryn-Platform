@@ -1,4 +1,4 @@
-// TEST SUPPORT ONLY. Synthetic Game zero-character producer, never imported by Rust.
+// TEST SUPPORT ONLY. Synthetic Game closure and roster producer, never imported by Rust.
 // Exact source fixture bytes remain in identity/termination/fixtures with SOURCE.md.
 import fs from 'node:fs';
 import crypto from 'node:crypto';
@@ -19,7 +19,7 @@ export function createGameClosureProducer({baseURL,ca,character,portfolio,author
  const keys=crypto.generateKeyPairSync('ed25519');
  const publicKeyHex=keys.publicKey.export({type:'spki',format:'der'}).subarray(-32).toString('hex');
  const keyId='local-closure-fixture';
- const operations=new Map(),accounts=new Map(),portfolios=new Map(),faults=new Map();
+ const operations=new Map(),accounts=new Map(),portfolios=new Map(),terminations=new Map(),faults=new Map();
  let stopped=false,busy=false,timer;
  // Closure publications are authenticated by the Character mTLS identity alone
  // (termination/README.md). The wrong_identity fault presents the LCFA publisher
@@ -32,12 +32,18 @@ export function createGameClosureProducer({baseURL,ca,character,portfolio,author
   req.on('error',reject);req.on('timeout',()=>req.destroy(new Error('Game fixture exchange timeout')));req.end(raw);
  });
  const prefix='/internal/v1/game-auth';
- const source={contract_version:2,source_authority:authority};
- async function decide(raw) {
+ function publishRoster(account,characters,observedAt){
+  const revision=(portfolios.get(account)?.revision??0)+1;
+  const raw=JSON.stringify({contract_version:1,operation:'PublishAccountCharactersV1',source_authority:authority,account_id:account,projection_epoch:'3',projection_revision:String(revision),source_observed_at:String(observedAt),characters:[...characters.values()].sort((a,b)=>a.character_id<b.character_id?-1:1)});
+  const roster={revision,characters,raw,published:false};
+  portfolios.set(account,roster);
+  return roster;
+ }
+ async function decide(raw,changed) {
   const intent=JSON.parse(raw),now=Math.floor(Date.now()/1000);
   if(!['CloseAccount','ResolveAccountClosure'].includes(intent.command)||intent.expected_recovery_generation!=='3')return;
   if(operations.has(intent.operation_id)){if(operations.get(intent.operation_id).intent!==raw)throw new Error('Immutable intent conflict');return;}
-  if(faults.get(intent.account_id)==='hold')return;
+  if(changed.has(intent.account_id)||faults.get(intent.account_id)==='hold')return;
   const lifecycleRead=await request(`${prefix}/account-closure/lifecycle/read`,{contract_version:2,operation:'ReadAccountClosureLifecycleV1',source_authority:authority,account_id:intent.account_id,termination_id:intent.termination_id,recovery_generation:'3',audience:'OTERYN_PLATFORM_CHARACTER_AUTHORITY'});
   if(lifecycleRead.status!==200)return;
   if(Buffer.byteLength(lifecycleRead.raw)>2048)return;
@@ -46,34 +52,49 @@ export function createGameClosureProducer({baseURL,ca,character,portfolio,author
   if(Object.keys(lifecycle).join(',')!==fields.join(',')||JSON.stringify(lifecycle)!==lifecycleRead.raw||/[\s\\]/.test(lifecycleRead.raw)||lifecycle.contract_version!==2||lifecycle.operation!=='ReadAccountClosureLifecycleV1')return;
   for(const key of ['lifecycle_generation','source_revision','recovery_generation','observed_at','valid_until'])if(typeof lifecycle[key]!=='string'||! /^[1-9][0-9]*$/.test(lifecycle[key])||BigInt(lifecycle[key])>18446744073709551615n)return;
   if(BigInt(lifecycle.valid_until)>9223372036854775807n||BigInt(lifecycle.valid_until)<=BigInt(lifecycle.observed_at))return;
-  if(lifecycle.source_authority!=='OTERYN_PLATFORM_CHARACTER_AUTHORITY'||lifecycle.account_id!==intent.account_id||lifecycle.termination_id!==intent.termination_id||lifecycle.recovery_generation!=='3'||lifecycle.lifecycle_generation!==intent.lifecycle_generation||lifecycle.phase!==phase||Number(lifecycle.observed_at)>Math.floor(Date.now()/1000)||Number(lifecycle.valid_until)<=Math.floor(Date.now()/1000)||Number(lifecycle.valid_until)-Number(lifecycle.observed_at)>5||typeof lifecycle.financial_obligations_clear!=='boolean'||(phase!=='CANCEL'&&!lifecycle.financial_obligations_clear))return;
+  if(lifecycle.source_authority!=='OTERYN_PLATFORM_CHARACTER_AUTHORITY'||lifecycle.account_id!==intent.account_id||lifecycle.termination_id!==intent.termination_id||lifecycle.recovery_generation!=='3'||Number(lifecycle.observed_at)>Math.floor(Date.now()/1000)||Number(lifecycle.valid_until)<=Math.floor(Date.now()/1000)||Number(lifecycle.valid_until)-Number(lifecycle.observed_at)>5||typeof lifecycle.financial_obligations_clear!=='boolean')return;
   const previous=accounts.get(intent.account_id);
-  if(intent.command==='ResolveAccountClosure'&&intent.decision==='FINALIZE'&&!operations.has(intent.close_operation_id))return;
-  if(intent.command==='CloseAccount'&&previous?.decision==='CANCEL')return;
-  if(now<Number(intent.scheduled_for)&&intent.decision!=='CANCEL')return;
+  const termination=terminations.get(intent.termination_id);
+  const superseded=phase==='CLOSE'&&lifecycle.phase==='CANCEL'&&BigInt(lifecycle.lifecycle_generation)===BigInt(intent.lifecycle_generation)+1n;
+  if(!superseded&&(lifecycle.lifecycle_generation!==intent.lifecycle_generation||lifecycle.phase!==phase||(phase!=='CANCEL'&&!lifecycle.financial_obligations_clear)))return;
+  const detached=termination?.close;
+  if(phase==='FINALIZE'&&!detached)return;
+  if(phase!=='CLOSE'&&detached&&(detached.operation!==intent.close_operation_id||BigInt(detached.generation)+1n!==BigInt(intent.lifecycle_generation)))return;
+  if(now<Number(intent.scheduled_for)&&phase!=='CANCEL'&&!superseded)return;
   const expired=now>Number(intent.expires_at_source);
   const receipt=template('closed_receipt');receipt.source_authority=authority;receipt.command=intent.command;receipt.operation_id=intent.operation_id;receipt.recovery_generation='3';receipt.decided_at=String(now);
-  let projection,lcfa;
-  if(expired){receipt.outcome='REJECTED';receipt.result_code='CHAR_CMD_INTENT_EXPIRED';receipt.result_data=null;}
-  else {
-   const revision=String(Number(previous?.revision||0)+1);
-   const state=intent.command==='CloseAccount'?'CLOSED_DETACHED':intent.decision==='CANCEL'?'CANCELLED':'FINALIZED';
-   const result=receipt.result_data;Object.assign(result,{account_id:intent.account_id,termination_id:intent.termination_id,lifecycle_generation:intent.lifecycle_generation,closure_state:state,projection_epoch:'3',projection_revision:revision});
+  if(superseded||expired){
+   receipt.outcome='REJECTED';
+   receipt.result_code=superseded?'CHAR_CMD_ACCOUNT_CLOSE_STALE_GENERATION':'CHAR_CMD_INTENT_EXPIRED';
+   receipt.result_data=null;
+  }else{
+   const revision=(previous?.revision??0)+1;
+   const state=phase==='CLOSE'?'CLOSED_DETACHED':phase==='CANCEL'?'CANCELLED':'FINALIZED';
+   const currentRoster=portfolios.get(intent.account_id)?.characters??new Map();
+   const savedRoster=phase==='CLOSE'?currentRoster:termination?.close?.characters;
+   const characters=phase==='CANCEL'?(savedRoster??currentRoster):new Map();
+   const roster=publishRoster(intent.account_id,characters,now);
+   const result=receipt.result_data;Object.assign(result,{account_id:intent.account_id,termination_id:intent.termination_id,lifecycle_generation:intent.lifecycle_generation,closure_state:state,projection_epoch:'3',projection_revision:String(roster.revision),detached_characters:String(savedRoster?.size??0)});
    delete result.proof_sha256;result.proof_sha256=hash(JSON.stringify(result));
    const retained=JSON.stringify(receipt);
-   projection=template('closure_projection');Object.assign(projection,{source_authority:authority,account_id:intent.account_id,projection_revision:revision,source_observed_at:String(now)});
+   const projection=template('closure_projection');Object.assign(projection,{source_authority:authority,account_id:intent.account_id,projection_revision:String(revision),source_observed_at:String(now)});
    Object.assign(projection.closures[0],{termination_id:intent.termination_id,operation_id:intent.operation_id,lifecycle_generation:intent.lifecycle_generation,closure_state:state,receipt_digest:hash(retained),proof_sha256:result.proof_sha256});
-   lcfa={contract_version:1,operation:'PublishAccountCharactersV1',source_authority:authority,account_id:intent.account_id,projection_epoch:'3',projection_revision:revision,source_observed_at:String(now),characters:[]};
-   accounts.set(intent.account_id,{revision,decision:intent.decision,projection,lcfa});
+   accounts.set(intent.account_id,{revision,state,projection});
+   changed.add(intent.account_id);
+   terminations.set(intent.termination_id,{
+    close:phase==='CLOSE'?{operation:intent.operation_id,generation:intent.lifecycle_generation,characters:savedRoster}:detached
+   });
   }
-  operations.set(intent.operation_id,{intent:raw,receipt:JSON.stringify(receipt),account:intent.account_id,projection,lcfa});
+  operations.set(intent.operation_id,{intent:raw,receipt:JSON.stringify(receipt),account:intent.account_id});
  }
  async function tick(){
   if(stopped||busy)return;busy=true;
   try {
    const pending=await request(`${prefix}/character-commands/pending`,{contract_version:1,operation:'ListPendingCharacterCommandsV1',source_authority:authority,after_source_revision:'0',after_operation_id:'00000000-0000-0000-0000-000000000000',max_entries:32});
    if(pending.status!==200)return;
-   for(const entry of JSON.parse(pending.raw).pending){const read=await request(`${prefix}/character-commands/read`,{contract_version:1,operation:'ReadCharacterCommandIntentV1',source_authority:authority,issuer_authority:'OTERYN_PLATFORM_CHARACTER_AUTHORITY',command:entry.command,operation_id:entry.operation_id});if(read.status===200)await decide(read.raw);}
+   // Submit at most one projection revision per account in a single exchange.
+   const changed=new Set();
+   for(const entry of JSON.parse(pending.raw).pending){const read=await request(`${prefix}/character-commands/read`,{contract_version:1,operation:'ReadCharacterCommandIntentV1',source_authority:authority,issuer_authority:'OTERYN_PLATFORM_CHARACTER_AUTHORITY',command:entry.command,operation_id:entry.operation_id});if(read.status===200)await decide(read.raw,changed);}
    let complete=true;
    for(const operation of operations.values()) {
     if(faults.get(operation.account)==='hold'){complete=false;continue;}
@@ -84,16 +105,20 @@ export function createGameClosureProducer({baseURL,ca,character,portfolio,author
    for(const [account,state] of accounts) {
     const projection=await request(`${prefix}/account-closure`,state.projection,character,true,account);
     if(projection.status!==200)complete=false;
+   }
+   const accepted=[];
+   for(const [account,state] of portfolios) {
     if(faults.get(account)==='missing_lcfa'){complete=false;continue;}
-    const snapshot=await request(`${prefix}/native-account-characters`,state.lcfa,portfolio);
-    if(snapshot.status!==200)complete=false;
-   }
-   for(const state of portfolios.values()) {
     const snapshot=await request(`${prefix}/native-account-characters`,state.raw,portfolio);
-    state.accepted=snapshot.status===200;
-    if(!state.accepted)complete=false;
+    if(snapshot.status===200)accepted.push(state);
+    else complete=false;
    }
-   if(complete&&(accounts.size||portfolios.size)){const now=String(Math.floor(Date.now()/1000));const watermark=await request(`${prefix}/native-account-characters/watermark`,{contract_version:1,operation:'PublishProjectionWatermarkV1',source_authority:authority,projection_epoch:'3',complete_through:now,observed_at:now},portfolio);if(watermark.status===200)for(const state of portfolios.values())state.published||=state.accepted;await request(`${prefix}/account-closure/watermark`,{contract_version:2,operation:'PublishProjectionWatermarkV1',source_authority:authority,family:'account_closure',projection_epoch:'3',complete_through:now,observed_at:now},character,true);}
+   if(complete&&(accounts.size||portfolios.size)){
+    const now=String(Math.floor(Date.now()/1000));
+    const watermark=await request(`${prefix}/native-account-characters/watermark`,{contract_version:1,operation:'PublishProjectionWatermarkV1',source_authority:authority,projection_epoch:'3',complete_through:now,observed_at:now},portfolio);
+    if(watermark.status===200)for(const state of accepted)state.published=true;
+    await request(`${prefix}/account-closure/watermark`,{contract_version:2,operation:'PublishProjectionWatermarkV1',source_authority:authority,family:'account_closure',projection_epoch:'3',complete_through:now,observed_at:now},character,true);
+   }
   }catch(error){if(!stopped&&error.code!=='ECONNREFUSED')console.error('Local Game fixture exchange:',error.code||error.message);}finally{busy=false;}
  }
  const control=http.createServer((req,res)=>{
@@ -124,14 +149,17 @@ export function createGameClosureProducer({baseURL,ca,character,portfolio,author
  // complete exchange, so the portal holds a fresh snapshot and watermark for it.
  const fixtureName=characterId=>`Fixture ${characterId.slice(-12)}`;
  async function publishCharacter({account_id,character_id,world_id}) {
-  const state=portfolios.get(account_id)||{revision:0,characters:new Map()};
-  state.characters.set(character_id,{character_id,world_id,name:fixtureName(character_id),availability:'AVAILABLE'});
-  state.revision+=1;state.accepted=false;state.published=false;
-  state.raw=JSON.stringify({contract_version:1,operation:'PublishAccountCharactersV1',source_authority:authority,account_id,projection_epoch:'3',projection_revision:String(state.revision),source_observed_at:String(Math.floor(Date.now()/1000)),characters:[...state.characters.values()].sort((a,b)=>a.character_id<b.character_id?-1:1)});
-  portfolios.set(account_id,state);
+  if(['CLOSED_DETACHED','FINALIZED'].includes(accounts.get(account_id)?.state))throw new Error('Account is detached');
+  const characters=new Map(portfolios.get(account_id)?.characters);
+  characters.set(character_id,{character_id,world_id,name:fixtureName(character_id),availability:'AVAILABLE'});
+  const state=publishRoster(account_id,characters,Math.floor(Date.now()/1000));
+  const published=()=>{
+   const current=portfolios.get(account_id);
+   return current.revision>=state.revision&&current.published&&current.characters.has(character_id);
+  };
   const deadline=Date.now()+20000;
-  while(!state.published&&Date.now()<deadline){if(busy)await new Promise(resolve=>setTimeout(resolve,100));else await tick();}
-  if(!state.published)throw new Error('LCFA portfolio publication refused');
+  while(!published()&&Date.now()<deadline){if(busy)await new Promise(resolve=>setTimeout(resolve,100));else await tick();}
+  if(!published())throw new Error('LCFA portfolio publication refused');
  }
  return {publicKeyHex,keyId,publishCharacter,controlURL:`http://127.0.0.1:${controlPort}`,async start(){await new Promise(resolve=>control.listen(controlPort,'127.0.0.1',resolve));timer=setInterval(tick,5000);await tick();},async stop(){stopped=true;clearInterval(timer);await new Promise(resolve=>control.close(resolve));}};
 }

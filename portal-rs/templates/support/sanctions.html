@@ -33,9 +33,9 @@
     {% endif %}
     <dl>
       <dt>{{ self.text("category") }}</dt><dd>{{ self.text(&row.category) }}</dd>
-      {% if detail %}{% if let Some(character) = row.character %}
+      {% if let Some(character) = row.character %}
       <dt>{{ self.text("character") }}</dt><dd><code>{{ character }}</code></dd>
-      {% endif %}{% endif %}
+      {% endif %}
       <dt>{{ self.text("state") }}</dt><dd>{{ self.text(&row.state) }}</dd>
       {% if let Some(status) = row.game_status %}
       <dt>{{ self.text("game-state") }}</dt><dd>{{ self.text(&format!("game-{status}")) }}</dd>

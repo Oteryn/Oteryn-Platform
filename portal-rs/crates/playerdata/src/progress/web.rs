@@ -131,6 +131,7 @@ struct Page {
     characters: Vec<(Uuid, String)>,
     sections: Vec<Section>,
     operator: bool,
+    login_history_enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +164,10 @@ async fn show(
         characters,
         sections,
         operator,
+        login_history_enabled: crate::logins::Logins::history_enabled(
+            journal.read_enabled,
+            journal.login_enabled,
+        ),
     };
     page.render().map(Html).map_err(unavailable)
 }

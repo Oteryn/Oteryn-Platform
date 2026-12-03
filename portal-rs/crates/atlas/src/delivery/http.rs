@@ -162,8 +162,13 @@ async fn page(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let title = escape(&oteryn_ui::text(&lang, "shell-delivery"));
+    let stylesheet = if service.options.enabled {
+        r#"<link rel="stylesheet" href="/atlas/delivery.css">"#
+    } else {
+        ""
+    };
     let mut body = format!(
-        "<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title><link rel=\"stylesheet\" href=\"/atlas/delivery.css\"><main><h1>{title}</h1>"
+        "<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title>{stylesheet}<main><h1>{title}</h1>"
     );
     let finish = |status: StatusCode, body: String| {
         (

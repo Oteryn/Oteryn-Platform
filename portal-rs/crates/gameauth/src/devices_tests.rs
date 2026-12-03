@@ -776,30 +776,42 @@ async fn database_native_mfa_account_enrolls_and_issues_ticket()
 #[tokio::test]
 async fn database_native_character_projection_and_failure_rollback()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let Some((s, account, client, bearer)) = native_setup().await? else {
-        return Ok(());
-    };
-    let enrolled = s.enroll_test(&bearer, true).await.unwrap();
-    assert_eq!(
-        s.rotate(enrolled.secret(), client, Purpose::Characters)
-            .await,
-        Err(Failure::Unavailable)
+    let (s, account, client, bearer) = native_setup().await?.ok_or("PostgreSQL required")?;
+    let server = tls::tests::Harness::new(router(s.clone())).await;
+    let (status, enrolled) = server
+        .post_body("", &format!("Bearer {bearer}"), GAME_UNBOUND_ENROLLMENT)
+        .await;
+    assert_eq!(status, 200, "{enrolled}");
+    let operation = game_operation(client);
+    let roster = |credential: &str| format!("OterynDevice {credential}");
+    let initial = roster(
+        enrolled["device_credential"]
+            .as_str()
+            .ok_or("initial credential")?,
     );
+    let (status, _) = server
+        .post_body("/native-characters", &initial, &operation)
+        .await;
+    assert_eq!(status, 503);
     sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='test-source',complete_through=floor(extract(epoch FROM statement_timestamp()))::bigint,observed_at=floor(extract(epoch FROM statement_timestamp()))::bigint WHERE id=1").execute(&s.pool).await?;
-    let empty = s
-        .rotate(enrolled.secret(), client, Purpose::Characters)
-        .await
-        .unwrap();
+    let (status, empty) = server
+        .post_body("/native-characters", &initial, &operation)
+        .await;
+    assert_eq!(status, 200, "{empty}");
     assert_eq!(empty["characters"], serde_json::json!([]));
-    let successor = empty["device_credential"].as_str().unwrap();
-    assert_ne!(successor, enrolled.secret());
+    let next = roster(
+        empty["device_credential"]
+            .as_str()
+            .ok_or("rotated credential")?,
+    );
+    assert_ne!(initial, next);
     sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,'test-source','1','1',0,$2)").bind(account).bind(vec![0u8;32]).execute(&s.pool).await?;
     let character = Uuid::now_v7();
     sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Player','AVAILABLE')").bind(account).bind(character).bind(Uuid::now_v7()).execute(&s.pool).await?;
-    let response = s
-        .rotate(successor, client, Purpose::Characters)
-        .await
-        .unwrap();
+    let (status, response) = server
+        .post_body("/native-characters", &next, &operation)
+        .await;
+    assert_eq!(status, 200, "{response}");
     assert_eq!(
         response["characters"][0]["character_id"],
         character.to_string()
@@ -808,15 +820,23 @@ async fn database_native_character_projection_and_failure_rollback()
         .bind(account)
         .execute(&s.pool)
         .await?;
-    assert_eq!(
-        s.rotate(
-            response["device_credential"].as_str().unwrap(),
-            client,
-            Purpose::Characters
-        )
-        .await,
-        Err(Failure::Unavailable)
+    let next = roster(
+        response["device_credential"]
+            .as_str()
+            .ok_or("rotated credential")?,
     );
+    let (status, _) = server
+        .post_body("/native-characters", &next, &operation)
+        .await;
+    assert_eq!(status, 503);
+    sqlx::query("UPDATE account_character_snapshots SET invalid=false WHERE account_id=$1")
+        .bind(account)
+        .execute(&s.pool)
+        .await?;
+    let (status, body) = server
+        .post_body("/native-characters", &next, &operation)
+        .await;
+    assert_eq!(status, 200, "{body}");
     Ok(())
 }
 

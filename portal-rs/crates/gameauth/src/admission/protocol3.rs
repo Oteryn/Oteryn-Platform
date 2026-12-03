@@ -10,10 +10,8 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-/// Default-off protocol 3 switch on the issuer (§19.1).
-pub const PROTOCOL3_ENABLED: &str = "PORTAL_NATIVE_PROTOCOL3_ENABLED";
-/// Default-off recovery switch: handle issuance here and `native-recoveries`.
-pub const RECOVERY_ENABLED: &str = "PORTAL_NATIVE_RECOVERY_ENABLED";
+pub use oteryn_internal_api::identity_config::{PROTOCOL3_ENABLED, RECOVERY_ENABLED};
+
 /// Handle lifetime H in seconds, 3600..=43200, default 43200 (U20).
 pub const HANDLE_LIFETIME_SECONDS: &str = "PORTAL_NATIVE_RECOVERY_HANDLE_LIFETIME_SECONDS";
 /// Device binding (§19.15), default on; `false` is accepted only in `testing`.

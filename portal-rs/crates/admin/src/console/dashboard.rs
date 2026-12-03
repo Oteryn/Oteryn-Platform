@@ -1,7 +1,7 @@
 //! Platform-owned daily metrics; UTC boundaries and separate totals per currency.
 use super::{DisplayRecord, Section, text};
 use sqlx::PgPool;
-pub const PERMISSION: &str = "game.ops.read";
+pub const PERMISSION: &str = crate::audit::BINDING_ALARM_PERMISSION.as_str();
 
 pub(super) async fn section(pool: &PgPool, lang: &str) -> Section {
     let mut section = Section {

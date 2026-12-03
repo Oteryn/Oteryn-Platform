@@ -18,7 +18,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 #[path = "web_backend.rs"]
-mod backend;
+pub(crate) mod backend;
 pub use backend::{Access, Backend, Buy, Domain, TopUps, configured as configured_backend};
 #[path = "web_history.rs"]
 mod history_view;
@@ -279,12 +279,11 @@ pub fn configured_router_with_topups_from(
             && wallet_enabled,
     };
     let origins = get("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
-    let purchases = flags.purchases.then(|| {
-        Arc::new(crate::purchase::database(
-            pool.clone(),
-            settings,
-            enabled("OTERYN_PREMIUM_ENABLED"),
-        )) as Arc<dyn Buy>
+    let purchases = (settings.valid() && roster_authority.is_some()).then(|| {
+        Arc::new(
+            crate::purchase::database(pool.clone(), settings, enabled("OTERYN_PREMIUM_ENABLED"))
+                .with_browser_roster_authority(roster_authority.clone()),
+        ) as Arc<dyn Buy>
     });
     let roster_authority = roster_authority.filter(|_| {
         get("PORTAL_LCFA_INTERNAL_IDENTITY").is_some_and(|identity| {
@@ -566,6 +565,7 @@ struct PackageView {
 <p class="op-alert">{{ test_banner }}</p>
 {% if let Some(c) = checkout %}<dl><dt>{{ package_label }}</dt><dd>{{ c.package.key }}</dd><dt>{{ coins_label }}</dt><dd>{{ c.package.coins }}</dd><dt>{{ payment_amount }}</dt><dd>{{ checkout_price }}</dd></dl>{% if !checkout_quote.is_empty() %}<p>{{ checkout_quote }}</p>{% endif %}
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/test-checkout/{{ operation }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" name="action" value="pay">{{ test_pay }}</button><button class="op-button" name="action" value="reject">{{ test_reject }}</button><button class="op-button" name="action" value="cancel">{{ test_cancel }}</button></form>{% endif %}{% endif %}
+{% if let Some(id) = retry_checkout %}<form method="post" action="/{{ lang }}/shop/test-checkout/{{ id }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" name="action" value="pay">{{ test_retry_delivery }}</button></form>{% endif %}
 {% if shop_navigation %}<a href="/{{ lang }}/shop/coins">{{ coins }}</a>{% endif %}
 {% else if section == "shop" %}
 {% if let Some(filter) = offer_filter %}
@@ -585,6 +585,7 @@ struct PackageView {
 <label class="op-field">{{ own_transfer_label }}<input class="op-input" value="{{ own_transfer_id }}" readonly aria-describedby="transfer-id-hint"></label><p id="transfer-id-hint">{{ transfer_hint }}</p>
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/transfer"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ operation }}"><label class="op-field">{{ recipient }}<input class="op-input" name="recipient" minlength="36" maxlength="36" pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" required></label><label class="op-field">{{ amount }}<input class="op-input" name="amount" inputmode="numeric" pattern="[1-9][0-9]*" required></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_transfer %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}
 {% else if section == "coins" %}
+{% if let Some(id) = retry_checkout %}<form method="post" action="/{{ lang }}/shop/test-checkout/{{ id }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" name="action" value="pay">{{ test_retry_delivery }}</button></form>{% endif %}
 {% if !checkout_quote.is_empty() %}<p>{{ checkout_quote }}</p>{% endif %}{% if enabled %}{% for package in packages %}<form method="post" class="op-card op-stack" action="/{{ lang }}/shop/coins"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ package.operation }}"><input type="hidden" name="package" value="{{ package.key }}"><h2>{{ package.heading }}</h2><p>{{ package.price }}</p><p>{{ top_up_hint }}</p><button class="op-button">{{ buy }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endfor %}{% else %}<p>{{ unavailable }}</p>{% endif %}
 {% else if section == "history" %}
 {% include "store/history.html" %}
@@ -600,6 +601,8 @@ struct Page {
     checkout: Option<Checkout>,
     test_banner: String,
     test_pay: String,
+    test_retry_delivery: String,
+    retry_checkout: Option<Uuid>,
     test_reject: String,
     test_cancel: String,
     package_label: String,
@@ -671,6 +674,8 @@ impl Page {
             checkout: None,
             test_banner: l.text("test-banner"),
             test_pay: l.text("test-pay"),
+            test_retry_delivery: l.text("test-retry-delivery"),
+            retry_checkout: None,
             test_reject: l.text("test-reject"),
             test_cancel: l.text("test-cancel"),
             package_label: l.text("package"),
@@ -854,6 +859,7 @@ async fn coins(
             match s.backend.checkout(account, id, None).await {
                 Ok(Some(checkout)) => {
                     p.message = locale.text(&checkout.status);
+                    p.retry_checkout = (s.flags.top_ups && checkout.retry_delivery).then_some(id);
                     if s.coin_maturity && checkout.status == "checkout-credited" {
                         // The legacy sandbox checkout credits eligible coins at posting.
                         // Read the committed posting time only for this authenticated payer.

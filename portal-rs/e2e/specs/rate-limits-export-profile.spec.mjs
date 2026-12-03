@@ -90,13 +90,18 @@ async function profileForm(page, lang, account) {
   const target = `/${lang}/account/characters/${encodeURIComponent(name)}/profile`;
   expect((await page.goto(target, {waitUntil: 'domcontentloaded'})).status()).toBe(200);
   const form = page.locator('main form');
-  const fields = await form.evaluate(element => Object.fromEntries(new FormData(element)));
+  const readFields = () => form.evaluate(element => Object.fromEntries(new FormData(element)));
+  let fields = await readFields();
+  const refresh = async () => {
+    expect((await page.reload({waitUntil: 'domcontentloaded'})).status()).toBe(200);
+    fields = await readFields();
+  };
   const options = (comment, source) => ({
     form: {...fields, comment},
     headers: {origin: new URL(page.url()).origin, ...source},
     maxRedirects: 0,
   });
-  return {target, form, options};
+  return {target, form, options, refresh};
 }
 
 const QUOTA_ROLLOVER_TIMEOUT = 35_000;
@@ -170,7 +175,7 @@ test('profile comment validates submissions and refuses writes over quota', asyn
   test.setTimeout(110_000);
   const lang = info.project.metadata.locale;
   const account = await loginSeededAccount(page, lang);
-  const {target, form, options} = await profileForm(page, lang, account);
+  const {target, form, options, refresh} = await profileForm(page, lang, account);
   const source = testSource();
   const counters = () => quotaCounters('character-profile-update', account, source);
   const before = await counters();
@@ -184,6 +189,7 @@ test('profile comment validates submissions and refuses writes over quota', asyn
     const response = await page.request.post(target, options(`Allowed comment ${index}`, source));
     expect(response.status()).toBe(303);
     expect(response.headers().location).toBe(target);
+    await refresh();
   }
   expect((await counters()).map(row => row.count)).toEqual(['10', '10']);
   await expectThrottle(await page.request.put(target, options('Refused comment', testSource())), lang, 60);
@@ -271,9 +277,10 @@ sharedIpTest('the same IP exhausts the profile budget across distinct authentica
   expect(await foreignCounters()).toEqual(beforeForeign);
 
   await startQuotaWindow(60);
-  for (const {page, profile: {target, options}} of actors.slice(0, 3)) {
+  for (const {page, profile: {target, options, refresh}} of actors.slice(0, 3)) {
     for (let index = 0; index < 10; index++) {
       expect((await page.request.post(target, options(`Comment ${index}`, sharedSource))).status()).toBe(303);
+      await refresh();
     }
   }
   const {page, profile: {target, options, form}} = actors[3];

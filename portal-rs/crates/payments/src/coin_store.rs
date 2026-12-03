@@ -577,7 +577,16 @@ impl CoinPurchases {
         {
             return Err(CoinError::Unavailable);
         }
-        Ok(())
+        self.checkout_configured()
+    }
+
+    fn checkout_configured(&self) -> Result<(), CoinError> {
+        match &self.provider {
+            CoinProvider::Stripe(provider) if !provider.checkout_ready => {
+                Err(CoinError::Unavailable)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The payer always comes from the token, never from the request.
@@ -1128,6 +1137,7 @@ impl CoinPurchases {
         if let Some(existing) = self.find(payer, request.request_id).await? {
             return self.replay(payer, existing, request).await;
         }
+        self.checkout_configured()?;
         if let Some(character) = request.character_id {
             self.owned(payer, character).await?;
         }
@@ -2135,8 +2145,7 @@ pub struct PurchaseHold {
     pub hold_id: Uuid,
     pub order_id: Uuid,
     pub reason: String,
-    /// Coins of the held reversal still owed (`coins - debited` less what
-    /// credits have repaid), 0 if none.
+    /// Outstanding payer debt linked to the held order after repayments.
     pub debt_coins: i64,
 }
 
@@ -2193,6 +2202,12 @@ pub async fn release_purchase_hold_in(
     hold: Uuid,
     reason: &str,
 ) -> Result<Option<PurchaseHold>, sqlx::Error> {
+    // Wallet credits and capture reversals use this lock before changing the
+    // debt. Read the snapshot in a new statement after acquiring it.
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(account)
+        .execute(&mut *connection)
+        .await?;
     let row: Option<(Uuid, Uuid, String, i64)> = sqlx::query_as(
         "WITH released AS (DELETE FROM coin_purchase_holds WHERE account_id=$1 AND hold_id=$5 RETURNING account_id,order_id,reason,created_at,hold_id) \
          INSERT INTO coin_purchase_hold_releases (id,account_id,order_id,reason,held_at,released_by,release_reason,debt_coins,hold_id) \
@@ -3374,6 +3389,73 @@ pub(super) mod cutover_tests {
             1
         );
         db.close().await
+    }
+
+    #[tokio::test]
+    async fn postgres_refund_sandbox_recovery_settles_or_acknowledges_dead_jobs() -> TestResult {
+        use crate::refund_policy::Dispatch;
+        use oteryn_db::outbox::{self, Cleanup};
+
+        for settled in [false, true] {
+            let mut db = Fixture::open().await?;
+            db.service.coin_maturity = true;
+            let purchases = crate::coin_store::CoinPurchases::new(
+                db.pool.clone(),
+                db.service.settings.clone(),
+                TestProvider::new(&[9; 32])?,
+                Arc::new(Host(db.pool.clone())),
+            )
+            .with_test_maturity()
+            .with_test_refunds("testing");
+            let order = purchases
+                .create_order(db.payer, &db.request().await?)
+                .await?;
+            purchases
+                .sandbox_complete(db.payer, order.order_id, true)
+                .await?;
+            let key = Uuid::now_v7();
+            assert!(
+                purchases
+                    .refund_order(db.payer, order.order_id, key, 101)
+                    .await
+                    .is_err()
+            );
+            let booking = purchases
+                .refund_order(db.payer, order.order_id, key, 100)
+                .await?;
+            let dispatch = Dispatch::for_checkout(db.pool.clone(), "testing".into(), None);
+            let job = outbox::claim(&db.pool, 1, 60).await?.remove(0);
+            if settled {
+                dispatch.deliver(&job).await?;
+            }
+            sqlx::query("UPDATE outbox SET state='dead',attempts=max_attempts,leased_until=NULL WHERE id=$1")
+                .bind(job.id).execute(&db.pool).await?;
+            let recovery = Dispatch::configured_recovery(db.pool.clone(), |key| match key {
+                "OTERYN_ENV" => Some("testing".into()),
+                "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
+                "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example".into()),
+                _ => None,
+            })
+            .ok_or("sandbox refund recovery is not configured")?;
+            recovery.clean().await?;
+            recovery.clean().await?;
+            let (job_state, order_state, receipts): (String, String, i64) = sqlx::query_as(
+                "SELECT j.state,o.state,(SELECT count(*) FROM audit_log WHERE request_id=$3
+                  AND action='coin_purchase.refund_dispatched')
+                 FROM outbox j,coin_purchase_orders o WHERE j.id=$1 AND o.id=$2",
+            )
+            .bind(job.id)
+            .bind(order.order_id)
+            .bind(booking.request_id)
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(
+                (job_state.as_str(), order_state.as_str(), receipts),
+                ("done", "refunded", 1)
+            );
+            db.close().await?;
+        }
+        Ok(())
     }
 
     #[tokio::test]

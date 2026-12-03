@@ -1,32 +1,28 @@
 # Weekly reports and private annotations
 
-`Reports` is the T82 service. `http::router` accepts an explicitly supplied service;
-`http::configured_router` defaults to disabled and uses `DenySource`. No public
-character projection, browser account ID or direct Game database can supply authority.
-The binary mounts the configured router. `OTERYN_JOURNAL_REPORTS_ENABLED=true`
-only enables the surface: it cannot enable the missing source adapter.
+`Reports` is the T82 service. `http::router` accepts an explicitly supplied service.
+The binary mounts `http::configured_router`, which uses the private G-9 source
+and defaults to disabled. Report and annotation authority comes from private
+journal evidence and current Platform ownership fences.
 
-## Dependency integration
+## Source and delivery
 
-T73 was not present at implementation time. Its adapter must implement
-`JournalSource` from accepted, private, complete journal projections. `snapshot`
-must establish current account privacy, authoritative transfer cut, restore
-fences, accepted retention and contiguous coverage of the requested interval,
-including known-empty intervals. It must fence response publication at an
-ownership/privacy change; a boolean copied from a historical row is insufficient.
-`authorize` applies the same requirements to a session or character annotation.
-Unknown source evidence denies access. A source outage is unavailable, not empty.
-The default source denies every operation. No ingest wire is invented here;
-G-9/G-10/G-11 ingestion belongs to the upstream private journal boundary.
+A weekly snapshot must prove current account privacy, authoritative transfer cut,
+restore fences, retention and coverage of the requested interval, including
+known-empty intervals. The source must fence response publication at an
+ownership or privacy change. G-9 proves a revision prefix. Its timestamps carry
+no ordering guarantee and it has no time watermark. With the configured adapter,
+HTML shows the localized unavailable page and a link to private weekly notes,
+and downloads return 503. Session and character annotations still use current
+ownership, restore, retention and session completeness checks.
 
-T36 is used through its public `Notifications` API. A worker with a qualified
-source can invoke `email_week` once a completed week is ready. The operation
-requires both default-off flags, a report opt-in and the existing optional News
-email preference. It deduplicates account/week in the same transaction as the
-notification outbox. Mail contains a sign-in link only, never counts, drops or
-notes. Report opt-out prevents new enqueues; already queued links remain governed
-by T36's delivery-time account and News consent checks. An independent journal
-mail category and scheduling registration require the notification owner.
+The weekly worker schedules reference-only email for a completed, proven week.
+It requires both flags, a report opt-in and the optional News preference. It
+deduplicates account/week in the same transaction as the outbox job. Delivery
+rechecks weekly evidence and holds the current verified address and both
+consents through the bounded SMTP handoff under a live outbox claim. Weekly
+SMTP jobs allow one attempt because SMTP can accept mail without returning an
+acknowledgement. An interrupted attempt can leave the report email undelivered.
 
 T09 has no section-provider registry. `export_notes` is the composition seam for
 its owner-scoped export; `weekly` provides retained session/drop projections.
@@ -54,19 +50,33 @@ this task does not edit identity implementation files.
   revisions are decimal strings. Zero hunting duration is valid and no rate is
   invented. CSV uses CRLF, quotes all cells and neutralizes formula-leading cells.
 
+## Scheduled delivery
+
+The configured SMTP worker rechecks report and News consent before recording its
+handoff. Source and storage failures before handoff use the outbox retry budget.
+Once the worker has durably recorded the start of a handoff, it will never
+automatically submit that account/week again. If SMTP or the worker loses the
+acknowledgment, the outbox records an unconfirmed handoff for investigation.
+This also covers an interruption between recording the handoff and calling SMTP.
+The migration treats attempts made by the old worker as unconfirmed. Drain old
+weekly-email workers before migration so they cannot claim work during the cutover.
+
 ## Browser surface
 
-Both `pl` and `en` expose `/account/journal/reports` with a required `week` Unix
-second timestamp. `format=json` downloads the report; `format=csv` with
-`dataset=sessions` or `dataset=drops` selects a CSV. Unknown formats deny.
+Both `pl` and `en` expose `/account/journal/reports`. The optional `week` Unix
+second timestamp defaults to the most recent closed UTC week. `format=json`
+downloads the report. `format=csv` with `dataset=sessions` or `dataset=drops`
+selects a CSV. Unknown formats deny.
 `reports/notes?kind=session|character&id=<uuid7>` reads or updates a plain-text
 annotation; POST requires the current session CSRF token, and empty text deletes.
 `reports/notes/export` downloads authorized notes. `reports/email` updates the
 report opt-in through CSRF-protected POST. Only an active verified account with a
 current browser session can use the surface. All responses are private/no-store.
-Foreign targets return 404 and malformed or excessive notes return 422.
+Foreign targets return 404 and malformed or excessive notes return 422. Note
+and preference forms carry an edit revision. A newer accepted edit invalidates
+older forms for that account and editor, including a note cleared in another tab.
+A stale revision returns 409.
 
 The annotation tables cascade on account erasure. A journal adapter must suppress
 expired/deleted targets immediately and coordinate annotation payload purging with
-its retention job before activation. No upstream ingestion or mail scheduler is
-activated by this task.
+its retention job before activation.

@@ -157,7 +157,12 @@ async fn page(
     let lang = language(&lang)?;
     let account = session.account_id().await;
     let attempt = crate::login_http::LoginAttempt::parse(&uri, false)?;
-    attempt.target(&session).await?;
+    let target = attempt.target(&session).await?;
+    if account.is_some()
+        && let Some(target) = target
+    {
+        return Ok(Redirect::to(&target).into_response());
+    }
     let ids = if let Some(id) = account {
         service.list(id).await.map_err(|error| match error {
             Error::Refused => StatusCode::FORBIDDEN,
@@ -320,7 +325,6 @@ async fn end_register(
 ) -> Result<serde_json::Value, Error> {
     let account = session.account_id().await.ok_or(Error::Refused)?;
     service.finish_registration(binding, account, input).await?;
-    session::rotate(session, PrivilegeChange::Logout).await?;
     let lang = path.get("lang").ok_or(Error::Refused)?;
     Ok(serde_json::json!({"ok":true, "location":format!("/{lang}/login")}))
 }
@@ -380,7 +384,7 @@ async fn end_authenticate(
     .await?;
     let valid = service.authentication_current(&proof).await;
     if !matches!(valid, Ok(true)) {
-        session::rotate(session, PrivilegeChange::Logout).await?;
+        session.retire(None).await?;
         valid?;
         return Err(Error::Refused);
     }
@@ -438,7 +442,6 @@ async fn remove(
         let binding = session.csrf_token().await?;
         let account = confirm(&service, &session, input).await?;
         service.remove_authorized(&binding, account, id).await?;
-        session::rotate(&session, PrivilegeChange::Logout).await?;
         Ok(serde_json::json!({"ok":true}))
     }
     .await;

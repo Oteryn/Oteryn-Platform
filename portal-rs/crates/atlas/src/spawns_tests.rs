@@ -326,6 +326,75 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
         .status(),
         StatusCode::NO_CONTENT
     );
+    // The first response can be lost before the browser observes it. Replays
+    // must work after switching the active publication.
+    for (path, text) in [
+        ("/atlas/private-markers", "A replayed marker"),
+        ("/atlas/map-reports", "A replayed report"),
+    ] {
+        let operation = Uuid::now_v7();
+        let input = serde_json::json!({
+            "operation_id": operation, "version": version, "x": 100, "y": 200,
+            "floor": 7, "text": text
+        });
+        let payload = input.to_string();
+        let first = call(&app, "POST", path, Some(&other), Some(&csrf), &payload).await?;
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let first = axum::body::to_bytes(first.into_body(), 8192).await?;
+        let replacement = publish_test_map(&pool, directory.path()).await?;
+        assert_ne!(replacement, version);
+        let replay = call(&app, "POST", path, Some(&other), Some(&csrf), &payload).await?;
+        assert_eq!(replay.status(), StatusCode::CREATED);
+        assert_eq!(axum::body::to_bytes(replay.into_body(), 8192).await?, first);
+        let mut changed = input;
+        changed["x"] = serde_json::json!(101);
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                path,
+                Some(&other),
+                Some(&csrf),
+                &changed.to_string()
+            )
+            .await?
+            .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            call(&app, "POST", path, Some(&other), None, &payload)
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "POST", path, Some(&token), Some(&csrf), &payload)
+                .await?
+                .status(),
+            StatusCode::CONFLICT
+        );
+        sqlx::query("UPDATE world_active_version SET version_id=$1 WHERE singleton")
+            .bind(version)
+            .execute(&pool)
+            .await?;
+    }
+    let rows: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM atlas_private_markers WHERE account_id=$1),
+                (SELECT count(*) FROM atlas_map_reports WHERE account_id=$1)",
+    )
+    .bind(second)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(rows, (1, 1));
+    sqlx::query("DELETE FROM atlas_private_markers WHERE account_id=$1")
+        .bind(second)
+        .execute(&pool)
+        .await?;
+    sqlx::query("DELETE FROM atlas_map_reports WHERE account_id=$1")
+        .bind(second)
+        .execute(&pool)
+        .await?;
+
     let report_versions: Vec<Option<Uuid>> =
         sqlx::query_scalar("SELECT world_version_id FROM atlas_map_reports WHERE account_id=$1")
             .bind(first)
@@ -563,7 +632,8 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
             "spawn": "public",
             "cell": {"x": 102, "y": 200, "floor": 7},
             "creature": "visible",
-            "respawn_ms": null
+            "respawn_ms": null,
+            "wiki_link": false
         }])
     );
 

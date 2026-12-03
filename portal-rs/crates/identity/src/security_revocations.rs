@@ -44,9 +44,15 @@ impl Settings {
 pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::ConfigError> {
     let mut bindings = Vec::new();
     let mut own = false;
+    use oteryn_internal_api::identity_config;
+    let locator_enabled = identity_config::locator_enabled(|name| {
+        vars.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, raw)| raw.as_str())
+    });
     for (key, raw) in vars {
-        if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Map)
+        if identity_config::shape(key.as_str(), locator_enabled)
+            == Some(identity_config::Shape::Map)
         {
             let Value::Object(members) =
                 canonical::decode(raw.as_bytes(), 131072, 4).map_err(|_| guard::ConfigError)?
@@ -59,8 +65,8 @@ pub fn identities(vars: Vec<(String, String)>) -> Result<IdentityMap, guard::Con
                     group: key.clone(),
                 });
             }
-        } else if oteryn_internal_api::identity_config::shape(key.as_str())
-            == Some(oteryn_internal_api::identity_config::Shape::Single)
+        } else if identity_config::shape(key.as_str(), locator_enabled)
+            == Some(identity_config::Shape::Single)
         {
             let dedicated = key == IDENTITY_KEY;
             own |= dedicated;
@@ -93,11 +99,25 @@ fn dns_name(name: &str) -> bool {
         })
 }
 
-pub fn configured_router(pool: PgPool) -> Router {
-    let identities = identities(std::env::vars().collect());
-    let mut settings = Settings::from_lookup(|key| std::env::var(key).ok());
+fn qualified(mut get: impl FnMut(&str) -> Option<String>) -> (Settings, IdentityMap) {
+    let mut settings = Settings::from_lookup(&mut get);
+    use oteryn_internal_api::identity_config::{self, PROTOCOL3_ENABLED, RECOVERY_ENABLED};
+    let bindings = identity_config::keys()
+        .chain(["OTERYN_ENV", PROTOCOL3_ENABLED, RECOVERY_ENABLED])
+        .filter_map(|key| get(key).map(|value| (key.to_owned(), value)))
+        .collect();
+    let identities = identities(bindings);
     settings.enabled &= identities.is_ok();
-    router(pool, settings, Arc::new(identities.unwrap_or_default()))
+    (settings, identities.unwrap_or_default())
+}
+
+pub fn export_available(lookup: impl FnMut(&str) -> Option<String>) -> bool {
+    qualified(lookup).0.enabled
+}
+
+pub fn configured_router(pool: PgPool) -> Router {
+    let (settings, identities) = qualified(|key| std::env::var(key).ok());
+    router(pool, settings, Arc::new(identities))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

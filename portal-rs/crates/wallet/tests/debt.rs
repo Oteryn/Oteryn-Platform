@@ -1251,12 +1251,16 @@ async fn postgres_credential_hold_migration_preserves_existing_events_and_lifts(
     .await?;
     assert_eq!(legacy, 2);
 
-    let mut migrator = db.pool.acquire().await?;
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let upgrade = Database::pool(&url, &db.schema, 1, false).await;
+    let mut migrator = upgrade.acquire().await?;
     sqlx::query("SELECT set_config('oteryn.wallet_sensitive_hold_hours','12',false)")
         .execute(&mut *migrator)
         .await?;
-    oteryn_db::MIGRATOR.run(&mut *migrator).await?;
+    let result = oteryn_db::MIGRATOR.run(&mut *migrator).await;
     drop(migrator);
+    upgrade.close().await;
+    result?;
 
     let stale: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM wallet_credential_holds WHERE account_id=$1 AND event_key=ANY($2)",

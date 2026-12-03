@@ -33,6 +33,24 @@ pub struct Preferences {
     pub choices: Choices,
 }
 
+impl Preferences {
+    pub fn baseline(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update([
+            u8::from(self.choices.news.0),
+            u8::from(self.choices.news.1),
+            u8::from(self.choices.support.0),
+            u8::from(self.choices.support.1),
+            u8::from(self.choices.events),
+            u8::from(self.choices.forum_digest),
+            self.choices.operational.map_or(2, u8::from),
+        ]);
+        hash.update(self.language.as_bytes());
+        format!("{:x}", hash.finalize())
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct PreferenceRow {
     language: String,
@@ -45,6 +63,13 @@ pub async fn current(
     pool: &PgPool,
     account: AccountId,
 ) -> Result<Option<Preferences>, sqlx::Error> {
+    current_in(pool, account).await
+}
+
+async fn current_in<'a>(
+    db: impl sqlx::PgExecutor<'a>,
+    account: AccountId,
+) -> Result<Option<Preferences>, sqlx::Error> {
     let rows: Vec<PreferenceRow> = sqlx::query_as(
         "SELECT coalesce(a.mail_locale, a.locale) AS language, p.category, p.email_enabled, p.portal_enabled
          FROM accounts a
@@ -52,7 +77,7 @@ pub async fn current(
          WHERE a.id = $1 AND a.status = 'active' AND a.email_verified_at IS NOT NULL",
     )
     .bind(account)
-    .fetch_all(pool)
+    .fetch_all(db)
     .await?;
     let Some(first) = rows.first() else {
         return Ok(None);
@@ -87,6 +112,33 @@ pub async fn save(
     language: Option<MailLanguage>,
     choices: Choices,
 ) -> Result<bool, sqlx::Error> {
+    Ok(save_inner(pool, actor, language, choices, None).await? == SaveOutcome::Saved)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    Refused,
+    Conflict,
+}
+
+pub async fn save_at_baseline(
+    pool: &PgPool,
+    actor: &MutationActor,
+    language: Option<MailLanguage>,
+    choices: Choices,
+    baseline: &str,
+) -> Result<SaveOutcome, sqlx::Error> {
+    save_inner(pool, actor, language, choices, Some(baseline)).await
+}
+
+async fn save_inner(
+    pool: &PgPool,
+    actor: &MutationActor,
+    language: Option<MailLanguage>,
+    choices: Choices,
+    baseline: Option<&str>,
+) -> Result<SaveOutcome, sqlx::Error> {
     let mut tx = pool.begin().await?;
     oteryn_db::mutation_budget(&mut tx).await?;
     let account = actor.account;
@@ -100,7 +152,22 @@ pub async fn save(
     .await?
     .is_some();
     if !eligible || !actor.live(&mut tx).await? {
-        return Ok(false);
+        return Ok(SaveOutcome::Refused);
+    }
+    if let Some(baseline) = baseline {
+        // Some unsubscribe mutations only lock a preference row. Fence those
+        // writers as well as settings and locale updates under the account lock.
+        sqlx::query(
+            "SELECT category FROM account_notification_prefs WHERE account_id=$1
+                     ORDER BY category FOR UPDATE",
+        )
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
+        let current = current_in(&mut *tx, account).await?;
+        if current.is_none_or(|current| baseline != current.baseline()) {
+            return Ok(SaveOutcome::Conflict);
+        }
     }
     let mut categories = vec!["news", "support"];
     let mut email = vec![choices.news.0, choices.support.0];
@@ -140,7 +207,7 @@ pub async fn save(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(SaveOutcome::Saved)
 }
 
 #[cfg(test)]

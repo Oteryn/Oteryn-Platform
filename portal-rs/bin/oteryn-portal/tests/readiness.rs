@@ -200,7 +200,9 @@ async fn check_monitoring_routes(
     let issuer = TcpListener::bind("127.0.0.1:0")?;
     let address = public.local_addr()?;
     let issuer_address = issuer.local_addr()?;
-    drop((public, issuer));
+    // Keep the disabled admission bind occupied throughout public startup.
+    drop(public);
+    let issuer_keys = tempfile::tempdir()?;
     let mut serve = Role(
         Command::new(env!("CARGO_BIN_EXE_oteryn-portal"))
             .env_clear()
@@ -209,6 +211,23 @@ async fn check_monitoring_routes(
             .env("OTERYN_BIND", address.to_string())
             .env("OTERYN_PUBLIC_ORIGIN", format!("http://{address}"))
             .env("PORTAL_NATIVE_ADMISSION_BIND", issuer_address.to_string())
+            .env(
+                "PORTAL_GATEWAY_TOKEN_SHA256_FILE",
+                issuer_keys.path().join("missing-hash"),
+            )
+            .env("PORTAL_NATIVE_ADMISSION_GRANTS_ENABLED", "true")
+            .env(
+                "PORTAL_NATIVE_ADMISSION_KEY_CUSTODY_FILE",
+                issuer_keys.path().join("missing-custody"),
+            )
+            .env(
+                "PORTAL_NATIVE_ADMISSION_KEY_WRAPPING_KEY_FILE",
+                issuer_keys.path().join("missing-wrapping"),
+            )
+            .env(
+                "GAME_AUTH_NATIVE_EVIDENCE_HIGH_WATER_DIRECTORY",
+                issuer_keys.path(),
+            )
             .env("OTERYN_METRICS_TOKEN", "synthetic-observer-token")
             .arg("serve")
             .stdout(Stdio::null())
@@ -383,6 +402,11 @@ async fn release_gateway_uses_the_flagged_issuer_readiness_and_times_out()
     assert!(!check()?.status.success());
     drop(protocol3);
 
+    std::fs::write(token.path(), "wrong-test-token")?;
+    assert!(!check()?.status.success());
+    std::fs::write(token.path(), "synthetic-test-token")?;
+    state.store(302, Ordering::Relaxed);
+    assert!(!check()?.status.success());
     state.store(503, Ordering::Relaxed);
     let mut disabled = start(&[])?;
     wait_for_gateway(&mut disabled, address).await?;

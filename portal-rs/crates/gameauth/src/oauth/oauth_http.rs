@@ -134,7 +134,7 @@ async fn refused(state: &HttpState, account: Option<Uuid>, error: Error) -> Resp
     path = "oauth/consent.html",
     config = "../../templates/oauth/askama.toml"
 )]
-struct ConsentPage {
+struct ConsentPage<'a> {
     lang: String,
     title: String,
     description: String,
@@ -142,7 +142,7 @@ struct ConsentPage {
     deny: String,
     csrf: String,
     skip: String,
-    request: Authorization,
+    request: &'a Authorization,
 }
 fn texts(language: &str, scope: &str) -> Result<[String; 5], Error> {
     let source = if language == "en" {
@@ -271,7 +271,7 @@ async fn show(
             deny,
             csrf: browser.csrf,
             skip,
-            request,
+            request: &request,
         };
         let mut response = Html(page.render().map_err(|_| Error::Unavailable)?).into_response();
         response.extensions_mut().insert(ConsentOrigin(origin));

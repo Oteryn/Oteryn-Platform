@@ -1825,3 +1825,106 @@ async fn wiki_article_footer_follows_published_translation_slug() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn postgres_staff_refuses_second_published_binding() {
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = db.app();
+    let (cookie, csrf) = editor_session(&app).await;
+    let mut articles = Vec::new();
+    // Exercise the extended storage path as well as the ordinary short key.
+    for binding in [
+        "items:test".to_owned(),
+        format!("items:{}", "a".repeat(300)),
+    ] {
+        for suffix in ["first", "second"] {
+            let slug = format!("{}-{suffix}", articles.len());
+            let form = format!(
+                "pl_title=Poradnik&pl_slug={slug}&pl_summary=Opis&pl_markdown=Dragon&en_title=Guide&en_slug={slug}&en_summary=Summary&en_markdown=Dragon"
+            );
+            let response = post(app.clone(), ARTICLES, &cookie, &csrf, &form).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            let edit = response.headers()[header::LOCATION].to_str().unwrap();
+            let article = edit.strip_suffix("/edit").unwrap().to_owned();
+            let edit = format!("{form}&lock_version=1&entity_key={binding}");
+            assert_eq!(
+                post(app.clone(), &article, &cookie, &csrf, &edit)
+                    .await
+                    .status(),
+                StatusCode::SEE_OTHER
+            );
+            assert_eq!(
+                post(
+                    app.clone(),
+                    &format!("{article}/submit-review"),
+                    &cookie,
+                    &csrf,
+                    "lock_version=2"
+                )
+                .await
+                .status(),
+                StatusCode::SEE_OTHER
+            );
+            let status = if suffix == "first" {
+                StatusCode::SEE_OTHER
+            } else {
+                StatusCode::CONFLICT
+            };
+            assert_eq!(
+                post(
+                    app.clone(),
+                    &format!("{article}/publish"),
+                    &cookie,
+                    &csrf,
+                    "lock_version=3"
+                )
+                .await
+                .status(),
+                status
+            );
+            articles.push((article, slug));
+        }
+    }
+    for lang in ["pl", "en"] {
+        for (index, (_, slug)) in articles.iter().enumerate() {
+            let status = if index % 2 == 0 {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(
+                get(app.clone(), &format!("/{lang}/wiki/articles/{slug}"))
+                    .await
+                    .status(),
+                status
+            );
+        }
+    }
+    let (first, _) = &articles[0];
+    let (second, _) = &articles[1];
+    assert_eq!(
+        post(
+            app.clone(),
+            &format!("{first}/unpublish"),
+            &cookie,
+            &csrf,
+            "lock_version=4"
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        post(
+            app,
+            &format!("{second}/publish"),
+            &cookie,
+            &csrf,
+            "lock_version=3"
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    db.close().await;
+}
