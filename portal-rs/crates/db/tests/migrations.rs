@@ -260,6 +260,47 @@ async fn reward_due_index_migration_leaves_reads_available()
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+#[tokio::test]
+async fn account_value_snapshot_excludes_character_enforcement() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        migrate(&pool).await?;
+        let account: sqlx::types::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES ('eligibility@example.invalid','fixture','active','en',now()) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let restriction = |profile: Option<&str>| {
+            sqlx::query(
+                "INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,
+                                       created_by,enforcement_profile,enforcement_character_id)
+                 VALUES ($1,'restriction','active','Test restriction',now(),now()+interval '1 hour',
+                         $1,$2,CASE WHEN $2 IS NOT NULL THEN uuidv7() END)",
+            )
+            .bind(account)
+            .bind(profile.map(str::to_owned))
+            .execute(&pool)
+        };
+        let eligibility = || {
+            sqlx::query_scalar::<_, Option<String>>("SELECT account_value_snapshot_restriction($1)")
+                .bind(account)
+                .fetch_one(&pool)
+        };
+        restriction(Some("MUTE")).await?;
+        let character_only = eligibility().await?;
+        restriction(None).await?;
+        let with_account_level = eligibility().await?;
+        Ok::<_, Box<dyn std::error::Error>>((character_only, with_account_level))
+    }
+    .await;
+    drop_migration_database(root, pool, database).await?;
+    let (character_only, with_account_level) = result?;
+    assert_eq!(character_only, None);
+    assert_eq!(with_account_level.as_deref(), Some("sanction"));
+    Ok(())
+}
+
 async fn create_migration_database() -> TestResult<(PgConnection, PgPool, String)> {
     let options: PgConnectOptions = std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
     let mut root = PgConnection::connect_with(&options).await?;

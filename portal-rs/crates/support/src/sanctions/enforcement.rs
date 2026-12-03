@@ -1901,6 +1901,19 @@ impl Backend for BrowserJournal {
             })?;
             (revision, expires, None)
         } else {
+            let policy_revision = match intent {
+                Intent::Apply => 1,
+                _ => {
+                    let head = previous.as_ref().ok_or(BrowserError::Conflict)?;
+                    sqlx::query_scalar(
+                        "SELECT (convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint
+                         FROM support_enforcement_commands WHERE operation_id=$1",
+                    )
+                    .bind(head.operation_id)
+                    .fetch_one(&mut **tx)
+                    .await?
+                }
+            };
             let now_ms = database_now(tx).await?;
             let expires = input
                 .minutes
@@ -1912,7 +1925,7 @@ impl Backend for BrowserJournal {
                 profile,
                 decision_revision: 1,
                 prior_decision_revision: prior,
-                policy_revision: 1,
+                policy_revision,
                 account_id: target.account,
                 character_id: target.character,
                 effective_at_ms: expires.map(|_| now_ms),

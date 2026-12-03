@@ -3,10 +3,19 @@ use crate::sanctions::{EnforcementAction, EnforcementTarget, EnforcementTerms, F
 use oteryn_admin::{console::enforcement::Reason, rbac::CheckContext};
 use sqlx::postgres::PgPoolOptions;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[tokio::test]
 async fn postgres_console_corrects_existing_typed_enforcement() -> TestResult {
+    with_schema(exercise_corrections).await
+}
+
+#[tokio::test]
+async fn postgres_console_revoke_keeps_staff_policy_revision() -> TestResult {
+    with_schema(revoke_staff_sanction).await
+}
+
+async fn with_schema(run: impl AsyncFnOnce(&PgPool) -> TestResult) -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let root = PgPool::connect(&url).await?;
@@ -28,7 +37,7 @@ async fn postgres_console_corrects_existing_typed_enforcement() -> TestResult {
         })
         .connect(&url)
         .await?;
-    let result = exercise_corrections(&pool).await;
+    let result = run(&pool).await;
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
@@ -36,7 +45,7 @@ async fn postgres_console_corrects_existing_typed_enforcement() -> TestResult {
     result
 }
 
-async fn exercise_corrections(pool: &PgPool) -> TestResult {
+async fn character_fixture(pool: &PgPool, role: &str) -> TestResult<(Uuid, Target, Uuid)> {
     oteryn_db::migrate(pool).await?;
     let actor = Uuid::now_v7();
     let account = Uuid::now_v7();
@@ -45,14 +54,128 @@ async fn exercise_corrections(pool: &PgPool) -> TestResult {
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'fixture','active','en',now())")
             .bind(id).bind(format!("{id}@example.invalid")).execute(pool).await?;
     }
-    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='moderator'")
-        .bind(actor).execute(pool).await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key=$2",
+    )
+    .bind(actor)
+    .bind(role)
+    .execute(pool)
+    .await?;
     sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='game',complete_through=extract(epoch FROM clock_timestamp())::bigint,observed_at=extract(epoch FROM clock_timestamp())::bigint WHERE id=1")
         .execute(pool).await?;
     sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES ($1,'game','1','1',0,decode(repeat('00',32),'hex'))")
         .bind(account).execute(pool).await?;
+    let world = Uuid::now_v7();
     sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Test Character','AVAILABLE')")
-        .bind(account).bind(character).bind(Uuid::now_v7()).execute(pool).await?;
+        .bind(account).bind(character).bind(world).execute(pool).await?;
+    Ok((
+        actor,
+        Target {
+            account,
+            character,
+            name: "Test Character".into(),
+        },
+        world,
+    ))
+}
+
+async fn revoke_staff_sanction(pool: &PgPool) -> TestResult {
+    use oteryn_admin::support::{GameSanction, GameSanctionIssuer, GameSanctionProfile};
+    use std::num::NonZeroU16;
+
+    let (actor, target, world) = character_fixture(pool, "game_master_senior").await?;
+    sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at) VALUES($1,$2,$3,1,1,1,1,1,now()-interval '1 hour')")
+        .bind(target.character).bind(target.account).bind(world).execute(pool).await?;
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(pool, actor).await?;
+    crate::test_staff::recent_password(pool, &cookie).await?;
+    let context = CheckContext {
+        account: actor,
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: Some(proof),
+    };
+    let profiles = Profiles::parse(Some(r#"["MUTE"]"#))?;
+    let issuer = StaffIssuer::configured_from(
+        pool.clone(),
+        profiles,
+        Arc::new(oteryn_notify::Notifications {
+            pool: pool.clone(),
+            accounts: Arc::new(oteryn_notify::DenyAccounts),
+            unsubscribe: oteryn_notify::Unsubscribe::new(
+                vec![1; 32],
+                "https://portal.example.test/unsubscribe".into(),
+            )
+            .map_err(|error| error.to_string())?,
+        }),
+        &|key| (key == "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION").then(|| "7".into()),
+    )
+    .ok_or("staff issuer unavailable")?;
+    let apply = Uuid::now_v7();
+    let mut tx = pool.begin().await?;
+    lock_ownership(&mut tx)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    let now = database_now(&mut tx).await? / 1000;
+    issuer
+        .issue(
+            &mut tx,
+            context,
+            apply,
+            &GameSanction {
+                profile: GameSanctionProfile::Mute,
+                target: target.account,
+                character: target.character,
+                reason_code: NonZeroU16::MIN,
+                public_reason: "Chat moderation".into(),
+                moderator_notes: String::new(),
+                effective_at: now - 1,
+                expires_at: now + 600,
+            },
+        )
+        .await?;
+    tx.commit().await?;
+
+    let (stream, position, policy_revision): (Uuid, i64, i64) = sqlx::query_as(
+        "SELECT sanction_stream_id,position,(convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint
+         FROM support_enforcement_commands WHERE operation_id=$1",
+    ).bind(apply).fetch_one(pool).await?;
+    assert_eq!(policy_revision, 7);
+    store_active_receipt(pool, stream, 1, 1, "APPLIED", "OK").await?;
+
+    let browser = BrowserJournal {
+        profiles,
+        exchange_available: true,
+        authority: Some("game".into()),
+    };
+    let revoke = Uuid::now_v7();
+    submit(
+        &browser,
+        pool,
+        &target,
+        Decision {
+            actor,
+            profile: BrowserProfile::Mute,
+            action: Action::Revoke,
+            operation: revoke,
+            version: position,
+            minutes: None,
+            reason: Reason::DisruptiveBehavior,
+        },
+    )
+    .await?;
+    let correction_policy_revision: i64 = sqlx::query_scalar(
+        "SELECT (convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint
+         FROM support_enforcement_commands WHERE operation_id=$1 AND sanction_stream_id=$2 AND intent='REVOKE'",
+    ).bind(revoke).bind(stream).fetch_one(pool).await?;
+    assert_eq!(correction_policy_revision, 7);
+    Ok(())
+}
+
+async fn exercise_corrections(pool: &PgPool) -> TestResult {
+    let (actor, target, _) = character_fixture(pool, "moderator").await?;
+    let Target {
+        account, character, ..
+    } = target;
     let profiles = Profiles::parse(Some(r#"["MUTE"]"#))?;
     let service = Service::new(
         pool.clone(),
@@ -99,11 +222,6 @@ async fn exercise_corrections(pool: &PgPool) -> TestResult {
         profiles,
         exchange_available: true,
         authority: Some("game".into()),
-    };
-    let target = Target {
-        account,
-        character,
-        name: "Test Character".into(),
     };
     let profile = BrowserProfile::Mute;
     let mut tx = pool.begin().await?;
