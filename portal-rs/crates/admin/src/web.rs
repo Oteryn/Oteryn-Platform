@@ -358,6 +358,7 @@ pub enum UploadBodyAccess {
     Short,
     Authorized,
     Denied,
+    MfaRequired,
 }
 
 impl MediaUploadPreflight {
@@ -404,15 +405,15 @@ impl MediaUploadPreflight {
             .get_in(&mut tx, mfa_grant_key())
             .await
             .map_err(upload_preflight_error)?;
-        let proof = session_proof(&session, grant)
-            .await
-            .ok_or(StatusCode::FORBIDDEN)?;
+        let Some(proof) = session_proof(&session, grant).await else {
+            return Ok(UploadBodyAccess::MfaRequired);
+        };
         if !self.mfa_configured
             || !crate::rbac::valid_durable_session_in(&mut tx, account, proof, None)
                 .await
                 .map_err(upload_preflight_error)?
         {
-            return Err(StatusCode::FORBIDDEN);
+            return Ok(UploadBodyAccess::MfaRequired);
         }
         for permission in [Permission::Access, Permission::ManageMedia] {
             match Authorizer::<PortalIdentity>::check_permission(&mut tx, account, permission).await
@@ -841,8 +842,7 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         return Redirect::to("/login?next=%2Fadmin").into_response();
     };
     if !identity.mfa_satisfied {
-        let lang = language(request.headers());
-        return (StatusCode::FORBIDDEN, axum::response::Html(format!("<html lang=\"{lang}\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><main><h1>{}</h1></main></html>", text(lang, "mfa")))).into_response();
+        return staff_mfa_refusal(&request);
     }
     let deadline = request
         .extensions()
@@ -1058,6 +1058,40 @@ async fn refusal(
     tx.commit().await?;
     Ok(())
 }
+#[derive(Deserialize)]
+struct StaffRefusalLocale {
+    lang: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "admin/mfa_refusal.html", config = "src/web_askama.toml")]
+struct StaffMfaRefusal {
+    lang: &'static str,
+    title: String,
+}
+
+/// Render a staff MFA refusal in the locale of the requested form or page.
+pub fn staff_mfa_refusal(request: &Request) -> Response {
+    let locale = Query::<StaffRefusalLocale>::try_from_uri(request.uri()).ok();
+    let lang = match locale
+        .as_ref()
+        .and_then(|Query(locale)| locale.lang.as_deref())
+    {
+        Some("pl") => "pl",
+        Some("en") => "en",
+        _ => page_language(request.headers(), request.extensions().get()),
+    };
+    let page = StaffMfaRefusal {
+        lang,
+        title: text(lang, "mfa"),
+    };
+    (
+        [(header::CONTENT_LANGUAGE, lang)],
+        oteryn_web::render_form_refusal(StatusCode::FORBIDDEN, &page),
+    )
+        .into_response()
+}
+
 fn language_for(requested: Option<&str>, headers: &axum::http::HeaderMap) -> &'static str {
     match requested {
         Some("pl") => "pl",

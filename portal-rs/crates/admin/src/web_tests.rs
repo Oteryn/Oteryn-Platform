@@ -193,6 +193,43 @@ async fn host_flag_session_and_mfa_boundaries() {
     .unwrap();
     assert!(body.contains("wieloskładnikowe"));
 }
+
+#[tokio::test]
+async fn mfa_refusal_uses_the_explicit_staff_locale() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let app = app(
+        pool,
+        Some(StaffIdentity {
+            account: Uuid::now_v7(),
+            mfa_satisfied: false,
+        }),
+        true,
+    );
+    for (lang, browser_lang) in [("pl", "en"), ("en", "pl")] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/admin?lang={lang}"))
+                    .header(header::HOST, "staff.test")
+                    .header(header::ACCEPT_LANGUAGE, browser_lang)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+        let body = to_bytes(response.into_body(), 10000).await.unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        let heading = text(lang, "mfa");
+        assert!(body.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(body.contains(&format!("<title>{heading}</title>")));
+        assert!(body.contains(&format!("<h1>{heading}</h1>")));
+    }
+}
+
 #[tokio::test]
 async fn client_build_qualification_uses_the_staff_session() {
     let pool = PgPoolOptions::new()

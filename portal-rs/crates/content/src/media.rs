@@ -540,6 +540,7 @@ async fn multipart_csrf(
     };
     let deadline = match access {
         UploadBodyAccess::Authorized => started + STAFF_FORM_UPLOAD_TIMEOUT,
+        UploadBodyAccess::MfaRequired => return Ok(oteryn_admin::web::staff_mfa_refusal(&request)),
         _ => short_deadline,
     };
     let bytes = read_upload_body(&mut request, deadline)
