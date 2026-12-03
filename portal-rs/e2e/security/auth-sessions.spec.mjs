@@ -52,7 +52,7 @@ test('login and sudo rotate sessions, and logout removes the active session', as
     await expectSession(signedIn, account.id);
     await requiresSudo(page.request);
     await submit(page, 'main form', { current_password: account.password });
-    await expect(page).toHaveURL(new RegExp(`/${lang}/password/change$`));
+    await expect(page).toHaveURL(new RegExp(`/${lang}/account/security$`));
     const elevated = await cookie(context);
     expect(elevated !== signedIn, 'step-up rotated the session').toBe(true);
     await expectSession(elevated, account.id);

@@ -901,8 +901,9 @@ async fn pg_browser_owner_foreign_and_unknown_evidence() {
     .execute(&db.pool)
     .await
     .unwrap();
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261105160300_t04a_rate_limits.sql"
+    sqlx::raw_sql(concat!(
+        include_str!("../../../../migrations/20261105160300_t04a_rate_limits.sql"),
+        include_str!("../../../../migrations/20261202103000_rate_limit_observed_threshold.sql")
     ))
     .execute(&db.pool)
     .await

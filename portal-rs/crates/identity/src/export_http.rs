@@ -1,8 +1,8 @@
 //! Browser adapter for personal-data exports.
 use crate::export::navigation::{self, SudoReturn};
 use crate::export::{
-    EXPORT_REAUTH_QUERY, ExportConfig, JournalExportSource, JournalRequest, PRODUCER_DEADLINE,
-    confirmation_access, export_account, journal_download, stream_download_until,
+    ExportConfig, JournalExportSource, JournalRequest, PRODUCER_DEADLINE, confirmation_access,
+    export_account, journal_download, stream_download_until,
 };
 use askama::Template;
 use axum::{
@@ -110,26 +110,8 @@ async fn confirmation(
             }),
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
-        Ok(false) if query.start && state.password_confirmation => {
+        Ok(false) if state.password_confirmation && (method == Method::GET || query.start) => {
             Redirect::to(&SudoReturn::Export.sudo_path(language.code())).into_response()
-        }
-        Ok(false)
-            if method == Method::GET
-                && state.password_confirmation
-                && headers
-                    .get("sec-fetch-site")
-                    .is_some_and(|site| site == "same-origin")
-                && headers
-                    .get(header::ACCEPT)
-                    .and_then(|accept| accept.to_str().ok())
-                    .is_some_and(|accept| accept.contains("text/html"))
-                && browser.account_id().await.is_some() =>
-        {
-            Redirect::to(&format!(
-                "/{}/account/sudo?{EXPORT_REAUTH_QUERY}",
-                language.code()
-            ))
-            .into_response()
         }
         Ok(false) if state.password_confirmation => (
             StatusCode::FORBIDDEN,

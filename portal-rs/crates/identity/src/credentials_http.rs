@@ -182,7 +182,7 @@ pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
             intake_enabled: closure_intake,
         };
         routes = routes
-            .layer(middleware::from_fn_with_state(
+            .route_layer(middleware::from_fn_with_state(
                 (service.pool.clone(), closure),
                 ClosureOnly::guard,
             ))

@@ -108,12 +108,6 @@ impl Database {
             include_str!("../../../migrations/20261105160000_t27_premium_ledger.sql"),
             include_str!("../../../migrations/20261105155204_t55_codes.sql"),
             NO_COIN_DEBT_STUB,
-            include_str!("../../../migrations/20261105153000_t31_payments.sql"),
-            include_str!("../../../migrations/20261105220232_t32_topups.sql"),
-            include_str!("../../../migrations/20261115110008_fix_08_checkout_and_publication.sql")
-                .split("-- Publication progress")
-                .next()
-                .unwrap(),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.unwrap();
         }

@@ -220,11 +220,6 @@ async fn show(
         return invalid(lang);
     };
     let character_search = filters.kind == "characters";
-    let invalid = if character_search {
-        "invalid-character"
-    } else {
-        "invalid"
-    };
     let malformed = character_search
         && raw.as_deref().is_some_and(|query| {
             let bytes = query.as_bytes();
@@ -239,7 +234,15 @@ async fn show(
                 })
         });
     if malformed || filters.validate().is_err() {
-        return (StatusCode::UNPROCESSABLE_ENTITY, text(lang, invalid)).into_response();
+        return if character_search {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                text(lang, "invalid-character"),
+            )
+                .into_response()
+        } else {
+            invalid(lang)
+        };
     }
     let mut hits = vec![];
     let mut unavailable = false;
@@ -265,7 +268,11 @@ async fn show(
         match result {
             Ok(rows) => hits = rows,
             Err(StatusCode::UNPROCESSABLE_ENTITY) if character_search => {
-                return (StatusCode::UNPROCESSABLE_ENTITY, text(lang, invalid)).into_response();
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    text(lang, "invalid-character"),
+                )
+                    .into_response();
             }
             Err(_) => unavailable = true,
         }

@@ -1,14 +1,13 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { test, expect } from '../fixtures.mjs';
+import { expect } from '../fixtures.mjs';
+import { publisherTest as test } from './matrix-helpers.mjs';
 import { csrfRejected, password, submit, waitForLoginBudget } from '../helpers.mjs';
 import { enrollMfa, query } from '../staff-rbac-helpers.mjs';
 import { uuid7 } from '../game-sim-helpers.mjs';
 import { prepare, sendForm, rejected, signInWithRecoveryCode } from './matrix-helpers.mjs';
 
-test('Game-backed recruitment permits owner, reporter and staff actions under separate authority', { tag: '@game-publisher' }, async ({ page, browser }, info) => {
+test('Game-backed recruitment permits owner, reporter and staff actions under separate authority', { tag: '@game-publisher' }, async ({ page, browser, game }, info) => {
   test.setTimeout(720_000);
-  const { GamePublishers } = await import('../game-publishers.mjs');
-  const game = new GamePublishers(process.env.PORTAL_E2E_GAME_DATA_REPORT);
   const lang = info.project.metadata.locale;
   const contexts = [];
   const authenticate = async (screen, role) => {

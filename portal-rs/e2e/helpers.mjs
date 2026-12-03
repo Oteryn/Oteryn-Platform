@@ -221,17 +221,38 @@ export async function waitForWikiBudget(target, needed=1, connectionString) {
     await db.end();
   }
 }
-export async function waitForLoginBudget(needed=1,databaseURL) {
+function loginBuckets(email) {
+ return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].map(source => {
+   const hash = crypto.createHash('sha256');
+   for (const value of ['identity-login', email.trim().toLowerCase(), source]) {
+     const length = Buffer.alloc(8);
+     length.writeBigUInt64BE(BigInt(Buffer.byteLength(value)));
+     hash.update(length).update(value);
+   }
+   return hash.digest();
+ });
+}
+
+export async function waitForLoginBudget(needed=1,databaseURL,email) {
  const db=pool(databaseURL);
  try {
   if(needed>=6) await expect.poll(async()=>Number((await db.query("SELECT extract(second FROM clock_timestamp()) AS second")).rows[0].second),{timeout:65000,intervals:[1000]}).toBeLessThan(50);
-  await expect.poll(async()=>Number((await db.query("SELECT COALESCE(max(count),0) AS count FROM web_rate_limits WHERE limiter_name='identity-login-source' AND window_start=date_trunc('minute',clock_timestamp())")).rows[0].count),{timeout:65000,intervals:[1000]}).toBeLessThanOrEqual(20-needed);
+  const buckets = email ? loginBuckets(email) : [];
+  await expect.poll(async () => (await db.query(
+    `SELECT NOT EXISTS (
+       SELECT 1 FROM web_rate_limits
+       WHERE window_start=date_trunc('minute',clock_timestamp())
+         AND ((limiter_name='identity-login-source' AND count > COALESCE(limit_threshold,20)-$1)
+           OR (limiter_name='identity-login' AND key_hash=ANY($2::bytea[])
+               AND count >= COALESCE(limit_threshold,5)))
+     ) AS ready`, [needed, buckets],
+  )).rows[0].ready, {timeout:65000,intervals:[1000]}).toBe(true);
  } finally {await db.end();}
 }
 export async function login(page,lang,account,databaseURL) {
  await logout(page,lang);
  await page.goto(`/${lang}/login`);
- await waitForLoginBudget(1,databaseURL);
+ await waitForLoginBudget(1,databaseURL,account.email);
  await submit(page,'main form',{email:account.email,password:account.password});
 }
 

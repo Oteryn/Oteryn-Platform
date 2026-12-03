@@ -406,8 +406,11 @@ async fn execute_observed(
                 tokio::select! {
                     result = &mut future => break result,
                     renewed = &mut renewal => {
-                        let owned = renewed.map_err(|_| outbox::Error::Protocol(
-                            "outbox renewal deadline exceeded; lease left for retry".into()))??;
+                        let Ok(renewed) = renewed else {
+                            tracing::warn!(id = %job.id, "outbox renewal deadline exceeded; lease left for retry");
+                            return Ok(());
+                        };
+                        let owned = renewed?;
                         if !owned {
                             return Err(outbox::Error::Protocol("outbox lease lost".into()));
                         }

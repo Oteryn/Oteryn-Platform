@@ -678,6 +678,9 @@ async fn staff_invite_upgrade_preserves_the_outbox_claim_fence()
     .await?;
     assert_eq!(rescheduled, ("pending".into(), old.attempts, true, true));
 
+    // The current worker records scheduled completions using the newer schema.
+    MIGRATOR.run_to(20261202101500, &pool).await?;
+
     // Model the queue wake-up performed in the invitation approval transaction.
     sqlx::query("UPDATE outbox SET run_after=clock_timestamp() WHERE id=$1")
         .bind(job)

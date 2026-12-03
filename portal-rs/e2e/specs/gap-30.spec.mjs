@@ -95,7 +95,7 @@ test('reuse a library image in bilingual news and replace it before removal', as
     await asset.locator(`a[href="/admin/news?lang=${lang}&media_id=${originalId}"]`).click();
     await expect(page.locator('main a[href*="/edit?"]')).toHaveCount(7);
     await page.goBack();
-    const form = asset.locator('form[action$="/delete"]');
+    const form = asset.locator(`form[action="/admin/media/${originalId}/delete?lang=${lang}"]`);
     const csrf = await form.locator('[name=_csrf]').inputValue();
     const action = await form.getAttribute('action');
     expect((await page.request.post(action, {

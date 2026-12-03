@@ -16,7 +16,7 @@ test('media rejects invalid uploads and serves normalized images until deletion'
  await refuse(content, base, 'POST', {}, { alt_text: alt, image: png });
  await visit(page, `${base}?lang=${lang}`);
  await title(page, 'Media', lang);
- const upload = formFor(page, base);
+ const upload = formFor(page, base, 'post');
  await labels(upload, lang, [
   ['alt_text', 'Tekst alternatywny', 'Alternative text'],
   ['image', 'Obraz (JPEG, PNG, WebP; maks. 8 MiB)', 'Image (JPEG, PNG, WebP; max 8 MiB)'],

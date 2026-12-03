@@ -2376,7 +2376,7 @@
       ]
     },
     {
-      "source": "templates/minigames/league.html:47",
+      "source": "templates/minigames/league.html:37",
       "ordinal": 1,
       "action": "/{{ lang }}/league/prediction",
       "actionVariants": [],
@@ -6297,11 +6297,11 @@
       "route": "/{lang}/account/privacy/export",
       "sources": [
         {
-          "source": "crates/identity/src/export_http.rs:364",
+          "source": "crates/identity/src/export_http.rs:346",
           "handler": "handler"
         },
         {
-          "source": "crates/identity/src/export_http.rs:370",
+          "source": "crates/identity/src/export_http.rs:352",
           "handler": "handler"
         }
       ]

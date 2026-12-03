@@ -3410,6 +3410,11 @@ async fn worker_expires_confirmed_sanctions_after_restore() -> TestResult {
 
     run_expiry("awaiting-restored-receipts").await?;
     assert!(expired().await?.is_empty());
+    // Model the character reconciler independently acknowledging the notice.
+    query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp() WHERE restore_event_id=$1")
+        .bind(event)
+        .execute(&db.pool)
+        .await?;
     for command in &commands {
         confirm(command, 2).await?;
     }

@@ -1,6 +1,26 @@
 import { test, expect } from '../fixtures.mjs';
 import { login, submit } from '../helpers.mjs';
 
+export const publisherTest = test.extend({
+  game: async ({}, use) => {
+    const { GamePublishers } = await import('../game-publishers.mjs');
+    await use(new GamePublishers(process.env.PORTAL_E2E_GAME_DATA_REPORT));
+  },
+  baseURL: async ({ game }, use) => {
+    await use(game.origin);
+  },
+  publisherDatabase: [async ({ game }, use) => {
+    const previous = process.env.PORTAL_E2E_DATABASE_URL;
+    process.env.PORTAL_E2E_DATABASE_URL = game.env.OTERYN_DATABASE_URL;
+    try {
+      await use();
+    } finally {
+      if (previous === undefined) delete process.env.PORTAL_E2E_DATABASE_URL;
+      else process.env.PORTAL_E2E_DATABASE_URL = previous;
+    }
+  }, { auto: true }],
+});
+
 export async function signInWithRecoveryCode(page, lang, account, code) {
   const challengePath = `/${lang}/mfa/challenge`;
   await login(page, lang, account);

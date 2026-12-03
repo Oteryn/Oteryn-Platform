@@ -27,7 +27,7 @@ test('account actions are reachable and return to the correct account page', asy
   const sessions = `${prefix}/account/sessions`;
   const settings = `${prefix}/mfa`;
   const paths = [settings, `${settings}#remembered-devices`, `${prefix}/account/security/email`,
-    `${prefix}/account/passkeys`, sessions, exportAction, closurePath];
+    `${prefix}/account/passkeys/manage`, sessions, exportAction, closurePath];
   const overviewLink = page.locator('main a[href="/account"]');
   const action = path => page.locator(`main a[href="${path}"]`);
   const navigate = async (link, path) => {
@@ -111,7 +111,7 @@ test('security actions update the signed-in account and provide a way back', asy
   await page.goto('/account');
   const clickAction = path => page.locator(`main a[href="${path}"]`).click();
   const overview = () => clickAction('/account');
-  const passkeys = `/${lang}/account/passkeys`;
+  const passkeys = `/${lang}/account/passkeys/manage`;
   const loginPath = `/${lang}/login`;
   const mfa = `/${lang}/mfa`;
 

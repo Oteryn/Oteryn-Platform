@@ -157,6 +157,7 @@ struct Archive<'a> {
     title: String,
     options: &'a Options,
     error: Option<String>,
+    error_title: Option<String>,
     count: String,
     entries: Vec<Entry>,
     previous: Option<String>,
@@ -199,6 +200,7 @@ async fn list<'a>(
         title: label(lang, section.key()),
         options,
         error: None,
+        error_title: None,
         count: count(lang, entries.len()).ok_or_else(|| {
             ArchiveError::new(StatusCode::SERVICE_UNAVAILABLE, "archive-unavailable")
         })?,
@@ -293,6 +295,10 @@ async fn archive_response(
                 title: label(lang, section.key()),
                 options: options.unwrap_or(&default),
                 error: Some(label(lang, error.key)),
+                error_title: error
+                    .status
+                    .is_client_error()
+                    .then(|| oteryn_ui::text(lang, "error-400-title")),
                 count: String::new(),
                 entries: Vec::new(),
                 previous: None,

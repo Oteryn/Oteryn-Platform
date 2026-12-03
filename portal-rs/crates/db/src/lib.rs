@@ -130,6 +130,25 @@ impl Drop for MigrationConnection<'_> {
 
 /// Applies pending migrations.
 pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
+    let mut retries = 0;
+    loop {
+        match migrate_once(pool).await {
+            Err(MigrateError::ExecuteMigration(sqlx::Error::Database(error), version))
+                if retries < 2
+                    && matches!(version, 20261202101300 | 20261202101400)
+                    && error.code().as_deref() == Some("40P01") =>
+            {
+                // The failed attempt closed its session and released the lock.
+                // Give any waiting legacy migrator time to release its snapshot.
+                retries += 1;
+                tokio::time::sleep(Duration::from_millis(100 * retries)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn migrate_once(pool: &PgPool) -> Result<(), MigrateError> {
     let mut connection = pool.acquire().await?;
     // Closing on failure or cancellation releases the session-level migration lock.
     let mut guard = MigrationConnection {
@@ -182,6 +201,14 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
         if applied.iter().any(|migration| migration.version == version) {
             continue;
         }
+        if applied.is_empty() {
+            // During initial installation the tables are new. Using the
+            // original DDL avoids waiting on unrelated snapshots in this database.
+            migrator
+                .run_direct(Some(version), connection, false)
+                .await?;
+            continue;
+        }
         // Apply predecessors before inspecting or building this index. This
         // also keeps the first index on the online path if the second was
         // already built without a receipt.
@@ -231,7 +258,8 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
             Some((false, true, drop_index)) => {
                 sqlx::query(sqlx::AssertSqlSafe(drop_index))
                     .execute(&mut *connection)
-                    .await?;
+                    .await
+                    .map_err(|error| MigrateError::ExecuteMigration(error, version))?;
                 true
             }
             Some((true, true, _)) => false,
