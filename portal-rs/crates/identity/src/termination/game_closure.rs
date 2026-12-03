@@ -393,6 +393,45 @@ impl GameBoundary {
                 reconcile::archive_projection(&mut tx, account, &projection, raw).await?;
             }
             gap = invalid || missing_revision;
+            if !invalid {
+                // Archive the outgoing terminal record only on a transition
+                // to a different termination. A quarantined snapshot must
+                // never become historical proof.
+                let old = Projection::parse(&old)?;
+                if let Some(record) = old.closures.first()
+                    && matches!(record.closure_state.as_str(), "CANCELLED" | "FINALIZED")
+                    && projection
+                        .closures
+                        .first()
+                        .map(|entry| &entry.termination_id)
+                        != Some(&record.termination_id)
+                {
+                    sqlx::query(
+                        "INSERT INTO plat3_closure_terminal_projections(termination_id,epoch,record)
+                         SELECT w.termination_id,$2,$3::jsonb FROM plat3_closure_work w
+                         JOIN plat3_closure_commands c USING (termination_id)
+                         JOIN plat3_closure_receipts r USING (operation_id)
+                         CROSS JOIN LATERAL (
+                             SELECT convert_from(r.receipt,'UTF8')::jsonb AS receipt
+                         ) evidence
+                         WHERE w.termination_id=$1 AND w.account_id=$4 AND NOT w.invalid
+                           AND c.command='ResolveAccountClosure'
+                           AND c.operation_id::text=$3->>'operation_id'
+                           AND encode(r.receipt_sha256,'hex')=$3->>'receipt_digest'
+                           AND evidence.receipt->>'outcome'='COMMITTED'
+                           AND evidence.receipt->'result_data'->>'closure_state'=$3->>'closure_state'
+                           AND evidence.receipt->'result_data'->>'lifecycle_generation'=$3->>'lifecycle_generation'
+                           AND evidence.receipt->'result_data'->>'proof_sha256'=$3->>'proof_sha256'
+                         ON CONFLICT(termination_id) DO UPDATE SET epoch=EXCLUDED.epoch,record=EXCLUDED.record",
+                    )
+                    .bind(wire::id(&record.termination_id)?)
+                    .bind(&epoch)
+                    .bind(sqlx::types::Json(record))
+                    .bind(account)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
         }
         sqlx::query("INSERT INTO plat3_closure_snapshots(account_id,snapshot,signature,epoch,revision,invalid) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id) DO UPDATE SET snapshot=EXCLUDED.snapshot,signature=EXCLUDED.signature,epoch=EXCLUDED.epoch,revision=EXCLUDED.revision,invalid=EXCLUDED.invalid")
             .bind(account).bind(raw).bind(publication_digest(raw)).bind(&projection.projection_epoch).bind(&projection.projection_revision).bind(gap).execute(&mut *tx).await?;
@@ -629,19 +668,50 @@ impl GameBoundary {
     /// Bounded independent reconciliation of terminal semantic decisions.
     pub async fn reconcile_resolutions(&self, pool: &PgPool, limit: i64) -> Result<()> {
         self.settings.ready()?;
-        let rows: Vec<Termination> = sqlx::query_as("SELECT t.* FROM account_terminations t JOIN plat3_closure_work w ON w.termination_id=t.id WHERE w.resolution IS NOT NULL AND NOT w.invalid AND EXISTS(SELECT 1 FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id) WHERE c.termination_id=t.id AND c.command='ResolveAccountClosure') ORDER BY w.next_resolution_attempt,t.id LIMIT $1").bind(limit.clamp(1,1000)).fetch_all(pool).await?;
+        // The same tick still needs time to prepare and finalize due closures.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        let rows: Vec<Termination> = sqlx::query_as("SELECT t.* FROM account_terminations t
+            JOIN plat3_closure_work w ON w.termination_id=t.id JOIN accounts a ON a.id=t.account_id
+            WHERE w.resolution IS NOT NULL AND NOT w.invalid AND EXISTS(
+                SELECT 1 FROM plat3_closure_commands c JOIN plat3_closure_receipts r USING(operation_id)
+                WHERE c.termination_id=t.id AND c.command='ResolveAccountClosure')
+            ORDER BY w.next_resolution_attempt,t.id LIMIT $1 FOR UPDATE OF a,w SKIP LOCKED")
+            .bind(limit.clamp(1,1000)).fetch_all(pool).await?;
         for termination in rows {
-            let mut tx = pool.begin().await?;
-            lock(&mut tx, termination.account_id)
-                .await?
-                .ok_or(Error::UnknownState)?;
-            let decision: String = sqlx::query_scalar("UPDATE plat3_closure_work SET next_resolution_attempt=clock_timestamp() WHERE termination_id=$1 RETURNING resolution").bind(termination.id).fetch_one(&mut *tx).await?;
-            match self.enqueue(&mut tx, &termination, Some(&decision)).await {
-                Ok(()) => tx.commit().await?,
-                Err(Error::UnknownState) => tx.commit().await?,
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            // Commit the attempt timestamp independently so a later lock
+            // conflict cannot return the same work to the front of the queue.
+            let mut tx = crate::account_sweep::begin(pool).await?;
+            let decision: Option<String> = sqlx::query_scalar("WITH candidate AS (
+                SELECT termination_id FROM plat3_closure_work WHERE termination_id=$1 FOR UPDATE SKIP LOCKED)
+                UPDATE plat3_closure_work SET next_resolution_attempt=clock_timestamp()
+                WHERE termination_id=(SELECT termination_id FROM candidate) RETURNING resolution")
+                .bind(termination.id).fetch_optional(&mut *tx).await?;
+            tx.commit().await?;
+            let Some(decision) = decision else { continue };
+            match self.reconcile_one(pool, &termination, &decision).await {
+                Ok(()) | Err(Error::UnknownState) => {}
+                Err(Error::Database(error)) if crate::account_sweep::contested(&error) => {}
                 Err(error) => return Err(error),
             }
         }
+        Ok(())
+    }
+
+    async fn reconcile_one(
+        &self,
+        pool: &PgPool,
+        termination: &Termination,
+        decision: &str,
+    ) -> Result<()> {
+        let mut tx = crate::account_sweep::begin(pool).await?;
+        lock(&mut tx, termination.account_id)
+            .await?
+            .ok_or(Error::UnknownState)?;
+        self.enqueue(&mut tx, termination, Some(decision)).await?;
+        tx.commit().await?;
         Ok(())
     }
     async fn proof(

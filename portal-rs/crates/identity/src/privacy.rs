@@ -14,6 +14,13 @@ pub struct Preferences {
     pub privacy_revision: i64,
 }
 
+#[derive(Debug)]
+pub enum SaveOutcome {
+    Saved(Preferences),
+    Conflict,
+    Refused,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Privacy {
     pub enabled: bool,
@@ -44,27 +51,71 @@ impl Privacy {
         status: bool,
         locale: &str,
     ) -> Result<Option<Preferences>, sqlx::Error> {
-        let actor = account.into();
+        Ok(
+            match self
+                .save(pool, account.into(), association, status, locale, None)
+                .await?
+            {
+                SaveOutcome::Saved(prefs) => Some(prefs),
+                SaveOutcome::Conflict | SaveOutcome::Refused => None,
+            },
+        )
+    }
+
+    /// Save a browser form only while its rendered revision is current.
+    pub async fn update_at_revision(
+        &self,
+        pool: &PgPool,
+        actor: crate::mutation_actor::MutationActor,
+        association: bool,
+        status: bool,
+        locale: &str,
+        expected_revision: i64,
+    ) -> Result<SaveOutcome, sqlx::Error> {
+        self.save(
+            pool,
+            actor,
+            association,
+            status,
+            locale,
+            Some(expected_revision),
+        )
+        .await
+    }
+
+    async fn save(
+        &self,
+        pool: &PgPool,
+        actor: crate::mutation_actor::MutationActor,
+        association: bool,
+        status: bool,
+        locale: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<SaveOutcome, sqlx::Error> {
         let account = actor.account;
         if !self.enabled || !matches!(locale, "pl" | "en") {
-            return Ok(None);
+            return Ok(SaveOutcome::Refused);
         }
         let mut tx = pool.begin().await?;
-        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
-            .bind(account)
-            .execute(&mut *tx)
-            .await?;
-        if !actor.live(&mut tx).await? {
-            return Ok(None);
+        let revision: Option<i64> = sqlx::query_scalar(
+            "SELECT privacy_revision FROM accounts WHERE id=$1 AND status='active'
+                AND email_verified_at IS NOT NULL FOR UPDATE",
+        )
+        .bind(account)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if revision.is_none() || !actor.live(&mut tx).await? {
+            return Ok(SaveOutcome::Refused);
+        }
+        if expected_revision.is_some() && expected_revision != revision {
+            return Ok(SaveOutcome::Conflict);
         }
 
-        let saved: Option<Preferences> = sqlx::query_as("UPDATE accounts SET public_account_association=$2,public_status_visible=$3,locale=$4,privacy_revision=privacy_revision+1,updated_at=now() WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL RETURNING public_account_association,public_status_visible,locale,privacy_revision")
-            .bind(account).bind(association).bind(status).bind(locale).fetch_optional(&mut *tx).await?;
-        if let Some(ref prefs) = saved {
-            record_revision(&mut tx, account, prefs.privacy_revision).await?;
-        }
+        let saved: Preferences = sqlx::query_as("UPDATE accounts SET public_account_association=$2,public_status_visible=$3,locale=$4,privacy_revision=privacy_revision+1,updated_at=now() WHERE id=$1 RETURNING public_account_association,public_status_visible,locale,privacy_revision")
+            .bind(account).bind(association).bind(status).bind(locale).fetch_one(&mut *tx).await?;
+        record_revision(&mut tx, account, saved.privacy_revision).await?;
         tx.commit().await?;
-        Ok(saved)
+        Ok(SaveOutcome::Saved(saved))
     }
 }
 

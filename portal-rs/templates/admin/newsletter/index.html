@@ -14,7 +14,7 @@
   {% if compose %}
   <section class="op-stack">
     <h2>{{ self.text("compose") }}</h2>
-    <form class="op-stack" method="post" action="/admin/newsletter">
+    <form class="op-stack" method="post" action="/admin/newsletter"><input type="hidden" name="request_key" value="{{ request_key }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <label class="op-field">{{ self.text("audience") }}
         <select class="op-input" name="audience">

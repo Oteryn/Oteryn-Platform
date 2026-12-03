@@ -225,9 +225,6 @@ pub(super) async fn export(
     read_committed.execute(&mut *tx).await?;
     rbac::mutation_budget(&mut tx).await?;
     const PERMISSIONS: &[Permission] = &[Permission::Access, Permission::ViewAudit];
-    for &permission in PERMISSIONS {
-        authority.check(&mut tx, actor, permission).await?;
-    }
     let locked_day = day.to_owned();
     rbac::authorize_mutation_with_resources_domain(
         &mut tx,
@@ -238,7 +235,16 @@ pub(super) async fn export(
         PERMISSIONS,
     )
     .await?;
-    let (evidence, digest) = chain(day, load(&mut tx, day).await?)?;
+    let records = load(&mut tx, day).await?;
+    let restricted = records
+        .iter()
+        .any(|record| record.action == audit::BINDING_ALARM_ACTION);
+    if restricted {
+        authority
+            .check(&mut tx, actor, audit::BINDING_ALARM_PERMISSION)
+            .await?;
+    }
+    let (evidence, digest) = chain(day, records)?;
     let count = i32::try_from(evidence.entries.len()).map_err(|_| Error::Limit)?;
     let stored: Option<(Vec<u8>, i32)> = sqlx::query_as(
         "SELECT head, entry_count FROM audit_evidence_seals WHERE day = $1::text::date",
@@ -278,10 +284,14 @@ pub(super) async fn export(
         },
     )
     .await?;
-    for &permission in PERMISSIONS {
+    let body = serde_json::to_vec(&evidence)?;
+    for permission in PERMISSIONS
+        .iter()
+        .copied()
+        .chain(restricted.then_some(audit::BINDING_ALARM_PERMISSION))
+    {
         authority.check(&mut tx, actor, permission).await?;
     }
-    let body = serde_json::to_vec(&evidence)?;
     tx.commit().await?;
     tracing::info!(
         target: "oteryn_admin::audit_anchor",

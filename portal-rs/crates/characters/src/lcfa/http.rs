@@ -41,7 +41,7 @@ impl Default for Settings {
     }
 }
 impl Settings {
-    pub(super) fn available(&self) -> bool {
+    pub fn available(&self) -> bool {
         self.enabled
             && matches!(
                 self.environment,

@@ -10,7 +10,7 @@ impl PlacesRetention {
         sqlx::query("SELECT pg_advisory_xact_lock(81005230117)")
             .execute(&mut *tx)
             .await?;
-        sqlx::query("UPDATE pd_places_preferences SET participating=false,privacy_revision=privacy_revision+1,updated_at=now()
+        sqlx::query("UPDATE pd_places_preferences SET participating=false,privacy_revision=privacy_revision+1,edit_revision=edit_revision+1,updated_at=now()
             WHERE account_id IN (SELECT p.account_id FROM pd_places_preferences p JOIN accounts a ON a.id=p.account_id
                 WHERE a.status='closed' AND p.participating ORDER BY p.account_id LIMIT 512)")
             .execute(&mut *tx).await?;

@@ -6,7 +6,7 @@ use oteryn_admin::{
 };
 use serde_json::json;
 use sqlx::types::time::OffsetDateTime;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -185,9 +185,7 @@ impl<A: AccountStateReader> Repository<A> {
             &[context.account],
             |connection| {
                 Box::pin(async move {
-                    sqlx::query("SELECT pg_advisory_xact_lock(20261105220206)")
-                        .execute(connection)
-                        .await?;
+                    slug_lock(connection).await?;
                     Ok(())
                 })
             },
@@ -261,9 +259,7 @@ impl<A: AccountStateReader> Repository<A> {
             &[context.account],
             |connection| {
                 Box::pin(async move {
-                    sqlx::query("SELECT pg_advisory_xact_lock(20261105220206)")
-                        .execute(&mut *connection)
-                        .await?;
+                    slug_lock(connection).await?;
                     sqlx::query("SELECT id FROM wiki_guides WHERE id=$1 FOR UPDATE")
                         .bind(id)
                         .execute(connection)
@@ -323,9 +319,7 @@ impl<A: AccountStateReader> Repository<A> {
             &[context.account],
             |connection| {
                 Box::pin(async move {
-                    sqlx::query("SELECT pg_advisory_xact_lock(20261105220206)")
-                        .execute(&mut *connection)
-                        .await?;
+                    slug_lock(connection).await?;
                     sqlx::query("SELECT id FROM wiki_guides WHERE id=$1 FOR UPDATE")
                         .bind(id)
                         .execute(connection)
@@ -374,30 +368,37 @@ impl<A: AccountStateReader> Repository<A> {
         expected: i64,
         action: Action,
     ) -> Result<(), Error> {
-        self.authorize(
-            context,
-            if action.publisher() {
-                Permission::PublishWiki
-            } else {
-                Permission::ManageWikiArticles
+        let permission = if action.publisher() {
+            Permission::PublishWiki
+        } else {
+            Permission::ManageWikiArticles
+        };
+        self.authorize(context, permission).await?;
+        let mut tx = self.pool.begin().await?;
+        oteryn_admin::rbac::authorize_mutation_with_resources(
+            &mut tx,
+            &[context.account],
+            move |connection| {
+                Box::pin(async move {
+                    if action == Action::Publish {
+                        // Same lock order as edits. Two reviews of the same binding
+                        // must see each other's committed publication.
+                        slug_lock(connection).await?;
+                    }
+                    sqlx::query("SELECT id FROM wiki_guides WHERE id=$1 FOR UPDATE")
+                        .bind(id)
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
             },
+            &self.auth,
+            context,
+            &[Permission::Access, Permission::WikiAccess, permission],
         )
         .await?;
-        let mut tx = self.pool.begin().await?;
-        oteryn_admin::rbac::authorize_mutation_with_resources(&mut tx, &[context.account], move |connection| Box::pin(async move {
-            sqlx::query("SELECT id,status,version,revision_version,entity_key FROM wiki_guides WHERE id=$1 FOR UPDATE").bind(id).execute(connection).await?;
-            Ok(())
-        }), &self.auth, context, &[Permission::Access, Permission::WikiAccess, if action.publisher() { Permission::PublishWiki } else { Permission::ManageWikiArticles }]).await?;
         let guide = lock(&mut tx, id).await?;
-        for required in [
-            Permission::Access,
-            Permission::WikiAccess,
-            if action.publisher() {
-                Permission::PublishWiki
-            } else {
-                Permission::ManageWikiArticles
-            },
-        ] {
+        for required in [Permission::Access, Permission::WikiAccess, permission] {
             self.auth.check_in(&mut tx, context, required).await?;
         }
         if guide.version != expected {
@@ -409,6 +410,20 @@ impl<A: AccountStateReader> Repository<A> {
             let submitted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wiki_reviews WHERE guide_id=$1 AND revision_version=$2 AND action='submit-review')").bind(id).bind(guide.revision_version).fetch_one(&mut *tx).await?;
             if !submitted {
                 return Err(Error::Conflict);
+            }
+            if let Some(binding) = &guide.entity_key {
+                let bound: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM wiki_guides
+                     WHERE status='published' AND id<>$1
+                       AND COALESCE(entity_key_extended,entity_key)=$2)",
+                )
+                .bind(id)
+                .bind(binding)
+                .fetch_one(&mut *tx)
+                .await?;
+                if bound {
+                    return Err(Error::Conflict);
+                }
             }
         }
         sqlx::query("INSERT INTO wiki_reviews(id,guide_id,revision_version,actor,action) VALUES($1,$2,$3,$4,$5)").bind(Uuid::now_v7()).bind(id).bind(guide.revision_version).bind(context.account).bind(action.name()).execute(&mut *tx).await?;
@@ -422,16 +437,7 @@ impl<A: AccountStateReader> Repository<A> {
             json!({"status":target,"version":guide.version+1}),
         )
         .await?;
-        self.authorize_in(
-            &mut tx,
-            context,
-            if action.publisher() {
-                Permission::PublishWiki
-            } else {
-                Permission::ManageWikiArticles
-            },
-        )
-        .await?;
+        self.authorize_in(&mut tx, context, permission).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -475,9 +481,9 @@ async fn values(
 ) -> Result<Vec<Translation>, Error> {
     Ok(sqlx::query_as("SELECT locale,title,slug,summary,markdown FROM wiki_revisions WHERE guide_id=$1 AND version=$2 ORDER BY locale").bind(id).bind(version).fetch_all(&mut **tx).await?)
 }
-async fn slug_lock(tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
+async fn slug_lock(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT pg_advisory_xact_lock(20261105220206)")
-        .execute(&mut **tx)
+        .execute(connection)
         .await?;
     Ok(())
 }

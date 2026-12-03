@@ -1135,7 +1135,7 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
         "INSERT INTO support_enforcement_commands
             (position, operation_id, sanction_stream_id, decision_revision, intent, profile,
              account_id, character_id, command, command_digest, created_at)
-         VALUES (1, $1, $2, $3, 'APPLY', 'MUTE', $4, $5, $6, $7, now() - interval '5 minutes')",
+         VALUES (1, $1, $2, $3, 'APPLY', 'MUTE', $4, $5, $6, $7, now() - interval '4 minutes')",
     )
     .bind(operation)
     .bind(command.sanction_stream_id)
@@ -1164,15 +1164,29 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
     reopen(1, 2).await?;
     // Upgrade data that already contains a reopen with only superseded evidence.
     let mut tx = db.pool.begin().await?;
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261207200220_support_enforcement_alarm_epochs.sql"
+    sqlx::raw_sql(concat!(
+        include_str!(
+            "../../../../migrations/20261202161600_support_enforcement_receipt_deadlines.sql"
+        ),
+        include_str!("../../../../migrations/20261207200220_support_enforcement_alarm_epochs.sql"),
+        include_str!(
+            "../../../../migrations/20261207200221_support_enforcement_receipt_windows.sql"
+        ),
     ))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     assert!(matches!(put_receipt(1).await?, Err(Error::Conflict)));
     let scan = Scan::new(db.pool.clone());
-    assert_eq!(scan.overdue().await?, [operation]);
+    assert!(scan.overdue().await?.is_empty());
+    let due: time::OffsetDateTime = sqlx::query_scalar(
+        "SELECT published_at + interval '5 minutes' FROM support_enforcement_result_candidates
+         WHERE operation_id=$1 AND result_epoch=2",
+    )
+    .bind(operation)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(scan.overdue_at(due).await?, [operation]);
     let restarted = Scan::new(db.pool.clone());
     assert!(restarted.overdue().await?.is_empty());
 
@@ -1599,5 +1613,117 @@ async fn restore_reopens_affected_evidence_and_carries_unanswered_operations() -
         .bind(apply().operation_id).execute(&db.pool).await.is_err());
     assert!(sqlx::query("UPDATE support_enforcement_result_history SET superseded_by_restore_event_id=$1 WHERE operation_id=$2 AND receipt_revision=4")
         .bind(third).bind(apply().operation_id).execute(&db.pool).await.is_err());
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn late_receipt_deadlines_survive_upgrade_and_restore() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let mut tx = db.pool.begin().await?;
+    sqlx::raw_sql(concat!(
+        include_str!("../../../../migrations/20261105170000_t10_rbac_audit.sql"),
+        include_str!(
+            "../../../../migrations/20261128130600_gap_ctl_17_enforcement_maintenance.sql"
+        ),
+        "ALTER TABLE support_enforcement_commands ALTER COLUMN created_at
+            SET DEFAULT clock_timestamp()-interval '45 minutes';
+         ALTER TABLE support_enforcement_results ALTER COLUMN received_at
+            SET DEFAULT clock_timestamp()-interval '30 minutes';",
+    ))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    db.record(&apply()).await?;
+    db.record(&revoke()).await?;
+    let app = router(db.pool.clone(), on(6000), identities()?);
+    let submit =
+        async |body: Vec<u8>| status(&app, request(RESULTS_PATH, body, Some(RESULTS))).await;
+    assert_eq!(submit(receipt_at(2).into_bytes()).await?, StatusCode::OK);
+    assert_eq!(submit(RESULT_REVOKED.to_vec()).await?, StatusCode::OK);
+    // This original operation was already alarmed by the legacy worker.
+    sqlx::query(
+        "INSERT INTO audit_log (action, target, before, after, request_id)
+         SELECT 'support.enforcement_result_overdue', operation_id::text, 'null'::jsonb,
+                jsonb_build_object('published_at', created_at), uuidv7()
+         FROM support_enforcement_commands WHERE operation_id=$1",
+    )
+    .bind(revoke().operation_id)
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(db.count("support_enforcement_result_candidates").await?, 0);
+
+    let reopen = async |event, restored, generation, minutes_ago: i32| -> TestResult {
+        let mut tx = db.pool.begin().await?;
+        insert_restore_notice(&mut tx, event, restored, generation).await?;
+        sqlx::query(
+            "UPDATE character_restore_notices SET received_at=clock_timestamp()-make_interval(mins=>$2)
+             WHERE restore_event_id=$1",
+        )
+        .bind(event)
+        .bind(minutes_ago)
+        .execute(&mut *tx)
+        .await?;
+        assert_eq!(reopen_in_tx(&mut tx, event, restored, generation).await?, 1);
+        tx.commit().await?;
+        Ok(())
+    };
+    reopen(id(0x601), 2, 3, 20).await?;
+    sqlx::query(
+        "ALTER TABLE support_enforcement_replacement_results ALTER COLUMN received_at
+         SET DEFAULT clock_timestamp()-interval '8 minutes'",
+    )
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(submit(receipt_at(3).into_bytes()).await?, StatusCode::OK);
+
+    let mut tx = db.pool.begin().await?;
+    sqlx::raw_sql(concat!(
+        include_str!(
+            "../../../../migrations/20261202161600_support_enforcement_receipt_deadlines.sql"
+        ),
+        include_str!("../../../../migrations/20261207200220_support_enforcement_alarm_epochs.sql"),
+        include_str!(
+            "../../../../migrations/20261207200221_support_enforcement_receipt_windows.sql"
+        ),
+    ))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let scan = crate::enforcement_overdue::Scan::new(db.pool.clone());
+    let (worker, sibling) = tokio::join!(scan.overdue(), scan.overdue());
+    let mut alarms = worker?;
+    alarms.extend(sibling?);
+    assert_eq!(alarms, [apply().operation_id, apply().operation_id]);
+
+    reopen(id(0x602), 3, 4, 6).await?;
+    sqlx::query(
+        "ALTER TABLE support_enforcement_replacement_results ALTER COLUMN received_at
+         SET DEFAULT clock_timestamp()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let receipt = receipt_at(4);
+    let wrong_digest = receipt.replace(&digest(COMMAND_APPLY), &"0".repeat(64));
+    assert_ne!(wrong_digest, receipt);
+    assert_eq!(
+        submit(wrong_digest.into_bytes()).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(submit(receipt.as_bytes().to_vec()).await?, StatusCode::OK);
+    assert_eq!(submit(receipt.into_bytes()).await?, StatusCode::OK);
+    assert_eq!(scan.overdue().await?, [apply().operation_id]);
+    assert!(scan.overdue().await?.is_empty());
+
+    let epochs: Vec<i64> = sqlx::query_scalar(
+        "SELECT (after->>'result_epoch')::bigint FROM audit_log
+         WHERE action='support.enforcement_result_overdue' AND target=$1 ORDER BY 1",
+    )
+    .bind(apply().operation_id.to_string())
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(epochs, [0, 3, 4]);
+    assert_eq!(db.count("audit_log").await?, 4);
     db.cleanup().await
 }

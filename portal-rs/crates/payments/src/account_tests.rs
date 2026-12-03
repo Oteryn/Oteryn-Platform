@@ -114,25 +114,7 @@ async fn database() -> Result<Option<Database>, Box<dyn std::error::Error>> {
         })
         .connect(&url)
         .await?;
-    // Exercise the storage contracts without the unrelated duplicate migration versions.
-    for migration in [
-        // Browser rotation retains the real identity resource before sessions.
-        include_str!("../../../migrations/20261105155256_t03_accounts.sql"),
-        include_str!("../../../migrations/20261105144852_t02_web_sessions.sql"),
-        include_str!("../../../migrations/20261105220221_t08_sessions.sql"),
-        include_str!("../../../migrations/20261105153000_t31_payments.sql"),
-        include_str!("../../../migrations/20261105220215_t16_oauth.sql"),
-        include_str!("../../../migrations/20261112100005_coin_native_orders.sql"),
-        include_str!("../../../migrations/20261112100010_coin_native_reversals.sql"),
-        include_str!("../../../migrations/20261130160000_order_expiry.sql"),
-        include_str!("../../../migrations/20261105160000_t27_premium_ledger.sql"),
-        include_str!("../../../migrations/20261105151420_t26_wallet.sql"),
-        include_str!("../../../migrations/20261105220208_t29_wallet_wire.sql"),
-        include_str!("../../../migrations/20261105160200_t28_catalog.sql"),
-        include_str!("../../../migrations/20261105220104_t29_purchase.sql"),
-    ] {
-        sqlx::raw_sql(migration).execute(&pool).await?;
-    }
+    oteryn_db::migrate(&pool).await?;
     Ok(Some(Database {
         pool,
         admin,

@@ -1710,7 +1710,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .await
             .unwrap()
             .status(),
-        StatusCode::FORBIDDEN
+        StatusCode::NOT_FOUND
     );
     assert_eq!(
         public_app
@@ -1821,7 +1821,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .await
             .unwrap()
             .status(),
-        StatusCode::FORBIDDEN
+        StatusCode::NOT_FOUND
     );
     let grant = "d".repeat(64);
     let generation: Uuid = sqlx::query_scalar(
@@ -1848,19 +1848,14 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     .execute(&db.pool)
     .await
     .unwrap();
-    let operator = public_app.oneshot(public_get(operator_path)).await.unwrap();
-    assert_eq!(operator.status(), StatusCode::OK);
-    assert!(
-        operator.headers()["cache-control"]
-            .to_str()
+    assert_eq!(
+        public_app
+            .oneshot(public_get(operator_path))
+            .await
             .unwrap()
-            .contains("no-store")
+            .status(),
+        StatusCode::NOT_FOUND
     );
-    let html = to_bytes(operator.into_body(), 65536).await.unwrap();
-    let html = String::from_utf8_lossy(&html);
-    assert!(html.contains("Character service operations"));
-    assert!(html.contains("data-counter=\"operator-pending\">0</dd>"));
-    assert!(!html.contains("Aldric"));
     db.close().await;
 }
 #[tokio::test]

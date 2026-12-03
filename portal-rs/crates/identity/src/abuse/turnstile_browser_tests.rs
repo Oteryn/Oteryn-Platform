@@ -523,25 +523,26 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
     result
 }
 
-// Captured on 8b8b8e21. The comparison normalizes per-request CSRF and CSP values.
+// Exact pages with Turnstile disabled and the configured account recovery routes.
+// The comparison normalizes per-request CSRF and CSP values.
 fn disabled_page_baseline(path: &str, mode: &str) -> TestResult<(&'static str, &'static str)> {
     const STANDARD: &str = "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
     const MFA: &str = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; font-src 'self'; img-src 'self'";
     match path {
         "/en/login" if mode == "off-mfa" => Ok((
-            "b9070623edeb268ceb00c1532e2de3ce3bf9682ac2485b9cde2eafdb95567c6d",
+            "d34c31ca491ea7d29732b4e717b1c84f4c70426cf9728c921d5ab34d37047472",
             MFA,
         )),
         "/en/login" => Ok((
-            "7e56cd683a7b9d44bd89ad064aeee153f3f7e0b954f53a94e5f5b62675b6d2f2",
+            "bfce1f176804d56c09d06f9dbb6b1eb6e830b0f9efc25f61663ba69b7a6832bd",
             STANDARD,
         )),
         "/pl/forgot-password" => Ok((
-            "be0fda2980e9b1662e712c97eaec228edcfa714165c2c60e2d2cf0ac7b83fdfa",
+            "42e1f3285494533551d391c24e6b33733341be930a5cef3a4af0dd79f3e411fb",
             STANDARD,
         )),
         "/en/register" => Ok((
-            "422847df198721b0c0b631dff94bd7e8e4750fbe94d0f8351f6e23b07f097957",
+            "dd86596eb455ebbfbade8d88fccaf79f8ceaf0d162c19b662a3bde47d263c28f",
             STANDARD,
         )),
         _ => Err("no disabled form baseline".into()),

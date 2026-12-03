@@ -44,7 +44,7 @@ importing = Importing
 ready = Ready
 failed = Failed
 rollback = Roll back to this Wiki snapshot
-rollback_paused = Automatic Wiki publication is paused while an operator selection is active.
+rollback_paused = Automatic Wiki publication is paused. Review and authorize the configured candidate, then restart the portal to resume publication.
 
 review = Compare with active snapshot
 active_snapshot = Active snapshot

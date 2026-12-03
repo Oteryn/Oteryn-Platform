@@ -23,6 +23,7 @@
 {% if !action.is_empty() %}<form method="post" action="{{ action }}" class="op-stack">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="lock_version" value="{{ version }}">
+{% if let Some(key) = request_key %}<input type="hidden" name="request_key" value="{{ key }}">{% endif %}
 <p>Publication: draft = unpublished, published = public. Dates use RFC3339 (UTC). English source and Polish translation are edited together. A new translation publication timestamp approves the current translation.</p>
 {% for field in fields %}<label for="{{ field.0 }}">{{ field.1 }}</label>{% if field.0 == "publication_state" %}<select class="op-input" id="{{ field.0 }}" name="{{ field.0 }}">
 <option value="draft"{% if field.2 == "draft" %} selected{% endif %}>Draft / Nieopublikowane</option>

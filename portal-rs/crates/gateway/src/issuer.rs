@@ -218,6 +218,34 @@ impl IssuerClient {
         .await
         .unwrap_or(false)
     }
+    /// Probe the credentialed private release endpoint. The bearer is sent only
+    /// to the configured issuer and the request never follows a redirect.
+    pub async fn release_ready(&self, protocol3: bool) -> bool {
+        let path = if protocol3 {
+            "/release-protocol3/health"
+        } else {
+            "/release/health"
+        };
+        tokio::time::timeout(self.ready_timeout, async {
+            let mut written = false;
+            let Ok(response) = self
+                .exchange(
+                    "GET",
+                    &format!("{}{path}", self.base_url),
+                    Vec::new(),
+                    true,
+                    &mut written,
+                )
+                .await
+            else {
+                return false;
+            };
+            response.status() == 200 && read_body(response.into_body(), 4096).await.is_ok()
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub async fn admit(&self, request: &Request) -> Result<Success, Refusal> {
         let body = encode_request(request).map_err(Refusal::from)?;
         let mut written = false;

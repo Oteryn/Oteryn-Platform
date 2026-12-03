@@ -19,3 +19,6 @@ report-unavailable = Weekly gameplay data is unavailable.
 weeks = Select week
 previous-week = Previous week
 next-week = Next week
+email-withdraw = Withdraw weekly email consent
+email-unavailable = Weekly email delivery is unavailable.
+email-news-required = Turn on News emails in notification settings to receive weekly reports.

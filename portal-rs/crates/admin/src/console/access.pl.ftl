@@ -82,6 +82,7 @@ sanctions-permanent = Bezterminowa
 sanctions-apply-pending = Nałożenie oczekuje na weryfikację
 sanctions-apply-requested = Zgłoszono nałożenie do weryfikacji
 sanctions-apply-approved = Zatwierdzono nałożenie na Platformie
+sanctions-lift-expired = Upłynął termin zatwierdzenia zniesienia sankcji
 sanctions-lift-pending = Zniesienie oczekuje na weryfikację
 sanctions-lift-approved = Zatwierdzono zniesienie na Platformie
 sanctions-expired = Upłynął termin weryfikacji lub proponowany okres sankcji
@@ -121,3 +122,5 @@ remediation-compensate-receipt = Potwierdzenie zawiera przyznaną ilość, przed
 remediation-confiscate = Skonfiskuj przedmiot
 remediation-confiscate-evidence = Gra musi zweryfikować konkretny egzemplarz przedmiotu, miejsce i wersję stanu przechowania, wersje definicji i ekwipunku, ilość, pochodzenie i pozycję korekty. Przeniesione przedmioty i przedmioty w depozycie są wykluczone.
 remediation-confiscate-receipt = Potwierdzenie zawiera odebraną ilość, przedmioty lub chronioną listę, wynikowe wersje ekwipunku i stanu przechowania oraz odwołanie do rejestru gry.
+
+audit-game-page-scope = Filtry gry przeszukują tylko pierwszą stronę zwróconą przez grę (do 100 wpisów). Odnośniki do starszych wpisów dotyczą dziennika Platformy.

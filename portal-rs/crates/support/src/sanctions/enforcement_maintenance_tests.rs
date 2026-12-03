@@ -75,9 +75,13 @@ impl Database {
     }
 
     async fn migrate_maintenance(&self) -> TestResult {
+        self.migrate_version(20261128130600).await
+    }
+
+    async fn migrate_version(&self, version: i64) -> TestResult {
         let migration = oteryn_db::MIGRATOR
             .iter()
-            .find(|entry| entry.version == 20261128130600)
+            .find(|entry| entry.version == version)
             .ok_or("enforcement maintenance migration missing")?;
         let mut tx = self.pool.begin().await?;
         sqlx::raw_sql(migration.sql.as_ref())
@@ -228,6 +232,9 @@ async fn expiry_processes_one_bounded_batch_per_run() -> TestResult {
         return Ok(());
     };
     db.migrate_maintenance().await?;
+    db.migrate_version(20261202161600).await?;
+    db.migrate_version(20261207200220).await?;
+    db.migrate_version(20261207200221).await?;
     for _ in 0..101 {
         db.record(&timed(Profile::Mute)).await?;
     }
@@ -282,6 +289,9 @@ async fn overdue_alarm_at_five_minutes_for_resultless_operations_only() -> TestR
             db.migrate_maintenance().await?;
         }
     }
+    db.migrate_version(20261202161600).await?;
+    db.migrate_version(20261207200220).await?;
+    db.migrate_version(20261207200221).await?;
     let missing = timed(Profile::Mute);
     db.record(&missing).await?;
     let published: OffsetDateTime = sqlx::query_scalar(

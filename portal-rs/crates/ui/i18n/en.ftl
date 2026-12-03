@@ -451,3 +451,7 @@ shell-referrals = Referrals
 
 shell-atlas-bestiary = My bestiary and bosses
 shell-wiki-places = Hunting places
+
+identity-forgot-password = Forgot your password?
+identity-recover-with-key = Recover your account with a recovery key
+identity-recover-email = Recover your email address

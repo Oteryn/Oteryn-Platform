@@ -1,6 +1,10 @@
 //! Read-only rollout checks. Public liveness and the Game API keep their contracts.
-use axum::{Router, http::StatusCode, routing::get};
-use oteryn_gameauth::admission::{GrantSigner, Handles, Issuance, Protocol3, RecoveryIssuer};
+use axum::{
+    Router,
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
+use oteryn_gameauth::admission::{AdmissionConfig, GrantSigner, Handles, Issuance, ServiceTokens};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{sync::Arc, time::Duration};
 
@@ -110,23 +114,16 @@ pub fn worker_route(db: PgPool) -> Router {
     )
 }
 
-async fn gateway(
+pub(crate) async fn gateway(
     config: &oteryn_gateway::config::Config,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     if !config.enabled {
         return Ok(true);
     }
     let mut config = config.clone();
-    // Reuse the configured upstream URL, CA, and transport. This path is
-    // served by the private issuer, separate from its unconditional /health.
-    config.base_url.push_str(if config.protocol3 {
-        "/release-protocol3"
-    } else {
-        "/release"
-    });
     config.ready_timeout = config.ready_timeout.min(BUDGET);
     Ok(oteryn_gateway::issuer::IssuerClient::from_config(&config)?
-        .ready()
+        .release_ready(config.protocol3)
         .await)
 }
 
@@ -134,18 +131,13 @@ pub fn issuer_routes(
     db: PgPool,
     issuance: &Issuance,
     projection: &oteryn_characters::lcfa::Settings,
-    protocol3: Option<&Protocol3>,
-    recovery: Option<&RecoveryIssuer>,
-    lookup: impl Fn(&str) -> Option<String>,
+    admission: &AdmissionConfig,
 ) -> Router {
     let mut router = Router::new();
-    if lookup("PORTAL_NATIVE_ADMISSIONS_ENABLED").as_deref() != Some("true") {
+    if !admission.enabled {
         return router;
     }
-    let budget = lookup("PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE")
-        .map_or(Ok(120), |raw| raw.parse::<u32>());
-    let configured = lookup("PORTAL_GATEWAY_TOKEN_SHA256_FILE").is_some()
-        && budget.is_ok_and(|budget| (1..=600).contains(&budget))
+    let configured = (1..=600).contains(&admission.requests_per_minute)
         && issuance.permitted()
         && issuance.runtime.enabled
         && !issuance.runtime.peers.is_empty()
@@ -154,11 +146,22 @@ pub fn issuer_routes(
     let signer = issuance.signer.clone().filter(|_| configured);
     let protocol2_db = db.clone();
     let protocol2_signer = signer.clone();
+    let tokens = admission.tokens.clone();
+    let protocol2_tokens = tokens.clone();
     router = router.route(
         "/release/health",
-        get(move || async move { issuer(protocol2_db, protocol2_signer, None).await }),
+        get(move |headers: HeaderMap| async move {
+            issuer(
+                protocol2_db,
+                protocol2_signer,
+                None,
+                protocol2_tokens,
+                headers,
+            )
+            .await
+        }),
     );
-    if let Some(protocol3) = protocol3 {
+    if let Some(protocol3) = &admission.protocol3 {
         let recovery_signer = match protocol3.handles {
             Handles::Off
             | Handles::On {
@@ -166,12 +169,19 @@ pub fn issuer_routes(
                 devices_enabled: false,
                 ..
             } => None,
-            Handles::On { .. } => Some(recovery.and_then(|issuer| issuer.signer.clone())),
+            Handles::On { .. } => Some(
+                admission
+                    .recovery
+                    .as_ref()
+                    .and_then(|issuer| issuer.signer.clone()),
+            ),
             Handles::Invalid => Some(None),
         };
         router = router.route(
             "/release-protocol3/health",
-            get(move || async move { issuer(db, signer, recovery_signer).await }),
+            get(move |headers: HeaderMap| async move {
+                issuer(db, signer, recovery_signer, tokens, headers).await
+            }),
         );
     }
     router
@@ -181,18 +191,26 @@ async fn issuer(
     db: PgPool,
     signer: Option<Arc<dyn GrantSigner>>,
     recovery: Option<Option<Arc<dyn GrantSigner>>>,
+    tokens: Option<ServiceTokens>,
+    headers: HeaderMap,
 ) -> StatusCode {
+    let Some(tokens) = tokens else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    if !tokens.authenticates(&headers) {
+        return StatusCode::UNAUTHORIZED;
+    }
     ready_status(
         tokio::time::timeout(BUDGET, async {
             let Some(signer) = signer else {
                 return false;
             };
-            if issuer_schema(&db).await.is_err() || signer.prepare().await.is_err() {
+            if issuer_schema(&db).await.is_err() || signer.check_ready().await.is_err() {
                 return false;
             }
             match recovery {
                 None => true,
-                Some(Some(signer)) => signer.prepare().await.is_ok(),
+                Some(Some(signer)) => signer.check_ready().await.is_ok(),
                 Some(None) => false,
             }
         })

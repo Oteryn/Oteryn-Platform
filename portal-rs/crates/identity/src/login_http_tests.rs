@@ -59,9 +59,9 @@ async fn disabled_has_no_routes() -> TestResult {
 }
 #[tokio::test]
 async fn postgres_browser_login_logout_csrf_and_limits() -> TestResult {
-    let Some(database) = database::Database::open().await? else {
-        return Ok(());
-    };
+    let database = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
     let pool = database.pool.clone();
     let email = format!("browser-{}@example.test", uuid::Uuid::now_v7());
     let hash = oteryn_identity::password::hash("test password")?;
@@ -132,6 +132,28 @@ async fn postgres_browser_login_logout_csrf_and_limits() -> TestResult {
     assert_eq!(response.status(), StatusCode::FOUND);
     let authenticated = cookie(&response)?;
     assert_ne!(guest, authenticated);
+    let stale_get = app
+        .clone()
+        .oneshot(request("GET", "/en/login", &guest, "")?)
+        .await?;
+    assert_eq!(stale_get.status(), StatusCode::CONFLICT);
+    assert!(!stale_get.headers().contains_key(header::SET_COOKIE));
+    assert!(
+        stale_get.headers()[header::CACHE_CONTROL]
+            .to_str()?
+            .contains("no-store")
+    );
+    let stale_post = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/en/login",
+            &guest,
+            &format!("_csrf={token}&email={email}&password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(stale_post.status(), StatusCode::FORBIDDEN);
+    assert!(!stale_post.headers().contains_key(header::SET_COOKIE));
     let response = app
         .clone()
         .oneshot(request("GET", "/en/login", &authenticated, "")?)
@@ -414,10 +436,8 @@ async fn postgres_login_returns_to_stored_authorize_target_once() -> TestResult 
     Ok(())
 }
 
-/// The native login challenge page (OTERYN_NATIVE_LOGIN_CHALLENGE_V1) is a
-/// return target too: a real login, with its session rotation, returns to
-/// the exact path and query the signed-out page stored
-/// (`oauth_mfa_web_tests` stores it through the full router).
+/// A session created before tab-specific OAuth returns still resumes
+/// its stored native challenge path and query through a real login rotation.
 #[tokio::test]
 async fn postgres_login_returns_to_the_stored_challenge_page() -> TestResult {
     let Some(database) = database::Database::open().await? else {
@@ -530,7 +550,7 @@ async fn audit02_paused_password_completion_refuses_reset_even_after_anonymous_g
                 let pool = pool.clone();
                 async move {
                     let proof = proof.lock().await.take().ok_or(StatusCode::UNAUTHORIZED)?;
-                    establish(&pool, Language::En, &session, proof, false).await
+                    establish(&pool, Language::En, &session, proof, None, None).await
                 }
             }),
         )
@@ -920,4 +940,232 @@ async fn login_displays_recovery_confirmation_once() -> TestResult {
         assert!(html.contains("name=\"password\""));
     }
     db.close().await
+}
+
+#[tokio::test]
+async fn existing_browser_session_can_sign_out_with_password_login_disabled() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES ('logout@example.test',$1,'active','en',now()) RETURNING id",
+    )
+    .bind(oteryn_identity::password::hash("test password")?)
+    .fetch_one(&db.pool)
+    .await?;
+    let app = router(db.pool.clone(), false, SessionLayer::new(db.pool.clone()));
+    let raw = "a".repeat(64);
+    let csrf = "b".repeat(64);
+    let cookie = format!("{}={raw}", session::COOKIE_NAME);
+    sqlx::query(
+        "INSERT INTO web_sessions
+            (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+         VALUES (sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')",
+    )
+    .bind(raw.as_bytes())
+    .bind(id)
+    .bind(&csrf)
+    .execute(&db.pool)
+    .await?;
+    let remaining = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM web_sessions WHERE account_id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(request("POST", "/en/logout", &cookie, "_csrf=wrong")?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(remaining().await?, 1);
+    let response = app
+        .oneshot(request(
+            "POST",
+            "/en/logout",
+            &cookie,
+            &format!("_csrf={csrf}"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert!(
+        response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .contains("Max-Age=0")
+    );
+    assert_eq!(remaining().await?, 0);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_email_link_returns_to_the_selected_week_after_login() -> TestResult {
+    let Some(database) = database::Database::open().await? else {
+        return Ok(());
+    };
+    let pool = database.pool.clone();
+    let email = format!("report-{}@example.test", uuid::Uuid::now_v7());
+    let hash = oteryn_identity::password::hash("test password")?;
+    sqlx::query(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                 VALUES($1,$2,'active','pl',now())",
+    )
+    .bind(&email)
+    .bind(hash)
+    .execute(&pool)
+    .await?;
+    use oteryn_playerdata::reports::{DenySource, Flags, Reports, http};
+    let app =
+        router(pool.clone(), true, SessionLayer::new(pool.clone())).merge(http::router(Reports {
+            pool,
+            source: std::sync::Arc::new(DenySource),
+            flags: Flags {
+                enabled: true,
+                weekly_email: true,
+            },
+        }));
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let week = now - (now - 345600).rem_euclid(604800) - 2 * 604800;
+    let report = format!("/pl/account/journal/reports?week={week}");
+    let malformed = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/pl/account/journal/reports?week=bad",
+            "",
+            "",
+        )?)
+        .await?;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert!(!malformed.headers().contains_key(header::LOCATION));
+    let download = app
+        .clone()
+        .oneshot(request("GET", &format!("{report}&format=json"), "", "")?)
+        .await?;
+    assert_eq!(download.status(), StatusCode::FORBIDDEN);
+    let response = app
+        .clone()
+        .oneshot(request("GET", &report, "", "")?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(response.headers()[header::LOCATION], "/pl/login");
+    let guest = cookie(&response)?;
+    let login_page = app
+        .clone()
+        .oneshot(request("GET", "/pl/login", &guest, "")?)
+        .await?;
+    let login_html = body(login_page).await?;
+    let token = csrf(&login_html)?;
+    let signed_in = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/pl/login",
+            &guest,
+            &format!("_csrf={token}&email={email}&password=test+password"),
+        )?)
+        .await?;
+    assert_eq!(signed_in.status(), StatusCode::FOUND);
+    assert_eq!(signed_in.headers()[header::LOCATION], report);
+    let response = app
+        .oneshot(request("GET", &report, &cookie(&signed_in)?, "")?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        body(response)
+            .await?
+            .contains(&format!("reports/weekly-note?week={week}"))
+    );
+    database.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_weekly_email_link_retains_locale_and_week_through_login() -> TestResult {
+    let Some(database) = database::Database::open().await? else {
+        return Err("PORTAL_TEST_DATABASE_URL is required for this regression".into());
+    };
+    let pool = database.pool.clone();
+    let email = "weekly-report@example.test";
+    let hash = oteryn_identity::password::hash("test password")?;
+    sqlx::query("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active','en',now())")
+        .bind(email)
+        .bind(hash)
+        .execute(&pool)
+        .await?;
+    let sessions = SessionLayer::new(pool.clone());
+    let reports = oteryn_playerdata::reports::Reports::with_session_source(
+        pool.clone(),
+        oteryn_playerdata::reports::Flags {
+            enabled: true,
+            weekly_email: false,
+        },
+        |_| None,
+    );
+    let app = router(pool, true, sessions.clone())
+        .merge(oteryn_playerdata::reports::http::router(reports))
+        .layer(axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions,
+            },
+            oteryn_web::chrome::middleware,
+        ));
+
+    let now = sqlx::types::time::OffsetDateTime::now_utc();
+    let week = now.unix_timestamp().div_euclid(86400) * 86400
+        - (i64::from(now.weekday().number_days_from_monday()) + 14) * 86400;
+    let polish = format!("/pl/account/journal/reports?week={week}");
+    let english = format!("/en/account/journal/reports?week={}", week - 604800);
+    for (lang, supplied, expected) in [
+        ("pl", polish.as_str(), polish.as_str()),
+        ("en", english.as_str(), english.as_str()),
+        (
+            "en",
+            "//example.org/en/account/journal/reports?week=0",
+            "/en/",
+        ),
+        ("pl", "/pl/account/journal/reports?week=bad", "/pl/"),
+    ] {
+        let login = if supplied == expected {
+            let response = app
+                .clone()
+                .oneshot(request("GET", supplied, "", "")?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            response.headers()[header::LOCATION].to_str()?.to_owned()
+        } else {
+            let query = serde_urlencoded::to_string([("report", supplied)])?;
+            format!("/{lang}/login?{query}")
+        };
+        let response = app.clone().oneshot(request("GET", &login, "", "")?).await?;
+        let guest = cookie(&response)?;
+        let token = csrf(&body(response).await?)?.to_owned();
+        let form = format!("_csrf={token}&email={email}&password=test+password");
+        let response = app
+            .clone()
+            .oneshot(request("POST", &format!("/{lang}/login"), &guest, &form)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], expected);
+        let owner = cookie(&response)?;
+        assert_ne!(owner, guest);
+        if let Some((_, week)) = expected.split_once("?week=") {
+            let report = app
+                .clone()
+                .oneshot(request("GET", expected, &owner, "")?)
+                .await?;
+            // With no journal source configured, the owner sees the requested
+            // week's unavailable document from the real report handler.
+            assert_eq!(report.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(
+                body(report)
+                    .await?
+                    .contains(&format!("reports/weekly-note?week={week}"))
+            );
+        }
+    }
+    database.close().await?;
+    Ok(())
 }

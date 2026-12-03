@@ -1,10 +1,13 @@
 title = Historia kar
 back = Wróć do historii kar
 empty = Na tej stronie nie ma kar.
+character = Postać
 category = Rodzaj
 warning = Ostrzeżenie
 restriction = Ograniczenie
 suspension = Zawieszenie
+MUTE = Blokada czatu
+JAIL = Więzienie
 state = Stan kary
 scheduled = Zaplanowana
 active = Aktywna

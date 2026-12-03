@@ -14,18 +14,19 @@ test('world tools lead from a player session to localized journal and place stat
   await expect(page.locator('main a[href$="/login"]')).toBeVisible();
   await login(page, lang, await seedPlayer(lang));
   await page.goto(`/${lang}`);
-  const navLink = page.locator(`#portal-header a[href="${bestiaryPath}"]`).first();
-  const menu = page.locator('#portal-menu-toggle');
-  if (await menu.isVisible()) await menu.click();
-  await page.locator('#portal-world-button').click();
-  await navLink.click();
-  await expect(page).toHaveURL(new RegExp(`${bestiaryPath}$`));
+  for (const path of [bestiaryPath, placesPath]) {
+    await expect(page.locator(`#portal-header a[href="${path}"]`)).toHaveCount(0);
+  }
+  await visit(page, bestiaryPath, 503, { lang });
+  await expect(page.locator(`main a[href^="${bestiaryPath}/"]`)).toHaveCount(0);
   await expect(page.locator('main')).toContainText(atlas.unavailable);
   await expect(page.locator('main a[href$="/login"]')).toHaveCount(0);
   await probe(page, `${bestiaryPath}/${missingId}`, 503, { lang, message: atlas.unavailable, empty: '.bestiary-creature' });
   await probe(page, `${bestiaryPath}/${missingId}?stars=6`, 400);
 
-  await page.locator(`main a[href="${placesPath}"]`).click();
+  await expect(page.locator(`main a[href="${placesPath}"]`)).toHaveCount(0);
+  await visit(page, placesPath, 503, { lang });
+  await expect(page.locator(`main a[href="${bestiaryPath}"]`)).toHaveCount(0);
   await expect(page.locator('main')).toContainText(places.unavailable);
   await page.locator('select[name="purpose"]').selectOption('boss');
   await page.locator('select[name="party"]').selectOption('4');

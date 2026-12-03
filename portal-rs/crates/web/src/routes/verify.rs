@@ -20,7 +20,6 @@ use oteryn_identity::{
     password, reset, verify,
 };
 use serde::Deserialize;
-const FLASH: SessionKey<String> = SessionKey::new("identity.verification_flash");
 /// Pending referral code set by the community referral link (anonymous browsers).
 const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
 const OAUTH_RETURN: SessionKey<serde_json::Value> = SessionKey::new(RETURN_KEY);
@@ -87,10 +86,14 @@ pub(crate) async fn message(
         key,
         authenticated: session.account_id().await.is_some(),
         correction_enabled: correction_enabled(),
-        csrf: session
-            .csrf_token()
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        csrf: if key == "verify-success" {
+            String::new()
+        } else {
+            session
+                .csrf_token()
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        },
     };
     let mut response = crate::render(&page);
     *response.status_mut() = status;
@@ -178,41 +181,33 @@ async fn verification(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(id) = valid {
-        let referral = session
-            .get(REFERRAL)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let oauth_return = if session.account_id().await.is_none() {
-            session
-                .get(OAUTH_RETURN)
+        let actor = session.account_id().await;
+        if actor.is_none_or(|account| account == id) {
+            let mut carry = serde_json::Map::new();
+            if let Some(code) = session
+                .get(REFERRAL)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .filter(|target| target.as_str().is_some_and(authorize_return))
-        } else {
-            None
-        };
-        if !crate::session::logout_for_verification(&session, id)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        {
-            return message(language, &session, "verify-success", StatusCode::OK).await;
-        }
-        if let Some(target) = oauth_return {
-            session
-                .set(OAUTH_RETURN, &target)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        }
-        if let Some(code) = referral {
-            session
-                .set(REFERRAL, &code)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        }
-        session
-            .set(FLASH, &language.text("verify-success"))
-            .await
+            {
+                carry.insert("referral.code".to_owned(), serde_json::json!(code));
+            }
+            if actor.is_none()
+                && let Some(target) = session
+                    .get(OAUTH_RETURN)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    .filter(|target| target.as_str().is_some_and(authorize_return))
+            {
+                carry.insert(RETURN_KEY.to_owned(), target);
+            }
+            let carry = (!carry.is_empty()).then_some(serde_json::Value::Object(carry));
+            if actor.is_none() {
+                session.replace_anonymous(carry).await
+            } else {
+                session.retire(carry).await
+            }
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
         message(language, &session, "verify-success", StatusCode::OK).await
     } else {
         message(

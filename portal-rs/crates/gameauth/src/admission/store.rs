@@ -188,7 +188,6 @@ pub(super) async fn prepare_admission(
         let expires = row
             .try_get("expires_at_ms")
             .map_err(|_| Error::ReconciliationRequired)?;
-        let response = wire::replay(&body, expires, now(&mut tx).await?)?;
         let account: Uuid = row
             .try_get("account_id")
             .map_err(|_| Error::ReconciliationRequired)?;
@@ -198,6 +197,9 @@ pub(super) async fn prepare_admission(
         if account_lock? != Some(AccountState::Active) {
             return Err(Error::SecurityDenied.into());
         }
+        // A credential revocation can expire this attempt while it waits for the
+        // account lock. Report that terminal state before checking a live grant.
+        let valid_for_seconds = wire::replay_validity(expires, now(&mut tx).await?)?;
         let committed: Option<i64> = row
             .try_get("security_generation")
             .map_err(|_| Error::ReconciliationRequired)?;
@@ -212,6 +214,7 @@ pub(super) async fn prepare_admission(
         if committed.is_none() || committed != current {
             return Err(Error::SecurityDenied.into());
         }
+        let response = wire::replay(&body, valid_for_seconds)?;
         authority.validate_replay(&mut tx, request, &body).await?;
         // A signed grant is stored as its signing input only (contract §6.1);
         // Ed25519 is deterministic, so re-signing returns the same token.
@@ -230,7 +233,7 @@ pub(super) async fn prepare_admission(
             .await
             .map_err(|_| Error::ReconciliationRequired)?;
         let at_ms = now(&mut tx).await?;
-        let response = wire::replay(&body, expires, at_ms)?;
+        let response = wire::replay(&body, wire::replay_validity(expires, at_ms)?)?;
         let at = at_ms / 1000;
         let token = signer
             .resign_async(
@@ -459,6 +462,7 @@ pub(super) struct PreparedResponse {
     expires: i64,
     at: i64,
     recovery_expires: Option<i64>,
+    recovery_authority_expires: Option<i64>,
     measured: std::time::Instant,
 }
 impl PreparedResponse {
@@ -473,19 +477,29 @@ impl PreparedResponse {
             expires,
             at,
             recovery_expires,
+            recovery_authority_expires: None,
             measured: std::time::Instant::now(),
         };
         prepared.finish()?;
         Ok(prepared)
     }
+    pub(super) fn with_recovery_authority(mut self, expires_at: i64) -> Result<Self, Error> {
+        self.recovery_authority_expires = Some(expires_at);
+        self.finish()?;
+        Ok(self)
+    }
+
     pub(super) fn finish(&self) -> Result<Vec<u8>, Error> {
         let elapsed =
             i64::try_from(self.measured.elapsed().as_millis()).map_err(|_| Error::Unavailable)?;
-        wire::refresh_validity(
-            &self.response,
-            self.expires,
-            self.at.saturating_add(elapsed),
-            self.recovery_expires,
-        )
+        let now = self.at.saturating_add(elapsed);
+        if self
+            .recovery_authority_expires
+            .is_some_and(|expires| now.div_euclid(1000) >= expires)
+        {
+            // The recovery caller maps this rejection to HandleRejected.
+            return Err(Error::TicketRejected);
+        }
+        wire::refresh_validity(&self.response, self.expires, now, self.recovery_expires)
     }
 }

@@ -69,6 +69,15 @@ pub fn router(pool: PgPool, service: Service) -> Router {
     api.merge(page).layer(middleware::from_fn(private))
 }
 
+/// Compose payment history with the checkout service that handles its links.
+pub fn router_with_account(pool: PgPool, service: Service, account: Router) -> Router {
+    let account = match &service {
+        Some(coins) => account.layer(Extension(coins.clone())),
+        None => account,
+    };
+    router(pool, service).merge(account)
+}
+
 async fn private(request: Request, next: Next) -> Response {
     let checkout_page = request.uri().path().starts_with(CHECKOUT_PATH)
         || request
@@ -315,6 +324,17 @@ async fn page(
     let sandbox = bound && service.sandbox_enabled();
     let awaiting = order.state == OrderState::AwaitingPayment;
     let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
+    let refundable = if order.state == OrderState::Paid
+        && order.code == OrderState::Paid.code()
+        && !order.review_required
+    {
+        match service.can_serve_refund(order.order_id).await {
+            Ok(available) => available,
+            Err(error) => return refusal(error),
+        }
+    } else {
+        false
+    };
     oteryn_web::render(&CheckoutPage {
         locale,
         browser: sandbox && order.character_id.is_none(),
@@ -326,10 +346,7 @@ async fn page(
         state: locale.text(order.display_state()),
         sandbox_actions,
         start_stripe: bound && !sandbox && awaiting && !returned,
-        refundable: service.refunds_enabled()
-            && order.state == OrderState::Paid
-            && order.code == OrderState::Paid.code()
-            && !order.review_required,
+        refundable,
         refund_request: oteryn_core::new_id(),
         sandbox,
     })

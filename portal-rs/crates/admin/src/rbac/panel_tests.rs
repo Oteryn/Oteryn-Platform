@@ -1085,17 +1085,41 @@ async fn incident_case_and_response_history_follow_assignment() -> TestResult {
         StatusCode::BAD_REQUEST
     );
 
-    let reassign = Request::post("/admin/incidents/assign")
-        .header("host", "staff.test")
-        .header("cookie", &cookie)
-        .header("x-csrf-token", &csrf)
-        .header("origin", "https://staff.test")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(Body::from(format!(
-            "case_id={id}&investigator={investigator}"
-        )))?;
-    let reassigned = app(&db).oneshot(reassign).await?;
+    let assignment_url = format!("/admin/incidents?assign_case_id={id}");
+    let mut revisions = Vec::new();
+    for _ in 0..2 {
+        let form = app(&db).oneshot(get(&assignment_url)?).await?;
+        assert_eq!(form.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(form.into_body(), 100_000).await?.to_vec())?;
+        let revision = html
+            .split_once("name=\"revision\" type=\"hidden\" value=\"")
+            .and_then(|(_, value)| value.split_once('"'))
+            .ok_or("missing assignment revision")?
+            .0
+            .parse::<i64>()?;
+        revisions.push(revision);
+    }
+    let reassign = |revision, investigator| {
+        Request::post("/admin/incidents/assign")
+            .header("host", "staff.test")
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &csrf)
+            .header("origin", "https://staff.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "case_id={id}&investigator={investigator}&revision={revision}"
+            )))
+    };
+    let reassigned = app(&db)
+        .oneshot(reassign(revisions[0], investigator)?)
+        .await?;
     assert_eq!(reassigned.status(), StatusCode::SEE_OTHER);
+    let stale = app(&db)
+        .oneshot(reassign(revisions[1], db.actor.account)?)
+        .await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let invalid = app(&db).oneshot(reassign(0, db.actor.account)?).await?;
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
         app(&db).oneshot(get(path)?).await?.status(),
         StatusCode::NOT_FOUND
@@ -1284,5 +1308,117 @@ async fn backlog_pg_role_edit_locks_holder_accounts_before_rbac_fence() -> TestR
         crate::test_staff::race_account_before_fence(&db.pool, holder, routes.oneshot(edit))
             .await??;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    db.close().await
+}
+
+fn evidence_request(cookie: &str, csrf: &str, day: &str) -> TestResult<Request<Body>> {
+    Ok(Request::post("/admin/audit-evidence")
+        .header("host", "staff.test")
+        .header("cookie", cookie)
+        .header("x-csrf-token", csrf)
+        .header("origin", "https://staff.test")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!("day={day}")))?)
+}
+
+#[tokio::test]
+async fn audit_evidence_refuses_alarm_day_without_game_ops_read() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(5).await?;
+    let actor = db.actor.account;
+    insert_account(&db, actor, "active").await?;
+    sqlx::query("UPDATE account_roles SET role_id=(SELECT id FROM roles WHERE key='security_admin') WHERE account_id=$1")
+        .bind(actor).execute(&db.pool).await?;
+    let router = crate::web::panel_router(
+        db.pool.clone(),
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Session(actor, db.pool.clone()),
+        PortalIdentity::configured(db.pool.clone()),
+        false,
+        true,
+    );
+    let (cookie, csrf, _) = role_page(&db, router.clone(), actor).await?;
+    let day: String = sqlx::query_scalar(
+        "INSERT INTO audit_log (action,target,before,after,request_id,created_at)
+         VALUES ($1,'restricted-binding','null','{}',uuidv7(),
+                 date_trunc('day', clock_timestamp(), 'UTC') - interval '12 hours')
+         RETURNING evidence_day::text",
+    )
+    .bind(crate::audit::BINDING_ALARM_ACTION)
+    .fetch_one(&db.pool)
+    .await?;
+    let ordinary: String = sqlx::query_scalar("SELECT ($1::text::date-1)::text")
+        .bind(&day)
+        .fetch_one(&db.pool)
+        .await?;
+    let ordinary = router
+        .clone()
+        .oneshot(evidence_request(&cookie, &csrf, &ordinary)?)
+        .await?;
+    assert_eq!(ordinary.status(), StatusCode::OK);
+    let refused = router
+        .clone()
+        .oneshot(evidence_request(&cookie, &csrf, &day)?)
+        .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let body = to_bytes(refused.into_body(), 100_000).await?;
+    assert!(!String::from_utf8_lossy(&body).contains("restricted-binding"));
+    let sealed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_evidence_seals WHERE day=$1::text::date)",
+    )
+    .bind(&day)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(!sealed);
+
+    sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='game_viewer'")
+        .bind(actor).execute(&db.pool).await?;
+    let allowed = router
+        .oneshot(evidence_request(&cookie, &csrf, &day)?)
+        .await?;
+    assert_eq!(allowed.status(), StatusCode::OK);
+    let body = to_bytes(allowed.into_body(), 100_000).await?;
+    let evidence: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(
+        evidence["entries"][0]["record"]["target"],
+        "restricted-binding"
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn audit_evidence_waits_for_account_before_locking_session() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Fixture::open(5).await?;
+    let actor = db.actor.account;
+    insert_account(&db, actor, "active").await?;
+    let (cookie, csrf) = browser(&db).await?;
+    let day: String =
+        sqlx::query_scalar("SELECT ((clock_timestamp() AT TIME ZONE 'UTC')::date-1)::text")
+            .fetch_one(&db.pool)
+            .await?;
+    let router = app(&db);
+    let request = evidence_request(&cookie, &csrf, &day)?;
+    let response = crate::test_staff::race_account_before_fence(&db.pool, actor, async move {
+        router.oneshot(request).await
+    })
+    .await??;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let router = app(&db);
+    let request = evidence_request(&cookie, &csrf, &day)?;
+    let refused = crate::test_staff::race_session_revocation(&db.pool, actor, async move {
+        router.oneshot(request).await
+    })
+    .await??;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let exports: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='audit.evidence.exported'")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(exports, 1);
     db.close().await
 }

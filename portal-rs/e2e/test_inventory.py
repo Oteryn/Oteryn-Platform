@@ -1,0 +1,49 @@
+"""Regression coverage for the documented source inventory command."""
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class InventoryTest(unittest.TestCase):
+    def test_documents_dynamic_identity_navigation(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            (fixture / "e2e").mkdir()
+            shutil.copy(root / "e2e/inventory.py", fixture / "e2e")
+            for source in ("bin", "crates"):
+                (fixture / source).symlink_to(root / source, target_is_directory=True)
+            result = subprocess.run(
+                [sys.executable, "e2e/inventory.py"], cwd=fixture,
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            inventory = json.loads((fixture / "e2e/inventory.json").read_text())
+            identity = {
+                row["section"]: (row["label"], row["path"])
+                for row in inventory["sections"] if row["crate"] == "identity"
+            }
+            for section, label, path in (
+                ("account-security", "shell-account-security", "password/change"),
+                ("account-mfa", "shell-account-mfa", "mfa"),
+                ("account-remembered-devices", "shell-account-remembered-devices", "mfa#remembered-devices"),
+                ("account-email-change", "shell-account-email-change", "account/security/email"),
+                ("account-passkeys", "shell-account-passkeys", "account/passkeys"),
+                ("account-sessions", "shell-account-sessions", "account/sessions"),
+                ("account-privacy", "shell-account-privacy", "account/privacy"),
+                ("account-closure", "shell-account-closure", "account/privacy/delete"),
+                ("account-export", "shell-account-export-start", "account/privacy/export?start=true"),
+                ("account-export-confirmation", "shell-account-export", "account/privacy/export"),
+            ):
+                self.assertEqual(identity[section], (label, path))
+            coverage = (fixture / "e2e/COVERAGE.md").read_text()
+            self.assertIn("| account-export | `account/privacy/export?start=true`", coverage)
+            self.assertIn("| account-closure | `account/privacy/delete`", coverage)
+
+
+if __name__ == "__main__":
+    unittest.main()

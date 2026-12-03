@@ -132,6 +132,7 @@ async fn verify_legacy_oauth_return(
         "192.0.2.81:1234".parse::<std::net::SocketAddr>()?,
     )));
     let response = app
+        .clone()
         .oneshot(
             Request::post(format!("/en/verify-email?token={token}"))
                 .header("x-csrf-token", &csrf)
@@ -164,6 +165,15 @@ async fn verify_legacy_oauth_return(
         .fetch_one(&db.pool)
         .await?
     );
+    let stale_form = app
+        .oneshot(
+            Request::get("/en/verify-email/resend")
+                .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(stale_form.status(), StatusCode::CONFLICT);
+    assert!(!stale_form.headers().contains_key("set-cookie"));
     db.close().await?;
     assert_eq!(
         data.get("oauth_return"),
@@ -279,7 +289,7 @@ async fn verify_session_ownership(case: SessionCase) -> Result<(), Box<dyn std::
             assert!(!response.headers().contains_key("set-cookie"));
         } else {
             assert!(!survives, "own verification must revoke the old session");
-            assert!(response.headers().contains_key("set-cookie"));
+            assert!(!response.headers().contains_key("set-cookie"));
         }
     }
     db.close().await

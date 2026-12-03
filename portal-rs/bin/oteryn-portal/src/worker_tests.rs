@@ -11,6 +11,14 @@ pub(super) struct Database {
 }
 impl Database {
     pub(super) async fn new() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        let Some(db) = Self::new_schema().await? else {
+            return Ok(None);
+        };
+        oteryn_db::migrate(&db.pool).await?;
+        Ok(Some(db))
+    }
+
+    async fn new_schema() -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -39,7 +47,6 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
         Ok(Some(Self {
             pool,
             admin,
@@ -1635,9 +1642,31 @@ async fn lock_order_topup_and_refund_prepare_account_before_intent() -> TestResu
 
 #[tokio::test]
 async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestResult {
-    use oteryn_admin::commerce::*;
-    // A child process supplies enabled configuration without racing global
-    // environment mutation against the rest of the test suite.
+    const RECEIVER: &str = "OTERYN_AUDIT3_REFUND_RECEIVER";
+    const APPROVAL: &str = "OTERYN_AUDIT3_REFUND_APPROVAL";
+    const TEST_KEY: &str = "audit3-only-browser-refund-key-012";
+    // Isolate the paused worker and the receiver-enabled approval from parallel tests.
+    let test = "worker::tests::disabled_consumers_preserve_approved_refund_and_resume_once";
+    if std::env::var_os(RECEIVER).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(RECEIVER, "1")
+            .env("OTERYN_ENV", "testing")
+            .env("OTERYN_SHOP_ENABLED", "true")
+            .env("OTERYN_SHOP_TOP_UPS_ENABLED", "true")
+            .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
+            .env("OTERYN_SHOP_TEST_PAYMENT_KEY", TEST_KEY)
+            .env("OTERYN_WALLET_ENABLED", "false")
+            .env("OTERYN_REFUNDS_ENABLED", "false")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "paused refund fixture failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
     if let Ok(schema) = std::env::var("OTERYN_AUDIT3_REFUND_SCHEMA") {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let pool = outbox::PgPoolOptions::new()
@@ -1654,10 +1683,16 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
             })
             .connect(&url)
             .await?;
-        let registry = configured(pool.clone()).await?;
-        assert!(registry.handlers.contains_key("commerce.refund"));
-        registry.batch(&pool).await?;
-        registry.batch(&pool).await?;
+        if let Ok(approval) = std::env::var(APPROVAL) {
+            let [staff, approver, intent, operation] = serde_json::from_str(&approval)?;
+            approve_paused_browser_refund(&pool, TEST_KEY, staff, approver, intent, operation)
+                .await?;
+        } else {
+            let registry = configured(pool.clone()).await?;
+            assert!(registry.handlers.contains_key("commerce.refund"));
+            registry.batch(&pool).await?;
+            registry.batch(&pool).await?;
+        }
         pool.close().await;
         return Ok(());
     }
@@ -1681,51 +1716,19 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         .bind(intent).bind(buyer).bind(format!("test:{intent}")).execute(&db.pool).await?;
     query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id) VALUES(uuidv7(),$1,'fixed',100,100,'PLN',$2)")
         .bind(buyer).bind(intent).execute(&db.pool).await?;
-    let adapter = || -> Result<TestPaymentAdapter, Box<dyn std::error::Error>> {
-        Ok(TestPaymentAdapter::new(
-            db.pool.clone(),
-            oteryn_payments::TestProvider::new(&[7; 32])?,
-            oteryn_payments::PaymentFlags { enabled: true },
-        ))
-    };
-    let flags = Flags {
-        enabled: true,
-        payments: true,
-        refunds: true,
-        premium: false,
-        wallet: false,
-    };
-    let service = Commerce::new(
-        db.pool.clone(),
-        oteryn_admin::web::PortalIdentity::configured(db.pool.clone()),
-        domain_effects(db.pool.clone(), flags, Some(adapter()?)),
-        flags,
-    );
-    let staff_proof = crate::test_staff::proof(&db.pool, staff).await.ok();
-    let approver_proof = crate::test_staff::proof(&db.pool, approver).await.ok();
-    let context = |account| oteryn_admin::rbac::CheckContext {
-        account,
-        require_staff_mfa: true,
-        mfa_verified: true,
-        session_proof: if account == staff {
-            staff_proof
-        } else {
-            approver_proof
-        },
-    };
     let operation = Uuid::now_v7();
-    service
-        .submit(
-            context(staff),
-            Request {
-                request_id: operation,
-                target: intent,
-                reason: "Approved customer refund request".into(),
-                command: Command::Refund,
-            },
-        )
-        .await?;
-    service.approve(context(approver), operation).await?;
+    // The receiver requires Wallet and Payments, which would also register
+    // wallet.top_up in the process that exercises the paused worker.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env("OTERYN_AUDIT3_REFUND_SCHEMA", &db.schema)
+        .env(APPROVAL, serde_json::to_string(&[staff, approver, intent, operation])?)
+        .env("OTERYN_WALLET_ENABLED", "true")
+        .env("OTERYN_PAYMENTS_ENABLED", "true")
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("browser refund approval failed: {}", String::from_utf8_lossy(&output.stderr)).into());
+    }
     let registry = configured(db.pool.clone()).await?;
     assert!(
         registry.disabled.iter().any(|k| k == "commerce.refund"),
@@ -1781,12 +1784,9 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
     assert_eq!(dead, 0);
     assert_eq!(outbox::counts(&db.pool).await?.dead, 1);
     let key_file = tempfile::NamedTempFile::new()?;
-    std::fs::write(key_file.path(), [7u8; 32])?;
+    std::fs::write(key_file.path(), TEST_KEY)?;
     let output = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "--exact",
-            "worker::tests::disabled_consumers_preserve_approved_refund_and_resume_once",
-        ])
+        .args(["--exact", test, "--nocapture"])
         .env("OTERYN_AUDIT3_REFUND_SCHEMA", &db.schema)
         .env("OTERYN_ADMIN_COMMERCE", "true")
         .env("OTERYN_REFUNDS_ENABLED", "true")
@@ -1812,7 +1812,7 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         crate::account_lifecycle_http::request_test_termination(&db.pool, buyer).await?,
         Err(oteryn_identity::termination::Error::UnknownState)
     ));
-    let provider = oteryn_payments::TestProvider::new(&[7; 32])?;
+    let provider = oteryn_payments::TestProvider::new(TEST_KEY.as_bytes())?;
     let payments = oteryn_payments::Payments::new(
         db.pool.clone(), provider.clone(), crate::shop_web::Accounts(db.pool.clone()),
         oteryn_payments::PaymentFlags { enabled: true },
@@ -1832,6 +1832,60 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         "PG disabled_consumers_preserve_approved_refund_and_resume_once duration={:.3}s",
         started.elapsed().as_secs_f64()
     );
+    Ok(())
+}
+
+async fn approve_paused_browser_refund(
+    pool: &PgPool,
+    signing_key: &str,
+    staff: Uuid,
+    approver: Uuid,
+    intent: Uuid,
+    operation: Uuid,
+) -> TestResult {
+    use oteryn_admin::commerce::*;
+    let adapter = TestPaymentAdapter::new(
+        pool.clone(),
+        oteryn_payments::TestProvider::new(signing_key.as_bytes())?,
+        oteryn_payments::PaymentFlags { enabled: true },
+    );
+    let flags = Flags {
+        enabled: true,
+        payments: true,
+        refunds: true,
+        premium: false,
+        wallet: false,
+    };
+    let service = Commerce::new(
+        pool.clone(),
+        oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+        domain_effects(pool.clone(), flags, Some(adapter)),
+        flags,
+    );
+    let staff_proof = crate::test_staff::proof(pool, staff).await.ok();
+    let approver_proof = crate::test_staff::proof(pool, approver).await.ok();
+    let context = |account| oteryn_admin::rbac::CheckContext {
+        account,
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: if account == staff {
+            staff_proof
+        } else {
+            approver_proof
+        },
+    };
+    service
+        .submit(
+            context(staff),
+            Request {
+                request_id: operation,
+                target: intent,
+                reason: "Approved customer refund request".into(),
+                command: Command::Refund,
+            },
+        )
+        .await?;
+    service.approve(context(approver), operation).await?;
     Ok(())
 }
 
@@ -2198,15 +2252,17 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     let overdue = Uuid::now_v7();
     // More than a full journal page can precede the first due operation.
     // These fresh publications must not consume the deadline scan's batch.
+    let late = Uuid::now_v7();
     let recent = (1..=1024).map(|position| (position, Uuid::now_v7(), 0, None));
     for (position, operation_id, age, result) in recent.chain([
         (1025i64, overdue, 300, None),
         (1026, Uuid::now_v7(), 240, None),
-        (1027, Uuid::now_v7(), 300, Some(("APPLIED", "OK"))),
+        (1027, late, 360, Some(("APPLIED", "OK"))),
+        (1029, Uuid::now_v7(), 240, Some(("APPLIED", "OK"))),
         (
             1028,
             Uuid::now_v7(),
-            300,
+            240,
             Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),
         ),
     ]) {
@@ -2281,7 +2337,7 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     assert_eq!(state, "done");
     assert_eq!(
         *alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?,
-        [overdue.to_string()]
+        [late.to_string(), overdue.to_string()]
     );
     assert_eq!(journal().await?, before);
     db.close().await
@@ -2495,6 +2551,182 @@ async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> Tes
     db.close().await
 }
 
+#[derive(Debug, Default)]
+struct AcceptedWithoutReply(oteryn_notify::CaptureSender);
+
+impl oteryn_notify::EmailSender for AcceptedWithoutReply {
+    fn send<'a>(&'a self, email: &'a oteryn_notify::Email) -> oteryn_notify::NotifyFuture<'a, ()> {
+        Box::pin(async move {
+            self.0.send(email).await?;
+            Err("SMTP accepted the email but its acknowledgment was lost".into())
+        })
+    }
+}
+
+async fn weekly_worker_fixture(
+    db: &Database,
+) -> Result<(Uuid, reports::Reports), Box<dyn std::error::Error>> {
+    let account: Uuid = query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+         VALUES('weekly@example.test','x','active','en',now()) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,true)")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    query("INSERT INTO account_notification_prefs(account_id,category,email_enabled) VALUES($1,'news',true)")
+        .bind(account).execute(&db.pool).await?;
+    Ok((
+        account,
+        reports::Reports {
+            pool: db.pool.clone(),
+            source: Arc::new(WeeklyTestSource {
+                unavailable: vec![],
+            }),
+            flags: reports::Flags {
+                enabled: true,
+                weekly_email: true,
+            },
+        },
+    ))
+}
+
+fn weekly_worker(
+    reports: reports::Reports,
+    sender: Arc<dyn oteryn_notify::EmailSender>,
+) -> Result<Registry, Box<dyn std::error::Error>> {
+    let mut registry = Registry::default();
+    let origin = "https://portal.example.test";
+    let unsubscribe =
+        oteryn_notify::Unsubscribe::new(vec![42; 32], format!("{origin}/unsubscribe"))
+            .map_err(|e| e.to_string())?;
+    register_weekly_reports(&mut registry, reports, sender, unsubscribe, origin.into())?;
+    Ok(registry)
+}
+
+async fn queue_weekly_delivery(db: &Database, registry: &mut Registry) -> TestResult {
+    registry.disabled.push(weekly::DELIVERY_JOB.into());
+    db.enqueue(weekly::SCHEDULE_JOB, "weekly-test", 2).await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    registry.disabled.clear();
+    Ok(())
+}
+
+async fn advance_weekly_retry(db: &Database) -> TestResult {
+    assert_eq!(
+        query("UPDATE outbox SET run_after=now() WHERE kind=$1 AND state='pending'")
+            .bind(weekly::DELIVERY_JOB)
+            .execute(&db.pool)
+            .await?
+            .rows_affected(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_weekly_worker_retries_source_outage_before_handoff() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (account, reports) = weekly_worker_fixture(&db).await?;
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    let mut recovered = weekly_worker(reports.clone(), sender.clone())?;
+    queue_weekly_delivery(&db, &mut recovered).await?;
+    let outage = weekly_worker(
+        reports::Reports {
+            source: Arc::new(WeeklyTestSource {
+                unavailable: vec![account],
+            }),
+            ..reports
+        },
+        sender.clone(),
+    )?;
+    assert_eq!(outage.batch(&db.pool).await?, 1);
+    assert!(sender.emails.lock().map_err(|e| e.to_string())?.is_empty());
+    advance_weekly_retry(&db).await?;
+    assert_eq!(recovered.batch(&db.pool).await?, 1);
+    assert_eq!(sender.emails.lock().map_err(|e| e.to_string())?.len(), 1);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 2);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_worker_never_resubmits_ambiguous_smtp_handoff() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let (_, reports) = weekly_worker_fixture(&db).await?;
+    let sender = Arc::new(AcceptedWithoutReply::default());
+    let mut registry = weekly_worker(reports, sender.clone())?;
+    queue_weekly_delivery(&db, &mut registry).await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    for _ in 0..4 {
+        advance_weekly_retry(&db).await?;
+        assert_eq!(registry.batch(&db.pool).await?, 1);
+    }
+    assert_eq!(sender.0.emails.lock().map_err(|e| e.to_string())?.len(), 1);
+    let status: (String, String) =
+        sqlx::query_as("SELECT state,last_error FROM outbox WHERE kind=$1")
+            .bind(weekly::DELIVERY_JOB)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(status, ("dead".into(), "UnconfirmedHandoff".into()));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_weekly_worker_quarantines_legacy_attempts_on_upgrade() -> TestResult {
+    let Some(db) = Database::new_schema().await? else {
+        return Ok(());
+    };
+    let prior = oteryn_db::MIGRATOR
+        .iter()
+        .filter(|migration| migration.version < 20261202160000)
+        .map(|migration| migration.version)
+        .max()
+        .ok_or("missing pre-upgrade migration")?;
+    oteryn_db::MIGRATOR.run_to(prior, &db.pool).await?;
+
+    let (_, reports) = weekly_worker_fixture(&db).await?;
+    let sender = Arc::new(oteryn_notify::CaptureSender::default());
+    let mut registry = weekly_worker(reports, sender.clone())?;
+    queue_weekly_delivery(&db, &mut registry).await?;
+    // A legacy worker could have called SMTP before losing its lease.
+    let [job]: [Job; 1] = outbox::claim(&db.pool, 1, 60)
+        .await?
+        .try_into()
+        .map_err(|_| "missing legacy weekly claim")?;
+    assert_eq!(job.kind, weekly::DELIVERY_JOB);
+    query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+        .bind(job.id)
+        .execute(&db.pool)
+        .await?;
+    let unclaimed = db.enqueue(weekly::DELIVERY_JOB, "unclaimed", 5).await?;
+    query("UPDATE outbox SET run_after=now()+interval '1 day' WHERE id=$1")
+        .bind(unclaimed)
+        .execute(&db.pool)
+        .await?;
+    oteryn_db::migrate(&db.pool).await?;
+    let untouched: (String, i32, i32) =
+        sqlx::query_as("SELECT state,attempts,max_attempts FROM outbox WHERE id=$1")
+            .bind(unclaimed)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(untouched, ("pending".into(), 0, 5));
+
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    assert!(sender.emails.lock().map_err(|e| e.to_string())?.is_empty());
+    let error: String = query_scalar("SELECT last_error FROM outbox WHERE id=$1")
+        .bind(job.id)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(error, "UnconfirmedHandoff");
+    db.close().await
+}
+
 #[tokio::test]
 async fn retired_support_cleanup_stops_scheduling_and_retires_claimable_work() -> TestResult {
     let Some(db) = Database::new().await? else {
@@ -2686,6 +2918,10 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
     .into_iter()
     .enumerate()
     {
+        if index == 1 {
+            query("ALTER TABLE support_enforcement_commands ALTER COLUMN created_at SET DEFAULT clock_timestamp()-interval '4 minutes'")
+                .execute(&mut *tx).await?;
+        }
         if index == 2 {
             query("ALTER TABLE support_enforcement_commands ALTER COLUMN created_at SET DEFAULT clock_timestamp()")
                 .execute(&mut *tx).await?;

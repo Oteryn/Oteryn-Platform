@@ -99,15 +99,7 @@ impl termination::Boundary for TerminationBoundary {
             }
             // Game's CloseAccount detaches characters after intake. Its finalization
             // proof requires a committed receipt and an empty character projection.
-            let blocked: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM account_email_changes WHERE account_id=$1
-                    AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL
-                    AND expires_at>clock_timestamp())",
-            )
-            .bind(account)
-            .fetch_one(&mut **tx)
-            .await?;
-            if blocked {
+            if oteryn_identity::email_change::has_pending(tx, account).await? {
                 Err(termination::Error::UnknownState)
             } else {
                 Ok(())
@@ -258,6 +250,8 @@ struct Page {
     token: String,
     mail_locale: String,
     choices: Choices,
+    preferences_baseline: String,
+    preferences_conflict: bool,
 }
 impl Page {
     fn shell_text(&self, key: &str) -> String {
@@ -317,6 +311,8 @@ async fn page(
         token,
         mail_locale: l.code().into(),
         choices: Choices::default(),
+        preferences_baseline: String::new(),
+        preferences_conflict: false,
     })
 }
 fn render(p: Page) -> Response {
@@ -332,20 +328,36 @@ async fn preferences(
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
+    preferences_response(&st, l, &s, false).await
+}
+
+async fn preferences_response(
+    st: &Services,
+    l: Language,
+    s: &BrowserSession,
+    conflict: bool,
+) -> Result<Response, StatusCode> {
     let id = s.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    let mut p = page(l, &s, "", false, false, String::new()).await?;
+    let mut p = page(l, s, "", false, false, String::new()).await?;
     let preferences = notification_preferences::current(&st.pool, id)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
+    p.preferences_baseline = preferences.baseline();
+    p.preferences_conflict = conflict;
     p.mail_locale = preferences.language;
     p.choices = preferences.choices;
-    Ok(render(p))
+    let mut response = render(p);
+    if conflict {
+        *response.status_mut() = StatusCode::CONFLICT;
+    }
+    Ok(response)
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreferenceInput {
     _csrf: String,
+    baseline: Option<String>,
     news_email: Option<String>,
     news_portal: Option<String>,
     support_email: Option<String>,
@@ -440,11 +452,21 @@ async fn save(
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
     );
-    if !notification_preferences::save(&st.pool, &actor, input.mail_locale, choices)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    match notification_preferences::save_at_baseline(
+        &st.pool,
+        &actor,
+        input.mail_locale,
+        choices,
+        input.baseline.as_deref().unwrap_or_default(),
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
-        return Err(StatusCode::FORBIDDEN);
+        notification_preferences::SaveOutcome::Refused => return Err(StatusCode::FORBIDDEN),
+        notification_preferences::SaveOutcome::Conflict => {
+            return preferences_response(&st, l, &s, true).await;
+        }
+        notification_preferences::SaveOutcome::Saved => {}
     }
     Ok(Redirect::to(&format!("/{}/account/notifications", l.code())).into_response())
 }
@@ -926,6 +948,74 @@ mod deletion_tests {
     };
     use std::time::Duration;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn stale_notification_form_returns_current_preferences()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let (pool, admin, schema) = crate::privacy_web::test_support::database(&url).await?;
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES('notification-test@example.invalid','!fixture','active','en',now()) RETURNING id",
+        ).fetch_one(&pool).await?;
+        let actor = test_termination_actor(&pool, account, "test password").await?;
+        let cookie = format!("{}={}", oteryn_web::session::COOKIE_NAME, actor.0);
+        let csrf: String =
+            sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id=$1")
+                .bind(account)
+                .fetch_one(&pool)
+                .await?;
+        let app = router(pool.clone(), test_game_terminations(&pool)?, false)
+            .layer(Extension(Language::En))
+            .layer(Extension(ConnectInfo(
+                "127.0.0.1:12345".parse::<SocketAddr>()?,
+            )));
+        let path = "/en/account/notifications";
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 65_536).await?;
+        let (_, baseline) = std::str::from_utf8(&body)?
+            .split_once("name=\"baseline\" value=\"")
+            .ok_or("missing baseline")?;
+        let (baseline, _) = baseline.split_once('"').ok_or("invalid baseline")?;
+        for (fields, status) in [
+            ("mail_locale=pl&news_email=true", StatusCode::SEE_OTHER),
+            ("mail_locale=de", StatusCode::UNPROCESSABLE_ENTITY),
+            ("mail_locale=en&support_email=true", StatusCode::CONFLICT),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(path)
+                        .header("cookie", &cookie)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(format!(
+                            "_csrf={csrf}&baseline={baseline}&{fields}"
+                        )))?,
+                )
+                .await?;
+            assert_eq!(response.status(), status);
+            if status == StatusCode::CONFLICT {
+                let body = axum::body::to_bytes(response.into_body(), 65_536).await?;
+                assert!(std::str::from_utf8(&body)?.contains("value=\"pl\" lang=\"pl\" selected"));
+            }
+        }
+        let prefs = notification_preferences::current(&pool, account)
+            .await?
+            .ok_or("missing preferences")?;
+        assert_eq!(prefs.language, "pl");
+        assert!(prefs.choices.news.0);
+        assert!(!prefs.choices.support.0);
+        crate::privacy_web::test_support::close(pool, admin, schema).await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn closure_sudo_works_without_credentials_for_intake_and_pending_cancellation()

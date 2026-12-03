@@ -579,6 +579,10 @@ fn wave2_04_locator_authority_overlap_refuses_both_builders() {
         crate::runtime::tests::CHANNEL
     );
     let lookup = |key: &str| match key {
+        "OTERYN_ENV" => Some("testing".into()),
+        crate::admission::PROTOCOL3_ENABLED | crate::admission::RECOVERY_ENABLED => {
+            Some("true".into())
+        }
         "GAME_AUTH_NATIVE_SCOPE_ASSIGNMENT_IDENTITIES"
         | "GAME_AUTH_NATIVE_RECOVERY_LOCATOR_IDENTITIES" => Some(peers.clone()),
         "GAME_AUTH_NATIVE_RUNTIME_STATUS_IDENTITIES" => {

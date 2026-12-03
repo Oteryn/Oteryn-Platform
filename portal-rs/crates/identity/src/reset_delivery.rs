@@ -5,7 +5,7 @@ use crate::{
 };
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use oteryn_identity::{
-    reset::{DeliveryKey, audit},
+    reset::{DeliveryKey, SMTP_REJECTED, audit},
     verify::token_hash,
 };
 use oteryn_web::Language;
@@ -29,33 +29,43 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
     }
     let key = DeliveryKey::parse(&std::env::var("OTERYN_RESET_DELIVERY_KEY")?)
         .ok_or("invalid reset delivery key")?;
-    let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
-    let uri: axum::http::Uri = origin.parse()?;
-    if uri.scheme_str() != Some("https")
-        || uri.authority().is_none()
-        || uri.path() != "/"
-        || uri.query().is_some()
-    {
-        return Err("reset origin must be an HTTPS origin".into());
-    }
-    let smtp = oteryn_notify::smtp::transport(
-        &std::env::var("OTERYN_SMTP_HOST")?,
-        std::env::var("OTERYN_SMTP_USERNAME")?,
-        std::env::var("OTERYN_SMTP_PASSWORD")?,
-    )
-    .map_err(|_| "SMTP configuration invalid")?;
-    let from = std::env::var("OTERYN_MAIL_FROM")?.parse()?;
     registry.register(
         "email.password-reset",
-        Arc::new(Mailer {
+        Arc::new(Mailer::configured(pool, key)?),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn ready(pool: PgPool, key: DeliveryKey) -> bool {
+    Mailer::configured(pool, key).is_ok()
+}
+
+impl Mailer {
+    fn configured(pool: PgPool, key: DeliveryKey) -> Result<Self, Box<dyn std::error::Error>> {
+        let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")?;
+        let uri: axum::http::Uri = origin.parse()?;
+        if uri.scheme_str() != Some("https")
+            || uri.authority().is_none()
+            || uri.path() != "/"
+            || uri.query().is_some()
+        {
+            return Err("reset origin must be an HTTPS origin".into());
+        }
+        let smtp = oteryn_notify::smtp::transport(
+            &std::env::var("OTERYN_SMTP_HOST")?,
+            std::env::var("OTERYN_SMTP_USERNAME")?,
+            std::env::var("OTERYN_SMTP_PASSWORD")?,
+        )
+        .map_err(|_| "SMTP configuration invalid")?;
+        let from = std::env::var("OTERYN_MAIL_FROM")?.parse()?;
+        Ok(Self {
             pool,
             key,
             smtp,
             from,
             origin: origin.trim_end_matches('/').into(),
-        }),
-    )?;
-    Ok(())
+        })
+    }
 }
 #[derive(serde::Deserialize)]
 struct Payload {
@@ -70,7 +80,7 @@ impl Handler for Mailer {
             let Some(message) = self.prepare(&payload).await? else {
                 return Ok(());
             };
-            let sent = self.smtp.send(message).await.is_ok();
+            let sent = self.smtp.send(message).await;
             let mut tx = self
                 .pool
                 .begin()
@@ -79,7 +89,7 @@ impl Handler for Mailer {
             audit(
                 &mut tx,
                 Some(payload.account_id),
-                if sent {
+                if sent.is_ok() {
                     "identity.password_reset_mail_sent"
                 } else {
                     "identity.password_reset_mail_failed"
@@ -88,11 +98,13 @@ impl Handler for Mailer {
             .await
             .map_err(|_| "reset audit unavailable")?;
             tx.commit().await.map_err(|_| "reset audit unavailable")?;
-            if sent {
-                Ok(())
-            } else {
-                Err("reset delivery failed".into())
-            }
+            sent.map(|_| ()).map_err(|error| {
+                if error.status().is_some() {
+                    SMTP_REJECTED.into()
+                } else {
+                    "reset delivery failed".into()
+                }
+            })
         })
     }
 }

@@ -2542,5 +2542,229 @@
     "method": "GET",
     "status": 503,
     "reason": "authority or projection unavailable"
+  },
+  {
+    "crate": "atlas",
+    "route": "/{lang}/atlas/bestiary",
+    "actor": "player",
+    "method": "GET",
+    "status": 503,
+    "reason": "configured route refuses unavailable Game evidence"
+  },
+  {
+    "crate": "atlas",
+    "route": "/{lang}/atlas/bestiary",
+    "actor": "anonymous",
+    "method": "GET",
+    "status": 200,
+    "reason": "public landing offers sign-in without exposing character evidence"
+  },
+  {
+    "crate": "atlas",
+    "route": "/{lang}/atlas/{floor}/{x}/{y}",
+    "actor": "player",
+    "method": "GET",
+    "status": 503,
+    "reason": "configured route refuses unavailable Game evidence"
+  },
+  {
+    "crate": "atlas",
+    "route": "/atlas/private-markers",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "bazaar",
+    "route": "/{lang}/account/bazaar/{listing}/report",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "bazaar",
+    "route": "/{lang}/account/bazaar/{listing}/promote",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/hunts/journal/{character}",
+    "actor": "player",
+    "method": "GET",
+    "status": 503,
+    "reason": "configured route refuses unavailable Game evidence"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/hunts/{id}/share",
+    "actor": "player",
+    "method": "POST",
+    "status": 503,
+    "reason": "public sharing remains unavailable"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/admin/hunt-journal",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff can inspect the producer status"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/items",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "standalone owner page works with cold Game evidence"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/atlas/places/participation",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "standalone owner page works with cold Game evidence"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/goals/{goal}",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/status",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff can inspect the producer status"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/status",
+    "actor": "player",
+    "method": "GET",
+    "status": 403,
+    "reason": "producer status requires staff access"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reminders",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "default launcher has no configured Web Push transport"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reminders",
+    "actor": "player",
+    "method": "POST",
+    "status": 404,
+    "reason": "default launcher has no configured Web Push transport"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reminders",
+    "actor": "player",
+    "method": "DELETE",
+    "status": 404,
+    "reason": "default launcher has no configured Web Push transport"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/journal-reminders/worker.js",
+    "actor": "player",
+    "method": "GET",
+    "status": 404,
+    "reason": "default launcher has no configured Web Push transport"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reports/notes",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reports/weekly-note",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "standalone owner page works with cold Game evidence"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reports/weekly-note",
+    "actor": "player",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "playerdata",
+    "route": "/{lang}/account/journal/reports/weekly-note/export",
+    "actor": "player",
+    "method": "GET",
+    "status": 200,
+    "reason": "owner can export standalone notes"
+  },
+  {
+    "crate": "wiki",
+    "route": "/admin/wiki/articles",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "wiki",
+    "route": "/admin/wiki/game-evidence",
+    "actor": "staff",
+    "method": "GET",
+    "status": 200,
+    "reason": "staff can inspect the Game evidence status"
+  },
+  {
+    "crate": "world",
+    "route": "/admin/world",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
+  },
+  {
+    "crate": "world",
+    "route": "/admin/world/catalog/authorize",
+    "actor": "staff",
+    "method": "POST",
+    "status": 403,
+    "reason": "missing CSRF is refused before mutation"
   }
 ]

@@ -271,3 +271,66 @@ async function seedReleaseState(portal, revision, expired) {
   `, [revision, expired], portal.databaseURL);
   expect(channel?.name).toBe('stable');
 }
+
+test('independent player pages hide links and resources for disabled features', async ({page}, info) => {
+  test.setTimeout(180_000);
+  const lang = info.project.metadata.locale;
+  await isolatedPortal(info, {
+    OTERYN_ATLAS_ENABLED: 'false',
+    OTERYN_ATLAS_BESTIARY_ENABLED: 'false',
+    OTERYN_ATLAS_DELIVERY_ENABLED: 'false',
+    OTERYN_JOURNAL_REPORTS_ENABLED: 'false',
+    OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED: 'false',
+    OTERYN_PLAYERDATA_PROGRESS_READ_ENABLED: 'true',
+    OTERYN_PLAYERDATA_PLACES_AGGREGATE: 'true',
+    PORTAL_WIKI_ENTITIES_ENABLED: 'false',
+    PORTAL_WIKI_PLACES_ENABLED: 'false',
+  }, async portal => {
+    const route = suffix => `${portal.origin}/${lang}/${suffix}`;
+    const href = suffix => `/${lang}/${suffix}`;
+    const bestiary = 'atlas/bestiary';
+    const reports = 'account/journal/reports';
+    const logins = 'account/game-logins';
+    const hidden = suffix => expect(page.locator(`a[href="${href(suffix)}"]`)).toHaveCount(0);
+
+    expect((await page.goto(route('search'))).status()).toBe(200);
+    for (const suffix of ['atlas', 'atlas/delivery', 'wiki/places']) await hidden(suffix);
+    await expect(page.locator('select[name=kind] option[value=world]')).toHaveCount(0);
+    expect((await page.request.get(route('search?kind=world&q=dragon'))).status()).toBe(503);
+    expect((await page.request.get(route('atlas'))).status()).toBe(404);
+    expect((await page.goto(route(bestiary))).status()).toBe(200);
+    await expect(page.locator(`main a[href="${href('login')}"]`)).toBeVisible();
+    await hidden('wiki/places');
+    expect((await page.goto(route('wiki/places'))).status()).toBe(503);
+    expect((await page.goto(route('atlas/delivery'))).status()).toBe(404);
+    await expect(page.locator('link[href="/atlas/delivery.css"]')).toHaveCount(0);
+    expect((await page.request.get(`${portal.origin}/atlas/delivery.css`)).status()).toBe(404);
+
+    await loginOnPortal(page, portal, lang);
+    expect((await page.goto(route('account/journal'))).status()).toBe(200);
+    await hidden(logins);
+    expect((await page.request.get(route(logins))).status()).toBe(503);
+    const note = `${reports}/weekly-note`;
+    expect((await page.goto(route(note))).status()).toBe(200);
+    await expect(page.locator('main a[href="../reports"]')).toHaveCount(0);
+    await expect(page.locator('main textarea[name=body]')).toBeVisible();
+    expect((await page.request.get(route(reports))).status()).toBe(503);
+    await csrfRejected(page, route(note), {body: 'Must not save'});
+    const fields = await page.locator('main form:has(textarea[name=body])').evaluate(
+      form => Object.fromEntries(new FormData(form)),
+    );
+    const save = body => page.request.post(route(note), {
+      form: { ...fields, body }, headers: { origin: portal.origin }, maxRedirects: 0,
+    });
+    const invalid = await save('a'.repeat(4001));
+    expect(invalid.status()).toBe(422);
+    expect(await invalid.text()).not.toContain('href="../reports"');
+    expect((await save('A standalone weekly note')).status()).toBe(303);
+    const exported = await page.request.get(route(`${note}/export`));
+    expect(exported.status()).toBe(200);
+    expect(await exported.json()).toEqual([expect.objectContaining({ body: 'A standalone weekly note' })]);
+    expect((await page.goto(route('atlas/places'))).status()).toBe(200);
+    await hidden('atlas');
+    await expect(page.locator('form[action$="/places/participation"]')).toBeVisible();
+  });
+});

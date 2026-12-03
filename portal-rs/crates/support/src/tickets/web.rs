@@ -547,7 +547,13 @@ async fn mark_read(
         Err(e) => return e.into_response(),
     };
     match t
-        .load_page(owner, false, id, form.after, Acknowledge::Reply(form.reply))
+        .load_page(
+            owner,
+            false,
+            id,
+            form.after,
+            Acknowledge::Reply(form.reply, &session),
+        )
         .await
     {
         Ok(_) => redirect(&language, false, id),
@@ -655,12 +661,13 @@ async fn create(
         return limiter_response(e, &language);
     }
     match t
-        .create(
+        .create_with_session(
             account,
             form.request_key,
             &form.category,
             &form.subject,
             &form.body,
+            Some(&session),
         )
         .await
     {
@@ -795,7 +802,14 @@ async fn mutate(
         Change::Status(&form.status)
     };
     match t
-        .change(account, staff, id, form.lock_version, change)
+        .change_with_session(
+            account,
+            staff,
+            id,
+            form.lock_version,
+            change,
+            Some(&session),
+        )
         .await
     {
         Ok(_) => redirect(&language, staff.is_some(), id),

@@ -469,3 +469,69 @@ async fn passkey_management_distinguishes_storage_failure_from_refusal()
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn passkey_management_accepts_a_legacy_password_without_revoking_its_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let hash = oteryn_identity::password::PasswordConfig {
+        memory_kib: 8192,
+        ..Default::default()
+    }
+    .hash("test-only-password")?;
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES ('legacy@example.test',$1,'active',now(),'en') RETURNING id",
+    )
+    .bind(&hash)
+    .fetch_one(&db.pool)
+    .await?;
+    let app = app(&db, Some(account)).await;
+    let proof = r#"{"password":"test-only-password"}"#;
+    assert_eq!(
+        app.clone()
+            .oneshot(request(
+                "register/start",
+                r#"{"password":"wrong"}"#,
+                CSRF,
+                true
+            ))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(request("register/start", proof, CSRF, true))
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let credential: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_passkeys(account_id,credential_id,credential)
+         VALUES ($1,decode('01','hex'),'{}') RETURNING id",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        app.oneshot(request(&format!("{credential}/remove"), proof, CSRF, true))
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    let (stored, has_key, has_session): (String, bool, bool) = sqlx::query_as(
+        "SELECT password_hash,EXISTS(SELECT 1 FROM account_passkeys WHERE account_id=a.id),
+                EXISTS(SELECT 1 FROM web_sessions WHERE account_id=a.id)
+         FROM accounts a WHERE id=$1",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stored, hash);
+    assert!(!has_key);
+    assert!(!has_session);
+    db.close().await
+}

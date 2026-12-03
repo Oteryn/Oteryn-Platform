@@ -272,14 +272,7 @@ async fn postgres_sudo_rotation_csrf_refusal_and_expiry() -> Result<(), Box<dyn 
             .ok_or("missing redirect")?,
         "/login"
     );
-    assert!(
-        response
-            .headers()
-            .get(header::SET_COOKIE)
-            .ok_or("missing cleared cookie")?
-            .to_str()?
-            .contains("Max-Age=0")
-    );
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id=$1")
         .bind(id)
         .fetch_one(&pool)

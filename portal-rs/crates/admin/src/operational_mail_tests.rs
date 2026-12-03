@@ -188,6 +188,23 @@ async fn exercise_campaign(pool: &PgPool) {
         preview(pool, &auth, author, Uuid::nil(), &draft).await,
         Err(Error::Invalid)
     ));
+    crate::test_staff::expire_grants_after_insert(pool, "operational_mail_recipients")
+        .await
+        .unwrap();
+    assert!(matches!(
+        preview(pool, &auth, author, campaign, &draft).await,
+        Err(Error::Authorization(rbac::Error::Denied))
+    ));
+    let saved: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM operational_mail_campaigns WHERE id=$1)")
+            .bind(campaign)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!saved);
+    crate::test_staff::remove_grant_expiry_trigger(pool, "operational_mail_recipients")
+        .await
+        .unwrap();
     preview(pool, &auth, author, campaign, &draft)
         .await
         .unwrap();
@@ -220,6 +237,37 @@ async fn exercise_campaign(pool: &PgPool) {
         review(pool, &auth, reviewer, campaign, Decision::Approve, None).await,
         Err(Error::Unavailable)
     ));
+
+    crate::test_staff::expire_grants_after_insert(pool, "email_outbox")
+        .await
+        .unwrap();
+    assert!(matches!(
+        review(
+            pool,
+            &auth,
+            reviewer,
+            campaign,
+            Decision::Approve,
+            Some(&unsubscribe)
+        )
+        .await,
+        Err(Error::Authorization(rbac::Error::Denied))
+    ));
+    let decision: Option<String> =
+        sqlx::query_scalar("SELECT decision FROM operational_mail_campaigns WHERE id=$1")
+            .bind(campaign)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(decision, None);
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM email_outbox")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0);
+    crate::test_staff::remove_grant_expiry_trigger(pool, "email_outbox")
+        .await
+        .unwrap();
 
     let (first, second) = tokio::join!(
         review(

@@ -35,7 +35,10 @@ test('payer follows checkout and staff looks up the settlement evidence', async 
     const title = admin.locator('#payment-qualification');
     await expect(title).toBeVisible();
     const evidence = admin.locator('section[aria-labelledby="payment-qualification"]');
-    await expect(evidence).toContainText(pl ? 'oczekuje na wybór dostawcy' : 'provider selection pending');
+    const liveProvider = evidence.getByText(pl ? 'Dostawca płatności produkcyjnych' : 'Live provider', { exact: true });
+    await expect(liveProvider.locator('+ dd')).toHaveText(pl
+      ? 'Niedostępny · produkcyjny Stripe nie jest skonfigurowany'
+      : 'Unavailable · Stripe production is not configured');
     await fitsViewport(admin);
 
     let intent;
@@ -120,7 +123,8 @@ test('payer follows checkout and staff looks up the settlement evidence', async 
       eventId = refund.event_id;
     }
 
-    const form = evidence.locator('form[method=get]');
+    const form = evidence.locator('form[method=get][action="/admin/commerce#payment-qualification"]');
+    await expect(form).toHaveCount(1);
     await form.locator('[name=intent]').fill(intent);
     await form.locator('[name=event]').fill(eventId);
     await form.getByRole('button').click();

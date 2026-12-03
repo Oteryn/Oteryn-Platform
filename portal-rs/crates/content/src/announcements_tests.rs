@@ -374,6 +374,8 @@ async fn postgres_staff_announcement_dispatch() {
     oteryn_db::migrate(&pool).await.unwrap();
 
     let actor = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'announcement-editor@example.invalid','fixture','active','en',now())")
+        .bind(actor).execute(&pool).await.unwrap();
     let app = |enabled, host: &str, mfa| {
         staff_router(
             pool.clone(),
@@ -463,8 +465,15 @@ async fn postgres_staff_announcement_dispatch() {
         .split('"')
         .next()
         .unwrap();
+    let request_key = html
+        .split("name=\"request_key\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
     let send = |path: String, token: &str, version, state: &str, title: &str, translation: &str| {
-        Request::post(path).header("host","staff.test").header("origin","https://staff.test").header("cookie",&cookie).header("content-type","application/x-www-form-urlencoded").body(Body::from(format!("_csrf={token}&lock_version={version}&publication_state={state}&severity=info&starts_at=2026-01-01T00:00:00Z&title={title}&body=Body&title_pl=Tytul&body_pl=Tresc&translation_published_at={translation}"))).unwrap()
+        Request::post(path).header("host","staff.test").header("origin","https://staff.test").header("cookie",&cookie).header("content-type","application/x-www-form-urlencoded").body(Body::from(format!("_csrf={token}&request_key={request_key}&lock_version={version}&publication_state={state}&severity=info&starts_at=2026-01-01T00:00:00Z&title={title}&body=Body&title_pl=Tytul&body_pl=Tresc&translation_published_at={translation}"))).unwrap()
     };
     let service = Announcements::new(pool.clone());
     assert_eq!(
@@ -495,6 +504,35 @@ async fn postgres_staff_announcement_dispatch() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
     let path = r.headers()["location"].to_str().unwrap().to_owned();
+    for (title, expected) in [
+        ("Original", StatusCode::SEE_OTHER),
+        ("Changed", StatusCode::CONFLICT),
+    ] {
+        let retry = app(true, "staff.test", true)
+            .oneshot(send(
+                "/admin/announcements".into(),
+                token,
+                0,
+                "draft",
+                title,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), expected);
+        if expected == StatusCode::SEE_OTHER {
+            assert_eq!(retry.headers()["location"], path);
+        }
+    }
+    let created: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='portal.announcement_saved'",
+    )
+    .bind(actor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(created, 1);
+
     assert!(
         service
             .active("en", OffsetDateTime::now_utc(), 10)

@@ -232,6 +232,7 @@ fn localized_responsive_labelled_template() {
             editorial_links: vec![("/admin/news", text(lang, "cms-news"))],
             section_links: Vec::new(),
             privileged_grants: None,
+            request_key: Uuid::now_v7(),
             grant_viewer: Uuid::nil(),
             next_grant: None,
             enforcement_link: Some("Enforcement".into()),
@@ -718,6 +719,59 @@ async fn database_navigation_authorization_csrf_and_owner() {
     .await;
     for (href, _) in links {
         assert!(!body.contains(&format!("href=\"{href}\"")));
+    }
+    let case_owner = Uuid::now_v7();
+    for account in [case_owner, navigation_actor, charts_actor] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'fixture','active','en')",
+        )
+        .bind(account)
+        .bind(format!("{account}@example.invalid"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let ticket: Uuid = sqlx::query_scalar(
+        "INSERT INTO tickets(account_id,request_key,category,subject)
+         VALUES ($1,uuidv7(),'character','Ownership review') RETURNING id",
+    )
+    .bind(case_owner)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let case: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_character_cases
+           (id,ticket_id,account_id,requester,reviewer,world_id,operation,intent,evidence_ref)
+         VALUES (uuidv7(),$1,$2,$3,$4,uuidv7(),'create','{}','Ticket message') RETURNING id",
+    )
+    .bind(ticket)
+    .bind(case_owner)
+    .bind(navigation_actor)
+    .bind(charts_actor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for tickets_enabled in [false, true] {
+        let case_panel =
+            app(pool.clone(), navigation_identity, true).layer(Extension(PortalNavigation {
+                reports_enabled: false,
+                console_enabled: false,
+                tickets_enabled,
+                commerce_enabled: false,
+            }));
+        let response = request(
+            case_panel,
+            &format!("/admin/character-cases?id={case}"),
+            "staff.test",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = html(response).await;
+        assert!(body.contains(&ticket.to_string()));
+        assert_eq!(
+            body.contains(&format!("href=\"/admin/support/tickets/{ticket}\"")),
+            tickets_enabled
+        );
     }
     let body = html(request(navigation, "/admin?lang=en", "staff.test").await).await;
     for (href, _) in links {

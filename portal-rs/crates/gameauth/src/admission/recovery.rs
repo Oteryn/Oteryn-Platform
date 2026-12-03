@@ -424,6 +424,7 @@ fn payload(claims: &Claims<'_>) -> Result<Vec<u8>, Error> {
 
 /// What a handle binds, after every §19.4 step 2 check passed.
 struct Bound {
+    expires_at: i64,
     account: Uuid,
     world: Uuid,
     channel: Uuid,
@@ -567,15 +568,26 @@ async fn authenticate(
         .map_err(|_| RecoveryError::DeviceProofRejected)?;
     }
     let now = store::now(tx).await?.div_euclid(1000);
-    if now >= expires || family_expires.is_some_and(|expiry| now >= expiry) {
+    let expires_at = expires.min(family_expires.unwrap_or(expires));
+    if now >= expires_at {
         return Err(RecoveryError::HandleRejected);
     }
     Ok(Bound {
+        expires_at,
         account,
         world: row.try_get("world_id").map_err(get)?,
         channel: row.try_get("channel_id").map_err(get)?,
         security_generation,
     })
+}
+
+impl Bound {
+    fn require_live(&self, at_ms: i64) -> Result<(), RecoveryError> {
+        if at_ms.div_euclid(1000) >= self.expires_at {
+            return Err(RecoveryError::HandleRejected);
+        }
+        Ok(())
+    }
 }
 
 /// §19.4 steps 4 and 5: ownership before World, then the locator entry of the
@@ -697,7 +709,7 @@ pub(super) async fn prepare_recovery(
             return Err(RecoveryError::AttemptConflict.into());
         }
         // A retry authenticates exactly like a first request (§19.4 step 1).
-        authenticate(&mut tx, request, accounts, now).await?;
+        let bound = authenticate(&mut tx, request, accounts, now).await?;
         let digest: Vec<u8> = row.try_get("request_digest").map_err(get)?;
         if !bool::from(digest.ct_eq(&request.digest)) {
             return Err(RecoveryError::AttemptConflict.into());
@@ -731,12 +743,14 @@ pub(super) async fn prepare_recovery(
             .map_err(|_| RecoveryError::ReconciliationRequired)?;
         // Signing may wait for blocking capacity or signer serialization.
         let at = store::now(&mut tx).await?;
+        bound.require_live(at)?;
         if expires - at < 1000 {
             return Err(RecoveryError::GrantExpired.into());
         }
         success.grant.valid_for_seconds = (expires - at) / 1000;
         let response = encode(&success)?;
-        let response = store::PreparedResponse::new(&response, expires, at, None)?;
+        let response = store::PreparedResponse::new(&response, expires, at, None)?
+            .with_recovery_authority(bound.expires_at)?;
         tx.commit().await.map_err(|_| Error::Unavailable)?;
         return Ok(store::PreparedAttempt {
             commit: None,
@@ -826,6 +840,7 @@ pub(super) async fn prepare_recovery(
         .and_then(|s| s.checked_mul(1000))
         .ok_or(RecoveryError::Unavailable)?;
     let at = store::now(&mut tx).await?;
+    bound.require_live(at)?;
     if expires_ms - at < 1000 {
         return Err(RecoveryError::GrantExpired.into());
     }
@@ -854,7 +869,8 @@ pub(super) async fn prepare_recovery(
         .bind(bound.account).bind(&record).bind(expires_ms).bind(retires_ms)
         .execute(&mut *tx).await.map_err(|_| Error::Unavailable)?;
     let response =
-        store::PreparedResponse::new(&response, expires_ms, store::now(&mut tx).await?, None)?;
+        store::PreparedResponse::new(&response, expires_ms, store::now(&mut tx).await?, None)?
+            .with_recovery_authority(bound.expires_at)?;
     Ok(store::PreparedAttempt {
         commit: Some(tx),
         response,
@@ -913,6 +929,7 @@ pub(super) async fn test_target(
         clock_uncertainty_seconds: 0,
     };
     let bound = Bound {
+        expires_at: i64::MAX,
         account,
         world,
         channel,

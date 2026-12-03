@@ -466,7 +466,8 @@ pub async fn revoke_authorizations(
 ) -> Result<(), sqlx::Error> {
     for statement in [
         "UPDATE account_password_resets SET used_at=coalesce(used_at,clock_timestamp()),updated_at=clock_timestamp(),
-            key_reissue_grant_hash=NULL,key_reissue_key_hash=NULL,key_reissue_expires_at=NULL
+            key_reissue_grant_hash=NULL,key_reissue_key_hash=NULL,key_reissue_expires_at=NULL,
+            key_reissue_email=NULL,key_reissue_backup_verified_at=NULL
          WHERE account_id=$1 AND (used_at IS NULL OR key_reissue_grant_hash IS NOT NULL)",
         "UPDATE oauth_authorization_codes SET revoked_at=now(),updated_at=now() WHERE account_id=$1 AND revoked_at IS NULL",
         "UPDATE oauth_token_families SET revoked_at=now(),updated_at=now() WHERE account_id=$1 AND revoked_at IS NULL",

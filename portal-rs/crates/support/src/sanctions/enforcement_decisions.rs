@@ -90,6 +90,35 @@ impl Decision {
         })
     }
 
+    async fn update_terms(
+        &mut self,
+        tx: &mut Transaction<'_, Postgres>,
+        terms: EnforcementTerms<'_>,
+        decided_at_ms: i64,
+    ) -> Result<(), Error> {
+        let reason = terms.public_reason.trim();
+        if reason.is_empty()
+            || reason.len() > 120
+            || reason.chars().any(char::is_control)
+            || terms.effective_at_ms <= 0
+            || terms.expires_at_ms <= terms.effective_at_ms
+            || terms.expires_at_ms <= decided_at_ms
+            || terms.expires_at_ms > 253_402_300_799_000
+            || terms.policy_revision <= 0
+            || terms.reason_code == 0
+        {
+            return Err(Error::InvalidInput);
+        }
+        require_character(tx, self.account_id, self.character_id).await?;
+        self.effective_at_ms = terms.effective_at_ms;
+        self.expires_at_ms = terms.expires_at_ms;
+        self.policy_revision = terms.policy_revision;
+        self.reason_code = i32::from(terms.reason_code);
+        self.public_reason = reason.to_owned();
+
+        Ok(())
+    }
+
     async fn save(&self, tx: &mut Transaction<'_, Postgres>) -> Result<(), Error> {
         let changed = sqlx::query(
             "INSERT INTO support_enforcement_decisions
@@ -174,6 +203,20 @@ impl Service {
         self.staff_preflight(context, request).await?;
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
+        let version = self
+            .decide_enforcement_in(&mut tx, context, request, action)
+            .await?;
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    async fn decide_enforcement_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        request: Uuid,
+        action: EnforcementAction<'_>,
+    ) -> Result<EnforcementVersion, Error> {
         let (id, owner, intent, terms) = match action {
             EnforcementAction::Apply { target, terms } => {
                 valid_id(target.account)?;
@@ -182,7 +225,7 @@ impl Service {
             }
             EnforcementAction::Replace { current, terms } => (
                 current.sanction_stream_id,
-                enforcement_owner(&mut tx, current.sanction_stream_id)
+                enforcement_owner(tx, current.sanction_stream_id)
                     .await?
                     .ok_or(Error::NotFound)?,
                 Intent::Replace,
@@ -190,14 +233,14 @@ impl Service {
             ),
             EnforcementAction::Revoke { current } => (
                 current.sanction_stream_id,
-                enforcement_owner(&mut tx, current.sanction_stream_id)
+                enforcement_owner(tx, current.sanction_stream_id)
                     .await?
                     .ok_or(Error::NotFound)?,
                 Intent::Revoke,
                 None,
             ),
         };
-        self.authorize_enforcement(&mut tx, context, request, owner)
+        self.authorize_enforcement(tx, context, request, owner)
             .await?;
         let (mut state, before) = match action {
             EnforcementAction::Apply { target, terms } => (
@@ -219,7 +262,7 @@ impl Service {
                 Value::Null,
             ),
             EnforcementAction::Replace { current, .. } | EnforcementAction::Revoke { current } => {
-                let state = Decision::lock(&mut tx, id).await?;
+                let state = Decision::lock(tx, id).await?;
                 if state.revision != current.revision || state.revoked {
                     return Err(Error::Conflict);
                 }
@@ -227,31 +270,13 @@ impl Service {
                 (state, before)
             }
         };
-        let decided_at_ms = decision_time(&mut tx).await?;
+        let decided_at_ms = decision_time(tx).await?;
         if let Some(terms) = terms {
-            let reason = terms.public_reason.trim();
-            if reason.is_empty()
-                || reason.len() > 120
-                || reason.chars().any(char::is_control)
-                || terms.effective_at_ms <= 0
-                || terms.expires_at_ms <= terms.effective_at_ms
-                || terms.expires_at_ms <= decided_at_ms
-                || terms.expires_at_ms > 253_402_300_799_000
-                || terms.policy_revision <= 0
-                || terms.reason_code == 0
-            {
-                return Err(Error::InvalidInput);
-            }
-            require_character(&mut tx, owner, state.character_id).await?;
-            state.effective_at_ms = terms.effective_at_ms;
-            state.expires_at_ms = terms.expires_at_ms;
-            state.policy_revision = terms.policy_revision;
-            state.reason_code = i32::from(terms.reason_code);
-            state.public_reason = reason.to_owned();
+            state.update_terms(tx, terms, decided_at_ms).await?;
         }
         state.revoked = intent == Intent::Revoke;
         self.record_enforcement(
-            &mut tx,
+            tx,
             &mut state,
             AuditContext {
                 actor: Some(context.account),
@@ -264,14 +289,180 @@ impl Service {
         .await?;
         if intent == Intent::Apply {
             sqlx::query("INSERT INTO support_appeal_workflows (sanction_id,owner_id,typed_enforcement) VALUES ($1,$2,true)")
-                .bind(id).bind(owner).execute(&mut *tx).await?;
+                .bind(id).bind(owner).execute(&mut **tx).await?;
         }
-        self.staff(&mut tx, context, request).await?;
-        tx.commit().await?;
+        self.staff(tx, context, request).await?;
         Ok(EnforcementVersion {
             sanction_stream_id: id,
             revision: state.revision,
         })
+    }
+
+    pub(crate) async fn staff_update_typed(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        (id, version): (Uuid, i64),
+        workflow_version: i64,
+        command: &oteryn_admin::support::Command,
+    ) -> Result<(Value, Value), Error> {
+        let mut state = Decision::lock(tx, id).await?;
+        let oteryn_admin::support::Command::CharacterSanction {
+            create: false,
+            status,
+            target,
+            character_id,
+            profile,
+            public_reason,
+            moderator_notes,
+            effective_at,
+            expires_at,
+            ..
+        } = command
+        else {
+            return Err(Error::InvalidInput);
+        };
+        if *target != state.account_id
+            || *character_id != state.character_id
+            || profile.as_str() != state.profile
+        {
+            return Err(Error::InvalidInput);
+        }
+        if state.revoked || staff_version(state.revision, workflow_version)? != version {
+            return Err(Error::Conflict);
+        }
+
+        let before = state.audit();
+        let decided_at_ms = decision_time(tx).await?;
+        let intent = match status.as_str() {
+            "active" => {
+                let time = |input: i64, current: i64| -> Result<i64, Error> {
+                    if input == current / 1000 {
+                        Ok(current)
+                    } else {
+                        input.checked_mul(1000).ok_or(Error::InvalidInput)
+                    }
+                };
+                let terms = EnforcementTerms {
+                    effective_at_ms: time(*effective_at, state.effective_at_ms)?,
+                    expires_at_ms: time(*expires_at, state.expires_at_ms)?,
+                    reason_code: u16::try_from(state.reason_code)
+                        .map_err(|_| Error::Unavailable)?,
+                    public_reason,
+                    policy_revision: state.policy_revision,
+                };
+                state.update_terms(tx, terms, decided_at_ms).await?;
+                Intent::Replace
+            }
+            "revoked" => {
+                if public_reason.trim() != state.public_reason
+                    || *effective_at != state.effective_at_ms / 1000
+                    || *expires_at != state.expires_at_ms / 1000
+                {
+                    return Err(Error::InvalidInput);
+                }
+                state.revoked = true;
+                Intent::Revoke
+            }
+            _ => return Err(Error::InvalidInput),
+        };
+        self.record_enforcement(
+            tx,
+            &mut state,
+            AuditContext {
+                actor: Some(context.account),
+                request_id: Uuid::now_v7(),
+            },
+            before.clone(),
+            Some(intent),
+            decided_at_ms,
+        )
+        .await?;
+        write_staff_notes(tx, id, moderator_notes).await?;
+        Ok((before, state.audit()))
+    }
+
+    pub(crate) async fn issue_staff_character(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        request: Uuid,
+        sanction: &oteryn_admin::support::GameSanction,
+        policy_revision: i64,
+        require_game: bool,
+    ) -> Result<(), Error> {
+        use oteryn_admin::support::GameSanctionProfile;
+        use sha2::{Digest, Sha256};
+
+        let profile = match sanction.profile {
+            GameSanctionProfile::Mute => Profile::Mute,
+            GameSanctionProfile::Jail => Profile::Jail,
+        };
+        if require_game && !self.enforcement_profiles.enabled(profile) {
+            return Err(Error::Disabled);
+        }
+        let target = EnforcementTarget {
+            account: sanction.target,
+            character: sanction.character,
+            profile,
+        };
+        let terms = EnforcementTerms {
+            effective_at_ms: sanction
+                .effective_at
+                .checked_mul(1000)
+                .ok_or(Error::InvalidInput)?,
+            expires_at_ms: sanction
+                .expires_at
+                .checked_mul(1000)
+                .ok_or(Error::InvalidInput)?,
+            reason_code: sanction.reason_code.get(),
+            public_reason: sanction.public_reason.trim(),
+            policy_revision,
+        };
+        let fingerprint = json!([
+            context.account,
+            target.account,
+            target.character,
+            profile.as_str(),
+            require_game,
+            terms.effective_at_ms,
+            terms.expires_at_ms,
+            terms.reason_code,
+            terms.public_reason,
+            sanction.moderator_notes.trim()
+        ]);
+        let digest = Sha256::digest(fingerprint.to_string().as_bytes());
+        let previous: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT payload_digest FROM support_staff_enforcement_requests WHERE request_id=$1",
+        )
+        .bind(request)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some(previous) = previous {
+            return if previous.as_slice() == &digest[..] {
+                Ok(())
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        let version = self
+            .decide_enforcement_in(
+                tx,
+                context,
+                request,
+                EnforcementAction::Apply { target, terms },
+            )
+            .await?;
+        write_staff_notes(tx, version.sanction_stream_id, &sanction.moderator_notes).await?;
+        sqlx::query(
+            "INSERT INTO support_staff_enforcement_requests (request_id, payload_digest)
+             VALUES ($1,$2)",
+        )
+        .bind(request)
+        .bind(&digest[..])
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
     }
 
     async fn authorize_enforcement(
@@ -314,6 +505,11 @@ impl Service {
         };
         let enabled = self.enforcement_profiles.enabled(profile);
         let prior = state.command_revision;
+        if intent.is_some() && prior.is_some() && !enabled {
+            // A previously dispatched decision still has a Game-side effect.
+            // Keep the current decision and workflow retryable until dispatch returns.
+            return Err(Error::Unavailable);
+        }
         let dispatch =
             intent.filter(|intent| enabled && (*intent == Intent::Apply || prior.is_some()));
         if intent.is_some() {
@@ -376,6 +572,38 @@ impl Service {
                 .ok_or(Error::Unavailable)?;
         }
         Ok(())
+    }
+
+    pub(super) async fn staff_revoke_typed(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: CheckContext,
+        (id, version): (Uuid, i64),
+        workflow_version: i64,
+    ) -> Result<(Value, Value, String), Error> {
+        let mut state = Decision::lock(tx, id).await?;
+        if state.revoked || staff_version(state.revision, workflow_version)? != version {
+            return Err(Error::Conflict);
+        }
+        let before = state.audit();
+        state.revoked = true;
+        let decided_at_ms = decision_time(tx).await?;
+        self.record_enforcement(
+            tx,
+            &mut state,
+            AuditContext {
+                actor: Some(context.account),
+                request_id: Uuid::now_v7(),
+            },
+            before.clone(),
+            Some(Intent::Revoke),
+            decided_at_ms,
+        )
+        .await?;
+        let after = json!({
+            "decision": state.audit(), "lock_version": staff_version(state.revision, workflow_version)?
+        });
+        Ok((before, after, state.public_reason))
     }
 
     // The caller supplies the authenticated owner, just as the legacy appeal
@@ -451,6 +679,21 @@ impl Service {
         });
         Ok(Some((owner, before, after)))
     }
+}
+
+async fn write_staff_notes(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    notes: &str,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE support_enforcement_decisions SET moderator_notes=nullif($2,'') WHERE id=$1",
+    )
+    .bind(id)
+    .bind(notes.trim())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 pub(super) async fn enforcement_owner(

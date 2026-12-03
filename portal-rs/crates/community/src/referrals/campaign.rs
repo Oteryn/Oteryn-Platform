@@ -301,9 +301,16 @@ impl<P: Policy> Campaign<P> {
         if own {
             return Err(Error::Denied.into());
         }
-        let old: Option<(Uuid,bool)>=sqlx::query_as("SELECT id,created_at<=clock_timestamp()-interval '14 days' FROM referral_email_invitations WHERE inviter_id=$1 AND recipient=$2 AND kind=$3")
-            .bind(actor).bind(recipient).bind(kind.name()).fetch_optional(&mut *conn).await?;
-        if old.is_some_and(|(_, allowed)| !allowed) {
+        let old: Option<(Uuid, bool, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id,created_at<=clock_timestamp()-interval '14 days',recipient_account_id
+             FROM referral_email_invitations WHERE inviter_id=$1 AND recipient=$2 AND kind=$3",
+        )
+        .bind(actor)
+        .bind(recipient)
+        .bind(kind.name())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if old.is_some_and(|(_, allowed, _)| !allowed) {
             return Err(Error::Denied.into());
         }
         if kind == Kind::Returning {
@@ -318,11 +325,34 @@ impl<P: Policy> Campaign<P> {
             if !matches {
                 return Err(Error::Denied.into());
             }
-            // Replays keep the original eligibility snapshot and reward deadline.
-            if old.is_none() {
+            // Replays keep the original recipient and eligibility snapshot.
+            if let Some((id, _, original)) = old {
+                if original != Some(target) {
+                    // Older rows can only be linked by the original binding.
+                    let legacy_matches: bool = sqlx::query_scalar(
+                        "UPDATE referral_email_invitations i SET recipient_account_id=$2
+                         FROM referral_campaign_invitations c
+                         WHERE i.id=$1 AND i.recipient_account_id IS NULL
+                           AND c.invitee_id=$2 AND c.inviter_id=i.inviter_id
+                           AND c.kind=i.kind AND c.created_at=i.created_at
+                         RETURNING true",
+                    )
+                    .bind(id)
+                    .bind(target)
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .unwrap_or(false);
+                    if !legacy_matches {
+                        return Err(Error::Denied.into());
+                    }
+                }
+            } else {
                 self.bind(conn, actor, target, kind).await?;
             }
         } else {
+            if old.is_some_and(|(_, _, original)| original.is_some()) {
+                return Err(Error::Denied.into());
+            }
             let registered: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts WHERE lower(email)=$1)")
                     .bind(recipient)
@@ -332,11 +362,11 @@ impl<P: Policy> Campaign<P> {
                 return Err(Error::Denied.into());
             }
         }
-        let id = if let Some((id, _)) = old {
+        let id = if let Some((id, _, _)) = old {
             id
         } else {
-            sqlx::query_scalar("INSERT INTO referral_email_invitations(inviter_id,recipient,kind) VALUES($1,$2,$3) RETURNING id")
-                .bind(actor).bind(recipient).bind(kind.name()).fetch_one(&mut *conn).await?
+            sqlx::query_scalar("INSERT INTO referral_email_invitations(inviter_id,recipient,kind,recipient_account_id) VALUES($1,$2,$3,$4) RETURNING id")
+                .bind(actor).bind(recipient).bind(kind.name()).bind(target).fetch_one(&mut *conn).await?
         };
         sqlx::query(
             "INSERT INTO referral_email_attempts(invitation_id,inviter_id,created_at,updated_at)
@@ -408,8 +438,17 @@ impl<P: Policy> Campaign<P> {
             .bind(code).fetch_optional(&self.pool).await?;
         let mut tx = self.begin(&[actor, inviter.unwrap_or(actor)]).await?;
         self.actor(&mut tx, actor).await?;
-        let owner: Option<(Uuid,time::OffsetDateTime,Option<String>,String)>=sqlx::query_as("SELECT account_id,created_at,NULL::text,'new' FROM referral_links WHERE code=$1 UNION ALL SELECT inviter_id,created_at,recipient,kind FROM referral_email_invitations WHERE id=$1 AND referral_email_code_open(id,created_at)")
-            .bind(code).fetch_optional(&mut *tx).await?;
+        let owner: Option<(Uuid, OffsetDateTime, Option<String>, String)> = sqlx::query_as(
+            "SELECT account_id,created_at,NULL::text,'new' FROM referral_links WHERE code=$1
+             UNION ALL
+             SELECT inviter_id,created_at,recipient,kind FROM referral_email_invitations
+             WHERE id=$1 AND referral_email_code_open(id,created_at)
+               AND (recipient_account_id IS NULL OR recipient_account_id=$2)",
+        )
+        .bind(code)
+        .bind(actor)
+        .fetch_optional(&mut *tx)
+        .await?;
         let (owner, created, recipient, kind) = owner.ok_or(Error::Denied)?;
         if Some(owner) != inviter {
             return Err(Error::Denied.into());
@@ -424,11 +463,21 @@ impl<P: Policy> Campaign<P> {
             };
         }
         let eligible: bool=sqlx::query_scalar("SELECT created_at>=$2 AND created_at>clock_timestamp()-interval '7 days' AND ($3::text IS NULL OR lower(email)=$3) AND NOT EXISTS(SELECT 1 FROM store_orders WHERE account_id=$1) FROM accounts WHERE id=$1")
-            .bind(actor).bind(created).bind(recipient).fetch_one(&mut *tx).await?;
+            .bind(actor).bind(created).bind(recipient.as_deref()).fetch_one(&mut *tx).await?;
         if !eligible {
             return Err(Error::Denied.into());
         }
         self.bind(&mut tx, owner, actor, Kind::New).await?;
+        if recipient.is_some() {
+            sqlx::query(
+                "UPDATE referral_email_invitations SET recipient_account_id=$2
+                 WHERE id=$1 AND recipient_account_id IS NULL",
+            )
+            .bind(code)
+            .bind(actor)
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query("SELECT referral_campaign_reward('starter:'||i.id,invitee_id,'starter',3,NULL,a.created_at+interval '7 days') FROM referral_campaign_invitations i JOIN accounts a ON a.id=i.invitee_id WHERE i.invitee_id=$1")
             .bind(actor).execute(&mut *tx).await?;
         live_session(&mut tx, session).await?;
