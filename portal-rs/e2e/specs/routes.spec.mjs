@@ -112,5 +112,5 @@ async function verify(row, page, info) {
    }finally{await db.end();}
  }
  expect(errors).toEqual([]);
- await info.attach('route-coverage',{body:JSON.stringify({route:row.route,crate:row.crate,actor:row.actor,method:row.method,profile:process.env.PORTAL_E2E_MATRIX_PROFILE,status:response.status(),reason:row.reason}),contentType:'application/json'}
+ await info.attach('route-coverage',{body:JSON.stringify({route:row.route,crate:row.crate,actor:row.actor,method:row.method,profile:process.env.PORTAL_E2E_MATRIX_PROFILE,status:response.status(),reason:row.reason}),contentType:'application/json'});
 }
