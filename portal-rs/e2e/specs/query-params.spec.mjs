@@ -210,6 +210,9 @@ const acceptedProbes = new Map([
 ]);
 
 function expectedStatus(route, parameter, probe, gated) {
+  if (route === 'news' && parameter === 'page' && ['negative', ...clampedPage].includes(probe)) {
+    return 422;
+  }
   if (gated) {
     // Punctuation and Unicode are well-formed in these bounded text fields.
     const wellFormed = probe === 'valid'

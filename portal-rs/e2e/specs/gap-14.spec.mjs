@@ -64,12 +64,12 @@ test('account actions are reachable and return to the correct account page', asy
     await navigate(overviewLink, overview);
   }
 
-  const confirmation = await page.goto(exportPath);
-  expect(confirmation.status()).toBe(403);
+  const confirmation = await page.request.get(exportPath, {maxRedirects: 0});
+  expect(confirmation.status()).toBe(303);
+  expect(confirmation.headers().location).toBe(sudo('export'));
   expect(confirmation.headers()['cache-control']).toContain('no-store');
-  await expect(action(sudo('export'))).toBeVisible();
-  await expect(page.locator('main form')).toHaveCount(0);
-  await navigate(overviewLink, overview);
+  expect(confirmation.headers()['content-disposition']).toBeUndefined();
+  expect(await confirmation.text()).not.toContain('<form');
   await navigate(action(exportAction), sudo('export'));
   const invalid = await page.request.get(`${prefix}/account/sudo?return_to=https://example.invalid`, {maxRedirects: 0});
   expect(invalid.status()).toBe(400);

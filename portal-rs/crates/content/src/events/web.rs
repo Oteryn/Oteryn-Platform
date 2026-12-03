@@ -421,6 +421,7 @@ fn lang(h: &axum::http::HeaderMap) -> &'static str {
 #[template(path = "admin/events/index.html", config = "src/events/askama.toml")]
 struct AdminList {
     next: u64,
+    next_label: String,
     more: bool,
     lang: &'static str,
     title: String,
@@ -440,6 +441,7 @@ async fn admin_index<A: AccountStateReader>(
             }
             oteryn_web::render(&AdminList {
                 next: q.next(),
+                next_label: text(lang, "next"),
                 more: rows.len() == 200,
                 lang,
                 title: text(lang, "events"),

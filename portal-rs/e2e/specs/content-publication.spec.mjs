@@ -28,7 +28,7 @@ test('announcements draft, severity, expired window, approval and public action'
  await refuse(content, base, 'POST', values);
  await visit(page, base);
  await title(page, t(lang, 'Ogłoszenia', 'Announcements'), lang);
- await link(page, `${base}/create`, t(lang, 'Utwórz', 'Create'));
+ await link(page, `${base}/create`, t(lang, 'Utwórz ogłoszenie', 'Create announcement'));
  await expect(mainForm(page).getByLabel(t(lang, 'Publikacja', 'Publication')).locator('option'))
   .toHaveText([t(lang, 'Szkic', 'Draft'), t(lang, 'Opublikowane', 'Published')]);
  await expect(mainForm(page).getByLabel(t(lang, 'Ważność', 'Severity')).locator('option'))

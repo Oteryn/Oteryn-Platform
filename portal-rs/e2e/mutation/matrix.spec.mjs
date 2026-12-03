@@ -2123,7 +2123,7 @@ test('news aliases preserve bilingual publication, revision conflicts and scoped
       expect(await state()).toEqual([]);
       await verify({ form: selector, values: initial, state, samples: invalidNews });
       await submit(page, selector, initial);
-      await expect(page).toHaveURL(/\/admin\/news\/[a-f0-9-]+\/edit$/);
+      await expect(page).toHaveURL(new RegExp(`/admin/news/[a-f0-9-]+/edit\\?lang=${lang}$`));
       const [record] = await state();
       expect(record).toEqual({
         id: expect.any(String), title: initial.title, body: initial.body, title_pl: initial.title_pl,

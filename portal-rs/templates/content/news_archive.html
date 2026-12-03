@@ -22,10 +22,8 @@
     {% endif %}
   </nav>
   {% if let Some(message) = error %}
-  <div role="alert">
-    {% if let Some(title) = error_title %}<h2>{{ title }}</h2>{% endif %}
-    <p>{{ message }}</p>
-  </div>
+  {% if let Some(title) = error_title %}<h2>{{ title }}</h2>{% endif %}
+  <p role="alert">{{ message }}</p>
   {% endif %}
   <form method="get" action="/{{ lang }}/{{ section }}" class="op-stack">
     {% if section == "news" %}

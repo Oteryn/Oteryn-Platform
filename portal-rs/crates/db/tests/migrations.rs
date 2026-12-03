@@ -610,34 +610,17 @@ async fn migrate_with_reversals(pool: &PgPool) -> TestResult {
 #[tokio::test]
 async fn staff_invite_upgrade_preserves_the_outbox_claim_fence()
 -> Result<(), Box<dyn std::error::Error>> {
-    use oteryn_db::{MIGRATOR, outbox};
-    use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions, types::Uuid};
+    let (root, pool, database) = create_migration_database().await?;
+    let result = assert_staff_invite_upgrade_preserves_the_outbox_claim_fence(&pool).await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}
 
-    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
-    let root = PgPool::connect(&url).await?;
-    let schema = format!("invite_claim_{}", Uuid::now_v7().simple());
-    let create: String =
-        sqlx::query_scalar("SELECT pg_catalog.format('CREATE SCHEMA %I',$1::text)")
-            .bind(&schema)
-            .fetch_one(&root)
-            .await?;
-    sqlx::query(AssertSqlSafe(create)).execute(&root).await?;
-    let search_path = schema.clone();
-    let pool = PgPoolOptions::new()
-        .after_connect(move |conn, _| {
-            let path = search_path.clone();
-            Box::pin(async move {
-                sqlx::query("SELECT set_config('search_path',$1,false)")
-                    .bind(path)
-                    .execute(conn)
-                    .await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await?;
+async fn assert_staff_invite_upgrade_preserves_the_outbox_claim_fence(pool: &PgPool) -> TestResult {
+    use oteryn_db::outbox;
+    use sqlx::types::Uuid;
 
-    MIGRATOR.run_to(20261202100200, &pool).await?;
+    MIGRATOR.run_to(20261202100200, pool).await?;
     let invite: Uuid = sqlx::query_scalar(
         "WITH issuer AS (
             INSERT INTO accounts(id,email,password_hash,status,locale)
@@ -648,7 +631,7 @@ async fn staff_invite_upgrade_preserves_the_outbox_claim_fence()
                 sha256('test-only'::bytea),'en',now(),now()+interval '48 hours'
          FROM issuer CROSS JOIN roles r WHERE r.key='platform_admin' RETURNING id",
     )
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await?;
     let mut tx = pool.begin().await?;
     let job = outbox::enqueue(
@@ -661,47 +644,39 @@ async fn staff_invite_upgrade_preserves_the_outbox_claim_fence()
     )
     .await?;
     tx.commit().await?;
-    let old = outbox::claim(&pool, 64, 3600)
+    let old = outbox::claim(pool, 64, 3600)
         .await?
         .into_iter()
         .find(|claim| claim.id == job)
         .ok_or("outbox did not return the original invite claim")?;
     assert_eq!(old.attempts, 1);
 
-    MIGRATOR.run_to(20261202100300, &pool).await?;
+    MIGRATOR.run_to(20261202100300, pool).await?;
     let rescheduled: (String, i32, bool, bool) = sqlx::query_as(
         "SELECT o.state,o.attempts,o.leased_until IS NULL,o.run_after=i.expires_at
          FROM outbox o JOIN staff_invites i ON o.idempotency_key=i.id::text WHERE o.id=$1",
     )
     .bind(job)
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await?;
     assert_eq!(rescheduled, ("pending".into(), old.attempts, true, true));
 
     // The current worker records scheduled completions using the newer schema.
-    MIGRATOR.run_to(20261202101500, &pool).await?;
+    MIGRATOR.run_to(20261202101500, pool).await?;
 
     // Model the queue wake-up performed in the invitation approval transaction.
     sqlx::query("UPDATE outbox SET run_after=clock_timestamp() WHERE id=$1")
         .bind(job)
-        .execute(&pool)
+        .execute(pool)
         .await?;
-    let current = outbox::claim(&pool, 64, 3600)
+    let current = outbox::claim(pool, 64, 3600)
         .await?
         .into_iter()
         .find(|claim| claim.id == job)
         .ok_or("outbox did not return the approved invite claim")?;
     assert_eq!(current.attempts, old.attempts + 1);
-    assert!(!outbox::renew(&pool, &old, 3600).await?);
-    assert!(!outbox::finish(&pool, &old, None, false).await?);
-    assert!(outbox::finish(&pool, &current, None, false).await?);
-
-    pool.close().await;
-    let drop: String =
-        sqlx::query_scalar("SELECT pg_catalog.format('DROP SCHEMA %I CASCADE',$1::text)")
-            .bind(&schema)
-            .fetch_one(&root)
-            .await?;
-    sqlx::query(AssertSqlSafe(drop)).execute(&root).await?;
+    assert!(!outbox::renew(pool, &old, 3600).await?);
+    assert!(!outbox::finish(pool, &old, None, false).await?);
+    assert!(outbox::finish(pool, &current, None, false).await?);
     Ok(())
 }

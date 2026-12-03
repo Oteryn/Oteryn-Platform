@@ -4,6 +4,7 @@ mfa-password = Obecne hasło
 mfa-login = Zaloguj się
 mfa-passkey = Zaloguj kluczem dostępu
 mfa-code = Kod z aplikacji, odzyskiwania lub e-maila
+mfa-current-authenticator-code = Kod z obecnej aplikacji uwierzytelniającej
 mfa-code-error = Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji, nieużytego kodu odzyskiwania albo poproś o kod e-mailem.
 mfa-remember = Zaufaj temu urządzeniu na 30 dni
 mfa-verify = Potwierdź kod

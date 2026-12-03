@@ -192,7 +192,7 @@ test('owner creates a character, sees Game results and reads their outfit', asyn
     const overview = await owner.page.goto('/account');
     expect(overview.status()).toBe(200);
     expect(overview.headers()['cache-control']).toContain('no-store');
-    const row = owner.page.locator('main li').filter({hasText: name});
+    const row = owner.page.locator('main li.op-panel').filter({hasText: name});
     await expect(row).toContainText('412');
     const foreignOverview = await other.page.request.get('/account');
     expect(foreignOverview.status()).toBe(200);

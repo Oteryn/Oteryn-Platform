@@ -134,7 +134,7 @@ test('guest, player and staff can follow the localized portal navigation', async
     const screen = await staff.newPage();
     await seededStaff(screen, lang, 'platform_admin');
     expect((await screen.goto(`/admin?lang=${lang}`)).status()).toBe(200);
-    const roles = screen.locator('main a[href="/admin/roles"]').first();
+    const roles = screen.locator(`main a[href="/admin/roles?lang=${lang}"]`).first();
     await expect(roles).toBeVisible();
     await roles.click();
     await expect(screen).toHaveURL(/\/admin\/roles/);

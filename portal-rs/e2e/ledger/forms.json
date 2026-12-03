@@ -292,7 +292,7 @@
   },
   {
     "template": "crates/admin/src/commerce/panels/catalog.html",
-    "line": 39,
+    "line": 42,
     "action": "/admin/store-catalog",
     "method": "POST",
     "route_pattern": "/admin/store-catalog",
@@ -310,16 +310,17 @@
   },
   {
     "template": "crates/admin/src/commerce/panels/payments.html",
-    "line": 6,
+    "line": 2,
     "action": "/admin/commerce/reconcile",
-    "method": "GET",
+    "method": "POST",
     "route_pattern": "/admin/commerce/reconcile",
     "crate": "admin",
     "fields": [
-      "account",
-      "id",
-      "lang",
-      "queue"
+      "_csrf",
+      "reason",
+      "request_id",
+      "version",
+      "{{ field }}"
     ],
     "buttons": [
       null
@@ -327,7 +328,25 @@
   },
   {
     "template": "crates/admin/src/commerce/panels/payments.html",
-    "line": 6,
+    "line": 2,
+    "action": "/admin/payment-review",
+    "method": "POST",
+    "route_pattern": "/admin/payment-review",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "reason",
+      "request_id",
+      "version",
+      "{{ field }}"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "crates/admin/src/commerce/panels/payments.html",
+    "line": 21,
     "action": "/admin/payment-review",
     "method": "GET",
     "route_pattern": "/admin/payment-review",
@@ -336,43 +355,8 @@
       "account",
       "id",
       "lang",
+      "order",
       "queue"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "crates/admin/src/commerce/panels/payments.html",
-    "line": 36,
-    "action": "/admin/commerce/reconcile",
-    "method": "POST",
-    "route_pattern": "/admin/commerce/reconcile",
-    "crate": "admin",
-    "fields": [
-      "_csrf",
-      "id",
-      "reason",
-      "request_id",
-      "version"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "crates/admin/src/commerce/panels/payments.html",
-    "line": 36,
-    "action": "/admin/payment-review",
-    "method": "POST",
-    "route_pattern": "/admin/payment-review",
-    "crate": "admin",
-    "fields": [
-      "_csrf",
-      "id",
-      "reason",
-      "request_id",
-      "version"
     ],
     "buttons": [
       null
@@ -380,7 +364,25 @@
   },
   {
     "template": "crates/admin/src/commerce/payment_reconciliation.html",
-    "line": 44,
+    "line": 25,
+    "action": "/admin/commerce/reconciliation/{id}/retry-top-up",
+    "method": "POST",
+    "route_pattern": "/admin/commerce/reconciliation/{id}/retry-top-up",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "attempts",
+      "checkout",
+      "job",
+      "note"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "crates/admin/src/commerce/payment_reconciliation.html",
+    "line": 74,
     "action": "/admin/commerce/reconciliation/{id}/resolve",
     "method": "POST",
     "route_pattern": "/admin/commerce/reconciliation/{id}/resolve",
@@ -659,7 +661,8 @@
       "character",
       "lang",
       "operation",
-      "request"
+      "request",
+      "world"
     ],
     "buttons": [
       null
@@ -984,7 +987,7 @@
   },
   {
     "template": "crates/admin/templates/support_queue.html",
-    "line": 5,
+    "line": 6,
     "action": "/admin/support/tickets",
     "method": "GET",
     "route_pattern": "/admin/support/tickets",
@@ -1064,6 +1067,21 @@
   {
     "template": "crates/payments/templates/coin/checkout.html",
     "line": 36,
+    "action": "/native-account/coin-checkout/{order_id}",
+    "method": "POST",
+    "route_pattern": "/native-account/coin-checkout/{order_id}",
+    "crate": "payments",
+    "fields": [
+      "_csrf",
+      "action"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "crates/payments/templates/coin/checkout.html",
+    "line": 43,
     "action": "/native-account/coin-checkout/{order_id}",
     "method": "POST",
     "route_pattern": "/native-account/coin-checkout/{order_id}",
@@ -1224,6 +1242,7 @@
     "fields": [
       "_csrf",
       "message",
+      "sanction_version",
       "version"
     ],
     "buttons": [
@@ -1622,7 +1641,7 @@
   },
   {
     "template": "templates/account/profile.html",
-    "line": 13,
+    "line": 19,
     "action": "/{lang}/account/profile",
     "method": "POST",
     "route_pattern": "/{lang}/account/profile",
@@ -2625,7 +2644,23 @@
   },
   {
     "template": "templates/admin/staff-invites.html",
-    "line": 59,
+    "line": 63,
+    "action": "/admin/staff-invites/{id}/retry",
+    "method": "POST",
+    "route_pattern": "/admin/staff-invites/{id}/retry",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "attempts",
+      "reason"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/staff-invites.html",
+    "line": 74,
     "action": "/admin/staff-invites/{id}/revoke",
     "method": "POST",
     "route_pattern": "/admin/staff-invites/{id}/revoke",
@@ -2829,6 +2864,8 @@
     "crate": "wiki",
     "fields": [
       "_csrf",
+      "confirm_binding",
+      "historical_entity_key",
       "lock_version"
     ],
     "buttons": [
@@ -4239,7 +4276,7 @@
   },
   {
     "template": "templates/content/news_archive.html",
-    "line": 25,
+    "line": 28,
     "action": "/{lang}/{section}",
     "method": "GET",
     "route_pattern": null,
@@ -4944,7 +4981,7 @@
   },
   {
     "template": "templates/minigames/league.html",
-    "line": 47,
+    "line": 37,
     "action": "/{lang}/league/prediction",
     "method": "POST",
     "route_pattern": "/{lang}/league/prediction",
@@ -5780,7 +5817,7 @@
   },
   {
     "template": "templates/support/sanctions.html",
-    "line": 47,
+    "line": 58,
     "action": "/{lang}/account/sanctions/{id}",
     "method": "POST",
     "route_pattern": "/{lang}/account/sanctions/{id}",
@@ -5796,7 +5833,7 @@
   },
   {
     "template": "templates/support/sanctions.html",
-    "line": 61,
+    "line": 72,
     "action": "/{lang}/account/sanctions/{id}",
     "method": "POST",
     "route_pattern": "/{lang}/account/sanctions/{id}",
@@ -6068,7 +6105,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 861,
+    "line": 952,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -6090,7 +6127,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 861,
+    "line": 952,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -6111,7 +6148,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 861,
+    "line": 952,
     "action": "/admin/support/tickets/{id}",
     "method": "POST",
     "route_pattern": "/admin/support/tickets/{id}",
@@ -6133,7 +6170,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 861,
+    "line": 952,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -6156,7 +6193,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 861,
+    "line": 952,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -6178,7 +6215,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 861,
+    "line": 952,
     "action": "/admin/moderation/reports/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/reports/{id}",
@@ -6201,7 +6238,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 861,
+    "line": 952,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -6226,7 +6263,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 861,
+    "line": 952,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -6254,7 +6291,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 861,
+    "line": 952,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -6274,7 +6311,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 861,
+    "line": 952,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -6295,7 +6332,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 861,
+    "line": 952,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -6324,7 +6361,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 861,
+    "line": 952,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",
@@ -6346,7 +6383,7 @@
   },
   {
     "template": "crates/admin/src/support_web.rs",
-    "line": 1008,
+    "line": 1105,
     "action": "/admin/moderation/enforcement/{id}",
     "method": "POST",
     "route_pattern": "/admin/moderation/enforcement/{id}",

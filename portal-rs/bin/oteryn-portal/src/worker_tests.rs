@@ -3410,14 +3410,20 @@ async fn worker_expires_confirmed_sanctions_after_restore() -> TestResult {
 
     run_expiry("awaiting-restored-receipts").await?;
     assert!(expired().await?.is_empty());
-    // Model the character reconciler independently acknowledging the notice.
-    query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp() WHERE restore_event_id=$1")
-        .bind(event)
-        .execute(&db.pool)
-        .await?;
     for command in &commands {
         confirm(command, 2).await?;
     }
+    // The restore endpoint acknowledges a reconciled notice on the next poll.
+    let mut tx = db.pool.begin().await?;
+    assert_eq!(
+        oteryn_support::sanctions::enforcement::outstanding_count_in_tx(&mut tx, event).await?,
+        0
+    );
+    query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp() WHERE restore_event_id=$1")
+        .bind(event)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     run_expiry("confirmed-after-restore").await?;
     run_expiry("retry-after-expiry").await?;
     assert_eq!(outbox::counts(&db.pool).await?.done, 3);

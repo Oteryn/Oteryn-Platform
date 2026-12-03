@@ -20,12 +20,12 @@
   {% if review %}<p>{{ locale.text("sandbox-review") }}</p>{% endif %}
   {% if sandbox_actions %}
   <div class="op-row">
-    <form method="post">
+    <form method="post" action="/native-account/coin-checkout/{{ order_id }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <input type="hidden" name="action" value="pay">
       <button class="op-button" type="submit">{{ locale.text("sandbox-pay") }}</button>
     </form>
-    <form method="post">
+    <form method="post" action="/native-account/coin-checkout/{{ order_id }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <input type="hidden" name="action" value="fail">
       <button class="op-button op-button--secondary" type="submit">{{ locale.text("sandbox-fail") }}</button>
@@ -33,14 +33,14 @@
   </div>
   {% endif %}
   {% if start_stripe %}
-  <form method="post">
+  <form method="post" action="/native-account/coin-checkout/{{ order_id }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="action" value="stripe">
     <button class="op-button" type="submit">{{ locale.text("stripe-continue") }}</button>
   </form>
   {% endif %}
   {% if refundable %}
-  <form class="op-stack" method="post">
+  <form class="op-stack" method="post" action="/native-account/coin-checkout/{{ order_id }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="action" value="refund">
     <input type="hidden" name="refund_request" value="{{ refund_request }}">

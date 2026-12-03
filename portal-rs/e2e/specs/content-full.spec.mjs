@@ -12,6 +12,8 @@ test('news draft, translation review, public links, update and both delete metho
  const slug = key('editorial-news');
  const titles = { en: `News ${slug}`, pl: `Aktualność ${slug}` };
  const create = '/admin/news';
+ const save = 'button[value="save"]';
+ const saveNews = values => submitForm(mainForm(page), values, save);
  await refuse(content, create);
  await refuse(content, `${create}/create`);
  await refuse(content, create, 'POST', { slug, title: titles.en, body: 'English text.' });
@@ -29,13 +31,16 @@ test('news draft, translation review, public links, update and both delete metho
  ]) {
   await expect(page.getByLabel(label, { exact: true })).toHaveAttribute('name', name);
  }
- await expect(mainForm(page).getByRole('button')).toHaveText(t(lang, 'Zapisz', 'Save'));
+ await expect(mainForm(page).locator(save)).toHaveText(t(lang, 'Zapisz', 'Save'));
+ await expect(mainForm(page).locator('button[value="schedule"]')).toHaveText(
+  t(lang, 'Zaplanuj w obu językach', 'Schedule both languages'),
+ );
  await send(mainForm(page), { slug: 'INVALID SLUG', title: titles.en, body: 'English text.' }, 422);
- await submitForm(mainForm(page), {
+ await saveNews({
   slug, title: titles.en, body: 'English text.',
   title_pl: titles.pl, body_pl: 'Polska treść.',
  });
- await expect(page).toHaveURL(/\/admin\/news\/[a-f0-9-]+\/edit$/);
+ await expect(page).toHaveURL(new RegExp(`/admin/news/[a-f0-9-]+/edit\\?lang=${lang}$`));
  const edit = editPath(page);
  const row = edit.slice(0, -5);
  await title(page, t(lang, 'Aktualności', 'News'), lang);
@@ -47,7 +52,7 @@ test('news draft, translation review, public links, update and both delete metho
  await visit(page, `${create}?lang=${lang}`);
  await link(page, `${edit}?lang=${lang}`, titles.en);
  await send(mainForm(page), { published_at: 'bad date' }, 422);
- await submitForm(mainForm(page), { published_at: stamp(-10), translation_published_at: stamp(-9) });
+ await saveNews({ published_at: stamp(-10), translation_published_at: stamp(-9) });
  for (const locale of locales) {
   await visit(anonymous.page, `/${locale}/news`);
   await link(anonymous.page, `/${locale}/news/${slug}`, titles[locale]);
@@ -65,13 +70,13 @@ test('news draft, translation review, public links, update and both delete metho
  await visit(anonymous.page, `/en/news/${slug}`);
  await expect(anonymous.page.locator('main')).toContainText('Updated English text.');
  await page.reload();
- await submitForm(mainForm(page), { body_pl: 'Zaktualizowana treść.', translation_published_at: stamp(-8) });
+ await saveNews({ body_pl: 'Zaktualizowana treść.', translation_published_at: stamp(-8) });
  await visit(anonymous.page, `/pl/news/${slug}`);
  await expect(anonymous.page.locator('main')).toContainText('Zaktualizowana treść.');
  await submitForm(formFor(page, '/delete'));
  for (const locale of locales) await visit(anonymous.page, `/${locale}/news/${slug}`, 404);
  await visit(page, `${create}/create`);
- await submitForm(mainForm(page), { slug, title: titles.en, body: 'A second draft.' });
+ await saveNews({ slug, title: titles.en, body: 'A second draft.' });
  const second = editPath(page).slice(0, -5);
  await request(page, second, 'DELETE', 403);
  await send(formFor(page, '/delete'), {}, 302, 'DELETE', second);
@@ -134,9 +139,11 @@ test('events draft, featured edit, schedule, publish and archive', async ({conte
  const status = formFor(page, '/status');
  await expect(status.getByLabel(t(lang, 'Status publikacji', 'Publication status')).locator('option'))
   .toHaveText([
+   t(lang, 'Status publikacji', 'Publication status'),
    t(lang, 'Szkic', 'Draft'), t(lang, 'Zaplanowane', 'Scheduled'),
    t(lang, 'Opublikowane', 'Published'), t(lang, 'Zarchiwizowane', 'Archived'),
   ]);
+ await expect(status.locator('option[value=""]')).toBeDisabled();
  await expect(status.getByRole('button')).toHaveText(t(lang, 'Zmień status', 'Change status'));
  await send(status, { status: 'unknown', reason }, 422);
  await request(page, `${row}/status`, 'PUT', 403, { form: {} });

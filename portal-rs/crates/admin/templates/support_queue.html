@@ -3,7 +3,7 @@
 {% if let Some(queue) = queue %}
 <p><a href="/admin">{{ queue.administration }}</a></p>
 <h2>{{ queue.heading }}</h2>
-<form method="get" action="{{ queue.base }}">
+<form method="get" action="/admin/support/tickets">
 <p><label>{{ queue.filters.status.label }}<br><select class="op-input" name="status">
 <option value="">{{ queue.all }}</option>
 {% for choice in queue.filters.status.choices %}<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>{% endfor %}

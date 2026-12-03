@@ -249,6 +249,7 @@ export async function startGameDataBrowser({server, caFile, publicPort, authorit
       ...smtpCredentials,
       OTERYN_SMTP_PORT: String(smtp.server.address().port),
       OTERYN_PUBLIC_ORIGIN: origin,
+      OTERYN_ADMIN_HOST: new URL(origin).host,
       OTERYN_WEBAUTHN_RP_ID: browserHost,
       OTERYN_NOTIFY_UNSUBSCRIBE_KEY: crypto.randomBytes(32).toString('hex'),
       OTERYN_NOTIFY_UNSUBSCRIBE_URL: new URL('/en/unsubscribe', origin).href,

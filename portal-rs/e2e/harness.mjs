@@ -75,7 +75,7 @@ for (const line of fs.readFileSync(path.join(here, 'test.env'), 'utf8').split('\
   const match = /^([A-Z][A-Z0-9_]*)=(.*)$/.exec(line.trim());
   if (match) testEnv[match[1]] = process.env[match[1]] ?? match[2];
 }
-if (outbox) {
+if (outbox || gameData) {
   Object.assign(testEnv, {
     OTERYN_ACCOUNT_LOGIN: 'true',
     OTERYN_ACCOUNT_CREDENTIALS: 'true',
@@ -104,6 +104,13 @@ if (outbox) {
     OTERYN_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS: '0',
     PORTAL_CHARACTER_SERVICES_CLOCK_UNCERTAINTY_SECONDS: '0',
     PORTAL_CHARACTER_SERVICES_FRESHNESS_SECONDS: '30',
+  });
+}
+if (gameData) {
+  Object.assign(testEnv, {
+    OTERYN_ACCOUNT_MFA: 'true',
+    OTERYN_ADMIN_PANEL: 'true',
+    PORTAL_PARTY_ENABLED: 'true',
   });
 }
 // Game node-boot commerce rows (Store purchase, coin transfer quote, loyalty):
@@ -453,9 +460,9 @@ async function start() {
     await browserNetwork;
     if (closing) return;
   }
+  if (outbox || gameData) env.OTERYN_SHOP_TEST_PAYMENT_KEY = crypto.randomBytes(32).toString('hex');
   if (outbox) {
     if (gmEnforcement) env.PORTAL_E2E_GM_ENFORCE = '1';
-    env.OTERYN_SHOP_TEST_PAYMENT_KEY = crypto.randomBytes(32).toString('hex');
     env.PORTAL_E2E_OUTBOX_REPORT = path.join(out, 'report.json');
     env.PORTAL_E2E_OUTBOX_BINARY = binary;
     env.PORTAL_E2E_DATABASE_URL = databaseURL;

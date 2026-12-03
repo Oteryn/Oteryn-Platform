@@ -18,7 +18,7 @@
 <title>{{ chrome.text("commerce-payment-review") }}</title></head><body><main class="op-container op-stack">
 <a href="/admin">{{ chrome.text("panel-admin") }}</a>
 <h1>{{ chrome.text("commerce-payment-review") }}</h1>
-<form method="get" class="op-stack">
+<form method="get" action="/admin/payment-review" class="op-stack">
 <input type="hidden" name="lang" value="{{ chrome.lang }}">
 <label class="op-field">{{ chrome.text("commerce-payment-id") }} <input class="op-input" name="id" maxlength="36"></label>
 <label class="op-field">{{ locale.text("checkout-review-order-id") }} <input class="op-input" name="order" maxlength="36"></label>

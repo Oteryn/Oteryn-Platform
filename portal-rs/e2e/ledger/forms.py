@@ -39,9 +39,6 @@ ACTIONS = {
         ("/admin/console/enforcement",),
     ],
     "crates/admin/src/operations/page.html": [("/admin/operations/statistics",)],
-    "crates/payments/templates/coin/checkout.html": [
-        ("/native-account/coin-checkout/{order_id}",),
-    ] * 3,
     "crates/support/src/tickets/page.html": [
         ("/{lang}/support/tickets",),
         ("/{lang}/support/tickets/{id}/read",),
