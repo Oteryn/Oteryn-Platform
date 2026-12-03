@@ -23,6 +23,8 @@ env:
   PORTAL_SHARD_3: oteryn-admin oteryn-playerdata
   PORTAL_SHARD_4: oteryn-gateway oteryn-identity
   PORTAL_SHARD_5: oteryn-community oteryn-store oteryn-gameauth
+  # Split out of shard 6 (run of 2026-12-03: payments ~310 s, support ~155 s, wiki ~105 s).
+  PORTAL_SHARD_7: oteryn-payments oteryn-support oteryn-wiki
 
 concurrency:
   group: portal-rs-ci-${{ github.event.pull_request.number || github.sha }}
@@ -37,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     defaults:
       run:
         working-directory: portal-rs
@@ -74,11 +76,11 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           case "$SHARD" in
-            [1-5])
+            [1-5]|7)
               list="PORTAL_SHARD_$SHARD"
               read -ra packages <<< "${!list}"; args=(); for p in "${packages[@]}"; do args+=(-p "$p"); done ;;
             6)
-              read -ra packages <<< "$PORTAL_SHARD_1 $PORTAL_SHARD_2 $PORTAL_SHARD_3 $PORTAL_SHARD_4 $PORTAL_SHARD_5"
+              read -ra packages <<< "$PORTAL_SHARD_1 $PORTAL_SHARD_2 $PORTAL_SHARD_3 $PORTAL_SHARD_4 $PORTAL_SHARD_5 $PORTAL_SHARD_7"
               args=(--workspace); for p in "${packages[@]}"; do args+=(--exclude "$p"); done ;;
             *) echo "unknown shard $SHARD" >&2; exit 1 ;;
           esac
