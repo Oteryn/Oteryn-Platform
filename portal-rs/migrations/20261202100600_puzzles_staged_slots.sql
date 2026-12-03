@@ -10,6 +10,17 @@ END;
 $$;
 
 -- A transaction that deletes staged slots must still be before release at commit.
+-- Honor the legacy catalogue rollback's explicit disable before queuing any event.
+CREATE FUNCTION puzzles_daily_immutable_enabled(relation oid) RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT EXISTS (
+        SELECT FROM pg_catalog.pg_trigger
+        WHERE tgrelid = relation AND tgname = 'puzzles_daily_immutable'
+          AND tgenabled <> 'D'
+    );
+$$;
+
 CREATE CONSTRAINT TRIGGER puzzles_daily_staged_cutoff
     AFTER DELETE ON puzzles_daily DEFERRABLE INITIALLY DEFERRED
-    FOR EACH ROW EXECUTE FUNCTION puzzles_daily_immutable();
+    FOR EACH ROW WHEN (puzzles_daily_immutable_enabled(OLD.tableoid))
+    EXECUTE FUNCTION puzzles_daily_immutable();
