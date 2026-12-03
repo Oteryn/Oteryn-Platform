@@ -542,7 +542,7 @@ async fn multipart_csrf(
         UploadBodyAccess::Authorized => started + STAFF_FORM_UPLOAD_TIMEOUT,
         UploadBodyAccess::MfaRequired => {
             return if accepts_html(&request) {
-                Ok(oteryn_admin::web::mfa_required(&request))
+                Ok(oteryn_admin::web::staff_mfa_refusal(&request))
             } else {
                 Err(StatusCode::FORBIDDEN)
             };

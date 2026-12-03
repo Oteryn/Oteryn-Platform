@@ -824,17 +824,36 @@ pub fn admin_return_path(target: &str) -> Option<&str> {
 }
 
 #[derive(Deserialize)]
-struct StaffLanguageQuery {
+struct StaffRefusalLocale {
     lang: Option<String>,
 }
 
-pub fn mfa_required(request: &Request) -> Response {
-    let requested = Query::<StaffLanguageQuery>::try_from_uri(request.uri()).ok();
-    let lang = language_for(
-        requested.as_ref().and_then(|query| query.lang.as_deref()),
-        request.headers(),
-    );
-    (StatusCode::FORBIDDEN, axum::response::Html(format!("<html lang=\"{lang}\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><main><h1>{}</h1></main></html>", text(lang, "mfa")))).into_response()
+#[derive(Template)]
+#[template(path = "admin/mfa_refusal.html", config = "src/web_askama.toml")]
+struct StaffMfaRefusal {
+    lang: &'static str,
+    title: String,
+}
+
+pub fn staff_mfa_refusal(request: &Request) -> Response {
+    let locale = Query::<StaffRefusalLocale>::try_from_uri(request.uri()).ok();
+    let lang = match locale
+        .as_ref()
+        .and_then(|Query(locale)| locale.lang.as_deref())
+    {
+        Some("pl") => "pl",
+        Some("en") => "en",
+        _ => page_language(request.headers(), request.extensions().get()),
+    };
+    let page = StaffMfaRefusal {
+        lang,
+        title: text(lang, "mfa"),
+    };
+    (
+        [(header::CONTENT_LANGUAGE, lang)],
+        oteryn_web::render_form_refusal(StatusCode::FORBIDDEN, &page),
+    )
+        .into_response()
 }
 
 async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
@@ -856,7 +875,7 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         return Redirect::to("/login?next=%2Fadmin").into_response();
     };
     if !identity.mfa_satisfied {
-        return mfa_required(&request);
+        return staff_mfa_refusal(&request);
     }
     let deadline = request
         .extensions()

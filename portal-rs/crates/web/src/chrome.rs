@@ -130,16 +130,21 @@ pub async fn with_chrome(
     language: Option<crate::surface::Language>,
     customize: impl Fn(&mut oteryn_ui::Chrome),
 ) -> Response {
-    let path_language = crate::surface::path_language(request.uri().path());
+    let path = request.uri().path();
+    let shop = crate::surface::shop_path_language(path).is_some();
     // ServeDir keeps file bytes intact. Localized shop fallback pages are
     // rendered dynamically under /static and still need the browser shell.
-    if request.uri().path().starts_with("/static/") && path_language.is_none() {
+    if path.starts_with("/static/") && !shop {
         return next.run(request).await;
     }
-    let lang = language
-        .or(path_language)
-        .unwrap_or_else(|| crate::surface::negotiate(request.headers()))
-        .code();
+    let lang = if shop {
+        crate::surface::request_language(&request)
+    } else {
+        language
+            .or_else(|| crate::surface::path_language(path))
+            .unwrap_or_else(|| crate::surface::negotiate(request.headers()))
+    }
+    .code();
     let (account, account_id) = if request.method() == axum::http::Method::POST
         && request.uri().path() == "/admin/media"
     {

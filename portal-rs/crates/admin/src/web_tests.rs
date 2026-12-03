@@ -199,30 +199,39 @@ async fn mfa_refusal_uses_explicit_staff_locale() {
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://unused@127.0.0.1:1/unused")
         .unwrap();
-    let response = feature(
-        pool,
-        Some(StaffIdentity {
-            account: Uuid::now_v7(),
-            mfa_satisfied: false,
-        }),
-        true,
-    )
-    .oneshot(
-        Request::get("/admin/feature?lang=pl")
-            .header(header::HOST, "staff.test")
-            .header(header::ACCEPT_LANGUAGE, "en")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let body = to_bytes(response.into_body(), 10000).await.unwrap();
-    assert!(
-        std::str::from_utf8(&body)
-            .unwrap()
-            .contains("wieloskładnikowe")
-    );
+    let identity = Some(StaffIdentity {
+        account: Uuid::now_v7(),
+        mfa_satisfied: false,
+    });
+    for (router, path) in [
+        (app(pool.clone(), identity, true), "/admin"),
+        (feature(pool, identity, true), "/admin/feature"),
+    ] {
+        for (lang, browser_lang) in [("pl", "en"), ("en", "pl")] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get(format!("{path}?lang={lang}"))
+                        .header(header::HOST, "staff.test")
+                        .header(header::ACCEPT_LANGUAGE, browser_lang)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            let body = to_bytes(response.into_body(), 10000).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            let heading = text(lang, "mfa");
+            if lang == "pl" {
+                assert!(body.contains("wieloskładnikowe"));
+            }
+            assert!(body.contains(&format!("<html lang=\"{lang}\">")));
+            assert!(body.contains(&format!("<title>{heading}</title>")));
+            assert!(body.contains(&format!("<h1>{heading}</h1>")));
+        }
+    }
 }
 
 #[tokio::test]
