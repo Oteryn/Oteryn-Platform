@@ -288,7 +288,8 @@ async fn reviews(
                     r.id AS receipt_id,
                     CASE WHEN q.operation_id IS NOT NULL THEN latest.generation END AS generation,
                     CASE
-                        WHEN q.reason='character_authority.restore_notice_exchange_unavailable'
+                        WHEN q.reason IN ('character_authority.restore_notice_exchange_unavailable',
+                                          'character_authority.restore_notice_store_exchange_unavailable')
                           AND q.operation_id IS NULL AND n.acknowledged_at IS NOT NULL THEN true
                         WHEN q.reason='character_authority.operation_conflict'
                           AND c.state='TERMINAL' AND c.receipt_json=r.receipt_json

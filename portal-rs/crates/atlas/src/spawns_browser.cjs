@@ -142,17 +142,16 @@ async function huntingPlacesLayer(browser, page, origin) {
       }
     }
     await page.setViewportSize({ width: 390, height: 900 });
-    const spawnTextPath = '**/atlas/spawns-text/en';
-    await page.route(spawnTextPath, async route => {
-      const response = await route.fetch();
-      await route.fulfill({ response, headers: {...response.headers(), 'x-atlas-wiki-creatures': 'true'} });
+    const spawnPath = '**/atlas/spawns?*';
+    await page.route(spawnPath, async route => {
+      await route.continue({ headers: {...route.request().headers(), 'x-atlas-test-wiki': 'true'} });
     });
     await page.goto(`${origin}/en/atlas?x=100&y=200&z=7&zoom=0`);
     await page.waitForFunction(() => document.querySelector('.spawn-panel>p')?.textContent.includes(': 2;'));
     const linkedSpawn = page.locator('.spawn-panel details').first();
     await linkedSpawn.locator('summary').click();
     assert.equal(await linkedSpawn.getByRole('link', { name: 'visible' }).first().getAttribute('href'), '/en/wiki/creatures/visible');
-    await page.unroute(spawnTextPath);
+    await page.unroute(spawnPath);
     await page.evaluate(() => {
       window.historyThrottleAttempts = 0;
       history.replaceState = () => {

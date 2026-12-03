@@ -7,7 +7,7 @@ const script = process.env.PORTAL_REGISTRATION_SCRIPT
     ? readFileSync(process.env.PORTAL_REGISTRATION_SCRIPT, "utf8")
     : readFileSync(new URL("./registration.js", import.meta.url), "utf8");
 
-function browser(challenge) {
+function browser(challenge, query = "") {
     const feedback = {
         textContent: "",
         dataset: {
@@ -17,7 +17,7 @@ function browser(challenge) {
         },
     };
     const form = {
-        action: "https://portal.example.test/en/register",
+        action: `https://portal.example.test/en/register${query}`,
         elements: {
             _csrf: { value: "session-csrf" },
             work_token: { value: "" },
@@ -33,11 +33,13 @@ function browser(challenge) {
         ]),
     };
     runInNewContext(script, {
-        document: { querySelector: () => form },
+        document: { querySelector: selector =>
+            selector === 'form[action$="/register"]' && query ? null : form },
         TextEncoder,
+        URL,
         crypto: { subtle: { digest: async () => new Uint8Array(32) } },
         fetch: async (url, request) => {
-            assert.equal(url, `${form.action}/abuse/challenge`);
+            assert.equal(String(url), "https://portal.example.test/en/register/abuse/challenge");
             assert.equal(request.headers["x-csrf-token"], "session-csrf");
             return challenge();
         },
@@ -62,6 +64,18 @@ test("a refused challenge shows Retry-After without submitting the password form
     await form.submit({ preventDefault() {} });
     assert.deepEqual(form.submissions, [[token, "0"]]);
     assert.equal(feedback.textContent, "");
+});
+
+test("native signup requests proof of work without sending its continuation to the challenge", async () => {
+    const token = "A".repeat(64);
+    const { form } = browser(async () => ({
+        ok: true,
+        json: async () => ({ token, bits: 16 }),
+    }), "?native_login=attempt");
+
+    await form.submit({ preventDefault() {} });
+    assert.deepEqual(form.submissions, [[token, "0"]]);
+    assert.equal(new URL(form.action).searchParams.get("native_login"), "attempt");
 });
 
 test("a malformed challenge never submits the password form", async () => {

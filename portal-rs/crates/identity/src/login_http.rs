@@ -227,14 +227,8 @@ async fn show(
         }
         return signed_in_return(language, &session, target).await;
     }
-    if staff.is_none() && uri.query() == Some(oteryn_characters::create_web::LOGIN_CONTINUATION) {
-        let target = format!("/{}/account/characters/new", language.code());
-        if create_return(&target) {
-            session
-                .set(RETURN, &Some(target))
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        }
+    if staff.is_none() {
+        remember_character_create(language, &session, &uri).await?;
     }
     if staff.is_none() && target.is_none() {
         remember_weekly_report(&session, &uri).await?;
@@ -603,6 +597,23 @@ pub(crate) async fn remember_weekly_report(
             .set(RETURN, &Some(query.report))
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn remember_character_create(
+    language: Language,
+    session: &BrowserSession,
+    uri: &Uri,
+) -> Result<(), StatusCode> {
+    if uri.query() == Some(oteryn_characters::create_web::LOGIN_CONTINUATION) {
+        let target = format!("/{}/account/characters/new", language.code());
+        if create_return(&target) {
+            session
+                .set(RETURN, &Some(target))
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        }
     }
     Ok(())
 }

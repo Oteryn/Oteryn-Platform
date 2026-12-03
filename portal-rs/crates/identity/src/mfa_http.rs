@@ -395,6 +395,7 @@ async fn show_login(
         return Ok(staff_host::login_destination(staff.destination()));
     }
     if !rejected && staff.is_none() && step_up.is_none() {
+        crate::login_http::remember_character_create(language, &session, &uri).await?;
         crate::login_http::remember_weekly_report(&session, &uri).await?;
     }
     render_page(

@@ -708,6 +708,25 @@ async fn publish_test_map(
     Ok(publication)
 }
 
+struct BrowserWikiLinks;
+
+impl crate::web::WikiLinks for BrowserWikiLinks {
+    fn visible_keys<'a>(
+        &'a self,
+        kind: &'a str,
+        keys: &'a [&'a str],
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = std::collections::HashSet<String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            keys.iter()
+                .filter(|&&key| kind == "creatures" && key == "visible")
+                .map(|&key| key.to_owned())
+                .collect()
+        })
+    }
+}
+
 /// Optional real-browser qualification, using the same PostgreSQL fixture and HTTP handlers.
 async fn browser_check(
     pool: &PgPool,
@@ -760,6 +779,17 @@ async fn browser_check(
             trusted_origins: vec![origin.clone()],
             ..Default::default()
         }))
+        .layer(middleware::from_fn(
+            |mut request: axum::extract::Request, next: middleware::Next| async move {
+                if request.headers().contains_key("x-atlas-test-wiki") {
+                    request.extensions_mut().insert(
+                        std::sync::Arc::new(BrowserWikiLinks)
+                            as std::sync::Arc<dyn crate::web::WikiLinks>,
+                    );
+                }
+                next.run(request).await
+            },
+        ))
         .layer(middleware::from_fn(viewer_policy));
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let token = token.to_owned();

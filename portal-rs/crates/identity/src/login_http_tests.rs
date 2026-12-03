@@ -1413,9 +1413,17 @@ async fn postgres_login_returns_only_to_the_localized_create_form() -> TestResul
     let location = response.headers()[header::LOCATION].to_str()?;
     assert_eq!(location, "/pl/login?continue=character-create");
 
-    for (entry, lang, target) in [
-        ("/en/login?continue=//example.invalid", "en", "/en/"),
-        (location, "pl", create),
+    let mfa_app = crate::mfa_http::compose(
+        app.clone(),
+        pool.clone(),
+        oteryn_identity::mfa::Mfa::new(pool.clone(), [7; 32]),
+        SessionLayer::new(pool.clone()),
+    );
+    for (app, entry, lang, target) in [
+        (&app, "/en/login?continue=//example.invalid", "en", "/en/"),
+        (&app, location, "pl", create),
+        (&mfa_app, "/en/login?continue=//example.invalid", "en", "/en/"),
+        (&mfa_app, location, "pl", create),
     ] {
         let email = format!("create-{}@example.test", uuid::Uuid::now_v7());
         let hash = oteryn_identity::password::hash("test password")?;

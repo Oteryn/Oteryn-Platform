@@ -83,7 +83,7 @@ async function start() {
   PORTAL_OAUTH_CONFIG:process.env.PORTAL_OAUTH_CONFIG||JSON.stringify({enabled:true,clients:[{client_id:'e2e-local',redirect_uris:['https://localhost:18443/__oauth/callback']}]}),
   OTERYN_ENV:'testing',APP_ENV:'testing',PANEL_PREMIUM_PAYMENTS:'true',OTERYN_BIND:'127.0.0.1:18080',OTERYN_PUBLIC_ORIGIN:'https://localhost:18443',OTERYN_ADMIN_HOST:'localhost:18443',
   OTERYN_STATIC_DIR:path.join(root,'static'),OTERYN_DATABASE_URL:databaseURL(dbName),PORTAL_E2E_DATABASE_URL:databaseURL(dbName),PORTAL_TEST_DATABASE_URL:databaseURL(testName),
-  OTERYN_SMTP_HOST:'localhost',OTERYN_SMTP_USERNAME:'local',OTERYN_SMTP_PASSWORD:crypto.randomBytes(24).toString('hex'),OTERYN_MAIL_FROM:'portal@local.test',OTERYN_SMTP_FROM:'portal@local.test',
+  OTERYN_SMTP_HOST:'localhost',OTERYN_SMTP_PORT:'18465',OTERYN_SMTP_TLS_MODE:'implicit',OTERYN_SMTP_USERNAME:'local',OTERYN_SMTP_PASSWORD:crypto.randomBytes(24).toString('hex'),OTERYN_MAIL_FROM:'portal@local.test',OTERYN_SMTP_FROM:'portal@local.test',
   OTERYN_WEBAUTHN_RP_ID:'localhost',OTERYN_MFA_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_RESET_DELIVERY_KEY:crypto.randomBytes(32).toString('hex'),
   OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY:'smtp',
   OTERYN_NOTIFY_UNSUBSCRIBE_KEY:crypto.randomBytes(32).toString('hex'),OTERYN_NOTIFY_UNSUBSCRIBE_URL:'https://localhost:18443/en/unsubscribe',
@@ -158,6 +158,9 @@ async function start() {
  const commandIdentity='character-commands.e2e.oteryn.test';
  gameCertificate('character-commands', commandIdentity);
  env.PORTAL_CHARACTER_COMMAND_IDENTITIES=JSON.stringify({[commandIdentity]:[]});
+ const revocationIdentity='security-revocation.e2e.oteryn.test';
+ gameCertificate('security-revocation', revocationIdentity);
+ env.PORTAL_SECURITY_REVOCATION_EXPORT_IDENTITY=revocationIdentity;
  const character=gameCertificate('closure-character'),portfolio=gameCertificate('closure-portfolio');
  const gameProducer=createGameClosureProducer({baseURL:internalOrigin,ca:fs.readFileSync(`${scratch}/ca.pem`),character,portfolio});
  Object.assign(env,{
@@ -198,13 +201,8 @@ async function start() {
  const messages=[];
  const smtp=new SMTPServer({...tls,secure:true,onAuth(auth,session,callback){callback(null,{user:'local'});},onData(stream,session,callback){let raw='';stream.on('data',chunk=>raw+=chunk);stream.on('end',()=>{messages.push({to:session.envelope.rcptTo.map(r=>r.address),raw});callback();});}});
  smtp.on('error',error=>console.error('Local SMTP error:',error.code));
- smtp.listen(465,'127.0.0.1');
+ smtp.listen(Number(env.OTERYN_SMTP_PORT),'127.0.0.1');
  cleanup.push(()=>smtp.close());
- // Notification delivery uses the existing authenticated STARTTLS adapter on port 587.
- const starttls=new SMTPServer({...tls,secure:false,onAuth(auth,session,callback){callback(null,{user:'local'});},onData(stream,session,callback){let raw='';stream.on('data',chunk=>raw+=chunk);stream.on('end',()=>{messages.push({to:session.envelope.rcptTo.map(r=>r.address),raw});callback();});}});
- starttls.on('error',error=>console.error('Local SMTP error:',error.code));
- starttls.listen(587,'127.0.0.1');
- cleanup.push(()=>starttls.close());
  // A browser submission can spend seconds on proof of work between API probes.
  // Keep pooled Playwright connections open across that gap.
  const proxy=https.createServer({...tls,keepAliveTimeout:120_000},(req,res)=>{

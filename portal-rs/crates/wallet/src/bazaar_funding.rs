@@ -266,6 +266,45 @@ pub async fn claw_back_in(
     .await
 }
 
+pub async fn credit_withheld_capture_in(
+    db: &mut PgConnection,
+    account: Uuid,
+    purchase: Uuid,
+    reinstatement: Uuid,
+    coins: i64,
+) -> Result<(), Error> {
+    if coins <= 0 {
+        return Err(Refusal::InvalidAmount.into());
+    }
+    ledger::lock(db, account).await?;
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+         VALUES($1,'adjustment',$2,$3,$4,'stripe-dispute-reinstatement-withheld')",
+    )
+    .bind(reinstatement)
+    .bind(account)
+    .bind(coins)
+    .bind(purchase)
+    .execute(&mut *db)
+    .await?;
+    let repaid = ledger::credit_paid_restoration(db, reinstatement, account, coins).await?;
+    let updated = sqlx::query(
+        "UPDATE wallet_purchase_lots SET restored_withheld=restored_withheld+$3,
+                 remaining=remaining+$4 WHERE purchase_id=$1 AND account_id=$2",
+    )
+    .bind(purchase)
+    .bind(account)
+    .bind(coins)
+    .bind(coins - repaid)
+    .execute(&mut *db)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(Refusal::PurchaseEvidenceRequired.into());
+    }
+    let as_of = clock(db).await?;
+    snapshot(db, reinstatement, account, Some(as_of)).await
+}
+
 pub(crate) async fn debit_lot_in(
     db: &mut PgConnection,
     operation: Uuid,

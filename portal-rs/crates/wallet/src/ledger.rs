@@ -950,6 +950,15 @@ pub(crate) async fn credit_deltas(
     apply_credit(tx, key, account, amount, reserved, false, false).await
 }
 
+pub(crate) async fn credit_paid_restoration(
+    tx: &mut PgConnection,
+    key: Uuid,
+    account: Uuid,
+    amount: i64,
+) -> Result<i64, Error> {
+    apply_credit(tx, key, account, amount, 0, true, false).await
+}
+
 async fn apply_credit(
     tx: &mut PgConnection,
     key: Uuid,

@@ -189,9 +189,6 @@ async fn landing(
         || chrome.is_some_and(|chrome| chrome.link("wiki-places").is_some()),
         |Extension(link)| link.0,
     );
-    if !state.enabled {
-        return landing_view(&lang, LandingContent::Unavailable, wiki_places);
-    }
     let Some(account) = session.account_id().await else {
         let view = if chrome.is_some_and(|chrome| chrome.login_mounted) {
             LandingContent::SignIn
@@ -200,6 +197,9 @@ async fn landing(
         };
         return landing_view(&lang, view, wiki_places);
     };
+    if !state.enabled {
+        return landing_view(&lang, LandingContent::Unavailable, wiki_places);
+    }
     let Some(source) = state.source else {
         return landing_view(&lang, LandingContent::Unavailable, wiki_places);
     };

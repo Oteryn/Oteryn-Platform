@@ -63,7 +63,9 @@
   </article>
   {% endfor %}
   {% if enabled %}
+  {% if state != Some("unavailable") %}
   <p><a href="/{{ locale }}/atlas/bestiary">{{ self.t("my-bestiary")? }}</a></p>
+  {% endif %}
   <p>{{ self.t("reports")? }}</p>
   {% endif %}
 </main>

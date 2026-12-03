@@ -7,7 +7,7 @@
     const decode = value => Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
     const encode = value => btoa(String.fromCharCode(...new Uint8Array(value))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     async function post(path, body) {
-        const query = path === "/authenticate/finish" ? root.dataset.oauthQuery : "";
+        const query = path === "/authenticate/finish" ? (root.dataset.nativeQuery ?? "") : "";
         const response = await fetch(root.dataset.base + path + query, {
             method: "POST", credentials: "same-origin", cache: "no-store",
             headers: {"Content-Type": "application/json", "X-CSRF-Token": root.dataset.csrf},
@@ -41,8 +41,7 @@
                     if (credential.response[key]) response[key] = encode(credential.response[key]);
                 }
                 if (credential.response.getTransports) response.transports = credential.response.getTransports();
-                const finishQuery = kind === "authenticate" ? (root.dataset.nativeQuery ?? "") : "";
-                const finish = await post("/" + kind + "/finish" + finishQuery, {token: start.token, credential: {
+                const finish = await post("/" + kind + "/finish", {token: start.token, credential: {
                     id: credential.id, rawId: encode(credential.rawId), type: credential.type,
                     response, extensions: credential.getClientExtensionResults()
                 }});

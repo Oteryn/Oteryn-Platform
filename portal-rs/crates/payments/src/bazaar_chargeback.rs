@@ -509,7 +509,7 @@ impl CoinPurchases {
         let before_credit = qualified && order.receipt_id.is_none();
         let not_credited: i64 = if qualified && order.receipt_id.is_some() {
             sqlx::query_scalar(
-                "SELECT $2 - COALESCE((SELECT credited FROM wallet_purchase_lots WHERE purchase_id=$1),$2)"
+                "SELECT $2 - COALESCE((SELECT credited+restored_withheld FROM wallet_purchase_lots WHERE purchase_id=$1),$2)"
             ).bind(order.id).bind(order.coins).fetch_one(&mut **tx).await?
         } else {
             0
@@ -880,7 +880,7 @@ async fn reinstate_dispute(
             .saturating_add(voluntary_minor),
     );
     let withheld: i64 = sqlx::query_scalar(
-        "SELECT COALESCE((SELECT $2-credited FROM wallet_purchase_lots WHERE purchase_id=$1),0)",
+        "SELECT COALESCE((SELECT $2-credited-restored_withheld FROM wallet_purchase_lots WHERE purchase_id=$1),0)",
     )
     .bind(order.id)
     .bind(order.coins)
@@ -915,6 +915,7 @@ async fn reinstate_dispute(
         .saturating_sub(surviving.saturating_sub(withheld).max(0))
         .max(0)
         .min(dispute_reversed);
+    let restore_withheld = (withheld - surviving).max(0);
     let key = oteryn_core::new_id();
     let inserted = sqlx::query(
         "INSERT INTO stripe_dispute_credit_compensations(id,order_id,dispute_id,event_id,coins)
@@ -924,7 +925,7 @@ async fn reinstate_dispute(
     .bind(order.id)
     .bind(dispute)
     .bind(&event.event_id)
-    .bind(restore)
+    .bind(restore + restore_withheld)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -1026,6 +1027,17 @@ async fn reinstate_dispute(
     if remaining != 0 {
         return Err(Error::InvalidInput);
     }
+    if restore_withheld > 0 {
+        oteryn_wallet::bazaar_funding::credit_withheld_capture_in(
+            tx,
+            order.payer,
+            order.id,
+            key,
+            restore_withheld,
+        )
+        .await
+        .map_err(wallet_error)?;
+    }
 
     let target = (order.intent_state == "chargeback").then_some(if refunded >= order.minor_units {
         OrderState::Refunded
@@ -1082,7 +1094,7 @@ async fn reinstate_dispute(
         &order.id.to_string(),
         key,
         Value::Null,
-        json!({"event_id":event.event_id,"dispute":dispute,"coins":restore}),
+        json!({"event_id":event.event_id,"dispute":dispute,"coins":restore + restore_withheld}),
     )
     .await?;
     Ok(Some(Outcome::Applied))

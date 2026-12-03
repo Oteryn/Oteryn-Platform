@@ -6143,7 +6143,7 @@ async fn postgres_expired_creation_key_closes_original_session_from_signed_expir
 
 #[tokio::test]
 async fn postgres_verified_win_retires_only_the_matching_precredit_dispute_loss() -> TestResult {
-    for minor in [499, 125] {
+    for (minor, deliver_before_win) in [(499, false), (125, false), (125, true)] {
         let (mut h, mut provider) =
             Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
         h.enable_dispute_reinstatement(&mut provider)?;
@@ -6175,6 +6175,13 @@ async fn postgres_verified_win_retires_only_the_matching_precredit_dispute_loss(
         assert_eq!(h.journal_status("evt_held_dispute_lost").await?, "applied");
         h.assert_state(&order, OrderState::Processing, 0).await?;
 
+        if deliver_before_win {
+            assert_eq!(
+                h.coins.reconcile(h.payer, order.request_id).await?.state,
+                OrderState::Paid
+            );
+            h.assert_state(&order, OrderState::Paid, 75).await?;
+        }
         let mut win = loss.clone();
         win["id"] = json!("evt_held_dispute_won");
         win["type"] = json!("charge.dispute.funds_reinstated");
@@ -6184,9 +6191,15 @@ async fn postgres_verified_win_retires_only_the_matching_precredit_dispute_loss(
         wrong["id"] = json!("evt_wrong_dispute_won");
         wrong["data"]["object"]["charge"] = json!("ch_wrong");
         h.deliver(&wrong, StatusCode::UNPROCESSABLE_ENTITY).await?;
-        h.assert_state(&order, OrderState::Processing, 0).await?;
+        if deliver_before_win {
+            h.assert_state(&order, OrderState::Paid, 75).await?;
+        } else {
+            h.assert_state(&order, OrderState::Processing, 0).await?;
+        }
 
-        assert_eq!(h.deliver(&win, StatusCode::OK).await?["outcome"], "applied");
+        h.deliver(&win, StatusCode::ACCEPTED).await?;
+        h.run_recovery(&provider).await?;
+        assert_eq!(h.journal_status("evt_held_dispute_won").await?, "applied");
         assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
         assert_eq!(
             h.coins.reconcile(h.payer, order.request_id).await?.state,
