@@ -158,7 +158,22 @@ pub async fn with_chrome(
         match crate::session::bounded_chrome_account(&shell.sessions, &mut request, deadline).await
         {
             Ok(account) => account,
-            Err(_) => return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Err(_) => {
+                let status = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+                let mut response = if explicitly_accepts_browser_html(&request) {
+                    let mut chrome = shell.registry.chrome(
+                        lang,
+                        request.uri().path(),
+                        oteryn_ui::Account::Anonymous,
+                    );
+                    customize(&mut chrome);
+                    oteryn_ui::error(&chrome, status)
+                } else {
+                    status.into_response()
+                };
+                ensure_no_store(response.headers_mut());
+                return response;
+            }
         }
     } else {
         crate::session::chrome_account(&shell.sessions, &mut request).await
@@ -248,6 +263,7 @@ pub async fn with_chrome(
     customize(&mut chrome);
     request.extensions_mut().insert(chrome.clone());
     let browser = explicitly_accepts_browser_html(&request);
+    let oauth_protocol = crate::surface::oauth_protocol_path(request.uri().path());
     let mut response = next.run(request).await;
     // Range offsets describe the original representation.
     if response.status() == axum::http::StatusCode::PARTIAL_CONTENT
@@ -260,7 +276,7 @@ pub async fn with_chrome(
         ensure_no_store(response.headers_mut());
     }
     let ticket_conflict = response.extensions().get::<TicketConflict>();
-    if refusal && (browser || ticket_conflict.is_some()) {
+    if refusal && !oauth_protocol && (browser || ticket_conflict.is_some()) {
         let html = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -1096,6 +1112,15 @@ mod response_tests {
             )
             .route("/api/refused", get(|| async { StatusCode::FORBIDDEN }))
             .route(
+                "/oauth/authorize",
+                get(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({"error": "invalid_request"})),
+                    )
+                }),
+            )
+            .route(
                 "/{lang}/account/privacy",
                 get(|| async { StatusCode::FORBIDDEN }).post(|| async { StatusCode::FORBIDDEN }),
             )
@@ -1107,6 +1132,22 @@ mod response_tests {
                 },
                 middleware,
             ));
+        let oauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/oauth/authorize")
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(oauth.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(oauth.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(oauth.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            axum::body::to_bytes(oauth.into_body(), WRAP_LIMIT).await?,
+            r#"{"error":"invalid_request"}"#,
+        );
         for method in ["GET", "HEAD"] {
             let response = app
                 .clone()

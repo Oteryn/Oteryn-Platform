@@ -9,6 +9,7 @@ import { test as base, expect } from '../fixtures.mjs';
 import { uuid7 } from '../game-sim-helpers.mjs';
 import { login, pool, submit } from '../helpers.mjs';
 import { gameJson, gamePeer, nil, seededAccount, seededPlayer, sourceTime } from '../outbox-helpers.mjs';
+import { trustHarnessCa } from '../trust.mjs';
 
 const test = base.extend({
   creationHarness: async ({}, use, info) => {
@@ -65,13 +66,16 @@ const test = base.extend({
         once(reports, 'line'),
         stopped.then(([code]) => { throw new Error('Creation harness exited before readiness (' + code + ')'); }),
       ]);
-      expect(JSON.parse(line).status).toBe('ready');
+      const setup = JSON.parse(line);
+      expect(setup.status).toBe('ready');
       const env = JSON.parse(await fs.readFile(path.join(output, 'secrets', 'env.json'), 'utf8'));
       const prior = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
       Object.assign(process.env, env);
+      const releaseCa = trustHarnessCa(setup.caFile);
       try {
         await use(env.PORTAL_E2E_ORIGIN);
       } finally {
+        releaseCa();
         for (const [key, value] of Object.entries(prior)) {
           if (value === undefined) delete process.env[key];
           else process.env[key] = value;

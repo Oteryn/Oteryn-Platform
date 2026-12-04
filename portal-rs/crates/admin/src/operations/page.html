@@ -27,7 +27,7 @@
   <div class="op-table-wrap" tabindex="0" role="region" aria-label="{{ self.text(title) }}">
   <table class="op-table">
     <thead><tr>{% for column in columns %}<th scope="col">{{ self.text(column) }}</th>{% endfor %}</tr></thead>
-    <tbody>{% for row in rows %}<tr>{% for cell in row %}{% if loop.first %}<th scope="row">{{ cell }}</th>{% else %}<td>{{ cell }}</td>{% endif %}{% endfor %}</tr>{% endfor %}</tbody>
+    <tbody>{% for row in rows %}<tr>{% for cell in row %}{% if loop.first %}<th scope="row">{% if title == "ops-rate-limits" %}<code translate="no">{{ cell }}</code>{% else %}{{ cell }}{% endif %}</th>{% else %}<td>{{ cell }}</td>{% endif %}{% endfor %}</tr>{% endfor %}</tbody>
   </table>
   </div>
   {% if title == "ops-health" && note.is_empty() %}

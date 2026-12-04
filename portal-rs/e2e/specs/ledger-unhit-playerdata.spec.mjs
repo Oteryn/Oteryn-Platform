@@ -1,11 +1,14 @@
-import {randomUUID} from 'node:crypto';
-import {uuid7} from '../game-sim-helpers.mjs';
+import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+import {publishFixturePortfolio, uuid7} from '../game-sim-helpers.mjs';
 import {test, expect} from '../fixtures.mjs';
 import {login, register} from '../helpers.mjs';
+import {query} from '../staff-rbac-helpers.mjs';
 
-test('owner submits hunt filters and a comparison, and sharing independently fails closed', async ({page}, info) => {
+test('owner filters and compares hunts; malformed comparisons and unavailable sharing fail closed', async ({page}, info) => {
   const lang = info.project.metadata.locale;
-  await login(page, lang, await register(page, lang));
+  const account = await register(page, lang);
+  await login(page, lang, account);
   const path = `/${lang}/account/hunts`;
   expect((await page.goto(path)).status()).toBe(200);
 
@@ -20,14 +23,56 @@ test('owner submits hunt filters and a comparison, and sharing independently fai
   await expect(page.locator('main .hunt-cards article')).toHaveCount(0);
 
   const compare = page.locator(`main form[action="${path}/compare"]`);
-  await compare.locator('[name=ids]').fill(randomUUID());
-  const [comparison] = await Promise.all([
+  await expect(compare).toHaveCount(0);
+  const comparison = await page.goto(`${path}/compare?ids=${uuid7()}`);
+  expect(comparison.status()).toBe(400);
+
+  const [{id: owner}] = await query('SELECT id FROM accounts WHERE email = $1', [account.email]);
+  const [first, second, generation] = Array.from({length: 3}, () => uuid7());
+  const {character, world} = await publishFixturePortfolio(owner);
+  const source = process.env.PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY;
+  expect(source, 'local journal source authority').toBeTruthy();
+  const baseline = await query(`UPDATE pd_ownership_baselines b SET accepted_at=now()-interval '15 minutes',
+      from_projection_revision=s.projection_revision::numeric, to_projection_revision=s.projection_revision::numeric,
+      projection_epoch=s.projection_epoch::numeric
+    FROM account_character_snapshots s WHERE b.account_id=$1 AND b.character_id=$2 AND s.account_id=b.account_id
+    RETURNING b.character_revision::text, b.recovery_generation::text`, [owner, character]);
+  expect(baseline, 'published portfolio has an ownership baseline').toHaveLength(1);
+  const [{character_revision: revision, recovery_generation: recovery}] = baseline;
+  await query(`INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,recovery_generation,
+    highest_seen,stored_through,applied_through) VALUES($1,$2,$3,true,$4,2,2,2)`, [source, owner, generation, recovery]);
+  const contract = readFileSync(new URL('../../../docs/contracts/OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md', import.meta.url), 'utf8');
+  const example = contract.split('\n').find(line => line.startsWith('{') && line.includes('"record_kind":"HUNT_SEGMENT"'));
+  const ended = Math.floor(Date.now() / 1000) - 60;
+  for (const [index, id, experience] of [[1, first, 600], [2, second, 1200]]) {
+    const envelope = JSON.parse(example);
+    Object.assign(envelope, {source_authority: source, account_id: owner, stream_generation: generation, source_revision: String(index)});
+    const record = Object.assign(envelope.record, {
+      session_id: id, segment_id: uuid7(), character_id: character, character_revision: revision, world_id: world,
+      started_at: String(ended - 600), ended_at: String(ended), duration_seconds: '600', experience_gained: String(experience),
+      places: [{place_key: 'place:forest', duration_seconds: '600'}], rare_drop_count: 0,
+    });
+    const bytes = Buffer.from(JSON.stringify(envelope));
+    await query(`INSERT INTO pd_g9_records(source_authority,account_id,stream_generation,source_revision,record_kind,
+      session_id,segment_id,business_id,segment_index,character_id,digest,canonical_bytes,record,resolved,expires_at)
+      VALUES($1,$2,$3,$4,'HUNT_SEGMENT',$5,$6,$6,0,$7,$8,$9,$10,true,$11)`,
+    [source, owner, generation, index, id, record.segment_id, character, createHash('sha256').update(bytes).digest(), bytes, record, ended + 3600]);
+  }
+  expect((await page.goto(path)).status()).toBe(200);
+  await compare.locator('[name=first]').selectOption(first);
+  await compare.locator('[name=second]').selectOption(second);
+  const [compared] = await Promise.all([
     page.waitForResponse(r => r.request().isNavigationRequest() && new URL(r.url()).pathname === `${path}/compare`),
     compare.getByRole('button').click(),
   ]);
-  expect(comparison.status()).toBe(400);
+  expect(compared.status()).toBe(200);
+  expect([...new URL(compared.url()).searchParams]).toEqual([['first', first], ['second', second]]);
+  const cards = page.locator('main article');
+  await expect(cards).toHaveCount(2);
+  await expect(cards.filter({hasText: first})).toContainText('3600');
+  await expect(cards.filter({hasText: second})).toContainText('7200');
 
-  const share = await page.request.post(`${path}/${randomUUID()}/share`, {
+  const share = await page.request.post(`${path}/${first}/share`, {
     headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
   });
   expect(share.status()).toBe(503);
@@ -41,7 +86,7 @@ test('journal notes refuse writes to an unknown hunt session', async ({page}, in
   const csrf = await page.locator('main form [name=_csrf]').inputValue();
   const path = `/${lang}/account/journal/reports/notes?kind=session&id=${uuid7()}`;
   const response = await page.request.post(path, {
-    form: {_csrf: csrf, body: 'Private note for a missing session.'},
+    form: {_csrf: csrf, revision: '0', body: 'Private note for a missing session.'},
     headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
   });
   expect(response.status()).toBe(503);
@@ -62,30 +107,46 @@ test('player updates Atlas participation while the aggregate page is unavailable
   expect((await page.goto(`/${lang}/account/privacy`)).status()).toBe(200);
   const csrf = await page.locator('main form [name=_csrf]').inputValue();
   const headers = {origin: new URL(page.url()).origin};
+  const initial = await page.request.get(preference);
+  expect(initial.status()).toBe(200);
+  expect(await initial.json()).toEqual({participating: false, revision: 0});
+  let revision = 0;
   for (const participating of [true, false]) {
     const updated = await page.request.post(preference, {
-      form: {_csrf: csrf, participating: String(participating)}, headers, maxRedirects: 0,
+      form: {_csrf: csrf, participating: String(participating), revision: String(revision)}, headers, maxRedirects: 0,
     });
     expect(updated.status()).toBe(303);
     expect(updated.headers().location).toBe(places);
     const response = await page.request.get(preference);
     expect(response.status()).toBe(200);
-    expect(await response.json()).toEqual({participating});
+    expect(await response.json()).toEqual({participating, revision: ++revision});
   }
 });
 
-test('Collection PvP refuses tournament creation while collection authority is unavailable', async ({page}, info) => {
+test('Collection PvP creates a tournament and refuses decks without owned cards', async ({page}, info) => {
   const lang = info.project.metadata.locale;
   const account = await register(page, lang);
   await login(page, lang, account);
   expect((await page.goto(`/${lang}/account/privacy`)).status()).toBe(200);
   const csrf = await page.locator('main form [name=_csrf]').inputValue();
-  const denied = await page.request.post(`/${lang}/collection-pvp`, {
+  const path = `/${lang}/collection-pvp`;
+  const headers = {origin: new URL(page.url()).origin};
+  const created = await page.request.post(path, {
     form: {_csrf: csrf, op: 'create', capacity: '4'},
-    headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
+    headers, maxRedirects: 0,
   });
-  expect(denied.status()).toBe(503);
+  expect(created.status()).toBe(303);
+  expect(created.headers().location).toBe(path);
+  const [{id: owner}] = await query('SELECT id FROM accounts WHERE email = $1', [account.email]);
+  expect(await query('SELECT capacity, status FROM collection_pvp_tournaments WHERE organizer = $1', [owner]))
+    .toEqual([{capacity: 4, status: 'registration'}]);
+
+  const denied = await page.request.post(path, {
+    form: {_csrf: csrf, op: 'save-deck', name: 'Unowned deck', card1: uuid7()}, headers, maxRedirects: 0,
+  });
+  expect(denied.status()).toBe(403);
   expect(denied.headers()['cache-control']).toBe('private, no-store');
+  expect(await query('SELECT id FROM collection_pvp_owned_decks WHERE account_id = $1', [owner])).toEqual([]);
 });
 
 // The active harness cannot render the following forms without more authority:

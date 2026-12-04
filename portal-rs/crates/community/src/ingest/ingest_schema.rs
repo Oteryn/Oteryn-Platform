@@ -179,6 +179,9 @@ pub(super) fn publication(family: Option<Family>, v: &Value, now: u64) -> Result
         }
         p.family = f.into();
         p.observed = complete;
+        if f == "character_profile" {
+            p.payload = serde_json::json!({"source_authority": source});
+        }
         return Ok(p);
     };
     choice(v, "operation", &[f.operation])?;
@@ -400,6 +403,9 @@ pub(super) fn publication(family: Option<Family>, v: &Value, now: u64) -> Result
             (*k).into(),
             serde_json::to_value(field(v, k)?).map_err(|_| ())?,
         );
+    }
+    if f.name == "character_profile" {
+        content.insert("source_authority".into(), serde_json::json!(source));
     }
     p.payload = serde_json::Value::Object(content);
     Ok(p)

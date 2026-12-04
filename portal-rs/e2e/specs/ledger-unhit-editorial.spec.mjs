@@ -103,17 +103,18 @@ test('staff changes a custom role permission through the roles form', async ({br
 test('staff uses the editorial PUT endpoints to edit news and publish an event', async ({browser}, info) => {
   test.setTimeout(300_000);
   const {context, page} = await isolatedAdmin(browser, info);
+  const lang = info.project.metadata.locale;
   try {
     const slug = `ledger-${randomUUID()}`;
     const published = new Date(Date.now() - 60_000).toISOString();
-    expect((await page.goto('/admin/news/create')).status()).toBe(200);
+    expect((await page.goto(`/admin/news/create?lang=${lang}`)).status()).toBe(200);
     await submit(page, 'main form', {
       slug, title: 'Ledger news', body: 'Original news text.', published_at: published,
       title_pl: 'Wiadomość redakcyjna', body_pl: 'Treść wiadomości.',
       translation_published_at: published,
     });
-    await expect(page).toHaveURL(/\/admin\/news\/[a-f0-9-]+\/edit$/);
-    const news = page.locator('main form:not([action$="/delete"])');
+    await expect(page).toHaveURL(new RegExp(`/admin/news/[a-f0-9-]+/edit\\?lang=${lang}$`));
+    const news = page.locator('main form:has([name=expected_revision]):not([action$="/delete"])');
     const newsData = await news.evaluate(f => Object.fromEntries(new FormData(f)));
     const newsPath = await news.getAttribute('action');
     const headers = {origin: new URL(page.url()).origin};

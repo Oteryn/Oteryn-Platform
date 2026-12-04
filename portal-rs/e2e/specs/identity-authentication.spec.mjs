@@ -12,6 +12,10 @@ const mfaError = locale => localized(locale,
   'The request could not be verified. Check your details and try again.',
   'Nie udało się zweryfikować żądania. Sprawdź dane i spróbuj ponownie.',
 );
+const mfaCodeError = locale => localized(locale,
+  'The code could not be verified. Try a current authenticator code, an unused recovery code, or request a code by email.',
+  'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji, nieużytego kodu odzyskiwania albo poproś o kod e-mailem.',
+);
 
 test('login rejects wrong and closed credentials and renders the rate limit', async ({ page }, info) => {
   test.setTimeout(240_000);
@@ -156,7 +160,7 @@ test('TOTP, recovery codes, trusted devices and recovery-key MFA reset', async (
   await signIn(page, locale, account);
   await expect(page).toHaveURL(`${settings}/challenge`);
   await submit(page, challenge, { code: 'invalid' });
-  await expect(page.locator('main [role=alert]')).toHaveText(mfaError(locale));
+  await expect(page.locator('main [role=alert]')).toHaveText(mfaCodeError(locale));
   // Enrollment already consumed this TOTP time step.
   await expect.poll(() => totp.generate() !== enrollmentCode, { timeout: 35_000 }).toBe(true);
   await submit(page, challenge, { code: totp.generate(), remember: true });
@@ -166,7 +170,7 @@ test('TOTP, recovery codes, trusted devices and recovery-key MFA reset', async (
   await signIn(page, locale, account);
   await expect(page).toHaveURL(`/${locale}/`);
   expect((await page.goto(settings)).status()).toBe(200);
-  await expect(page.getByRole('heading', { name: t('Remembered browsers', 'Zapamiętane przeglądarki'), exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: t('Trusted devices', 'Zaufane urządzenia'), exact: true })).toBeVisible();
   const remove = page.getByRole('button', { name: t('Remove device 1', 'Usuń urządzenie 1') });
   await expect(remove).toBeVisible();
   await submit(page, 'main form[action$="/mfa/devices"]');
@@ -181,7 +185,7 @@ test('TOTP, recovery codes, trusted devices and recovery-key MFA reset', async (
   await signIn(page, locale, account);
   await expect(page).toHaveURL(`${settings}/challenge`);
   await submit(page, challenge, { code: recovery });
-  await expect(page.locator('main [role=alert]')).toHaveText(mfaError(locale));
+  await expect(page.locator('main [role=alert]')).toHaveText(mfaCodeError(locale));
 
   await waitForIdentityBudget(['identity-mfa-challenge'], 3);
   const fallbackForm = 'main form[action$="/mfa/email"]';

@@ -109,6 +109,12 @@ test('staff account forms enforce input, permission, MFA session and CSRF', asyn
           email: nextEmail, email_confirmation: nextEmail, current_password: target.password,
           proof: key, recovery: true,
         });
+        await expect(page).toHaveURL(new RegExp(`/${locale}/email-change/recover$`));
+        expect(await query(`SELECT c.immediate,c.apply_after=c.created_at+interval '7 days' AS delayed,
+            c.recovery_key_used_at IS NOT NULL AND c.recovery_key_used_at=k.used_at AS recovery_bound
+          FROM account_email_changes c JOIN account_recovery_keys k ON k.account_id=c.account_id
+          WHERE c.account_id=$1 AND c.initiated_by_staff AND c.owner_approved_at IS NOT NULL`, [target.id]))
+          .toEqual([{immediate: false, delayed: true, recovery_bound: true}]);
         const confirm = await mailLink(page, nextEmail, /https:\/\/localhost:18443\/email-change\/confirm\/[a-f0-9]{64}/, 85_000);
         await mailLink(page, target.email, /https:\/\/localhost:18443\/email-change\/revert\/[a-f0-9]{64}/, 85_000);
         await page.goto(confirm);

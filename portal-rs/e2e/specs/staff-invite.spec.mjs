@@ -4,7 +4,7 @@ import {execFileSync} from 'node:child_process';
 import {test,expect} from '../fixtures.mjs';
 import {csrfRejected,login,mailLink,password,register,submit} from '../helpers.mjs';
 import {audit,confirmStaffPassword,enrollMfa,loginWithRecoveryCode,query} from '../staff-rbac-helpers.mjs';
-import {cookie,deviceCookie,hash} from '../security/auth-fixtures.mjs';
+import {cookie,deviceCookie,hash,sessionCookie} from '../security/auth-fixtures.mjs';
 
 test.use({trace:'off',screenshot:'off'});
 
@@ -210,8 +210,11 @@ test('staff invitations reach verified registered and existing accounts through 
       await expect(page.getByText(lang==='pl' ? /Zaproszenie zostało przyjęte/ : /Invitation accepted/)).toBeVisible();
       expect(await memberships(existing.email)).toEqual(['support']);
       const stale=await copied.request.get('/admin',{maxRedirects:0});
-      expect(stale.status()).toBe(303);
-      expect(stale.headers().location).toBe('/login?next=%2Fadmin');
+      expect(stale.status()).toBe(409);
+      expect(stale.headers()['cache-control']).toBe('no-store');
+      expect(stale.headers().location).toBeUndefined();
+      await copied.clearCookies({name:sessionCookie});
+      expect(hash(await cookie(copied,deviceCookie))).toEqual(deviceHash);
       const beforePromotion=await copied.newPage();
       await login(beforePromotion,lang,existing);
       await expect(beforePromotion).toHaveURL(mfaChallenge);

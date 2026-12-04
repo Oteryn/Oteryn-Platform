@@ -119,7 +119,9 @@ test('shared footer leads to matching page headings and current links', async ({
     const headings = {
       rules: lang === 'pl' ? 'Zasady społeczności' : 'Community rules',
       'server-information': lang === 'pl' ? 'Informacje o serwerach' : 'Server information',
+      'legal/terms': lang === 'pl' ? 'Regulamin Oteryn' : 'Terms of Service',
     };
+    if (path === 'legal/terms') await expect(link).toHaveText(lang === 'pl' ? 'Regulamin' : 'Terms of service');
     const label = headings[path] ?? (await link.innerText()).trim();
     await link.click();
     await expect(mainHeading(page)).toHaveText(label);
@@ -237,9 +239,12 @@ test('unavailable Item Bazaar and Shop use shared page presentation', async ({ p
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
     }
     await expect(primaryNav(page).locator('.om-shop')).toHaveAttribute('aria-current', 'page');
-    await page.locator(`.foot-langs a[hreflang="${alternate}"]`).click();
+    const alternateLink = page.locator(`.foot-langs a[hreflang="${alternate}"]`);
+    const alternatePath = `/static/thais/shop-${alternate}.html?lang=${alternate}`;
+    await expect(alternateLink).toHaveAttribute('href', alternatePath);
+    await alternateLink.click();
     await expect(page.locator('html')).toHaveAttribute('lang', alternate);
-    await expect(page).toHaveURL(new RegExp(`/static/thais/shop-${alternate}[.]html$`));
+    await expect(page).toHaveURL(new URL(alternatePath, origin).href);
     const alternateLabels = messages('crates/ui/i18n', alternate);
     const main = page.getByRole('main');
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(alternateLabels['shop-fallback-title']);

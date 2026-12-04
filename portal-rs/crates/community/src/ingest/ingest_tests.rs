@@ -182,6 +182,30 @@ async fn database_families_ordering_rollback_and_watermarks() -> TestResult {
         .unwrap();
         assert!(latest(&db, f.name, &p.subject).await?.is_some());
         assert_eq!(apply(&db, &p).await.unwrap(), "accepted");
+        if f.name == "character_profile" {
+            let read_authority = || {
+                sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT payload->>'source_authority' FROM public_snapshots
+                     WHERE family='character_profile' AND subject=$1 AND NOT is_watermark",
+                )
+                .bind(&p.subject)
+                .fetch_one(&db)
+            };
+            assert_eq!(
+                read_authority().await?.as_deref(),
+                Some("oteryn:game:primary")
+            );
+            sqlx::query("UPDATE public_snapshots SET payload=payload-'source_authority' WHERE family='character_profile' AND subject=$1 AND NOT is_watermark")
+                .bind(&p.subject)
+                .execute(&db)
+                .await?;
+            assert_eq!(read_authority().await?, None);
+            assert_eq!(apply(&db, &p).await.unwrap(), "accepted");
+            assert_eq!(
+                read_authority().await?.as_deref(),
+                Some("oteryn:game:primary")
+            );
+        }
         let mut newer = p;
         newer.revision = "99999".into();
         newer.payload["test"] = true.into();

@@ -696,6 +696,7 @@ async fn run_configured(
             );
             oteryn_web::entry_points::register(&mut navigation);
             let app = app.merge(oteryn_forum::router(db.clone(), &mut navigation)?);
+            let app = app.merge(code_routes::configured(db.clone())?);
             let app = app.layer(axum::middleware::from_fn_with_state(
                 oteryn_web::chrome::Shell {
                     registry: navigation.clone(),
@@ -738,7 +739,6 @@ async fn run_configured(
             // Apply browser configuration after all public modules are merged.
             let app = oteryn_web::register::configured(app);
             let app = registration_delivery::admission(app);
-            let app = app.merge(code_routes::configured(db.clone())?);
             let app = with_proxy_policy(app, db.clone(), proxies);
             let app = match turnstile {
                 Some(verifier) => app.layer(axum::Extension(verifier)),

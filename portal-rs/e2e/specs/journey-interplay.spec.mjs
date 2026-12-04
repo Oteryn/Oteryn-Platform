@@ -205,16 +205,22 @@ test('two players trade, report harassment, appeal through support and face staf
       await filter.getByRole('button', { name: t('Filter', 'Filtruj') }).click();
       await expect(buyer.page).toHaveURL(/\/party\?world=/);
       await expect(main(buyer)).toContainText(t('No listings', 'Brak ogłoszeń'));
+      await expect(main(buyer).locator('form[method="post"][action$="/party"]')).toHaveCount(0);
+      await expect(main(buyer).locator('[aria-labelledby="party-create"] [role=status]')).toBeVisible();
+      const csrf = await buyer.page.locator('form[action$="/logout"] [name=_csrf]').first().inputValue();
       const now = Math.floor(Date.now() / 1000);
-      const post = form(buyer, 'party');
       const draft = {
         character: buyerCharacter, purpose: 'hunt', profession: 'any', min_level: '1',
         max_level: '100', starts_at: String(now + 60), expires_at: String(now + 3600),
-        note: 'Looking for a group in the Bazaar world',
+        note: 'Looking for a group in the Bazaar world', _csrf: csrf,
       };
-      expect((await clickForm(buyer.page, post, draft)).status()).toBe(403);
-      await expect(buyer.page).toHaveURL(url => url.pathname === local('party'));
-      await heading(buyer, t('Access denied', 'Brak dostępu'));
+      const refused = await buyer.page.request.post(local('party'), {
+        form: draft,
+        headers: { origin: new URL(buyer.page.url()).origin, accept: 'text/html' },
+        maxRedirects: 0,
+      });
+      expect(refused.status()).toBe(403);
+      expect(await refused.text()).toContain(t('Access denied', 'Brak dostępu'));
     });
 
     await test.step('A records the harassment and sees the submission in private report history', async () => {
@@ -266,7 +272,7 @@ test('two players trade, report harassment, appeal through support and face staf
       await expect(main(seller)).toContainText(outcome);
       await expect(main(seller)).toContainText(t('Action taken', 'Podjęto działanie'));
       expect((await buyer.page.goto(local('party'))).status()).toBe(200);
-      await expect(form(buyer, 'party')).toHaveCount(0);
+      await expect(main(buyer).locator('form[method="post"][action$="/party"]')).toHaveCount(0);
       await expect(main(buyer)).toContainText(t(
         'Posting is unavailable until your account and character ownership can be verified.',
         'Publikacja jest niedostępna do czasu potwierdzenia konta i własności postaci.',
@@ -282,8 +288,11 @@ test('two players trade, report harassment, appeal through support and face staf
       await expect(buyer.page).toHaveURL(/\/support\/tickets\/[a-f0-9-]+$/);
       ticket = lastSegment(buyer);
       await expect(main(buyer)).toContainText(subject);
-      await expect(main(support).getByRole('link', { name: t('Support tickets', 'Zgłoszenia pomocy') })).toBeVisible();
-      await follow(support.page, '/admin/support/tickets');
+      await main(support).getByRole('link', { name: t('Administration', 'Administracja'), exact: true }).click();
+      const tickets = main(support).getByRole('link', { name: t('Support tickets', 'Zgłoszenia do supportu'), exact: true });
+      await expect(tickets).toHaveAttribute('href', /^\/admin\/support\/tickets(?:\?lang=(?:en|pl))?$/);
+      await tickets.click();
+      await expect(support.page).toHaveURL(/\/admin\/support\/tickets(?:\?lang=(?:en|pl))?$/);
       await follow(support.page, `/admin/support/tickets/${ticket}`);
       await expect(main(support)).toContainText(evidence);
       const reply = t('Support received your request for review.', 'Pomoc otrzymała prośbę o ponowne rozpatrzenie.');
@@ -320,7 +329,7 @@ test('two players trade, report harassment, appeal through support and face staf
       await follow(admin.page, `/admin/console/audit?lang=${lang}`);
       const filter = main(admin).locator('form[method="get"]');
       for (const [actor, operation, target, count] of [
-        [moderator, 'support.enforcement_created', sanction, 1],
+        [moderator, 'support.enforcement_sanction_applied', sanction, 1],
         [support, 'support.report_status_changed', report, 2],
         [support, 'support.ticket_replied', ticket, 1],
         [support, 'support.ticket_status_changed', ticket, 1],

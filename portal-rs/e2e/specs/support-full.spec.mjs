@@ -1,5 +1,6 @@
 import { staffLogin } from '../staff-login.mjs';
 import { randomUUID } from 'node:crypto';
+import { uuid7 } from '../game-sim-helpers.mjs';
 import { test, expect } from '../fixtures.mjs';
 import { login, submit } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
@@ -296,17 +297,18 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
           await expect(player).toHaveURL(appealPath);
           await labels(player, [message]);
           await staff.reload();
-          await labels(staff, [a.appeal_status, a.requested, a.appeal_outcome, a.appeal, a.public, message]);
-          await expect(appeal.locator('select[name=appeal_status] option')).toHaveText([
-            a.choose_decision, a.overturn, a.uphold,
-          ]);
-          // The endpoint still accepts the legacy review transition. The form only offers final decisions.
+          await labels(staff, [a.appeal_status, a['appeal-requested'], a.appeal_outcome, a.appeal, a.public, message]);
+          const decisionOptions = appeal.locator('select[name=appeal_status] option');
+          expect(await decisionOptions.evaluateAll(options => options.map(option => option.value)))
+            .toEqual(['', 'reviewing', 'accepted', 'rejected']);
+          await expect(decisionOptions).toHaveText([a.choose_decision, a.reviewing, a.accepted, a.rejected]);
+          await expect(decisionOptions.first()).toBeDisabled();
           const { _csrf, ...fields } = await appeal.evaluate(form => Object.fromEntries(new FormData(form)));
           const review = { ...fields, action: 'appeal', appeal_status: 'reviewing', appeal_outcome: 'Review started' };
           await mutation(staff, detail(staff), review, 403);
           await mutation(staff, detail(staff), { ...review, _csrf }, 303);
           await staff.reload();
-          await labels(staff, [a.reviewing, 'Review started']);
+          await labels(staff, [a['appeal-reviewing'], 'Review started']);
           await submitForm(appeal, { appeal_status: decision, appeal_outcome: `Appeal ${decision}` }, {
             bad: { appeal_outcome: ' ' },
           });
@@ -346,7 +348,7 @@ test('support searches players, adds notes, revokes sessions and requests a two-
       await open(staff, path);
       const note = playerForm(staff, 'note');
       await submitForm(note, { body: 'New internal player note', reason: 'support_case' }, {
-        bad: { body: ' ', expected: 400 },
+        bad: { body: ' ', expected: 422 },
       });
       await expect(staff.getByRole('heading', { name: p.notes }).locator('..').getByRole('listitem'))
         .toHaveText('New internal player note');
@@ -359,7 +361,7 @@ test('support searches players, adds notes, revokes sessions and requests a two-
       const kick = playerForm(staff, 'kick');
       await expect(kick).toHaveCount(0);
       const csrf = await note.locator('[name=_csrf]').inputValue();
-      await mutation(staff, path, { _csrf: csrf, action: 'kick', reason: 'Support has no kick permission' }, 403);
+      await mutation(staff, path, { _csrf: csrf, action: 'kick', request: uuid7(), reason: 'Support has no kick permission' }, 403);
       await submitForm(playerForm(staff, 'logout'), { reason: 'Verified player requests session revocation' }, {
         bad: { reason: ' ', expected: 400 },
       });
@@ -421,7 +423,7 @@ test('moderator kick-only view advances Game revocation and game_support is refu
     await actor(browser, info, 'game_support', async staff => {
       await open(staff, `/${info.project.metadata.locale}/support/tickets/create`);
       const _csrf = await staff.locator('main [name=_csrf]').inputValue();
-      await mutation(staff, path, { _csrf, action: 'kick', reason: 'Game role lacks the portal permission' }, 403);
+      await mutation(staff, path, { _csrf, action: 'kick', request: uuid7(), reason: 'Game role lacks the portal permission' }, 403);
       await open(staff, players, 403);
       await open(staff, path, 403);
       await open(staff, staffTickets, 403);
@@ -443,7 +445,7 @@ test('anonymous request gates for support and moderation', async ({ page }, info
       .map(path => [path, `/${lang}/login`, 303]),
     ...[staffTickets, staffReports, enforcement, enforcement + '/create', players,
       ...[staffTickets, staffReports, enforcement, players].map(path => `${path}/${id}`)]
-      .map(path => [path, '/login', 303]),
+      .map(path => [path, staffLogin('GET', path), 303]),
   ]) {
     const response = await page.request.get(path, { maxRedirects: 0 });
     expect(response.status(), path).toBe(status);

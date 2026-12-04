@@ -1,7 +1,7 @@
 import { escapeRegex } from '../regex.mjs';
 import { createHash } from 'node:crypto';
 import { test, expect } from '../fixtures.mjs';
-import { csrfRejected, logout, mailLink, seedPasswordRange, submit } from '../helpers.mjs';
+import { csrfRejected, logout, mailLink, seedPasswordRange, selectSignupCharacter, submit } from '../helpers.mjs';
 import {
   identityEmail, identityQuery, localized, localizedPage,
   seedBreachedPassword, signIn, waitForIdentityBudget,
@@ -23,7 +23,7 @@ test('registration validates every field, current consent versions and breached 
   await page.goto(path);
   await localizedPage(page, locale, t('Create an account', 'Utwórz konto'));
   const main = page.locator('main');
-  for (const label of ['E-mail', t('Password', 'Hasło'), t('Confirm password', 'Powtórz hasło')]) {
+  for (const label of [t('Email address', 'Adres e-mail'), t('Password', 'Hasło'), t('Confirm password', 'Powtórz hasło')]) {
     await expect(main.getByLabel(label, { exact: true })).toBeVisible();
   }
   await expect(main.getByLabel(t('I accept the current terms', 'Akceptuję aktualny regulamin'))).toBeVisible();
@@ -45,7 +45,7 @@ test('registration validates every field, current consent versions and breached 
     await page.goBack();
   }
   const form = page.locator('main form');
-  const button = form.getByRole('button', { name: t('Register', 'Zarejestruj się'), exact: true });
+  const button = form.getByRole('button', { name: t('Create an account', 'Utwórz konto'), exact: true });
   // The browser solves the registration challenge before issuing its form POST.
   // Observe that navigation separately from the helper's missing-CSRF probe.
   async function expectRegistrationRefusal(trigger) {
@@ -81,6 +81,7 @@ test('registration validates every field, current consent versions and breached 
   await form.locator('[name=email]').fill(email);
   await form.locator('[name=password]').fill(breached);
   await form.locator('[name=password_confirmation]').fill(breached);
+  await selectSignupCharacter(page);
   await expectRegistrationRefusal(() => button.click());
   await expect(page.locator('#terms-error')).toHaveText(consentError);
   await expect(page.locator('#privacy-error')).toHaveText(consentError);
@@ -104,6 +105,7 @@ test('registration validates every field, current consent versions and breached 
   ))).toBe(true);
 
   await waitForIdentityBudget(registrationPolicies, 4);
+  await selectSignupCharacter(page);
   await expectRegistrationRefusal(() => submit(page, 'main form', {
     email, password: breached, password_confirmation: breached, terms: true, privacy: true,
   }));
@@ -126,6 +128,7 @@ test('verification expires, resends and activates while repeated registration re
   const documents = await page.locator('main input[type=checkbox]').evaluateAll(
     inputs => inputs.map(input => ({ document_kind: input.name, document_version: input.value })),
   );
+  await selectSignupCharacter(page);
   await submit(page, 'main form', {
     ...account, password_confirmation: account.password, terms: true, privacy: true,
   });
@@ -210,6 +213,7 @@ test('verification expires, resends and activates while repeated registration re
   await logout(page, locale);
   await waitForIdentityBudget(registrationPolicies, 4);
   await page.goto(`/${locale}/register`);
+  await selectSignupCharacter(page);
   await submit(page, 'main form', {
     ...account, password_confirmation: account.password, terms: true, privacy: true,
   });

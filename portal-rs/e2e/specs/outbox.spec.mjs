@@ -185,16 +185,23 @@ test('character services retain pending commands, reconcile receipts and settle 
     await gameJson(service, `${servicePath}/watermark`, { ...serviceHead('PublishCharacterServiceWatermarkV2'), ...watermark });
   }
 
-  async function status(id, expected) {
+  const outcomes = lang === 'pl'
+    ? { PENDING: 'Oczekuje na potwierdzenie gry', COMMITTED: 'Potwierdzone przez grę', REJECTED: 'Odrzucone przez grę' }
+    : { PENDING: 'Pending game confirmation', COMMITTED: 'Confirmed by the game', REJECTED: 'Refused by the game' };
+  async function status(id, expected = 'PENDING') {
     expect((await page.goto(url)).status()).toBe(200);
     const operation = page.locator('[aria-labelledby=history] li').filter({ has: page.getByText(id, { exact: true }) });
     await expect(operation).toHaveCount(1);
-    await expect(operation.getByText(expected, { exact: true })).toBeVisible();
+    await expect(operation).toHaveAttribute('aria-label', `${id}: ${outcomes[expected]}`);
+    await expect(operation.getByText(outcomes[expected], { exact: true })).toBeVisible();
   }
 
-  async function request(action, commandName, fields = {}) {
+  async function request(action, commandName, fields = {}, hidden = {}) {
     expect((await page.goto(url)).status()).toBe(200);
     const selector = `form:has(input[name=action][value=${action}])`;
+    for (const [field, value] of Object.entries(hidden)) {
+      await expect(page.locator(`${selector} input[type=hidden][name=${field}]`)).toHaveValue(value);
+    }
     const requestId = await page.locator(`${selector} input[name=request_id]`).inputValue();
     const accepted = page.waitForResponse(r => r.request().method() === 'POST'
       && r.request().isNavigationRequest() && new URL(r.url()).pathname === url);
@@ -237,7 +244,7 @@ test('character services retain pending commands, reconcile receipts and settle 
   // publications have been accepted, so the same owner can open the form.
   expect((await page.goto(url)).status()).toBe(200);
   const renamed = 'Aldric Vale';
-  const rename = await request('rename', 'RenameCharacter', { name: renamed, acceptedPrice: '70' });
+  const rename = await request('rename', 'RenameCharacter', { requested_name: renamed }, { accepted_price: '70' });
   const financialState = async () => query(
     'SELECT financial_state,amount FROM character_service_orders WHERE operation_id=$1', [rename.id],
   );
@@ -302,7 +309,7 @@ test('character services retain pending commands, reconcile receipts and settle 
   expect(await query('SELECT state,receipt_json FROM character_commands WHERE id=$1', [schedule.id]))
     .toEqual([{ state: 'TERMINAL', receipt_json: JSON.stringify(receipt) }]);
 
-  const cancel = await request('cancel', 'CancelCharacterDeletion', { deletionOperationId: schedule.id });
+  const cancel = await request('cancel', 'CancelCharacterDeletion', {}, { deletion_operation_id: schedule.id });
   await gameJson(command, `${commandPath}/receipt`, {
     ...commandHead('PublishCharacterCommandReceiptV2'),
     command: 'CancelCharacterDeletion', operation_id: cancel.id, outcome: 'REJECTED',
@@ -311,7 +318,7 @@ test('character services retain pending commands, reconcile receipts and settle 
   await status(cancel.id, 'REJECTED');
   await status(schedule.id, 'COMMITTED');
 
-  const retry = await request('cancel', 'CancelCharacterDeletion', { deletionOperationId: schedule.id });
+  const retry = await request('cancel', 'CancelCharacterDeletion', {}, { deletion_operation_id: schedule.id });
   expect(retry.id).not.toBe(cancel.id);
   const cancelReceipt = {
     ...commandHead('PublishCharacterCommandReceiptV2'),

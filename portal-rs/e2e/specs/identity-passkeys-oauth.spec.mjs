@@ -44,6 +44,8 @@ test('passkeys refuse anonymous enrollment and wrong passwords, then enroll, sig
     ));
     await currentPassword.fill(account.password);
     expect((await clickPost(page, register, `${path}/register/finish`)).status()).toBe(200);
+    await expect(page).toHaveURL(`/${locale}/login`);
+    await page.goto(path);
     await expect(authenticate).toBeVisible();
     const { credentials } = await cdp.send('WebAuthn.getCredentials', { authenticatorId });
     expect(credentials.length).toBe(1);
@@ -52,7 +54,9 @@ test('passkeys refuse anonymous enrollment and wrong passwords, then enroll, sig
     await expect(remove).toBeVisible();
     const id = await remove.getAttribute('data-remove');
     await currentPassword.fill(account.password);
-    expect((await clickPost(page, remove, `${path}/${id}/remove`)).status()).toBe(200);
+    expect((await clickPost(page, remove, `${path}/${id}/remove`)).status()).toBe(303);
+    await expect(page).toHaveURL(`/${locale}/login`);
+    await page.goto(path);
     await expect(authenticate).toBeVisible();
     await signIn(page, locale, account);
     await page.goto(path);
@@ -82,7 +86,7 @@ test('OAuth consent localizes, refuses invalid forms, and handles allow and canc
   await waitForIdentityBudget(['identity-login-source'], 8);
   await page.goto(`/${locale}/`);
   await page.goto(authorize);
-  await expect(page).toHaveURL(`/${locale}/login`);
+  await expect(page).toHaveURL(`/${locale}/login?${new URLSearchParams({ oauth_return: authorize })}`);
   const origin = new URL(page.url()).origin;
   const post = form => page.request.post(path, { form, headers: { origin }, maxRedirects: 0 });
   await csrfRejected(page, path, { ...fields, decision: 'approve' });

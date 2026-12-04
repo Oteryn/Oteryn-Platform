@@ -981,10 +981,17 @@ async fn run(
             tx.commit().await?;
             (row, Some(deadline))
         } else if refresh {
-            (
-                refresh_session(&layer.pool, id_hash.clone(), layer.config.idle_seconds).await?,
-                None,
-            )
+            let idle_seconds = layer.config.idle_seconds;
+            let row =
+                if let Some(deadline) = request.extensions().get::<crate::BoundedBrowserRead>() {
+                    crate::bounded_browser_query(&layer.pool, *deadline, async |connection| {
+                        refresh_session(connection, id_hash.clone(), idle_seconds).await
+                    })
+                    .await?
+                } else {
+                    refresh_session(&layer.pool, id_hash.clone(), idle_seconds).await?
+                };
+            (row, None)
         } else {
             let bounded = request
                 .extensions()

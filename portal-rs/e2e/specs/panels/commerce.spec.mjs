@@ -355,7 +355,8 @@ test('payment review supports scoped search, reconciliation, and four-eyes refun
     await post(admin, reconcile, staleReview, 409);
     expect(await query("SELECT id FROM commerce_operations WHERE id=$1", [staleReview.request_id])).toEqual([]);
     await open(admin, `${base}&id=${reversed}`);
-    await expect(admin.locator('main')).toContainText(lang === 'pl' ? 'Ostatnia zapisana weryfikacja' : 'Last review recorded');
+    await expect(admin.locator('main')).toContainText(lang === 'pl'
+      ? 'Brak zapisanej weryfikacji uzgodnienia.' : 'No reconciliation review recorded.');
     const beforeCredit = await readReview();
     const adjustment = uuid7();
     await post(admin, '/admin/commerce/adjust', {
@@ -417,6 +418,9 @@ test('payment review supports scoped search, reconciliation, and four-eyes refun
     await csrfRejected(admin, refund, {...common, request_id: request});
     await post(admin, refund, {...common, reason: '', _csrf: csrf, request_id: request}, 422);
     await post(admin, refund, {...common, reason: 'Verify payment and provider records', _csrf: csrf, request_id: request}, 422);
+    await post(admin, refund, {...common, _csrf: csrf, request_id: request}, 409);
+    expect(await query('SELECT operation_id FROM commerce_refunds WHERE operation_id=$1', [request])).toEqual([]);
+    await query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id) VALUES($1,$2,'test',25,250,'PLN',$3)", [uuid7(), account, intent]);
     const cancelled = uuid7();
     await post(admin, refund, {...common, _csrf: csrf, request_id: cancelled}, 303);
     const cancellation = `/admin/commerce/cancellations/${cancelled}`;

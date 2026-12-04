@@ -10,6 +10,7 @@ moderator_notes = Private moderator notes
 close-report-notes-hint = Leave the notes field blank to keep the saved notes. To clear them, select the checkbox and leave the notes field blank.
 clear-report-notes = Clear private moderator notes
 appeal_status = Appeal status
+choose_decision = Choose a decision
 appeal_outcome = Public appeal outcome
 reply = Add reply or note
 ticket_status = Change ticket status

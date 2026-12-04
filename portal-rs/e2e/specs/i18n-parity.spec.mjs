@@ -45,6 +45,8 @@ for (const path of ['crates/', 'templates/']) readCatalogs(new URL(path, workspa
 // A translation can legitimately contain a word that is a key in another
 // catalog. Approve the exact rendered prose on its own route.
 const signInProse = new Map([
+  ['/account', 'Game sign-in'],
+  ['/en/account/profile', 'Game sign-in'],
   ['/en/account/passkeys', 'Adding or removing a passkey signs out all browser sessions. Your password remains available for sign-in.'],
   ['/en/account/passkeys/manage', 'Adding or removing a passkey signs out all browser sessions. Your password remains available for sign-in.'],
   ['/en/legal/cookies', 'You can delete or block cookies in your browser settings. Blocking the session cookie may prevent you from signing in and submitting forms. Deleting the other cookies clears the saved language or means you have to verify your sign-in again.'],
@@ -54,12 +56,19 @@ const signInProse = new Map([
 
 const searchRoute = /^\/(?:(?:pl|en)\/)?search$/u;
 const searchCopy = { pl: 'Szukaj', en: 'Search' };
+const nativeSignInHelp = catalogText('templates/account/overview.en.ftl', 'native-login-help');
 
 function rawKeysIn(text, pathname) {
+  if (pathname === '/admin/console/access' && /^[a-z][a-z0-9_]*: players\.account\.edit\.(?:character-profiles-hidden|display-name|public-account-association|public-status-visible)$/u.test(text)) return [];
+  const legalSlug = pathname === '/admin/console/audit'
+    ? /^[a-f0-9-]{36} ·(?: [^·]+)? · [^·]+ · (terms-of-service|privacy-policy|cookie-policy)(?: · |$)/u.exec(text)?.[1]
+    : undefined;
+  const nativeSignInPage = pathname === '/account' || pathname === '/en/account/profile';
   if (text === 'search' && searchRoute.test(pathname) && catalogKeys.has(text)) return [text];
   const tokens = text.match(/(?<![\w/-])[a-z][\w]*(?:-[\w]+)+(?![\w/-])/gu) ?? [];
   return tokens.filter((token) =>
-    catalogKeys.has(token) && !(token === 'sign-in' && text === signInProse.get(pathname)));
+    catalogKeys.has(token) && token !== legalSlug
+      && !(token === 'sign-in' && (text === signInProse.get(pathname) || (nativeSignInPage && text === nativeSignInHelp))));
 }
 
 // Exact labels and longer diagnostic phrases are deliberately chosen to avoid
@@ -270,7 +279,10 @@ const shellCopy = {
 const shellLinkKeys = new Map(inventory.sections.map(({ path, label }) => ['/' + path.replace(/^\//u, ''), label]));
 for (const [path, key] of Object.entries({
   '/account/game-logins': 'thais-account-game-logins',
+  '/account/privacy/delete': 'shell-account-closure',
   '/admin': 'panel-admin',
+  '/download': 'shell-downloads',
+  '/forum': 'shell-forum',
   '/help': 'shell-support',
   '/password/change': 'thais-account-password',
   '/rankings/experience': 'thais-nav-experience',
@@ -326,19 +338,10 @@ const shellControls = [
 async function assertShellCopy(page, locale, target, actor) {
   const path = new URL(page.url()).pathname;
   if (path === `/static/thais/shop-${locale}.html`) {
-    const labels = locale === 'pl'
-      ? ['Nawigacja sklepu', 'Strona główna', 'Aktualności', 'Zaloguj się', 'English', 'Regulamin', 'Polityka prywatności']
-      : ['Shop navigation', 'Home', 'News', 'Log in', 'Polski', 'Terms of service', 'Privacy policy'];
-    await expect(page.locator('a.skip[href="#main"]')).toHaveCount(1);
-    await expect(page.locator('header .brand')).toHaveAttribute('href', `/${locale}/`);
-    const navigation = page.getByRole('navigation', { name: labels[0], exact: true });
-    await expect(navigation.getByRole('link')).toHaveText(labels.slice(1, 5));
-    await expect(navigation.getByRole('link', { name: labels[4], exact: true }))
-      .toHaveAttribute('hreflang', opposite(locale));
-    await expect(page.locator('footer .foot-legal a')).toHaveText(labels.slice(5));
-    await expect(page.locator('footer .foot-legal a').first()).toHaveAttribute('href', `/${locale}/legal/terms`);
-    await expect(page.locator('footer .foot-legal a').last()).toHaveAttribute('href', `/${locale}/legal/privacy`);
-    return;
+    const alternate = opposite(locale);
+    await expect(page.locator('header#portal-header a.om-brand')).toHaveAttribute('href', `/${locale}/`);
+    await expect(page.locator(`footer a[hreflang="${alternate}"]`))
+      .toHaveAttribute('href', `/static/thais/shop-${alternate}.html?lang=${alternate}`);
   }
   const home = /^\/(?:pl|en)\/?$/u.test(new URL(page.url()).pathname);
   const mobile = page.viewportSize().width <= 960;
@@ -495,6 +498,8 @@ async function assertSignInControls(page, locale) {
   }
 }
 
+const missingSampleId = '019a541b-a000-7000-8000-000000000001';
+
 function sample(route, locale) {
   return route
     .replace(/\{(?:lang|locale|language)\}/gu, locale)
@@ -503,7 +508,7 @@ function sample(route, locale) {
     .replaceAll('{slug}', route.startsWith('/admin/pages/') ? 'rules' : 'missing-e2e')
     .replace(/\{(?:floor|zoom|x|y)\}/gu, '0')
     .replace(/\{(?:name|key|family|channel|filename|\*target|\*rest)\}/gu, 'missing-e2e')
-    .replace(/\{[^{}]+\}/gu, '019a541b-a000-7000-8000-000000000001');
+    .replace(/\{[^{}]+\}/gu, missingSampleId);
 }
 
 // Inventory statuses describe the authenticated actors. Login redirects and
@@ -514,6 +519,8 @@ const fragments = new Set(['/announcements/ticker', '/today/widget']);
 // document contract. This list covers resources served outside the HTML shell.
 const resources = new Map([
   ['/admin/analytics/data', 'application/json'],
+  ['/admin/charts/charts.css', 'text/css'],
+  ['/admin/charts/tickets-opened.csv', 'text/csv'],
   ['/admin/operations/rate-limits.csv', 'text/csv'],
   ['/admin/analytics/creatures/data', 'application/json'],
   ['/admin/analytics/activity/data', 'application/json'],
@@ -535,7 +542,7 @@ const resources = new Map([
   ['/sitemap.xml', 'application/xml'],
   ['/static/playerdata/hunts.css', 'text/css'],
 ]);
-const playerJson = new Set(['/account/journal/reports/notes/export', '/atlas/places/participation', '/atlas/private-markers']);
+const playerJson = new Set(['/account/journal/reports/notes/export', '/account/journal/reports/weekly-note/export', '/atlas/places/participation', '/atlas/private-markers']);
 
 function routeContract(target, inventoryStatus, actor, locale) {
   const [, prefix] = /^\/(en|pl)(?=\/|$)/u.exec(target) ?? [];
@@ -543,13 +550,20 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const route = prefix ? target.slice(prefix.length + 1) : target;
   const coldProjection = route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
-  const missingInvite = /^\/referrals\/[^/]+$/u.test(route);
+  const missingInvite = route === '/staff-invite' || /^\/referrals\/[^/]+$/u.test(route);
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
+  if (['/denied', '/invalid', `/worlds/${missingSampleId}/uptime`, `/admin/charts/${missingSampleId}`].includes(route)) status = 404;
+  if (route === '/characters/missing-e2e') status = 404;
+  if (route === '/admin/commerce/wallet') status = 422;
+  if (/^\/(?:rankings\/loyalty\/[^/]+|account\/sanctions\/[^/]+|(?:admin\/)?support\/tickets\/[^/]+\/attachments\/[^/]+)$/u.test(route)) status = 404;
+  if (route === '/pass/operator' && actor !== 'staff') status = 403;
   let pathname = target;
   if (target === '/') pathname = `/${locale}/`;
-  if (target === '/forgot-password' || /^\/events(?:\/|$)/u.test(target)) pathname = `/${locale}${target}`;
+  if (target === '/forgot-password') pathname = `/${locale}${target}`;
+  if (target === '/events') pathname = '/pl/events';
+  const consoleRoute = /^\/console(?:\/|$)/u.test(route);
   if (actor === 'anonymous') {
-    if (route === '/console') return { status: 200, pathname: '/login', document: true };
+    if (consoleRoute) return { status: 200, pathname: '/login', document: true };
     if (signInRequired.test(route) || route === '/password/change') {
       return { status: 200, pathname: route === '/password/change' ? '/login' : `/${lang}/login`, document: true };
     }
@@ -557,7 +571,8 @@ function routeContract(target, inventoryStatus, actor, locale) {
     if (route === '/atlas/places/participation' || route === '/bazaar/items/new' || route.startsWith('/support/appeals')) status = 403;
   }
   if (actor === 'player') {
-    if (route === '/console') status = 403;
+    if (route === '/atlas/bestiary') status = 503;
+    if (consoleRoute) status = 403;
     if (route === '/mfa/challenge') pathname = `/${lang}/`;
     if (route === '/register') pathname = '/account';
     if (route === '/account/security') pathname = `/${lang}/password/change`;
@@ -750,7 +765,7 @@ async function refusedForm(page, locale, form, fields, status, message) {
 async function assertPasswordRefusal(page, locale, actor) {
   await submit(page, 'main form', { current_password: 'Incorrect local password!' });
   await expect(page.locator('main [role=alert]')).toHaveText(
-    catalogText(`crates/identity/src/credentials_${locale}.ftl`, 'refused'),
+    catalogText(`crates/identity/src/credentials_${locale}.ftl`, 'sudo-refused'),
   );
   await assertDocument(page, locale, 'password confirmation refusal', actor);
 }
@@ -771,7 +786,7 @@ async function serverValidation(page, locale, actor, target, targets) {
     const roleForm = action => page.locator(`main form:has(button[value="${action}"])`);
     for (const [action, fields, status, description] of [
       ['create', { permissions: 'unknown.permission' }, 400],
-      ['create-grant-role', { key: 'invalid-grant', reason: 'unknown_reason' }, 422, 'staff-action-approved-reason-required'],
+      ['create-grant-role', { key: 'invalid-grant', reason: 'unknown_reason' }, 422, 'staff-action-reason-invalid'],
       ['set-permissions', { permissions: 'unknown.permission' }, 400],
       ['grant', { account: 'not-an-account-id', reason: 'role_assignment' }, 422],
       ['revoke', { account: 'not-an-account-id' }, 422],
@@ -882,7 +897,6 @@ async function serverValidation(page, locale, actor, target, targets) {
   }
 }
 
-const ownedCharacterName = 'Parity Fixture';
 const missingProfile = '/account/characters/missing-e2e/profile';
 const projectionEpoch = '3';
 const checkoutPrefix = '/native-account/coin-checkout/';
@@ -930,7 +944,27 @@ async function publishOwnershipFixture(route, fields) {
 
 const unixSeconds = () => String(Math.floor(Date.now() / 1000));
 
-async function publishOwnership(email) {
+async function publicProfileWitness() {
+  const [projection] = await query('SELECT highest_epoch::text AS epoch FROM public_projection_state WHERE id=1');
+  return {
+    contract_version: 1,
+    source_authority: process.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY,
+    projection_epoch: projection.epoch || '1',
+  };
+}
+
+async function publishPublicProfileWatermark() {
+  const observed = unixSeconds();
+  const reply = await publishGameFixture('/internal/v1/game-public/watermark', {
+    ...await publicProfileWitness(), operation: 'PublishPublicProjectionWatermarkV1', family: 'character_profile',
+    complete_through: observed, observed_at: observed,
+  }, 'panel-public-projections');
+  expect(reply, 'public profile watermark').toEqual({
+    contract_version: 1, result: expect.stringMatching(/^(?:accepted|superseded)$/u),
+  });
+}
+
+async function publishOwnership(email, ownedCharacterName) {
   const [character] = await query(`
     SELECT a.id AS account_id, uuidv7() AS character_id, w.id AS world_id
     FROM accounts a CROSS JOIN world_status w
@@ -951,23 +985,14 @@ async function publishOwnership(email) {
     }],
   });
   expect(reply, 'owned character snapshot').toEqual({ contract_version: 1, result: 'accepted' });
-  const [projection] = await query('SELECT highest_epoch::text AS epoch FROM public_projection_state WHERE id=1');
-  const observed = unixSeconds();
-  const witness = {
-    contract_version: 1,
-    source_authority: process.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY,
-    projection_epoch: projection.epoch || '1',
-  };
-  await publishGameFixture('/internal/v1/game-public/character-profile', {
-    ...witness, operation: 'PublishCharacterProfileV1', character_id: character.character_id,
-    projection_revision: '1', source_observed_at: observed,
+  const profile = await publishGameFixture('/internal/v1/game-public/character-profile', {
+    ...await publicProfileWitness(), operation: 'PublishCharacterProfileV1', character_id: character.character_id,
+    projection_revision: '1', source_observed_at: unixSeconds(),
     profile: [{world_id: character.world_id, name: ownedCharacterName, vocation: 4, level: '412',
       guild: [], guild_visible: false}],
   }, 'panel-public-projections');
-  await publishGameFixture('/internal/v1/game-public/watermark', {
-    ...witness, operation: 'PublishPublicProjectionWatermarkV1', family: 'character_profile',
-    complete_through: observed, observed_at: observed,
-  }, 'panel-public-projections');
+  expect(profile, 'public profile snapshot').toEqual({ contract_version: 1, result: 'accepted' });
+  await publishPublicProfileWatermark();
 }
 
 async function ownershipWatermark() {
@@ -1032,28 +1057,26 @@ async function seedCheckout(page, email) {
 
 const checkoutCopy = {
   pl: {
-    title: "Zakup monet w trybie testowym",
-    description: "To płatność testowa. Żadne pieniądze nie zostaną pobrane. Monety zostaną przyznane po weryfikacji płatności.",
-    order: "Zamówienie",
-    coins: "Monety",
-    price: "Cena",
+    title: "Testowy zakup coinów",
+    description: "Płatności testowe używają testowych coinów. Nie pobieramy prawdziwych pieniędzy.",
+    order: "Numer zamówienia",
+    coins: "Coiny",
+    price: "Kwota",
     status: "Status",
-    pay: "Zakończ płatność testową",
+    pay: "Dokończ płatność testową",
     fail: "Odrzuć płatność testową",
-    return: "Możesz wrócić do gry. Gra pobierze status zamówienia i saldo monet z Oteryn.",
     awaiting_payment: "Oczekuje na płatność",
-    failed: "Niepowodzenie",
+    failed: "Nieudana",
   },
   en: {
     title: "Sandbox coin checkout",
-    description: "Test payment only. No real money is charged. Coins are credited only after the payment is verified.",
-    order: "Order",
+    description: "Test payments use sandbox coins. No real money is charged.",
+    order: "Order reference",
     coins: "Coins",
-    price: "Price",
+    price: "Amount",
     status: "Status",
     pay: "Complete test payment",
-    fail: "Fail test payment",
-    return: "You can return to the game. It reads the order status and your coin balance from Oteryn.",
+    fail: "Decline test payment",
     awaiting_payment: "Awaiting payment",
     failed: "Failed",
   },
@@ -1065,17 +1088,18 @@ async function assertCheckout(page, locale, state) {
   await expect(page.locator('main h1')).toHaveText(copy('title'));
   await expect(page.locator('main dt')).toHaveText(['order', 'coins', 'price', 'status'].map(copy));
   await expect(page.locator('main dt').filter({ hasText: new RegExp(`^${copy('price')}$`, 'u') }).locator('+ dd'))
-    .toHaveText(locale === 'pl' ? '10,00 PLN' : '10.00 PLN');
+    .toHaveText('10.00 PLN');
   await expect(page.locator('main dt').filter({ hasText: new RegExp(`^${copy('status')}$`, 'u') }).locator('+ dd'))
     .toHaveText(copy(state));
+  await expect(page.locator('main > p').first()).toHaveText(copy('description'));
+  await expect(page.locator(`main a[href="/${locale}/panel/payments/coin-checkout"]`))
+    .toHaveText(locale === 'pl' ? 'Wróć do zamówień testowych' : 'Back to sandbox orders');
   if (state === 'awaiting_payment') {
-    await expect(page.locator('main > p')).toHaveText(copy('description'));
     await expect(page.locator('main form').filter({ has: page.locator('input[name=action][value=pay]') }).getByRole('button'))
       .toHaveText(copy('pay'));
     await expect(page.locator('main form').filter({ has: page.locator('input[name=action][value=fail]') }).getByRole('button'))
       .toHaveText(copy('fail'));
   } else {
-    await expect(page.locator('main > p')).toHaveText(['description', 'return'].map(copy));
     await expect(page.locator('main form')).toHaveCount(0);
   }
 }
@@ -1218,6 +1242,7 @@ for (const { actor, group } of crawls) {
   test(`${scope} HTML pages use the requested language`, async ({ page }, info) => {
     test.setTimeout(600_000);
     const locale = info.project.metadata.locale;
+    const ownedCharacterName = `Parity ${uuid7()}`;
     if (actor === 'staff') await signInStaff(page, locale);
     let checkout;
     if (actor === 'player') {
@@ -1227,7 +1252,7 @@ for (const { actor, group } of crawls) {
         const order = await seedCheckout(page, account.email);
         checkout = checkoutPrefix + order.id;
       }
-      if (group === 'account') await publishOwnership(account.email);
+      if (group === 'account') await publishOwnership(account.email, ownedCharacterName);
     }
     if (actor === 'anonymous') {
       await seedPasswordRange('signup');
@@ -1247,6 +1272,7 @@ for (const { actor, group } of crawls) {
     const uncovered = new Set();
     const missingProfiles = [missingProfile, `/${locale}${missingProfile}`];
     const missingProfilesChecked = [];
+    const publicProfile = `/${locale}/characters/${encodeURIComponent(ownedCharacterName)}`;
     let ownedProfileChecked = false;
     for (const [target, status] of targets) {
       if (target === languagePath) continue;
@@ -1261,6 +1287,11 @@ for (const { actor, group } of crawls) {
         await waitForWikiBudget(target, 2);
         const accountOverview = group === 'account' && url.pathname === '/account';
         if (accountOverview) await ensureFreshOwnership();
+        if (group === 'account' && url.pathname === publicProfile) {
+          await ensureFreshOwnership();
+          await publishPublicProfileWatermark();
+        }
+        if (url.pathname === `/${locale}/characters/missing-e2e`) await publishPublicProfileWatermark();
         const missingOwnedProfile = actor === 'player' && missingProfiles.includes(url.pathname);
         if (missingOwnedProfile) {
           if (!ownedProfileChecked) {
@@ -1271,12 +1302,26 @@ for (const { actor, group } of crawls) {
             await expect(page.locator('main textarea[name=comment]')).toBeVisible();
             await assertDocument(page, locale, ownedProfile, actor);
             await assertProfileControls(page, locale);
+            await ensureFreshOwnership();
+            const save = posted(page, ownedProfile);
+            await submit(page, 'main form[method=post]', { hidden: false, hide_all_characters: false, comment: 'Parity fixture' });
+            expect((await save).status()).toBe(303);
             documents.add(ownedProfile);
             ownedProfileChecked = true;
           }
           await ensureFreshOwnership();
         }
-        const probe = await page.request.get(url.href, { headers: { accept: 'text/html', 'accept-language': locale } });
+        const contract = routeContract(url.pathname, status, actor, locale);
+        const headers = {
+          accept: url.pathname === '/oauth/authorize' ? 'text/html' : contract.mediaType ?? 'text/html',
+          'accept-language': locale,
+        };
+        if (url.pathname === '/admin/control/step-up') {
+          const missing = await page.request.get(url.href, { headers });
+          expect(missing.status()).toBe(422);
+          url.searchParams.set('request_id', uuid7());
+        }
+        const probe = await page.request.get(url.href, { headers });
         if (missingOwnedProfile) {
           expect(probe.status(), target).toBe(404);
           expect(new URL(probe.url()).pathname, target).toBe(url.pathname);
@@ -1284,7 +1329,6 @@ for (const { actor, group } of crawls) {
         }
         const announcements = actor === 'staff' && [announcementsPath, announcementEditor].includes(target);
         const required = target === checkout || announcements;
-        const contract = routeContract(url.pathname, status, actor, locale);
         await assertRouteResponse(probe, url.pathname, contract);
         probed.push(url.pathname);
         if (!contract.document) {
@@ -1308,7 +1352,7 @@ for (const { actor, group } of crawls) {
             await refusedForm(page, locale, page.locator(`main form:has(input[name=action][value=${action}])`),
               { action: 'unsupported-payment-action' }, 400);
           }
-          await test.step('failed sandbox payment return instructions', async () => {
+          await test.step('failed native sandbox payment shows its final state without browser actions', async () => {
             const [response, navigation] = await Promise.all([
               posted(page, url.pathname),
               page.waitForNavigation(),
@@ -1341,11 +1385,14 @@ for (const { actor, group } of crawls) {
         }
         if (announcements) await assertAnnouncements(page, locale, target);
         if (accountOverview) {
-          const publicProfile = `/${locale}/characters/${encodeURIComponent(ownedCharacterName)}`;
           await expect(page.locator('main').getByRole('link', { name: ownedCharacterName, exact: true }))
             .toHaveAttribute('href', publicProfile);
           // Ownership and the public profile have separate Game projections.
           targets.set(publicProfile, 200);
+        }
+        if (url.pathname === publicProfile) {
+          await expect(page.locator('main')).toContainText('Parity fixture');
+          await expect(page.locator('main')).toContainText('412');
         }
         if (navigation.ok()) {
           await addLinkedPages(page, targets, knownRoutes, locale, actor);
@@ -1384,6 +1431,8 @@ test('raw Fluent tokens distinguish leaks from approved prose', () => {
   expect(rawKeysIn(revoke, passkeys)).toEqual([]);
   expect(rawKeysIn(revoke + ' sign-in', passkeys)).toEqual(['sign-in', 'sign-in']);
   expect(rawKeysIn('Help: sign-in', '/en/atlas')).toEqual(['sign-in']);
+  expect(rawKeysIn(nativeSignInHelp, '/en/account/profile')).toEqual([]);
+  expect(rawKeysIn(nativeSignInHelp, '/en/atlas')).toEqual(['sign-in']);
   for (const path of ['/en/legal/cookies', '/en/legal/terms']) {
     expect(rawKeysIn(signInProse.get(path), path)).toEqual([]);
     expect(rawKeysIn(signInProse.get(path), '/en/atlas')).toEqual(['sign-in']);

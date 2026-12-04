@@ -665,7 +665,7 @@ pub(crate) struct Page {
     pub operation_label: String,
     pub target_label: String,
     pub(super) remediation: Option<super::remediation::View>,
-    remediation_label: String,
+    pub(super) remediation_label: String,
 }
 #[derive(Debug)]
 pub(crate) struct Section {
