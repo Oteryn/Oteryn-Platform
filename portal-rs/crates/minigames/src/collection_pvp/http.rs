@@ -13,7 +13,7 @@ use oteryn_web::{
     session::{BrowserSession, SessionLayer},
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 pub(crate) fn configured_flags() -> Flags {
     Flags {

@@ -3485,31 +3485,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
+      "source": "crates/admin/src/support_web.rs:979",
       "ordinal": 1,
-      "action": "{}/{}",
-      "actionVariants": [
-        "/admin/support/tickets/{id}"
-      ],
-      "fields": [
-        "_csrf",
-        "lock_version",
-        "action",
-        "internal",
-        "body",
-        "reason"
-      ],
-      "submits": [
-        {
-          "name": "action",
-          "value": "reply"
-        },
-        {}
-      ]
-    },
-    {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 2,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/support/tickets/{id}"
@@ -3530,8 +3507,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 3,
+      "source": "crates/admin/src/support_web.rs:979",
+      "ordinal": 2,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/support/tickets/{id}"
@@ -3552,8 +3529,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 4,
+      "source": "crates/admin/src/support_web.rs:979",
+      "ordinal": 3,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/reports/{id}"
@@ -3595,8 +3572,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 5,
+      "source": "crates/admin/src/support_web.rs:979",
+      "ordinal": 4,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/reports/{id}"
@@ -3617,8 +3594,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 6,
+      "source": "crates/admin/src/support_web.rs:979",
+      "ordinal": 5,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/reports/{id}"
@@ -3640,8 +3617,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 7,
+      "source": "crates/admin/src/support_web.rs:979",
+      "ordinal": 6,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/enforcement/{id}"
@@ -3677,8 +3654,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 8,
+      "source": "crates/admin/src/support_web.rs:979",
+      "ordinal": 7,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/enforcement/{id}"
@@ -3729,8 +3706,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 9,
+      "source": "crates/admin/src/support_web.rs:979",
+      "ordinal": 8,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/enforcement/{id}"
@@ -3749,8 +3726,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 10,
+      "source": "crates/admin/src/support_web.rs:979",
+      "ordinal": 9,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/enforcement/{id}"
@@ -3769,8 +3746,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 11,
+      "source": "crates/admin/src/support_web.rs:979",
+      "ordinal": 10,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/enforcement/{id}"
@@ -3790,8 +3767,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 12,
+      "source": "crates/admin/src/support_web.rs:979",
+      "ordinal": 11,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/enforcement/{id}"
@@ -3831,8 +3808,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 13,
+      "source": "crates/admin/src/support_web.rs:979",
+      "ordinal": 12,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/enforcement/{id}"
@@ -3851,8 +3828,8 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:971",
-      "ordinal": 14,
+      "source": "crates/admin/src/support_web.rs:979",
+      "ordinal": 13,
       "action": "{}/{}",
       "actionVariants": [
         "/admin/moderation/enforcement/{id}"
@@ -3885,7 +3862,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/support_web.rs:1136",
+      "source": "crates/admin/src/support_web.rs:1144",
       "ordinal": 1,
       "action": "{{ path }}/{{ request_key }}",
       "actionVariants": [
