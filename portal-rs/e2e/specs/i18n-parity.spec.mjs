@@ -560,6 +560,7 @@ const resources = new Map([
   ['/register/abuse.js', 'text/javascript'],
   ['/robots.txt', 'text/plain'],
   ['/sitemap.xml', 'application/xml'],
+  ['/status/incidents.atom', 'application/atom+xml'],
   ['/static/playerdata/hunts.css', 'text/css'],
 ]);
 const playerJson = new Set(['/account/journal/reports/notes/export', '/account/journal/reports/weekly-note/export', '/atlas/places/participation', '/atlas/private-markers']);
@@ -582,6 +583,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (target === '/forgot-password') pathname = `/${locale}${target}`;
   if (target === '/events') pathname = '/pl/events';
   const consoleRoute = /^\/console(?:\/|$)/u.test(route);
+  if (actor === 'staff' && consoleRoute) status = 403;
   if (actor === 'anonymous') {
     if (consoleRoute) return { status: 200, pathname: '/login', document: true };
     if (signInRequired.test(route) || route === '/password/change') {
@@ -600,6 +602,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   }
   if (fragments.has(route)) return { status, pathname, document: false };
   if (route === '/status/notices') return { status: 204, pathname, mediaType: '', document: false };
+  if (route === `/status/incidents/${missingSampleId}`) return { status: 404, pathname, mediaType: 'text/plain', document: false };
   if (route === '/events/missing-e2e/event.ics') return { status: 404, pathname, mediaType: '', document: false };
   const json = /^\/atlas\/spawns-text\/(?:pl|en)$/u.test(route) || (actor === 'player' && playerJson.has(route));
   const mediaType = json ? 'application/json' : resources.get(route);

@@ -72,13 +72,15 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
 
   await test.step('Read the getting-started guide and check client information', async () => {
     await follow(page, path(''));
-    await follow(page, '#jak-zaczac');
+    await follow(page, path('start'));
+    await expect(page.locator('#jak-zaczac')).toBeVisible();
     await expect(page.locator('#start-title')).toHaveText(t('Jak zacząć grę', 'How to start playing'));
     await follow(page, path('server-information'));
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Informacje o serwerach', 'Server information'));
     await expect(main.locator(`a[href="/${lang}/worlds"]`)).toBeVisible();
     await follow(page, path(''));
-    await follow(page, '#jak-zaczac');
+    await follow(page, path('start'));
+    await expect(page.locator('#jak-zaczac')).toBeVisible();
   });
 
   await test.step('Fix the registration validation error and accept the legal terms', async () => {
