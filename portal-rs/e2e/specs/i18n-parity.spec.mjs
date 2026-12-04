@@ -576,7 +576,8 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const missingInvite = route === '/staff-invite' || /^\/referrals\/[^/]+$/u.test(route);
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
   if (['/denied', '/invalid', `/worlds/${missingSampleId}/uptime`, `/admin/charts/${missingSampleId}`,
-    `/admin/errors/${missingSampleId}`, `/admin/newsletter/${missingSampleId}`].includes(route)) status = 404;
+    `/admin/errors/${missingSampleId}`, `/admin/newsletter/${missingSampleId}`,
+    `/announcements/${missingSampleId}`].includes(route)) status = 404;
   if (route === '/characters/missing-e2e') status = 404;
   if (route === '/admin/commerce/wallet') status = 422;
   if (/^\/(?:rankings\/loyalty\/[^/]+|account\/sanctions\/[^/]+|(?:admin\/)?support\/tickets\/[^/]+\/attachments\/[^/]+)$/u.test(route)) status = 404;
