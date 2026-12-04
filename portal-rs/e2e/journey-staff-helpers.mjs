@@ -222,7 +222,6 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
     evidence.push(['cms.page.saved', slug]);
   }
 
-  await visitor.bringToFront();
   for (const locale of [lang, lang === 'pl' ? 'en' : 'pl']) {
     const start = `/${locale}/start`;
     const copy = translated[locale];
@@ -231,23 +230,18 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
       await expect(visitor.locator('main')).toContainText(heading);
       await expect(visitor.locator('main')).toContainText(copy.body);
     };
-    const openFooter = async () => {
-      await open(visitor, start);
-      await visitor.waitForLoadState('load');
-      await visitor.locator('footer').scrollIntoViewIfNeeded();
-    };
 
     for (const [section, route, title] of [
       ['news', `news/${key}`, copy.news],
       ['events', `events/${key}`, copy.event],
     ]) {
-      await openFooter();
+      await open(visitor, start);
       await visitor.locator(`footer a[href="/${locale}/${section}"]`).click();
       await visitor.locator(`main a[href="/${locale}/${route}"]`).click();
       await verify(title);
     }
 
-    await openFooter();
+    await open(visitor, start);
     const wikiIndex = `/${locale}/wiki`;
     expect((await visitor.request.get(`${wikiIndex}?kind=items`)).status()).toBe(503);
     const indexResponse = visitor.waitForResponse(response =>
@@ -261,13 +255,13 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
       const path = `/${locale}/legal/${policy}`;
       if (policy === 'cookies') await open(visitor, path);
       else {
-        await openFooter();
+        await open(visitor, start);
         await visitor.locator(`footer a[href="${path}"]`).click();
       }
       await verify(locale === 'pl' ? polish : english);
     }
     if (locale === lang) {
-      await openFooter();
+      await open(visitor, start);
       const alternate = lang === 'pl' ? 'en' : 'pl';
       await visitor.locator(`footer a[hreflang="${alternate}"]`).click();
       await expect(visitor.locator('html')).toHaveAttribute('lang', alternate);
