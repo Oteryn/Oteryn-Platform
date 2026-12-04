@@ -86,7 +86,6 @@ impl Reporting {
     }
 
     fn flags(self) -> Flags {
-        // Only reporting has qualified adapters in this runtime.
         Flags {
             enabled: self.enabled,
             public_profiles: false,
@@ -124,12 +123,16 @@ pub(crate) fn configured_router_from(
         return Router::new();
     };
     let reporting = Reporting::from_lookup(lookup);
+    let flags = Flags {
+        promotions: lookup("OTERYN_BAZAAR_PROMOTIONS").as_deref() == Some("true"),
+        ..reporting.flags()
+    };
     router(
         pool,
         reporting.accounts(),
         runtime,
         PendingIntegration,
-        reporting.flags(),
+        flags,
     )
 }
 

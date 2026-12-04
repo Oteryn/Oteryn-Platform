@@ -2591,8 +2591,22 @@ mod catalogue_tests {
                 .body(Body::empty())
         };
         let path = format!("/en/account/bazaar/{listing}/promote");
+        for actor in [&owner, &reporter] {
+            assert_eq!(
+                app.clone()
+                    .oneshot(get(path.clone(), actor)?)
+                    .await?
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let promotions_off = crate::moderation::web::configured_router_from(
+            db.pool.clone(),
+            Some(db.runtime.clone()),
+            &|key| (key == "OTERYN_BAZAAR_MODERATION").then(|| "true".to_owned()),
+        );
         assert_eq!(
-            app.clone()
+            promotions_off
                 .oneshot(get(path.clone(), &owner)?)
                 .await?
                 .status(),
@@ -2625,7 +2639,7 @@ mod catalogue_tests {
             )))?;
         assert_eq!(
             app.clone().oneshot(post).await?.status(),
-            StatusCode::NOT_FOUND
+            StatusCode::FORBIDDEN
         );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM bazaar_promotions")
             .fetch_one(&db.pool)

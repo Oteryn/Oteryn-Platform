@@ -151,7 +151,7 @@ pub fn configured_publication_router<A: PublicationAuthority + 'static, E>(
     guard(
         publication_router(
             pool.clone(),
-            configured_world(pool.clone(), flags),
+            configured_world(pool.clone(), flags.daily_puzzles),
             flags,
             PublicationDirectories {
                 atlas: std::env::var_os("OTERYN_ATLAS_DIRECTORY")

@@ -388,8 +388,8 @@
     "route": "/{lang}/account/bazaar/{listing}/promote",
     "actor": "player",
     "method": "GET",
-    "status": 404,
-    "reason": "promotion adapters are unqualified in this runtime"
+    "status": 403,
+    "reason": "the promotion handler refuses checkout without a qualified ledger"
   },
   {
     "crate": "characters",

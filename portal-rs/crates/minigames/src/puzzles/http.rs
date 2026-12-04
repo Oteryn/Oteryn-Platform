@@ -22,6 +22,16 @@ struct HttpState {
 }
 /// A disabled feature mounts no routes or middleware.
 pub fn router(pool: PgPool, world: WorldStore, flags: Flags, csrf: CsrfConfig) -> Router {
+    browser_router(pool, world, flags, csrf, true)
+}
+
+fn browser_router(
+    pool: PgPool,
+    world: WorldStore,
+    flags: Flags,
+    csrf: CsrfConfig,
+    world_enabled: bool,
+) -> Router {
     if !flags.daily_puzzles {
         return Router::new();
     }
@@ -34,7 +44,7 @@ pub fn router(pool: PgPool, world: WorldStore, flags: Flags, csrf: CsrfConfig) -
         .route("/{lang}/puzzles", get(page))
         .route("/{lang}/puzzles/{id}/answer", axum::routing::post(answer))
         .route("/{lang}/puzzles/{id}/image", get(image))
-        .route_layer(middleware::from_fn(protect))
+        .route_layer(middleware::from_fn_with_state(world_enabled, protect))
         .route_layer(middleware::from_fn_with_state(
             sessions,
             oteryn_web::session::middleware,
@@ -53,31 +63,34 @@ pub(crate) fn configured_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Router {
-    let flags = configured_flags_from(lookup);
-    let world = configured_world(pool.clone(), flags);
+    let flags = Flags {
+        daily_puzzles: puzzles_requested(lookup),
+    };
+    let world_enabled = oteryn_world::configured_world_enabled_from(lookup);
+    let world = configured_world(pool.clone(), world_enabled);
     let csrf = CsrfConfig {
         trusted_origins: lookup("OTERYN_PUBLIC_ORIGIN").into_iter().collect(),
         ..CsrfConfig::default()
     };
-    router(pool, world, flags, csrf)
+    browser_router(pool, world, flags, csrf, world_enabled)
 }
-/// The puzzle surface requires both the puzzle flag and effective World reads.
+fn puzzles_requested(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    lookup("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Some("true")
+}
+
+/// Navigation and publication require both the puzzle flag and effective World reads.
 pub fn configured_flags_from(lookup: &dyn Fn(&str) -> Option<String>) -> Flags {
     Flags {
-        daily_puzzles: lookup("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Some("true")
+        daily_puzzles: puzzles_requested(lookup)
             && oteryn_world::configured_world_enabled_from(lookup),
     }
 }
 
-pub(super) fn configured_world(pool: PgPool, flags: Flags) -> WorldStore {
-    WorldStore::new(
-        pool,
-        WorldOptions {
-            enabled: flags.daily_puzzles,
-        },
-    )
+pub(super) fn configured_world(pool: PgPool, enabled: bool) -> WorldStore {
+    WorldStore::new(pool, WorldOptions { enabled })
 }
 async fn protect(
+    State(world_enabled): State<bool>,
     Extension(session): Extension<BrowserSession>,
     request: Request,
     next: Next,
@@ -87,6 +100,9 @@ async fn protect(
         return StatusCode::NOT_FOUND.into_response();
     }
     if session.account_id().await.is_none() {
+        if !world_enabled {
+            return StatusCode::NOT_FOUND.into_response();
+        }
         return crate::browser::require_login(lang, request.extensions().get());
     }
     next.run(request).await

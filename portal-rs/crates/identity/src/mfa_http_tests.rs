@@ -2104,12 +2104,9 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
         .clone()
         .oneshot(oauth_request("GET", &target, &cookie, String::new())?)
         .await?;
-    assert_eq!(superseded.status(), StatusCode::SEE_OTHER);
-    assert!(
-        superseded.headers()[header::LOCATION]
-            .to_str()?
-            .starts_with("/en/login?native_login=")
-    );
+    assert_eq!(superseded.status(), StatusCode::CONFLICT);
+    assert_eq!(superseded.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(!superseded.headers().contains_key(header::LOCATION));
     assert!(!superseded.headers().contains_key(header::SET_COOKIE));
     let approved = app
         .oneshot(oauth_request(
@@ -2227,7 +2224,9 @@ async fn oauth_mfa_route_refreshes_grant_and_returns_to_consent() -> OAuthTestRe
         .clone()
         .oneshot(oauth_request("GET", &target, cookie, String::new())?)
         .await?;
-    assert_eq!(superseded.status(), StatusCode::SEE_OTHER);
+    assert_eq!(superseded.status(), StatusCode::CONFLICT);
+    assert_eq!(superseded.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(!superseded.headers().contains_key(header::LOCATION));
     assert!(!superseded.headers().contains_key(header::SET_COOKIE));
     assert_eq!(
         app.clone()
