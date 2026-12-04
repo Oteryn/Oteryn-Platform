@@ -331,6 +331,14 @@ async fn mutate(
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
     if outcome == Outcome::SignedOut {
+        if !login.0 {
+            session::rotate(&session, session::PrivilegeChange::LogoutUnlessRotated)
+                .await
+                .map_err(|error| match error {
+                    sqlx::Error::RowNotFound => StatusCode::CONFLICT,
+                    _ => StatusCode::SERVICE_UNAVAILABLE,
+                })?;
+        }
         return Ok(login.signed_out(language, parts.method));
     }
     session

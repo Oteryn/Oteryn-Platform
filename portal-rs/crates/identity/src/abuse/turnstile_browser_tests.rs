@@ -545,7 +545,7 @@ fn disabled_page_baseline(path: &str, mode: &str) -> TestResult<(&'static str, &
             STANDARD,
         )),
         "/en/register" => Ok((
-            "8a709ed5845bc03e497bb5e042a9ec3e6aecf84979d2066c58cf4ab7750e2c96",
+            "b45ed00733b65129e4ef7ea2042d12a2d813b7aa12fb54adb80af25f8a425c77",
             STANDARD,
         )),
         _ => Err("no disabled form baseline".into()),

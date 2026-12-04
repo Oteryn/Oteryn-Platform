@@ -51,19 +51,18 @@ pub(crate) fn router(
     requests_enabled: bool,
 ) -> Router {
     let limiter = RateLimiter::new(pool.clone());
-    let mut routes = Router::new().route("/reset-password", get(show_reset).post(submit_reset));
-    let forgot_post = axum::routing::post(submit_forgot);
-    if requests_enabled {
-        routes = routes.route("/forgot-password", forgot_post.clone());
-    }
+    let mut routes = Router::new()
+        .route("/forgot-password", axum::routing::post(submit_forgot))
+        .route("/reset-password", get(show_reset).post(submit_reset));
+    let forgot_methods = axum::routing::post(submit_forgot);
+    let forgot_methods = if requests_enabled {
+        forgot_methods.get(forgot)
+    } else {
+        forgot_methods.get(forgot_unavailable)
+    };
     for prefix in ["/pl", "/en"] {
-        if requests_enabled {
-            routes = routes.route(
-                &format!("{prefix}/forgot-password"),
-                forgot_post.clone().get(forgot),
-            );
-        }
         routes = routes
+            .route(&format!("{prefix}/forgot-password"), forgot_methods.clone())
             .route(
                 &format!("{prefix}/reset-password"),
                 get(show_reset).post(submit_reset),
@@ -84,11 +83,15 @@ pub(crate) fn router(
                 );
         }
     }
-    let routes = routes
-        .route_layer(axum::middleware::from_fn_with_state(
+    let routes = if requests_enabled {
+        routes.route_layer(axum::middleware::from_fn_with_state(
             pool.clone(),
             crate::login_http::turnstile_submission,
         ))
+    } else {
+        routes
+    };
+    let routes = routes
         .route_layer(axum::middleware::from_fn_with_state(
             sessions,
             session::middleware,
@@ -112,11 +115,12 @@ pub(crate) fn router(
             audit_refusals,
         ))
         .with_state(pool);
-    let routes = if requests_enabled {
-        routes.route("/forgot-password", get(oteryn_web::redirects::redirect))
+    let forgot_alias = if requests_enabled {
+        get(oteryn_web::redirects::redirect)
     } else {
-        routes
+        get(forgot_unavailable)
     };
+    let routes = routes.route("/forgot-password", forgot_alias);
     oteryn_web::ratelimit::finish_routes(routes)
 }
 #[derive(Template)]
@@ -238,6 +242,9 @@ fn private_response(mut response: Response) -> Response {
 }
 fn unavailable(_: sqlx::Error) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
+}
+async fn forgot_unavailable() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 async fn forgot(
     Extension(language): Extension<Language>,

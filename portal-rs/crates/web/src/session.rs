@@ -1036,9 +1036,6 @@ pub async fn passive_middleware(
     with_session(layer, request, next, false).await
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct SupersededOAuthAuthorization;
-
 async fn with_session(
     layer: SessionLayer,
     mut request: Request,
@@ -1088,12 +1085,6 @@ async fn with_session(
                     Some(StatusCode::NO_CONTENT)
                 } else if form_read {
                     match session.superseded().await {
-                        Ok(true) if request.uri().path() == "/oauth/authorize" => {
-                            request
-                                .extensions_mut()
-                                .insert(SupersededOAuthAuthorization);
-                            None
-                        }
                         Ok(true) => Some(StatusCode::CONFLICT),
                         Ok(false) => None,
                         Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1104,7 +1095,17 @@ async fn with_session(
                 if let Some(status) = status {
                     let notice = if status != StatusCode::CONFLICT {
                         ""
-                    } else if request.uri().path().starts_with("/en/") {
+                    } else if request.uri().path().starts_with("/en/")
+                        || (request.uri().path() == "/oauth/authorize"
+                            && request
+                                .headers()
+                                .get(header::ACCEPT_LANGUAGE)
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(|value| value.split(',').next())
+                                .is_some_and(|value| {
+                                    value.trim().split(['-', ';']).next() == Some("en")
+                                }))
+                    {
                         "Your session changed. Reload this page to continue."
                     } else {
                         "Sesja się zmieniła. Odśwież stronę, aby kontynuować."

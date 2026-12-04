@@ -3400,7 +3400,7 @@ async fn missing_reset_smtp_refuses_browser_admission_but_preserves_other_jobs()
                         .body(axum::body::Body::empty())?,
                 )
                 .await?;
-            assert_eq!(post.status(), axum::http::StatusCode::NOT_FOUND);
+            assert_eq!(post.status(), axum::http::StatusCode::FORBIDDEN);
             assert_eq!(outbox::counts(&db.pool).await?.pending, 0);
             db.enqueue(reset_kind, "preserved", 5).await?;
             db.enqueue("cleanup.tokens", "unrelated", 1).await?;

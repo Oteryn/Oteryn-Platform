@@ -962,16 +962,26 @@ async fn r2_offline_mail_refuses_new_issuance_but_keeps_existing_reset_links() -
     .layer(Extension(ConnectInfo(
         "127.0.0.2:2345".parse::<SocketAddr>()?,
     )));
-    for prefix in ["", "/en", "/pl"] {
-        let response = app
-            .clone()
-            .oneshot(Request::post(format!("{prefix}/forgot-password")).body(Body::empty())?)
-            .await?;
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
     let link = format!("/en/reset-password/{token}");
     let (cookie, html) = reissue_browser(&app, &link).await?;
     let csrf = reissue_field(&html, "_csrf")?;
+    for prefix in ["", "/en", "/pl"] {
+        let path = format!("{prefix}/forgot-password");
+        let response = app
+            .clone()
+            .oneshot(Request::post(&path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .clone()
+            .oneshot(post(
+                &path,
+                &cookie,
+                format!("_csrf={csrf}&email=resend%40example.test"),
+            ))
+            .await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
     let password = "a long offline reset password";
     let digest = oteryn_identity::breach::sha1_hex(password);
     sqlx::query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id())")

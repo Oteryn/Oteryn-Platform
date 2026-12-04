@@ -162,13 +162,9 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                     .map_or("pl", |_| "en")
                     .to_owned();
                 let account = session.account_id().await;
-                let superseded = request
-                    .extensions()
-                    .get::<session::SupersededOAuthAuthorization>()
-                    .is_some();
                 let authorize_get = request.method() == axum::http::Method::GET
                     && request.uri().path() == "/oauth/authorize";
-                let csrf = if !superseded && (account.is_some() || authorize_get) {
+                let csrf = if account.is_some() || authorize_get {
                     match session.csrf_token().await {
                         Ok(v) => v,
                         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -209,7 +205,6 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                 if let Some(pending) = response
                     .extensions_mut()
                     .remove::<oteryn_gameauth::oauth::PendingLogin>()
-                    && !superseded
                     && session
                         .store_native_login(pending.id, &pending.target, pending.step_up)
                         .await

@@ -124,26 +124,12 @@ pub(crate) fn configured_router_from(
         return Router::new();
     };
     let reporting = Reporting::from_lookup(lookup);
-    let app = router(
-        pool.clone(),
+    router(
+        pool,
         reporting.accounts(),
         runtime,
         PendingIntegration,
         reporting.flags(),
-    );
-    if !reporting.enabled || lookup("OTERYN_BAZAAR_PROMOTIONS").as_deref() != Some("true") {
-        return app;
-    }
-    app.merge(
-        Router::new().route(
-            "/{lang}/account/bazaar/{listing}/promote",
-            axum::routing::post(|| async { StatusCode::NOT_FOUND })
-                .layer(middleware::from_fn_with_state(
-                    SessionLayer::new(pool),
-                    oteryn_web::session::middleware,
-                ))
-                .fallback(|| async { StatusCode::NOT_FOUND }),
-        ),
     )
 }
 

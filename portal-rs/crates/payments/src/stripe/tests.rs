@@ -6197,7 +6197,13 @@ async fn postgres_verified_win_retires_only_the_matching_precredit_dispute_loss(
             h.assert_state(&order, OrderState::Processing, 0).await?;
         }
 
-        assert_eq!(h.deliver(&win, StatusCode::OK).await?["outcome"], "applied");
+        if deliver_before_win {
+            h.deliver(&win, StatusCode::ACCEPTED).await?;
+            assert_eq!(h.journal_status("evt_held_dispute_won").await?, "pending");
+            h.run_recovery(&provider).await?;
+        } else {
+            assert_eq!(h.deliver(&win, StatusCode::OK).await?["outcome"], "applied");
+        }
         assert_eq!(h.journal_status("evt_held_dispute_won").await?, "applied");
         assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
         assert_eq!(
