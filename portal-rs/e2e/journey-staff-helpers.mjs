@@ -222,8 +222,8 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
     evidence.push(['cms.page.saved', slug]);
   }
 
-  await open(visitor, `/${lang}/start`);
   for (const locale of [lang, lang === 'pl' ? 'en' : 'pl']) {
+    await open(visitor, `/${locale}/start`);
     const copy = translated[locale];
     const verify = async heading => {
       await expect(visitor.locator('html')).toHaveAttribute('lang', locale);
@@ -256,7 +256,9 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
       await verify(locale === 'pl' ? polish : english);
     }
     if (locale === lang) {
-      await visitor.locator(`footer a[hreflang="${lang === 'pl' ? 'en' : 'pl'}"]`).click();
+      const alternate = lang === 'pl' ? 'en' : 'pl';
+      await visitor.locator(`footer a[hreflang="${alternate}"]`).click();
+      await expect(visitor.locator('html')).toHaveAttribute('lang', alternate);
     }
   }
 }
