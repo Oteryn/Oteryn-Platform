@@ -222,7 +222,7 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
     evidence.push(['cms.page.saved', slug]);
   }
 
-  await open(visitor, `/${lang}/`);
+  await open(visitor, `/${lang}/start`);
   for (const locale of [lang, lang === 'pl' ? 'en' : 'pl']) {
     const copy = translated[locale];
     const verify = async heading => {
