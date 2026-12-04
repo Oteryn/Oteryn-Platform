@@ -830,11 +830,11 @@ async fn offers(
             } else if p.offers.is_empty() {
                 p.message = l.text("empty");
             }
+            p.offer_filter = Some(query.q);
         }
         Ok(None) => p.message = l.text("unavailable"),
         Err(e) => return failure(l, e),
     }
-    p.offer_filter = Some(query.q);
     oteryn_web::render(&p)
 }
 async fn coins(
