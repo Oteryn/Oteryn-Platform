@@ -875,7 +875,11 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
         .bind(id).execute(&db.pool).await?;
     let grant = issue_key_reissue(&db.pool, Enabled(true), backup, &raw, browser).await?;
     request_with_replacement(&db.pool, "reset@example.test", &key()).await?;
+    let primary = token(&db.pool).await?;
+    assert!(primary != raw);
     request_with_replacement(&db.pool, backup, &key()).await?;
+    let backup_replacement = token(&db.pool).await?;
+    assert!(backup_replacement != primary && backup_replacement != raw);
     assert!(matches!(
         confirm_key_reissue(
             &db.pool,
@@ -907,11 +911,12 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
         Err(Error::Rejected)
     ));
     request_with_replacement(&db.pool, backup, &key()).await?;
+    assert!(token(&db.pool).await? == backup_replacement);
     let jobs: i64 =
         sqlx::query_scalar("SELECT count(*) FROM outbox WHERE kind='email.password-reset'")
             .fetch_one(&db.pool)
             .await?;
-    assert_eq!(jobs, 2);
+    assert_eq!(jobs, 3);
     db.close().await
 }
 

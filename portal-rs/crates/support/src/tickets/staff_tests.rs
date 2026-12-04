@@ -1345,7 +1345,7 @@ async fn typed_issuance_and_appeals(
         assert_eq!(response.status(), StatusCode::OK);
         let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
         assert!(html.contains("Public decision"));
-        assert!(html.contains("Chat restriction"));
+        assert!(html.contains("Chat mute"));
         assert!(html.contains("Awaiting a Game receipt"));
         if path == detail {
             assert!(html.contains(&format!("<code>{character}</code>")));

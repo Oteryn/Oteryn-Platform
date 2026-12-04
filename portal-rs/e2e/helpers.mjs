@@ -85,8 +85,8 @@ export async function seedPasswordRange(value) {
     await db.query("INSERT INTO registration_password_ranges(prefix,suffixes,expires_at,complete,complete_xact) VALUES($1,ARRAY[]::text[],now()+interval '1 hour',true,pg_current_xact_id()) ON CONFLICT(prefix) DO UPDATE SET suffixes=EXCLUDED.suffixes,expires_at=EXCLUDED.expires_at,complete=true,complete_xact=pg_current_xact_id()",[prefix]);
   } finally { await db.end(); }
 }
-export async function selectSignupCharacter(page) {
-  const form = page.locator('main form[action$="/register"]');
+export async function selectSignupCharacter(page, selector = 'main form[action$="/register"]') {
+  const form = page.locator(selector);
   const world = form.locator('select[name=world]');
   if (!(await world.count())) return false;
   // Keep the portal's suggested name and choose an available world.

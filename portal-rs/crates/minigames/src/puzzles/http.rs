@@ -53,8 +53,10 @@ pub(crate) fn configured_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Router {
-    let flags = configured_flags_from(lookup);
-    let world = configured_world(pool.clone(), flags);
+    let flags = Flags {
+        daily_puzzles: puzzle_surface_enabled(lookup),
+    };
+    let world = configured_world(pool.clone(), configured_flags_from(lookup));
     let csrf = CsrfConfig {
         trusted_origins: lookup("OTERYN_PUBLIC_ORIGIN").into_iter().collect(),
         ..CsrfConfig::default()
@@ -64,9 +66,13 @@ pub(crate) fn configured_router_from(
 /// The puzzle surface requires both the puzzle flag and effective World reads.
 pub fn configured_flags_from(lookup: &dyn Fn(&str) -> Option<String>) -> Flags {
     Flags {
-        daily_puzzles: lookup("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Some("true")
+        daily_puzzles: puzzle_surface_enabled(lookup)
             && oteryn_world::configured_world_enabled_from(lookup),
     }
+}
+
+fn puzzle_surface_enabled(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    lookup("OTERYN_DAILY_PUZZLES_ENABLED").as_deref() == Some("true")
 }
 
 pub(super) fn configured_world(pool: PgPool, flags: Flags) -> WorldStore {

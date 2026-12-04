@@ -1319,6 +1319,19 @@ async fn postgres_competing_checkout_decisions_conflict_and_winner_replays() -> 
             .await?;
     assert_eq!(decisions, 1);
 
+    let paid_intent = topups
+        .create(account, Uuid::now_v7(), "fixture".into())
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    for _ in 0..2 {
+        let checkout = topups
+            .checkout(account, paid_intent, Some("pay".into()))
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("missing paid checkout")?;
+        assert_eq!(checkout.status, "checkout-succeeded");
+    }
+
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)

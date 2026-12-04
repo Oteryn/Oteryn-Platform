@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import { test, expect } from '../fixtures.mjs';
-import { login, register, submit, waitForLoginBudget, waitForWikiBudget } from '../helpers.mjs';
+import { login, password, register, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget, waitForWikiBudget } from '../helpers.mjs';
 import { enrollMfa, loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
 
 function expectDocumentPolicy(response, cacheControl) {
@@ -108,6 +108,50 @@ test('OAuth authorization rejects an unregistered callback without redirecting',
   const rejected = await page.request.get(`/oauth/authorize?${authorization}`, { maxRedirects: 0 });
   expect(rejected.status()).toBe(400);
   expect(rejected.headers().location).toBeUndefined();
+});
+
+test('native OAuth signup solves work without dropping its login attempt', async ({ page, baseURL }, info) => {
+  const lang = info.project.metadata.locale;
+  const registerPath = `/${lang}/register`;
+  const pass = password();
+  await seedPasswordRange(pass);
+  await waitForLoginBudget(2);
+  const authorization = new URLSearchParams({
+    response_type: 'code',
+    client_id: 'e2e-local',
+    redirect_uri: 'https://localhost:18443/__oauth/callback',
+    scope: 'game:ticket',
+    state: randomBytes(24).toString('hex'),
+    code_challenge: randomBytes(32).toString('base64url'),
+    code_challenge_method: 'S256',
+  });
+  const entry = await page.request.get(`/oauth/authorize?${authorization}`, {
+    headers: { 'accept-language': lang }, maxRedirects: 0,
+  });
+  expect(entry.status()).toBe(303);
+  const loginUrl = new URL(entry.headers().location, baseURL);
+  const attempt = loginUrl.searchParams.get('native_login');
+  expect(attempt).toBeTruthy();
+  await page.goto(loginUrl.href);
+  await page.locator(`main a[href^="${registerPath}?native_login="]`).click();
+  const selector = `main form[action^="${registerPath}?native_login="]`;
+  const form = page.locator(selector);
+  expect(new URL(await form.getAttribute('action'), baseURL).searchParams.get('native_login')).toBe(attempt);
+  await selectSignupCharacter(page, selector);
+  const [challenge, submitted] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'POST' &&
+      new URL(response.url()).pathname === `${registerPath}/abuse/challenge`),
+    page.waitForResponse(response => response.request().method() === 'POST' &&
+      response.request().isNavigationRequest() && new URL(response.url()).pathname === registerPath),
+    submit(page, selector, {
+      email: `native-signup-${randomBytes(12).toString('hex')}@local.test`,
+      password: pass, password_confirmation: pass, terms: true, privacy: true,
+    }),
+  ]);
+  expect(challenge.status()).toBe(200);
+  expect(new URL(challenge.url()).search).toBe('');
+  expect(new URL(submitted.url()).searchParams.get('native_login')).toBe(attempt);
+  expect(submitted.status()).toBe(303);
 });
 
 test('search reflects ordinary punctuation as a single input value', async ({ page }, info) => {

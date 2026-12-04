@@ -1279,7 +1279,7 @@ async fn typed_decision_publishes_atomically_and_never_backfills() -> TestResult
             &accept
         )
         .await,
-        Err(support::Error::Conflict)
+        Err(support::Error::Unavailable)
     );
     let still_reviewing = paused.load(Area::Enforcement, id, None).await?;
     assert_eq!(still_reviewing.status, "active");

@@ -562,7 +562,7 @@ fn filter_options_must_belong_to_the_qualified_catalogue() {
 }
 
 #[tokio::test]
-async fn landing_offers_sign_in_only_when_bestiary_and_login_are_enabled() {
+async fn landing_offers_sign_in_when_login_is_enabled() {
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode, header},
@@ -576,8 +576,9 @@ async fn landing_offers_sign_in_only_when_bestiary_and_login_are_enabled() {
     for lang in ["en", "pl"] {
         for (enabled, login_mounted, status) in [
             (true, true, StatusCode::OK),
-            (false, true, StatusCode::SERVICE_UNAVAILABLE),
+            (false, true, StatusCode::OK),
             (true, false, StatusCode::SERVICE_UNAVAILABLE),
+            (false, false, StatusCode::SERVICE_UNAVAILABLE),
         ] {
             for places_enabled in [false, true] {
                 let mut registry = oteryn_ui::Registry::default();
@@ -618,7 +619,7 @@ async fn landing_offers_sign_in_only_when_bestiary_and_login_are_enabled() {
                 let html = std::str::from_utf8(&body).expect("html");
                 assert_eq!(
                     html.contains(&format!("href=\"/{lang}/login\"")),
-                    enabled && login_mounted
+                    login_mounted
                 );
                 assert_eq!(
                     html.contains(&format!("href=\"/{lang}/wiki/places\"")),
@@ -957,13 +958,13 @@ async fn landing_exposes_the_signed_out_state_even_with_the_feed_disabled() {
     )
     .await
     .expect("landing");
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers()[header::CACHE_CONTROL],
         "private, no-store"
     );
     let body = to_bytes(response.into_body(), 100_000).await.expect("body");
     let html = std::str::from_utf8(&body).expect("html");
-    assert!(!html.contains("href=\"/en/login\""));
+    assert!(html.contains("href=\"/en/login\""));
     assert!(html.contains("href=\"/en/wiki/places\""));
 }

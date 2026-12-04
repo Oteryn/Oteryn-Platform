@@ -195,7 +195,16 @@ impl TopUps for PaymentTopUps {
                             },
                         );
                     }
-                } else if state == IntentState::Succeeded && intent.state == IntentState::Succeeded
+                } else if state == IntentState::Succeeded
+                    && intent.state == IntentState::Succeeded
+                    && sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT FROM outbox WHERE kind='wallet.top_up'
+                         AND idempotency_key=$1 AND state='dead')",
+                    )
+                    .bind(id.to_string())
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|_| Error::Unavailable)?
                 {
                     self.payments
                         .retry_browser_top_up(id, account)

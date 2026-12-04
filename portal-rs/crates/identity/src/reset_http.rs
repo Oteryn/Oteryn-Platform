@@ -53,14 +53,16 @@ pub(crate) fn router(
     let limiter = RateLimiter::new(pool.clone());
     let mut routes = Router::new().route("/reset-password", get(show_reset).post(submit_reset));
     let forgot_post = axum::routing::post(submit_forgot);
-    routes = routes.route("/forgot-password", forgot_post.clone());
+    if requests_enabled {
+        routes = routes.route("/forgot-password", forgot_post.clone());
+    }
     for prefix in ["/pl", "/en"] {
-        let forgot_route = if requests_enabled {
-            forgot_post.clone().get(forgot)
-        } else {
-            forgot_post.clone()
-        };
-        routes = routes.route(&format!("{prefix}/forgot-password"), forgot_route);
+        if requests_enabled {
+            routes = routes.route(
+                &format!("{prefix}/forgot-password"),
+                forgot_post.clone().get(forgot),
+            );
+        }
         routes = routes
             .route(
                 &format!("{prefix}/reset-password"),

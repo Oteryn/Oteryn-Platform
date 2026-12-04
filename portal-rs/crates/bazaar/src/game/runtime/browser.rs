@@ -2605,6 +2605,15 @@ mod catalogue_tests {
                 .status(),
             StatusCode::NOT_FOUND
         );
+        let missing_csrf = Request::post(&path)
+            .header(header::COOKIE, &owner)
+            .header(header::HOST, "portal.test")
+            .header(header::ORIGIN, "https://portal.test")
+            .body(Body::empty())?;
+        assert_eq!(
+            app.clone().oneshot(missing_csrf).await?.status(),
+            StatusCode::FORBIDDEN
+        );
         let post = Request::post(path)
             .header(header::COOKIE, &owner)
             .header(header::HOST, "portal.test")
