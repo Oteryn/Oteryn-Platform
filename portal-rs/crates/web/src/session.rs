@@ -815,6 +815,7 @@ impl BrowserSession {
 pub(crate) async fn logout_for_verification(
     session: &BrowserSession,
     verified_account: Uuid,
+    replace_legacy_session: bool,
 ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, sqlx::Error> {
     let mut inner = session.inner.lock().await;
     let Some(record) = &inner.record else {
@@ -823,26 +824,34 @@ pub(crate) async fn logout_for_verification(
     if record.account_id.is_some_and(|id| id != verified_account) {
         return Ok(None);
     }
-    if record.account_id.is_none() {
+    if record.account_id.is_none() || replace_legacy_session {
         let id = random_token()?;
         let csrf = random_token()?;
         let previous: Option<(Uuid, sqlx::types::Json<serde_json::Map<String, serde_json::Value>>)> =
             sqlx::query_as(
                 "WITH revoked AS (
-                     DELETE FROM web_sessions WHERE id_hash=$1 AND account_id IS NULL
+                     DELETE FROM web_sessions WHERE id_hash=$1 AND account_id IS NOT DISTINCT FROM $8
                        AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
-                     RETURNING data, absolute_expires_at
+                     RETURNING CASE WHEN account_id IS NULL THEN data
+                         ELSE jsonb_strip_nulls(jsonb_build_object('referral.code', data->'referral.code')) END AS data,
+                         absolute_expires_at
                  ), replacement AS (
                      INSERT INTO web_sessions
                          (id_hash,csrf_token,ip,user_agent_summary,idle_expires_at,absolute_expires_at)
                      SELECT $2,$3,$4::text::inet,$5,now()+make_interval(secs=>$6),now()+make_interval(secs=>$7)
-                     FROM revoked RETURNING session_id
+                     WHERE EXISTS (SELECT FROM revoked) OR ($8 IS NOT NULL AND NOT EXISTS (
+                         SELECT FROM web_sessions WHERE session_id=$9
+                     ) AND NOT EXISTS (
+                         SELECT FROM web_session_cookie_history WHERE id_hash=$1
+                     ))
+                     RETURNING session_id
                  ), history AS (
                      INSERT INTO web_session_cookie_history (id_hash,successor_id,expires_at)
-                     SELECT $1,replacement.session_id,revoked.absolute_expires_at FROM replacement CROSS JOIN revoked
+                     SELECT $1,replacement.session_id,COALESCE((SELECT absolute_expires_at FROM revoked),now()+make_interval(secs=>$7))
+                     FROM replacement
                      RETURNING successor_id
                  )
-                 SELECT history.successor_id,revoked.data FROM history CROSS JOIN revoked",
+                 SELECT history.successor_id,COALESCE((SELECT data FROM revoked),'{}'::jsonb) FROM history",
             )
             .bind(hash(&record.id))
             .bind(hash(&id))
@@ -851,6 +860,8 @@ pub(crate) async fn logout_for_verification(
             .bind(&session.agent)
             .bind(f64::from(session.config.idle_seconds))
             .bind(f64::from(session.config.absolute_seconds))
+            .bind(record.account_id)
+            .bind(record.session_id)
             .fetch_optional(&session.pool)
             .await?;
         let Some((session_id, previous)) = previous else {
@@ -1036,6 +1047,23 @@ pub async fn passive_middleware(
     with_session(layer, request, next, false).await
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SupersededVerification;
+
+pub(crate) fn session_changed(english: bool) -> Response {
+    let notice = if english {
+        "Your session changed. Reload this page to continue."
+    } else {
+        "Sesja się zmieniła. Odśwież stronę, aby kontynuować."
+    };
+    (
+        StatusCode::CONFLICT,
+        [(header::CACHE_CONTROL, "private, no-store")],
+        notice,
+    )
+        .into_response()
+}
+
 async fn with_session(
     layer: SessionLayer,
     mut request: Request,
@@ -1085,6 +1113,10 @@ async fn with_session(
                     Some(StatusCode::NO_CONTENT)
                 } else if form_read {
                     match session.superseded().await {
+                        Ok(true) if crate::verify::is_verification_path(request.uri().path()) => {
+                            request.extensions_mut().insert(SupersededVerification);
+                            None
+                        }
                         Ok(true) => Some(StatusCode::CONFLICT),
                         Ok(false) => None,
                         Err(_) => Some(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1093,28 +1125,21 @@ async fn with_session(
                     None
                 };
                 if let Some(status) = status {
-                    let notice = if status != StatusCode::CONFLICT {
-                        ""
-                    } else if request.uri().path().starts_with("/en/")
-                        || (request.uri().path() == "/oauth/authorize"
-                            && request
-                                .headers()
-                                .get(header::ACCEPT_LANGUAGE)
-                                .and_then(|value| value.to_str().ok())
-                                .and_then(|value| value.split(',').next())
-                                .is_some_and(|value| {
-                                    value.trim().split(['-', ';']).next() == Some("en")
-                                }))
-                    {
-                        "Your session changed. Reload this page to continue."
-                    } else {
-                        "Sesja się zmieniła. Odśwież stronę, aby kontynuować."
-                    };
-                    return (
-                        status,
-                        [(header::CACHE_CONTROL, "private, no-store")],
-                        notice,
-                    )
+                    if status == StatusCode::CONFLICT {
+                        return session_changed(
+                            request.uri().path().starts_with("/en/")
+                                || (request.uri().path() == "/oauth/authorize"
+                                    && request
+                                        .headers()
+                                        .get(header::ACCEPT_LANGUAGE)
+                                        .and_then(|value| value.to_str().ok())
+                                        .and_then(|value| value.split(',').next())
+                                        .is_some_and(|value| {
+                                            value.trim().split(['-', ';']).next() == Some("en")
+                                        })),
+                        );
+                    }
+                    return (status, [(header::CACHE_CONTROL, "private, no-store")])
                         .into_response();
                 }
             }

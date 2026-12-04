@@ -986,7 +986,7 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification() -> T
     assert_ne!(mfa.identity_hash().await, Some(previous));
     assert!(rotate_for_mfa(&another_login, data, None).await.is_err());
     assert!(
-        logout_for_verification(&verification, Uuid::now_v7())
+        logout_for_verification(&verification, Uuid::now_v7(), false)
             .await?
             .is_none()
     );

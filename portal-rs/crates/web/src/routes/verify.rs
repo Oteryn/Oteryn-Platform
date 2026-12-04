@@ -2,7 +2,7 @@
 use crate::{
     AppState, Language,
     ratelimit::{ClientSource, Keys, NamedPolicy, RateLimiter},
-    session::{BrowserSession, SessionKey},
+    session::{BrowserSession, SessionKey, SupersededVerification},
 };
 use askama::Template;
 use axum::{
@@ -138,7 +138,7 @@ async fn verification(
     Extension(limiter): Extension<crate::ratelimit::RateLimiter>,
     (Extension(language), chrome): (Extension<Language>, Option<Extension<oteryn_ui::Chrome>>),
     Extension(session): Extension<BrowserSession>,
-    Extension(query): Extension<Token>,
+    (Extension(query), superseded): (Extension<Token>, Option<Extension<SupersededVerification>>),
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     (method, headers): (axum::http::Method, axum::http::HeaderMap),
 ) -> Result<Response, StatusCode> {
@@ -164,6 +164,9 @@ async fn verification(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         {
+            if superseded.is_some() {
+                return Ok(crate::session::session_changed(language == Language::En));
+            }
             let (confirm, other, other_label) = match language {
                 Language::En => ("Verify e-mail address", "pl", "Polski"),
                 Language::Pl => ("Potwierdź adres e-mail", "en", "English"),
@@ -201,6 +204,15 @@ async fn verification(
         )
         .await);
     }
+    let replace_legacy_session = session.account_id().await.is_some()
+        && session
+            .get(SessionKey::<String>::new(
+                oteryn_identity::login::RETURN_KEY,
+            ))
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|target| oteryn_identity::login::authorize_return(&target));
     let valid = verify::consume(&state.db, token)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -214,7 +226,7 @@ async fn verification(
         .await);
     };
     // Activation has committed. Browser session storage cannot change the result.
-    let native_query = match refresh_verified_session(&session, id).await {
+    let native_query = match refresh_verified_session(&session, id, replace_legacy_session).await {
         Ok(query) => query,
         Err(_) => {
             tracing::warn!("verification browser session cleanup or continuation failed");
@@ -233,8 +245,11 @@ async fn verification(
 async fn refresh_verified_session(
     session: &BrowserSession,
     id: AccountId,
+    replace_legacy_session: bool,
 ) -> Result<String, sqlx::Error> {
-    let Some(mut data) = crate::session::logout_for_verification(session, id).await? else {
+    let Some(mut data) =
+        crate::session::logout_for_verification(session, id, replace_legacy_session).await?
+    else {
         return Ok(String::new());
     };
     if let Some(code) = data.remove("referral.code") {

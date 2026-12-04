@@ -1052,6 +1052,7 @@ async fn verification_language_switch_keeps_pending_confirmation()
         .await?;
     assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(replay.headers()["referrer-policy"], "no-referrer");
+    assert!(!replay.headers().contains_key("set-cookie"));
     let html = axum::body::to_bytes(replay.into_body(), 100_000).await?;
     assert!(!std::str::from_utf8(&html)?.contains(&token));
     db.close().await
