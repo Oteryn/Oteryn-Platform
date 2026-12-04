@@ -3091,7 +3091,7 @@ mod flag_boundary {
             let address = std::env::var(probe.listener.bind_key())?.parse()?;
             let connector =
                 matches!(probe.listener, Listener::Internal | Listener::Native).then_some(&tls);
-            let target = if method == "POST"
+            let (target, expected_status) = if method == "POST"
                 && path.ends_with("/account/sudo")
                 && matches!(probe.listener, Listener::Public | Listener::Native)
             {
@@ -3103,10 +3103,10 @@ mod flag_boundary {
                         probe.listener
                     ));
                 }
-                // The closure form remains registered and rejects a missing password.
-                format!("{path}?return_to=closure")
+                // Closure sudo checks for an open intake or pending closure before parsing.
+                (format!("{path}?return_to=closure"), 404)
             } else {
-                path.clone()
+                (path.clone(), probe.status)
             };
             let response = exchange(address, connector, method, &target).await?;
             let status = response
@@ -3121,14 +3121,14 @@ mod flag_boundary {
                 })
             });
             let protocol_matches =
-                probe.status != 401 || response.contains("game_login_unavailable");
-            if status.parse::<u16>().ok() != Some(probe.status)
+                expected_status != 401 || response.contains("game_login_unavailable");
+            if status.parse::<u16>().ok() != Some(expected_status)
                 || !location_matches
                 || !protocol_matches
             {
                 failures.push(format!(
-                    "{:?} {method} {target}: expected HTTP {}, received {status}",
-                    probe.listener, probe.status
+                    "{:?} {method} {target}: expected HTTP {expected_status}, received {status}",
+                    probe.listener
                 ));
             }
         }
