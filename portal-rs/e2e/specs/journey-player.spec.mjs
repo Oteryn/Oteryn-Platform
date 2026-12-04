@@ -323,21 +323,29 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     await follow(page, path('party'), 200, t('Znajdź drużynę', 'Find a party'));
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Szukam drużyny', 'Looking for a team'));
     const filters = main.locator('form[method=get]');
-    await filters.locator('[name=world]').fill(worldId);
+    await filters.locator('[name=world]').selectOption(worldId);
     await filters.locator('[name=purpose]').selectOption('hunt');
     await filters.locator('[name=level]').fill('20');
     await filters.getByRole('button').click();
     await expect(page).toHaveURL(url => url.searchParams.get('level') === '20');
     await expect(main).toContainText(t('Brak ogłoszeń', 'No listings'));
+    await expect(main.locator('#party-create ~ [role=status]')).toBeVisible();
+    await expect(main.locator('form[method=post][action$="/party"]')).toHaveCount(0);
     const now = Math.floor(Date.now() / 1000);
-    const refusal = page.waitForResponse(response =>
-      new URL(response.url()).pathname === path('party') && response.request().method() === 'POST' && response.request().isNavigationRequest());
-    await submit(page, 'main form[method=post]', {
-      character: uuid7(), min_level: '10', max_level: '40', starts_at: String(now + 60),
+    const draft = {
+      character: uuid7(), purpose: 'hunt', profession: 'any',
+      min_level: '10', max_level: '40', starts_at: String(now + 60),
       expires_at: String(now + 3600), note: 'Looking for a hunt on the local fixture world.',
+    };
+    await csrfRejected(page, path('party'), draft);
+    const csrf = await page.locator('input[name=_csrf]').first().inputValue();
+    const refusal = await page.request.post(path('party'), {
+      form: { ...draft, _csrf: csrf },
+      headers: { accept: 'text/html', origin: new URL(page.url()).origin },
+      maxRedirects: 0,
     });
-    expect((await refusal).status()).toBe(403);
-    await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Brak dostępu', 'Access denied'));
+    expect(refusal.status()).toBe(403);
+    expect(await refusal.text()).toContain(`<h1>${t('Brak dostępu', 'Access denied')}</h1>`);
     await follow(page, path('puzzles'), 200, t('Codzienne zagadki', 'Daily puzzles'));
     await expect(main).toContainText(t('Dzisiejsze zagadki są niedostępne.', "Today's puzzles are unavailable."));
     await follow(page, path('collection'), 200, t('Kolekcja', 'Collection'));
