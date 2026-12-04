@@ -223,7 +223,7 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
   }
 
   for (const locale of [lang, lang === 'pl' ? 'en' : 'pl']) {
-    await open(visitor, `/${locale}/start`);
+    const start = `/${locale}/start`;
     const copy = translated[locale];
     const verify = async heading => {
       await expect(visitor.locator('html')).toHaveAttribute('lang', locale);
@@ -235,11 +235,13 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
       ['news', `news/${key}`, copy.news],
       ['events', `events/${key}`, copy.event],
     ]) {
+      await open(visitor, start);
       await visitor.locator(`footer a[href="/${locale}/${section}"]`).click();
       await visitor.locator(`main a[href="/${locale}/${route}"]`).click();
       await verify(title);
     }
 
+    await open(visitor, start);
     const wikiIndex = `/${locale}/wiki`;
     expect((await visitor.request.get(`${wikiIndex}?kind=items`)).status()).toBe(503);
     const indexResponse = visitor.waitForResponse(response =>
@@ -252,10 +254,14 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
     for (const [, policy, english, polish] of legalPolicies) {
       const path = `/${locale}/legal/${policy}`;
       if (policy === 'cookies') await open(visitor, path);
-      else await visitor.locator(`footer a[href="${path}"]`).click();
+      else {
+        await open(visitor, start);
+        await visitor.locator(`footer a[href="${path}"]`).click();
+      }
       await verify(locale === 'pl' ? polish : english);
     }
     if (locale === lang) {
+      await open(visitor, start);
       const alternate = lang === 'pl' ? 'en' : 'pl';
       await visitor.locator(`footer a[hreflang="${alternate}"]`).click();
       await expect(visitor.locator('html')).toHaveAttribute('lang', alternate);
