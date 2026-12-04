@@ -580,6 +580,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
   if (['/denied', '/invalid', `/worlds/${missingSampleId}/uptime`, `/admin/charts/${missingSampleId}`,
     `/admin/errors/${missingSampleId}`, `/admin/newsletter/${missingSampleId}`,
+    `/admin/support/tickets/${missingSampleId}`,
     `/announcements/${missingSampleId}`].includes(route)) status = 404;
   if (route === '/characters/missing-e2e') status = 404;
   if (route === '/admin/commerce/wallet') status = 422;
