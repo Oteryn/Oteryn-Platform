@@ -572,7 +572,9 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const [, prefix] = /^\/(en|pl)(?=\/|$)/u.exec(target) ?? [];
   const lang = prefix ?? locale;
   const route = prefix ? target.slice(prefix.length + 1) : target;
-  const coldProjection = route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
+  // The overview links the owned character, but the local stack has no G-10 source evidence.
+  const coldOwnerPanel = actor === 'player' && /^\/panel\/(?:items\/[^/]+\/[^/]+|history\/[^/]+\/(?:market|trades)\/[^/]+)$/u.test(route);
+  const coldProjection = coldOwnerPanel || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
   const missingInvite = route === '/staff-invite' || /^\/referrals\/[^/]+$/u.test(route);
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
