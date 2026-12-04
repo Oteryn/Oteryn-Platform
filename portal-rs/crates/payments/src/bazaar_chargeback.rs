@@ -842,6 +842,7 @@ struct ReinstatementLiability {
     operation: Option<Uuid>,
     /// Position of this seller tranche in the original sale's rounded payout.
     gross_before: i64,
+    legacy_offset: bool,
     price: i64,
     proceeds: i64,
 }
@@ -940,9 +941,10 @@ async fn reinstate_dispute(
              SELECT * FROM coin_capture_reversals WHERE order_id=$1 AND dispute_id=$2 AND phase='lost'
          ), seller AS (
              SELECT a.id,a.seller,a.gross,a.net,a.debited,a.debit_operation_id,
-                    orig.gross_before + sum(a.gross) OVER (
+                    COALESCE(a.gross_before, orig.gross_before + sum(a.gross) OVER (
                         PARTITION BY a.sale_allocation_id ORDER BY r.created_at,r.id
-                    )::bigint - a.gross AS gross_before,
+                    )::bigint - a.gross) AS gross_before,
+                    a.gross_before IS NULL AS legacy_offset,
                     s.amount AS price,s.seller_net AS proceeds,r.created_at,orig.position
              FROM bazaar_capture_reversal_allocations a
              JOIN coin_capture_reversals r ON r.id=a.reversal_id
@@ -953,12 +955,13 @@ async fn reinstate_dispute(
          SELECT * FROM (
              SELECT r.id,r.payer AS account,r.coins-r.allocated AS gross,r.coins-r.allocated AS net,
                     r.debited,CASE WHEN r.debited>0 THEN r.id END AS operation,
-                    0::bigint AS gross_before,1::bigint AS price,1::bigint AS proceeds,
+                    0::bigint AS gross_before,false AS legacy_offset,
+                    1::bigint AS price,1::bigint AS proceeds,
                     r.created_at,9223372036854775807::bigint AS position
              FROM lost r WHERE r.coins>r.allocated
              UNION ALL
              SELECT a.id,a.seller,a.gross,a.net,a.debited,a.debit_operation_id,
-                    a.gross_before,a.price,a.proceeds,a.created_at,a.position
+                    a.gross_before,a.legacy_offset,a.price,a.proceeds,a.created_at,a.position
              FROM seller a JOIN bazaar_capture_reversal_allocations b USING(id)
              JOIN lost r ON r.id=b.reversal_id
          ) recovery ORDER BY created_at DESC,position DESC,id DESC",
@@ -978,8 +981,11 @@ async fn reinstate_dispute(
             i128::from(quantity) * i128::from(liability.proceeds) / i128::from(liability.price)
         };
         let end = liability.gross_before + liability.gross;
-        let net =
-            i64::try_from(net_at(end) - net_at(end - gross)).map_err(|_| Error::InvalidInput)?;
+        let net = if liability.legacy_offset && gross == liability.gross {
+            liability.net
+        } else {
+            i64::try_from(net_at(end) - net_at(end - gross)).map_err(|_| Error::InvalidInput)?
+        };
         if net > liability.net {
             return Err(Error::InvalidInput);
         }
@@ -1419,14 +1425,14 @@ async fn recover(
             .map_err(wallet_error)?;
         let insert = if capture {
             "INSERT INTO bazaar_capture_reversal_allocations
-             (id,reversal_id,sale_allocation_id,seller,gross,net,debited,debit_operation_id)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8)"
+             (id,reversal_id,sale_allocation_id,seller,gross,net,debited,debit_operation_id,gross_before)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)"
         } else {
             "INSERT INTO bazaar_chargeback_allocations
              (id,reversal_id,sale_allocation_id,seller,gross,net,debited,debit_operation_id,commission)
              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$5-$6)"
         };
-        sqlx::query(insert)
+        let query = sqlx::query(insert)
             .bind(liability)
             .bind(key)
             .bind(a.id)
@@ -1434,9 +1440,9 @@ async fn recover(
             .bind(gross)
             .bind(net)
             .bind(debited)
-            .bind((debited > 0).then_some(debit))
-            .execute(&mut *db)
-            .await?;
+            .bind((debited > 0).then_some(debit));
+        let query = if capture { query.bind(before) } else { query };
+        query.execute(&mut *db).await?;
         audit(
             db,
             "coin_purchase.bazaar_seller_reversal",
@@ -2035,6 +2041,71 @@ mod tests {
     #[tokio::test]
     async fn provider_chargeback_fully_recovers_with_nonzero_payer_debit() -> TestResult {
         provider_full_recovery(1, 499).await
+    }
+
+    #[tokio::test]
+    async fn bazaar_chargeback_successive_dispute_wins_restore_each_seller_debit() -> TestResult {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let (admin, pool, schema) = payment_test_pool().await?;
+        let sale = seller_sale(&pool, 499, 0).await?;
+        let host = Host(pool.clone());
+        for dispute in ["first_dispute", "second_dispute"] {
+            let mut event = CoinEvent {
+                event_id: format!("{dispute}_loss"),
+                intent_id: sale.intent_id,
+                provider_reference: sale.provider_reference.clone(),
+                amount: Amount {
+                    minor_units: 125,
+                    currency: sale.order.price.currency.clone(),
+                },
+                state: EventState::Chargeback,
+            };
+            let mut tx = pool.begin().await?;
+            sqlx::query(
+                "INSERT INTO stripe_events(event_id,body_sha256,outcome) VALUES($1,$2,'pending')",
+            )
+            .bind(&event.event_id)
+            .bind(&[0_u8; 32][..])
+            .execute(&mut *tx)
+            .await?;
+            assert!(matches!(
+                sale.service
+                    .capture_reversal_in(&mut tx, &event, CapturePhase::Lost(dispute, true))
+                    .await?,
+                Some(Outcome::Applied)
+            ));
+            tx.commit().await?;
+            assert_eq!(host.ledger().balance(sale.seller).await?.available, 338);
+
+            event.event_id = format!("{dispute}_win");
+            let mut tx = pool.begin().await?;
+            sqlx::query(
+                "INSERT INTO stripe_events(event_id,body_sha256,outcome) VALUES($1,$2,'pending')",
+            )
+            .bind(&event.event_id)
+            .bind(&[0_u8; 32][..])
+            .execute(&mut *tx)
+            .await?;
+            lock_gate(&mut tx).await?;
+            let order =
+                reversal_order(&mut tx, sale.intent_id, sale.service.provider.name()).await?;
+            lock_wallets(&mut tx, order.id, sale.payer).await?;
+            assert!(matches!(
+                reinstate_dispute(&mut tx, &event, &order, dispute).await?,
+                Some(Outcome::Applied)
+            ));
+            assert!(matches!(
+                reinstate_dispute(&mut tx, &event, &order, dispute).await?,
+                Some(Outcome::Ignored)
+            ));
+            tx.commit().await?;
+            assert_eq!(host.ledger().balance(sale.seller).await?.available, 450);
+        }
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await?;
+        Ok(())
     }
 
     #[tokio::test]
