@@ -54,7 +54,6 @@ pub fn public_router(pool: PgPool) -> Router {
         .route("/{locale}/events/{slug}/event.ics", get(ical::single))
         .route("/{locale}/events", get(index))
         .route("/{locale}/events/{slug}", get(show))
-        .route("/events/{slug}", get(redirect_event))
         .route_layer(middleware::from_fn(limit_events))
         .route_layer(middleware::from_fn_with_state(
             RateLimiter::new(pool.clone()),

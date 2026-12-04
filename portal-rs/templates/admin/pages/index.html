@@ -46,7 +46,7 @@
       {% if self.has_readiness_link(row) %}
       <code translate="no">{{ row.slug }} / {{ row.locale }}</code>
       {% else %}
-      <a href="/admin/pages/{{ row.slug }}/{{ row.locale }}"><code translate="no">{{ row.slug }} / {{ row.locale }}</code></a>
+      <a class="op-button op-button--secondary" href="/admin/pages/{{ row.slug }}/{{ row.locale }}"><code translate="no">{{ row.slug }} / {{ row.locale }}</code></a>
       {% endif %}
       <div>{{ row.status }}{% if !row.start.is_empty() %} · <time datetime="{{ row.start }}">{{ row.start }}</time>{% endif %}</div>
       {% if !row.end.is_empty() %}<div>{{ end_label }} · <time datetime="{{ row.end }}">{{ row.end }}</time></div>{% endif %}

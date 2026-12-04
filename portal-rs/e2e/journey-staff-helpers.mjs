@@ -6,6 +6,7 @@ import { expect } from '@playwright/test';
 import { action, loginWithRecoveryCode, membership, query } from './staff-rbac-helpers.mjs';
 import { login, password, submit } from './helpers.mjs';
 import { fixtureDatabase, fixtureProcessEnv } from './staff-fixture-database.mjs';
+import { gamePost, publishFixturePortfolio } from './game-sim-helpers.mjs';
 
 export function actorContext(browser, info) {
   return browser.newContext({
@@ -110,6 +111,37 @@ const legalPolicies = [
   ['privacy-policy', 'privacy', 'Journey privacy policy', 'Polityka prywatności wyprawy'],
   ['cookie-policy', 'cookies', 'Journey cookie policy', 'Polityka plików cookie wyprawy'],
 ];
+
+export async function seedPartyCharacter(account) {
+  const { character, name, world } = await publishFixturePortfolio(account);
+  const baseline = await query(`INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,
+    character_revision,from_projection_revision,to_projection_revision,projection_epoch,recovery_generation)
+    SELECT $1,$2,$3,1,1,s.projection_revision::numeric,s.projection_epoch::numeric,1
+    FROM account_character_snapshots s WHERE s.account_id=$2 AND NOT s.invalid
+    RETURNING character_id`, [character, account, world]);
+  expect(baseline).toEqual([{ character_id: character }]);
+
+  const [{ epoch }] = await query('SELECT COALESCE(highest_epoch,1)::text AS epoch FROM public_projection_state WHERE id=1');
+  const evidence = { contract_version: 1, source_authority: process.env.PORTAL_PUBLIC_PROJECTIONS_AUTHORITY, projection_epoch: epoch };
+  const now = () => String(Math.floor(Date.now() / 1000));
+  const snapshot = await gamePost('/internal/v1/game-public/character-profile', {
+    ...evidence, operation: 'PublishCharacterProfileV1', character_id: character,
+    projection_revision: '1', source_observed_at: now(),
+    profile: [{ world_id: world, name, vocation: 4, level: '100', guild: [], guild_visible: false }],
+  }, 'panel-public-projections');
+  expect(snapshot.status, 'party character profile publication').toBe(200);
+
+  const refresh = async () => {
+    await publishFixturePortfolio(account, character, world);
+    const observed = now();
+    const watermark = await gamePost('/internal/v1/game-public/watermark', {
+      ...evidence, operation: 'PublishPublicProjectionWatermarkV1', family: 'character_profile',
+      complete_through: observed, observed_at: observed,
+    }, 'panel-public-projections');
+    expect(watermark.status, 'party character profile watermark').toBe(200);
+  };
+  return { character, refresh };
+}
 
 export async function publishEditorial(editor, visitor, player, lang, evidence) {
   const key = `staff-${randomUUID()}`;
@@ -222,8 +254,8 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
     evidence.push(['cms.page.saved', slug]);
   }
 
-  await open(visitor, `/${lang}/`);
   for (const locale of [lang, lang === 'pl' ? 'en' : 'pl']) {
+    const start = `/${locale}/start`;
     const copy = translated[locale];
     const verify = async heading => {
       await expect(visitor.locator('html')).toHaveAttribute('lang', locale);
@@ -235,29 +267,36 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
       ['news', `news/${key}`, copy.news],
       ['events', `events/${key}`, copy.event],
     ]) {
+      await open(visitor, start);
       await visitor.locator(`footer a[href="/${locale}/${section}"]`).click();
       await visitor.locator(`main a[href="/${locale}/${route}"]`).click();
       await verify(title);
     }
 
+    await open(visitor, start);
     const wikiIndex = `/${locale}/wiki`;
+    expect((await visitor.request.get(`${wikiIndex}?kind=items`)).status()).toBe(503);
     const indexResponse = visitor.waitForResponse(response =>
       response.request().isNavigationRequest() && new URL(response.url()).pathname === wikiIndex);
     await visitor.locator(`footer a[href="${wikiIndex}"]`).click();
-    expect((await indexResponse).status()).toBe(503);
-    // The combined listing needs Game catalogue data. Published guides have
-    // an independent public read even when the listing cannot show a link.
-    await open(visitor, `/${locale}/wiki/articles/${key}`);
+    expect((await indexResponse).status()).toBe(200);
+    await visitor.locator(`main a[href="/${locale}/wiki/articles/${key}"]`).click();
     await verify(copy.wiki);
 
     for (const [, policy, english, polish] of legalPolicies) {
       const path = `/${locale}/legal/${policy}`;
       if (policy === 'cookies') await open(visitor, path);
-      else await visitor.locator(`footer a[href="${path}"]`).click();
+      else {
+        await open(visitor, start);
+        await visitor.locator(`footer a[href="${path}"]`).click();
+      }
       await verify(locale === 'pl' ? polish : english);
     }
     if (locale === lang) {
-      await visitor.locator(`footer a[hreflang="${lang === 'pl' ? 'en' : 'pl'}"]`).click();
+      await open(visitor, start);
+      const alternate = lang === 'pl' ? 'en' : 'pl';
+      await visitor.locator(`footer a[hreflang="${alternate}"]`).click();
+      await expect(visitor.locator('html')).toHaveAttribute('lang', alternate);
     }
   }
 }

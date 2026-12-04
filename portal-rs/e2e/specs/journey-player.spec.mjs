@@ -21,6 +21,16 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
   const worldId = '0192a000-0000-7000-8000-000000000012';
   let lastTotpWindow;
 
+  async function confirmPassword() {
+    const sudo = path('account/sudo');
+    const response = await page.goto(sudo);
+    expect(response.status()).toBe(200);
+    expect(new URL(page.url()).pathname).toBe(sudo);
+    await expect(page.locator('html')).toHaveAttribute('lang', lang);
+    await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Potwierdź hasło', 'Confirm your password'));
+    await submit(page, 'main form', { current_password: account.password });
+  }
+
   async function challenge({ invalidFirst = false, recoveryCode } = {}) {
     await expect(page).toHaveURL(/\/mfa\/challenge/);
     const form = 'main form[action$="/mfa/challenge"]';
@@ -60,25 +70,33 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     await expect(main).toContainText('Local Bazaar World');
     await follow(page, path('rankings/experience'), 503, t('Ranking doświadczenia', 'Experience ranking'));
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Rankingi · Doświadczenie', 'Rankings · Experience'));
-    await follow(page, path('wiki'), 503, 'Wiki');
+    await expect(page.getByRole('link', { name: 'Wiki', exact: true }).first()).toHaveAttribute('href', path('wiki'));
+    const wiki = await page.goto(path('wiki?kind=items'));
+    expect(wiki.status()).toBe(503);
+    expect(new URL(page.url()).pathname).toBe(path('wiki'));
+    expect(wiki.headers()['cache-control']).toContain('no-store');
+    await expect(page.locator('html')).toHaveAttribute('lang', lang);
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t(
       'Dane świata są obecnie niedostępne.', 'World data is currently unavailable.'));
   });
 
   await test.step('Read the getting-started guide and check client information', async () => {
     await follow(page, path(''));
-    await follow(page, '#jak-zaczac');
+    await follow(page, path('start'));
+    await expect(page.locator('#jak-zaczac')).toBeVisible();
     await expect(page.locator('#start-title')).toHaveText(t('Jak zacząć grę', 'How to start playing'));
     await follow(page, path('server-information'));
-    await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Ta strona nie została jeszcze opublikowana.', 'This page has not been published yet.'));
+    await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Informacje o serwerach', 'Server information'));
+    await expect(main.locator(`a[href="/${lang}/worlds"]`)).toBeVisible();
     await follow(page, path(''));
-    await follow(page, '#jak-zaczac');
+    await follow(page, path('start'));
+    await expect(page.locator('#jak-zaczac')).toBeVisible();
   });
 
   await test.step('Fix the registration validation error and accept the legal terms', async () => {
     account = await newPlayer(page, lang, { showErrors: true });
     await expect(main.getByRole('status')).toHaveText(t(
-      'Sprawdź skrzynkę odbiorczą — wysłaliśmy wiadomość z dalszymi krokami.',
+      'Sprawdź skrzynkę odbiorczą. Jeśli możemy wysłać wiadomość, znajdziesz w niej dalsze kroki.',
       'Check your inbox for an e-mail with the next steps.'));
   });
 
@@ -233,15 +251,19 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
       expect(seeded.status()).toBe(201);
       opponentCharacter = `Fixture ${destination.slice(-12)}`;
       await follow(buyer, '/account');
-      const nameLink = buyer.locator('main').getByRole('link', { name: opponentCharacter, exact: true });
-      await expect(nameLink).toBeVisible();
-      const publicProfile = await nameLink.getAttribute('href');
-      expect(publicProfile).toBe(path(`characters/${encodeURIComponent(opponentCharacter)}`));
-      await follow(buyer, publicProfile, 503, opponentCharacter);
+      const buyerMain = buyer.locator('main');
+      await expect(buyerMain.getByText(opponentCharacter, { exact: true })).toBeVisible();
+      const publicProfile = path(`characters/${encodeURIComponent(opponentCharacter)}`);
+      // The overview needs a fresh public Directory decision before it can link a character.
+      await expect(buyerMain.locator(`a[href="${publicProfile}"]`)).toHaveCount(0);
+      const profile = await buyer.goto(publicProfile);
+      expect(profile.status()).toBe(503);
+      expect(new URL(buyer.url()).pathname).toBe(publicProfile);
+      expect(profile.headers()['cache-control']).toContain('no-store');
+      await expect(buyer.locator('html')).toHaveAttribute('lang', lang);
 
       await page.bringToFront();
-      await follow(page, path('account/sudo'));
-      await submit(page, 'main form', { current_password: account.password });
+      await confirmPassword();
       await follow(page, path('account/bazaar'));
       await follow(page, path('account/bazaar/sell'));
       await main.locator('[name=kind]').selectOption('item');
@@ -301,21 +323,29 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     await follow(page, path('party'), 200, t('Znajdź drużynę', 'Find a party'));
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Szukam drużyny', 'Looking for a team'));
     const filters = main.locator('form[method=get]');
-    await filters.locator('[name=world]').fill(worldId);
+    await filters.locator('[name=world]').selectOption(worldId);
     await filters.locator('[name=purpose]').selectOption('hunt');
     await filters.locator('[name=level]').fill('20');
     await filters.getByRole('button').click();
     await expect(page).toHaveURL(url => url.searchParams.get('level') === '20');
     await expect(main).toContainText(t('Brak ogłoszeń', 'No listings'));
+    await expect(main.locator('#party-create ~ [role=status]')).toBeVisible();
+    await expect(main.locator('form[method=post][action$="/party"]')).toHaveCount(0);
     const now = Math.floor(Date.now() / 1000);
-    const refusal = page.waitForResponse(response =>
-      new URL(response.url()).pathname === path('party') && response.request().method() === 'POST' && response.request().isNavigationRequest());
-    await submit(page, 'main form[method=post]', {
-      character: uuid7(), min_level: '10', max_level: '40', starts_at: String(now + 60),
+    const draft = {
+      character: uuid7(), purpose: 'hunt', profession: 'any',
+      min_level: '10', max_level: '40', starts_at: String(now + 60),
       expires_at: String(now + 3600), note: 'Looking for a hunt on the local fixture world.',
+    };
+    await csrfRejected(page, path('party'), draft);
+    const csrf = await page.locator('input[name=_csrf]').first().inputValue();
+    const refusal = await page.request.post(path('party'), {
+      form: { ...draft, _csrf: csrf },
+      headers: { accept: 'text/html', origin: new URL(page.url()).origin },
+      maxRedirects: 0,
     });
-    expect((await refusal).status()).toBe(403);
-    await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Brak dostępu', 'Access denied'));
+    expect(refusal.status()).toBe(403);
+    expect(await refusal.text()).toContain(`<h1>${t('Brak dostępu', 'Access denied')}</h1>`);
     await follow(page, path('puzzles'), 200, t('Codzienne zagadki', 'Daily puzzles'));
     await expect(main).toContainText(t('Dzisiejsze zagadki są niedostępne.', "Today's puzzles are unavailable."));
     await follow(page, path('collection'), 200, t('Kolekcja', 'Collection'));
@@ -381,8 +411,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
   });
 
   await test.step('Confirm the password and inspect the downloaded personal data', async () => {
-    await follow(page, path('account/sudo'), 200, t('Potwierdź hasło', 'Confirm your password'));
-    await submit(page, 'main form', { current_password: account.password });
+    await confirmPassword();
     const exportLink = await visibleLink(page, path('account/privacy/export'));
     await expect(exportLink).toHaveText(t('Pobierz dane konta', 'Download account data'));
     await follow(page, path('account/privacy/export'));
@@ -411,8 +440,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     await expect(page).toHaveURL(/\/login$/);
     await signIn(page, account);
     await challenge({ recoveryCode: recoveryCodes[2] });
-    await follow(page, path('account/sudo'));
-    await submit(page, 'main form', { current_password: account.password });
+    await confirmPassword();
     await follow(page, path('account/privacy/delete'));
     await expect(main.getByRole('status')).toHaveText(t(
       'Usunięcie konta jest zaplanowane. Możesz je anulować przed zakończeniem.',

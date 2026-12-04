@@ -2,7 +2,7 @@ import { escapeRegex } from './regex.mjs';
 import crypto from 'node:crypto';
 import { expect } from './fixtures.mjs';
 import { revealPortalLink } from './journey-navigation.mjs';
-import { csrfRejected, mailLink, seedPasswordRange, submit, waitForLoginBudget } from './helpers.mjs';
+import { csrfRejected, mailLink, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from './helpers.mjs';
 
 export const localized = (lang, pl, en) => lang === 'pl' ? pl : en;
 
@@ -52,13 +52,15 @@ export async function newPlayer(page, lang, { showErrors = false } = {}) {
   };
   await form.locator('[name=work_token]').waitFor({ state: 'attached' });
   if (showErrors) {
+    await selectSignupCharacter(page);
     await submit(page, 'main form', { ...values, password_confirmation: 'Different local password' });
     await expect(form.locator('#password_confirmation')).toHaveAttribute('aria-invalid', 'true', { timeout: 90_000 });
-    await expect(page.getByRole('alert')).toHaveText(localized(lang,
+    await expect(page.locator('main [role=alert]:not([data-work-error])')).toHaveText(localized(lang,
       'Popraw poniższe pola.', 'Please correct the fields below.'));
     await expect(form.locator('#confirmation-error')).toHaveText(localized(lang,
       'Hasła muszą być takie same.', 'Passwords must match.'));
   }
+  await selectSignupCharacter(page);
   await submit(page, 'main form', values);
   await expect(page).toHaveURL(new RegExp(`/${escapeRegex(lang)}/register/check-inbox$`), { timeout: 90_000 });
   return account;

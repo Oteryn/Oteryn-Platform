@@ -55,9 +55,9 @@ const publicRoutes = {
   community: [
     ...rankings.map(kind => [`rankings/${kind}`, {page: '1', vocation: '0', world}]),
     ['/highscores', {page: '1', vocation: '0', world}, {}, '/pl/rankings/level'],
-    ['online', {world, sort: 'level'}],
-    ['deaths', {world: 'Example'}],
-    ['houses', {world}],
+    ['online', {world: statsDates.world, sort: 'level'}],
+    ['deaths', {world: 'Local Bazaar World'}],
+    ['houses', {world: statsDates.world}],
     ['guilds', {q: 'e2e control query', page: '1'}],
     ['party', {world, purpose: 'hunt', level: '100', profession: 'any'}],
   ],
@@ -100,11 +100,6 @@ const gatedListings = new Map([
   ['/highscores', ranksUnavailable],
   ...growth.map(kind => [`stats/rankings/${kind}`, growthUnavailable]),
   ...['oldest', 'anniversaries', 'sold'].map(kind => [`stats/rankings/${kind}`, unsupportedRanking]),
-  ...['name-changes', 'transfers'].map(kind => [`stats/rankings/${kind}`, {
-    ...growthUnavailable,
-    validStatus: 404,
-    notice: {pl: 'Nie znaleziono rankingu.', en: 'Ranking not found.'},
-  }]),
   ['online', {
     control: {sort: 'level'},
     notice: {pl: 'Tymczasowo niedostępne.', en: 'Temporarily unavailable.'},
@@ -117,7 +112,6 @@ const gatedListings = new Map([
     },
   }],
   ['deaths', {
-    textParameters: ['world'],
     notice: {pl: 'Dane o zgonach są obecnie niedostępne.', en: 'Death records are currently unavailable.'},
   }],
   ['guilds', {
@@ -133,8 +127,7 @@ const gatedListings = new Map([
     noticeCount: 2,
   }],
   ['stats/compare', {
-    validStatus: 404,
-    notice: {pl: 'Nie znaleziono statystyk postaci.', en: 'Character statistics not found.'},
+    notice: {pl: 'Niedostępne', en: 'Unavailable'},
   }],
   ['wiki/places', {
     notice: {pl: 'Brak zatwierdzonych danych.', en: 'No qualified data available.'},
@@ -148,6 +141,10 @@ const bazaarRefusal = {
   en: 'This request was refused. Check your account and the asset details.',
 };
 const invalidMessages = [
+  [/^deaths$/, {
+    pl: 'Wpisz dokładną nazwę zarejestrowanego świata lub pozostaw to pole puste.',
+    en: 'Enter an exact registered world name or leave it blank.',
+  }],
   [/^(?:rankings\/|\/highscores$)/, {pl: 'Nieprawidłowe zapytanie', en: 'Invalid query'}],
   [/^(?:stats\/rankings\/|atlas\/delivery$)/, {pl: 'Nieprawidłowe filtry', en: 'Invalid filters'}],
   [/^stats\/compare$/, {pl: 'Nieprawidłowe zapytanie o statystyki', en: 'Invalid statistics request'}],

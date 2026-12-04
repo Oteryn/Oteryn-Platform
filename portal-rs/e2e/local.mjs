@@ -255,15 +255,21 @@ async function start() {
  await startupCommand(binary,['seed','query-catalog','{}'],{env:queryEnv,stdio:'ignore'});
  // Platform-owned registry/allocation fixtures. The production runtime never mints
  // an escrow account or Game asset and never reads this test producer's journal.
- const bazaarSeed=new pg.Client({connectionString:databaseURL(dbName)});await bazaarSeed.connect();
+ const browserSeed=new pg.Client({connectionString:databaseURL(dbName)});await browserSeed.connect();
  try {
-  await bazaarSeed.query("INSERT INTO world_status(id,name) VALUES($1,'Local Bazaar World') ON CONFLICT(id) DO NOTHING",[bazaarConfig.world]);
-  await bazaarSeed.query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'bazaar-escrow@local.test',now(),'non-loginable-fixture','active','en') ON CONFLICT(id) DO NOTHING",[bazaarConfig.escrow]);
+  await browserSeed.query("INSERT INTO world_status(id,name) VALUES($1,'Local Bazaar World') ON CONFLICT(id) DO NOTHING",[bazaarConfig.world]);
+  await browserSeed.query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'bazaar-escrow@local.test',now(),'non-loginable-fixture','active','en') ON CONFLICT(id) DO NOTHING",[bazaarConfig.escrow]);
+  await browserSeed.query(`
+    INSERT INTO news(slug,title,body,published_at,title_pl,body_pl,translation_published_at,translation_source_updated_at)
+    VALUES('browser-lantern-festival','Lantern festival','The gates open at dusk.',now(),
+      'Festiwal latarni','Bramy otworzą się o zmierzchu.',now(),now())
+    ON CONFLICT(slug) DO NOTHING
+  `);
   // Campaign activation has no product UI; enable its explicit database switch
   // only in this disposable qualification database (the deployment flag is also required).
-  await bazaarSeed.query("UPDATE referral_campaign_settings SET enabled=true WHERE singleton");
+  await browserSeed.query("UPDATE referral_campaign_settings SET enabled=true WHERE singleton");
  } finally {
-  await bazaarSeed.end();
+  await browserSeed.end();
  }
  signal.throwIfAborted();
  const bazaarGame=startBazaarProducer({...bazaarConfig,async publishCharacter(character){

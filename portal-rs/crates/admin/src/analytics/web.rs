@@ -69,7 +69,7 @@ struct Cell {
 #[template(path = "admin/analytics.html", config = "src/web_askama.toml")]
 struct Page {
     lang: &'static str,
-    title: &'static str,
+    title: String,
     state: &'static str,
     empty_message: &'static str,
     cut: &'static str,
@@ -469,7 +469,7 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
             "Epoka / rewizja"
         },
         lang,
-        title,
+        title: oteryn_ui::text(lang, title),
         state,
         empty_message: if expired {
             "ops-analytics-expired"

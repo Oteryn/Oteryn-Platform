@@ -47,7 +47,7 @@
       <ul class="op-prose">
         {% for row in rows.entries %}
         <li>
-          <p>{{ row.details }} · <time datetime="{{ row.datetime }}">{{ row.timestamp }}</time></p>
+          <p><code>{{ row.details }}</code> <span>·</span> <time datetime="{{ row.datetime }}">{{ row.timestamp }}</time></p>
           {% if !row.changes.is_empty() %}
           {% if let Some(labels) = page.audit_diff %}
           <div class="op-table-wrap" tabindex="0" role="region" aria-label="{{ labels.field }} · {{ labels.before }} · {{ labels.after }}"><table class="op-table">

@@ -5,7 +5,8 @@ import * as OTPAuth from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { login, pool, register, seedPasswordRange, submit, waitForWikiBudget } from '../helpers.mjs';
 import { catalogCommand, importGameCatalog, uuid7 } from '../staff-commerce-helpers.mjs';
-import { action, isolatedAdmin, loginWithRecoveryCode, player, query, seedAccount, unique } from '../staff-rbac-helpers.mjs';
+import { actor as bazaarActor, listing, publishFixturePortfolio } from '../game-sim-helpers.mjs';
+import { action, isolatedAdmin, loginWithRecoveryCode, player, query, seedAccount, seededAccount, unique } from '../staff-rbac-helpers.mjs';
 
 const read = (path) => fs.readFileSync(new URL(path, import.meta.url), 'utf8');
 const inventory = JSON.parse(read('../inventory.json'));
@@ -521,6 +522,9 @@ function sample(route, locale) {
     .replace(/\{(?:lang|locale|language)\}/gu, locale)
     .replaceAll('{kind}', route.includes('stats/rankings') ? 'yesterday' : route.includes('rankings') ? 'experience' : 'items')
     .replaceAll('{tab}', 'experience')
+    .replaceAll('{title}', 'players')
+    .replace('/static/status/{asset}', '/static/status/status.css')
+    .replace('/news/{slug}/discussion', '/news/browser-lantern-festival/discussion')
     .replaceAll('{slug}', route.startsWith('/admin/pages/') ? 'rules' : 'missing-e2e')
     .replace(/\{(?:floor|zoom|x|y)\}/gu, '0')
     .replace(/\{(?:name|key|family|channel|filename|\*target|\*rest)\}/gu, 'missing-e2e')
@@ -550,13 +554,17 @@ const resources = new Map([
   ['/api/v1/worlds', 'application/json'],
   ['/atlas/delivery.css', 'text/css'],
   ['/favicon.ico', 'image/svg+xml'],
+  ['/events/calendar.css', 'text/css'],
+  ['/events/upcoming.ics', 'text/calendar'],
   ['/healthz', 'text/plain'],
   ['/oauth/authorize', 'application/json'],
   ['/readyz', ''],
   ['/register/abuse.js', 'text/javascript'],
   ['/robots.txt', 'text/plain'],
   ['/sitemap.xml', 'application/xml'],
+  ['/status/incidents.atom', 'application/atom+xml'],
   ['/static/playerdata/hunts.css', 'text/css'],
+  ['/static/status/status.css', 'text/css'],
 ]);
 const playerJson = new Set(['/account/journal/reports/notes/export', '/account/journal/reports/weekly-note/export', '/atlas/places/participation', '/atlas/private-markers']);
 
@@ -564,11 +572,16 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const [, prefix] = /^\/(en|pl)(?=\/|$)/u.exec(target) ?? [];
   const lang = prefix ?? locale;
   const route = prefix ? target.slice(prefix.length + 1) : target;
-  const coldProjection = route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
+  // The overview links the owned character, but the local stack has no G-10 source evidence.
+  const coldOwnerPanel = actor === 'player' && /^\/panel\/(?:items\/[^/]+\/[^/]+|history\/[^/]+\/(?:market|trades)\/[^/]+)$/u.test(route);
+  const coldProjection = coldOwnerPanel || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
   const missingInvite = route === '/staff-invite' || /^\/referrals\/[^/]+$/u.test(route);
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
-  if (['/denied', '/invalid', `/worlds/${missingSampleId}/uptime`, `/admin/charts/${missingSampleId}`].includes(route)) status = 404;
+  if (['/denied', '/invalid', `/worlds/${missingSampleId}/uptime`, `/admin/charts/${missingSampleId}`,
+    `/admin/errors/${missingSampleId}`, `/admin/newsletter/${missingSampleId}`,
+    `/admin/support/tickets/${missingSampleId}`,
+    `/announcements/${missingSampleId}`].includes(route)) status = 404;
   if (route === '/characters/missing-e2e') status = 404;
   if (route === '/admin/commerce/wallet') status = 422;
   if (/^\/(?:rankings\/loyalty\/[^/]+|account\/sanctions\/[^/]+|(?:admin\/)?support\/tickets\/[^/]+\/attachments\/[^/]+)$/u.test(route)) status = 404;
@@ -578,6 +591,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (target === '/forgot-password') pathname = `/${locale}${target}`;
   if (target === '/events') pathname = '/pl/events';
   const consoleRoute = /^\/console(?:\/|$)/u.test(route);
+  if (actor === 'staff' && (consoleRoute || /^\/admin\/operational-mail(?:\/|$)/u.test(route))) status = 403;
   if (actor === 'anonymous') {
     if (consoleRoute) return { status: 200, pathname: '/login', document: true };
     if (signInRequired.test(route) || route === '/password/change') {
@@ -589,12 +603,15 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (actor === 'player') {
     if (route === '/atlas/bestiary') status = 503;
     if (consoleRoute) status = 403;
-    if (route === '/mfa/challenge') pathname = `/${lang}/`;
+    if (['/login', '/mfa/login', '/mfa/challenge'].includes(route)) pathname = `/${lang}/`;
     if (route === '/register') pathname = '/account';
     if (route === '/account/security') pathname = `/${lang}/password/change`;
     if (route === '/account/privacy/export') pathname = `/${lang}/account/sudo`;
   }
   if (fragments.has(route)) return { status, pathname, document: false };
+  if (route === '/status/notices') return { status: 204, pathname, mediaType: '', document: false };
+  if (route === `/status/incidents/${missingSampleId}`) return { status: 404, pathname, mediaType: 'text/plain', document: false };
+  if (route === '/events/missing-e2e/event.ics') return { status: 404, pathname, mediaType: '', document: false };
   const json = /^\/atlas\/spawns-text\/(?:pl|en)$/u.test(route) || (actor === 'player' && playerJson.has(route));
   const mediaType = json ? 'application/json' : resources.get(route);
   if (mediaType !== undefined) return { status, pathname, mediaType, document: false };
@@ -1001,6 +1018,15 @@ async function publishOwnership(email, ownedCharacterName) {
     }],
   });
   expect(reply, 'owned character snapshot').toEqual({ contract_version: 1, result: 'accepted' });
+  const baseline = await query(`INSERT INTO pd_ownership_baselines(
+    character_id, account_id, world_id, character_revision, from_projection_revision,
+    to_projection_revision, projection_epoch, recovery_generation
+  ) SELECT c.character_id, c.account_id, c.world_id, 1, s.projection_revision::numeric,
+      s.projection_revision::numeric, s.projection_epoch::numeric, 3
+    FROM account_characters c JOIN account_character_snapshots s USING (account_id)
+    WHERE c.character_id=$1 AND c.account_id=$2 AND c.world_id=$3 AND NOT s.invalid
+    RETURNING character_id`, [character.character_id, character.account_id, character.world_id]);
+  expect(baseline).toEqual([{ character_id: character.character_id }]);
   const profile = await publishGameFixture('/internal/v1/game-public/character-profile', {
     ...await publicProfileWitness(), operation: 'PublishCharacterProfileV1', character_id: character.character_id,
     projection_revision: '1', source_observed_at: unixSeconds(),
@@ -1104,7 +1130,7 @@ async function assertCheckout(page, locale, state) {
   await expect(page.locator('main h1')).toHaveText(copy('title'));
   await expect(page.locator('main dt')).toHaveText(['order', 'coins', 'price', 'status'].map(copy));
   await expect(page.locator('main dt').filter({ hasText: new RegExp(`^${copy('price')}$`, 'u') }).locator('+ dd'))
-    .toHaveText('10.00 PLN');
+    .toHaveText(locale === 'pl' ? '10,00 PLN' : '10.00 PLN');
   await expect(page.locator('main dt').filter({ hasText: new RegExp(`^${copy('status')}$`, 'u') }).locator('+ dd'))
     .toHaveText(copy(state));
   await expect(page.locator('main > p').first()).toHaveText(copy('description'));
@@ -1172,7 +1198,8 @@ test('panel detail forms return localized server validation', async ({ page, bro
       const { accountId: importer } = await seedAccount(locale, 'platform_admin');
       const candidate = importGameCatalog(importer, offer, 41);
       const [previous] = await query('SELECT catalog_revision, activated_by, updated_at::text FROM store_active_catalog WHERE id=1');
-      catalogCommand(['activate', current], staffId);
+      const request = catalogCommand(['activate', current], staffId);
+      expect(catalogCommand(['approve', request], importer)).toBe(current);
       try {
         const staged = `/admin/store-catalog?lang=${locale}`;
         await assertRouteResponse(await staff.page.goto(staged), '/admin/store-catalog');
@@ -1263,7 +1290,7 @@ const crawls = [
 ];
 for (const { actor, group } of crawls) {
   const scope = group ? `${actor} ${group}` : actor;
-  test(`${scope} HTML pages use the requested language`, async ({ page }, info) => {
+  test(`${scope} HTML pages use the requested language`, async ({ page, browser }, info) => {
     test.setTimeout(600_000);
     const locale = info.project.metadata.locale;
     const ownedCharacterName = `Parity ${uuid7()}`;
@@ -1318,12 +1345,14 @@ for (const { actor, group } of crawls) {
           }, {timeout: 65_000, intervals: [1000]}).toBeLessThanOrEqual(7);
         }
         const accountOverview = group === 'account' && url.pathname === '/account';
-        if (accountOverview) await ensureFreshOwnership();
-        if (group === 'account' && url.pathname === publicProfile) {
+        if (url.pathname === `/${locale}/characters/missing-e2e`) {
           await ensureFreshOwnership();
           await publishPublicProfileWatermark();
         }
-        if (url.pathname === `/${locale}/characters/missing-e2e`) await publishPublicProfileWatermark();
+        if (group === 'commerce' && url.pathname === `/${locale}/collection/${missingSampleId}`) {
+          const owner = await seededAccount(locale);
+          await publishFixturePortfolio(owner.id);
+        }
         if (url.pathname === `/${locale}/stats/characters/${missingSampleId}/experience` && status === 503) {
           await expect.poll(async () => {
             const [projection] = await query(`SELECT EXISTS (
@@ -1336,7 +1365,7 @@ for (const { actor, group } of crawls) {
           }, {timeout: 35_000, intervals: [1000]}).toBe(false);
         }
         const missingOwnedProfile = actor === 'player' && missingProfiles.includes(url.pathname);
-        if (missingOwnedProfile) {
+        if (accountOverview || missingOwnedProfile) {
           if (!ownedProfileChecked) {
             const ownedProfile = `/${locale}/account/characters/${encodeURIComponent(ownedCharacterName)}/profile`;
             await ensureFreshOwnership();
@@ -1352,7 +1381,23 @@ for (const { actor, group } of crawls) {
             documents.add(ownedProfile);
             ownedProfileChecked = true;
           }
+          if (missingOwnedProfile) await ensureFreshOwnership();
+        }
+        if (accountOverview || (group === 'account' && url.pathname === publicProfile)) {
           await ensureFreshOwnership();
+          await publishPublicProfileWatermark();
+        }
+        if (group === 'account' && url.pathname === `/${locale}/account/bazaar/${missingSampleId}/report`) {
+          expect((await page.request.get(url.href)).status()).toBe(404);
+          const seller = await bazaarActor(browser, info, { mfa: true });
+          try {
+            // The crawl player already has a portfolio from the direct projection fixture.
+            const buyer = await seededAccount(locale);
+            const active = await listing(seller, buyer, locale);
+            url.pathname = `/${locale}/account/bazaar/${active.id}/report`;
+          } finally {
+            await seller.context.close();
+          }
         }
         const contract = routeContract(url.pathname, status, actor, locale);
         const headers = {
