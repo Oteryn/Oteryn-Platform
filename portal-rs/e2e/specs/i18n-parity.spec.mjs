@@ -593,7 +593,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (actor === 'player') {
     if (route === '/atlas/bestiary') status = 503;
     if (consoleRoute) status = 403;
-    if (route === '/login' || route === '/mfa/challenge') pathname = `/${lang}/`;
+    if (['/login', '/mfa/login', '/mfa/challenge'].includes(route)) pathname = `/${lang}/`;
     if (route === '/register') pathname = '/account';
     if (route === '/account/security') pathname = `/${lang}/password/change`;
     if (route === '/account/privacy/export') pathname = `/${lang}/account/sudo`;
