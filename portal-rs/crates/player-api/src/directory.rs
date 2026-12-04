@@ -1,5 +1,8 @@
 //! Client directory v1. Only explicit public labels and the current owner's roster reach the wire.
-use super::{Api, bearer, failure, no_store, owner_principal, projected_characters, recheck_owner};
+use super::{
+    Api, MAX_DIRECTORY_CHANNELS, MAX_DIRECTORY_WORLDS, MAX_OWNER_CHARACTERS, bearer, failure,
+    no_store, projected_characters, recheck_owner,
+};
 use axum::{
     Router,
     body::Bytes,
@@ -10,11 +13,16 @@ use axum::{
 };
 use oteryn_gameauth::tickets::{Error, Principal};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, types::Json};
+use sqlx::{PgConnection, PgPool, types::Json};
 
-const MAX_WORLDS: u16 = 256;
-const MAX_CHANNELS: u16 = 128;
 const MAX_BODY: usize = 1_048_576;
+const MAX_CHARACTER_NAME: usize = 96;
+const MAX_UUID_LEN: usize = 36;
+// Quotes and backslashes can occupy two bytes each. Include one separator per
+// character, which also bounds a roster split across several worlds.
+const MAX_OWNER_BYTES: usize = MAX_OWNER_CHARACTERS
+    * (br#"{"id":"","name":""}"#.len() + MAX_UUID_LEN + 2 * MAX_CHARACTER_NAME + 1);
+pub const MAX_PUBLIC_DIRECTORY_BYTES: usize = MAX_BODY - MAX_OWNER_BYTES;
 
 #[derive(Clone)]
 struct Directory {
@@ -81,6 +89,9 @@ async fn get_directory(
     }
     match directory.response(&headers).await {
         Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Err(Error::RateLimited) => {
+            (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response()
+        }
         Err(error) => failure(error),
     }
 }
@@ -89,41 +100,36 @@ impl Directory {
     async fn response(&self, headers: &HeaderMap) -> Result<Vec<u8>, Error> {
         let owner = if headers.contains_key(header::AUTHORIZATION) {
             let token = bearer(headers)?;
-            Some((token, owner_principal(&self.api, token).await?))
+            let principal = self.api.tickets.account(token).await?;
+            self.api.tickets.directory_budget(token).await?;
+            Some((token, principal))
         } else {
             None
         };
         let principal = owner.map(|(_, principal)| principal);
-        let (public_revision, owner_revision, rows) = self
+        let (public_revision, owner_revision, mut worlds) = self
             .read_public(principal)
             .await
             .map_err(|_| Error::Unavailable)?;
-        if rows.len() > usize::from(MAX_WORLDS) {
+        if worlds.len() > usize::from(MAX_DIRECTORY_WORLDS) {
             return Err(Error::Unavailable);
         }
-        let mut worlds = Vec::with_capacity(rows.len());
-        for (id, name, Json(channels)) in rows {
-            if !display_text(&name, 96)
-                || channels.len() > usize::from(MAX_CHANNELS)
-                || channels.iter().any(|channel| {
+        for world in &worlds {
+            if !display_text(&world.name, 96)
+                || world.channels.len() > usize::from(MAX_DIRECTORY_CHANNELS)
+                || world.channels.iter().any(|channel| {
                     !display_text(&channel.name, 96) || !display_text(&channel.region, 32)
                 })
             {
                 return Err(Error::Unavailable);
             }
-            worlds.push(World {
-                id,
-                name,
-                channels,
-                characters: Vec::new(),
-            });
         }
 
         if let Some((_, principal)) = owner {
             for character in projected_characters(&self.api, principal).await? {
                 let world_id = character.world_id.to_string();
                 if let Some(world) = worlds.iter_mut().find(|world| world.id == world_id) {
-                    if !display_text(&character.name, 96) {
+                    if !display_text(&character.name, MAX_CHARACTER_NAME) {
                         return Err(Error::Unavailable);
                     }
                     world.characters.push(Character {
@@ -165,7 +171,7 @@ impl Directory {
     async fn read_public(
         &self,
         owner: Option<Principal>,
-    ) -> Result<(i64, i64, Vec<WorldRow>), sqlx::Error> {
+    ) -> Result<(i64, i64, Vec<World>), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
@@ -179,8 +185,28 @@ impl Directory {
         .bind(owner.map(|principal| principal.account_id))
         .fetch_one(&mut *tx)
         .await?;
-        let worlds = sqlx::query_as(
-            "SELECT w.id::text, w.name,
+        let worlds = public_worlds(&mut tx).await?;
+        tx.commit().await?;
+        Ok((public, roster, worlds))
+    }
+}
+
+/// Size of the candidate public directory using the wire encoder and widest epoch.
+pub async fn public_directory_size(conn: &mut PgConnection) -> Result<usize, sqlx::Error> {
+    let snapshot = Snapshot {
+        epoch: u64::MAX,
+        worlds: public_worlds(conn).await?,
+    };
+    serde_json::to_vec(&snapshot)
+        .map(|bytes| bytes.len())
+        .map_err(|error| sqlx::Error::Encode(Box::new(error)))
+}
+
+async fn public_worlds(conn: &mut PgConnection) -> Result<Vec<World>, sqlx::Error> {
+    let rows: Vec<WorldRow> = sqlx::query_as(
+        "SELECT w.id::text,
+                 CASE WHEN client_directory_world_name_valid(w.name) THEN w.name
+                      ELSE 'World ' || w.id::text END,
                  (SELECT coalesce(jsonb_agg(jsonb_build_object(
                      'id', c.channel_id, 'name', c.directory_name,
                      'pvp_type', c.directory_pvp_type, 'region', c.directory_region
@@ -192,14 +218,20 @@ impl Directory {
                   ) c)
              FROM (SELECT id, name FROM world_status ORDER BY id LIMIT $2) w
              ORDER BY w.id",
-        )
-        .bind(i64::from(MAX_CHANNELS) + 1)
-        .bind(i64::from(MAX_WORLDS) + 1)
-        .fetch_all(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok((public, roster, worlds))
-    }
+    )
+    .bind(i64::from(MAX_DIRECTORY_CHANNELS) + 1)
+    .bind(i64::from(MAX_DIRECTORY_WORLDS) + 1)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name, Json(channels))| World {
+            id,
+            name,
+            channels,
+            characters: Vec::new(),
+        })
+        .collect())
 }
 
 type WorldRow = (String, String, Json<Vec<Channel>>);

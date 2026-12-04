@@ -14,6 +14,9 @@
 <form method="post">
 <input type="hidden" name="_csrf" value="{{ token }}">
 <button class="op-button op-button--primary" type="submit">{{ self.text("shell-account-export") }}</button>
+{% if journal_available %}
+<button class="op-button" type="submit" formaction="{{ self.journal_action() }}">{{ self.text("shell-account-export-with-journal") }}</button>
+{% endif %}
 </form>
 {% else %}
 <p>{{ self.text("shell-account-export-sudo") }}</p>

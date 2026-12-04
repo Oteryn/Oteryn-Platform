@@ -48,7 +48,9 @@ export const test = browserTest.extend({
         OTERYN_STRIPE_SECRET_KEY_FILE: apiKey,
         OTERYN_STRIPE_WEBHOOK_SECRET_FILE: webhookKey,
         OTERYN_BAZAAR_TIBIA_FUNDING: 'true',
+        // Checkout and the reconciliation worker use the same payments gate.
         OTERYN_REFUNDS_ENABLED: 'false',
+        OTERYN_PAYMENTS_ENABLED: 'true',
       };
       closeBrowser = await startOutboxBrowser({
         upstreamPort: port, caFile, env,

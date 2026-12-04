@@ -97,6 +97,7 @@ pub fn configured_router(pool: sqlx::PgPool, wiki_places_enabled: bool) -> Route
 #[derive(Clone)]
 struct LandingState {
     pool: sqlx::PgPool,
+    enabled: bool,
     source: Option<Arc<dyn Source>>,
 }
 
@@ -112,7 +113,8 @@ fn router_with_source(
 ) -> Router {
     let state = LandingState {
         pool: pool.clone(),
-        source: if enabled { source.clone() } else { None },
+        enabled,
+        source: source.clone(),
     };
     let mut routes = Router::new()
         .route("/{lang}/atlas/bestiary", get(landing))
@@ -182,15 +184,22 @@ async fn landing(
     if query.is_some_and(|value| !value.is_empty()) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let wiki_places = wiki_places.is_none_or(|Extension(link)| link.0);
+    let chrome = chrome.as_ref().map(|Extension(chrome)| chrome);
+    let wiki_places = wiki_places.map_or_else(
+        || chrome.is_some_and(|chrome| chrome.link("wiki-places").is_some()),
+        |Extension(link)| link.0,
+    );
     let Some(account) = session.account_id().await else {
-        let view = if chrome.is_some_and(|Extension(chrome)| chrome.login_mounted) {
+        let view = if chrome.is_some_and(|chrome| chrome.login_mounted) {
             LandingContent::SignIn
         } else {
             LandingContent::Unavailable
         };
         return landing_view(&lang, view, wiki_places);
     };
+    if !state.enabled {
+        return landing_view(&lang, LandingContent::Unavailable, wiki_places);
+    }
     let Some(source) = state.source else {
         return landing_view(&lang, LandingContent::Unavailable, wiki_places);
     };
@@ -269,7 +278,7 @@ async fn page(
     nonce: Option<Extension<CspNonce>>,
     wiki_places: Option<Extension<WikiPlacesLink>>,
 ) -> Response {
-    let wiki_places = wiki_places.is_none_or(|Extension(link)| link.0);
+    let wiki_places = wiki_places.is_some_and(|Extension(link)| link.0);
     let Some(account) = session.account_id().await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -384,7 +393,7 @@ pub async fn show(
     now: u64,
 ) -> Result<String> {
     let (snapshot, map) = load_map(source, account, character, lang, filters, now).await?;
-    render(lang, map, &snapshot, filters, None, "", true)
+    render(lang, map, &snapshot, filters, None, "", false)
 }
 
 async fn load_map(

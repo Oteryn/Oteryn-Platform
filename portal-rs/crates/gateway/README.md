@@ -17,6 +17,7 @@ Configuration:
 | `GATEWAY_NATIVE_PROTOCOL3_ENABLED` | `false`; accepts only `true` or `false`. Effective only when native login is enabled and `OTERYN_ENV` is `testing` or `preprod` |
 | `GATEWAY_TRUSTED_PROXIES` | Empty by default; comma-separated exact proxy IP addresses |
 | `GATEWAY_LISTEN_ADDR` | `0.0.0.0:8080` |
+| `GATEWAY_RELEASE_PORT` | `8082`; on IPv4 loopback in the gateway's network namespace |
 | `GATEWAY_NATIVE_ADMISSION_TIMEOUT` | `5s`, positive and at most `8s` |
 | `GATEWAY_REQUEST_TIMEOUT` | `5s`, positive and at most `30s` (readiness) |
 | `GATEWAY_VERSION` | `dev` |
@@ -30,6 +31,10 @@ against all eleven public status/code/class rows. Readiness probes upstream
 must be read successfully within 4096 bytes and the overall readiness timeout.
 A redirect must supply one destination on the configured scheme, host and port,
 with no user info, query or fragment. Process health stays independent.
+Run `oteryn-portal check-readiness gateway` inside the running gateway's network
+namespace. The release check uses the serving gateway's issuer client and
+protocol settings to probe the issuer's authenticated release endpoint when
+native login is enabled.
 
 For a local TLS proxy in front of the loopback issuer, set
 `OTERYN_PLATFORM_BASE_URL=https://localhost:<proxy-port>` and point

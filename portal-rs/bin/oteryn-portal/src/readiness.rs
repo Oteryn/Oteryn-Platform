@@ -12,13 +12,9 @@ const BUDGET: Duration = Duration::from_secs(2);
 
 pub async fn command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let ready = match args {
-        [role] if role == "gateway" => {
-            gateway(&oteryn_gateway::config::Config::from_env()?).await?
-        }
-        [role] if role == "serve" => {
-            let db = pool()?;
-            tokio::time::timeout(BUDGET, schema(&db)).await??
-        }
+        [role] if role == "gateway" => crate::gateway::check_release().await?,
+        [role] if role == "serve" => serve(false).await?,
+        [role, option] if role == "serve" && option == "--require-signup" => serve(true).await?,
         [role, started] if role == "worker" => {
             // Docker StartedAt is RFC3339. Do not interpret Postgres special values
             // (such as infinity or epoch) or accept a missing incarnation bound.
@@ -32,7 +28,7 @@ pub async fn command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         }
         _ => {
             return Err(
-                "usage: oteryn-portal check-readiness serve|gateway|worker <started-at>".into(),
+                "usage: oteryn-portal check-readiness serve [--require-signup] | gateway | worker <started-at>".into(),
             );
         }
     };
@@ -40,6 +36,19 @@ pub async fn command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
         return Err("release dependency is not ready".into());
     }
     Ok(())
+}
+
+async fn serve(require_signup: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    let db = pool()?;
+    if require_signup {
+        if !crate::registration_delivery::ready() {
+            return Err("registration delivery is not configured".into());
+        }
+        if !oteryn_identity::login::enabled() {
+            return Err("browser login is not configured".into());
+        }
+    }
+    Ok(tokio::time::timeout(BUDGET, schema(&db)).await??)
 }
 
 fn pool() -> Result<PgPool, Box<dyn std::error::Error>> {
@@ -115,16 +124,14 @@ pub fn worker_route(db: PgPool) -> Router {
 }
 
 pub(crate) async fn gateway(
-    config: &oteryn_gateway::config::Config,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    if !config.enabled {
-        return Ok(true);
-    }
-    let mut config = config.clone();
-    config.ready_timeout = config.ready_timeout.min(BUDGET);
-    Ok(oteryn_gateway::issuer::IssuerClient::from_config(&config)?
-        .release_ready(config.protocol3)
-        .await)
+    issuer: &oteryn_gateway::issuer::IssuerClient,
+    enabled: bool,
+    protocol3: bool,
+) -> bool {
+    !enabled
+        || tokio::time::timeout(BUDGET, issuer.release_ready(protocol3))
+            .await
+            .unwrap_or(false)
 }
 
 pub fn issuer_routes(
@@ -205,12 +212,12 @@ async fn issuer(
             let Some(signer) = signer else {
                 return false;
             };
-            if issuer_schema(&db).await.is_err() || signer.check_ready().await.is_err() {
+            if issuer_schema(&db).await.is_err() || signer.release_ready().await.is_err() {
                 return false;
             }
             match recovery {
                 None => true,
-                Some(Some(signer)) => signer.check_ready().await.is_ok(),
+                Some(Some(signer)) => signer.release_ready().await.is_ok(),
                 Some(None) => false,
             }
         })

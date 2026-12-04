@@ -5,8 +5,9 @@ use crate::revisions::{self, Edit, Target};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State},
+    http::{HeaderMap, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -15,6 +16,7 @@ use oteryn_admin::{
     create_receipt::{self, Receipt},
     rbac::{CheckContext, MutationAuthorization, MutationCheck, Permission},
 };
+use oteryn_web::csrf::FormBodyLimit;
 use oteryn_web::ratelimit::{self, PublicGameData, RateLimit, RateLimiter};
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
@@ -108,6 +110,7 @@ impl Options {
             "pl"
         }
     }
+
     fn staff_lang(&self, chrome: Option<&oteryn_ui::Chrome>, headers: &HeaderMap) -> &'static str {
         match self.lang.as_deref() {
             Some("pl") => "pl",
@@ -189,21 +192,40 @@ fn parse_tags(value: &str) -> Result<Vec<&str>, StatusCode> {
     Ok(tags)
 }
 
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_BODY_CHARS: usize = 100_000;
+// Two locales, up to four UTF-8 bytes per character at three URL-encoded
+// bytes each, plus room for field names, tags, timestamps and the CSRF token.
+const EDITOR_FORM_BYTES: usize = 2 * (MAX_TITLE_CHARS + MAX_BODY_CHARS) * 12 + 4_096;
+const ADMIN_NEWS: &str = "/admin/news";
+const ADMIN_NEWS_ITEM: &str = "/admin/news/{id}";
+
 impl Input {
     fn valid(&self) -> bool {
         slug_valid(&self.slug)
             && !self.title.trim().is_empty()
-            && self.title.chars().count() <= 200
+            && self.title.chars().count() <= MAX_TITLE_CHARS
             && !self.body.trim().is_empty()
-            && self.body.chars().count() <= 100000
-            && self.title_pl.chars().count() <= 200
-            && self.body_pl.chars().count() <= 100000
+            && self.body.chars().count() <= MAX_BODY_CHARS
+            && self.title_pl.chars().count() <= MAX_TITLE_CHARS
+            && self.body_pl.chars().count() <= MAX_BODY_CHARS
             && (self.translation_published_at.is_empty()
                 || (!self.title_pl.trim().is_empty() && !self.body_pl.trim().is_empty()))
     }
 }
+const DEFAULT_PUBLIC_ORIGIN: &str = "http://localhost:3000";
+
+#[derive(Clone)]
+struct PublicOrigin(String);
+
+impl PublicOrigin {
+    fn new(origin: &str) -> Self {
+        Self(origin.trim_end_matches('/').to_owned())
+    }
+}
+
 pub fn public_router(pool: PgPool) -> Router {
-    public_router_at(pool, "http://localhost:3000")
+    public_router_at(pool, DEFAULT_PUBLIC_ORIGIN)
 }
 
 fn public_router_at(pool: PgPool, origin: &str) -> Router {
@@ -226,44 +248,81 @@ fn public_router_at(pool: PgPool, origin: &str) -> Router {
             ratelimit::supply,
         ))
         .with_state(pool)
-        .layer(Extension(public::FeedOrigin(
-            origin.trim_end_matches('/').to_owned(),
-        )))
+        .layer(Extension(PublicOrigin::new(origin)))
         .merge(discussion)
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::from_fn(headers))
 }
 pub fn admin_router(pool: PgPool) -> Router {
-    admin_router_at(pool, "http://localhost:3000")
+    admin_router_at(pool, DEFAULT_PUBLIC_ORIGIN)
 }
 
-fn admin_router_at(pool: PgPool, public_origin: &str) -> Router {
-    let discussions = discussion::staff_routes(pool.clone(), public_origin);
+fn admin_router_at(pool: PgPool, origin: &str) -> Router {
+    let discussions =
+        discussion::staff_routes(pool.clone()).layer(Extension(PublicOrigin::new(origin)));
+    let editor_limit = DefaultBodyLimit::max(EDITOR_FORM_BYTES);
     Router::new()
-        .route("/admin/news", get(admin_index).post(create))
+        .route(
+            ADMIN_NEWS,
+            get(admin_index).merge(post(create).route_layer(editor_limit)),
+        )
         .route("/admin/news/create", get(new))
         .route("/admin/news/{id}/edit", get(edit))
         .route("/admin/news/{id}/revisions", get(history))
         .route("/admin/news/{id}/revisions/{source}/restore", post(restore))
         .route("/admin/news/{id}/preview/{lang}/{revision}", get(preview))
-        .route("/admin/news/{id}", post(update).put(update).delete(delete))
+        .route(
+            ADMIN_NEWS_ITEM,
+            post(update)
+                .put(update)
+                .route_layer(editor_limit)
+                .delete(delete),
+        )
         .route("/admin/news/{id}/delete", post(delete))
         .with_state(pool)
         .merge(discussions)
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::from_fn(headers))
 }
+fn with_editor_csrf_limit(routes: Router) -> Router {
+    // Install the budget outside the staff guard so its CSRF verifier sees it.
+    routes.route_layer(middleware::from_fn(
+        |mut request: Request, next: Next| async move {
+            let path = request
+                .extensions()
+                .get::<MatchedPath>()
+                .map(MatchedPath::as_str);
+            if matches!(
+                (request.method(), path),
+                (&Method::POST, Some(ADMIN_NEWS | ADMIN_NEWS_ITEM))
+                    | (&Method::PUT, Some(ADMIN_NEWS_ITEM))
+            ) {
+                request
+                    .extensions_mut()
+                    .insert(FormBodyLimit(EDITOR_FORM_BYTES));
+            }
+            next.run(request).await
+        },
+    ))
+}
+
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    let origin =
-        std::env::var("OTERYN_PUBLIC_ORIGIN").unwrap_or_else(|_| "http://localhost:3000".into());
+    configured_router_from(pool, &|key| std::env::var(key).ok())
+}
+
+fn configured_router_from(
+    pool: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let origin = lookup("OTERYN_PUBLIC_ORIGIN").unwrap_or_else(|| DEFAULT_PUBLIC_ORIGIN.into());
     oteryn_web::seo::Seo::new(&origin, false)?;
-    Ok(
-        public_router_at(pool.clone(), &origin).merge(oteryn_admin::web::configured_guard(
-            admin_router_at(pool.clone(), &origin),
-            pool,
-            Permission::ManageNews,
-        )?),
-    )
+    let admin = oteryn_admin::web::configured_guard_from(
+        admin_router_at(pool.clone(), &origin),
+        pool.clone(),
+        Permission::ManageNews,
+        lookup,
+    )?;
+    Ok(public_router_at(pool, &origin).merge(with_editor_csrf_limit(admin)))
 }
 fn language(lang: &str) -> Result<(), StatusCode> {
     if matches!(lang, "pl" | "en") {
@@ -315,12 +374,29 @@ fn excerpt(body: &str, limit: usize) -> String {
     let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
     format!("{}…", cut.trim_end_matches([',', '.', ';', ':', '-', '–']))
 }
+pub(crate) fn public_language(explicit: Option<&str>, headers: &HeaderMap) -> &'static str {
+    match explicit {
+        Some("en") => "en",
+        Some("pl") => "pl",
+        _ => oteryn_web::Language::negotiate(headers).code(),
+    }
+}
+
 async fn show(
     State(pool): State<PgPool>,
     Path(slug): Path<String>,
     Query(q): Query<Options>,
-) -> Result<Html<String>, StatusCode> {
-    article(&pool, q.lang(), &slug).await
+    headers: HeaderMap,
+) -> Response {
+    let lang = public_language(q.lang.as_deref(), &headers);
+    (
+        [
+            (header::CONTENT_LANGUAGE, lang),
+            (header::VARY, "Accept-Language, Cookie"),
+        ],
+        article(&pool, lang, &slug).await,
+    )
+        .into_response()
 }
 async fn local_show(
     State(pool): State<PgPool>,
@@ -808,9 +884,10 @@ async fn restore(
     Extension(context): Extension<CheckContext>,
     Extension(auth): Extension<MutationAuthorization>,
     Path((id, source)): Path<(Uuid, i64)>,
+    (headers, chrome): (HeaderMap, Option<Extension<oteryn_ui::Chrome>>),
     Form(form): Form<revisions::Restore<String>>,
 ) -> Result<Response, StatusCode> {
-    save_change(
+    match save_change(
         &pool,
         &auth,
         context,
@@ -818,6 +895,18 @@ async fn restore(
         Edit::Restore { source, form },
     )
     .await
+    {
+        Err(StatusCode::GONE) => {
+            let lang = editorial::staff_language(chrome.as_deref(), &headers);
+            Ok(editorial::form_error(
+                lang,
+                StatusCode::CONFLICT,
+                "news-restore-media-unavailable",
+                &format!("/admin/news/{id}/edit?lang={lang}"),
+            ))
+        }
+        result => result,
+    }
 }
 
 async fn create(
@@ -907,22 +996,57 @@ async fn save_change(
     id: Option<Uuid>,
     change: Edit<Input, String>,
 ) -> Result<Response, StatusCode> {
-    let media_id = match &change {
+    let submitted_media = match &change {
         Edit::Save(input) => input.media_id.as_deref(),
         Edit::Restore { .. } => None,
     }
-    .filter(|field| !field.is_empty())
-    .map(str::parse::<Uuid>)
+    .map(|field| {
+        if field.is_empty() {
+            Ok(None)
+        } else {
+            field.parse::<Uuid>().map(Some)
+        }
+    })
     .transpose()
     .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     let mut tx = pool.begin().await.map_err(unavailable)?;
+    // Revisions are immutable. Resolve the attachment before locking the news
+    // row so restore follows the same media-before-news order as media deletion.
+    let snapshot = if let (Edit::Restore { source, .. }, Some(id)) = (&change, id) {
+        oteryn_admin::rbac::mutation_budget(&mut tx)
+            .await
+            .map_err(unavailable)?;
+        Some(Target::News(id).snapshot(&mut tx, *source).await)
+    } else {
+        None
+    };
+    let restored_media = snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.as_ref().ok())
+        .map(|snapshot| {
+            let field = &snapshot["media_id"];
+            if field.is_null() {
+                // Baselines captured before the media column also had no attachment.
+                Ok(None)
+            } else {
+                field
+                    .as_str()
+                    .and_then(|id| id.parse::<Uuid>().ok())
+                    .map(Some)
+                    .ok_or(StatusCode::UNPROCESSABLE_ENTITY)
+            }
+        })
+        .transpose();
+    let locked_media = submitted_media
+        .or(restored_media.as_ref().ok().copied().flatten())
+        .flatten();
     oteryn_admin::rbac::authorize_mutation_with_resources(
         &mut tx,
         &[context.account],
         move |connection| {
             Box::pin(async move {
                 sqlx::query("SELECT id FROM media WHERE id=$1 FOR KEY SHARE")
-                    .bind(media_id)
+                    .bind(locked_media)
                     .execute(&mut *connection)
                     .await?;
                 sqlx::query("SELECT id FROM news WHERE id=$1 FOR UPDATE")
@@ -973,9 +1097,8 @@ async fn save_change(
             }
             let id = id.ok_or(StatusCode::BAD_REQUEST)?;
             verify_revision(&mut tx, id, &form.expected_revision).await?;
-            let snapshot = Target::News(id)
-                .snapshot(&mut tx, source)
-                .await
+            let snapshot = snapshot
+                .ok_or(StatusCode::BAD_REQUEST)?
                 .map_err(revisions::Error::status)?;
             let value = |field| revisions::value(&snapshot, field);
             (
@@ -1020,8 +1143,11 @@ async fn save_change(
     if !input.valid() {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
+    let media = submitted_media.or(restored_media?);
     let mut permissions = vec![Permission::Access, Permission::ManageNews];
-    if input.media_id.is_some() && before["media_id"] != json!(media_id) {
+    if let Some(media_id) = media
+        && before["media_id"] != json!(media_id)
+    {
         auth.check(&mut tx, context, Permission::ManageMedia)
             .await
             .map_err(crate::media::authorization_status)?;
@@ -1105,7 +1231,7 @@ async fn save_change(
                 is_changelog.unwrap_or_default(),
                 tags.as_deref().unwrap_or_default(),
                 end,
-                media_id,
+                media.flatten(),
             ]),
         )
         .await
@@ -1138,13 +1264,24 @@ async fn save_change(
         .await
         .map_err(storage)?
     };
-    let media_id: Option<Uuid> = if input.media_id.is_some() {
+    let media_id: Option<Uuid> = if let Some(media_id) = media {
         sqlx::query_scalar("UPDATE news SET media_id=$2 WHERE id=$1 RETURNING media_id")
             .bind(id)
             .bind(media_id)
             .fetch_one(&mut *tx)
             .await
-            .map_err(storage)?
+            .map_err(|error| {
+                if restored_from.is_some()
+                    && error.as_database_error().is_some_and(|db| {
+                        db.is_foreign_key_violation()
+                            && db.constraint() == Some("news_media_id_fkey")
+                    })
+                {
+                    StatusCode::GONE
+                } else {
+                    storage(error)
+                }
+            })?
     } else {
         sqlx::query_scalar("SELECT media_id FROM news WHERE id=$1")
             .bind(id)

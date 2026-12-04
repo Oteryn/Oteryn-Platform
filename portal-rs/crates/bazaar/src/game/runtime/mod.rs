@@ -374,6 +374,9 @@ impl Runtime {
         listing.validate(now).map_err(core_error)?;
         let listing_id = oteryn_core::new_id();
         let deposit = if kind == Kind::Character {
+            if !self.character_listings_available(&mut tx).await? {
+                return Err(Error::Unavailable);
+            }
             let amount = self.character_deposit_quote(&mut tx, actor).await?;
             if require_quote
                 && !super::listing_deposit::browser_quote_matches(
@@ -426,6 +429,15 @@ impl Runtime {
         tx.commit().await?;
         Ok(listing_id)
     }
+    async fn character_listings_available(&self, db: &mut PgConnection) -> Result<bool, Error> {
+        let Some(since) = self.config.fence.character_history_complete_since else {
+            return Ok(false);
+        };
+        Ok(self.config.escrow_account.is_some()
+            && since != 0
+            && since <= now(db).await?.saturating_sub(self.config.cooldown_seconds))
+    }
+
     async fn character_deposit_quote(
         &self,
         db: &mut PgConnection,
@@ -701,6 +713,46 @@ fn coins() -> String {
     "COINS".into()
 }
 
+#[derive(Debug, Default)]
+struct ListingControls {
+    resume: bool,
+    cancel: bool,
+    funding_pending: bool,
+}
+
+impl ListingControls {
+    fn can_cancel(&self) -> bool {
+        self.cancel && !self.funding_pending
+    }
+
+    async fn read(db: &mut PgConnection, listing: &Listing) -> Result<Self, Error> {
+        let (refused, cancelling, funding_pending): (bool, bool, bool) = sqlx::query_as(
+            "SELECT refusal_code IS NOT NULL, cancel_requested,
+                EXISTS(SELECT 1 FROM bazaar_authority_gold_bids g
+                    WHERE g.listing_id=a.listing_id AND g.phase IN ('pending','releasing'))
+             FROM bazaar_authority_assets a WHERE a.listing_id=$1",
+        )
+        .bind(listing.id)
+        .fetch_optional(db)
+        .await?
+        .ok_or(Error::NotFound)?;
+        let cancel = crate::lifecycle::transition(
+            crate::lifecycle::Current::Listing(listing.state),
+            crate::lifecycle::Event::CancelRequest,
+            crate::lifecycle::Context {
+                has_leader: listing.leader.is_some(),
+                ..Default::default()
+            },
+        )
+        .is_ok();
+        Ok(Self {
+            resume: listing.state == crate::State::Draft && !refused && !cancelling,
+            cancel: cancel && !cancelling,
+            funding_pending,
+        })
+    }
+}
+
 impl Runtime {
     pub async fn control(
         &self,
@@ -736,38 +788,31 @@ impl Runtime {
         if let Some(row)=sqlx::query("SELECT listing_id,actor,action FROM bazaar_authority_browser_requests WHERE request_id=$1").bind(request).fetch_optional(&mut *tx).await? {
             if row.try_get::<Uuid,_>("listing_id")?!=listing || row.try_get::<Uuid,_>("actor")?!=actor || row.try_get::<String,_>("action")?!=action{return Err(Error::Conflict);}return Ok(());
         }
+        let controls = ListingControls::read(&mut tx, &l).await?;
         if action == "resume" {
-            if !self
-                .accounts(Some(hash))
-                .state(&mut tx, actor)
-                .await
-                .map_err(core_error)?
-                .ok_or(Error::Denied)?
-                .allows_listing()
+            if !controls.resume
+                || !self
+                    .accounts(Some(hash))
+                    .state(&mut tx, actor)
+                    .await
+                    .map_err(core_error)?
+                    .ok_or(Error::Denied)?
+                    .allows_listing()
             {
                 return Err(Error::Denied);
             }
             sqlx::query("UPDATE bazaar_authority_assets SET session_hash=$2 WHERE listing_id=$1 AND refusal_code IS NULL").bind(listing).bind(hash.to_vec()).execute(&mut *tx).await?;
         } else {
-            if !self
-                .accounts(None)
-                .safe_return(&mut tx, actor)
-                .await
-                .map_err(core_error)?
+            if !controls.cancel
+                || !self
+                    .accounts(None)
+                    .safe_return(&mut tx, actor)
+                    .await
+                    .map_err(core_error)?
             {
                 return Err(Error::Denied);
             }
-            crate::lifecycle::transition(
-                crate::lifecycle::Current::Listing(l.state),
-                crate::lifecycle::Event::CancelRequest,
-                crate::lifecycle::Context {
-                    has_leader: l.leader.is_some(),
-                    ..Default::default()
-                },
-            )
-            .map_err(|_| Error::Denied)?;
-            let pending:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_authority_gold_bids WHERE listing_id=$1 AND phase IN ('pending','releasing'))").bind(listing).fetch_one(&mut *tx).await?;
-            if pending {
+            if controls.funding_pending {
                 return Err(Error::Unavailable);
             }
             sqlx::query(

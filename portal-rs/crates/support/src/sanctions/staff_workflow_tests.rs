@@ -127,13 +127,19 @@ async fn postgres_staff_withdraw_pending_sanction(
     let sanction = Uuid::now_v7();
     let backend = backend(pool, false)?;
     execute(pool, auth, &backend, proposer, sanction, 1, create).await?;
-    let app = crate::tickets::configured_staff_router_from(pool.clone(), &|key| match key {
-        "OTERYN_ADMIN_PANEL" | "OTERYN_ACCOUNT_MFA" => Some("true".into()),
-        "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
-        "OTERYN_MFA_KEY" | "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("07".repeat(32)),
-        "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.example.test/unsubscribe".into()),
-        _ => None,
-    })?;
+    let app = crate::tickets::configured_staff_router_from(
+        pool.clone(),
+        &|key| match key {
+            "OTERYN_ADMIN_PANEL" | "OTERYN_ACCOUNT_MFA" => Some("true".into()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" | "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("07".repeat(32)),
+            "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => {
+                Some("https://portal.example.test/unsubscribe".into())
+            }
+            _ => None,
+        },
+        false,
+    )?;
     let path = format!("/admin/moderation/enforcement/{sanction}");
     let session = |actor| async move {
         let proof = crate::test_staff::proof(pool, actor).await?;
@@ -463,7 +469,7 @@ async fn typed_appeals(
         assert_eq!(latest, (display_revision + 1, true));
         let commands: Vec<(Uuid, Value)> = sqlx::query_as("SELECT operation_id,convert_from(command,'UTF8')::jsonb FROM support_enforcement_commands WHERE sanction_stream_id=$1 AND intent='REVOKE'")
             .bind(stream).fetch_all(pool).await?;
-        assert_eq!(commands.len(), usize::from(should_revoke));
+        assert_eq!(commands.len(), usize::from(issue));
         if let [(operation, command)] = commands.as_slice() {
             assert_eq!(command["operation_id"], operation.to_string());
             assert_eq!(command["sanction_stream_id"], stream.to_string());

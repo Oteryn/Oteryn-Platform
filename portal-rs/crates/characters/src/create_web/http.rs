@@ -53,6 +53,9 @@ struct Web<S, F> {
     marker: PhantomData<S>,
 }
 
+/// Fixed login continuation for the localized create form.
+pub const LOGIN_CONTINUATION: &str = "continue=character-create";
+
 static EXCHANGE_AUTHORITY: OnceLock<Option<String>> = OnceLock::new();
 
 impl Settings {
@@ -62,7 +65,7 @@ impl Settings {
             .get_or_init(|| exchange.available().then_some(exchange.source_authority));
     }
 
-    pub(crate) fn exchange_ready(&self) -> bool {
+    pub fn exchange_ready(&self) -> bool {
         self.available()
             && EXCHANGE_AUTHORITY.get().and_then(Option::as_deref)
                 == Some(self.commands.source_authority.as_str())
@@ -162,6 +165,12 @@ where
 {
     locale(&lang)?;
     let context = context(&state, session, SessionAction::Take).await?;
+    if context.account_id.is_none()
+        && state.creation.available()
+        && oteryn_identity::login::enabled()
+    {
+        return Ok(redirect(format!("/{lang}/login?{LOGIN_CONTINUATION}")));
+    }
     let account = account(&context)?;
     if !state.creation.available() {
         return Ok(page::notice(&lang, StatusCode::OK, "unavailable"));

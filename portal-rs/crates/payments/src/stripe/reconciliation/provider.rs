@@ -1,7 +1,4 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Mutex,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -15,6 +12,15 @@ const PAGE_SIZE: usize = 50;
 const MAX_REFUND_PAGES: usize = 20;
 const MAX_PAGES: usize = 32;
 pub(super) const MAX_LOOKUPS: usize = 64;
+const REFUND_REVISITS: i64 = 8;
+
+#[derive(Default)]
+pub(super) struct RefundActivity {
+    pub(super) pending: BTreeMap<String, String>,
+    pub(super) terminal: BTreeMap<String, Option<String>>,
+    charges: BTreeSet<String>,
+    refreshed: BTreeSet<String>,
+}
 
 #[derive(Deserialize, Serialize)]
 struct List<T> {
@@ -77,30 +83,15 @@ pub(super) struct Scan<'a> {
     provider: &'a StripeProvider,
     merchant: &'a str,
     window: Window,
-    readbacks: Mutex<BTreeMap<String, serde_json::Value>>,
 }
 
 impl<'a> Scan<'a> {
-    pub(super) async fn load(
-        provider: &'a StripeProvider,
-        merchant: &'a str,
-        window: Window,
-    ) -> Result<Self, Error> {
-        let saved: Vec<(String, serde_json::Value)> = sqlx::query_as(
-            "SELECT resource,evidence FROM stripe_reconciliation_readbacks
-             WHERE environment=$1 AND merchant=$2 AND window_end=$3",
-        )
-        .bind(&provider.environment)
-        .bind(merchant)
-        .bind(window.end)
-        .fetch_all(&provider.pool)
-        .await?;
-        Ok(Self {
+    pub(super) fn new(provider: &'a StripeProvider, merchant: &'a str, window: Window) -> Self {
+        Self {
             provider,
             merchant,
             window,
-            readbacks: Mutex::new(saved.into_iter().collect()),
-        })
+        }
     }
 
     async fn read<T: DeserializeOwned + Serialize>(
@@ -109,12 +100,21 @@ impl<'a> Scan<'a> {
         validate: impl FnOnce(&Option<T>) -> Result<(), Error> + Send,
     ) -> Result<Option<T>, Error> {
         let provider = self.provider;
-        let saved = self
-            .readbacks
-            .lock()
-            .map_err(|_| Error::Unavailable)?
-            .get(resource)
-            .cloned();
+        let saved: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT evidence FROM stripe_reconciliation_readbacks
+             WHERE environment=$1 AND merchant=$2 AND window_end=$3 AND resource=$4
+             UNION ALL
+             SELECT page FROM stripe_reconciliation_pages
+             WHERE environment=$1 AND merchant=$2 AND window_start=$5 AND resource=$4
+               AND observed_at > clock_timestamp()-interval '6 hours' LIMIT 1",
+        )
+        .bind(&provider.environment)
+        .bind(self.merchant)
+        .bind(self.window.end)
+        .bind(resource)
+        .bind(self.window.start)
+        .fetch_optional(&provider.pool)
+        .await?;
         if let Some(saved) = saved {
             let result = serde_json::from_value(saved).map_err(|_| Error::Unavailable)?;
             validate(&result)?;
@@ -136,10 +136,6 @@ impl<'a> Scan<'a> {
         )
         .bind(&provider.environment).bind(self.merchant).bind(self.window.end).bind(resource)
         .bind(&evidence).execute(&provider.pool).await?;
-        self.readbacks
-            .lock()
-            .map_err(|_| Error::Unavailable)?
-            .insert(resource.to_owned(), evidence);
         Ok(result)
     }
 
@@ -153,6 +149,7 @@ impl<'a> Scan<'a> {
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
         let mut cursor: Option<String> = None;
+        let mut limit = PAGE_SIZE;
         let page_budget = if endpoint == "refunds" {
             MAX_REFUND_PAGES
         } else {
@@ -160,11 +157,18 @@ impl<'a> Scan<'a> {
         };
         for _ in 0..page_budget {
             let after = cursor.as_deref();
-            let page = self
-                .list_page(endpoint, params, after, PAGE_SIZE, |page: &List<T>| {
-                    page.validate_ids(after, &id, prefix, &mut seen)
-                })
-                .await?;
+            let page = loop {
+                match self
+                    .list_page(endpoint, params, after, limit, |page: &List<T>| {
+                        page.validate_ids(after, &id, prefix, &mut seen)
+                    })
+                    .await
+                {
+                    Err(Error::ProviderResponseTooLarge) if limit > 1 => limit /= 2,
+                    Err(Error::ProviderResponseTooLarge) => return Err(Error::Unavailable.into()),
+                    result => break result?,
+                }
+            };
             cursor = page.data.last().map(|item| id(item).to_owned());
             rows.extend(page.data);
             if !page.has_more {
@@ -207,14 +211,21 @@ impl<'a> Scan<'a> {
         endpoint: &str,
         params: &[(&str, &str)],
         after: Option<&str>,
-        limit: usize,
+        mut limit: usize,
         (id, prefix): (impl Fn(&T) -> &str + Sync, &str),
     ) -> Result<(List<T>, Option<String>), Error> {
-        let page = self
-            .list_page(endpoint, params, after, limit, |page: &List<T>| {
-                page.validate_ids(after, &id, prefix, &mut BTreeSet::new())
-            })
-            .await?;
+        let page = loop {
+            match self
+                .list_page(endpoint, params, after, limit, |page: &List<T>| {
+                    page.validate_ids(after, &id, prefix, &mut BTreeSet::new())
+                })
+                .await
+            {
+                Err(Error::ProviderResponseTooLarge) if limit > 1 => limit /= 2,
+                Err(Error::ProviderResponseTooLarge) => return Err(Error::Unavailable),
+                result => break result?,
+            }
+        };
         let next = if page.has_more {
             page.data.last().map(|row| id(row).to_owned())
         } else {
@@ -227,7 +238,7 @@ impl<'a> Scan<'a> {
         &self,
         window: Window,
         cursor: &PageCursor,
-    ) -> Result<(BTreeMap<Key, Remote>, Option<String>), Error> {
+    ) -> Result<(BTreeMap<Key, Remote>, RefundActivity, Option<String>), Error> {
         let start = window.start.unix_timestamp().to_string();
         let end = window.end.unix_timestamp().to_string();
         let created = [
@@ -241,6 +252,7 @@ impl<'a> Scan<'a> {
         ];
         let after = cursor.after.as_deref();
         let mut facts = BTreeMap::new();
+        let mut refunds = RefundActivity::default();
         let next = match cursor.source {
             PageSource::Charges => {
                 let (page, next) = self
@@ -269,8 +281,13 @@ impl<'a> Scan<'a> {
                         (|row: &Refund| &row.id, "re_"),
                     )
                     .await?;
-                let charges = refund_charges(page.data)?;
-                for charge in charges {
+                refunds = self
+                    .refund_activity(
+                        page.data,
+                        window.start == self.window.start && after.is_none(),
+                    )
+                    .await?;
+                for charge in std::mem::take(&mut refunds.charges) {
                     let key = ("refund", charge);
                     let fact = self.lookup_fact(&key).await?.ok_or(Error::Unavailable)?;
                     facts.insert(key, fact);
@@ -288,7 +305,10 @@ impl<'a> Scan<'a> {
                     )
                     .await?;
                 for dispute in page.data {
-                    facts.insert(("dispute", dispute.id.clone()), self.dispute_fact(dispute)?);
+                    facts.insert(
+                        ("dispute", dispute.id.clone()),
+                        self.dispute_fact(&dispute)?,
+                    );
                 }
                 next
             }
@@ -313,13 +333,13 @@ impl<'a> Scan<'a> {
             }
             PageSource::Local => return Err(Error::InvalidInput),
         };
-        Ok((facts, next))
+        Ok((facts, refunds, next))
     }
 
     pub(super) async fn list_facts(
         &self,
         window: Window,
-    ) -> Result<BTreeMap<Key, Remote>, ScanError> {
+    ) -> Result<(BTreeMap<Key, Remote>, RefundActivity), ScanError> {
         let start = window.start.unix_timestamp().to_string();
         let end = window.end.unix_timestamp().to_string();
         let created = [
@@ -340,19 +360,24 @@ impl<'a> Scan<'a> {
             tokio::try_join!(charges, refunds, disputes, payouts)?;
 
         let mut facts = BTreeMap::new();
-        let mut refund_charges = refund_charges(refunds)?;
+        let mut refunds = self
+            .refund_activity(refunds, window.start == self.window.start)
+            .await?;
+        let mut refund_charges = std::mem::take(&mut refunds.charges);
         for charge in &charges {
             if let Some(fact) = self.charge_fact(charge, "charge")? {
                 facts.insert(("charge", charge.id.clone()), fact);
             }
-            if refund_charges.remove(&charge.id) {
+            if !refunds.refreshed.contains(&charge.id) && refund_charges.remove(&charge.id) {
                 let fact = self
                     .charge_fact(charge, "refund")?
                     .ok_or(Error::Unavailable)?;
                 facts.insert(("refund", charge.id.clone()), fact);
             }
         }
-        if refund_charges.len() > MAX_LOOKUPS || payouts.len() > MAX_LOOKUPS {
+        if refund_charges.len().saturating_sub(refunds.refreshed.len()) > MAX_LOOKUPS
+            || payouts.len() > MAX_LOOKUPS
+        {
             return Err(ScanError::Capacity);
         }
         // The ledger records cumulative refunded principal per charge. A refund
@@ -363,13 +388,88 @@ impl<'a> Scan<'a> {
             facts.insert(key, fact);
         }
         for dispute in disputes {
-            facts.insert(("dispute", dispute.id.clone()), self.dispute_fact(dispute)?);
+            facts.insert(
+                ("dispute", dispute.id.clone()),
+                self.dispute_fact(&dispute)?,
+            );
         }
         for payout in payouts {
             let id = payout.id.clone();
             facts.insert(("payout", id), self.payout_fact(payout).await?);
         }
-        Ok(facts)
+        Ok((facts, refunds))
+    }
+
+    async fn refund_activity(
+        &self,
+        refunds: Vec<Refund>,
+        revisit: bool,
+    ) -> Result<RefundActivity, Error> {
+        let mut activity = RefundActivity::default();
+        let mut observed: BTreeMap<_, _> = refunds
+            .into_iter()
+            .map(|refund| (refund.id.clone(), refund))
+            .collect();
+        if revisit {
+            let outstanding: Vec<(String, String)> = sqlx::query_as(
+                "SELECT refund_id,capture_id FROM stripe_reconciliation_pending_refunds
+                 WHERE environment=$1 AND merchant=$2 ORDER BY last_checked,refund_id LIMIT $3",
+            )
+            .bind(&self.provider.environment)
+            .bind(self.merchant)
+            .bind(REFUND_REVISITS)
+            .fetch_all(&self.provider.pool)
+            .await?;
+            for (id, capture) in outstanding {
+                if !stripe_id(&id, "re_") || !stripe_id(&capture, "ch_") {
+                    return Err(Error::Unavailable);
+                }
+                let refund: Refund = self
+                    .read(&format!("refunds/{id}"), |record: &Option<Refund>| {
+                        if record.as_ref().is_some_and(|refund| {
+                            refund.id == id
+                                && refund.charge.as_deref() == Some(&capture)
+                                && refund_status(&refund.status)
+                        }) {
+                            Ok(())
+                        } else {
+                            Err(Error::Unavailable)
+                        }
+                    })
+                    .await?
+                    .ok_or(Error::Unavailable)?;
+                if refund.status == "succeeded" {
+                    activity.refreshed.insert(capture);
+                }
+                observed.insert(id, refund);
+            }
+        }
+        for (id, refund) in observed {
+            match refund.status.as_str() {
+                "succeeded" => {
+                    let capture = refund
+                        .charge
+                        .filter(|id| stripe_id(id, "ch_"))
+                        .ok_or(Error::Unavailable)?;
+                    activity.charges.insert(capture.clone());
+                    activity.terminal.insert(id, Some(capture));
+                }
+                "pending" | "requires_action" => {
+                    activity.pending.insert(
+                        id,
+                        refund
+                            .charge
+                            .filter(|id| stripe_id(id, "ch_"))
+                            .ok_or(Error::Unavailable)?,
+                    );
+                }
+                "failed" | "canceled" => {
+                    activity.terminal.insert(id, refund.charge);
+                }
+                _ => return Err(Error::Unavailable),
+            }
+        }
+        Ok(activity)
     }
 
     pub(super) async fn lookup_fact(&self, key: &Key) -> Result<Option<Remote>, Error> {
@@ -395,8 +495,11 @@ impl<'a> Scan<'a> {
             "dispute" if stripe_id(id, "dp_") => {
                 let Some(dispute) = self
                     .read(&format!("disputes/{id}"), |dispute: &Option<Dispute>| {
-                        if dispute.as_ref().is_some_and(|dispute| &dispute.id != id) {
-                            return Err(Error::Unavailable);
+                        if let Some(dispute) = dispute {
+                            if &dispute.id != id {
+                                return Err(Error::Unavailable);
+                            }
+                            self.dispute_fact(dispute)?;
                         }
                         Ok(())
                     })
@@ -404,7 +507,7 @@ impl<'a> Scan<'a> {
                 else {
                     return Ok(None);
                 };
-                Ok(Some(self.dispute_fact(dispute)?))
+                Ok(Some(self.dispute_fact(&dispute)?))
             }
             _ => Err(Error::InvalidInput),
         }
@@ -435,7 +538,7 @@ impl<'a> Scan<'a> {
         }))
     }
 
-    fn dispute_fact(&self, dispute: Dispute) -> Result<Remote, Error> {
+    fn dispute_fact(&self, dispute: &Dispute) -> Result<Remote, Error> {
         if dispute.livemode != self.provider.live || !stripe_id(&dispute.charge, "ch_") {
             return Err(Error::Unavailable);
         }
@@ -445,7 +548,7 @@ impl<'a> Scan<'a> {
             fact: fact(
                 dispute.amount,
                 &dispute.currency,
-                Some(dispute.charge),
+                Some(dispute.charge.clone()),
                 Some(status),
             )?,
             statement: None,
@@ -547,17 +650,11 @@ impl<T> List<T> {
     }
 }
 
-fn refund_charges(refunds: Vec<Refund>) -> Result<BTreeSet<String>, Error> {
-    refunds
-        .into_iter()
-        .filter(|refund| refund.status == "succeeded")
-        .map(|refund| {
-            refund
-                .charge
-                .filter(|id| stripe_id(id, "ch_"))
-                .ok_or(Error::Unavailable)
-        })
-        .collect()
+fn refund_status(status: &str) -> bool {
+    matches!(
+        status,
+        "succeeded" | "pending" | "requires_action" | "failed" | "canceled"
+    )
 }
 
 fn fact(

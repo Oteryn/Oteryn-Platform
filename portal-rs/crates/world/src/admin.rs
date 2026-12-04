@@ -903,7 +903,12 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         if active == Some(form.version) {
             return Err(StatusCode::CONFLICT);
         }
-        sqlx::query("UPDATE world_active_version SET version_id=$1,previous_version_id=$2,updated_at=now() WHERE singleton").bind(form.version).bind(active).execute(&mut *tx).await.map_err(unavailable)?;
+        crate::store::switch_active(&mut tx, form.version, active)
+            .await
+            .map_err(|error| match error {
+                crate::WorldError::ReleasedPuzzles => StatusCode::CONFLICT,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            })?;
         (
             form.version.to_string(),
             json!({"version":active}),

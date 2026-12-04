@@ -292,13 +292,16 @@ async fn exercise_reads(
     );
     let requests = poll(internal).await?;
     assert_eq!(requests.len(), 2);
+    let mut page_sources = Vec::new();
     for request in requests {
         let value = match request.operation.as_str() {
             "player.inventory.get" => {
-                json!({"items":[{"instance_id":"verified-item","type_id":42,"parent_id":null,"location":"bag","count":"2"}],"stash_balances":[{"type_id":99,"count":"9007199254740993"}],"next_cursor":null})
+                page_sources.push(("inventory_after", request.request_id, "inventory-cursor"));
+                json!({"items":[{"instance_id":"verified-item","type_id":42,"parent_id":null,"location":"bag","count":"2"}],"stash_balances":[{"type_id":99,"count":"9007199254740993"}],"next_cursor":"inventory-cursor"})
             }
             "sanction.list" => {
-                json!({"sanctions":[{"sanction_id":"verified-sanction","account_ref":null,"character_id":"c-1","kind":"warning","active":true,"starts_at":"2026-11-15T00:00:00Z","expires_at":null}],"next_cursor":null})
+                page_sources.push(("sanctions_after", request.request_id, "sanctions-cursor"));
+                json!({"sanctions":[{"sanction_id":"verified-sanction","account_ref":null,"character_id":"c-1","kind":"warning","active":true,"starts_at":"2026-11-15T00:00:00Z","expires_at":null}],"next_cursor":"sanctions-cursor"})
             }
             _ => return Err(missing().into()),
         };
@@ -308,6 +311,56 @@ async fn exercise_reads(
     assert!(html.contains("verified-item") && html.contains("verified-sanction"));
     assert!(html.contains("Stash · 99 · 9007199254740993"));
     if check_correlation {
+        let path = "/admin/console/players?lang=en&character=c-4";
+        browser_get(&reads, cookie, path).await?;
+        let mut requests = poll(internal).await?;
+        assert_eq!(requests.len(), 1);
+        let request = requests.pop().ok_or_else(missing)?;
+        assert_eq!(request.operation, "player.character.get");
+        answer(internal,agent_key,request,json!({"character_id":"c-4","world_id":"world-a","name":"Inventory Refusal Knight","level":42,"vocation":"knight","skills":[],"position":{"x":1,"y":2,"z":3},"online":false,"premium":true,"guild":null,"house":null,"bank_balance":"123","last_logins":[],"sanctions":[]})).await?;
+        browser_get(&reads, cookie, path).await?;
+        let requests = poll(internal).await?;
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            if request.operation == "player.inventory.get" {
+                let mut result = signed_result(agent_key, &request, Value::Null)?;
+                result.status = signer::Status::Rejected;
+                result.error = Some(signer::ResultError {
+                    code: "ADM_PRECONDITION_FAILED".into(),
+                    message: "private inventory refusal detail".into(),
+                    retryable: false,
+                });
+                result.signature = URL_SAFE_NO_PAD.encode(
+                    agent_key
+                        .sign(&signer::adm_x1_signing_bytes(&result)?)
+                        .to_bytes(),
+                );
+                let response = internal
+                    .clone()
+                    .oneshot(agent_request("results", serde_json::to_value(result)?)?)
+                    .await?;
+                assert_eq!(response.status(), StatusCode::OK);
+            } else {
+                assert_eq!(request.operation, "sanction.list");
+                answer(internal,agent_key,request,json!({"sanctions":[{"sanction_id":"sanction-after-refusal","character_id":"c-4","kind":"warning","active":true,"starts_at":"2026-11-15T00:00:00Z"}]})).await?;
+            }
+        }
+        let body = browser_get(&reads, cookie, path).await?;
+        assert!(body.contains("Inventory Refusal Knight"));
+        assert!(body.contains("sanction-after-refusal"));
+        assert!(body.contains("The character must be offline."));
+        assert!(!body.contains("private inventory refusal detail"));
+        let audits: Vec<String> = sqlx::query_scalar("SELECT operation FROM audit_log WHERE actor=$1 AND admin_control_target->>'character_id'='c-4' AND risk_class='R1' AND action=operation AND outcome='succeeded' ORDER BY operation")
+            .bind(actor).fetch_all(&pool).await?;
+        assert_eq!(
+            audits,
+            [
+                "player.character.get",
+                "player.character.get",
+                "sanction.list"
+            ]
+        );
+
         for (character, code, status, message) in [
             (
                 "c-2",
@@ -351,6 +404,63 @@ async fn exercise_reads(
             assert!(body.contains(message));
             assert!(!body.contains("agent detail"));
         }
+    }
+    for (field, source, cursor) in page_sources {
+        let continuation = format!("/admin/console/players?lang=en&character=c-1&{field}={source}");
+        assert!(
+            html.replace("&#38;", "&")
+                .contains(&format!("href=\"{continuation}\"")),
+            "missing next page link for {field}"
+        );
+        assert!(
+            !html.contains(cursor),
+            "the opaque Game cursor must stay server-side"
+        );
+        let other_field = if field == "inventory_after" {
+            "sanctions_after"
+        } else {
+            "inventory_after"
+        };
+        for bad in [
+            format!("lang=en&character=c-1&{other_field}={source}"),
+            format!("lang=en&character=c-1&{field}={}", Uuid::now_v7()),
+            format!("lang=en&character=c-1&world=world-b&{field}={source}"),
+        ] {
+            assert_eq!(
+                browser_response(&reads, cookie, &format!("/admin/console/players?{bad}"))
+                    .await?
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert!(poll(internal).await?.is_empty());
+        }
+        browser_get(&reads, cookie, &continuation).await?;
+        let mut requests = poll(internal).await?;
+        assert_eq!(requests.len(), 1);
+        let request = requests.pop().ok_or_else(missing)?;
+        assert_eq!(request.target.character_id.as_deref(), Some("c-1"));
+        assert_eq!(request.target.world_id.as_deref(), Some("world-a"));
+        assert_eq!(request.params.0, json!({"cursor":cursor,"limit":100}));
+        let (value, row) = if field == "inventory_after" {
+            assert_eq!(request.operation, "player.inventory.get");
+            (
+                json!({"items":[{"instance_id":"page-two-item","type_id":42,"location":"bag","count":"1"}],"stash_balances":[],"next_cursor":null}),
+                "page-two-item",
+            )
+        } else {
+            assert_eq!(request.operation, "sanction.list");
+            (
+                json!({"sanctions":[{"sanction_id":"page-two-sanction","character_id":"c-1","kind":"warning","active":true,"starts_at":"2026-11-15T00:00:00Z"}],"next_cursor":null}),
+                "page-two-sanction",
+            )
+        };
+        answer(internal, agent_key, request, value).await?;
+        assert!(
+            browser_get(&reads, cookie, &continuation)
+                .await?
+                .contains(row)
+        );
+        assert!(poll(internal).await?.is_empty());
     }
     browser_get(&reads, cookie, "/admin/console/access?lang=en").await?;
     browser_get(&reads, cookie, "/admin/console/audit?lang=en").await?;
@@ -440,8 +550,106 @@ async fn exercise_reads(
         assert!(audited, "ledger read must reference its verified query");
     }
     browser_get(&reads, cookie, "/admin/console/approvals?lang=en").await?;
+    multi_world_player_search(&reads, internal, cookie, &pool, agent_key).await?;
     Ok(())
 }
+async fn multi_world_player_search(
+    reads: &Router,
+    internal: &Router,
+    cookie: &str,
+    pool: &PgPool,
+    agent_key: &SigningKey,
+) -> Result<(), Box<dyn std::error::Error>> {
+    sqlx::query("UPDATE admin_control_agents SET served_worlds=ARRAY['world-a','world-b'],last_seen_at=now() WHERE agent_id='agent-a'")
+        .execute(pool).await?;
+    let form = browser_get(reads, cookie, "/admin/console/players?lang=en").await?;
+    let csrf = form
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|value| value.split('"').next())
+        .ok_or_else(missing)?;
+    let response = reads
+        .clone()
+        .oneshot(
+            Request::post("/admin/console/players")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}&q=Ranger&lang=en")))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let search_path = response.headers()["location"].to_str()?;
+    let queued = poll(internal).await?;
+    let [request] = queued.as_slice() else {
+        return Err(missing().into());
+    };
+    assert_eq!(request.operation, "player.search");
+    assert!(request.target.world_id.is_none());
+    answer(internal, agent_key, request.clone(), json!({
+        "players":[{"character_id":"c-2","name":"Verified Ranger","world_id":"world-b","level":10,"online":false}],
+        "next_cursor":null
+    })).await?;
+    let html = browser_get(reads, cookie, search_path).await?;
+    let path = "/admin/console/players?lang=en&character=c-2&world=world-b";
+    assert!(html.replace("&#38;", "&").contains(path));
+    assert!(html.contains("Verified Ranger"));
+    let wrong = browser_response(
+        reads,
+        cookie,
+        "/admin/console/players?character=c-2&world=unknown",
+    )
+    .await?;
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    let malformed = browser_response(
+        reads,
+        cookie,
+        "/admin/console/players?q=Ranger&world=world-b",
+    )
+    .await?;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert!(poll(internal).await?.is_empty());
+    browser_get(reads, cookie, path).await?;
+    let dossier = poll(internal).await?;
+    let [request] = dossier.as_slice() else {
+        return Err(missing().into());
+    };
+    assert_eq!(request.operation, "player.character.get");
+    assert_eq!(request.target.world_id.as_deref(), Some("world-b"));
+    answer(internal, agent_key, request.clone(), json!({
+        "character_id":"c-2","world_id":"world-b","name":"Verified Ranger","level":10,
+        "vocation":"ranger","skills":[],"position":{"x":1,"y":2,"z":3},"online":false,
+        "premium":false,"guild":null,"house":null,"bank_balance":"0","last_logins":[],"sanctions":[]
+    })).await?;
+    assert!(
+        browser_get(reads, cookie, path)
+            .await?
+            .contains("Verified Ranger")
+    );
+    let related = poll(internal).await?;
+    assert_eq!(related.len(), 2);
+    assert!(
+        related
+            .iter()
+            .all(|request| request.target.world_id.as_deref() == Some("world-b"))
+    );
+    for request in related {
+        let value = match request.operation.as_str() {
+            "player.inventory.get" => json!({"items":[],"stash_balances":[],"next_cursor":null}),
+            "sanction.list" => json!({"sanctions":[],"next_cursor":null}),
+            _ => return Err(missing().into()),
+        };
+        answer(internal, agent_key, request, value).await?;
+    }
+    sqlx::query(
+        "UPDATE admin_control_agents SET served_worlds=ARRAY['world-a'] WHERE agent_id='agent-a'",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 async fn stored_console_browser_query_verified_result_and_ownership(
     check_lifecycle: bool,
     check_correlation: bool,
@@ -476,7 +684,7 @@ async fn stored_console_browser_query_verified_result_and_ownership(
         not_after: i64::MAX,
     };
     let binding = crate::control_http::AgentBinding {
-        allowed_worlds: vec!["world-a".into()],
+        allowed_worlds: vec!["world-a".into(), "world-b".into()],
         allowed_nodes: vec![],
         agent_id: "agent-a".into(),
         identity: oteryn_internal_api::guard::Identity::san("agent-a.internal")?,
@@ -1008,7 +1216,65 @@ async fn game_staff_access_respects_console_and_platform_permissions()
 
     let flags = access::Flags { console: true };
     let control = control::Config { enabled: true };
+    let store = control::Store::new(pool.clone(), control);
+    store
+        .register_agent(&control::AgentHello {
+            agent_id: "review-agent".into(),
+            build: "test-build".into(),
+            catalog_digest: vec![1; 32],
+            advertised_operations: vec![control::AdvertisedOperation {
+                operation: "staff.ban".into(),
+                operation_version: 1,
+                kind: control::Kind::Command,
+            }],
+            served_worlds: vec!["review-world".into()],
+            served_nodes: vec![],
+            owner_epoch: 1,
+        })
+        .await?;
+    let requester = Uuid::now_v7();
+    let digest = "a".repeat(64);
+    let oversized_digest = "b".repeat(64);
+    for (preview_digest, count, marker) in [
+        (&digest, 1, "visible-effect"),
+        (&oversized_digest, 101, "oversized-effect"),
+    ] {
+        let request = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO admin_control_requests
+             (request_id,admin_operation_id,operation,operation_version,kind,target,params,params_digest,
+              dry_run,risk_class,actor,reason,approvals,issued_at,expires_at,nonce,signer_key_id,
+              canonical_envelope,signature,status,agent_id,delivered_at)
+             VALUES ($1,$1,'staff.ban',1,'command',$2,'{}',$3,true,'R4',$4,'{}','[]',
+                     now(),now()+interval '5 minutes',$5,'test-key',$6,$7,'succeeded','review-agent',now())",
+        )
+        .bind(request)
+        .bind(json!({"world_id":"review-world", "account_ref":Uuid::now_v7()}))
+        .bind(vec![0_u8; 32])
+        .bind(requester)
+        .bind(vec![0_u8; 16])
+        .bind(vec![0_u8])
+        .bind(vec![0_u8; 64])
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO admin_control_previews
+             (id,requester,operation,permission,intent_digest,preview_digest,preview,reason)
+             VALUES ($1,$2,'staff.ban',$3,$4,$4,$5,'{}')",
+        )
+        .bind(request)
+        .bind(requester)
+        .bind(Permission::for_staff_operation(control::catalog::StaffOperation::Ban).as_str())
+        .bind(preview_digest)
+        .bind(json!({
+            "digest": preview_digest,
+            "effects": vec![json!({"aggregate":"sanction","id":marker}); count],
+        }))
+        .execute(&pool)
+        .await?;
+    }
     for (role, expected_console, expected_platform) in [
+        ("game_support", StatusCode::OK, StatusCode::FORBIDDEN),
         ("game_master_senior", StatusCode::OK, StatusCode::FORBIDDEN),
         ("platform_admin", StatusCode::OK, StatusCode::OK),
     ] {
@@ -1064,6 +1330,7 @@ async fn game_staff_access_respects_console_and_platform_permissions()
             ("/admin/console/audit", expected_console),
             ("/admin/roles", expected_platform),
             ("/admin/console/access", expected_platform),
+            ("/admin/console/approvals", expected_platform),
         ] {
             let response = app
                 .clone()
@@ -1074,6 +1341,35 @@ async fn game_staff_access_respects_console_and_platform_permissions()
                 )
                 .await?;
             assert_eq!(response.status(), expected, "{role} GET {path}");
+        }
+        for lang in ["en", "pl"] {
+            for area in ["players", "audit"] {
+                let html =
+                    browser_get(&app, "", &format!("/admin/console/{area}?lang={lang}")).await?;
+                assert_eq!(
+                    html.contains(&format!("/admin/console/approvals?lang={lang}")),
+                    expected_platform == StatusCode::OK,
+                    "{role} GET {area} ({lang})",
+                );
+            }
+        }
+        if role == "platform_admin" {
+            let path = "/admin/console/approvals?lang=en";
+            assert!(!browser_get(&app, "", path).await?.contains(&digest));
+            sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+                .bind(actor).execute(&pool).await?;
+            let html = browser_get(&app, "", path).await?;
+            assert!(html.contains(&digest) && html.contains("visible-effect"));
+            assert!(html.contains(&oversized_digest) && html.contains("Unavailable"));
+            assert!(!html.contains("oversized-effect"));
+
+            sqlx::query(
+                "UPDATE admin_control_agents SET served_worlds='{}' WHERE agent_id='review-agent'",
+            )
+            .execute(&pool)
+            .await?;
+            let html = browser_get(&app, "", path).await?;
+            assert!(!html.contains(&digest) && !html.contains(&oversized_digest));
         }
     }
     pool.close().await;

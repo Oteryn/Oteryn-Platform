@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
+<body class="op-theme"><main class="op-panel op-stack"><h1>{{ title }}</h1>
+{% include "admin/analytics_nav.html" %}
+<form method="get" class="op-stack">
+  <label>{% if lang == "en" %}World{% else %}Świat{% endif %}<input class="op-input" name="world" value="{{ world }}" required></label>
+  <button class="op-button" type="submit">{% if lang == "en" %}Show{% else %}Pokaż{% endif %}</button>
+</form>
+{% if feeds.is_empty() %}
+<p data-state="unavailable">{% if lang == "en" %}Feed health is unavailable until you select a world.{% else %}Stan źródła jest niedostępny do czasu wybrania świata.{% endif %}</p>
+{% else %}
+<p>{% if lang == "en" %}Coverage for the latest UTC bucket past the 24-hour release delay. Privacy policy{% else %}Pokrycie najnowszego przedziału UTC po upływie 24 godzin. Polityka prywatności{% endif %}: {{ policy }}</p>
+<div class="op-table-wrap"><table>
+  <thead>
+    {% if lang == "en" %}
+    <tr><th>Family</th><th>UTC range</th><th>Coverage</th><th>Correction</th><th>Epoch / revision</th><th>Complete through (UTC) / age</th><th>Retention boundary (UTC)</th></tr>
+    {% else %}
+    <tr><th>Rodzina</th><th>Zakres UTC</th><th>Pokrycie</th><th>Korekta</th><th>Epoka / rewizja</th><th>Kompletne do (UTC) / wiek</th><th>Granica retencji (UTC)</th></tr>
+    {% endif %}
+  </thead>
+  <tbody>
+  {% for feed in feeds %}
+  <tr data-state="{{ feed.state }}">
+    <th scope="row">{{ feed.family }}</th>
+    <td>{{ utc(feed.bucket_start) }} – {{ utc(feed.bucket_end) }}</td>
+    <td>{% match feed.state.as_str() %}
+      {% when "covered" %}{% if lang == "en" %}Covered{% else %}Kompletne{% endif %}
+      {% when "missing_baseline" %}{% if lang == "en" %}Baseline missing{% else %}Brak bazy synchronizacji{% endif %}
+      {% when "missing_watermark" %}{% if lang == "en" %}Watermark missing{% else %}Brak znacznika kompletności{% endif %}
+      {% when "stale_watermark" %}{% if lang == "en" %}Watermark stale or invalid{% else %}Nieaktualny lub nieprawidłowy znacznik{% endif %}
+      {% when "awaiting_watermark" %}{% if lang == "en" %}Awaiting watermark{% else %}Oczekuje na znacznik{% endif %}
+      {% when "missing_bucket" %}{% if lang == "en" %}Bucket missing{% else %}Brak przedziału{% endif %}
+      {% when "conflict" %}{% if lang == "en" %}Conflict{% else %}Konflikt{% endif %}
+      {% when "erased" %}{% if lang == "en" %}Erased{% else %}Usunięte{% endif %}
+      {% else %}—
+    {% endmatch %}</td>
+    <td>{% match feed.correction.as_str() %}
+      {% when "initial" %}{% if lang == "en" %}Initial{% else %}Pierwotna{% endif %}
+      {% when "revised" %}{% if lang == "en" %}Revised{% else %}Skorygowana{% endif %}
+      {% when "conflict" %}{% if lang == "en" %}Conflict{% else %}Konflikt{% endif %}
+      {% when "erased" %}{% if lang == "en" %}Erased{% else %}Usunięta{% endif %}
+      {% else %}—
+    {% endmatch %}</td>
+    <td>{% if let Some(epoch) = feed.epoch %}{{ epoch }}{% else %}—{% endif %} / {% if let Some(revision) = feed.revision %}{{ revision }}{% else %}—{% endif %}</td>
+    <td>{% if let Some(cut) = feed.complete_through %}{{ utc(cut) }}{% else %}—{% endif %}{% if let Some(age) = feed.watermark_age_seconds %} / {{ age }} s{% endif %}</td>
+    <td>{{ utc(feed.retained_after) }}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% endif %}
+</main></body></html>

@@ -11,6 +11,18 @@ use prost::Message;
 use sha2::{Digest, Sha256, Sha512};
 pub use wire::{AccountClosureDecisionV1, Intent, Projection, Receipt, Watermark};
 
+pub(super) const RETRYABLE_REFUSALS: [&str; 2] = [
+    "CHAR_CMD_INTENT_EXPIRED",
+    "CHAR_CMD_ACCOUNT_CLOSE_STALE_GENERATION",
+];
+
+pub(crate) fn valid_authority(authority: &str) -> bool {
+    (1..=128).contains(&authority.len())
+        && authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
+}
+
 /// Each owner question is independent. No environment flag silently answers one.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Settings {
@@ -93,8 +105,8 @@ pub struct GameBoundary {
     local: Arc<dyn Boundary>,
     recovery: Arc<dyn RecoveryFence>,
     publisher: Option<VerifyingKey>,
-    portfolio_authority: String,
     authority: String,
+    portfolio_authority: String,
 }
 impl GameBoundary {
     pub fn new(
@@ -104,12 +116,7 @@ impl GameBoundary {
         publisher: impl Into<Option<VerifyingKey>>,
         authority: String,
     ) -> Result<Self> {
-        if authority.is_empty()
-            || authority.len() > 128
-            || !authority
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
-        {
+        if !valid_authority(&authority) {
             return Err(Error::InvalidInput);
         }
         Ok(Self {
@@ -122,6 +129,10 @@ impl GameBoundary {
             portfolio_authority: authority.clone(),
             authority,
         })
+    }
+    pub fn with_portfolio_authority(mut self, authority: String) -> Self {
+        self.portfolio_authority = authority;
+        self
     }
     pub fn with_final_disposition(mut self, policy: FinalDisposition) -> Self {
         self.final_disposition = policy;
@@ -182,10 +193,18 @@ impl GameBoundary {
             return Err(Error::UnknownState);
         }
         let intent = Intent::parse(&intent_raw)?;
-        // Retain delayed decisions in their original generation. Finalization
-        // still requires independently refreshed proof for a historical close.
+        // Retain delayed outcomes for their original generation. A historical
+        // committed close still needs independently refreshed closure and LCFA proof.
         let decided_generation = wire::number(&receipt.recovery_generation, true)?;
-        receipt.bind(&intent, decided_generation.min(current))?;
+        let historical = decided_generation < current;
+        receipt.bind(
+            &intent,
+            if historical {
+                decided_generation
+            } else {
+                current
+            },
+        )?;
         if digest(&intent_raw) != intent_hash {
             return Err(Error::UnknownState);
         }
@@ -522,15 +541,102 @@ impl GameBoundary {
                 .await?,
         )
     }
+    async fn initialize_work(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        termination: &Termination,
+    ) -> Result<i64> {
+        self.settings.ready()?;
+        // The caller holds the account lock, as do cancellation and receipt
+        // ingestion. Preserve CANCEL's generation while restoration is still
+        // in flight: no receipt yet, or only a rejection that reconciliation
+        // re-issues. A committed or terminally rejected restoration, or an
+        // invalid row, no longer holds the generation.
+        let restoration_pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM plat3_closure_work w
+                WHERE w.account_id=$1 AND w.resolution='CANCEL'
+                  AND w.close_operation_id IS NOT NULL
+                  AND NOT w.invalid
+                  AND NOT EXISTS(
+                    SELECT 1 FROM plat3_closure_commands c
+                    JOIN plat3_closure_receipts r USING(operation_id)
+                    WHERE c.termination_id=w.termination_id
+                      AND c.command='ResolveAccountClosure'
+                      AND (convert_from(r.receipt,'UTF8')::jsonb->>'outcome'<>'REJECTED'
+                        OR convert_from(r.receipt,'UTF8')::jsonb->>'result_code' <> ALL($2))
+                  )
+            )",
+        )
+        .bind(termination.account_id)
+        .bind(&RETRYABLE_REFUSALS[..])
+        .fetch_one(&mut **tx)
+        .await?;
+        if restoration_pending {
+            return Err(Error::UnknownState);
+        }
+        let generation:i64=sqlx::query_scalar("INSERT INTO plat3_closure_lifecycle(account_id,generation) VALUES($1,1) ON CONFLICT(account_id) DO UPDATE SET generation=plat3_closure_lifecycle.generation+1 RETURNING generation").bind(termination.account_id).fetch_one(&mut **tx).await?;
+        sqlx::query(
+            "INSERT INTO plat3_closure_work(termination_id,account_id,generation) VALUES($1,$2,$3)",
+        )
+        .bind(termination.id)
+        .bind(termination.account_id)
+        .bind(generation)
+        .execute(&mut **tx)
+        .await?;
+        Ok(generation)
+    }
     async fn enqueue(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         termination: &Termination,
         decision: Option<&str>,
     ) -> Result<()> {
+        #[derive(sqlx::FromRow)]
+        struct Work {
+            account_id: AccountId,
+            generation: i64,
+            close_operation_id: Option<Uuid>,
+            resolution: Option<String>,
+            invalid: bool,
+        }
+
         self.settings.ready()?;
-        let (generation,close,resolution):(i64,Option<Uuid>,Option<String>)=sqlx::query_as("SELECT generation,close_operation_id,resolution FROM plat3_closure_work WHERE termination_id=$1 AND account_id=$2 AND NOT invalid FOR UPDATE")
-            .bind(termination.id).bind(termination.account_id).fetch_optional(&mut **tx).await?.ok_or(Error::UnknownState)?;
+        let work: Option<Work> = sqlx::query_as(
+            "SELECT account_id,generation,close_operation_id,resolution,invalid
+             FROM plat3_closure_work WHERE termination_id=$1 FOR UPDATE",
+        )
+        .bind(termination.id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let (generation, close, resolution) = match work {
+            Some(work) if !work.invalid && work.account_id == termination.account_id => {
+                (work.generation, work.close_operation_id, work.resolution)
+            }
+            Some(_) => return Err(Error::UnknownState),
+            None => {
+                // The command foreign key proves that a pending request without
+                // a work row has never issued an intent. Require its intake event.
+                let legacy: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM account_termination_events
+                     WHERE termination_id=$1 AND kind='requested')",
+                )
+                .bind(termination.id)
+                .fetch_one(&mut **tx)
+                .await?;
+                if !legacy {
+                    return Err(Error::UnknownState);
+                }
+                match decision {
+                    Some("CANCEL") => return Ok(()),
+                    None => {
+                        self.check_blockers(tx, termination.account_id).await?;
+                        (self.initialize_work(tx, termination).await?, None, None)
+                    }
+                    _ => return Err(Error::UnknownState),
+                }
+            }
+        };
         let mut retry_generation = None;
         if let Some(resolution) = &resolution {
             if Some(resolution.as_str()) != decision {
@@ -542,10 +648,7 @@ impl GameBoundary {
             };
             let receipt = Receipt::parse(&receipt)?;
             if receipt.outcome != "REJECTED"
-                || !matches!(
-                    receipt.result_code.as_str(),
-                    "CHAR_CMD_INTENT_EXPIRED" | "CHAR_CMD_ACCOUNT_CLOSE_STALE_GENERATION"
-                )
+                || !RETRYABLE_REFUSALS.contains(&receipt.result_code.as_str())
             {
                 return Ok(());
             }
@@ -583,10 +686,7 @@ impl GameBoundary {
             };
             let receipt = Receipt::parse(&previous)?;
             if receipt.outcome != "REJECTED"
-                || !matches!(
-                    receipt.result_code.as_str(),
-                    "CHAR_CMD_INTENT_EXPIRED" | "CHAR_CMD_ACCOUNT_CLOSE_STALE_GENERATION"
-                )
+                || !RETRYABLE_REFUSALS.contains(&receipt.result_code.as_str())
             {
                 return Ok(());
             }
@@ -828,40 +928,7 @@ impl Boundary for GameBoundary {
         tx: &'a mut Transaction<'_, Postgres>,
         termination: &'a Termination,
     ) -> BoundaryFuture<'a> {
-        Box::pin(async move {
-            self.settings.ready()?;
-            // The caller holds the account lock, as do cancellation and receipt
-            // ingestion. Preserve CANCEL's generation while restoration is still
-            // in flight: no receipt yet, or only a rejection that reconciliation
-            // re-issues. A committed or terminally rejected restoration, or an
-            // invalid row, no longer holds the generation.
-            let restoration_pending: bool = sqlx::query_scalar(
-                "SELECT EXISTS(
-                    SELECT 1 FROM plat3_closure_work w
-                    WHERE w.account_id=$1 AND w.resolution='CANCEL'
-                      AND w.close_operation_id IS NOT NULL
-                      AND NOT w.invalid
-                      AND NOT EXISTS(
-                        SELECT 1 FROM plat3_closure_commands c
-                        JOIN plat3_closure_receipts r USING(operation_id)
-                        WHERE c.termination_id=w.termination_id
-                          AND c.command='ResolveAccountClosure'
-                          AND (convert_from(r.receipt,'UTF8')::jsonb->>'outcome'<>'REJECTED'
-                            OR convert_from(r.receipt,'UTF8')::jsonb->>'result_code' NOT IN
-                              ('CHAR_CMD_INTENT_EXPIRED','CHAR_CMD_ACCOUNT_CLOSE_STALE_GENERATION'))
-                      )
-                )",
-            )
-            .bind(termination.account_id)
-            .fetch_one(&mut **tx)
-            .await?;
-            if restoration_pending {
-                return Err(Error::UnknownState);
-            }
-            let generation:i64=sqlx::query_scalar("INSERT INTO plat3_closure_lifecycle(account_id,generation) VALUES($1,1) ON CONFLICT(account_id) DO UPDATE SET generation=plat3_closure_lifecycle.generation+1 RETURNING generation").bind(termination.account_id).fetch_one(&mut **tx).await?;
-            sqlx::query("INSERT INTO plat3_closure_work(termination_id,account_id,generation) VALUES($1,$2,$3)").bind(termination.id).bind(termination.account_id).bind(generation).execute(&mut **tx).await?;
-            Ok(())
-        })
+        Box::pin(async move { self.initialize_work(tx, termination).await.map(|_| ()) })
     }
     fn prepare<'a>(
         &'a self,

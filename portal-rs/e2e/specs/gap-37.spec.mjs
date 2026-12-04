@@ -112,7 +112,7 @@ test('guest, player and staff can follow the localized portal navigation', async
   await expect(page).toHaveURL(route('account/privacy/export'));
   await csrfRejected(page, page.url());
   const exportReady = page.waitForEvent('download');
-  await page.locator('main form button').click();
+  await page.locator('main form button[type=submit]:not([formaction])').click();
   const exported = await exportReady;
   expect(exported.suggestedFilename()).toBe('account-data.json');
   expect(await exported.failure()).toBeNull();

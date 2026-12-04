@@ -41,9 +41,28 @@ pub fn valid_email(email: &str) -> bool {
     email.len() <= 254 && email.is_ascii() && email_address::EmailAddress::is_valid(&email)
 }
 /// Protects queued recovery links; debug output is always redacted.
+#[path = "reset_delivery_config.rs"]
+mod delivery_config;
+pub use delivery_config::DeliveryConfig;
+
 #[derive(Clone)]
 pub struct DeliveryKey([u8; 32]);
 impl DeliveryKey {
+    /// The browser and worker share the same validated delivery prerequisites.
+    pub fn configured_for_browser() -> Option<Self> {
+        DeliveryConfig::configured()
+            .ok()
+            .flatten()
+            .map(|config| config.key)
+    }
+
+    /// Already-issued links can be completed while outbound mail is unavailable.
+    pub fn configured_for_completion() -> Option<Self> {
+        DeliveryConfig::key_from_lookup(&|key| std::env::var(key))
+            .ok()
+            .flatten()
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         if value.len() != 64 {
             return None;
@@ -77,6 +96,10 @@ impl DeliveryKey {
         String::from_utf8(plain).ok()
     }
 }
+pub fn enabled() -> bool {
+    std::env::var("OTERYN_ACCOUNT_PASSWORD_RESET").as_deref() == Ok("true")
+}
+
 fn unavailable() -> sqlx::Error {
     sqlx::Error::Protocol("recovery unavailable".into())
 }
@@ -150,7 +173,12 @@ async fn request_with_policy(
                   AND ((o.state='pending' AND o.attempts=0)
                     OR (o.state='dead' AND o.mail_cancelled_at IS NOT NULL AND o.attempts=0)
                     OR (o.state='dead' AND o.mail_cancelled_at IS NULL
-                        AND o.last_error IN ($6,'reset delivery failed')))
+                        AND o.last_error=$6 AND o.attempts>0
+                        AND o.mail_reset_rejected_attempts=o.attempts))
+                  AND NOT EXISTS (SELECT FROM outbox uncertain
+                      WHERE uncertain.kind=o.kind AND uncertain.payload->>'account_id'=$1::uuid::text
+                        AND uncertain.mail_reset_issued_at=r.created_at
+                        AND uncertain.attempts>uncertain.mail_reset_rejected_attempts)
                 FOR UPDATE OF o SKIP LOCKED
              )
              INSERT INTO account_password_resets(account_id,token_hash,expires_at,recovery_email,backup_verified_at)
@@ -279,7 +307,9 @@ async fn retry_uncertain_delivery(
          WHERE kind='email.password-reset' AND mail_cancelled_at IS NULL
            AND payload->>'account_id'=$1::uuid::text AND (
                (mail_reset_issued_at=$2 AND (
-                   (state='dead' AND last_error IS DISTINCT FROM $3)
+                   (state='dead' AND attempts>mail_reset_rejected_attempts AND (
+                       coalesce(last_error,'') NOT IN ($3,'reset delivery failed')
+                       OR created_at<=clock_timestamp()-interval '60 seconds'))
                    OR (state='running' AND attempts>=max_attempts AND leased_until<=clock_timestamp())
                ))
                OR (state='dead' AND mail_reset_issued_at IS NULL
@@ -536,9 +566,9 @@ pub async fn confirm_key_reissue(
     .bind(&hash)
     .fetch_optional(pool)
     .await?;
-    let (id, email, candidate) = candidate.ok_or(Error::Rejected)?;
+    let (id, email, digest) = candidate.ok_or(Error::Rejected)?;
     let argon2 = Argon2Slot::acquire().await?;
-    if !argon2.matches_digest(Some(candidate.clone()), raw).await? {
+    if !argon2.matches_digest(Some(digest.clone()), raw).await? {
         return Err(Error::Rejected);
     }
     let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
@@ -551,31 +581,22 @@ pub async fn confirm_key_reissue(
     if account.is_none() || !live_backup(&mut tx, id, &email, true).await? {
         return Err(Error::Rejected);
     }
-    let digest: Option<String> = sqlx::query_scalar(
-        "SELECT key_reissue_key_hash FROM account_password_resets
-         WHERE account_id=$1 AND key_reissue_grant_hash=$2 AND key_reissue_expires_at>clock_timestamp()",
-    )
-    .bind(id)
-    .bind(&hash)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if digest.as_ref() != Some(&candidate) {
-        return Err(Error::Rejected);
-    }
     let consumed = sqlx::query(
         "UPDATE account_password_resets SET key_reissue_grant_hash=NULL,
             key_reissue_key_hash=NULL,key_reissue_expires_at=NULL,
             key_reissue_email=NULL,key_reissue_backup_verified_at=NULL
-         WHERE account_id=$1 AND key_reissue_grant_hash=$2 AND key_reissue_expires_at>clock_timestamp()",
+         WHERE account_id=$1 AND key_reissue_grant_hash=$2 AND key_reissue_key_hash=$3
+           AND key_reissue_expires_at>clock_timestamp()",
     )
     .bind(id)
     .bind(&hash)
+    .bind(&digest)
     .execute(&mut *tx)
     .await?;
     if consumed.rows_affected() != 1 {
         return Err(Error::Rejected);
     }
-    recovery_key::store_candidate(&mut tx, id, &candidate).await?;
+    recovery_key::store_candidate(&mut tx, id, &digest).await?;
     recovery_key::mark_confirmed(&mut tx, id).await?;
     tx.commit().await?;
     Ok(())

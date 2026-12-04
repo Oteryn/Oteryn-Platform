@@ -14,8 +14,8 @@ use serde::Deserialize;
 use sqlx::PgPool;
 
 use crate::{
-    domain::{self, ENTITY_KINDS as KINDS, WORLD_KEY_BYTES},
-    repository::PublicRepository,
+    domain::{self, ENTITY_KINDS as KINDS},
+    repository::{GuideEntityFilters, PublicRepository},
 };
 
 const PAGE_SIZE: usize = 24;
@@ -62,6 +62,15 @@ impl EntityState {
         state.delivery = oteryn_atlas::delivery::wiki_map_links_enabled();
         state
     }
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// The selected native reader, including its configured readiness and source fence.
+    pub fn catalog(&self) -> Option<&oteryn_world::catalog::CatalogStore> {
+        self.catalog.as_ref()
+    }
+
     async fn active_version_id(&self) -> Result<Option<uuid::Uuid>, StatusCode> {
         match &self.catalog {
             Some(c) => c
@@ -75,6 +84,27 @@ impl EntityState {
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
         }
     }
+    async fn selection(&self) -> Result<(uuid::Uuid, Vec<&'static str>), StatusCode> {
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        if let Some(catalog) = &self.catalog {
+            return catalog
+                .active_kinds()
+                .await
+                .map_err(|_| unavailable)?
+                .map(|(version, kinds)| {
+                    let supported = KINDS
+                        .into_iter()
+                        .filter(|kind| kinds.contains(&world_kind(kind)));
+                    (version, supported.collect())
+                })
+                .ok_or(unavailable);
+        }
+        self.active_version_id()
+            .await?
+            .map(|version| (version, KINDS.to_vec()))
+            .ok_or(unavailable)
+    }
+
     async fn list_by_kind(
         &self,
         kind: &str,
@@ -106,6 +136,29 @@ impl EntityState {
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
         }
     }
+
+    async fn delivery_link(&self, lang: &str, kind: &str, entity: &Entity) -> Option<String> {
+        if !self.delivery {
+            return None;
+        }
+        let link = oteryn_atlas::delivery::wiki_map_link(lang, kind, &entity.key).ok()?;
+        if !self
+            .world
+            .public_snapshot_contains(&entity.kind, &entity.key)
+            .await
+            .ok()?
+        {
+            return None;
+        }
+        // Delivery reads the legacy world publication and its own visibility cut.
+        let target = self
+            .world
+            .get_entity(&entity.kind, &entity.key)
+            .await
+            .ok()??;
+        (target.version_id == entity.version_id)
+            .then(|| format!("{link}&version={}", target.version_id))
+    }
 }
 impl oteryn_atlas::web::WikiLinks for EntityState {
     fn visible_keys<'a>(
@@ -122,7 +175,7 @@ impl oteryn_atlas::web::WikiLinks for EntityState {
             let keys: Vec<_> = keys
                 .iter()
                 .copied()
-                .filter(|key| valid_detail_key(key) && !matches!(*key, "." | ".."))
+                .filter(|key| domain::world_key(key) && !matches!(*key, "." | ".."))
                 .collect();
             if keys.is_empty() {
                 return Default::default();
@@ -139,10 +192,6 @@ impl oteryn_atlas::web::WikiLinks for EntityState {
             entities.into_iter().map(|entity| entity.key).collect()
         })
     }
-}
-
-fn valid_detail_key(key: &str) -> bool {
-    !key.is_empty() && key.len() <= WORLD_KEY_BYTES && !key.chars().any(char::is_control)
 }
 
 /// Mounts entity routes and extends the existing home/search without replacing T13 routes.
@@ -173,6 +222,36 @@ struct Filters {
     page: Option<i64>,
 }
 impl Filters {
+    fn has_entity_filters(&self) -> bool {
+        !self.kind.is_empty() || !self.category.is_empty() || !self.classification.is_empty()
+    }
+
+    fn suffix(&self, search: bool) -> String {
+        if !search {
+            return String::new();
+        }
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.extend_pairs(
+            [
+                ("q", &self.q),
+                ("kind", &self.kind),
+                ("category", &self.category),
+                ("classification", &self.classification),
+            ]
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty()),
+        );
+        if let Some(number) = self.page {
+            query.append_pair("page", &number.to_string());
+        }
+        let query = query.finish();
+        if query.is_empty() {
+            query
+        } else {
+            format!("?{query}")
+        }
+    }
+
     fn validate(&mut self) -> Result<(), StatusCode> {
         if self.q.len() > 1024 || self.q.chars().any(char::is_control) {
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
@@ -190,23 +269,9 @@ impl Filters {
     }
 }
 fn language(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<&'static str, StatusCode> {
-    match uri.path().split('/').nth(1) {
-        Some("pl") => Ok("pl"),
-        Some("en") => Ok("en"),
-        Some("wiki") => Ok(
-            if headers
-                .get(header::ACCEPT_LANGUAGE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.starts_with("pl"))
-            {
-                "pl"
-            } else {
-                "en"
-            },
-        ),
-        _ => Err(StatusCode::NOT_FOUND),
-    }
+    crate::web::locale(uri, headers).map_err(|_| StatusCode::NOT_FOUND)
 }
+
 fn t(lang: &str, key: &str) -> String {
     let source = if lang == "pl" {
         include_str!("entities/pl.ftl")
@@ -330,6 +395,10 @@ struct Listing {
     rows: Vec<Row>,
     guides: Vec<domain::Translation>,
     version: Option<String>,
+    kinds: Vec<&'static str>,
+    missing_kinds: Vec<&'static str>,
+    partial: bool,
+    suffix: String,
     next: i64,
     title: String,
     route: String,
@@ -345,33 +414,14 @@ impl Listing {
 }
 async fn collect(
     state: &EntityState,
+    version: uuid::Uuid,
+    kinds: &[&str],
     filters: &Filters,
     lang: &str,
-) -> Result<(String, Vec<Row>), StatusCode> {
-    let version = state
-        .active_version_id()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+) -> Result<Vec<Row>, StatusCode> {
     let mut rows = Vec::new();
-    let kinds = if filters.kind.is_empty() {
-        KINDS.to_vec()
-    } else {
-        vec![filters.kind.as_str()]
-    };
     let needed = filters.page.unwrap_or(1) as usize * PAGE_SIZE + 1;
     'kinds: for kind in kinds {
-        if let Some(catalog) = &state.catalog
-            && !catalog
-                .available(world_kind(kind))
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        {
-            if !filters.kind.is_empty() {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            continue;
-        }
         let mut after = None;
         // Bounded scan through the public keyset API. Never silently truncate results.
         for batch in 0..100 {
@@ -417,7 +467,7 @@ async fn collect(
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    Ok((version.to_string(), rows))
+    Ok(rows)
 }
 async fn listing(
     state: &EntityState,
@@ -431,27 +481,47 @@ async fn listing(
     if let Err(status) = filters.validate() {
         return error(status, lang);
     }
-    let unrestricted =
-        filters.kind.is_empty() && filters.category.is_empty() && filters.classification.is_empty();
-    let empty_search = search && filters.q.is_empty() && unrestricted;
-    let result = if empty_search {
-        state
-            .active_version_id()
-            .await
-            .ok()
-            .flatten()
-            .map(|v| (v.to_string(), Vec::new()))
-            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
-    } else {
-        collect(state, &filters, lang).await
-    };
-    let (version, rows) = match result {
-        Ok((version, rows)) => (Some(version), rows),
-        // Editorial guides are independent of the game catalog. An entity
-        // filter still requires catalog evidence, even when no kind was named.
-        Err(StatusCode::SERVICE_UNAVAILABLE) if unrestricted => (None, Vec::new()),
-        Err(s) => return error(s, lang),
-    };
+    let filtered = filters.has_entity_filters();
+    let empty_search = search && filters.q.is_empty() && !filtered;
+    let selected = state.selection().await;
+    let mut kinds = Vec::new();
+    let mut missing_kinds = Vec::new();
+    let mut searched_kinds = Vec::new();
+    let mut version = None;
+    let mut rows = Vec::new();
+    match selected {
+        Ok((active, supported)) => {
+            kinds = supported;
+            if filters.kind.is_empty() {
+                searched_kinds.clone_from(&kinds);
+                missing_kinds = KINDS
+                    .into_iter()
+                    .filter(|kind| !kinds.contains(kind))
+                    .collect();
+            } else if kinds.contains(&filters.kind.as_str()) {
+                searched_kinds.push(filters.kind.as_str());
+            } else {
+                return error(StatusCode::SERVICE_UNAVAILABLE, lang);
+            }
+            let result = if empty_search {
+                Ok(Vec::new())
+            } else if filtered && searched_kinds.is_empty() {
+                Err(StatusCode::SERVICE_UNAVAILABLE)
+            } else {
+                collect(state, active, &searched_kinds, &filters, lang).await
+            };
+            match result {
+                Ok(found) => {
+                    rows = found;
+                    version = Some(active);
+                }
+                Err(status) if filtered => return error(status, lang),
+                Err(_) => kinds.clear(),
+            }
+        }
+        Err(status) if filtered => return error(status, lang),
+        Err(_) => {}
+    }
     let number = filters.page.unwrap_or(1);
     let start = (number as usize - 1) * PAGE_SIZE;
     let next = if rows.len() > start + PAGE_SIZE {
@@ -460,9 +530,18 @@ async fn listing(
         0
     };
     let rows = rows.into_iter().skip(start).take(PAGE_SIZE).collect();
+    let repo = PublicRepository::new(state.pool.clone());
+    let scope = version
+        .filter(|_| filtered)
+        .map(|version| GuideEntityFilters {
+            version,
+            kinds: &searched_kinds,
+            category: &filters.category,
+            classification: &filters.classification,
+        });
     let guides = if search || filters.kind.is_empty() {
-        match PublicRepository::new(state.pool.clone())
-            .search(lang, &filters.q, number, !search)
+        match repo
+            .search_scoped(lang, &filters.q, number, !search, scope)
             .await
         {
             Ok(v) => v,
@@ -475,8 +554,8 @@ async fn listing(
         return error(StatusCode::SERVICE_UNAVAILABLE, lang);
     }
     let more_guides = if guides.len() == 12 && number < 1000 {
-        match PublicRepository::new(state.pool.clone())
-            .search(lang, &filters.q, number + 1, !search)
+        match repo
+            .search_scoped(lang, &filters.q, number + 1, !search, scope)
             .await
         {
             Ok(rows) => !rows.is_empty(),
@@ -485,6 +564,9 @@ async fn listing(
     } else {
         false
     };
+    if filtered && state.active_version_id().await.ok().flatten() != version {
+        return error(StatusCode::SERVICE_UNAVAILABLE, lang);
+    }
     let next = if more_guides { number + 1 } else { next };
     let title = if filters.kind.is_empty() {
         t(lang, "wiki")
@@ -500,17 +582,28 @@ async fn listing(
     };
     let next = if number < 1000 { next } else { 0 };
     let per_type = !search && !filters.kind.is_empty();
-    render(Listing {
+    let suffix = filters.suffix(search);
+    let other = if lang == "en" { "pl" } else { "en" };
+    let alternate = format!("/{other}{route}{suffix}");
+    let mut response = render(Listing {
         per_type,
         route,
+        suffix,
         lang,
         filters,
         rows,
         guides,
-        version,
+        version: version.map(|version| version.to_string()),
+        kinds,
+        partial: version.is_some() && !missing_kinds.is_empty(),
+        missing_kinds,
         next,
         title,
-    })
+    });
+    response
+        .extensions_mut()
+        .insert(oteryn_web::chrome::AlternateUrl(alternate));
+    response
 }
 #[derive(Deserialize)]
 struct EntityKind {
@@ -600,7 +693,7 @@ async fn policy(request: Request, next: Next) -> Response {
     if wiki {
         for (name, value) in [
             ("cache-control", "no-store"),
-            ("vary", "Accept-Language"),
+            ("vary", "Cookie, Accept-Language"),
             (
                 "content-security-policy",
                 "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
@@ -643,14 +736,14 @@ async fn dispatch_listing(
     );
     response.headers_mut().insert(
         header::VARY,
-        header::HeaderValue::from_static("Accept-Language"),
+        header::HeaderValue::from_static("Cookie, Accept-Language"),
     );
     response
 }
 #[derive(Template)]
 #[template(path = "wiki/entity.html", config = "wiki_askama.toml")]
 struct Detail {
-    map_link: String,
+    delivery_link: Option<String>,
     lang: &'static str,
     title: String,
     kind: String,
@@ -660,10 +753,19 @@ struct Detail {
     facts: Vec<(String, String)>,
     editorial: String,
     route: String,
+    suffix: &'static str,
 }
 impl Detail {
     fn t(&self, key: &str) -> String {
         t(self.lang, key)
+    }
+
+    fn delivery_label(&self) -> String {
+        self.t(if self.kind == "creatures" {
+            "creature-loot"
+        } else {
+            "item-sources"
+        })
     }
 }
 async fn detail(
@@ -681,7 +783,7 @@ async fn detail(
     }
     let kind = params.get("kind").map(String::as_str).unwrap_or_default();
     let key = params.get("key").map(String::as_str).unwrap_or_default();
-    if !KINDS.contains(&kind) || !valid_detail_key(key) {
+    if !KINDS.contains(&kind) || !domain::world_key(key) || matches!(key, "." | "..") {
         return error(StatusCode::NOT_FOUND, lang);
     }
     let entity = match state.get_entity(world_kind(kind), key).await {
@@ -726,7 +828,7 @@ async fn detail(
         }
     }
     // Resolve only the current published revision. Older publications may
-    // contain ambiguous bindings, so omit their editorial prose.
+    // contain ambiguous bindings, so reject them without editorial prose.
     let markdown: Result<Vec<String>, _> = sqlx::query_scalar(
         "SELECT r.markdown FROM wiki_guides g
          JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
@@ -739,17 +841,11 @@ async fn detail(
     .await;
     let editorial = match markdown.as_deref() {
         Ok([source]) => domain::render(source),
-        Ok(_) => String::new(),
-        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
+        Ok([]) => String::new(),
+        Ok(_) | Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
-    let map_link = if state.delivery {
-        oteryn_atlas::delivery::available_wiki_map_link(&state.pool, lang, kind, key)
-            .await
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    // Recheck after editorial I/O, so a world switch or visibility denial cannot mix versions.
+    let delivery_link = state.delivery_link(lang, kind, &entity).await;
+    // Recheck after editorial and delivery I/O so a world switch or visibility denial cannot mix versions.
     match state.get_entity(world_kind(kind), key).await {
         Ok(Some(current)) if current.version_id == entity.version_id => {}
         Ok(None) => return error(StatusCode::NOT_FOUND, lang),
@@ -757,13 +853,14 @@ async fn detail(
     }
     render(Detail {
         route: format!("/wiki/{kind}/{}", segment(key)),
+        suffix: "",
         lang,
         title: name(&entity, lang),
         kind: kind.into(),
         key: key.into(),
         version: entity.version_id.to_string(),
         classification: scalar(body(&entity), "classification").into(),
-        map_link,
+        delivery_link,
         facts,
         editorial,
     })

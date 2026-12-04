@@ -465,6 +465,83 @@ async fn database_rotation_preserves_typed_data_and_revokes_old_id() -> TestResu
 }
 
 #[tokio::test]
+async fn superseded_oauth_authorization_can_be_reloaded_with_successor_cookie() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let session = BrowserSession::new(db.pool.clone(), SessionConfig::default(), None, "");
+    session.csrf_token().await?;
+    let token = async || {
+        session
+            .inner
+            .lock()
+            .await
+            .record
+            .as_ref()
+            .map(|record| record.id.clone())
+            .ok_or("missing session token")
+    };
+    let old = token().await?;
+    let account = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES($1,$1::text||'@example.invalid','test','active',clock_timestamp(),'en')")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
+    rotate(&session, PrivilegeChange::Login(account)).await?;
+    let successor = token().await?;
+    let config = oteryn_gameauth::oauth::Config {
+        enabled: true,
+        clients: vec![oteryn_gameauth::oauth::Client {
+            client_id: "fixture".into(),
+            redirect_uris: vec!["http://127.0.0.1:43210/callback".into()],
+        }],
+        ..Default::default()
+    };
+    let app =
+        oteryn_gameauth::oauth::browser_routes_with(db.pool.clone(), config, Default::default())
+            .route_layer(axum::middleware::from_fn(
+                |Extension(session): Extension<BrowserSession>,
+                 mut request: Request,
+                 next: Next| async move {
+                    request
+                        .extensions_mut()
+                        .insert(oteryn_gameauth::oauth::Browser {
+                            account: session.account_id().await,
+                            csrf: session.existing_csrf_token().await.unwrap_or_default(),
+                            language: "en".into(),
+                            login_enabled: true,
+                        });
+                    next.run(request).await
+                },
+            ))
+            .route_layer(axum::middleware::from_fn_with_state(
+                SessionLayer::new(db.pool.clone()),
+                middleware,
+            ));
+    let authorize = |token: &str| {
+        HttpRequest::get(concat!(
+            "/oauth/authorize?response_type=code&client_id=fixture",
+            "&redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcallback",
+            "&scope=account%3Aread&state=state-for-test-1234",
+            "&code_challenge_method=S256&code_challenge=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        ))
+        .header(header::COOKIE, format!("{COOKIE_NAME}={token}"))
+        .header(header::ACCEPT_LANGUAGE, "en-US")
+        .body(Body::empty())
+    };
+    let stale = app.clone().oneshot(authorize(&old)?).await?;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    assert_eq!(stale.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert!(!stale.headers().contains_key(header::LOCATION));
+    assert!(!stale.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(
+        to_bytes(stale.into_body(), 1024).await?,
+        "Your session changed. Reload this page to continue."
+    );
+    let retried = app.oneshot(authorize(&successor)?).await?;
+    assert_eq!(retried.status(), StatusCode::OK);
+    db.close().await
+}
+
+#[tokio::test]
 async fn database_idle_and_absolute_expiry_and_cleanup() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
@@ -888,4 +965,38 @@ async fn r10_admin_logout_uses_route_origin() -> TestResult {
     db.close().await?;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
     Ok(())
+}
+
+#[tokio::test]
+async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let (cookie, _) = credentials(&app(db.pool.clone())).await?;
+    let mut request = HttpRequest::get("/")
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())?;
+    let layer = SessionLayer::new(db.pool.clone());
+    let verification = run(&layer, &mut request, true).await?;
+    let mfa = run(&layer, &mut request, true).await?;
+    let another_login = run(&layer, &mut request, true).await?;
+    let previous = mfa.identity_hash().await.ok_or("old identity")?;
+    mfa.set(SessionKey::new("discard"), &true).await?;
+    let mut data = serde_json::Map::new();
+    data.insert("mfa_pending".into(), "pending fixture".into());
+    rotate_for_mfa(&mfa, data.clone(), None).await?;
+    assert_ne!(mfa.identity_hash().await, Some(previous));
+    assert!(rotate_for_mfa(&another_login, data, None).await.is_err());
+    assert!(
+        logout_for_verification(&verification, Uuid::now_v7(), false)
+            .await?
+            .is_none()
+    );
+    assert!(verification.inner.lock().await.cookie.is_none());
+    assert_eq!(
+        mfa.get(SessionKey::<String>::new("mfa_pending"))
+            .await?
+            .as_deref(),
+        Some("pending fixture")
+    );
+    assert_eq!(mfa.get(SessionKey::<bool>::new("discard")).await?, None);
+    db.close().await
 }

@@ -498,6 +498,7 @@ async fn native_setup_with(
     sqlx::query("INSERT INTO oauth_native_clients(client_id,enabled,first_party,public_client,native_ticket) VALUES($1,true,true,true,true)").bind(client).execute(&sessions.pool).await?;
     let config = crate::oauth::Config {
         enabled: true,
+        game_ticket_enabled: true,
         clients: vec![crate::oauth::Client {
             client_id: client.to_string(),
             redirect_uris: vec!["http://127.0.0.1:41000/callback".into()],
@@ -592,6 +593,7 @@ async fn database_native_oauth_enrollment_and_existing_ticket_issuer()
             &s.pool,
             &crate::oauth::Config {
                 enabled: true,
+                game_ticket_enabled: true,
                 clients: vec![crate::oauth::Client {
                     client_id: client.to_string(),
                     redirect_uris: vec![]
@@ -848,6 +850,7 @@ async fn database_native_normal_ticket_consumes_oauth_but_device_continues()
     let authority = PlatformAuthority {
         oauth: crate::oauth::Config {
             enabled: true,
+            game_ticket_enabled: true,
             clients: vec![crate::oauth::Client {
                 client_id: client.to_string(),
                 redirect_uris: vec![],
@@ -937,6 +940,7 @@ async fn database_client_configuration_and_shared_lock()
     );
     let config = crate::oauth::Config {
         enabled: true,
+        game_ticket_enabled: true,
         clients: vec![crate::oauth::Client {
             client_id: client.to_string(),
             redirect_uris: vec![],

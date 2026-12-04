@@ -36,26 +36,40 @@ impl Puzzles {
         }
     }
     async fn visible(&self, definition: &Definition) -> Result<(), Error> {
+        if self.sources_visible(definition).await? {
+            Ok(())
+        } else {
+            Err(Error::Unavailable)
+        }
+    }
+
+    async fn sources_visible(&self, definition: &Definition) -> Result<bool, Error> {
         definition.validate()?;
+        // The published definition is pinned, but every source must still be
+        // approved and present together in the current world projection.
+        let mut active_version = None;
         for choice in &definition.choices {
-            let entity = self
+            let Some(entity) = self
                 .world
                 .get_entity(&choice.source.kind, &choice.source.key)
                 .await
                 .map_err(|_| Error::Unavailable)?
-                .ok_or(Error::Unavailable)?;
-            if entity.version_id != definition.world_version {
-                return Err(Error::Unavailable);
+            else {
+                return Ok(false);
+            };
+            if active_version.is_some_and(|version| version != entity.version_id) {
+                return Ok(false);
             }
+            active_version = Some(entity.version_id);
         }
-        Ok(())
+        Ok(true)
     }
     async fn visible_locked(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         definition: &Definition,
+        publication_version: Option<Uuid>,
     ) -> Result<(), Error> {
-        definition.validate()?;
         for choice in &definition.choices {
             oteryn_db::mutation_budget(tx).await?;
             let entity = self
@@ -64,7 +78,7 @@ impl Puzzles {
                 .await
                 .map_err(|_| Error::Unavailable)?
                 .ok_or(Error::Unavailable)?;
-            if entity.version_id != definition.world_version {
+            if publication_version.is_some_and(|version| version != entity.version_id) {
                 return Err(Error::Unavailable);
             }
         }
@@ -79,7 +93,7 @@ impl Puzzles {
         media: Option<Media>,
     ) -> Result<Uuid, Error> {
         self.enabled()?;
-        self.visible(&definition).await?;
+        definition.validate_publication()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         let id = self
             .insert_publication(&mut tx, day, &definition, media)
@@ -106,7 +120,16 @@ impl Puzzles {
         definition: &Definition,
         media: Option<Media>,
     ) -> Result<Uuid, Error> {
-        self.visible_locked(tx, definition).await?;
+        definition.validate_publication()?;
+        self.visible_locked(tx, definition, Some(definition.world_version))
+            .await?;
+        // Keep the world pointer locked before taking the per-day publication lock.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock('puzzles_daily'::regclass::oid::int, $1::date - DATE '2000-01-01')",
+        )
+        .bind(day)
+        .execute(&mut **tx)
+        .await?;
         match (&media, definition.kind) {
             (None, Kind::Quiz) => {}
             (Some(media), Kind::Monster | Kind::Atlas) if media.kind == definition.kind => {
@@ -128,7 +151,7 @@ impl Puzzles {
             _ => return Err(Error::Invalid),
         }
         let id = Uuid::now_v7();
-        let result = sqlx::query("INSERT INTO puzzles_daily (id,day,kind,world_version,definition,image) SELECT $1,$2,$3,$4,$5,$6 WHERE $2 >= (clock_timestamp() AT TIME ZONE 'UTC')::date ON CONFLICT (day,kind) DO NOTHING")
+        let result = sqlx::query("INSERT INTO puzzles_daily (id,day,kind,world_version,definition,image) SELECT $1,$2,$3,$4,$5,$6 WHERE $2 >= (clock_timestamp() AT TIME ZONE 'UTC')::date AND NOT EXISTS (SELECT 1 FROM puzzles_daily WHERE day=$2 AND world_version<>$4) ON CONFLICT (day,kind) DO NOTHING")
             .bind(id).bind(day).bind(definition.kind.key()).bind(definition.world_version)
             .bind(sqlx::types::Json(definition)).bind(media.map(|media| media.bytes))
             .execute(&mut **tx).await?;
@@ -141,10 +164,13 @@ impl Puzzles {
         self.eligible(account).await?;
         let rows = sqlx::query("SELECT p.id,p.day,p.definition,p.image IS NOT NULL AS has_image,a.choice,a.correct FROM puzzles_daily p LEFT JOIN puzzles_answers a ON a.puzzle_id=p.id AND a.account_id=$1 WHERE p.day=(clock_timestamp() AT TIME ZONE 'UTC')::date ORDER BY p.kind")
             .bind(account).fetch_all(&self.pool).await?;
+        let has_scheduled_puzzles = !rows.is_empty();
         let mut daily = Vec::new();
         for row in rows {
             let definition: sqlx::types::Json<Definition> = row.try_get("definition")?;
-            self.visible(&definition).await?;
+            if !self.sources_visible(&definition).await? {
+                continue;
+            }
             let choice: Option<i16> = row.try_get("choice")?;
             daily.push(Daily {
                 id: row.try_get("id")?,
@@ -168,6 +194,9 @@ impl Puzzles {
                     })
                     .transpose()?,
             });
+        }
+        if has_scheduled_puzzles && daily.is_empty() {
+            return Err(Error::Unavailable);
         }
         Ok(daily)
     }
@@ -204,7 +233,7 @@ impl Puzzles {
             return Err(Error::Forbidden);
         }
 
-        self.visible_locked(&mut tx, &definition).await?;
+        self.visible_locked(&mut tx, &definition, None).await?;
 
         // Serialize all three kinds for an account, including first-use races.
         sqlx::query("INSERT INTO puzzles_streaks (account_id) VALUES ($1) ON CONFLICT DO NOTHING")

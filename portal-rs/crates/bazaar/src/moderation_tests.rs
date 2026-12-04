@@ -802,6 +802,27 @@ async fn postgres_report_limit_serializes_concurrent_submissions() -> TestResult
         api.report(actor, report(l)).await?;
     }
     let l = db.listing(Uuid::now_v7()).await;
+    assert!(matches!(api.reportable(actor, l).await, Err(Error::Denied)));
+    assert!(matches!(
+        api.report(actor, report(l)).await,
+        Err(Error::Denied)
+    ));
+    let reviewer = Uuid::now_v7();
+    for _ in 5..20 {
+        sqlx::query("UPDATE bazaar_reports SET state='dismissed', reviewed_by=$2 WHERE reporter=$1 AND state='pending'")
+            .bind(actor)
+            .bind(reviewer)
+            .execute(&db.pool)
+            .await?;
+        api.reportable(actor, l).await?;
+        api.report(actor, report(l)).await?;
+    }
+    sqlx::query("UPDATE bazaar_reports SET state='dismissed', reviewed_by=$2 WHERE listing_id=$1 AND state='pending'")
+        .bind(l)
+        .bind(reviewer)
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(api.reportable(actor, l).await, Err(Error::Denied)));
     assert!(matches!(
         api.report(actor, report(l)).await,
         Err(Error::Denied)

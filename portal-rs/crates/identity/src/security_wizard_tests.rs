@@ -59,18 +59,21 @@ fn localized_accessible_document_and_invalid_language() -> Result<(), StatusCode
         ("pl", "Bezpieczeństwo konta", "Niedostępne"),
         ("en", "Account security", "Unavailable"),
     ] {
-        let html = render(lang, &assessment, None)?;
+        let html = render(lang, &assessment, None, true)?;
         assert!(html.contains(title));
         assert!(html.contains(unknown));
         assert!(html.contains("0/4"));
         assert!(html.contains("op-shell"));
         assert!(html.contains("data-theme=\"dark\""));
         assert!(html.contains(&format!("href=\"/{lang}/account/recovery-key\"")));
+        let disabled = render(lang, &assessment, None, false)?;
+        assert!(!disabled.contains(&format!("href=\"/{lang}/account/recovery-key\"")));
+        assert!(disabled.contains(unknown));
         assert!(html.contains("width=device-width"));
         assert!(html.contains(&format!("href=\"/{lang}/account/security\"")));
     }
     assert_eq!(
-        render("<script>", &assessment, None),
+        render("<script>", &assessment, None, false),
         Err(StatusCode::NOT_FOUND)
     );
     assert_eq!(escape("<>&\"'"), "&lt;&gt;&amp;&quot;&#39;");

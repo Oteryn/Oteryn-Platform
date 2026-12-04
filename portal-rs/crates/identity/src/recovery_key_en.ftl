@@ -17,3 +17,4 @@ confirm = Activate key
 generate = Generate new key
 revoke = Revoke key
 recovered = Your account has been recovered. Sign in with your new password.
+recovery-completed = Your account has been recovered. Your new password is active.

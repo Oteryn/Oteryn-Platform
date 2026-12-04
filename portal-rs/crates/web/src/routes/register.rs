@@ -7,7 +7,7 @@ use crate::{
 use askama::Template;
 use axum::{
     Extension, Router,
-    extract::{ConnectInfo, RawForm, State, rejection::RawFormRejection},
+    extract::{ConnectInfo, Query, RawForm, State, rejection::RawFormRejection},
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -47,6 +47,7 @@ struct RegisterPage {
     character: Option<CharacterPage>,
     character_invalid: bool,
     turnstile: Widget,
+    native_query: String,
 }
 impl RegisterPage {
     fn text(&self, key: &str) -> String {
@@ -129,34 +130,84 @@ fn paused(language: Language) -> Response {
     response
 }
 
+#[derive(Clone, Copy)]
+struct AccountOverview(bool);
+
+fn signed_in_destination(
+    language: Language,
+    overview: Option<Extension<AccountOverview>>,
+) -> Response {
+    if overview.is_some_and(|Extension(overview)| overview.0) {
+        Redirect::to("/account").into_response()
+    } else {
+        Redirect::to(&format!("/{}", language.code())).into_response()
+    }
+}
+
+type RegisterSettings = (
+    Option<Extension<ConsentConfig>>,
+    Option<Extension<Settings>>,
+    Option<Extension<AccountOverview>>,
+);
+
+#[derive(Clone, Copy, serde::Deserialize)]
+struct NativeSelection {
+    native_login: Option<sqlx::types::Uuid>,
+}
+
+impl NativeSelection {
+    fn query(self) -> String {
+        self.native_login
+            .map_or_else(String::new, |id| format!("?native_login={id}"))
+    }
+
+    async fn target(self, session: &BrowserSession) -> Result<Option<String>, StatusCode> {
+        let Some(id) = self.native_login else {
+            return Ok(None);
+        };
+        let attempt = session.checked_native_login(id).await?;
+        if attempt.step_up.is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(Some(attempt.target))
+    }
+}
+/// Startup admission decision for the public signup form.
+#[derive(Clone, Copy, Debug)]
+pub struct SignupAvailable(pub bool);
+
 async fn show(
     State(state): State<AppState>,
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
-    value: Option<Extension<ConsentConfig>>,
-    settings: Option<Extension<Settings>>,
-    nonce: Option<Extension<CspNonce>>,
-    verifier: Option<Extension<Verifier>>,
+    config: RegisterSettings,
+    Query(native): Query<NativeSelection>,
+    (nonce, verifier): (Option<Extension<CspNonce>>, Option<Extension<Verifier>>),
+    signup: Option<Extension<SignupAvailable>>,
 ) -> Result<Response, StatusCode> {
+    if signup.is_some_and(|Extension(signup)| !signup.0) {
+        return Ok(paused(language));
+    }
     let turnstile = Widget::new(
         verifier.as_deref(),
         nonce.as_deref().map(|nonce| nonce.0.as_str()),
         false,
         language.code(),
     );
-    show_form(state, language, session, value, settings, turnstile).await
+    show_form(state, language, session, config, turnstile, native).await
 }
 
 async fn show_form(
     state: AppState,
     language: Language,
     session: BrowserSession,
-    value: Option<Extension<ConsentConfig>>,
-    settings: Option<Extension<Settings>>,
+    (value, settings, overview): RegisterSettings,
     turnstile: Widget,
+    native: NativeSelection,
 ) -> Result<Response, StatusCode> {
+    native.target(&session).await?;
     if turnstile.error.is_empty() && session.account_id().await.is_some() {
-        return Ok(Redirect::to("/account").into_response());
+        return Ok(signed_in_destination(language, overview));
     }
     let config = value.map(|Extension(config)| config).unwrap_or_default();
     if config
@@ -169,7 +220,7 @@ async fn show_form(
     let settings = settings
         .map(|Extension(settings)| settings)
         .unwrap_or_default();
-    let character = if settings.available() {
+    let character = if settings.exchange_ready() {
         let creation = Creation::new(state.db.clone(), settings);
         let Ok(mut page) = character_page(&creation, character::Fields::default()).await else {
             return Ok(paused(language));
@@ -195,6 +246,7 @@ async fn show_form(
         character,
         character_invalid: false,
         turnstile,
+        native_query: native.query(),
     };
     let mut response = render_form(&page);
     if !page.turnstile.error.is_empty() && response.status() == StatusCode::OK {
@@ -223,10 +275,7 @@ async fn submit(
         axum::http::HeaderMap,
         Option<Extension<ConnectInfo<SocketAddr>>>,
     ),
-    (value, settings): (
-        Option<Extension<ConsentConfig>>,
-        Option<Extension<Settings>>,
-    ),
+    (config, Query(native)): (RegisterSettings, Query<NativeSelection>),
     (nonce, verifier, rejection): TurnstileForm,
     form: Result<RawForm, RawFormRejection>,
 ) -> Result<Response, StatusCode> {
@@ -238,12 +287,13 @@ async fn submit(
         language.code(),
     );
     if rejected {
-        return show_form(state, language, session, value, settings, turnstile).await;
+        return show_form(state, language, session, config, turnstile, native).await;
     }
+    let (value, settings, overview) = config;
     // Registration starts an identity; it must never replace an authenticated
     // identity or reuse that account's authorization generation for a new one.
     if session.account_id().await.is_some() {
-        return Ok(Redirect::to("/account").into_response());
+        return Ok(signed_in_destination(language, overview));
     }
     let Extension(limiter) = limiter;
     let Some(Extension(ConnectInfo(peer_addr))) = peer else {
@@ -262,6 +312,7 @@ async fn submit(
     {
         return Ok(error.response(language, false));
     }
+    let native_target = native.target(&session).await?;
     let config = value.map(|Extension(config)| config).unwrap_or_default();
     if config
         .check_publication(&state.db, language.code())
@@ -275,7 +326,7 @@ async fn submit(
     let settings = settings
         .map(|Extension(settings)| settings)
         .unwrap_or_default();
-    let character = if settings.available() {
+    let character = if settings.exchange_ready() {
         let fields = serde_urlencoded::from_bytes(&bytes).unwrap_or_default();
         let creation = Creation::new(state.db.clone(), settings.clone());
         match character_page(&creation, fields).await {
@@ -299,6 +350,7 @@ async fn submit(
         character,
         character_invalid: false,
         turnstile,
+        native_query: native.query(),
     };
 
     if page.errors.is_empty() {
@@ -311,17 +363,34 @@ async fn submit(
                         &page.config,
                         page.lang,
                         source,
-                        &settings,
-                        selection,
+                        (&settings, selection),
+                        (&session, native_target.as_deref()),
                     )
                     .await
                 }
                 None => Err(character::Error::InvalidCharacter),
             },
-            None => register::register(&state.db, input, &page.config, page.lang, Some(source))
+            None => {
+                let session = session.clone();
+                register::register_with(
+                    &state.db,
+                    input,
+                    &page.config,
+                    page.lang,
+                    Some(source),
+                    move |tx, account| {
+                        Box::pin(async move {
+                            session
+                                .record_native_signup(tx, account, native_target.as_deref())
+                                .await?;
+                            Ok::<_, register::Error>(())
+                        })
+                    },
+                )
                 .await
                 .map(|_| ())
-                .map_err(Into::into),
+                .map_err(Into::into)
+            }
         };
         match result {
             Ok(()) => {
@@ -360,7 +429,7 @@ async fn inbox(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    super::verify::message(language, &session, "verify-inbox", StatusCode::OK).await
+    Ok(super::verify::message(language, &session, "verify-inbox", StatusCode::OK).await)
 }
 
 fn allows_placeholder_editions() -> bool {
@@ -397,14 +466,18 @@ pub async fn check_live_signup(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 }
 
 /// Registers legal-document versions and T02's trusted browser origin at process startup.
-/// Deployments set OTERYN_PUBLIC_ORIGIN to the canonical origin, and may override
+/// Deployments set OTERYN_PUBLIC_ORIGIN and may override
 /// OTERYN_TERMS_VERSION and OTERYN_PRIVACY_VERSION when publishing new documents.
 /// Without a configured origin, browser requests carrying Origin remain refused.
 pub fn configured(app: Router) -> Router {
+    configured_with_origin(app, std::env::var("OTERYN_PUBLIC_ORIGIN").ok().as_deref())
+}
+
+pub(super) fn configured_with_origin(app: Router, origin: Option<&str>) -> Router {
     let consents = configured_consent(allows_placeholder_editions());
     let csrf = crate::csrf::CsrfConfig {
-        trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
-            .ok()
+        trusted_origins: origin
+            .and_then(oteryn_notify::smtp::public_origin)
             .into_iter()
             .collect(),
         ..Default::default()
@@ -412,6 +485,9 @@ pub fn configured(app: Router) -> Router {
     app.layer(Extension(consents))
         .layer(Extension(csrf))
         .layer(Extension(Settings::configured()))
+        .layer(Extension(AccountOverview(
+            oteryn_identity::navigation::overview_enabled(),
+        )))
 }
 
 #[cfg(test)]

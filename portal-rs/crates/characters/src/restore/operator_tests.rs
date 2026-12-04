@@ -251,6 +251,26 @@ async fn exercise(pool: &PgPool) -> TestResult {
     .fetch_one(pool)
     .await?;
     assert_eq!(audit_count, 5);
+    let store_exchange = alarm(
+        pool,
+        "character_authority.restore_notice_store_exchange_unavailable",
+        Some(exchange_event),
+        None,
+    )
+    .await?;
+    let page = operator.inspect(actor, store_exchange - 1, 1).await?;
+    let [review] = page.as_slice() else {
+        return Err("expected one Store exchange queue row".into());
+    };
+    assert_eq!(review.id, store_exchange);
+    assert!(review.releasable);
+    assert_eq!(
+        operator
+            .record(actor, review.id, &review.version, Decision::Resolve)
+            .await?,
+        Recorded::Applied
+    );
+    assert!(!held(pool, store_exchange).await?);
     let financial: String = sqlx::query_scalar(
         "SELECT financial_state FROM character_service_orders WHERE operation_id=$1",
     )

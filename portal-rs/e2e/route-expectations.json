@@ -156,8 +156,8 @@
     "route": "/admin/control/approvals/{id}",
     "actor": "staff",
     "method": "GET",
-    "status": 403,
-    "reason": "missing fixture reference is refused"
+    "status": 404,
+    "reason": "the portal does not mount generic approvals without target-specific authority"
   },
   {
     "crate": "admin",
@@ -389,7 +389,7 @@
     "actor": "player",
     "method": "GET",
     "status": 403,
-    "reason": "authorization required"
+    "reason": "the promotion handler refuses checkout without a qualified ledger"
   },
   {
     "crate": "characters",

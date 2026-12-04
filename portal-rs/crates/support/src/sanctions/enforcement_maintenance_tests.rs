@@ -11,6 +11,9 @@ use uuid::Uuid;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const END_MS: i64 = 1_700_007_200_000;
+const INITIAL_MAINTENANCE: i64 = 20261128130600;
+const ALARM_EPOCHS: i64 = 20261204107000;
+const MAINTENANCE_UPGRADES: [i64; 3] = [20261204107001, 20261204109001, 20261205091300];
 
 struct Database {
     pool: PgPool,
@@ -75,18 +78,33 @@ impl Database {
     }
 
     async fn migrate_maintenance(&self) -> TestResult {
-        self.migrate_version(20261128130600).await
+        let [reconcile, rebuild, late_receipts] = MAINTENANCE_UPGRADES;
+        self.migrate(&[INITIAL_MAINTENANCE, reconcile, rebuild, late_receipts])
+            .await
     }
 
-    async fn migrate_version(&self, version: i64) -> TestResult {
-        let migration = oteryn_db::MIGRATOR
-            .iter()
-            .find(|entry| entry.version == version)
-            .ok_or("enforcement maintenance migration missing")?;
+    async fn finalize_alarm_windows(&self) -> TestResult {
+        self.migrate(&[
+            20261202161600,
+            20261207200219,
+            20261207200220,
+            20261207200221,
+            20261207200224,
+        ])
+        .await
+    }
+
+    async fn migrate(&self, versions: &[i64]) -> TestResult {
         let mut tx = self.pool.begin().await?;
-        sqlx::raw_sql(migration.sql.as_ref())
-            .execute(&mut *tx)
-            .await?;
+        for &version in versions {
+            let migration = oteryn_db::MIGRATOR
+                .iter()
+                .find(|entry| entry.version == version)
+                .ok_or("enforcement maintenance migration missing")?;
+            sqlx::raw_sql(migration.sql.as_ref())
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -232,9 +250,7 @@ async fn expiry_processes_one_bounded_batch_per_run() -> TestResult {
         return Ok(());
     };
     db.migrate_maintenance().await?;
-    db.migrate_version(20261202161600).await?;
-    db.migrate_version(20261207200220).await?;
-    db.migrate_version(20261207200221).await?;
+    db.finalize_alarm_windows().await?;
     for _ in 0..101 {
         db.record(&timed(Profile::Mute)).await?;
     }
@@ -289,9 +305,7 @@ async fn overdue_alarm_at_five_minutes_for_resultless_operations_only() -> TestR
             db.migrate_maintenance().await?;
         }
     }
-    db.migrate_version(20261202161600).await?;
-    db.migrate_version(20261207200220).await?;
-    db.migrate_version(20261207200221).await?;
+    db.finalize_alarm_windows().await?;
     let missing = timed(Profile::Mute);
     db.record(&missing).await?;
     let published: OffsetDateTime = sqlx::query_scalar(
@@ -355,5 +369,316 @@ async fn overdue_alarm_at_five_minutes_for_resultless_operations_only() -> TestR
     .fetch_one(&db.pool)
     .await?;
     assert_eq!((commands, results, candidates), (3, 2, 0));
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn overdue_alarm_is_durable_across_worker_restarts() -> TestResult {
+    use crate::enforcement_overdue::Scan;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    // Populate history before the upgrade. A journal pager would use its
+    // entire first slot on these finished operations after each restart.
+    sqlx::raw_sql(
+        "INSERT INTO support_enforcement_commands
+             (position,operation_id,sanction_stream_id,decision_revision,intent,profile,
+              account_id,character_id,command,command_digest,created_at)
+         SELECT position,uuidv7(),uuidv7(),1,'REVOKE','MUTE',uuidv7(),uuidv7(),
+                '{}'::bytea,repeat('0',64),now()-interval '1 day'
+         FROM generate_series(1,1024) position;
+         UPDATE support_enforcement_counter SET position=1024;
+         INSERT INTO support_enforcement_results
+             (operation_id,receipt_revision,state,terminal,result,result_digest,received_at)
+         SELECT operation_id,1,'REVOKED',true,
+                jsonb_build_object('recovery_generation',1)::text::bytea,repeat('0',64),created_at
+         FROM support_enforcement_commands",
+    )
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "ALTER TABLE support_enforcement_commands
+                 ALTER COLUMN created_at SET DEFAULT clock_timestamp() - interval '5 minutes'",
+    )
+    .execute(&db.pool)
+    .await?;
+    db.migrate(&[INITIAL_MAINTENANCE]).await?;
+    let settled = timed(Profile::Mute);
+    db.record(&settled).await?;
+    // Append after the backfilled history and settle only the new batch.
+    sqlx::query(
+        "INSERT INTO support_enforcement_commands
+             (position, operation_id, sanction_stream_id, decision_revision, intent,
+              profile, account_id, character_id, command, command_digest)
+         SELECT position + n, uuidv7(), uuidv7(), decision_revision, intent, profile,
+                account_id, character_id, command, command_digest
+         FROM support_enforcement_commands CROSS JOIN generate_series(1, 1023) n
+         WHERE operation_id=$1",
+    )
+    .bind(settled.operation_id)
+    .execute(&db.pool)
+    .await?;
+    sqlx::raw_sql(
+        r#"UPDATE support_enforcement_counter SET position=(SELECT max(position) FROM support_enforcement_commands);
+         INSERT INTO support_enforcement_results
+             (operation_id, receipt_revision, state, terminal, result, result_digest, received_at)
+         SELECT operation_id, 1, 'APPLIED', true,
+                convert_to('{"recovery_generation":1}', 'UTF8'), repeat('a', 64), created_at
+         FROM support_enforcement_commands c
+         WHERE NOT EXISTS (SELECT 1 FROM support_enforcement_results r WHERE r.operation_id=c.operation_id);"#,
+    )
+    .execute(&db.pool)
+    .await?;
+    let pool = &db.pool;
+    let reopened = |generation: i64| {
+        let event = Uuid::now_v7();
+        let stamp = format!("{generation:020}");
+        let operation = settled.operation_id;
+        async move {
+            let mut tx = pool.begin().await?;
+            sqlx::query(
+                "INSERT INTO character_restore_notices
+                    (restore_event_id, notice_json, new_recovery_generation, reopened_count, received_at)
+                 VALUES ($1, '{}', $2, 1, clock_timestamp() - CASE WHEN $3 = 2 THEN interval '5 minutes' ELSE interval '0' END)",
+            )
+            .bind(event)
+            .bind(stamp)
+            .bind(generation)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO support_enforcement_restore_events VALUES ($1,$2,$3)")
+                .bind(event)
+                .bind(generation - 1)
+                .bind(generation)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO support_enforcement_reopens VALUES ($1,$2)")
+                .bind(operation)
+                .bind(generation)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await
+        }
+    };
+    // A pre-existing reopen must be backfilled even though its original receipt
+    // preceded deployment. Leave all other settled history out of the scan.
+    reopened(2).await?;
+    db.migrate(&[ALARM_EPOCHS]).await?;
+    db.migrate(&MAINTENANCE_UPGRADES).await?;
+    db.finalize_alarm_windows().await?;
+    let scan = Scan::new(db.pool.clone());
+    assert_eq!(scan.overdue().await?, [settled.operation_id]);
+
+    reopened(3).await?;
+    sqlx::query(
+        r#"INSERT INTO support_enforcement_replacement_results
+          (operation_id, receipt_revision, state, terminal, result, result_digest, result_epoch)
+          VALUES ($1, 1, 'APPLIED', true, convert_to('{"recovery_generation":3}', 'UTF8'),
+                  repeat('a', 64), 3)"#,
+    )
+    .bind(settled.operation_id)
+    .execute(&db.pool)
+    .await?;
+    assert!(scan.overdue().await?.is_empty());
+
+    let old = timed(Profile::Mute);
+    db.record(&old).await?;
+    sqlx::query(
+        "ALTER TABLE support_enforcement_commands
+                 ALTER COLUMN created_at SET DEFAULT clock_timestamp()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let young = timed(Profile::Mute);
+    db.record(&young).await?;
+
+    let first_worker = Scan::new(db.pool.clone());
+    let second_worker = Scan::new(db.pool.clone());
+    let (first, second) = tokio::join!(first_worker.overdue(), second_worker.overdue());
+    let mut emitted = first?;
+    emitted.extend(second?);
+    assert_eq!(emitted, [old.operation_id]);
+    assert!(Scan::new(db.pool.clone()).overdue().await?.is_empty());
+
+    let alarms: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT request_id, target FROM audit_log WHERE action='support.enforcement_result_overdue' ORDER BY (after->>'result_epoch')::int",
+    ).fetch_all(&db.pool).await?;
+    assert_eq!(
+        alarms,
+        [
+            (old.operation_id, old.operation_id.to_string()),
+            (settled.operation_id, settled.operation_id.to_string())
+        ]
+    );
+    let due_at: OffsetDateTime = sqlx::query_scalar(
+        "SELECT created_at+interval '5 minutes' FROM support_enforcement_commands WHERE operation_id=$1",
+    )
+    .bind(young.operation_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(
+        second_worker.overdue_at(Some(due_at)).await?,
+        [young.operation_id]
+    );
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_receipt() -> TestResult
+{
+    use crate::enforcement_overdue::Scan;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    db.migrate_maintenance().await?;
+    db.finalize_alarm_windows().await?;
+    sqlx::query(
+        "ALTER TABLE support_enforcement_commands
+         ALTER COLUMN created_at SET DEFAULT clock_timestamp() - interval '6 minutes'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let command = timed(Profile::Mute);
+    let recorded = db.record(&command).await?;
+    let scan = Scan::new(db.pool.clone());
+
+    assert_eq!(scan.overdue().await?, [command.operation_id]);
+    let ingest = async |generation| -> TestResult {
+        let (receipt, body) = applied_receipt(&command, &recorded.command_digest, generation)?;
+        enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
+        Ok(())
+    };
+    let reopen = async |restored, generation| -> TestResult {
+        let event = Uuid::now_v7();
+        let mut tx = db.pool.begin().await?;
+        sqlx::query("INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,received_at)
+                     VALUES($1,'{}',$2,clock_timestamp()-interval '5 minutes')")
+            .bind(event).bind(format!("{generation:020}")).execute(&mut *tx).await?;
+        assert_eq!(
+            enforcement::reopen_in_tx(&mut tx, event, restored, generation).await?,
+            1
+        );
+        tx.commit().await?;
+        Ok(())
+    };
+
+    ingest(3).await?;
+    reopen(3, 4).await?;
+    assert_eq!(
+        Scan::new(db.pool.clone()).overdue().await?,
+        [command.operation_id]
+    );
+    assert!(scan.overdue().await?.is_empty());
+    ingest(4).await?;
+    reopen(4, 5).await?;
+    ingest(5).await?;
+    assert!(scan.overdue().await?.is_empty());
+    let epochs: Vec<String> = sqlx::query_scalar(
+        "SELECT after->>'result_epoch' FROM audit_log WHERE request_id=$1 ORDER BY created_at",
+    )
+    .bind(command.operation_id)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(epochs, ["0", "4", "5"]);
+    db.cleanup().await
+}
+
+fn applied_receipt(
+    command: &Command,
+    digest: &str,
+    generation: i64,
+) -> TestResult<(Receipt, String)> {
+    let body = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+            r#""command_digest":"{}","receipt_revision":1,"state":"APPLIED","result_code":"OK","#,
+            r#""accepted_decision_revision":{},"stream_state":"ACTIVE","effective_until_ms":{},"#,
+            r#""runtime_effect":"ONLINE_APPLIED","capability_revision":"test","recovery_generation":{},"decided_at_ms":{}}}"#,
+        ),
+        command.operation_id,
+        command.sanction_stream_id,
+        digest,
+        command.decision_revision,
+        END_MS,
+        generation,
+        command.decided_at_ms,
+    );
+    let receipt = Receipt::decode(&canonical::decode(body.as_bytes(), 1024, 4)?)?;
+    Ok((receipt, body))
+}
+
+#[tokio::test]
+async fn overdue_alarm_survives_late_first_receipt_between_scans() -> TestResult {
+    use crate::enforcement_overdue::Scan;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    db.migrate_maintenance().await?;
+    db.finalize_alarm_windows().await?;
+    sqlx::query(
+        "ALTER TABLE support_enforcement_commands
+         ALTER COLUMN created_at SET DEFAULT clock_timestamp() - interval '5 minutes'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let late = timed(Profile::Mute);
+    let recorded = db.record(&late).await?;
+    sqlx::query(
+        "ALTER TABLE support_enforcement_commands
+         ALTER COLUMN created_at SET DEFAULT clock_timestamp()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let timely = timed(Profile::Mute);
+    let timely_recorded = db.record(&timely).await?;
+
+    let scan = Scan::new(db.pool.clone());
+    let before_deadline: OffsetDateTime = sqlx::query_scalar(
+        "SELECT published_at + interval '5 minutes' - interval '1 microsecond'
+         FROM support_enforcement_result_candidates WHERE operation_id=$1",
+    )
+    .bind(late.operation_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(scan.overdue_at(Some(before_deadline)).await?.is_empty());
+    let mut listener = PgListener::connect_with(&db.pool).await?;
+    listener.listen("oteryn_operator_alerts").await?;
+
+    let (invalid, body) = applied_receipt(&late, &"0".repeat(64), 1)?;
+    assert!(matches!(
+        enforcement::ingest(&db.pool, &invalid, body.as_bytes()).await,
+        Err(enforcement::Error::Conflict)
+    ));
+    let (candidates, results, alarms): (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM support_enforcement_result_candidates WHERE operation_id=$1),
+                (SELECT count(*) FROM support_enforcement_current_results WHERE operation_id=$1),
+                (SELECT count(*) FROM audit_log WHERE request_id=$1)",
+    )
+    .bind(late.operation_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((candidates, results, alarms), (1, 0, 0));
+
+    let (receipt, body) = applied_receipt(&late, &recorded.command_digest, 1)?;
+    enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
+    enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
+    let (receipt, body) = applied_receipt(&timely, &timely_recorded.command_digest, 1)?;
+    enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
+    assert!(scan.overdue().await?.is_empty());
+    let alarms: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT id, request_id, after->>'result_epoch' FROM audit_log
+         WHERE action='support.enforcement_result_overdue'",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    let [(id, operation, epoch)] = alarms.as_slice() else {
+        return Err(format!("expected one alarm for the late receipt, got {alarms:?}").into());
+    };
+    assert_eq!(*operation, late.operation_id);
+    assert_eq!(epoch, "0");
+    let notification =
+        tokio::time::timeout(std::time::Duration::from_secs(2), listener.recv()).await??;
+    assert_eq!(notification.payload(), id.to_string());
+    drop(listener);
     db.cleanup().await
 }

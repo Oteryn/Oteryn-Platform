@@ -138,6 +138,9 @@ impl Settings {
         }
     }
 }
+pub(crate) fn configured_available(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    http::configured_settings(lookup).check().is_ok()
+}
 /// Exporting a credential is an explicit response operation; Debug is redacted.
 pub struct Credential {
     secret: String,

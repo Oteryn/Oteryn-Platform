@@ -6,6 +6,7 @@ body = Message
 status = Status
 public_outcome = Public outcome
 moderator_notes = Private moderator notes
+clear_moderator_notes = Clear existing private notes
 appeal_status = Appeal status
 appeal_outcome = Public appeal outcome
 reply = Add reply or note
@@ -76,4 +77,6 @@ game-replaced = Game replaced the sanction
 game-revoked = Game revoked the sanction
 game-expired = Game confirmed the sanction expired
 game-rejected = Game rejected the command
+
+map-publication = Map publication
 game-confirmed = Decision confirmed by Game

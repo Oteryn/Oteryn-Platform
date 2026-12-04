@@ -55,6 +55,7 @@ sandbox-no-orders = Nie ma jeszcze zamówień na tym koncie.
 sandbox-order = Zobacz zamówienie
 sandbox-reference = Numer zamówienia
 sandbox-review = To zamówienie wymaga sprawdzenia przez zespół.
+sandbox-retry-credit = Ponów dodawanie monet
 sandbox-pay = Dokończ płatność testową
 stripe-continue = Przejdź do Stripe
 sandbox-fail = Odrzuć płatność testową

@@ -8,8 +8,8 @@ mod oauth_http;
 #[cfg(test)]
 mod oauth_tests;
 pub use oauth_http::{
-    Browser, BrowserProof, MfaSession, browser_routes, browser_routes_with, token_routes,
-    token_routes_with,
+    Browser, BrowserProof, MfaSession, PendingLogin, browser_routes, browser_routes_with,
+    token_routes, token_routes_with,
 };
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -24,6 +24,9 @@ use uuid::Uuid;
 pub struct Config {
     pub enabled: bool,
     pub clients: Vec<Client>,
+    /// Runtime capability derived from the native bootstrap and device configuration.
+    #[serde(skip)]
+    pub game_ticket_enabled: bool,
 }
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,10 +39,19 @@ impl Config {
     /// Each client has `client_id` and `redirect_uris`; HTTP loopback redirects permit a runtime-selected port.
     /// Missing, malformed or ambiguous deployment configuration denies OAuth traffic.
     pub fn from_env() -> Self {
-        std::env::var("PORTAL_OAUTH_CONFIG")
-            .ok()
+        let lookup = |key: &str| std::env::var(key).ok();
+        let mut config: Self = lookup("PORTAL_OAUTH_CONFIG")
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        config.game_ticket_enabled = game_ticket_enabled(lookup);
+        config
+    }
+
+    fn allowed_scope(&self, scope: &str) -> Option<&'static str> {
+        match known_scope(scope)? {
+            TICKET_SCOPE if !self.game_ticket_enabled => None,
+            scope => Some(scope),
+        }
     }
     /// Whether the configuration can issue an OAuth grant to a registered client.
     pub fn has_registered_client(&self) -> bool {
@@ -63,6 +75,11 @@ impl Config {
                 .any(|c| c.client_id == id && c.redirect_uris.iter().any(|r| matches(r, redirect)))
     }
 }
+fn game_ticket_enabled(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    crate::tickets::Settings::configured(&lookup).available()
+        || crate::devices::configured_available(lookup)
+}
+
 // Compare the original spelling so URL normalization cannot erase path differences.
 fn loopback_parts(uri: &str) -> Option<(&str, &str)> {
     let rest = uri.strip_prefix("http://")?;
@@ -128,7 +145,7 @@ fn known_scope(scope: &str) -> Option<&'static str> {
 impl Authorization {
     fn valid(&self, config: &Config) -> bool {
         self.response_type == "code"
-            && known_scope(&self.scope).is_some()
+            && config.allowed_scope(&self.scope).is_some()
             && self.code_challenge_method == "S256"
             && self.state.len() >= 16
             && self.state.len() <= 1024
@@ -327,7 +344,9 @@ async fn approve_inner(
         return Ok(None);
     };
     let code = secret()?;
-    let scope = known_scope(&request.scope).ok_or(Error::InvalidRequest)?;
+    let scope = config
+        .allowed_scope(&request.scope)
+        .ok_or(Error::InvalidRequest)?;
     sqlx::query("INSERT INTO oauth_authorization_codes(code_hash,account_id,client_id,redirect_uri,challenge,credential_hash,scope,native_generation) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(hash(&code)).bind(account).bind(&request.client_id).bind(&request.redirect_uri).bind(&request.code_challenge).bind(stamp).bind(scope).bind(native_generation).execute(&mut *tx).await?;
     event(&mut tx, Some(account), "authorization_approved").await?;
@@ -385,7 +404,7 @@ pub async fn exchange(
     }
     match input.grant_type.as_str() {
         "authorization_code" => exchange_code(pool, config, input).await,
-        "refresh_token" => refresh(pool, input).await,
+        "refresh_token" => refresh(pool, config, input).await,
         _ => Err(Error::UnsupportedGrant),
     }
 }
@@ -461,7 +480,9 @@ async fn pending_code(
     {
         return Err(Error::InvalidGrant);
     }
-    let scope = known_scope(&row.get::<String, _>("scope")).ok_or(Error::InvalidGrant)?;
+    let scope = config
+        .allowed_scope(&row.get::<String, _>("scope"))
+        .ok_or(Error::InvalidGrant)?;
     Ok(PendingCode {
         account,
         stamp: current,
@@ -498,7 +519,7 @@ async fn redeem_code(
     tx.commit().await?;
     Ok(tokens)
 }
-async fn refresh(pool: &PgPool, input: &TokenRequest) -> Result<Tokens, Error> {
+async fn refresh(pool: &PgPool, config: &Config, input: &TokenRequest) -> Result<Tokens, Error> {
     if input.has_challenge_fields()
         || !opaque(&input.refresh_token)
         || !input.code.is_empty()
@@ -536,7 +557,9 @@ async fn refresh(pool: &PgPool, input: &TokenRequest) -> Result<Tokens, Error> {
         return revoke_family(tx, account, family, "family_generation_stale").await;
     }
     // A refresh never changes or widens the family's single scope.
-    let scope = known_scope(&row.get::<String, _>("scope")).ok_or(Error::InvalidGrant)?;
+    let scope = config
+        .allowed_scope(&row.get::<String, _>("scope"))
+        .ok_or(Error::InvalidGrant)?;
     if !input.scope.is_empty() && input.scope != scope {
         return Err(Error::InvalidGrant);
     }

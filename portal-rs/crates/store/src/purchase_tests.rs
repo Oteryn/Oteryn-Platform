@@ -25,6 +25,7 @@ const ACCOUNT: &str = "0192b6a0-4c00-7000-8000-000000000101";
 const PEER: &str = "store-test-peer";
 const SOURCE: &str = "oteryn-game/store-consumer";
 const PRICE_LIST: &str = r#"{"contract_version":1,"offers":[{"offer_key":"potion-pack-10","currency":"COINS","unit_price":"250","max_quantity":10,"purchasable":true,"units":[{"product_id":"oteryn.store.item_grant","product_version":"2","unit_kind":"ITEM","grant_key":"item:great_health_potion","grant_revision":"12","quantity":10}]}]}"#;
+const PREMIUM_CATALOG: &[u8] = br#"{"contract_version":1,"offers":[{"offer_key":"premium-30d","currency":"COINS","unit_price":"250","max_quantity":13,"purchasable":true,"units":[{"product_id":"oteryn.premium_time","product_version":"1","unit_kind":"PREMIUM_TIME","grant_key":"premium_time","grant_revision":"1","quantity":30}]}]}"#;
 fn settings() -> Settings {
     Settings {
         purchase_enabled: true,
@@ -243,6 +244,7 @@ fn wire_requests_are_closed_canonical_and_bounded() {
 fn configuration_is_default_off_and_fails_closed() {
     assert!(!Settings::default().valid());
     assert!(!Settings::from_lookup(|_| None).valid());
+    assert!(!Settings::default().premium_snapshot_available);
     assert!(settings().valid());
     let mut cases = Vec::new();
     let mut s = settings();
@@ -1455,7 +1457,9 @@ async fn db_offer_bounds_and_unit_flags_follow_first_refusal_order() {
             vec!["PREMIUM_TIME"],
         ),
         (
-            PRICE_LIST.replace("ITEM", "PREMIUM_TIME"),
+            std::str::from_utf8(PREMIUM_CATALOG)
+                .unwrap()
+                .replace("premium-30d", "potion-pack-10"),
             "250",
             1,
             "PURCHASE_DISABLED",
@@ -1487,9 +1491,10 @@ async fn db_offer_bounds_and_unit_flags_follow_first_refusal_order() {
             PRICE_LIST.replace("ITEM", "COSMETIC"),
             "250",
             1,
-            "ACCEPTED",
+            "PURCHASE_DISABLED",
             vec!["COSMETIC"],
         ),
+        (PRICE_LIST.to_owned(), "250", 1, "ACCEPTED", vec!["ITEM"]),
     ] {
         let revision = catalog
             .import(document.as_bytes(), actor, &TestAccounts)
@@ -2059,7 +2064,10 @@ async fn store_wire_history_distinguishes_bazaar_coin_operations() {
         ("reserve", "Bazaar authority v1", -50, 50),
         ("release", "Bazaar authority v1", 10, -10),
         ("capture", "Bazaar authority v1", 0, -40),
+        ("reserve", "Bazaar authority v1", -20, 20),
+        ("release", "bazaar-funding-reversal", 20, -20),
         ("reserve", "gold-price:5", -5, 5),
+        ("release", "gold-price:5", 5, -5),
     ] {
         let id = Uuid::now_v7();
         sqlx::query("INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason) VALUES($1,$2,$3,$4,$5,$6)")
@@ -2083,6 +2091,9 @@ async fn store_wire_history_distinguishes_bazaar_coin_operations() {
         kinds,
         [
             "OTHER",
+            "OTHER",
+            "AUCTION_RELEASE",
+            "AUCTION_RESERVE",
             "AUCTION_SETTLE",
             "AUCTION_RELEASE",
             "AUCTION_RESERVE",
@@ -2099,7 +2110,12 @@ async fn package_credit_and_provider_reversal_history() {
     let account = uuid(ACCOUNT).unwrap();
     let credit = Uuid::now_v7();
     let reversal = Uuid::now_v7();
-    db.fund(ACCOUNT, 1).await;
+    let browser_reversal = Uuid::now_v7();
+    let browser_credit = Uuid::now_v7();
+    let browser_invoice = Uuid::now_v7();
+    let partial = Uuid::now_v7();
+    let later_refund = Uuid::now_v7();
+    db.fund(ACCOUNT, 2).await;
     let mut tx = db.pool.begin().await.unwrap();
     db.wallet()
         .with_adjustment_kind(oteryn_wallet::AdjustmentKind::TopUp)
@@ -2133,6 +2149,178 @@ async fn package_credit_and_provider_reversal_history() {
         .bind(order).bind(account).bind(Uuid::now_v7()).bind(quote).bind(package).bind(Uuid::now_v7()).execute(&mut *tx).await.unwrap();
     sqlx::query("INSERT INTO coin_purchase_reversals (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome) VALUES ($1,$2,$3,'refund','test',$4,100,100,'debited')")
         .bind(reversal).bind(order).bind(account).bind(reversal.to_string()).execute(&mut *tx).await.unwrap();
+    db.wallet()
+        .with_adjustment_kind(oteryn_wallet::AdjustmentKind::TopUp)
+        .adjust_in(
+            &mut tx,
+            browser_credit,
+            account,
+            30,
+            account,
+            &format!("wallet-top-up:{browser_credit}"),
+        )
+        .await
+        .unwrap();
+    for (operation, debit) in [(partial, -10), (browser_reversal, -15), (later_refund, -5)] {
+        db.wallet()
+            .adjust_in(
+                &mut tx,
+                operation,
+                account,
+                debit,
+                account,
+                "provider reversal",
+            )
+            .await
+            .unwrap();
+    }
+    let partial_quote = Uuid::now_v7();
+    let partial_order = Uuid::now_v7();
+    sqlx::query("INSERT INTO coin_purchase_quotes (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at,consumed_at) VALUES ($1,$2,$3,20,20,'EUR',2,'testing',now(),now())")
+        .bind(partial_quote).bind(account).bind(package).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO coin_purchase_orders (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,environment,payment_intent_id,state,code,review_required) VALUES ($1,$2,$3,$4,$5,20,20,'EUR',2,'testing',$6,'processing','processing',false)")
+        .bind(partial_order).bind(account).bind(Uuid::now_v7()).bind(partial_quote).bind(package).bind(Uuid::now_v7()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO coin_purchase_reversals (id,order_id,payer_account_id,kind,provider,provider_event_id,coins,debited,outcome,partial) VALUES ($1,$2,$3,'refund','stripe',$4,12,10,'held',true)")
+        .bind(partial).bind(partial_order).bind(account).bind(partial.to_string()).execute(&mut *tx).await.unwrap();
+    // The capture journal records both increments. Only the first has an order-level row.
+    for (operation, coins, allocated, debited) in
+        [(partial, 12_i64, 0_i64, 10_i64), (later_refund, 8, 3, 5)]
+    {
+        sqlx::query("INSERT INTO stripe_events(event_id,body_sha256,outcome) VALUES($1,decode(repeat('00',32),'hex'),'applied')")
+            .bind(operation.to_string()).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO coin_capture_reversals(id,order_id,event_id,payer,phase,minor_units,coins,allocated,debited,dispute_debit_proven)
+                     VALUES($1,$2,$1::uuid::text,$3,'refund',$4,$4,$5,$6,false)")
+            .bind(operation).bind(partial_order).bind(account).bind(coins).bind(allocated)
+            .bind(debited).execute(&mut *tx).await.unwrap();
+    }
+    sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                 VALUES($1,$2,'test',$1::uuid::text,30,'EUR','refunded')")
+        .bind(browser_credit).bind(account).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO payment_events(id,provider,provider_event_id,intent_id,state) VALUES($1,'test',$1::uuid::text,$2,'refunded')")
+        .bind(browser_reversal).bind(browser_credit).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO invoices(id,intent_id,account_id,amount,currency) VALUES($1,$2,$3,30,'EUR')",
+    )
+    .bind(browser_invoice)
+    .bind(browser_credit)
+    .bind(account)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO browser_topup_reversals(id,intent_id,receipt_id,payer,coins,debited) VALUES($1,$2,$3,$4,30,15)")
+        .bind(browser_reversal).bind(browser_credit).bind(browser_invoice).bind(account).execute(&mut *tx).await.unwrap();
+    let capture = Uuid::now_v7();
+    let legacy_seller_debit = Uuid::now_v7();
+    let capture_seller_debit = Uuid::now_v7();
+    let refund = Uuid::now_v7();
+    let refused_refund = Uuid::now_v7();
+    let unrelated_debit = Uuid::now_v7();
+    let seller = Uuid::now_v7();
+    db.account(&seller.to_string(), "active").await;
+    for (operation, owner, delta) in [
+        (Uuid::now_v7(), seller, 20),
+        (capture, account, -2),
+        (legacy_seller_debit, seller, -2),
+        (capture_seller_debit, seller, -3),
+        (unrelated_debit, seller, -1),
+    ] {
+        db.wallet()
+            .adjust_in(&mut tx, operation, owner, delta, owner, "fixture")
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO stripe_events(event_id,body_sha256,outcome)
+                 VALUES($1,decode(repeat('00',32),'hex'),'applied')",
+    )
+    .bind(capture.to_string())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO coin_capture_reversals(id,order_id,event_id,payer,phase,minor_units,coins,allocated,debited,dispute_debit_proven)
+                 VALUES($1,$2,$3,$4,'refund',5,5,3,2,false)")
+        .bind(capture).bind(partial_order).bind(capture.to_string()).bind(account)
+        .execute(&mut *tx).await.unwrap();
+
+    let listing = Uuid::now_v7();
+    let sale = Uuid::now_v7();
+    let allocation = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at)
+                 VALUES($1,$2,'character','auction','coins',10,false,now())",
+    )
+    .bind(listing)
+    .bind(seller)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO bazaar_settlements(id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,idempotency_key,completed_at)
+                 VALUES($1,$2,$3,$4,'coins',10,1,9,$1,'test',now())")
+        .bind(sale).bind(listing).bind(account).bind(seller).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO wallet_lot_allocations(operation_id,position,coins,was_pending) VALUES($1,1,10,false)")
+        .bind(credit).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO wallet_bazaar_sale_allocations(id,sale_id,capture_operation_id,position,gross_before,gross,net)
+                 VALUES($1,$2,$3,1,0,10,9)")
+        .bind(allocation).bind(sale).bind(credit).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO bazaar_chargeback_allocations(id,reversal_id,sale_allocation_id,seller,gross,net,commission,debited,debit_operation_id)
+                 VALUES(uuidv7(),$1,$2,$3,2,2,0,2,$4)")
+        .bind(reversal).bind(allocation).bind(seller).bind(legacy_seller_debit)
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO bazaar_capture_reversal_allocations(id,reversal_id,sale_allocation_id,seller,gross,net,debited,debit_operation_id)
+                 VALUES(uuidv7(),$1,$2,$3,3,3,3,$4)")
+        .bind(capture).bind(allocation).bind(seller).bind(capture_seller_debit)
+        .execute(&mut *tx).await.unwrap();
+
+    sqlx::query("INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,capture_id,method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+                 VALUES($1,$2,$3,'stripe','capture','card',true,now(),now(),0,'test',30,13)")
+        .bind(partial_order).bind(account).bind(browser_credit).execute(&mut *tx).await.unwrap();
+    for (operation, action) in [
+        (refund, "coin_purchase.refund_dispatched"),
+        (refused_refund, "coin_purchase.refund_refused"),
+    ] {
+        sqlx::query(
+            "INSERT INTO wallet_operations(id,kind,account_id,amount,reference_id,reason)
+                     VALUES($1,'adjustment',$2,-1,$3,'coin-purchase-refund')",
+        )
+        .bind(operation)
+        .bind(account)
+        .bind(partial_order)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO wallet_entries(id,operation_id,account_id,available_delta,reserved_delta)
+                     VALUES(uuidv7(),$1,$2,-1,0)",
+        )
+        .bind(operation)
+        .bind(account)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO wallet_lot_allocations(operation_id,position,purchase_id,coins,was_pending)
+                     VALUES($1,1,$2,1,false)")
+            .bind(operation).bind(partial_order).execute(&mut *tx).await.unwrap();
+        sqlx::query(
+            "INSERT INTO audit_log(action,target,before,after,request_id)
+                     VALUES($1,$2,'null','{\"coins\":1}',$3)",
+        )
+        .bind(action)
+        .bind(partial_order.to_string())
+        .bind(operation)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    // Refund evidence bound to a different purchase cannot classify an operator debit.
+    sqlx::query(
+        "INSERT INTO audit_log(action,target,before,after,request_id)
+                 VALUES('coin_purchase.refund_dispatched',$1,'null','{\"coins\":1}',$2)",
+    )
+    .bind(partial_order.to_string())
+    .bind(unrelated_debit)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     let response = db
         .service(settings())
@@ -2147,11 +2335,215 @@ async fn package_credit_and_provider_reversal_history() {
     assert_eq!(
         kinds,
         [
+            "OPERATOR_ADJUSTMENT",
+            "COIN_PACKAGE_REVERSAL",
+            "COIN_PACKAGE_REVERSAL", // The separate `capture` reversal's 2-coin payer debit.
+            "COIN_PACKAGE_REVERSAL",
+            "COIN_PACKAGE_REVERSAL",
+            "COIN_PACKAGE_REVERSAL",
+            "COIN_PACKAGE_CREDIT",
             "COIN_PACKAGE_REVERSAL",
             "COIN_PACKAGE_CREDIT",
             "OPERATOR_ADJUSTMENT"
         ]
     );
+    let seller_response = db
+        .service(settings())
+        .read(&read_request(true, &seller.to_string(), "0", 32), true)
+        .await
+        .unwrap();
+    let seller_response = value(&seller_response);
+    let seller_kinds: Vec<_> = array(&seller_response, "entries")
+        .iter()
+        .map(|entry| string(entry, "kind"))
+        .collect();
+    assert_eq!(
+        seller_kinds,
+        [
+            "OPERATOR_ADJUSTMENT",
+            "COIN_PACKAGE_REVERSAL",
+            "COIN_PACKAGE_REVERSAL",
+            "OPERATOR_ADJUSTMENT",
+        ]
+    );
+
+    let seller = Uuid::now_v7();
+    db.account(&seller.to_string(), "active").await;
+    db.fund(&seller.to_string(), 10).await;
+    let listing = Uuid::now_v7();
+    let capture = Uuid::now_v7();
+    let sale = Uuid::now_v7();
+    let seller_debit = Uuid::now_v7();
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+                 VALUES($1,$2,'character','auction','coins',10,false,'completed',now())",
+    )
+    .bind(listing)
+    .bind(seller)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO bazaar_settlements(id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,idempotency_key,completed_at)
+                 VALUES($1,$2,$3,$4,'coins',10,1,9,$2,'fixture',now())")
+        .bind(sale).bind(listing).bind(account).bind(seller).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO wallet_operations(id,kind,account_id,counterparty_id,amount,reference_id)
+                 VALUES($1,'capture',$2,$3,10,$4)",
+    )
+    .bind(capture)
+    .bind(account)
+    .bind(seller)
+    .bind(sale)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO wallet_lot_allocations(operation_id,position,coins,was_pending) VALUES($1,1,10,false)")
+        .bind(capture).execute(&mut *tx).await.unwrap();
+    let allocation: Uuid = sqlx::query_scalar(
+        "INSERT INTO wallet_bazaar_sale_allocations(id,sale_id,capture_operation_id,position,gross_before,gross,net)
+         VALUES(uuidv7(),$1,$2,1,0,10,9) RETURNING id",
+    )
+    .bind(sale)
+    .bind(capture)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    // Both debits use the same reason. Only one has corresponding provider evidence.
+    for operation in [seller_debit, Uuid::now_v7()] {
+        db.wallet()
+            .adjust_in(
+                &mut tx,
+                operation,
+                seller,
+                -2,
+                seller,
+                "bazaar-seller-chargeback",
+            )
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO bazaar_capture_reversal_allocations
+                     (id,reversal_id,sale_allocation_id,seller,gross,net,debited,debit_operation_id)
+                 VALUES(uuidv7(),$1,$2,$3,3,2,2,$4)",
+    )
+    .bind(later_refund)
+    .bind(allocation)
+    .bind(seller)
+    .bind(seller_debit)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let response = db
+        .service(settings())
+        .read(&read_request(true, &seller.to_string(), "0", 32), true)
+        .await
+        .unwrap();
+    let response = value(&response);
+    let kinds: Vec<_> = array(&response, "entries")
+        .iter()
+        .map(|entry| string(entry, "kind"))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "OPERATOR_ADJUSTMENT",
+            "COIN_PACKAGE_REVERSAL",
+            "OPERATOR_ADJUSTMENT"
+        ]
+    );
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn r3_store_refuses_invalid_premium_tuples_at_import_and_checkout() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::new().await.expect("PostgreSQL required");
+    let account = uuid(ACCOUNT).unwrap();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,'premium@example.invalid','test','active','en')")
+        .bind(account).execute(&db.pool).await.unwrap();
+    db.fund(ACCOUNT, 1000).await;
+    let catalog = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
+    let valid = catalog
+        .import(PREMIUM_CATALOG, account, &TestAccounts)
+        .await
+        .unwrap();
+    let mut settings = settings();
+    settings.enabled_unit_kinds = vec!["PREMIUM_TIME".into()];
+    // Premium checkout also requires the snapshot source (purchase_repository.rs).
+    settings.premium_snapshot_available = true;
+    let service = db.service(settings);
+    let mut bad_offer = Catalog::parse(PREMIUM_CATALOG).unwrap().offers()[0].clone();
+    bad_offer.units[0].product_version = "2".into();
+    let bad_bytes = format!(
+        r#"{{"contract_version":1,"offers":[{}]}}"#,
+        serde_json::to_string(&bad_offer).unwrap()
+    );
+    let bad_revision = format!("{:x}", Sha256::digest(bad_bytes.as_bytes()));
+    // Simulate an immutable revision imported before tuple validation existed.
+    sqlx::query("INSERT INTO store_price_list_imports (catalog_revision,canonical_bytes,imported_by) VALUES ($1,$2,$3)")
+        .bind(&bad_revision).bind(bad_bytes.as_bytes()).bind(account).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO store_offers (catalog_revision,offer_key,currency,unit_price,max_quantity,purchasable,canonical_bytes)
+        VALUES ($1,'premium-30d','COINS',250,13,true,$2)")
+        .bind(&bad_revision).bind(serde_json::to_vec(&bad_offer).unwrap()).execute(&db.pool).await.unwrap();
+    catalog
+        .activate(&bad_revision, account, &TestAccounts)
+        .await
+        .unwrap();
+    let raw = unique(&change(
+        &request(&bad_revision),
+        "offer_key",
+        text("premium-30d"),
+    ));
+    let answer = service.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "OFFER_UNAVAILABLE");
+    assert_eq!(db.wallet().balance(account).await.unwrap().available, 1000);
+    assert_eq!(db.count("store_orders").await, 0);
+    assert_eq!(db.count("store_operations").await, 0);
+    assert_eq!(db.count("premium_ledger").await, 0);
+    let active = catalog.active().await.unwrap().unwrap();
+    assert_eq!(active.revision(), bad_revision);
+    assert!(!active.offers()[0].available());
+
+    let good_bytes = std::str::from_utf8(PREMIUM_CATALOG).unwrap();
+    for (from, to) in [
+        (
+            r#""product_id":"oteryn.premium_time""#,
+            r#""product_id":"oteryn.premium_other""#,
+        ),
+        (r#""product_version":"1""#, r#""product_version":"2""#),
+        (
+            r#""grant_key":"premium_time""#,
+            r#""grant_key":"premium_other""#,
+        ),
+        (r#""grant_revision":"1""#, r#""grant_revision":"2""#),
+    ] {
+        let bytes = good_bytes.replace(from, to);
+        assert!(
+            matches!(
+                catalog
+                    .import(bytes.as_bytes(), account, &TestAccounts)
+                    .await,
+                Err(CatalogError::InvalidDocument)
+            ),
+            "{to}"
+        );
+    }
+
+    catalog
+        .activate(&valid, account, &TestAccounts)
+        .await
+        .unwrap();
+    let raw = unique(&change(&request(&valid), "offer_key", text("premium-30d")));
+    let answer = service.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    assert_eq!(service.purchase(&raw).await.unwrap(), answer);
+    assert_eq!(db.wallet().balance(account).await.unwrap().available, 750);
+    assert_eq!(db.count("store_orders").await, 1);
+    assert_eq!(db.count("premium_ledger").await, 1);
     db.finish().await;
 }
 
@@ -2162,7 +2554,6 @@ async fn premium_time_checkout_grants_extends_replays_and_enforces_limits() {
     db.fund(ACCOUNT, 50000).await;
     let catalog = CatalogStore::new(db.pool.clone(), CatalogFlags { enabled: true });
     let actor = uuid(ACCOUNT).unwrap();
-    const PREMIUM_CATALOG: &[u8] = br#"{"contract_version":1,"offers":[{"offer_key":"premium-30d","currency":"COINS","unit_price":"250","max_quantity":13,"purchasable":true,"units":[{"product_id":"oteryn.premium_time","product_version":"1","unit_kind":"PREMIUM_TIME","grant_key":"premium_time","grant_revision":"1","quantity":30}]}]}"#;
     let revision = catalog
         .import(PREMIUM_CATALOG, actor, &TestAccounts)
         .await
@@ -2184,6 +2575,8 @@ async fn premium_time_checkout_grants_extends_replays_and_enforces_limits() {
         "PURCHASE_DISABLED"
     );
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,'premium@example.invalid','test','active','en')").bind(actor).execute(&db.pool).await.unwrap();
+    let paused = db.service(enabled.clone());
+    enabled.premium_snapshot_available = true;
     let disabled = Purchases::new(
         db.pool.clone(),
         enabled.clone(),
@@ -2208,6 +2601,16 @@ async fn premium_time_checkout_grants_extends_replays_and_enforces_limits() {
     ));
     assert_eq!(db.wallet().balance(actor).await.unwrap().available, 50000);
     assert_eq!(db.count("premium_ledger").await, 0);
+    assert_eq!(db.count("store_orders").await, 0);
+    let recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM store_purchase_requests WHERE purchase_request_id=$1)",
+    )
+    .bind(uuid(string(&value(&raw), "purchase_request_id")).unwrap())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(!recorded);
+
     sqlx::query("UPDATE premium_authority SET last_issued_at=NULL WHERE account_id=$1")
         .bind(actor)
         .execute(&db.pool)
@@ -2216,6 +2619,9 @@ async fn premium_time_checkout_grants_extends_replays_and_enforces_limits() {
     let first = service.purchase(&raw).await.unwrap();
     assert_eq!(string(&value(&first), "result"), "ACCEPTED");
     assert_eq!(service.purchase(&raw).await.unwrap(), first);
+    assert_eq!(paused.purchase(&raw).await.unwrap(), first);
+    let refused = paused.purchase(&unique(&raw)).await.unwrap();
+    assert_eq!(string(&value(&refused), "result"), "PURCHASE_DISABLED");
     assert_eq!(db.wallet().balance(actor).await.unwrap().available, 49750);
     assert_eq!(db.count("store_operations").await, 1);
     assert_eq!(db.count("premium_ledger").await, 1);
@@ -2303,6 +2709,92 @@ async fn held_or_indebted_payer_cannot_purchase() {
     let answer = service.purchase(&unique(&raw)).await.unwrap();
     assert_eq!(string(&value(&answer), "result"), "ACCOUNT_RESTRICTED");
     assert_eq!(db.count("store_orders").await, 0);
+    db.finish().await;
+}
+
+#[tokio::test]
+async fn r3_store_rejected_claim_allows_next_purchase_but_partial_reversal_blocks() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::new().await.expect("PostgreSQL required");
+    db.fund(ACCOUNT, 1000).await;
+    let service = db.service(settings());
+    let raw = request(&db.revision);
+    let answer = service.purchase(&raw).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    let delivery = crate::delivery::Delivery::new(db.pool.clone(), settings());
+    for (kind, fixture_name) in [
+        ("DELIVER", "receipt.deliver-item.committed.json"),
+        ("CLAIM", "receipt.claim.committed.json"),
+    ] {
+        let row = sqlx::query(
+            "SELECT intent_bytes,binding_digest FROM store_operations WHERE operation_kind=$1",
+        )
+        .bind(kind)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        let intent = value(&row.get::<Vec<u8>, _>("intent_bytes"));
+        let mut receipt = value(&fixture(fixture_name));
+        for field in ["operation_id", "account_id", "entitlement_id"] {
+            set(&mut receipt, field, intent.get(field).unwrap().clone());
+        }
+        set(
+            &mut receipt,
+            "binding_digest",
+            text(row.get::<String, _>("binding_digest")),
+        );
+        if kind == "CLAIM" {
+            set(&mut receipt, "outcome", text("REJECTED"));
+            set(&mut receipt, "result_code", text("STORE_GRANT_UNKNOWN"));
+            if let Value::Object(fields) = &mut receipt {
+                fields.retain(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "character_id" | "world_id" | "minted_quantity" | "minted_units_digest"
+                    )
+                });
+            }
+        }
+        delivery
+            .receipt(&canonical::encode(&receipt).unwrap())
+            .await
+            .unwrap();
+    }
+    let state: String = sqlx::query_scalar("SELECT state FROM store_fulfilment_units")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "MANUAL_REVIEW");
+    let answer = service.purchase(&unique(&raw)).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+    assert_eq!(db.count("store_orders").await, 2);
+    let still_under_review: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM store_fulfilment_units WHERE state='MANUAL_REVIEW'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(still_under_review, 1);
+
+    // A persisted reversal shortfall still fences the account, even with the
+    // otherwise non-blocking claim receipt on the same unit.
+    sqlx::query(
+        "UPDATE store_fulfilment_units SET state='REVERSAL_PARTIAL' WHERE state='MANUAL_REVIEW'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let answer = service.purchase(&unique(&raw)).await.unwrap();
+    assert_eq!(string(&value(&answer), "result"), "ACCOUNT_RESTRICTED");
+    assert_eq!(
+        db.wallet()
+            .balance(uuid(ACCOUNT).unwrap())
+            .await
+            .unwrap()
+            .available,
+        500
+    );
+    assert_eq!(db.count("store_orders").await, 2);
     db.finish().await;
 }
 
@@ -2399,6 +2891,72 @@ async fn outgoing_guard_allows_store_self_purchases() -> Result<(), Box<dyn std:
 }
 
 #[tokio::test]
+async fn r3_store_legacy_checkout_with_maturity_preserves_replay_but_refuses_new_item_debits() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::new().await.expect("PostgreSQL required");
+    db.fund(ACCOUNT, 1000).await;
+    let make_router = |maturity| {
+        http::router(
+            Purchases::new_with_maturity(
+                db.pool.clone(),
+                settings(),
+                db.wallet(),
+                TestAccounts,
+                db.premium(true),
+                maturity,
+            ),
+            vec![],
+        )
+    };
+    let raw = request(&db.revision);
+    let committed = call(
+        make_router(false),
+        http_request(http::PURCHASE_PATH, raw.clone(), true),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(string(&value(&committed), "result"), "ACCEPTED");
+
+    let router = make_router(true);
+    let fresh = unique(&raw);
+    call(
+        router.clone(),
+        http_request(http::PURCHASE_PATH, fresh, true),
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    let replay = call(
+        router.clone(),
+        http_request(http::PURCHASE_PATH, raw.clone(), true),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(replay, committed);
+    call(
+        router,
+        http_request(
+            http::PURCHASE_PATH,
+            change(&raw, "quantity", number(2)),
+            true,
+        ),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(
+        db.wallet()
+            .balance(uuid(ACCOUNT).unwrap())
+            .await
+            .unwrap()
+            .available,
+        750
+    );
+    assert_eq!(db.count("store_purchase_requests").await, 1);
+    assert_eq!(db.count("store_orders").await, 1);
+    assert_eq!(db.count("store_operations").await, 1);
+    db.finish().await;
+}
+
+#[tokio::test]
 async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::new().await.expect("test database required");
@@ -2421,12 +2979,20 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
     let cosmetic = serde_json::json!({"product_id":"oteryn.store.outfit_unlock","product_version":"1","unit_kind":"COSMETIC","grant_key":"oteryn:outfit.test","grant_revision":"1","quantity":1});
     let mut settings = settings();
     settings.enabled_unit_kinds = vec!["ITEM".into(), "COSMETIC".into(), "PREMIUM_TIME".into()];
+    settings.premium_snapshot_available = true;
+    enum Expected {
+        Accepted,
+        PendingMaturity,
+        Disabled,
+        InvalidDocument,
+    }
     let cases = [
-        (vec![premium.clone()], "ACCEPTED"),
-        (vec![item.clone()], "INSUFFICIENT_BALANCE"),
-        (vec![cosmetic], "INSUFFICIENT_BALANCE"),
-        (vec![unknown], "INSUFFICIENT_BALANCE"),
-        (vec![premium, item], "INSUFFICIENT_BALANCE"),
+        (vec![premium.clone()], Expected::Accepted),
+        (vec![item.clone()], Expected::PendingMaturity),
+        (vec![cosmetic.clone()], Expected::Disabled),
+        (vec![item.clone(), cosmetic], Expected::Disabled),
+        (vec![unknown], Expected::InvalidDocument),
+        (vec![premium, item], Expected::PendingMaturity),
     ];
     let service = Purchases::new_with_maturity(
         db.pool.clone(),
@@ -2435,7 +3001,8 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
         TestAccounts,
         db.premium(true),
         true,
-    );
+    )
+    .with_browser_item_offers();
     let mut own_use_revision = None;
     for (units, expected) in cases {
         let mut offer = Catalog::parse(PRICE_LIST.as_bytes()).unwrap().offers()[0].clone();
@@ -2447,21 +3014,44 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
             r#"{{"contract_version":1,"offers":[{}]}}"#,
             serde_json::to_string(&offer).unwrap()
         );
-        let revision = catalog
+        let imported = catalog
             .import(bytes.as_bytes(), account, &TestAccounts)
-            .await
-            .unwrap();
+            .await;
+        if matches!(expected, Expected::InvalidDocument) {
+            assert!(matches!(imported, Err(CatalogError::InvalidDocument)));
+            continue;
+        }
+        let revision = imported.unwrap();
         catalog
             .activate(&revision, account, &TestAccounts)
             .await
             .unwrap();
-        if expected == "ACCEPTED" {
-            own_use_revision = Some(revision.clone());
-        }
         let raw = unique(&request(&revision));
-        let answer = service.purchase(&raw).await.unwrap();
-        assert_eq!(string(&value(&answer), "result"), expected);
-        assert_eq!(service.purchase(&raw).await.unwrap(), answer);
+        if matches!(expected, Expected::Accepted) {
+            own_use_revision = Some(revision);
+            let answer = service.purchase(&raw).await.unwrap();
+            assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
+            assert_eq!(service.purchase(&raw).await.unwrap(), answer);
+        } else if matches!(expected, Expected::Disabled) {
+            let answer = service.purchase(&raw).await.unwrap();
+            assert_eq!(string(&value(&answer), "result"), "PURCHASE_DISABLED");
+            assert_eq!(service.purchase(&raw).await.unwrap(), answer);
+        } else {
+            assert_eq!(service.purchase(&raw).await, Err(Error::Unavailable));
+            let target = crate::web::TestTarget {
+                character: uuid(string(&value(&raw), "character_id")).unwrap(),
+                world: uuid(string(&value(&raw), "world_id")).unwrap(),
+            };
+            assert!(matches!(
+                service.purchase_browser(&raw, &target).await,
+                Err(Error::Funding(
+                    oteryn_wallet::Refusal::CoinsPendingMaturity {
+                        transferable: 0,
+                        ..
+                    }
+                ))
+            ));
+        }
     }
     assert_eq!(
         db.wallet()
@@ -2484,8 +3074,12 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
             .await
             .unwrap();
     let raw = unique(&request(&db.revision));
+    let target = crate::web::TestTarget {
+        character: uuid(string(&value(&raw), "character_id")).unwrap(),
+        world: uuid(string(&value(&raw), "world_id")).unwrap(),
+    };
     assert_eq!(
-        service.purchase_browser(&raw).await,
+        service.purchase_browser(&raw, &target).await,
         Err(Error::Funding(
             oteryn_wallet::Refusal::CoinsPendingMaturity {
                 transferable: 0,
@@ -2495,12 +3089,12 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
     );
     let larger = change(&raw, "quantity", number(4));
     assert_eq!(
-        service.purchase_browser(&larger).await,
+        service.purchase_browser(&larger, &target).await,
         Err(Error::Funding(oteryn_wallet::Refusal::InsufficientFunds)),
     );
     // With earned coins available, retrying the item purchase leaves the pending lot intact.
     db.fund(ACCOUNT, 250).await;
-    let answer = service.purchase_browser(&raw).await.unwrap();
+    let answer = service.purchase_browser(&raw, &target).await.unwrap();
     assert_eq!(string(&value(&answer), "result"), "ACCEPTED");
     let balance = db
         .wallet()
@@ -2517,12 +3111,13 @@ async fn postgres_maturity_store_purchase_classifies_grant_revisions_and_bundles
         TestAccounts,
         db.premium(true),
         false,
-    );
+    )
+    .with_browser_item_offers();
     let raw = unique(&request(&db.revision));
     let entries = db.count("wallet_entries").await;
     let operations = db.count("wallet_operations").await;
     assert_eq!(
-        flag_off.purchase_browser(&raw).await,
+        flag_off.purchase_browser(&raw, &target).await,
         Err(Error::Funding(
             oteryn_wallet::Refusal::CoinsPendingMaturity {
                 transferable: 0,

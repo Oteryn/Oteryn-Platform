@@ -1,5 +1,5 @@
 use super::*;
-use crate::catalog::Offer;
+use crate::{catalog::Offer, web::Access};
 use oteryn_wallet::{
     AccountStateReader, AdjustmentKind, AuditHook, Ledger, NumericHistoryPage, Refusal,
     TransferBlockCheck,
@@ -36,13 +36,15 @@ pub struct Purchases<A, B, H, C> {
     own_use_wallet: Ledger<A, B, H>,
     coin_maturity: bool,
     native_wire: bool,
+    #[cfg(test)]
+    browser_item_offers: bool,
     browser_roster_authority: Option<String>,
     accounts: C,
     premium: crate::premium::repository::Ledger,
 }
 enum PurchaseChannel<'a> {
     Legacy,
-    Browser,
+    Browser(&'a dyn Access),
     Native(native_intent::Proof<'a>),
 }
 
@@ -98,6 +100,8 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             coin_maturity,
             browser_roster_authority: None,
             native_wire: false,
+            #[cfg(test)]
+            browser_item_offers: false,
             accounts,
             premium,
         }
@@ -115,20 +119,41 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         self
     }
 
-    pub(crate) fn accepts_offer_units(&self, offer: &Offer) -> bool {
-        offer.purchasable && !offer.units.is_empty() && self.enabled_units(offer)
-    }
-
-    fn enabled_units(&self, offer: &Offer) -> bool {
-        offer.units.iter().all(|unit| {
-            self.settings.enabled_unit_kinds.contains(&unit.unit_kind)
-                && (unit.unit_kind != "PREMIUM_TIME" || self.premium.enabled())
-        })
-    }
-
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
+    #[cfg(test)]
+    pub(crate) fn with_browser_item_offers(mut self) -> Self {
+        self.browser_item_offers = true;
+        self
+    }
+
+    pub(crate) fn allows_browser_offer(&self, offer: &Offer) -> bool {
+        let rollout = offer.available();
+        #[cfg(test)]
+        let rollout = rollout || self.browser_item_offers;
+        self.settings.browser_delivery_available
+            && rollout
+            && offer.purchasable
+            && !offer.units.is_empty()
+            && offer.has_supported_grants()
+            && self.unit_kinds_enabled(offer)
+    }
+
+    fn unit_kinds_enabled(&self, offer: &crate::catalog::Offer) -> bool {
+        offer.units.iter().all(|unit| {
+            self.settings.enabled_unit_kinds.contains(&unit.unit_kind)
+                && match unit.unit_kind.as_str() {
+                    "ITEM" => true,
+                    "PREMIUM_TIME" => {
+                        self.settings.premium_snapshot_available && self.premium.enabled()
+                    }
+                    // Cosmetic grants have no Game-facing entitlement reader yet.
+                    _ => false,
+                }
+        })
+    }
+
     fn enabled(&self) -> Result<(), Error> {
         if self.settings.valid() {
             Ok(())
@@ -216,8 +241,13 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         self.purchase_legacy(raw, PurchaseChannel::Legacy).await
     }
 
-    pub(crate) async fn purchase_browser(&self, raw: &[u8]) -> Result<Vec<u8>, Error> {
-        self.purchase_legacy(raw, PurchaseChannel::Browser).await
+    pub(crate) async fn purchase_browser(
+        &self,
+        raw: &[u8],
+        access: &dyn Access,
+    ) -> Result<Vec<u8>, Error> {
+        self.purchase_legacy(raw, PurchaseChannel::Browser(access))
+            .await
     }
 
     async fn purchase_legacy(
@@ -363,23 +393,62 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             PurchaseChannel::Native(proof) => Some(proof),
             _ => None,
         };
-        if let Some(row)=sqlx::query("SELECT request_bytes,answer_bytes,result FROM store_purchase_requests WHERE purchase_request_id=$1").bind(key).fetch_optional(&mut *tx).await? {
-            if row.try_get::<Vec<u8>,_>("request_bytes")? != raw {
+        if let Some(row) = sqlx::query(
+            "SELECT account_id,request_bytes,answer_bytes,result
+             FROM store_purchase_requests WHERE purchase_request_id=$1",
+        )
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            if matches!(channel, PurchaseChannel::Browser(_))
+                && row.try_get::<Uuid, _>("account_id")? != account
+            {
+                return Err(Error::Unauthorized.into());
+            }
+            if row.try_get::<Vec<u8>, _>("request_bytes")? != raw {
                 tracing::warn!("products_entitlements.store_purchase_request_conflict");
                 return Err(Error::Conflict.into());
             }
             if let Some(proof) = native
-                && !can_read_decision(&mut tx, proof, row.try_get::<String,_>("result")? == "ACCEPTED").await?
+                && !can_read_decision(
+                    &mut tx,
+                    proof,
+                    row.try_get::<String, _>("result")? == "ACCEPTED",
+                )
+                .await?
             {
                 return Err(Error::Unauthorized.into());
             }
-            let answer=row.try_get("answer_bytes")?;
+            let answer = row.try_get("answer_bytes")?;
             tx.commit().await?;
             return Ok(answer);
         }
-        // A retired catalog can replay an exact decision. Only the selected
-        // capability may authorize a first decision.
+        // A committed decision needs no live roster. Only a fresh browser
+        // decision reaches the ownership check under the request lock.
+        if let PurchaseChannel::Browser(access) = channel {
+            if !self.settings.browser_delivery_available {
+                return Err(Error::Unavailable.into());
+            }
+            let target = access
+                .target(
+                    &mut tx,
+                    account,
+                    uuid(&request.character_id)?,
+                    uuid(&request.world_id)?,
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            if !target {
+                return Err(Error::Unauthorized.into());
+            }
+        }
+        // The wire switch and active capability control first effects. A
+        // committed decision above still requires its exact authenticated proof.
         if native.is_some() {
+            if !self.native_wire {
+                return Err(Error::Unavailable.into());
+            }
             self.settings
                 .selected_v2()
                 .ok_or(Error::Unavailable)?
@@ -423,13 +492,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
             .execute(&mut *tx)
             .await?;
-        // A rejected delivery needs fulfilment review but caused no reversal
-        // shortfall. Preserve the lock for partial reversals and unknown evidence.
+        // Fulfilment rejections need unit review. A committed DELIVER is
+        // ordinary evidence for a rejected CLAIM. Require a current rejection
+        // and continue to fence unknown review causes and reversal evidence.
         let review: bool = sqlx::query_scalar(
             "SELECT EXISTS (
             SELECT 1 FROM store_fulfilment_units u WHERE u.account_id=$1 AND
             (u.state='REVERSAL_PARTIAL' OR (u.state='MANUAL_REVIEW' AND COALESCE((
-                SELECT bool_or(r.operation_kind <> 'DELIVER' OR r.outcome <> 'REJECTED')
+                SELECT bool_or(r.operation_kind NOT IN ('DELIVER','CLAIM') OR r.outcome <> 'REJECTED')
+                    FILTER (WHERE (r.operation_kind,r.outcome) <> ('DELIVER','COMMITTED'))
                 FROM store_operations o JOIN store_receipts r USING(operation_id)
                 WHERE o.entitlement_id=u.entitlement_id AND r.superseded_by_restore_event_id IS NULL
             ),true))))",
@@ -461,11 +532,15 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
         };
         let offer: Offer = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
-        if !offer.purchasable || offer.units.is_empty() {
+        if !offer.purchasable || offer.units.is_empty() || !offer.has_supported_grants() {
             return finish(tx, request, raw, "OFFER_UNAVAILABLE", vec![]).await;
         }
-        // Only explicit unit-kind flags authorize a purchase; an import alone does not.
-        if !self.enabled_units(&offer) {
+        // Require usable fulfilment for every unit and browser eligibility for browser orders.
+        let eligible = match channel {
+            PurchaseChannel::Browser(_) => self.allows_browser_offer(&offer),
+            _ => self.unit_kinds_enabled(&offer),
+        };
+        if !eligible {
             return finish(tx, request, raw, "PURCHASE_DISABLED", vec![]).await;
         }
         if offer.currency != request.currency || offer.unit_price != request.unit_price {
@@ -485,9 +560,14 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         }
         let total = total.ok_or(Error::Unavailable)?;
         let allows_pending = offer.allows_pending_coins();
+        // When maturity is active, v1 Game checkout can still buy qualified
+        // own-use value. Other fresh Game effects require the scoped v2 route.
+        if self.coin_maturity && matches!(channel, PurchaseChannel::Legacy) && !allows_pending {
+            return Err(Error::Unavailable.into());
+        }
         let checkout =
             if native.is_none() && (self.native_wire || op_auth::enabled()) && !allows_pending {
-                if !matches!(channel, PurchaseChannel::Browser) {
+                if !matches!(channel, PurchaseChannel::Browser(_)) {
                     return Err(Error::Unavailable.into());
                 }
                 let session = crate::web::CHECKOUT_SESSION
@@ -519,7 +599,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
         if pending + units.len() as i64 > i64::from(self.settings.max_pending_operations) {
             return Err(Error::Unavailable.into());
         }
-        if matches!(channel, PurchaseChannel::Browser)
+        if matches!(channel, PurchaseChannel::Browser(_))
             && let Some(authority) = &self.browser_roster_authority
         {
             let character = uuid(&request.character_id)?;
@@ -533,11 +613,11 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 .fetch_one(&mut *tx)
                 .await?;
             if !crate::web::backend::roster_target(
-                &mut tx,
+                &mut *tx,
                 authority,
                 account,
-                character,
-                uuid(&request.world_id)?,
+                Some(character),
+                Some(uuid(&request.world_id)?),
             )
             .await?
                 || !transfer_cut_allows(&mut tx, account, character).await?
@@ -602,7 +682,7 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
             )) => {
                 // The browser can retry a funding refusal after maturity or an
                 // account hold or pending provider loss is resolved.
-                if matches!(channel, PurchaseChannel::Browser)
+                if matches!(channel, PurchaseChannel::Browser(_))
                     && (reason == Refusal::PurchaseEvidenceRequired
                         || (report_funding && reason != Refusal::DebtOutstanding))
                 {
@@ -850,9 +930,33 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                 let kind = match entry.kind.as_str() {
                     "store_purchase" => "STORE_PURCHASE",
                     "top_up" => "COIN_PACKAGE_CREDIT",
-                    "adjustment" => {
+                    "adjustment" if entry.available_delta < 0 => {
                         let reversed: bool = sqlx::query_scalar(
-                            "SELECT EXISTS(SELECT 1 FROM coin_purchase_reversals WHERE id=$1 AND payer_account_id=$2 AND outcome='debited')",
+                            "SELECT EXISTS (
+                                SELECT FROM coin_purchase_reversals
+                                WHERE id=$1 AND payer_account_id=$2 AND debited > 0
+                                UNION ALL
+                                SELECT FROM browser_topup_reversals
+                                WHERE id=$1 AND payer=$2 AND debited > 0
+                                UNION ALL
+                                SELECT FROM coin_capture_reversals
+                                WHERE id=$1 AND payer=$2 AND debited > 0
+                                UNION ALL
+                                SELECT FROM bazaar_chargeback_allocations
+                                WHERE debit_operation_id=$1 AND seller=$2 AND debited > 0
+                                UNION ALL
+                                SELECT FROM bazaar_capture_reversal_allocations
+                                WHERE debit_operation_id=$1 AND seller=$2 AND debited > 0
+                                UNION ALL
+                                SELECT FROM wallet_operations w
+                                JOIN wallet_lot_allocations a ON a.operation_id=w.id
+                                    AND a.purchase_id=w.reference_id AND a.coins=-w.amount
+                                JOIN coin_purchase_orders o ON o.id=a.purchase_id AND o.payer_account_id=w.account_id
+                                JOIN audit_log l ON l.request_id=w.id AND l.target=o.id::text
+                                WHERE w.id=$1 AND w.account_id=$2 AND w.amount<0
+                                    AND w.reason='coin-purchase-refund'
+                                    AND l.action='coin_purchase.refund_dispatched'
+                            )",
                         )
                         .bind(entry.operation_id)
                         .bind(account)
@@ -864,9 +968,11 @@ impl<A: AccountStateReader, B: TransferBlockCheck, H: AuditHook, C: Accounts>
                             "OPERATOR_ADJUSTMENT"
                         }
                     }
+                    "adjustment" => "OPERATOR_ADJUSTMENT",
                     "reserve" | "release" | "capture" => {
                         let bazaar: bool = sqlx::query_scalar(
-                            "SELECT reason IS NOT DISTINCT FROM 'Bazaar authority v1'
+                            "SELECT COALESCE(reason='Bazaar authority v1'
+                                 OR (kind='release' AND reason='bazaar-funding-reversal'),false)
                              FROM wallet_operations WHERE id=$1",
                         )
                         .bind(entry.operation_id)

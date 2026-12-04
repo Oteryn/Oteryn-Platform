@@ -174,10 +174,43 @@ impl Configuration {
             .and_then(|value| Environment::parse(value).ok())
             .is_some_and(qualified_environment);
         let mut exchange = character_command_settings(&config.values, qualified, &config.registry);
-        exchange.enabled &= crate::internal_tls::Config::from_env().is_ok_and(|tls| tls.is_some());
+        let listener = crate::internal_tls::Config::from_env().is_ok_and(|tls| tls.is_some());
+        let bindings = config.registry.as_ref().is_ok_and(|bindings| {
+            bindings
+                .iter()
+                .any(|binding| binding.group == commands::GROUP)
+        });
+        let service_exchange = receipt_settings(
+            &config.values,
+            bindings,
+            qualified && listener,
+            exchange.source_authority.clone(),
+        );
+        oteryn_web::configure_character_services_exchange(
+            service_exchange
+                .exchange_ready()
+                .then_some(service_exchange.command_authority),
+        );
+        exchange.enabled &= listener;
         create_web::Settings::configure_exchange(exchange);
         Ok(config)
     }
+    pub fn browser_store_settings(
+        &self,
+        environment: Environment,
+        listener_configured: bool,
+    ) -> purchase::Settings {
+        let mut settings = store_settings(&self.values, environment, true);
+        settings.browser_delivery_available = self.registry.is_ok() && listener_configured;
+        settings.premium_snapshot_available = listener_configured
+            && premium_snapshot_settings(
+                &self.values,
+                self.registry.as_deref().unwrap_or_default(),
+            )
+            .enabled;
+        settings
+    }
+
     pub fn staff_enforcement_enabled(&self, environment: Environment) -> bool {
         let get = |key: &str| self.values.get(key).cloned();
         let Ok(bindings) = &self.registry else {
@@ -216,12 +249,11 @@ impl Configuration {
     }
 }
 
-pub async fn mount(
-    app: Router,
+pub async fn build(
     pool: PgPool,
     environment: oteryn_core::Environment,
     configuration: Configuration,
-) -> Router {
+) -> Routes {
     let Configuration { values, registry } = configuration;
     let routes = Routes::with_registry(
         pool,
@@ -236,7 +268,34 @@ pub async fn mount(
             "internal identity configuration is invalid or reuses an identity; game routes unavailable"
         );
     }
-    routes.mount(app)
+    routes
+}
+
+fn store_settings(
+    values: &Values,
+    environment: Environment,
+    exchange_available: bool,
+) -> purchase::Settings {
+    let mut settings = purchase::Settings::from_lookup(|key| values.get(key).cloned());
+    // Store uses the wire contract's legacy labels for deployment environments.
+    settings.environment = match environment {
+        Environment::Local => "local",
+        Environment::Testing => "testing",
+        Environment::Preprod => "preproduction",
+        Environment::Production => "production",
+    }
+    .into();
+    settings.delivery_enabled &= exchange_available;
+    settings
+}
+
+fn premium_snapshot_settings(values: &Values, bindings: &[Binding]) -> premium::http::Settings {
+    let mut settings = premium::http::Settings::from_lookup(|key| values.get(key).cloned());
+    settings.enabled = settings.valid()
+        && bindings
+            .iter()
+            .any(|binding| binding.group == premium::http::GROUP);
+    settings
 }
 
 /// A Store-enabled restore must identify the trusted notice source.
@@ -262,6 +321,19 @@ fn validate_store_restore(values: &Values) -> Result<(), ConfigError> {
 struct StoreRestore(delivery::Delivery);
 
 impl restore::StoreReconciliation for StoreRestore {
+    fn outstanding_reachable<'a>(
+        &'a self,
+        tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: uuid::Uuid,
+    ) -> restore::ReconciliationAvailabilityFuture<'a> {
+        Box::pin(async move {
+            self.0
+                .outstanding_reachable_in(tx, event)
+                .await
+                .map_err(|_| restore::Error::Unavailable)
+        })
+    }
+
     fn reopen<'a>(
         &'a self,
         tx: &'a mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -353,13 +425,13 @@ pub struct Routes {
     routes: Router,
     diverted: Diverted,
     identities_valid: bool,
+    pub enforcement_exchange_available: bool,
 }
 #[derive(Clone)]
 struct Diverted {
     stats: Router,
     families: Router,
     sessions: Router,
-    journal: Router,
     identities: Arc<IdentityMap>,
     community: Router,
 }
@@ -411,7 +483,10 @@ impl Routes {
                 .unwrap_or_default(),
             // Reopened intents are answerable only where the command routes may run.
             exchange_available: qualified,
-            ..restore::Settings::default()
+            requests_per_minute: get("PORTAL_GAME_RESTORE_NOTICE_REQUESTS_PER_MINUTE").map_or_else(
+                || restore::Settings::default().requests_per_minute,
+                |value| value.parse().unwrap_or(0),
+            ),
         };
         let mut enforcement_settings = enforcement::Settings::from_lookup(get);
         enforcement_settings.reader_enabled &= valid;
@@ -441,17 +516,14 @@ impl Routes {
                 .as_ref()
                 .is_some_and(|exchange| exchange.available);
         }
-        let mut store_settings = purchase::Settings::from_lookup(get);
-        // Store's domain settings use the contract's legacy environment labels.
-        // Adapt the parsed process environment here, never the raw OTERYN_ENV.
-        store_settings.environment = match environment {
-            oteryn_core::Environment::Local => "local",
-            oteryn_core::Environment::Testing => "testing",
-            oteryn_core::Environment::Preprod => "preproduction",
-            oteryn_core::Environment::Production => "production",
-        }
-        .into();
-        store_settings.delivery_enabled &= valid;
+        let store_settings = store_settings(
+            values,
+            environment,
+            valid
+                && values
+                    .get(STORE_IDENTITY)
+                    .is_some_and(|san| Identity::dns_san(san).is_ok()),
+        );
         let store_delivery = delivery::Delivery::new(pool.clone(), store_settings.clone());
         let store_reconciliation = store_delivery.enabled().then(|| {
             Arc::new(StoreRestore(store_delivery.clone())) as Arc<dyn restore::StoreReconciliation>
@@ -482,8 +554,8 @@ impl Routes {
         );
 
         let accounts = Arc::new(loyalty::stream::http::DatabaseAccounts);
-        let mut premium_settings = premium::http::Settings::from_lookup(get);
-        premium_settings.enabled &= valid;
+        let premium_settings = premium_snapshot_settings(values, &bindings);
+        let premium_snapshot_available = premium_settings.enabled;
         let premium = premium::http::router(
             premium::repository::Ledger::new(
                 pool.clone(),
@@ -518,6 +590,7 @@ impl Routes {
         );
 
         let mut purchase_settings = store_settings.clone();
+        purchase_settings.premium_snapshot_available = premium_snapshot_available;
         purchase_settings.purchase_enabled &= qualified
             && matches!(
                 values.get("APP_ENV").map(String::as_str),
@@ -567,6 +640,9 @@ impl Routes {
 
         let enforcement =
             enforcement::router(pool.clone(), enforcement_settings, identities.clone());
+        let enforcement_exchange_available =
+            guarded_route_configured(&enforcement, enforcement::COMMAND_PATH).await
+                && guarded_route_configured(&enforcement, enforcement::RESULTS_PATH).await;
         // G-4 character families: ingest only on this listener; the T24
         // prerequisite and APP_ENV are checked in `ingest_config`.
         let mut g4 = families::ingest_config(get);
@@ -613,7 +689,9 @@ impl Routes {
                 .merge(loyalty)
                 .merge(profile_b)
                 .merge(delivery)
-                .merge(journal.clone())
+                // The pinned ingress handles Bazaar routes when its runtime is enabled.
+                .merge(oteryn_internal_api::bazaar::router())
+                .merge(journal)
                 .merge(replay_commands)
                 .merge(purchase)
                 .merge(enforcement)
@@ -623,11 +701,11 @@ impl Routes {
                 stats,
                 families: g4,
                 sessions,
-                journal,
                 identities,
                 community: oteryn_community::v2_watermark::configured_router(pool.clone()),
             },
             identities_valid: valid,
+            enforcement_exchange_available,
         }
     }
 
@@ -658,6 +736,9 @@ fn has_groups(bindings: &[Binding], groups: &[&str]) -> bool {
 }
 
 fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
+    let analytics_ingest = values
+        .get("OTERYN_ADMIN_ANALYTICS_INGEST")
+        .is_some_and(|value| value == "true");
     let mut bindings = Vec::new();
     use oteryn_internal_api::identity_config;
     let locator_enabled =
@@ -709,8 +790,13 @@ fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
             if group.starts_with("support-enforcement-") && !dns_name(raw) {
                 return Err(ConfigError);
             }
+            // Keep valid analytics SANs reserved for overlap checks even with ingest off.
+            let identity = match Identity::san(raw) {
+                Err(_) if key == "OTERYN_ADMIN_ANALYTICS_PEER_SAN" && !analytics_ingest => continue,
+                identity => identity?,
+            };
             bindings.push(Binding {
-                identity: Identity::san(raw)?,
+                identity,
                 group: group.into(),
             });
         }
@@ -771,24 +857,27 @@ struct Peek {
 /// other families, continues unchanged.
 async fn watermark(State(diverted): State<Diverted>, request: Request, next: Next) -> Response {
     if request.method() == Method::POST && request.uri().path() == sessions::RECORDS {
-        let probe = oteryn_community::v2_watermark::probe(
-            &diverted.sessions,
-            oteryn_community::v2_watermark::probe_request(&request),
-        )
-        .await;
-        let own_peer = request
+        let peer = request
             .extensions()
-            .get::<oteryn_internal_api::guard::VerifiedClient>()
-            .is_some_and(|peer| diverted.identities.peer_in_group(peer, sessions::GROUP));
-        let g10 = oteryn_community::v2_watermark::probe(
-            &diverted.journal,
-            oteryn_community::v2_watermark::probe_request(&request),
-        )
-        .await;
-        if own_peer
-            || probe.status() == StatusCode::NO_CONTENT
-            || (probe.status() == StatusCode::UNAUTHORIZED
-                && g10.status() != StatusCode::NO_CONTENT)
+            .get::<oteryn_internal_api::guard::VerifiedClient>();
+        // Select by configured purpose even when its route is disabled.
+        if peer.is_some_and(|peer| {
+            diverted
+                .identities
+                .peer_in_group(peer, journal::ITEMS_GROUP)
+        }) {
+            return next.run(request).await;
+        }
+        let sessions_peer =
+            peer.is_some_and(|peer| diverted.identities.peer_in_group(peer, sessions::GROUP));
+        if sessions_peer
+            || oteryn_community::v2_watermark::probe(
+                &diverted.sessions,
+                oteryn_community::v2_watermark::probe_request(&request),
+            )
+            .await
+            .status()
+                == StatusCode::UNAUTHORIZED
         {
             return match diverted.sessions.oneshot(request).await {
                 Ok(response) => response,

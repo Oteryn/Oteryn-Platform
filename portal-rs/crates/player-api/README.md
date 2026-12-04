@@ -59,8 +59,8 @@ isolated schemas.
 `docs/contracts/OTERYN_V2_CLIENT_DIRECTORY_CONTRACT.md`. Requests without
 Authorization receive public metadata and empty character arrays. A native
 `game:ticket` bearer adds only the owner's LCFA characters on registered
-worlds. The read uses the native character budget and rechecks the bearer
-without consuming it. Invalid bearers return 401. The disabled route returns
+worlds. Authenticated directory reads have their own budget of ten requests
+per bearer per minute. The read rechecks the bearer without consuming it. Invalid bearers return 401. The disabled route returns
 404. Stale owner data or a directory beyond the v1 limits returns 503. All
 responses carry `Cache-Control: no-store, private`, `Pragma: no-cache` and
 `Vary: Authorization`.

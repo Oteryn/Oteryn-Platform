@@ -13,6 +13,7 @@ unavailable = Niedostępne
 submit = Wyświetl
 query = Początek nazwy postaci
 character = Identyfikator postaci
+character-world = Świat (opcjonalny przy jednym świecie)
 request = Identyfikator żądania (UUID)
 admin = Identyfikator administratora (UUID)
 operation = Operacja
@@ -41,6 +42,7 @@ empty = Brak pasujących wpisów.
 
 game-read-invalid-target = Wybrany cel lub filtry są niezgodne z tym odczytem danych gry.
 game-read-character-online = Postać musi być offline. Wyloguj się z postaci i spróbuj ponownie.
+next-page = Następna strona
 stash = Schowek
 language = Język
 skip = Przejdź do treści

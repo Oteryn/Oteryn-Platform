@@ -211,15 +211,25 @@ impl Sessions {
     /// Account locking makes first-device detection deterministic under concurrent logins.
     pub async fn record_login(&self, actor: &Actor) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let id = self.authorize(&mut tx, actor).await?;
+        self.record_login_in(&mut tx, actor).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn record_login_in(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        actor: &Actor,
+    ) -> Result<()> {
+        let id = self.authorize(tx, actor).await?;
         let (device, ip): (String, Option<String>) = sqlx::query_as(
             "SELECT user_agent_summary,host(ip) FROM web_sessions WHERE session_id=$1",
         )
         .bind(id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         let inserted = sqlx::query("INSERT INTO security_events(account_id,session_id,kind,device,ip) VALUES($1,$2,'login_succeeded',$3,$4::text::inet) ON CONFLICT DO NOTHING")
-            .bind(actor.account).bind(id).bind(&device).bind(ip).execute(&mut *tx).await?.rows_affected();
+            .bind(actor.account).bind(id).bind(&device).bind(ip).execute(&mut **tx).await?.rows_affected();
         if inserted == 0 {
             return Ok(());
         }
@@ -230,13 +240,13 @@ impl Sessions {
         } else {
             sqlx::query("INSERT INTO web_known_devices(account_id,fingerprint) VALUES($1,$2) ON CONFLICT(account_id,fingerprint) DO NOTHING")
                 .bind(actor.account).bind(Sha256::digest(device.as_bytes()).to_vec())
-                .execute(&mut *tx).await?.rows_affected() == 1
+                .execute(&mut **tx).await?.rows_affected() == 1
         };
         if new_device {
             let (email, locale): (String, String) =
                 sqlx::query_as("SELECT email,locale FROM accounts WHERE id=$1")
                     .bind(actor.account)
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&mut **tx)
                     .await?;
             let mut notifications = security_notifications(self.pool.clone())?;
             notifications.accounts = Arc::new(LoginAccount {
@@ -251,10 +261,9 @@ impl Sessions {
                 },
             });
             notifications
-                .enqueue(&mut tx, actor.account, &EmailTemplate::NewDevice { device })
+                .enqueue(tx, actor.account, &EmailTemplate::NewDevice { device })
                 .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 }

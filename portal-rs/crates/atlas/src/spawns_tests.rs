@@ -24,6 +24,26 @@ async fn flags_deny_and_locales_are_complete() -> TestResult {
         assert!(text.values().all(|value| !value.is_empty()));
     }
     assert!(texts(Path("unknown".into())).await.is_err());
+    for wiki_entities in [false, true] {
+        let app = router_with_directory(
+            pool.clone(),
+            true,
+            true,
+            configured_directory(),
+            wiki_entities,
+        );
+        for lang in ["en", "pl"] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(format!("/atlas/spawns-text/{lang}")).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response.headers()["x-atlas-wiki-creatures"],
+                wiki_entities.to_string()
+            );
+        }
+    }
     assert!(valid_text("Home", 1, 80));
     for text in ["", " ", "bad\nlabel", " trailing "] {
         assert!(!valid_text(text, 1, 80));
@@ -92,7 +112,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     oteryn_db::migrate(&pool).await?;
     let directory = tempfile::tempdir()?;
     let version = publish_test_map(&pool, directory.path()).await?;
-    let app = router_with_directory(pool.clone(), true, true, directory.path().into());
+    let app = router_with_directory(pool.clone(), true, true, directory.path().into(), false);
     let first = Uuid::now_v7();
     let second = Uuid::now_v7();
     let token = "a".repeat(64);
@@ -688,6 +708,24 @@ async fn publish_test_map(
     Ok(publication)
 }
 
+struct BrowserWikiLinks;
+
+impl crate::web::WikiLinks for BrowserWikiLinks {
+    fn visible_keys<'a>(
+        &'a self,
+        kind: &'a str,
+        keys: &'a [&'a str],
+    ) -> std::pin::Pin<Box<dyn Future<Output = std::collections::HashSet<String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            keys.iter()
+                .filter(|&&key| kind == "creatures" && key == "visible")
+                .map(|&key| key.to_owned())
+                .collect()
+        })
+    }
+}
+
 /// Optional real-browser qualification, using the same PostgreSQL fixture and HTTP handlers.
 async fn browser_check(
     pool: &PgPool,
@@ -740,6 +778,17 @@ async fn browser_check(
             trusted_origins: vec![origin.clone()],
             ..Default::default()
         }))
+        .layer(middleware::from_fn(
+            |mut request: axum::extract::Request, next: middleware::Next| async move {
+                if request.headers().contains_key("x-atlas-test-wiki") {
+                    request
+                        .extensions_mut()
+                        .insert(std::sync::Arc::new(BrowserWikiLinks)
+                            as std::sync::Arc<dyn crate::web::WikiLinks>);
+                }
+                next.run(request).await
+            },
+        ))
         .layer(middleware::from_fn(viewer_policy));
     let server = tokio::spawn(async move { axum::serve(listener, app).await });
     let token = token.to_owned();
@@ -792,7 +841,7 @@ async fn postgres_held_account_lock_sheds_marker_and_report_within_mutation_budg
     oteryn_db::migrate(&pool).await?;
     let directory = tempfile::tempdir()?;
     let version = publish_test_map(&pool, directory.path()).await?;
-    let app = router_with_directory(pool.clone(), true, true, directory.path().into());
+    let app = router_with_directory(pool.clone(), true, true, directory.path().into(), false);
     let account = Uuid::now_v7();
     let token = "a".repeat(64);
     let csrf = "c".repeat(64);

@@ -353,3 +353,126 @@ async fn delete_session_redirect_requires_get() -> TestResult {
     assert_eq!(remaining, 1);
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_session_routes_return_home_when_login_disabled() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let layer = SessionLayer::new(db.pool.clone());
+    let app = router_with_login(db.pool.clone(), layer, false);
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/pl/account/sessions", "", ""))
+        .await?;
+    assert_eq!(response.headers()[header::LOCATION], "/pl/");
+    let (_, cookie, csrf, _) = fixture(&db.pool, "browser").await;
+    let refused = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/en/account/sessions/all",
+            &cookie,
+            "_csrf=bad",
+        ))
+        .await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let signed_out = app
+        .oneshot(request(
+            "POST",
+            "/en/account/sessions/all",
+            &cookie,
+            &format!("_csrf={csrf}"),
+        ))
+        .await?;
+    assert_eq!(signed_out.status(), StatusCode::FOUND);
+    assert_eq!(signed_out.headers()[header::LOCATION], "/en/");
+    assert!(
+        signed_out.headers()[header::SET_COOKIE]
+            .to_str()?
+            .contains("Max-Age=0")
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_failed_password_completion_withholds_cookie_when_cleanup_fails() -> TestResult {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    sqlx::query("INSERT INTO accounts(email,password_hash,status,email_verified_at,locale) VALUES('completion@example.test',$1,'active',now(),'en')")
+        .bind(oteryn_identity::password::hash("test password")?)
+        .execute(&db.pool).await?;
+    let app = crate::login_http::test_login_router(db.pool.clone());
+    let page = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", ""))
+        .await?;
+    let guest = page.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("guest")?
+        .to_owned();
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions")
+        .fetch_one(&db.pool)
+        .await?;
+    sqlx::raw_sql(
+        "ALTER TABLE security_events ADD CONSTRAINT fail_login CHECK (kind <> 'login_succeeded');
+        CREATE FUNCTION refuse_login_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'test cleanup failure'; END $$;
+        CREATE TRIGGER refuse_login_cleanup BEFORE DELETE ON web_sessions
+        FOR EACH ROW EXECUTE FUNCTION refuse_login_cleanup()",
+    )
+    .execute(&db.pool)
+    .await?;
+    let form =
+        |csrf: &str| format!("_csrf={csrf}&email=completion%40example.test&password=test+password");
+    assert_eq!(
+        app.clone()
+            .oneshot(request("POST", "/en/login", &guest, &form("bad")))
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let refused = app
+        .clone()
+        .oneshot(request("POST", "/en/login", &guest, &form(&csrf)))
+        .await?;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!refused.headers().contains_key(header::SET_COOKIE));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM web_sessions WHERE account_id IS NOT NULL"
+        )
+        .fetch_one(&db.pool)
+        .await?,
+        1,
+        "cleanup failure must leave the rotated row"
+    );
+    sqlx::raw_sql(
+        "ALTER TABLE security_events DROP CONSTRAINT fail_login;
+        DROP TRIGGER refuse_login_cleanup ON web_sessions",
+    )
+    .execute(&db.pool)
+    .await?;
+    let page = app
+        .clone()
+        .oneshot(request("GET", "/en/login", "", ""))
+        .await?;
+    let guest = page.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .ok_or("guest")?;
+    let csrf: String =
+        sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE account_id IS NULL")
+            .fetch_one(&db.pool)
+            .await?;
+    let signed_in = app
+        .oneshot(request("POST", "/en/login", guest, &form(&csrf)))
+        .await?;
+    assert_eq!(signed_in.status(), StatusCode::FOUND);
+    assert!(signed_in.headers().contains_key(header::SET_COOKIE));
+    db.close().await
+}

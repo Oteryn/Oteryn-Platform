@@ -303,7 +303,7 @@ async fn owner_history_and_appeal_submission() -> Result<(), Box<dyn std::error:
         cookies.push(format!("{}={token}", oteryn_web::session::COOKIE_NAME));
     }
     let origin = "https://portal.test";
-    let app = crate::appeals::router(pool.clone(), origin);
+    let app = crate::appeals::router_with_appeals(pool.clone(), origin, true);
     let base = "/en/account/sanctions";
     let peer = ConnectInfo("127.0.0.1:3210".parse::<std::net::SocketAddr>()?);
     let send = |method: Method, path: String, cookie: String, body: String| {
@@ -437,7 +437,7 @@ async fn postgres_owner_can_view_acknowledge_and_appeal_character_sanctions()
         .await?;
 
     let origin = "https://portal.test";
-    let app = super::super::router(pool.clone(), origin);
+    let app = super::super::router_with_appeals(pool.clone(), origin, true);
     let request = |method: Method, path: &str, bearer: &str, body: String| {
         let app = app.clone();
         let req = Request::builder()

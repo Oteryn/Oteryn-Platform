@@ -103,9 +103,6 @@ fn segment(family: Family) -> &'static str {
 /// Environment wiring: the T24 prerequisite in testing/preproduction plus one serving
 /// flag per family, the T45 privacy adapter and the browser session layer.
 pub fn configured_router(db: PgPool) -> Router {
-    let on = |key: &str| std::env::var(key).as_deref() == Ok("true");
-    let base = on("PORTAL_PUBLIC_PROJECTIONS_ENABLED")
-        && oteryn_core::restricted_environment(|key| std::env::var(key).ok());
     let mut layer = SessionLayer::new(db.clone());
     layer.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN")
         .ok()
@@ -114,16 +111,58 @@ pub fn configured_router(db: PgPool) -> Router {
     router(
         db.clone(),
         Arc::new(crate::privacy::Authority::configured(db)),
-        ServingConfig {
-            skills: base && on("PORTAL_G4_SKILLS_SERVING_ENABLED"),
-            achievements: base && on("PORTAL_G4_ACHIEVEMENTS_SERVING_ENABLED"),
-            equipment: base && on("PORTAL_G4_EQUIPMENT_SERVING_ENABLED"),
-            outfit: base && on("PORTAL_G4_OUTFIT_SERVING_ENABLED"),
-            source_authority: std::env::var("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY")
-                .unwrap_or_default(),
-        },
+        configured_serving(),
         layer,
     )
+}
+
+fn configured_serving() -> ServingConfig {
+    let on = |key: &str| std::env::var(key).as_deref() == Ok("true");
+    let base = on("PORTAL_PUBLIC_PROJECTIONS_ENABLED")
+        && oteryn_core::restricted_environment(|key| std::env::var(key).ok());
+    ServingConfig {
+        skills: base && on("PORTAL_G4_SKILLS_SERVING_ENABLED"),
+        achievements: base && on("PORTAL_G4_ACHIEVEMENTS_SERVING_ENABLED"),
+        equipment: base && on("PORTAL_G4_EQUIPMENT_SERVING_ENABLED"),
+        outfit: base && on("PORTAL_G4_OUTFIT_SERVING_ENABLED"),
+        source_authority: std::env::var("PORTAL_PUBLIC_PROJECTIONS_AUTHORITY").unwrap_or_default(),
+    }
+}
+
+type OutfitAvailability = Pin<Box<dyn Future<Output = bool> + Send>>;
+
+/// Use the same serving and ownership checks as the owner outfit route.
+pub fn configured_outfit_link(
+    db: PgPool,
+) -> Option<impl Fn(Uuid, String) -> OutfitAvailability + Send + Sync> {
+    outfit_link(db, configured_serving())
+}
+
+pub(super) fn outfit_link(
+    db: PgPool,
+    config: ServingConfig,
+) -> Option<impl Fn(Uuid, String) -> OutfitAvailability + Send + Sync> {
+    if !config.permits(Family::Outfit) {
+        return None;
+    }
+    let serving = Serving {
+        privacy: Arc::new(DenySkills),
+        db,
+        config,
+    };
+    Some(move |account, name: String| {
+        let serving = serving.clone();
+        let check: OutfitAvailability = Box::pin(async move {
+            wire::name(&name)
+                && tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    owner_rows(&serving, Family::Outfit, account, &name, true),
+                )
+                .await
+                .is_ok_and(|result| result.is_ok())
+        });
+        check
+    })
 }
 
 async fn policy(request: axum::extract::Request, next: axum::middleware::Next) -> Response {

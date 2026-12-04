@@ -396,7 +396,7 @@ mod tests {
     #[tokio::test]
     async fn negative_lot_fails() -> Result<(), Box<dyn std::error::Error>> {
         let (code, output) = run_case(
-            "ALTER TABLE wallet_purchase_lots DROP CONSTRAINT wallet_purchase_lots_check;
+            "ALTER TABLE wallet_purchase_lots DROP CONSTRAINT wallet_purchase_lots_remaining_with_restoration_check;
              UPDATE wallet_purchase_lots SET remaining = -1;",
             Some(ACCOUNT),
         )

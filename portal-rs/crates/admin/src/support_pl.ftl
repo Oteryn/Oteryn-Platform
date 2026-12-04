@@ -6,6 +6,7 @@ body = Wiadomość
 status = Status
 public_outcome = Publiczny wynik
 moderator_notes = Prywatne notatki moderatora
+clear_moderator_notes = Usuń dotychczasowe prywatne notatki
 appeal_status = Status odwołania
 appeal_outcome = Publiczny wynik odwołania
 reply = Dodaj odpowiedź lub notatkę
@@ -76,4 +77,6 @@ game-replaced = Gra zastąpiła karę
 game-revoked = Gra uchyliła karę
 game-expired = Gra potwierdziła wygaśnięcie kary
 game-rejected = Gra odrzuciła polecenie
+
+map-publication = Publikacja mapy
 game-confirmed = Decyzja potwierdzona przez grę

@@ -4,6 +4,22 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub(crate) async fn check(connection: &mut PgConnection, account: Uuid) -> Result<(), Error> {
+    check_with_recovery_hold(connection, account, true).await
+}
+
+/// Retained own-use reservations during rollback still respect staff freezes.
+pub(crate) async fn check_rollback_own_use(
+    connection: &mut PgConnection,
+    account: Uuid,
+) -> Result<(), Error> {
+    check_with_recovery_hold(connection, account, false).await
+}
+
+async fn check_with_recovery_hold(
+    connection: &mut PgConnection,
+    account: Uuid,
+    enforce_recovery_hold: bool,
+) -> Result<(), Error> {
     let (frozen, until, now): (bool, Option<OffsetDateTime>, OffsetDateTime) = sqlx::query_as(
         "SELECT COALESCE(g.frozen_at IS NOT NULL AND g.unfrozen_at IS NULL, false),
                 wallet_recovery_hold_deadline($1), clock_timestamp()
@@ -15,7 +31,7 @@ pub(crate) async fn check(connection: &mut PgConnection, account: Uuid) -> Resul
     if frozen {
         return Err(Refusal::OutgoingFrozen.into());
     }
-    if let Some(until) = until.filter(|until| *until > now) {
+    if enforce_recovery_hold && let Some(until) = until.filter(|until| *until > now) {
         return Err(Refusal::SensitiveHold { until }.into());
     }
     check_provider_loss(connection, account).await
@@ -35,8 +51,9 @@ pub(crate) async fn check_provider_loss(db: &mut PgConnection, account: Uuid) ->
               AND e.outcome IN ('pending','review','rejected','illegal_transition')
               AND e.effect->>'payment_intent'=c.payment_intent
               AND e.effect->'amount'->>'currency'=c.currency
-              AND (e.effect->'amount'->>'minor_units')::bigint BETWEEN 1 AND c.minor_units
+              AND (e.effect->'amount'->>'minor_units')::bigint > 0
               AND ((e.effect->'action'->'Refund'->>'capture'=c.capture_id
+                    AND (e.effect->'amount'->>'minor_units')::bigint <= c.minor_units
                     AND (e.effect->'action'->'Refund'->>'charge_amount')::bigint=c.minor_units)
                 OR (e.effect->'action'->'Dispute'->>'capture'=c.capture_id
                     AND e.effect->'action'->'Dispute'->>'status'='lost'))
@@ -60,10 +77,11 @@ pub(crate) async fn recovery_deadline(
 ) -> Result<(MaturityBalance, OffsetDateTime), Error> {
     let as_of = maturity::clock(db).await?;
     let balance = maturity::balance_at(db, account, Some(as_of)).await?;
+    if amount.is_some_and(|amount| amount > balance.available) {
+        return Err(Refusal::InsufficientFunds.into());
+    }
     let mut deadline = until;
-    if let Some(amount) =
-        amount.filter(|amount| *amount > balance.transferable && *amount <= balance.available)
-    {
+    if let Some(amount) = amount.filter(|amount| *amount > balance.transferable) {
         let matures_at: OffsetDateTime = sqlx::query_scalar(
             "SELECT matures_at FROM (
                  SELECT matures_at,sum(remaining) OVER (ORDER BY matures_at) AS running
@@ -91,9 +109,6 @@ pub(crate) async fn check_browser_transfer(
         && coin_maturity
     {
         let (balance, eligible_at) = recovery_deadline(db, sender, Some(amount), *until).await?;
-        if amount > balance.available {
-            return Err(Refusal::InsufficientFunds.into());
-        }
         if amount > balance.transferable {
             return Err(Refusal::CoinsPendingMaturity {
                 transferable: balance.transferable,

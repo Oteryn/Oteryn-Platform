@@ -95,7 +95,10 @@ impl Maintenance {
         if !self.settings.reader_enabled {
             return Ok(0);
         }
-        Ok(Scan::new(self.pool.clone()).overdue_at(now).await?.len())
+        Ok(Scan::new(self.pool.clone())
+            .overdue_at(Some(now))
+            .await?
+            .len())
     }
 }
 

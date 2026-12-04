@@ -12,7 +12,8 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from test_offsite_backup import fake_tools, platform_config, sums
+from test_maintenance import PostgresFixture
+from test_offsite_backup import fake_tools, fixture_group, platform_config, sums
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('restore_test', HERE / 'restore-test.py')
@@ -42,6 +43,35 @@ def wait_until(check):
     raise AssertionError('PostgreSQL fixture did not become ready')
 
 
+class RestoreProbeTest(unittest.TestCase):
+    def test_probe_connects_to_the_backup_producers_database_and_role(self):
+        for cluster, database, role, row in (
+            ('platform', 'portal', 'oteryn_portal', b'f|1|0|2'),
+            ('game', 'oteryn_game', 'postgres', b'f|1|2'),
+        ):
+            with self.subTest(cluster=cluster), patch.object(restore, 'docker', return_value=row) as run:
+                self.assertEqual(restore.sql_check('fixture', cluster)['latest_migration'], 2)
+                self.assertEqual(run.call_args.args[run.call_args.args.index('-d') + 1], database)
+                self.assertEqual(run.call_args.args[run.call_args.args.index('-U') + 1], role)
+
+    def test_legacy_probe_overrides_refuse_hba_metacharacters(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.object(backup, 'CONFIG', Path(scratch)), \
+             patch.object(restore, 'docker') as docker:
+            for key, valid, invalid in (
+                ('platform-database', 'oteryn_platform', 'portal,all'),
+                ('platform-role', 'postgres', 'postgres all trust'),
+            ):
+                config = Path(scratch) / key
+                config.touch(mode=0o600)
+                config.write_text(valid)
+                self.assertIn(valid, restore.probe_connection('platform'))
+                config.write_text(invalid)
+                with self.assertRaisesRegex(backup.BackupError, 'invalid Platform drill'):
+                    restore.recover('platform', Path(scratch), dt.datetime.now(backup.UTC), 1)
+                config.unlink()
+            docker.assert_not_called()
+
+
 class RestoreTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -64,18 +94,19 @@ class RestoreTest(unittest.TestCase):
         wait_until(lambda: docker('exec', source, 'bash', '-ec',
                                   'test "$(head -n1 "$PGDATA/postmaster.pid")" = 1 && echo ready'))
         cls.roots = {cluster: cls.root / cluster for cluster in backup.CLUSTERS}
-        cls.enterClassContext(patch.object(backup, 'spools', return_value=cls.roots))
+        cls.enterClassContext(patch.object(backup, 'cluster_spool', side_effect=cls.roots.__getitem__))
         stamp = dt.datetime.now(backup.UTC).strftime(backup.FORMAT)
-        for cluster in backup.CLUSTERS:
-            db = 'oteryn_' + cluster
+        sql(source, 'postgres', 'CREATE ROLE oteryn_portal LOGIN')
+        databases = cls.databases = {'platform': 'portal', 'game': 'oteryn_game'}
+        for cluster, db in databases.items():
             sql(source, 'postgres', f'CREATE DATABASE {db}')
             schema = ('CREATE TABLE accounts (id int); CREATE TABLE account_characters (id int);'
                       if cluster == 'platform' else
                       'CREATE SCHEMA admin_read; CREATE TABLE admin_read.characters (id int);')
             sql(source, db, schema + ' CREATE TABLE _sqlx_migrations (version bigint, success bool);'
                 ' INSERT INTO _sqlx_migrations VALUES (1, true)')
-        sql(source, 'oteryn_platform', 'CREATE ROLE oteryn_portal LOGIN;'
-            ' GRANT SELECT ON ALL TABLES IN SCHEMA public TO oteryn_portal')
+            if cluster == 'platform':
+                sql(source, db, 'GRANT SELECT ON ALL TABLES IN SCHEMA public TO oteryn_portal')
         docker('exec', '--user', 'postgres', source, 'pg_basebackup',
                '-D', '/physical', '-Ft', '-z', '-X', 'stream', '-c', 'fast',
                '--manifest-checksums=SHA256')
@@ -91,11 +122,11 @@ class RestoreTest(unittest.TestCase):
         for file in backup.PHYSICAL:
             shutil.copyfile(base / file, physical / file)
         for cluster, table in [('platform', 'accounts'), ('game', 'admin_read.characters')]:
-            sql(source, f'oteryn_{cluster}', f'INSERT INTO {table} VALUES (1);'
+            sql(source, databases[cluster], f'INSERT INTO {table} VALUES (1);'
                 ' INSERT INTO _sqlx_migrations VALUES (2, true)')
         target = dt.datetime.now(backup.UTC)
         for cluster, table in [('platform', 'accounts'), ('game', 'admin_read.characters')]:
-            sql(source, f'oteryn_{cluster}', f'INSERT INTO {table} VALUES (2);'
+            sql(source, databases[cluster], f'INSERT INTO {table} VALUES (2);'
                 ' INSERT INTO _sqlx_migrations VALUES (3, true)')
         wal = sql(source, 'postgres', 'SELECT pg_walfile_name(pg_switch_wal())')
         try:
@@ -112,7 +143,7 @@ class RestoreTest(unittest.TestCase):
             (root / 'wal').mkdir()
             docker('cp', source + ':/var/lib/oteryn-postgres-backup/wal/.', str(root / 'wal'))
             docker('exec', '--user', 'postgres', source, 'pg_dump',
-                   '-Fc', '-f', f'/tmp/{cluster}.dump', f'oteryn_{cluster}')
+                   '-Fc', '-f', f'/tmp/{cluster}.dump', databases[cluster])
         dump = platform / 'dump' / stamp
         dump.mkdir(parents=True)
         docker('cp', source + ':/tmp/platform.dump', str(dump / 'oteryn_platform.dump'))
@@ -153,7 +184,7 @@ class RestoreTest(unittest.TestCase):
     def test_platform_drill_restores_from_configured_copy_without_the_spool(self):
         config = platform_config(self.root, backup.CONFIG)
         database = config / 'database'
-        database.write_text('oteryn_platform\n')
+        database.write_text(self.databases['platform'] + '\n')
         database.chmod(0o600)
         state = self.root / 'platform-state'
         with patch.object(backup, 'PLATFORM_CONFIG', config), \
@@ -226,12 +257,96 @@ class RestoreTest(unittest.TestCase):
 
     def test_missing_wal_cannot_pass_target_and_scratch_is_cleaned(self):
         volumes = set(docker('volume', 'ls', '-q').splitlines())
-        group = restore.newest_base('platform', self.roots['platform'], self.target)
+        group = restore.newest_base('platform', self.roots['platform'], self.target, {1: (0, None)})
         with backup.staged(group, self.root, backup.fingerprint(group)) as copy:
             (copy.directory / 'wal').mkdir()
             with self.assertRaisesRegex(backup.BackupError, 'PITR to target failed'):
-                restore.recover('platform', copy.directory, self.target)
+                restore.recover('platform', copy.directory, self.target, 1)
         self.assertEqual(set(docker('volume', 'ls', '-q').splitlines()), volumes)
+
+
+class RollbackRestoreTest(PostgresFixture, unittest.TestCase):
+    postgres_options = ('-c', 'archive_mode=on', '-c', 'listen_addresses=')
+
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {'OTERYN_TEST_POSTGRES_IMAGE': backup.IMAGE}))
+        super().setUp()
+
+    def spool_base(self, root, stamp):
+        docker('exec', self.container, 'install', '-d', '-o', 'postgres', '/physical')
+        docker('exec', '--user', 'postgres', self.container, 'pg_basebackup',
+               '-D', '/physical', '-Ft', '-z', '-X', 'stream', '-c', 'fast',
+               '--manifest-checksums=SHA256')
+        directory = root / 'base' / stamp
+        directory.mkdir(parents=True)
+        docker('cp', self.container + ':/physical/.', str(directory))
+        docker('exec', self.container, 'rm', '-rf', '/physical')
+        sums(directory, 'SHA256SUMS', backup.PHYSICAL)
+        (directory / 'backup.info').write_text(f'end_epoch={int(time.time())}\n')
+
+    def test_drill_skips_base_on_abandoned_timeline_after_deploy_rollback(self):
+        root = self.path.parent
+        config, bin_dir = fake_tools(root)
+        self.enterContext(patch.object(backup, 'CONFIG', config))
+        self.enterContext(patch.object(backup, 'STATE', root / 'state'))
+        self.enterContext(patch.object(backup, 'CLUSTERS', ('platform',)))
+        self.enterContext(patch.object(backup, 'cluster_spool', return_value=root))
+        self.enterContext(patch.dict(os.environ, {'PATH': f'{bin_dir}:{os.environ["PATH"]}'}))
+        docker('cp', str(HERE / 'game-postgres/archive-wal.sh'), self.container + ':/archive-wal.sh')
+        docker('exec', self.container, 'chmod', '644', '/archive-wal.sh')
+        docker('exec', self.container, 'install', '-d', '-o', 'postgres', '-m', '700',
+               '/var/lib/oteryn-postgres-backup/wal')
+        self.sql("ALTER SYSTEM SET archive_command = '/bin/bash /archive-wal.sh ''%p'' ''%f'''")
+        self.sql('SELECT pg_reload_conf()')
+        self.sql('CREATE ROLE oteryn_portal LOGIN')
+        self.sql('CREATE DATABASE portal')
+        sql(self.container, 'portal', 'CREATE TABLE accounts (id int);'
+            ' CREATE TABLE account_characters (id int);'
+            ' CREATE TABLE _sqlx_migrations (version bigint, success bool);'
+            ' GRANT SELECT ON ALL TABLES IN SCHEMA public TO oteryn_portal;'
+            ' INSERT INTO _sqlx_migrations VALUES (1, true)')
+
+        # Give the two completed backups distinct names even on a fast host.
+        now = dt.datetime.now(backup.UTC)
+        predecessor = (now - dt.timedelta(seconds=1)).strftime(backup.FORMAT)
+        candidate = now.strftime(backup.FORMAT)
+        self.spool_base(root, predecessor)
+        self.database.backup(self.path, os.replace)
+        sql(self.container, 'portal', 'INSERT INTO accounts VALUES (100), (101);'
+            ' INSERT INTO _sqlx_migrations VALUES (99, true)')
+        self.spool_base(root, candidate)
+
+        self.database.restore(self.path, self.run_command, self.inspect)
+        sql(self.container, 'portal', 'INSERT INTO accounts VALUES (1);'
+            ' INSERT INTO _sqlx_migrations VALUES (2, true)')
+        target = dt.datetime.fromisoformat(self.sql('SELECT clock_timestamp()'))
+        sql(self.container, 'portal', 'INSERT INTO accounts VALUES (2);'
+            ' INSERT INTO _sqlx_migrations VALUES (3, true)')
+        wal = self.sql('SELECT pg_walfile_name(pg_switch_wal())')
+        self.assertEqual(wal[:8], '00000002')
+        self.database.wait_archived(self.run_command, '00000002.history', wal)
+        (root / 'wal').mkdir()
+        docker('cp', self.container + ':/var/lib/oteryn-postgres-backup/wal/.', str(root / 'wal'))
+        fixture_group(root, 'platform', 'dump', predecessor)
+        self.assertEqual(backup.run_job('offsite-backup', backup.sync), 0)
+
+        def verify(scratch, receipts, status):
+            status['started_at'] = (target + dt.timedelta(minutes=10)).isoformat()
+            restore.drill(scratch, receipts, status)
+
+        status = backup.STATE / 'restore-test.json'
+        self.assertEqual(backup.run_job('restore-test', verify), 0, status.read_text())
+        restored = json.loads(status.read_text())['clusters']['platform']
+        self.assertEqual(restored['base'], predecessor)
+        self.assertEqual(restored['row_counts']['public.accounts'], 1)
+        self.assertEqual(restored['latest_migration'], 2)
+
+        history = root / 'wal' / '00000002.history.gz'
+        history.write_bytes(history.read_bytes() + b'corruption')
+        sums(history.parent, history.name + '.sha256', (history.name,))
+        self.assertEqual(backup.run_job('restore-test', verify), 1)
+        self.assertEqual(json.loads(status.read_text())['error'],
+                         'R2 receipt or plaintext checksum mismatch for platform/wal/00000002.history.gz')
 
 
 if __name__ == '__main__':

@@ -482,6 +482,75 @@ class LivePortalDeployment(unittest.TestCase):
             self.assertFalse((state / 'platform-current.json').exists())
             self.assertEqual(json.loads((state / 'platform-pending.json').read_text())['phase'], 'rolled_back')
 
+    def test_activation_reauthorizes_after_worker_readiness(self):
+        repo = deploy.REPOS['platform']
+        repository = {'full_name': 'Oteryn/' + repo}
+        branch = repo + '/branches/main'
+        checks = repo + '/commits/' + self.sha + '/check-runs?per_page=100'
+        workflow = repo + '/actions/runs/100'
+        jobs = workflow + '/attempts/1/jobs'
+        reauthorize = deploy.reauthorize
+        for main_sha, attempt, refusal in (
+            (self.sha, 1, None),
+            ('b' * 40, 1, 'source must equal current protected main'),
+            (self.sha, 2, 'deployment requires its exact active protected workflow request'),
+        ):
+            with self.subTest(main_sha=main_sha, attempt=attempt), tempfile.TemporaryDirectory() as temporary:
+                portal, state = self.host(temporary)
+                pending = state / 'platform-pending.json'
+                receipt = state / (self.sha + '-platform.json')
+                current = state / 'platform-current.json'
+                previous = json.dumps({'sha': '0123abcd' + '0' * 32, 'phase': 'ready'})
+                current.write_text(previous)
+                candidate_ready = False
+                activation_checks = []
+                predecessor_ready = []
+
+                def ready(image_id, *, with_worker=True, predecessor=False):
+                    nonlocal candidate_ready
+                    if image_id == 'new-id' and with_worker:
+                        candidate_ready = True
+                    if predecessor:
+                        predecessor_ready.append(image_id)
+
+                def api(path):
+                    if candidate_ready:
+                        self.assertEqual(json.loads(pending.read_text())['phase'], 'migrated')
+                        activation_checks.append(path)
+                    return {
+                        branch: {'protected': True, 'commit': {'sha': main_sha if candidate_ready else self.sha}},
+                        checks: {'check_runs': [{'id': 1, 'name': 'platform-gate', 'head_sha': self.sha,
+                                                'app': {'slug': 'github-actions'}, 'conclusion': 'success'}]},
+                        workflow: {'head_sha': self.sha, 'head_branch': 'main', 'event': 'workflow_dispatch',
+                                   'path': '.github/workflows/oracle-operations.yml', 'status': 'in_progress',
+                                   'run_attempt': attempt if candidate_ready else 1,
+                                   'display_title': 'Oracle deploy ' + self.sha,
+                                   'repository': repository, 'head_repository': repository},
+                        jobs: {'jobs': [{'name': 'operate', 'status': 'in_progress',
+                                         'runner_name': 'oteryn-oracle-platform'}]},
+                    }[path]
+
+                with patch.object(deploy, 'api', side_effect=api):
+                    if refusal:
+                        with self.assertRaisesRegex(ValueError, refusal) as raised:
+                            self.deploy(portal, state, reauthorize=reauthorize, ready=ready)
+                        argv = [args for args, _ in raised.exception.calls]
+                        self.assertIn(['restore', self.sha + '-platform.base.tar'], argv)
+                        self.assertNotIn(['edge', False], argv[:-1])
+                        self.assertEqual(argv[-1], ['edge', False])
+                        self.assertEqual(predecessor_ready, ['old-id'])
+                        self.assertEqual((portal / 'compose.yml').read_text(), LIVE_COMPOSE)
+                        self.assertEqual(current.read_text(), previous)
+                        self.assertFalse(receipt.exists())
+                        self.assertEqual(json.loads(pending.read_text())['phase'], 'rolled_back')
+                    else:
+                        calls, _ = self.deploy(portal, state, reauthorize=reauthorize, ready=ready)
+                        self.assertEqual(activation_checks, [branch, checks, workflow, jobs])
+                        self.assertEqual(calls[-1][0], ['edge', False])
+                        self.assertEqual(json.loads(current.read_text())['sha'], self.sha)
+                        self.assertTrue(json.loads(receipt.read_text())['ready'])
+                        self.assertFalse(pending.exists())
+
     def test_failed_backup_refuses_migration_and_restarts_the_unmodified_predecessor(self):
         with tempfile.TemporaryDirectory() as temporary:
             portal, state = self.host(temporary)
@@ -716,8 +785,10 @@ class LivePortalDeployment(unittest.TestCase):
                  patch.object(deploy, 'run', side_effect=command), patch.object(deploy.time, 'sleep'):
                 deploy.wait_platform('new-id', with_worker=False)
                 self.assertFalse(any(deploy.PORTAL_CONTAINERS['portal-worker'] in call for call in calls))
-                for role in ('serve', 'gateway'):
-                    self.assertEqual(sum(call[-1] == role for call in calls), 2)
+                self.assertEqual([call[5:] for call in calls if 'check-readiness' in call], [
+                    ('serve', '--require-signup'), ('gateway',),
+                    ('serve', '--require-signup'), ('gateway',),
+                ])
 
                 calls.clear()
                 (state / 'platform-pending.json').unlink()

@@ -1,4 +1,5 @@
 use super::gold::{current_hold, delivery, record, sale};
+use super::worker::clear_cancelled_leader;
 use super::*;
 use crate::lifecycle::{GoldBid, GoldPhase, create_gold_bid, write_gold_phase};
 use crate::{Evidence, Reservation, Reservations, State, proxy_bid};
@@ -163,7 +164,7 @@ impl Runtime {
             return Ok(());
         }
         let operation: Uuid = row.try_get("hold_operation_id")?;
-        let Some((_, receipt)) = self.authority().retained(&mut tx, operation).await? else {
+        let Some((intent, receipt)) = self.authority().retained(&mut tx, operation).await? else {
             return Ok(());
         };
         if !receipt.committed {
@@ -177,13 +178,31 @@ impl Runtime {
             .accounts(None)
             .state(&mut tx, buyer)
             .await
-            .map_err(core_error)?
-            .ok_or(Error::Denied)?;
-        let accepted_at: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
-            .fetch_one(&mut *tx)
-            .await?;
-        let valid = l.ends_at > accepted_at
-            && actor.allows_trade()
+            .map_err(core_error)?;
+        // Current evidence is required above. Reattestation of the exact same
+        // Hold keeps the first time both its receipt and independent audit were
+        // admitted. Each stored audit is verified against its own generation's
+        // exact receipt and the immutable intent at ingestion.
+        let funded_at: OffsetDateTime = sqlx::query_scalar(
+            "SELECT MIN(GREATEST(r.created_at, d.created_at))
+             FROM bazaar_authority_receipts r JOIN bazaar_authority_decisions d
+               USING(operation_id, recovery_generation)
+             WHERE r.operation_id=$1 AND r.recovery_generation<=$2::text::numeric
+               AND r.source_authority=$3 AND d.source_authority=$4
+               AND r.intent_digest=$5 AND r.outcome='COMMITTED'
+               AND r.receipt::jsonb - 'recovery_generation'
+                   = $6::text::jsonb - 'recovery_generation'",
+        )
+        .bind(operation)
+        .bind(receipt.generation.to_string())
+        .bind(&self.authority().config.receipt_authority)
+        .bind(&self.authority().config.projection_authority)
+        .bind(intent.binding_digest())
+        .bind(&receipt.raw)
+        .fetch_one(&mut *tx)
+        .await?;
+        let valid = l.ends_at > funded_at
+            && actor.is_some_and(|state| state.allows_trade())
             && self
                 .accounts(None)
                 .state(&mut tx, l.owner)
@@ -240,7 +259,7 @@ impl Runtime {
             } else {
                 l.leader_max.ok_or(Error::Invalid)?
             };
-            let ends = if l.ends_at - accepted_at < Duration::minutes(5) {
+            let ends = if l.ends_at - funded_at < Duration::minutes(5) {
                 l.ends_at + Duration::minutes(5)
             } else {
                 l.ends_at
@@ -326,31 +345,38 @@ impl Runtime {
                     return Ok(());
                 }
                 // The worker selected this candidate before acquiring the listing row lock.
-                let due: bool = sqlx::query_scalar("SELECT $2::timestamptz <= clock_timestamp() OR cancel_requested FROM bazaar_authority_assets WHERE listing_id=$1")
-                    .bind(l.id).bind(l.ends_at).fetch_one(&mut **tx).await?;
+                let (due, returning): (bool, bool) = sqlx::query_as(
+                    "SELECT $2::timestamptz <= clock_timestamp() OR cancel_requested,
+                        COALESCE(refusal_code='CLOSE_PARTICIPANT_INELIGIBLE', false)
+                     FROM bazaar_authority_assets WHERE listing_id=$1",
+                )
+                .bind(l.id)
+                .bind(l.ends_at)
+                .fetch_one(&mut **tx)
+                .await?;
                 if !due {
                     return Ok(());
                 }
                 let Some(buyer) = l.leader else {
                     return self.return_unsold(tx, l).await;
                 };
+                if returning || self.close_refused(tx, l, buyer).await? {
+                    let hold = current_hold(self.authority(), tx, l.id, buyer, None)
+                        .await?
+                        .ok_or(Error::Unavailable)?;
+                    if hold.amount > 0 {
+                        self.gold_release(tx, l, buyer, hold.amount, "CANCELLED", hold.id)
+                            .await?;
+                    } else {
+                        clear_cancelled_leader(tx, l.id).await?;
+                    }
+                    return Ok(());
+                }
                 let hold = current_hold(self.authority(), tx, l.id, buyer, None)
                     .await?
                     .ok_or(Error::Unavailable)?;
                 if hold.amount < l.price as u64 {
                     return Err(Error::Denied);
-                }
-                for actor in [l.owner, buyer] {
-                    if !self
-                        .accounts(None)
-                        .state(tx, actor)
-                        .await
-                        .map_err(core_error)?
-                        .ok_or(Error::Denied)?
-                        .allows_trade()
-                    {
-                        return Err(Error::Denied);
-                    }
                 }
                 let (fee, net) = super::super::gold_payout(l.price as u64)?;
                 let s = crate::Settlement {

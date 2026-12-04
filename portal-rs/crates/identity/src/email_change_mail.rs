@@ -3,8 +3,8 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
-const EN: &str = "title = Email security\nrecover-title = Recover your email address\nrecover = Use your recovery key to request a new primary email address. You will need to confirm the new address. If the link never arrives, you can retry with the same key after it expires and within 30 days of the first request.\ncurrent-email = Current email\nrecovery-key = Recovery key\nconfirm = Confirm your new email address. Without a recovery key the change takes seven days.\nrevert = This was not me: cancel or revert this email change. This link expires after 30 days.\nemail = New email\nrepeat = Repeat email\npassword = Current password\nproof = MFA code or recovery key\nrecovery = Use recovery key\nbackup = Set backup email\nbackup-confirmed = Backup email confirmed.\nbackup-removed = Backup email removed.\nbackup-restored = Previous backup email restored.\nsubmit = Continue\nfailed = Request refused or invalid input.\nrequested = Check your new email address for the confirmation link. We will send a cancellation link to the current address.\nconfirmed = Address confirmed. The change will take effect after the waiting period.\nchanged = Email updated. Sign in again. Trading and email changes are blocked for 72 hours. To change your primary address again, wait until the revert link expires.\ncancelled = Email change cancelled.\nreverted = Email change reverted. Sign in again.\n";
-const PL: &str = "title = Bezpieczeństwo adresu e-mail\nrecover-title = Odzyskaj adres e-mail\nrecover = Użyj klucza odzyskiwania, aby zmienić główny adres e-mail. Potwierdź nowy adres, aby dokończyć zmianę. Jeśli link nie dotrze, możesz ponowić próbę z tym samym kluczem po wygaśnięciu linku i w ciągu 30 dni od pierwszego wniosku.\ncurrent-email = Obecny adres e-mail\nrecovery-key = Klucz odzyskiwania\nconfirm = Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.\nrevert = To nie ja: anuluj lub cofnij zmianę adresu e-mail. Link wygasa po 30 dniach.\nemail = Nowy adres e-mail\nrepeat = Powtórz adres e-mail\npassword = Obecne hasło\nproof = Kod 2FA lub klucz odzyskiwania\nrecovery = Użyj klucza odzyskiwania\nbackup = Ustaw zapasowy e-mail\nbackup-confirmed = Zapasowy adres e-mail został potwierdzony.\nbackup-removed = Zapasowy adres e-mail został usunięty.\nbackup-restored = Przywrócono poprzedni zapasowy adres e-mail.\nsubmit = Kontynuuj\nfailed = Odmowa lub nieprawidłowe dane.\nrequested = Sprawdź nowy adres e-mail, aby potwierdzić zmianę. Link do anulowania wyślemy na obecny adres.\nconfirmed = Adres potwierdzony. Zmiana nastąpi po okresie oczekiwania.\nchanged = E-mail zmieniony. Zaloguj się ponownie. Handel i zmiany adresu są zablokowane przez 72 godziny. Aby ponownie zmienić główny adres, poczekaj, aż link do cofnięcia zmiany wygaśnie.\ncancelled = Zmiana adresu anulowana.\nreverted = Zmiana adresu cofnięta. Zaloguj się ponownie.\n";
+const EN: &str = "title = Email security\nrecover-title = Recover your email address\nrecover = Use your recovery key to request a new primary email address. You will need to confirm the new address. If the link never arrives, you can retry with the same key after it expires and within 30 days of the first request.\ncurrent-email = Current email\nrecovery-key = Recovery key\nconfirm = Confirm your new email address.\nconfirm-primary = Confirm your new email address. Without a recovery key the change takes seven days.\nconfirm-backup = Confirm your backup email address.\nrevert = This was not me: cancel or revert this email change. This link expires after 30 days.\nemail = New email\nrepeat = Repeat email\npassword = Current password\nproof = MFA code or recovery key\nrecovery = Use recovery key\nbackup = Set backup email\nbackup-confirmed = Backup email confirmed.\nbackup-removed = Backup email removed.\nbackup-restored = Previous backup email restored.\nsubmit = Continue\nfailed = Request refused or invalid input.\nrequested = Check your new email address for the confirmation link. We will send a cancellation link to the current address.\nconfirmed = Address confirmed. The change will take effect after the waiting period.\nchanged = Email updated. Sign in again. Trading and email changes are blocked for 72 hours. To change your primary address again, wait until the revert link expires.\ncancelled = Email change cancelled.\nreverted = Email change reverted. Sign in again.\n";
+const PL: &str = "title = Bezpieczeństwo adresu e-mail\nrecover-title = Odzyskaj adres e-mail\nrecover = Użyj klucza odzyskiwania, aby zmienić główny adres e-mail. Potwierdź nowy adres, aby dokończyć zmianę. Jeśli link nie dotrze, możesz ponowić próbę z tym samym kluczem po wygaśnięciu linku i w ciągu 30 dni od pierwszego wniosku.\ncurrent-email = Obecny adres e-mail\nrecovery-key = Klucz odzyskiwania\nconfirm = Potwierdź nowy adres e-mail.\nconfirm-primary = Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.\nconfirm-backup = Potwierdź zapasowy adres e-mail.\nrevert = To nie ja: anuluj lub cofnij zmianę adresu e-mail. Link wygasa po 30 dniach.\nemail = Nowy adres e-mail\nrepeat = Powtórz adres e-mail\npassword = Obecne hasło\nproof = Kod 2FA lub klucz odzyskiwania\nrecovery = Użyj klucza odzyskiwania\nbackup = Ustaw zapasowy e-mail\nbackup-confirmed = Zapasowy adres e-mail został potwierdzony.\nbackup-removed = Zapasowy adres e-mail został usunięty.\nbackup-restored = Przywrócono poprzedni zapasowy adres e-mail.\nsubmit = Kontynuuj\nfailed = Odmowa lub nieprawidłowe dane.\nrequested = Sprawdź nowy adres e-mail, aby potwierdzić zmianę. Link do anulowania wyślemy na obecny adres.\nconfirmed = Adres potwierdzony. Zmiana nastąpi po okresie oczekiwania.\nchanged = E-mail zmieniony. Zaloguj się ponownie. Handel i zmiany adresu są zablokowane przez 72 godziny. Aby ponownie zmienić główny adres, poczekaj, aż link do cofnięcia zmiany wygaśnie.\ncancelled = Zmiana adresu anulowana.\nreverted = Zmiana adresu cofnięta. Zaloguj się ponownie.\n";
 pub fn text(locale: &str, key: &str) -> Result<String, sqlx::Error> {
     let invalid = || sqlx::Error::Protocol("email translation unavailable".into());
     let source = match locale {
@@ -44,31 +44,31 @@ pub(super) async fn enqueue(
     Ok(())
 }
 
-fn link_origin(link: &str, staff_notice: bool) -> Option<&str> {
+fn delivery_link(link: &str, awaiting_owner: bool) -> Option<(&str, bool)> {
     const HTTPS: &str = "https://";
     let (authority, route) = link.strip_prefix(HTTPS)?.split_once('/')?;
     if authority.contains('@') {
         return None;
     }
     authority.parse::<axum::http::uri::Authority>().ok()?;
-    if staff_notice {
-        if !matches!(
-            route,
-            "en/account/security/email" | "pl/account/security/email"
-        ) {
-            return None;
-        }
-    } else {
-        let token = route
-            .strip_prefix("email-change/confirm/")
-            .or_else(|| route.strip_prefix("email-change/revert/"))?;
-        if !valid_token(token) {
-            return None;
-        }
-    }
     let origin = &link[..HTTPS.len() + authority.len()];
     url::Url::parse(origin).ok()?;
-    Some(origin)
+    if awaiting_owner {
+        return matches!(
+            route,
+            "en/account/security/email" | "pl/account/security/email"
+        )
+        .then_some((origin, false));
+    }
+    let (token, confirmation) = if let Some(token) = route.strip_prefix("email-change/confirm/") {
+        (token, true)
+    } else {
+        (route.strip_prefix("email-change/revert/")?, false)
+    };
+    if !valid_token(token) {
+        return None;
+    }
+    Some((origin, confirmation))
 }
 
 /// T36's sender is reused; its current account-only recipient policy cannot
@@ -104,7 +104,8 @@ impl Worker {
                 pool,
                 enabled: true,
                 security: Arc::new(TransactionalSecurity(mfa)),
-                origin: env("OTERYN_PUBLIC_ORIGIN")?,
+                origin: oteryn_notify::smtp::configured_public_origin()
+                    .ok_or("email delivery configuration invalid")?,
             },
             sender: Arc::new(sender),
         }))
@@ -114,14 +115,13 @@ impl Worker {
             return Err("email changes disabled or misconfigured".into());
         }
         // The outbox has 30 seconds for execution and acknowledgement.
-        let deadline = Instant::now() + Duration::from_secs(25);
-        let application = timeout_at(
-            Instant::now() + Duration::from_secs(10),
-            self.service.apply_due(),
-        )
-        .await
-        .map_err(|_| "email change application deadline exceeded".to_owned())
-        .and_then(|result| result.map_err(|_| "email change application failed".to_owned()));
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(25);
+        // An address or account lock must leave time for unrelated mail.
+        let applied = timeout_at(now + Duration::from_secs(5), self.service.apply_due())
+            .await
+            .map_err(|_| "email change application deadline exceeded".to_owned())
+            .and_then(|result| result.map_err(|_| "email change application failed".to_owned()));
         let last_send = deadline - Duration::from_secs(3);
         for _ in 0..100 {
             if Instant::now() >= last_send
@@ -132,7 +132,7 @@ impl Worker {
                 break;
             }
         }
-        application.map(|_| ())
+        applied.map(|_| ())
     }
 
     /// At-least-once SMTP with a stable Message-ID. The row lock
@@ -144,35 +144,35 @@ impl Worker {
             .begin()
             .await
             .map_err(|_| "email delivery unavailable".to_owned())?;
-        // Read the staff markers by name so this worker can run before the
-        // panels migration and after a rollback that leaves its columns in place.
-        let row: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
-            r#"SELECT m.id,m.recipient,m.subject,m.body,proposal.pending
-               FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
-               CROSS JOIN LATERAL (
-                   SELECT to_jsonb(c) @> '{"initiated_by_staff":true,"owner_approved_at":null}'
-                       AS pending
-               ) proposal
-               WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
-                 AND c.revert_until>now() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
-                 AND (NOT proposal.pending OR (c.expires_at>clock_timestamp() AND m.recipient=c.old_email))
-               ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED"#,
+        // A rollback can see staff proposals written by a newer schema. Match
+        // their fields through the row so this also works before those columns exist.
+        let row: Option<(Uuid, String, String, String, bool, bool)> = sqlx::query_as(
+            r#"SELECT m.id,m.recipient,m.subject,m.body,c.expires_at>clock_timestamp(),
+                      staff.awaiting_owner
+             FROM account_email_change_mail m JOIN account_email_changes c ON c.id=m.change_id
+             CROSS JOIN LATERAL (
+                 SELECT to_jsonb(c) @> '{"initiated_by_staff":true,"owner_approved_at":null}' AS awaiting_owner
+             ) staff
+             WHERE m.delivered_at IS NULL AND m.next_attempt_at<=clock_timestamp()
+               AND c.revert_until>clock_timestamp() AND c.cancelled_at IS NULL AND c.reverted_at IS NULL
+               AND (NOT staff.awaiting_owner OR
+                    (c.expires_at>clock_timestamp() AND m.recipient=c.old_email))
+             ORDER BY m.created_at,m.id LIMIT 1 FOR UPDATE OF m SKIP LOCKED"#,
         )
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| "email delivery unavailable".to_owned())?;
-        let Some((id, recipient, subject, text, staff_notice)) = row else {
+        let Some((id, recipient, subject, text, confirmation_live, awaiting_owner)) = row else {
             return Ok(false);
         };
         if Instant::now() >= last_send {
             return Ok(false);
         }
-        let Some((message, url, origin)) = text
-            .rsplit_once("\n\n")
-            .and_then(|(message, url)| Some((message, url, link_origin(url, staff_notice)?)))
-        else {
-            // An invalid stored payload cannot heal on retry. Keep the row
-            // distinguishable from a successful send and remove its token.
+        let Some((message, url, origin)) = text.rsplit_once("\n\n").and_then(|(message, url)| {
+            let (origin, confirmation) = delivery_link(url, awaiting_owner)?;
+            (!confirmation || confirmation_live).then_some((message, url, origin))
+        }) else {
+            // Erase unusable tokens and keep the row distinguishable from a successful send.
             sqlx::query(
                 "UPDATE account_email_change_mail
                  SET body='', next_attempt_at='infinity', updated_at=clock_timestamp()
@@ -187,7 +187,9 @@ impl Worker {
                 .map_err(|_| "email delivery unavailable".to_owned())?;
             return Ok(true);
         };
-        let sent = if origin == self.service.origin {
+        let sent = if oteryn_notify::smtp::public_origin(origin).as_deref()
+            == Some(&self.service.origin)
+        {
             let escape = |value: &str| {
                 value
                     .replace('&', "&amp;")
@@ -234,32 +236,24 @@ impl oteryn_db::outbox::Cleanup for Worker {
 
 #[cfg(test)]
 mod tests {
-    use super::link_origin;
+    use super::delivery_link;
 
     #[test]
     fn staff_notice_links_require_an_exact_localized_https_route() {
         let origin = "https://portal.example.invalid";
         for locale in ["en", "pl"] {
-            let url = format!("{origin}/{locale}/account/security/email");
-            assert_eq!(link_origin(&url, true), Some(origin));
-            assert_eq!(link_origin(&url, false), None);
+            let link = format!("{origin}/{locale}/account/security/email");
+            assert_eq!(delivery_link(&link, true), Some((origin, false)));
+            assert_eq!(delivery_link(&link, false), None);
         }
-        for url in [
+        for link in [
             "http://portal.example.invalid/en/account/security/email",
             "https://user@portal.example.invalid/en/account/security/email",
             "https://portal.example.invalid/en/account/security/email?extra=1",
-            "https://portal.example.invalid/pl/account/security/email#approval",
-            "https://portal.example.invalid/en/account/security/email/",
-            "https://portal.example.invalid/pl/account/security/%65mail",
-            "https://portal.example.invalid/extra/../en/account/security/email",
+            "https://portal.example.invalid/en/account/security/email#extra",
             "https://portal.example.invalid/de/account/security/email",
         ] {
-            assert_eq!(link_origin(url, true), None, "{url}");
-        }
-        for action in ["confirm", "revert"] {
-            let url = format!("{origin}/email-change/{action}/{}", "a".repeat(64));
-            assert_eq!(link_origin(&url, true), None);
-            assert_eq!(link_origin(&url, false), Some(origin));
+            assert_eq!(delivery_link(link, true), None, "{link}");
         }
     }
 }

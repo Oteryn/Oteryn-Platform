@@ -43,6 +43,7 @@ async fn audit_09_01_real_wallet_serializes_ceiling_and_holds_paid_settlement() 
         .bind(client).execute(&pool).await?;
     let config = oauth::Config {
         enabled: true,
+        game_ticket_enabled: false,
         clients: vec![oauth::Client {
             client_id: client.to_string(),
             redirect_uris: vec!["http://127.0.0.1:41000/callback".into()],

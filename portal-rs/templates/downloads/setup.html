@@ -6,7 +6,7 @@
     <li>{{ chrome.text("onboarding-open-package") }}</li>
     <li>{{ chrome.text("onboarding-first-login") }}
       {% if chrome.signed_in() %}
-        {% if chrome.account_mounted %}<a href="/account">{{ chrome.text("stage-my-account") }}</a>{% endif %}
+        {% if let Some(link) = chrome.link("account-overview") %}<a href="{{ link.url }}">{{ chrome.text("stage-my-account") }}</a>{% endif %}
       {% else %}
         {% if chrome.registration_mounted %}<a href="/{{ chrome.lang }}/register">{{ chrome.text("stage-btn-register") }}</a>{% endif %}
         {% if chrome.login_mounted %}<a href="/{{ chrome.lang }}/login">{{ chrome.text("shell-login") }}</a>{% endif %}

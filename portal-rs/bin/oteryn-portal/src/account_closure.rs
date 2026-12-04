@@ -46,6 +46,7 @@ pub fn configured(pool: PgPool) -> Result<Runtime, Box<dyn std::error::Error>> {
         },
         |game| game.clone(),
     );
+    termination.enabled &= oteryn_identity::navigation::closure_enabled();
     let terminations = termination::Terminations::new(pool, termination, boundary)?;
     Ok(Runtime {
         terminations,
@@ -322,6 +323,7 @@ async fn intake_requires_configured_roster_publisher() -> Result<(), Box<dyn std
             .env("PORTAL_ACCOUNT_CLOSURE_ENABLED", "true")
             .env("PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION", "3")
             .env("PORTAL_ACCOUNT_CLOSURE_SOURCE_AUTHORITY", AUTHORITY)
+            .env("OTERYN_ACCOUNT_LOGIN", "true")
             .env("OTERYN_LCFA_ENABLED", enabled)
             .env("OTERYN_LCFA_SOURCE_AUTHORITY", authority)
             .status()?;

@@ -1,4 +1,4 @@
-//! Owner-scoped history for confirmed Platform sanctions.
+//! Owner-scoped history for confirmed Platform sanctions and typed decisions.
 use super::{Action, Appeals, Error, Status};
 use crate::sanctions::valid_id;
 use oteryn_web::session::BrowserSession;
@@ -13,7 +13,8 @@ pub(super) const LAST_PAGE: u32 = 10_000;
 pub(super) struct Sanction {
     pub id: Uuid,
     pub category: String,
-    pub character_id: Option<Uuid>,
+    pub character: Option<Uuid>,
+    pub game_status: Option<String>,
     pub state: String,
     pub public_reason: String,
     pub effective_at: OffsetDateTime,
@@ -28,14 +29,14 @@ pub(super) struct Sanction {
 const HISTORY: &str = "
     WITH decisions AS (
         SELECT id, account_id, category, status, public_reason, effective_at, expires_at,
-               acknowledged_at, lock_version, created_at, NULL::uuid AS character_id
+               acknowledged_at, lock_version, created_at, false AS typed, NULL::uuid AS character_id
         FROM sanctions
         WHERE account_id = $1 AND ($2::uuid IS NULL OR id = $2)
           AND status <> 'pending' AND (expires_at IS NOT NULL OR approved_by IS NOT NULL)
         UNION ALL
         SELECT id, account_id, profile, CASE WHEN revoked THEN 'revoked' ELSE 'active' END,
                public_reason, to_timestamp(effective_at_ms / 1000.0),
-               to_timestamp(expires_at_ms / 1000.0), NULL, revision, created_at, character_id
+               to_timestamp(expires_at_ms / 1000.0), NULL, revision, created_at, true, character_id
         FROM support_enforcement_decisions
         WHERE account_id = $1 AND ($2::uuid IS NULL OR id = $2)
           AND NOT EXISTS (SELECT 1 FROM sanctions WHERE id = support_enforcement_decisions.id)
@@ -43,7 +44,7 @@ const HISTORY: &str = "
         SELECT a.sanction_id, a.owner_id, CASE d.kind WHEN 1 THEN 'MUTE' WHEN 2 THEN 'JAIL' END,
                CASE WHEN d.revoked THEN 'revoked' ELSE 'active' END, d.reason_text,
                to_timestamp(d.starts_at_ms / 1000.0), to_timestamp(d.ends_at_ms / 1000.0),
-               NULL, d.decision_revision, a.created_at, d.character_id
+               NULL, d.decision_revision, a.created_at, false, d.character_id
         FROM support_appeal_workflows a
         JOIN LATERAL (
             SELECT account_id, character_id, kind, revoked, reason_text, starts_at_ms, ends_at_ms, decision_revision
@@ -55,7 +56,7 @@ const HISTORY: &str = "
           AND NOT EXISTS (SELECT 1 FROM sanctions WHERE id = a.sanction_id)
           AND NOT EXISTS (SELECT 1 FROM support_enforcement_decisions WHERE id = a.sanction_id)
     )
-    SELECT s.id, s.category, s.character_id, s.public_reason, s.effective_at, s.expires_at,
+    SELECT s.id, s.category, COALESCE(s.character_id, game.character_id) AS character, game.status AS game_status, s.public_reason, s.effective_at, s.expires_at,
         CASE
             WHEN s.status = 'active' AND s.effective_at > statement_timestamp() THEN 'scheduled'
             WHEN s.status = 'active' AND s.expires_at <= statement_timestamp() THEN 'expired'
@@ -66,6 +67,21 @@ const HISTORY: &str = "
         s.lock_version + (COALESCE(a.version, 1) - 1) AS version
     FROM decisions s
     LEFT JOIN support_appeal_workflows a ON a.sanction_id = s.id AND a.owner_id = s.account_id
+        AND a.typed_enforcement = s.typed
+    LEFT JOIN LATERAL (
+        SELECT c.character_id, COALESCE((
+            SELECT lower(r.state) FROM support_enforcement_current_results r
+            WHERE r.operation_id = c.operation_id
+            ORDER BY r.receipt_revision DESC LIMIT 1
+        ), 'awaiting_receipt') AS status
+        FROM support_enforcement_commands c
+        WHERE c.sanction_stream_id = s.id AND c.account_id = s.account_id
+        ORDER BY c.decision_revision DESC, c.position DESC LIMIT 1
+    ) game ON true
+    WHERE ($2::uuid IS NULL OR s.id = $2)
+      AND (NOT s.typed OR a.sanction_id IS NOT NULL OR NOT EXISTS (
+          SELECT 1 FROM support_appeal_workflows WHERE sanction_id = s.id
+      ))
     ORDER BY s.created_at DESC, s.id DESC LIMIT $3 OFFSET $4";
 
 impl Sanction {

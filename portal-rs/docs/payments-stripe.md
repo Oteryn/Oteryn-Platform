@@ -20,6 +20,10 @@ payments. Apply the portal migrations before enabling the provider.
    - `charge.dispute.funds_withdrawn`
    - `charge.dispute.funds_reinstated`
 
+   Follow the [Stripe evidence and recovery rehearsal](../crates/payments/PAYMENT_PROVIDER_QUALIFICATION.md#stripe-evidence-and-recovery-rehearsal).
+   Checkout completion needs matching charge capture evidence before it can
+   credit the wallet.
+
 2. Mount the owner's two secret files read-only, readable by the portal process.
    For example, set `OTERYN_STRIPE_SECRET_KEY_FILE=/run/secrets/stripe_secret_key`
    and `OTERYN_STRIPE_WEBHOOK_SECRET_FILE=/run/secrets/stripe_webhook_secret`.
@@ -37,13 +41,15 @@ payments. Apply the portal migrations before enabling the provider.
    and preprod require matching Stripe test credentials and test events. The existing sandbox takes precedence when
    enabled in either environment. Its account-only browser checkout stays scoped
    to that sandbox.
-4. Set `OTERYN_COIN_MATURITY_ENABLED=true` and `OTERYN_PAYMENTS_ENABLED=true`
+4. Set `OTERYN_STRIPE_MERCHANT_ACCOUNT` to the exact Stripe account ID and configure
+   `OTERYN_COIN_MATURITY_METHOD_HOLDS` as described in the rehearsal. Set
+`OTERYN_COIN_MATURITY_ENABLED=true` and `OTERYN_PAYMENTS_ENABLED=true`
    in the portal and worker. Configure `OTERYN_ADMIN_COMMERCE=true` where staff
    use the reconciliation panel. After owner approval, set
    `OTERYN_STRIPE_ENABLED=true` and restart the portal and worker.
    The native coin order URL leads to Stripe Checkout after payer sign-in.
    Success and cancel return to the portal's order status. Wallet credit and
-   maturity follow the verified paid event. The maturity policy uses
+   maturity follow the verified capture evidence. The maturity policy uses
    `stripe:checkout` with the existing hold configuration and no trust shortcut.
 5. Before live rollout, complete a test-mode Checkout against the configured
    endpoint. In Stripe Dashboard deliver and verify the matching
@@ -60,16 +66,18 @@ payments. Apply the portal migrations before enabling the provider.
   a lost response. If an older attempt is still unknown, inspect the Dashboard
   using the purchase ID in the Checkout Session's metadata or client reference
   before retrying the purchase.
-- Watch Dashboard deliveries and the `stripe_verified_events` outcomes.
-  Identical deliveries are acknowledged without a second payment effect.
-  The worker can resume verified evidence after its Checkout or capture
-  binding becomes available. Use a Stripe account dedicated to portal
-  Checkout so unrelated charges do not produce unresolved deliveries.
-- Amount, currency, or binding mismatches require review. Qualified capture
-  evidence enables incremental refunds and disputed losses. Open disputes
-  and lost disputes with unresolved debit evidence can hold the purchase.
-  A favorable closure is recorded, and a completed wallet reversal requires
-  staff reconciliation if its underlying loss is later reversed.
+- Watch Dashboard deliveries and the `stripe_events` outcomes. Identical
+  deliveries are acknowledged without a second effect. An early refund or
+  dispute whose PaymentIntent is still unbound gets a retryable response.
+  Use a Stripe account dedicated to portal Checkout so unrelated charges
+  do not produce unresolved deliveries.
+- Review amount or currency mismatches and overlapping provider movements
+  whose principal cannot be verified. An open dispute blocks new voluntary
+  refund bookings for that capture. With
+  `OTERYN_STRIPE_DISPUTE_REINSTATEMENT_ENABLED` enabled (off by default),
+  a verified win can retire the matching pre-credit loss or compensate an
+  eligible recorded dispute clawback, without reversing a separate refund.
+  Staff retain the existing authority to review and release purchase holds.
 - Keep the configured endpoint active while outstanding sessions, refunds, or
   disputes still need processing. Disabling the Stripe flag stops both Checkout
   and Stripe webhook intake. Resume deliveries after restoring configuration.

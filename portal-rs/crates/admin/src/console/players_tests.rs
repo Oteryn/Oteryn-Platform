@@ -90,7 +90,7 @@ impl Backend for Fake {
                 target: "test-world".into(),
                 expires_at: "2026-11-05T20:00:00Z".into(),
                 preview_digest: "test-digest".into(),
-                preview: vec!["safe preview".into()],
+                preview: Some(vec!["safe preview".into()]),
             }]
         }))
     }
@@ -233,6 +233,7 @@ async fn postgres_masked_view_writes_exactly_one_read_audit()
         inventory: Some(vec![]),
         stash_balances: vec![],
         sanctions: Some(vec![]),
+        has_next_page: false,
     };
     let state = Console {
         pool: pool.clone(),
@@ -475,6 +476,7 @@ async fn postgres_http_four_pages_filters_host_and_read_only()
                 inventory: None,
                 stash_balances: vec![],
                 sanctions: None,
+                has_next_page: false,
             }),
             ..fake(true, true)
         },
@@ -608,6 +610,7 @@ async fn a2_inventory_and_sanctions_audit_distinct_requests_and_fail_closed()
                 }]),
                 stash_balances: vec![],
                 sanctions: Some(vec![]),
+                has_next_page: false,
             }),
         },
     };

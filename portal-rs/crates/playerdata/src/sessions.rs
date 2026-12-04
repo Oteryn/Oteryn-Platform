@@ -11,7 +11,7 @@ use axum::{
     routing::post,
 };
 use oteryn_internal_api::{
-    canonical::{self, Value},
+    canonical::Value,
     guard::{self, IdentityMap, JsonRule, RoutePolicy},
     playerdata::{
         self,
@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 mod replay;
 
-pub const GROUP: &str = "playerdata-journal-sessions";
+pub use codec::GROUP;
 pub const IDENTITY: &str = "PORTAL_PLAYERDATA_JOURNAL_SESSIONS_SAN";
 pub const RECORDS: &str = "/internal/v1/playerdata/journal/records";
 pub const COMMANDS: [&str; 3] = [
@@ -202,13 +202,9 @@ async fn handle(
         }) {
             return Err(StatusCode::BAD_REQUEST);
         }
-        // Source binding follows transport/shape, preceding the closed route codec.
-        let v = canonical::decode(&bytes, 1048576, 9).map_err(|_| StatusCode::BAD_REQUEST)?;
-        if text(&v, "source_authority")? != s.config.source {
-            return Err(StatusCode::UNAUTHORIZED);
-        }
         if uri.path() == RECORDS {
             let r = codec::record_with_party(&bytes, s.party_accepted).map_err(invalid)?;
+            bind_source(&r.authority, &s.config.source)?;
             ingest(&s.db, &r, s.config.commands).await?;
             Ok(accepted())
         } else {
@@ -218,6 +214,7 @@ async fn handle(
                 _ => Exchange::Receipt,
             };
             let v = codec::exchange(&bytes, kind).map_err(invalid)?;
+            bind_source(text(&v, "source_authority")?, &s.config.source)?;
             exchange(&s.db, &v, &bytes, kind, s.config.ingest).await
         }
     }
@@ -226,6 +223,12 @@ async fn handle(
         Ok(bytes) => response(StatusCode::OK, bytes),
         Err(status) => response(status, Vec::new()),
     }
+}
+fn bind_source(source: &str, configured: &str) -> Result<(), StatusCode> {
+    if source != configured {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
 }
 fn keys(v: &Value, out: &mut Vec<String>) {
     match v {

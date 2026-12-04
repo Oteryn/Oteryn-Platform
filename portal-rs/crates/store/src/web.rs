@@ -177,6 +177,12 @@ struct Shop {
     coin_maturity: bool,
 }
 
+impl Shop {
+    fn failure(&self, locale: Locale, error: Error) -> Response {
+        funding_failure(locale, error, false, self.flags.shop)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct GiftCodeLink;
 
@@ -211,7 +217,7 @@ fn router_with_maturity(
         "/{lang}/shop/authorize-auction/{listing}",
         axum::routing::post(authorize_auction),
     );
-    if (flags.shop || op_auth::enabled()) && flags.top_ups && backend.test_checkout() {
+    if backend.test_checkout() {
         routes = routes.route(
             "/{lang}/shop/test-checkout/{intent}",
             get(checkout_page).post(checkout_post),
@@ -238,31 +244,39 @@ fn router_with_maturity(
         })
 }
 pub fn configured_router(pool: PgPool) -> Router {
-    configured_router_with_topups(pool, None)
+    configured_router_with_topups(pool, None, crate::purchase::Settings::default())
 }
 
-/// The binary supplies T31 here, avoiding a store/payments dependency cycle.
-pub fn configured_router_with_topups(pool: PgPool, topups: Option<Arc<dyn TopUps>>) -> Router {
-    configured_router_from_lookup(pool, topups, |name| std::env::var(name).ok())
-}
-
-fn configured_router_from_lookup(
+/// The binary supplies the top-up adapter and effective Game exchange settings.
+pub fn configured_router_with_topups(
     pool: PgPool,
     topups: Option<Arc<dyn TopUps>>,
+    settings: crate::purchase::Settings,
+) -> Router {
+    configured_router_with_topups_from(pool, topups, settings, |name| std::env::var(name).ok())
+}
+
+pub fn configured_router_with_topups_from(
+    pool: PgPool,
+    topups: Option<Arc<dyn TopUps>>,
+    settings: crate::purchase::Settings,
     get: impl Fn(&str) -> Option<String>,
 ) -> Router {
     let enabled = |name| get(name).as_deref() == Some("true");
-    let settings = crate::purchase::Settings::from_lookup(&get);
     let roster_authority = get("OTERYN_LCFA_SOURCE_AUTHORITY")
         .filter(|authority| enabled("OTERYN_LCFA_ENABLED") && !authority.is_empty());
+    let wallet_enabled = enabled("OTERYN_WALLET_ENABLED");
     let flags = Flags {
         shop: enabled("OTERYN_SHOP_ENABLED"),
         top_ups: topups.is_some()
             && enabled("OTERYN_SHOP_TOP_UPS_ENABLED")
             && enabled("OTERYN_PAYMENTS_ENABLED")
-            && enabled("OTERYN_WALLET_ENABLED"),
-        purchases: settings.purchase_enabled,
-        transfers: enabled("OTERYN_SHOP_TRANSFERS_ENABLED"),
+            && wallet_enabled,
+        purchases: settings.valid() && roster_authority.is_some(),
+        transfers: get("OTERYN_ENV").as_deref() == Some("testing")
+            && enabled("OTERYN_SHOP_TEST_PAYMENTS_ENABLED")
+            && enabled("OTERYN_SHOP_TRANSFERS_ENABLED")
+            && wallet_enabled,
     };
     let origins = get("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
     let purchases = (settings.valid() && roster_authority.is_some()).then(|| {
@@ -270,6 +284,12 @@ fn configured_router_from_lookup(
             crate::purchase::database(pool.clone(), settings, enabled("OTERYN_PREMIUM_ENABLED"))
                 .with_browser_roster_authority(roster_authority.clone()),
         ) as Arc<dyn Buy>
+    });
+    let roster_authority = roster_authority.filter(|_| {
+        get("PORTAL_LCFA_INTERNAL_IDENTITY").is_some_and(|identity| {
+            !identity.trim().is_empty()
+                && oteryn_internal_api::guard::Identity::san(&identity).is_ok()
+        })
     });
     let routes = router(
         pool.clone(),
@@ -439,14 +459,19 @@ async fn account(
     };
     match shop.backend.active(account).await {
         Ok(true) => Ok(account),
-        Ok(false) => Err(Box::new(failure(locale, Error::Denied))),
-        Err(e) => Err(Box::new(failure(locale, e))),
+        Ok(false) => Err(Box::new(shop.failure(locale, Error::Denied))),
+        Err(e) => Err(Box::new(shop.failure(locale, e))),
     }
 }
 fn failure(locale: Locale, error: Error) -> Response {
-    funding_failure(locale, error, false)
+    funding_failure(locale, error, false, true)
 }
-fn funding_failure(locale: Locale, error: Error, coin_maturity: bool) -> Response {
+fn funding_failure(
+    locale: Locale,
+    error: Error,
+    coin_maturity: bool,
+    shop_navigation: bool,
+) -> Response {
     let (status, key) = match error {
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
         Error::Denied => (StatusCode::FORBIDDEN, "denied"),
@@ -459,6 +484,7 @@ fn funding_failure(locale: Locale, error: Error, coin_maturity: bool) -> Respons
         Error::CoinsPendingMaturity { .. } => (StatusCode::FORBIDDEN, "maturity-refusal"),
     };
     let mut page = Page::new(locale, "shop");
+    page.shop_navigation = shop_navigation;
     page.message = match error {
         Error::SensitiveHold(until) => {
             let mut args = FluentArgs::new();
@@ -506,7 +532,7 @@ fn amount(value: &str) -> Result<i64, Error> {
 }
 
 struct OfferView {
-    purchasable: bool,
+    can_purchase: bool,
     offer_key: String,
     unit_price: String,
     max_quantity: u8,
@@ -531,7 +557,7 @@ struct PackageView {
 <html lang="{{ lang }}" data-theme="dark">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }} · Oteryn</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
 <body class="op-theme op-stack">
-<div class="op-card op-stack"><a class="op-skip" href="#main">{{ skip }}</a><nav class="op-tabs" aria-label="{{ shop }}"><a href="/{{ lang }}/shop">{{ shop }}</a><a href="/{{ lang }}/shop/coins">{{ coins }}</a><a href="/{{ lang }}/shop/history">{{ history }}</a><a href="/{{ lang }}/shop/transfer">{{ transfer }}</a></nav></div>
+<div class="op-card op-stack"><a class="op-skip" href="#main">{{ skip }}</a>{% if shop_navigation %}<nav class="op-tabs" aria-label="{{ shop }}"><a href="/{{ lang }}/shop">{{ shop }}</a><a href="/{{ lang }}/shop/coins">{{ coins }}</a><a href="/{{ lang }}/shop/history">{{ history }}</a>{% if transfers_available %}<a href="/{{ lang }}/shop/transfer">{{ transfer }}</a>{% endif %}</nav>{% endif %}</div>
 <main id="main" tabindex="-1" class="op-card op-stack"><h1>{{ title }}</h1>
 {% if !message.is_empty() %}<p class="op-alert{% if message_role == "alert" %} op-alert--danger{% endif %}" role="{{ message_role }}"{% if focus_message %} tabindex="-1" autofocus{% endif %}>{{ message }}</p>{% endif %}
 {% if let Some(b) = maturity_balance %}<section class="op-panel"><dl>{% if section == "shop" %}<dt>{{ store_spendable }}</dt><dd>{{ b.transferable + b.pending }}</dd>{% endif %}<dt>{{ transferable }}</dt><dd>{{ b.transferable }}</dd><dt>{{ wallet_pending }}</dt><dd>{{ b.pending }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd>{% if let Some((date, _)) = b.pending_by_maturity.first() %}<dt>{{ next_maturity }}</dt><dd>{{ date }}</dd>{% endif %}</dl>{% if !b.pending_by_maturity.is_empty() %}<dl>{% for (date, amount) in b.pending_by_maturity %}<dt>{{ date }}</dt><dd>{{ amount }}</dd>{% endfor %}</dl>{% endif %}</section>{% else if let Some(b) = balance %}<section class="op-panel"><dl><dt>{{ available }}</dt><dd>{{ b.available }}</dd><dt>{{ reserved }}</dt><dd>{{ b.reserved }}</dd></dl></section>{% endif %}
@@ -540,7 +566,7 @@ struct PackageView {
 {% if let Some(c) = checkout %}<dl><dt>{{ package_label }}</dt><dd>{{ c.package.key }}</dd><dt>{{ coins_label }}</dt><dd>{{ c.package.coins }}</dd><dt>{{ payment_amount }}</dt><dd>{{ checkout_price }}</dd></dl>{% if !checkout_quote.is_empty() %}<p>{{ checkout_quote }}</p>{% endif %}
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/test-checkout/{{ operation }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" name="action" value="pay">{{ test_pay }}</button><button class="op-button" name="action" value="reject">{{ test_reject }}</button><button class="op-button" name="action" value="cancel">{{ test_cancel }}</button></form>{% endif %}{% endif %}
 {% if let Some(id) = retry_checkout %}<form method="post" action="/{{ lang }}/shop/test-checkout/{{ id }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button" name="action" value="pay">{{ test_retry_delivery }}</button></form>{% endif %}
-<a href="/{{ lang }}/shop/coins">{{ coins }}</a>
+{% if shop_navigation %}<a href="/{{ lang }}/shop/coins">{{ coins }}</a>{% endif %}
 {% else if section == "shop" %}
 {% if let Some(filter) = offer_filter %}
 <form class="op-stack" method="get" action="/{{ lang }}/shop" role="search" aria-label="{{ offer_filter_label }}">
@@ -554,7 +580,7 @@ struct PackageView {
 {% endif %}
 {% if let Some(label) = gift_codes %}<a href="/{{ lang }}/shop/codes">{{ label }}</a>{% endif %}
 {% for offer in offers %}<article class="op-card op-stack"><h2>{{ offer.offer_key }}</h2><p>{{ price }}: {{ offer.unit_price }}</p>
-{% if offer.purchasable %}<form method="post" class="op-stack" action="/{{ lang }}/shop"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ offer.operation }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="offer" value="{{ offer.offer_key }}"><input type="hidden" name="price" value="{{ offer.unit_price }}"><label class="op-field">{{ quantity }}<input class="op-input" type="number" name="quantity" min="1" max="{{ offer.max_quantity }}" value="1" required></label><label class="op-field">{{ character }}<input class="op-input" name="character" required maxlength="36"></label><label class="op-field">{{ world }}<input class="op-input" name="world" required maxlength="36"></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_purchase %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}</article>{% endfor %}
+{% if offer.can_purchase %}<form method="post" class="op-stack" action="/{{ lang }}/shop"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ offer.operation }}"><input type="hidden" name="revision" value="{{ revision }}"><input type="hidden" name="offer" value="{{ offer.offer_key }}"><input type="hidden" name="price" value="{{ offer.unit_price }}"><label class="op-field">{{ quantity }}<input class="op-input" type="number" name="quantity" min="1" max="{{ offer.max_quantity }}" value="1" required></label><label class="op-field">{{ character }}<input class="op-input" name="character" required maxlength="36"></label><label class="op-field">{{ world }}<input class="op-input" name="world" required maxlength="36"></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_purchase %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}</article>{% endfor %}
 {% else if section == "transfer" %}
 <label class="op-field">{{ own_transfer_label }}<input class="op-input" value="{{ own_transfer_id }}" readonly aria-describedby="transfer-id-hint"></label><p id="transfer-id-hint">{{ transfer_hint }}</p>
 {% if enabled %}<form method="post" class="op-stack" action="/{{ lang }}/shop/transfer"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="operation" value="{{ operation }}"><label class="op-field">{{ recipient }}<input class="op-input" name="recipient" minlength="36" maxlength="36" pattern="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}" required></label><label class="op-field">{{ amount }}<input class="op-input" name="amount" inputmode="numeric" pattern="[1-9][0-9]*" required></label><p>{{ confirm }}</p><button class="op-button"{% if authorize_transfer %} name="authorize" value="yes"{% endif %}>{{ submit }}</button></form>{% else %}<p>{{ unavailable }}</p>{% endif %}
@@ -570,6 +596,8 @@ struct PackageView {
     config = "src/web_askama.toml"
 )]
 struct Page {
+    shop_navigation: bool,
+    transfers_available: bool,
     checkout: Option<Checkout>,
     test_banner: String,
     test_pay: String,
@@ -641,6 +669,8 @@ struct Page {
 impl Page {
     fn new(l: Locale, section: &'static str) -> Self {
         Self {
+            shop_navigation: true,
+            transfers_available: false,
             checkout: None,
             test_banner: l.text("test-banner"),
             test_pay: l.text("test-pay"),
@@ -720,6 +750,7 @@ async fn page(
     let locale = Locale::parse(lang).map_err(|status| Box::new(status.into_response()))?;
     let account = account(shop, session, locale).await?;
     let mut page = Page::new(locale, section);
+    page.transfers_available = shop.flags.transfers;
     let snapshot = shop
         .backend
         .maturity_balance(account)
@@ -755,7 +786,7 @@ async fn offers(
     Path(lang): Path<String>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    let (_, l, mut p) = match page(&s, &session, &lang, "shop").await {
+    let (account, l, mut p) = match page(&s, &session, &lang, "shop").await {
         Ok(p) => p,
         Err(r) => return *r,
     };
@@ -773,12 +804,20 @@ async fn offers(
     match s.backend.catalog().await {
         Ok(Some(c)) => {
             p.revision = c.revision().into();
+            let can_purchase = s.flags.purchases
+                && c.offers()
+                    .iter()
+                    .any(|offer| query.matches(offer) && s.backend.can_purchase_offer(offer))
+                && s.backend
+                    .has_purchase_target(account)
+                    .await
+                    .unwrap_or(false);
             p.offers = c
                 .offers()
                 .iter()
                 .filter(|offer| query.matches(offer))
                 .map(|o| OfferView {
-                    purchasable: s.flags.purchases && s.backend.accepts_offer(o),
+                    can_purchase: can_purchase && s.backend.can_purchase_offer(o),
                     offer_key: o.offer_key.clone(),
                     unit_price: o.unit_price.clone(),
                     max_quantity: o.max_quantity,
@@ -809,7 +848,7 @@ async fn coins(
         Ok(p) => p,
         Err(r) => return *r,
     };
-    if s.backend.test_checkout() {
+    if s.backend.checkout_status_available() {
         let status = match serde_urlencoded::from_str::<CheckoutStatus>(
             query.as_deref().unwrap_or_default(),
         ) {
@@ -921,12 +960,12 @@ async fn mutation(
 ) -> Result<(Uuid, Locale), Box<Response>> {
     let l = Locale::parse(lang).map_err(|status| Box::new(status.into_response()))?;
     if !enabled {
-        return Err(Box::new(failure(l, Error::Unavailable)));
+        return Err(Box::new(s.failure(l, Error::Unavailable)));
     }
     let a = account(s, session, l).await?;
     limit_mutation(s, a)
         .await
-        .map_err(|error| Box::new(failure(l, error)))?;
+        .map_err(|error| Box::new(s.failure(l, error)))?;
     Ok((a, l))
 }
 async fn limit_mutation(s: &Shop, actor: Uuid) -> Result<(), Error> {
@@ -989,7 +1028,7 @@ async fn transfer(
             let challenge =
                 match confirm_operation(&s.pool, &binding, &hash, form.proof.as_deref()).await {
                     Ok(challenge) => challenge,
-                    Err(error) => return funding_failure(l, error, s.coin_maturity),
+                    Err(error) => return funding_failure(l, error, s.coin_maturity, s.flags.shop),
                 };
             if challenge != Challenge::Ready {
                 return operation_confirmation(
@@ -1016,7 +1055,7 @@ async fn transfer(
     match result {
         Ok(_) => Redirect::to(&format!("/{}/shop/history", l.0)).into_response(),
         Err(Error::InsufficientFunds) if !s.coin_maturity => failure(l, Error::Denied),
-        Err(e) => funding_failure(l, e, s.coin_maturity),
+        Err(e) => funding_failure(l, e, s.coin_maturity, s.flags.shop),
     }
 }
 async fn confirm_operation(
@@ -1326,7 +1365,7 @@ async fn buy(
         let required = match committed {
             // The repository compares the exact bytes before returning the stored answer.
             Ok(true) => None,
-            Ok(false) => match s.backend.grant_authorization(a, &form).await {
+            Ok(false) => match s.backend.grant_authorization(&s.pool, a, &form).await {
                 Ok(required) => required,
                 Err(error) => return failure(l, error),
             },
@@ -1377,13 +1416,15 @@ async fn buy(
     };
     match purchase {
         Ok(()) => Redirect::to(&format!("/{}/shop/history", l.0)).into_response(),
-        Err(e) => funding_failure(l, e, s.coin_maturity),
+        Err(e) => funding_failure(l, e, s.coin_maturity, s.flags.shop),
     }
 }
 
 #[cfg(test)]
 #[path = "web_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::Target as TestTarget;
 
 #[path = "web_checkout.rs"]
 mod checkout;
@@ -1408,6 +1449,7 @@ mod maturity_browser_tests {
             ),
         ] {
             let mut page = Page::new(Locale(lang), "shop");
+            page.transfers_available = true;
             page.balance = Some(oteryn_wallet::Balance {
                 available: 175,
                 reserved: 20,

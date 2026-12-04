@@ -18,6 +18,7 @@ final-approval = Approve this new legal edition as final
 support = Player support
 report-a-bug = Report a bug
 help-tickets = Submit a support ticket
+help-tickets-sign-in-unavailable = Support tickets require a signed-in account. The sign-in page is currently unavailable.
 help-password = Recover access to your account
 
 publication-queue = Publication schedule
@@ -37,6 +38,7 @@ publication-invalid = Enter a valid publication time with a time zone offset and
 publication-state = Save both current editions and reopen the editor to schedule publication.
 publication-back = Back to the editor
 publication-news-invalid = Complete both editions, provide a publication time with a time zone offset and optionally set a later expiry.
+news-restore-media-unavailable = This revision’s image is no longer available. The article was left unchanged.
 publication-page-list = Page list
 faq-title = Frequently asked questions
 faq-empty = No questions have been published yet.
@@ -70,3 +72,8 @@ privacy-policy = Privacy policy
 en = English
 pl = Polish
 next = Next page
+
+start-without-login = Before choosing a world, check [server information](/en/server-information). Look for client release announcements in [News](/en/news).
+server-without-worlds = For planned maintenance and service announcements, see [News](/en/news).
+faq-mfa-recovery = If you use two-factor authentication and have lost your authenticator, use one of the recovery codes you saved when setting it up.
+faq-tickets-unavailable = Support tickets are currently unavailable in the portal.

@@ -35,14 +35,8 @@ pub(crate) async fn repayable_debts(
     account: Uuid,
     coins: i64,
 ) -> Result<Vec<(Uuid, Option<Uuid>, i64)>, Error> {
-    // Staff may repeatedly release holds. Bound work even in that case;
-    // refusal rolls back the credit and preserves every unsettled debt.
-    let mut debts: Vec<(Uuid, Option<Uuid>, i64)> = sqlx::query_as(
-        "SELECT reversal_id,order_id,owed FROM coin_outstanding_debts WHERE account_id=$1 AND owed>0 ORDER BY created_at,reversal_id LIMIT 129",
-    )
-    .bind(account)
-    .fetch_all(&mut *tx)
-    .await?;
+    // Refusal rolls back an ordinary credit that would exceed its work budget.
+    let mut debts = oldest_debts(tx, account, 129).await?;
     if debts.len() > 128 {
         let covered: i128 = debts
             .iter()
@@ -55,6 +49,42 @@ pub(crate) async fn repayable_debts(
         debts.truncate(128);
     }
     Ok(debts)
+}
+
+async fn oldest_debts(
+    tx: &mut PgConnection,
+    account: Uuid,
+    limit: i64,
+) -> Result<Vec<(Uuid, Option<Uuid>, i64)>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT reversal_id,order_id,owed FROM coin_outstanding_debts
+         WHERE account_id=$1 AND owed>0 ORDER BY created_at,reversal_id LIMIT $2",
+    )
+    .bind(account)
+    .bind(limit)
+    .fetch_all(tx)
+    .await?)
+}
+
+/// A verified, paid package must deliver even if intervening repayments mean
+/// its credit now needs more rows. Apply bounded batches under the same lock
+/// and transaction, with at most one debt row per coin in the paid package.
+pub(crate) async fn settle_paid_topup(
+    tx: &mut PgConnection,
+    credit: Uuid,
+    account: Uuid,
+    coins: i64,
+) -> Result<i64, Error> {
+    let mut remaining = coins;
+    while remaining > 0 {
+        let debts = oldest_debts(tx, account, 128).await?;
+        let last_batch = debts.len() < 128;
+        remaining -= settle_batch(tx, credit, account, remaining, debts).await?;
+        if last_batch {
+            break;
+        }
+    }
+    Ok(coins - remaining)
 }
 
 /// Pay the account's debt from a credit of `coins` that was just entered under
@@ -71,6 +101,16 @@ pub(crate) async fn settle(
     coins: i64,
 ) -> Result<i64, Error> {
     let debts = repayable_debts(tx, account, coins).await?;
+    settle_batch(tx, credit, account, coins, debts).await
+}
+
+async fn settle_batch(
+    tx: &mut PgConnection,
+    credit: Uuid,
+    account: Uuid,
+    coins: i64,
+    debts: Vec<(Uuid, Option<Uuid>, i64)>,
+) -> Result<i64, Error> {
     let reversals: Vec<_> = debts
         .iter()
         .filter_map(|(reversal, order, _)| order.map(|_| *reversal))
@@ -79,14 +119,20 @@ pub(crate) async fn settle(
     sqlx::query("SELECT id FROM coin_purchase_reversals WHERE id=ANY($1) ORDER BY created_at,id LIMIT 128 FOR UPDATE")
         .bind(&reversals).fetch_all(&mut *tx).await?;
     let mut remaining = coins;
-    let mut steps = Vec::new();
+    let mut reversal_ids = Vec::new();
+    let mut order_ids = Vec::new();
+    let mut amounts_owed = Vec::new();
+    let mut payments = Vec::new();
     for (reversal, order, owed) in debts {
         if remaining == 0 {
             break;
         }
         let applied = remaining.min(owed);
         remaining -= applied;
-        steps.push((reversal, order, owed, applied));
+        reversal_ids.push(reversal);
+        order_ids.push(order);
+        amounts_owed.push(owed);
+        payments.push(applied);
     }
     let total = coins - remaining;
     if total == 0 {
@@ -97,14 +143,30 @@ pub(crate) async fn settle(
         .bind(settlement).bind(account).bind(total).bind(credit)
         .execute(&mut *tx).await?;
     crate::ledger::insert_entry(tx, settlement, account, -total, 0).await?;
-    for (reversal, order, owed, applied) in steps {
-        sqlx::query("INSERT INTO coin_debt_settlements (id,reversal_id,account_id,credit_operation_id,settlement_operation_id,coins,owed_before) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-            .bind(Uuid::now_v7()).bind(reversal).bind(account).bind(credit).bind(settlement).bind(applied).bind(owed)
-            .execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO audit_log (actor,action,target,before,after,request_id) VALUES (NULL,'wallet.coin_debt_settled',$1,jsonb_build_object('owed',$2::bigint),jsonb_build_object('owed',$2::bigint-$3::bigint,'applied',$3::bigint,'account_id',$4::uuid,'order_id',$5::uuid,'credit_operation_id',$6::uuid,'settlement_operation_id',$7::uuid),$6)")
-            .bind(reversal.to_string()).bind(owed).bind(applied).bind(account).bind(order).bind(credit).bind(settlement)
-            .execute(&mut *tx).await?;
-    }
+    sqlx::query(
+        "WITH payments AS (
+            SELECT * FROM unnest($4::uuid[],$5::uuid[],$6::bigint[],$7::bigint[])
+                AS p(reversal,order_id,owed,coins)
+         ), debts AS (
+            INSERT INTO coin_debt_settlements
+                (id,reversal_id,account_id,credit_operation_id,settlement_operation_id,coins,owed_before)
+            SELECT uuidv7(),reversal,$1,$2,$3,coins,owed FROM payments
+         )
+         INSERT INTO audit_log (actor,action,target,before,after,request_id)
+         SELECT NULL,'wallet.coin_debt_settled',reversal::text,jsonb_build_object('owed',owed),
+                jsonb_build_object('owed',owed-coins,'applied',coins,'account_id',$1::uuid,
+                 'order_id',order_id,'credit_operation_id',$2::uuid,'settlement_operation_id',$3::uuid),$2
+         FROM payments",
+    )
+    .bind(account)
+    .bind(credit)
+    .bind(settlement)
+    .bind(reversal_ids)
+    .bind(order_ids)
+    .bind(amounts_owed)
+    .bind(payments)
+    .execute(&mut *tx)
+    .await?;
     Ok(total)
 }
 

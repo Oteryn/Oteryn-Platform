@@ -31,6 +31,17 @@ const RETURN_KEY: SessionKey<Option<String>> = SessionKey::new("oauth_return");
 type Service = Option<Arc<CoinPurchases>>;
 
 pub fn router(pool: PgPool, service: Service) -> Router {
+    router_with_login(
+        pool,
+        service,
+        std::env::var("OTERYN_ACCOUNT_LOGIN").as_deref() == Ok("true"),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct LoginAvailable(bool);
+
+fn router_with_login(pool: PgPool, service: Service, login: bool) -> Router {
     let api = Router::new()
         .route(
             &format!("{API}/catalogue"),
@@ -61,6 +72,7 @@ pub fn router(pool: PgPool, service: Service) -> Router {
                 SessionLayer::new(pool),
                 oteryn_web::session::middleware,
             ))
+            .layer(Extension(LoginAvailable(login)))
             .with_state(service),
         None => Router::new()
             .route(&path, any(unavailable))
@@ -250,6 +262,7 @@ struct CheckoutPage {
     locale: Locale,
     browser: bool,
     review: bool,
+    retry_credit: bool,
     csrf: String,
     order_id: Uuid,
     coins: i64,
@@ -258,7 +271,7 @@ struct CheckoutPage {
     sandbox_actions: bool,
     sandbox: bool,
     start_stripe: bool,
-    refundable: bool,
+    refundable_coins: i64,
     refund_request: Uuid,
 }
 
@@ -286,11 +299,28 @@ impl CheckoutQuery {
             path
         }
     }
+
+    fn return_mode(&self, stripe: bool) -> Option<&str> {
+        self.stripe_return
+            .as_deref()
+            .filter(|mode| stripe && matches!(*mode, "success" | "cancel"))
+    }
+
+    fn login_target(&self, order: Uuid, locale: Locale, stripe: bool) -> String {
+        let mut target = self.target(order, locale);
+        if let Some(mode) = self.return_mode(stripe) {
+            target.push(if self.lang.is_some() { '&' } else { '?' });
+            target.push_str("stripe_return=");
+            target.push_str(mode);
+        }
+        target
+    }
 }
 
 async fn page(
     State(service): State<Arc<CoinPurchases>>,
     Extension(session): Extension<BrowserSession>,
+    Extension(login): Extension<LoginAvailable>,
     Path(order): Path<String>,
     Query(query): Query<CheckoutQuery>,
 ) -> Response {
@@ -300,10 +330,12 @@ async fn page(
     let Some(order) = canonical_id(&order) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let stripe = !service.sandbox_enabled();
     let Some(account) = session.account_id().await else {
-        // Return here after login. The stored target is a same-origin path built
-        // from the canonical order ID only; the login hook accepts nothing else.
-        let target = Some(checkout_path(order));
+        if !login.0 {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let target = Some(query.login_target(order, locale, stripe));
         if session.set(RETURN_KEY, &target).await.is_err() {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
@@ -324,29 +356,34 @@ async fn page(
     let sandbox = bound && service.sandbox_enabled();
     let awaiting = order.state == OrderState::AwaitingPayment;
     let returned = matches!(query.stripe_return.as_deref(), Some("success" | "cancel"));
-    let refundable = if order.state == OrderState::Paid
+    let refundable_coins = if bound
+        && order.state == OrderState::Paid
         && order.code == OrderState::Paid.code()
         && !order.review_required
     {
-        match service.can_serve_refund(order.order_id).await {
-            Ok(available) => available,
+        match service.refundable_coins(account, order.order_id).await {
+            Ok(coins) => coins,
             Err(error) => return refusal(error),
         }
     } else {
-        false
+        0
     };
     oteryn_web::render(&CheckoutPage {
         locale,
         browser: sandbox && order.character_id.is_none(),
         review: order.review_required,
+        retry_credit: sandbox
+            && order.state == OrderState::Processing
+            && order.review_required
+            && order.receipt_id.is_none(),
         csrf,
         order_id: order.order_id,
         coins: order.coins,
-        price: order.price.display(),
+        price: order.price.display_in(locale.0),
         state: locale.text(order.display_state()),
         sandbox_actions,
-        start_stripe: bound && !sandbox && awaiting && !returned,
-        refundable,
+        start_stripe: bound && !sandbox && awaiting && !returned && service.issuance_available(),
+        refundable_coins,
         refund_request: oteryn_core::new_id(),
         sandbox,
     })
@@ -356,6 +393,7 @@ async fn page(
 async fn act(
     State(service): State<Arc<CoinPurchases>>,
     Extension(session): Extension<BrowserSession>,
+    Extension(login): Extension<LoginAvailable>,
     Path(order): Path<String>,
     Query(query): Query<CheckoutQuery>,
     Form(decision): Form<Decision>,
@@ -364,6 +402,9 @@ async fn act(
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(account) = session.account_id().await else {
+        if !login.0 {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
             .into_response();
     };
@@ -394,12 +435,15 @@ async fn act(
             Err(error) => refund_refusal(locale, error),
         };
     }
-    let paid = match decision.action.as_str() {
-        "pay" => true,
-        "fail" => false,
+    let result = match decision.action.as_str() {
+        "pay" | "fail" => service
+            .sandbox_complete(account, order, decision.action == "pay")
+            .await
+            .map(|_| ()),
+        "retry_credit" => service.sandbox_reconcile(account, order).await,
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    match service.sandbox_complete(account, order, paid).await {
+    match result {
         Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
         Err(error) => refusal(error),
     }
@@ -542,6 +586,68 @@ mod qualification_tests {
     }
 
     #[tokio::test]
+    async fn checkout_requires_a_mounted_sign_in_for_anonymous_buyers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (admin, pool, schema) = crate::property_tests::payment_test_pool().await?;
+        let settings = crate::coin::CoinSettings::from_lookup(|key| match key {
+            "PORTAL_COIN_PURCHASES_ENABLED" => Some("true".into()),
+            "OTERYN_ENV" => Some("testing".into()),
+            "OTERYN_PUBLIC_ORIGIN" => Some("https://portal.example".into()),
+            _ => None,
+        });
+        let service = Arc::new(CoinPurchases::new(
+            pool.clone(),
+            settings,
+            crate::TestProvider::new(&[9; 32])?,
+            Arc::new(crate::property_tests::Host(pool.clone())),
+        ));
+        let router = router_with_login(pool.clone(), Some(service.clone()), false);
+        let path = checkout_path(Uuid::now_v7());
+        let response = router
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key(header::LOCATION));
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        let invalid = router
+            .clone()
+            .oneshot(Request::get(format!("{path}?lang=invalid")).body(Body::empty())?)
+            .await?;
+        assert_eq!(invalid.status(), StatusCode::NOT_FOUND);
+        let forged = router
+            .oneshot(
+                Request::post(&path)
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("action=pay"))?,
+            )
+            .await?;
+        assert_eq!(forged.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM web_sessions")
+                .fetch_one(&pool)
+                .await?,
+            0
+        );
+        let enabled = router_with_login(pool.clone(), Some(service), true)
+            .oneshot(Request::get(format!("{path}?lang=en")).body(Body::empty())?)
+            .await?;
+        assert_eq!(enabled.status(), StatusCode::SEE_OTHER);
+        assert_eq!(enabled.headers()[header::LOCATION], "/en/login");
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT data->>'oauth_return' FROM web_sessions")
+                .fetch_one(&pool)
+                .await?,
+            format!("{path}?lang=en")
+        );
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&admin)
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn qualification_checkout_refuses_when_disabled() -> Result<(), Box<dyn std::error::Error>>
     {
         let pool = oteryn_db::lazy_pool("postgres://unused@127.0.0.1:1/unused")?;
@@ -559,4 +665,32 @@ mod qualification_tests {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stripe_login_continuation_preserves_only_supported_return_values() -> Result<(), &'static str> {
+    let order = Uuid::now_v7();
+    let mut query = CheckoutQuery {
+        lang: Some("pl".into()),
+        stripe_return: Some("cancel".into()),
+    };
+    let locale = query.locale().map_err(|_| "expected Polish locale")?;
+    let path = checkout_path(order);
+    let target = query.login_target(order, locale, true);
+    assert_eq!(target, format!("{path}?lang=pl&stripe_return=cancel"));
+    assert!(crate::coin::is_checkout_return(&target));
+    assert_eq!(
+        query.login_target(order, locale, false),
+        format!("{path}?lang=pl")
+    );
+    query.stripe_return = Some("cancel&next=//example.com".into());
+    assert_eq!(
+        query.login_target(order, locale, true),
+        format!("{path}?lang=pl")
+    );
+    assert!(!crate::coin::is_checkout_return(&format!(
+        "{target}&lang=en"
+    )));
+    Ok(())
 }

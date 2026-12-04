@@ -29,17 +29,20 @@ pub enum Error {
     Backend(#[from] sqlx::Error),
 }
 
+/// Validate a normalized address before writing a verification destination.
+pub fn valid_verification_email(email: &str) -> bool {
+    let options = email_address::Options::default().without_display_text();
+    email.len() <= 254
+        && email.is_ascii()
+        && email_address::EmailAddress::parse_with_options(email, options).is_ok()
+        && oteryn_notify::smtp::valid_recipient(email)
+}
+
 /// Field names and translation keys, never submitted credential values.
 pub fn validate(input: &Registration, config: &ConsentConfig) -> Vec<(&'static str, &'static str)> {
     let mut errors = Vec::new();
     let email = normalize_email(&input.email);
-    let options = email_address::Options::default().without_display_text();
-    // Verification delivery requires a bare address and rejects quoted local parts.
-    if email.len() > 254
-        || !email.is_ascii()
-        || email.starts_with('"')
-        || email_address::EmailAddress::parse_with_options(&email, options).is_err()
-    {
+    if email.starts_with('"') || !valid_verification_email(&email) {
         errors.push(("email", "register-email-error"));
     }
     if !password::valid(&input.password) {

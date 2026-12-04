@@ -861,10 +861,12 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
     };
     let recent = Uuid::now_v7();
     let expired = Uuid::now_v7();
+    let deferred = Uuid::now_v7();
     let unrelated = Uuid::now_v7();
     for (payment, owner, years) in [
         (recent, account, 4),
         (expired, account, 6),
+        (deferred, account, 6),
         (unrelated, other, 6),
     ] {
         sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state,created_at,updated_at)
@@ -879,6 +881,13 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
                             now()-make_interval(years=>$2),now()-make_interval(years=>$2))")
             .bind(payment).bind(years).execute(&db.pool).await?;
     }
+    sqlx::query(
+        "INSERT INTO outbox(kind,payload,idempotency_key,state)
+                 VALUES('wallet.top_up','{}',$1::uuid::text,'pending')",
+    )
+    .bind(deferred)
+    .execute(&db.pool)
+    .await?;
     assert!(matches!(retention.run(0).await, Err(Error::InvalidInput)));
     assert!(matches!(
         retention.run(1001).await,
@@ -989,6 +998,33 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
     assert_eq!((kept.4, kept.5.as_str()), (150, "EUR"));
     assert!(
         sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM payment_intents
+         WHERE id=$1 AND account_id=$2 AND tax_expires_at IS NULL)",
+        )
+        .bind(deferred)
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?
+    );
+    sqlx::query(
+        "UPDATE outbox SET state='dead'
+                 WHERE kind='wallet.top_up' AND idempotency_key=$1::uuid::text",
+    )
+    .bind(deferred)
+    .execute(&db.pool)
+    .await?;
+    retention.run(10).await?;
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT NOT EXISTS(SELECT FROM payment_intents WHERE id=$1)
+             AND NOT EXISTS(SELECT FROM invoices WHERE intent_id=$1)
+             AND NOT EXISTS(SELECT FROM payment_events WHERE intent_id=$1)
+             AND NOT EXISTS(SELECT FROM outbox WHERE kind='wallet.top_up' AND idempotency_key=$1::uuid::text)",
+    )
+    .bind(deferred)
+    .fetch_one(&db.pool)
+    .await?);
+    assert!(
+        sqlx::query_scalar::<_, bool>(
             "SELECT
         NOT EXISTS (SELECT 1 FROM payment_intents WHERE id=$1)
         AND NOT EXISTS (SELECT 1 FROM payment_events WHERE intent_id=$1)
@@ -1020,9 +1056,75 @@ async fn postgres_disposal_waits_for_closure_and_expires_only_due_tax_rows() -> 
         audits,
         [
             ("identity.account_disposed".to_owned(), 1),
-            ("identity.tax_billing_expired".to_owned(), 1),
+            ("identity.tax_billing_expired".to_owned(), 2),
         ]
     );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_disposal_attributes_accepted_staff_invites_to_the_acceptor() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let (acceptor, next_owner, inviter) = (
+        db.account().await?,
+        db.account().await?,
+        db.account().await?,
+    );
+    let address = "reused-staff-invite@example.test";
+    let accepted: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,created_at,expires_at,accepted_at)
+         SELECT $1,$2,id,'en',sha256('accepted'),now()-interval '40 days',
+             now()-interval '39 days',now()-interval '40 days'
+         FROM roles WHERE key='platform_admin' RETURNING id",
+    )
+    .bind(inviter)
+    .bind(address)
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 VALUES($1,'rbac.invitation.accepted',$2::uuid::text,'{}','{}',uuidv7())",
+    )
+    .bind(acceptor)
+    .bind(accepted)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("UPDATE accounts SET email=$2 WHERE id=$1")
+        .bind(next_owner)
+        .bind(address)
+        .execute(&db.pool)
+        .await?;
+    let pending: Uuid = sqlx::query_scalar(
+        "INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,created_at,expires_at,recipient_account_id)
+         SELECT $1,$2,id,'en',sha256('pending'),now()-interval '35 days',now()-interval '34 days',$3
+         FROM roles WHERE key='platform_admin' RETURNING id",
+    )
+    .bind(inviter)
+    .bind(address)
+    .bind(next_owner)
+    .fetch_one(&db.pool)
+    .await?;
+    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let retention = retention::Retention(db.pool.clone());
+    let exists = |id| {
+        sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM staff_invitations WHERE id=$1)")
+            .bind(id)
+            .fetch_one(&db.pool)
+    };
+    for owner in [next_owner, acceptor] {
+        let closure = request(&service, owner).await?;
+        db.due(closure.id).await?;
+        assert_eq!(service.run_worker(10).await?.finalized, 1);
+        sqlx::query(
+            "UPDATE account_terminations SET finalized_at=now()-interval '31 days' WHERE id=$1",
+        )
+        .bind(closure.id)
+        .execute(&db.pool)
+        .await?;
+        retention.run(10).await?;
+        assert!(!exists(pending).await?);
+        assert_eq!(exists(accepted).await?, owner == next_owner);
+    }
     db.close().await
 }
 

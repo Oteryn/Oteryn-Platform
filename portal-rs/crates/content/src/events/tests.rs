@@ -856,6 +856,7 @@ async fn postgres_events_share_the_public_read_budget() {
     for (method, path) in [
         ("GET", "/en/events"),
         ("GET", "/en/events/example"),
+        ("GET", "/events/example"),
         ("GET", "/en/events/calendar/month"),
         ("POST", "/en/events/calendar/month"),
         ("GET", "/en/events/upcoming.ics"),
@@ -1114,6 +1115,105 @@ async fn postgres_admin_events_list_localizes_titles_with_english_fallback() {
         )));
         assert!(!html.contains("<script>"));
     }
+}
+
+#[tokio::test]
+async fn events_archive_alias_preserves_valid_pagination() {
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable").unwrap();
+    let app = web::public_router(pool);
+    for (path, expected) in [
+        ("/events", "/pl/events"),
+        ("/events?page=2", "/pl/events?page=2"),
+    ] {
+        let response = request(app.clone(), path).await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], expected);
+    }
+    let response = request(app, "/events?page=invalid").await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key(header::LOCATION));
+}
+
+#[tokio::test]
+async fn postgres_event_detail_alias_resolves_only_published_localized_slugs() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let (actor, _, _) = db.author().await;
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO events(status,starts_at,ends_at,created_by,updated_by,published_by)
+         VALUES ('published',now(),now()+interval '1 hour',$1,$1,$1) RETURNING id",
+    )
+    .bind(actor)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO event_translations(event_id,locale,title,slug,summary,body)
+         VALUES ($1,'en','Event','english-event','Summary','Body'),
+                ($1,'pl','Wydarzenie','polish-event','Opis','Treść')",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let app = web::public_router(db.pool.clone());
+    for (path, locale, expected) in [
+        ("/events/english-event", "pl", "/pl/events/polish-event"),
+        ("/events/polish-event", "en", "/en/events/english-event"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::ACCEPT_LANGUAGE, locale)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], expected);
+        assert_eq!(
+            request(app.clone(), expected).await.status(),
+            StatusCode::OK
+        );
+    }
+    sqlx::query("DELETE FROM event_translations WHERE event_id=$1 AND locale='pl'")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let fallback = app
+        .clone()
+        .oneshot(
+            Request::get("/events/english-event")
+                .header(header::COOKIE, "portal_language=pl")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fallback.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        fallback.headers()[header::LOCATION],
+        "/en/events/english-event"
+    );
+    sqlx::query("UPDATE events SET status='draft',published_by=NULL WHERE id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    for path in [
+        "/events/english-event",
+        "/events/unknown-event",
+        "/events/Invalid!",
+    ] {
+        assert_eq!(
+            request(app.clone(), path).await.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    db.close().await;
 }
 
 #[tokio::test]

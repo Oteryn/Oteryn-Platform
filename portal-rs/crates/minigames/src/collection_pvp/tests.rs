@@ -358,9 +358,10 @@ fn fixed_contents_reject_unknown_random_and_bad_quantities() {
     assert!(validate_cards(&json!({"rat":2,"wolf":1})).is_ok());
 }
 
-#[tokio::test]
-async fn postgres_browser_success_refusal_csrf_and_bad_input()
--> std::result::Result<(), Box<dyn std::error::Error>> {
+async fn browser_login(
+    pool: &PgPool,
+    actor: Uuid,
+) -> std::result::Result<(String, String), Box<dyn std::error::Error>> {
     use axum::{
         Extension, Router,
         body::{Body, to_bytes},
@@ -369,15 +370,9 @@ async fn postgres_browser_success_refusal_csrf_and_bad_input()
         middleware,
         routing::get,
     };
-    use oteryn_web::{
-        csrf::CsrfConfig,
-        session::{self, BrowserSession, PrivilegeChange, SessionLayer},
-    };
+    use oteryn_web::session::{self, BrowserSession, PrivilegeChange, SessionLayer};
     use tower::ServiceExt;
-    let Some(pool) = database().await? else {
-        return Ok(());
-    };
-    let a = account(&pool).await?;
+
     async fn login(
         State(actor): State<Uuid>,
         Extension(session): Extension<BrowserSession>,
@@ -396,7 +391,7 @@ async fn postgres_browser_success_refusal_csrf_and_bad_input()
             SessionLayer::new(pool.clone()),
             session::middleware,
         ))
-        .with_state(a);
+        .with_state(actor);
     let response = login
         .oneshot(Request::get("/login-test").body(Body::empty())?)
         .await?;
@@ -408,6 +403,23 @@ async fn postgres_browser_success_refusal_csrf_and_bad_input()
         .ok_or("missing session cookie")?
         .to_owned();
     let csrf = String::from_utf8(to_bytes(response.into_body(), 4096).await?.to_vec())?;
+    Ok((cookie, csrf))
+}
+
+#[tokio::test]
+async fn postgres_browser_success_refusal_csrf_and_bad_input()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use oteryn_web::csrf::CsrfConfig;
+    use tower::ServiceExt;
+    let Some(pool) = database().await? else {
+        return Ok(());
+    };
+    let a = account(&pool).await?;
+    let (cookie, csrf) = browser_login(&pool, a).await?;
     let app = http::router(
         Service::new(
             pool.clone(),
@@ -423,6 +435,7 @@ async fn postgres_browser_success_refusal_csrf_and_bad_input()
             ..CsrfConfig::default()
         },
     );
+    crate::browser::assert_login_availability(app.clone(), "/pl/collection-pvp").await?;
     for (lang, title) in [("pl", "Kolekcja potworów"), ("en", "Monster collection")] {
         let response = app
             .clone()
@@ -943,6 +956,178 @@ async fn postgres_published_cards_fund_a_qualifying_tournament()
         Err(Error::Refused)
     ));
     service.save_deck(left, "Another deck", &[card]).await?;
+    assert_tournaments_can_close_after_catalogue_rotation(
+        &service, &pool, left, right, left_deck, right_deck,
+    )
+    .await?;
     cleanup(pool).await?;
+    Ok(())
+}
+
+async fn assert_tournaments_can_close_after_catalogue_rotation(
+    service: &Service<PlatformCollection, impl SetPayment>,
+    pool: &PgPool,
+    left: Uuid,
+    right: Uuid,
+    left_deck: Uuid,
+    right_deck: Uuid,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use oteryn_web::csrf::CsrfConfig;
+    use tower::ServiceExt;
+
+    let registration = service.create_tournament(right, 2).await?;
+    let active = service.create_tournament(right, 2).await?;
+    for tournament in [registration, active] {
+        service.join(left, tournament, left_deck).await?;
+        service.join(right, tournament, right_deck).await?;
+    }
+    service.start(right, active).await?;
+    let fixture: Uuid =
+        sqlx::query_scalar("SELECT id FROM collection_pvp_battles WHERE tournament_id=$1")
+            .bind(active)
+            .fetch_one(pool)
+            .await?;
+    let before = service.battle(right, fixture).await?;
+    service
+        .play(right, fixture, before.revision, json!("strike"))
+        .await?;
+    let before = service.battle(right, fixture).await?;
+    let previous_scores = service.rankings(None).await?;
+
+    let app = http::router(
+        Service::new(
+            pool.clone(),
+            service.flags,
+            service.collection.clone(),
+            platform::payment(pool.clone(), service.flags.sets),
+        ),
+        CsrfConfig {
+            trusted_origins: vec!["https://portal.example.invalid".into()],
+            ..CsrfConfig::default()
+        },
+    );
+    let (owner_cookie, owner_csrf) = browser_login(pool, right).await?;
+    let (entrant_cookie, entrant_csrf) = browser_login(pool, left).await?;
+    let cancel = async |cookie: &str,
+                        csrf: Option<&str>,
+                        id: &str|
+           -> std::result::Result<StatusCode, Box<dyn std::error::Error>> {
+        let mut body = format!("op=cancel-tournament&id={id}");
+        if let Some(csrf) = csrf {
+            body.push_str(&format!("&_csrf={csrf}"));
+        }
+        Ok(app
+            .clone()
+            .oneshot(
+                Request::post("/en/collection-pvp")
+                    .header(header::COOKIE, cookie)
+                    .header(header::ORIGIN, "https://portal.example.invalid")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(body))?,
+            )
+            .await?
+            .status())
+    };
+    let active_id = active.to_string();
+    let registration_id = registration.to_string();
+    let healthy_cancel = cancel(&owner_cookie, Some(&owner_csrf), &active_id).await?;
+
+    let new_world = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO world_versions(id,source_commit,status) VALUES($1,repeat('b',40),'ready')",
+    )
+    .bind(new_world)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO world_entities(version_id,kind,key,data,publishable)
+         SELECT $1,kind,key,data,publishable FROM world_entities WHERE kind='Creature' AND key='rat'",
+    )
+    .bind(new_world)
+    .execute(pool)
+    .await?;
+    sqlx::query("UPDATE world_active_version SET previous_version_id=version_id,version_id=$1 WHERE singleton")
+        .bind(new_world)
+        .execute(pool)
+        .await?;
+    assert!(matches!(
+        service.start(right, registration).await,
+        Err(Error::Unavailable)
+    ));
+    assert!(matches!(
+        service
+            .play(left, fixture, before.revision, json!("strike"))
+            .await,
+        Err(Error::Unavailable)
+    ));
+    assert_eq!(
+        cancel(&owner_cookie, Some(&owner_csrf), &registration_id).await?,
+        StatusCode::SEE_OTHER,
+    );
+    assert_eq!(healthy_cancel, StatusCode::FORBIDDEN);
+    assert_eq!(
+        cancel(&entrant_cookie, Some(&entrant_csrf), &active_id).await?,
+        StatusCode::FORBIDDEN,
+    );
+    assert_eq!(
+        cancel(&owner_cookie, None, &active_id).await?,
+        StatusCode::FORBIDDEN,
+    );
+    assert_eq!(
+        cancel(&owner_cookie, Some(&owner_csrf), "bad-id").await?,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    );
+    let page = app
+        .clone()
+        .oneshot(
+            Request::get("/en/collection-pvp")
+                .header(header::COOKIE, &owner_cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(page.into_body(), 65536).await?.to_vec())?;
+    assert!(html.contains("Cancel after catalogue rotation"));
+    assert!(!html.contains(r#"name="op" value="create""#));
+    assert!(!html.contains(r#"name="op" value="play""#));
+
+    assert_eq!(
+        cancel(&owner_cookie, Some(&owner_csrf), &active_id).await?,
+        StatusCode::SEE_OTHER,
+    );
+    assert_eq!(
+        cancel(&owner_cookie, Some(&owner_csrf), &active_id).await?,
+        StatusCode::FORBIDDEN,
+    );
+    let tournaments = service.tournaments(right).await?;
+    for id in [registration, active] {
+        let row = tournaments
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or("missing tournament")?;
+        assert_eq!(row.status, "cancelled");
+        assert_eq!(row.entrants, 2);
+        assert!(service.rankings(Some(id)).await?.is_empty());
+    }
+    let after = service.battle(right, fixture).await?;
+    assert_eq!(after.status, "cancelled");
+    assert_eq!(after.revision, before.revision + 1);
+    assert_eq!(after.state, json!({}));
+    assert_eq!(after.winner, None);
+    assert!(matches!(
+        service
+            .play(left, fixture, after.revision, json!("strike"))
+            .await,
+        Err(Error::Refused)
+    ));
+    let scores = service.rankings(None).await?;
+    assert_eq!(
+        serde_json::to_value(scores)?,
+        serde_json::to_value(previous_scores)?
+    );
     Ok(())
 }

@@ -4,7 +4,6 @@ use axum::{
     extract::ConnectInfo,
     http::{Request, StatusCode},
 };
-use oteryn_notify::EmailTemplate;
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 type TestResult = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -391,20 +390,19 @@ async fn postgres_notification_failure_rolls_back_and_preferences_apply() -> Tes
     sqlx::query("ALTER TABLE notifications ADD CONSTRAINT refuse_test_notification CHECK (false)")
         .execute(&db.pool)
         .await?;
-    assert!(matches!(
-        t.change(
+    let reply = t
+        .change(
             actor,
             staff(&db.pool, actor).await,
             ticket.id,
             1,
             Change::Reply {
                 body: "answer",
-                internal: false
-            }
+                internal: false,
+            },
         )
-        .await,
-        Err(Error::Notification)
-    ));
+        .await;
+    assert!(matches!(reply, Err(Error::Notification)), "{reply:?}");
     assert_eq!(t.list(owner, false, 0).await?[0].lock_version, 1);
     let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log")
         .fetch_one(&db.pool)
@@ -843,7 +841,11 @@ async fn postgres_notification_transaction_with_exhausted_pool() -> TestResult {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         tickets
             .notifications
-            .enqueue(&mut tx, account, &EmailTemplate::PasswordChanged)
+            .enqueue(
+                &mut tx,
+                account,
+                &oteryn_notify::EmailTemplate::PasswordChanged,
+            )
             .await?;
         tickets
             .notifications

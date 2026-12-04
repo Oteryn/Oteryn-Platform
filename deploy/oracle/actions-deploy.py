@@ -353,7 +353,7 @@ def release_probes(containers, deadline, *, with_worker=True):
         started = containers['portal-worker']['State'].get('StartedAt')
         if not isinstance(started, str) or not started:
             raise ValueError('worker start timestamp is missing')
-    role_ready('portal', deadline)
+    role_ready('portal', deadline, '--require-signup')
     for path in ('/readyz', '/en/register', '/pl/register'):
         http_ready(address, PORTAL_HTTP_PORT, path, deadline)
     if with_worker:
@@ -540,6 +540,8 @@ def platform_deploy(directory, sha, run_id, attempt):
         reauthorize('platform', sha, run_id, attempt)
         run(up + ['portal-worker'], timeout=120)
         wait_platform(info['Id'])
+        # Startup can outlast eligibility. Recheck while rollback is still safe.
+        reauthorize('platform', sha, run_id, attempt)
         journal('platform', sha, 'activating')
     except BaseException:
         rollback_platform(sha, current, texts, previous_image, database,

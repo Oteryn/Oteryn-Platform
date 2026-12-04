@@ -60,8 +60,9 @@ async fn eligible(tx: &mut Transaction<'_, Postgres>, account: Uuid, lock: bool)
 
 impl<A: Authority> League<A> {
     pub(super) async fn overview(&self, account: Option<Uuid>) -> Result<Overview> {
+        self.serving_policy()?;
         tokio::time::timeout(Duration::from_secs(3), async {
-            let mut tx = store::begin(&self.pool).await?;
+            let mut tx = store::begin_read(&self.pool).await?;
             let (fence, watermarks, now) = self.serving_fence(&mut tx).await?;
             let decisions = self.read_decisions(&mut tx, fence, watermarks, now).await?;
             let fence = Fence {

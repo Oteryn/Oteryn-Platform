@@ -82,6 +82,12 @@ On the first delivery of a notice with restored generation H, one transaction:
    Game made since can be lost to this restore too, so the operation is never re-evaluated
    against H (chained restores, e.g. H3→4, H2→5, H5→6, all wait for the same operation).
 
+Retired create v1 intents cannot be listed or read after the create protocol upgrade.
+If a notice would reopen or carry one, Platform rolls back the notice and records
+`character_authority.restore_retired_create_unavailable` for operator reconciliation.
+A retired operation already reopened by an earlier deployment still accepts valid
+replacement evidence through the receipt exchange.
+
 Game then lists and reads the reopened intents again under their unchanged `operation_id` and
 intent bytes, and publishes exactly one new receipt per operation. The receipt route stores it
 as the new current receipt and marks every open reopen row of that intent answered. The new
@@ -122,27 +128,36 @@ is disabled, so operators handle each alarm until a consumer that settles value 
 
 ## Configuration
 
-`legacy/config/character-authority.php` section `restore`:
+Set these variables on the Rust portal process serving the private internal TLS listener.
 
 | Key | Env | Default |
 | --- | --- | --- |
-| `enabled` | `CHARACTER_AUTHORITY_RESTORE_NOTICE_ENABLED` | `false` |
-| `identities` | `CHARACTER_AUTHORITY_RESTORE_NOTICE_IDENTITIES` | none; a JSON list of client certificate subjects |
-| `source_authority` | `CHARACTER_AUTHORITY_RESTORE_NOTICE_SOURCE_AUTHORITY` | none |
-| `requests_per_minute` | `CHARACTER_AUTHORITY_RESTORE_NOTICE_REQUESTS_PER_MINUTE` | `60` (1–600) |
+| `enabled` | `PORTAL_GAME_RESTORE_NOTICE_ENABLED` | `false` |
+| `identity` | `PORTAL_GAME_RESTORE_NOTICE_IDENTITY` | none. One exact DNS SAN from the verified client certificate |
+| `source_authority` | `PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY` | none. The exact `source_authority` string used in notices |
+| `requests_per_minute` | `PORTAL_GAME_RESTORE_NOTICE_REQUESTS_PER_MINUTE` | `60` (1–600) |
+
+Example for a Game certificate with the sole DNS SAN `restore.oteryn.internal`:
+
+```sh
+export PORTAL_GAME_RESTORE_NOTICE_ENABLED=true
+export PORTAL_GAME_RESTORE_NOTICE_IDENTITY=restore.oteryn.internal
+export PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY=oteryn-game-eu1
+export PORTAL_GAME_RESTORE_NOTICE_REQUESTS_PER_MINUTE=60
+```
 
 Unlike the command routes, the restore surface is not limited to an environment: Game opens
 admission after a restore only on Platform's acknowledgement, so a stack whose Game can be
-restored must be able to answer. The identity list is dedicated: sharing a subject with the
+restored must be able to answer. The DNS SAN is dedicated. Sharing it with the
 command consumer, the public-projection consumer or any other internal purpose disables every
 surface involved. The command exchange routes (list, read, receipt) also open while the restore
-surface is enabled, within the command routes' environment limit and identity checks, so reopened
-intents stay answerable while command issuance (`character-authority.commands.enabled`) is off;
-issuing new commands still requires it. A notice that would reopen operations while the exchange
+surface is enabled on a qualified stack. Set `PORTAL_CHARACTER_SERVICES_EXCHANGE_ENABLED=true`
+and configure the dedicated command identities and matching command source authority to answer
+reopened character intents. Command issuance retains its own enablement gate. A notice that would reopen operations while the exchange
 cannot serve them answers 503 with the alarm
 `character_authority.restore_notice_exchange_unavailable` and commits nothing; Game repeats it.
-With commands never enabled there are no intents and every notice is acknowledged at once. Exposing the path on the deployed mTLS listener is a
-deployment change made with enablement, not part of this contract version.
+A notice with no affected operations is acknowledged at once. Configure the private
+mTLS listener before enabling notices.
 
 ## Acknowledgement time (RTO acceptance item)
 
@@ -184,10 +199,11 @@ commands enabled is not covered by this contract.
 
 Amendment A4 (Game lists deliveries by generation, keyed by `delivery_operation_id`) is accepted
 as the shape for the PROD-ENTITLEMENTS delivery reconciliation in
-`OTERYN_V2_ENTITLEMENT_GAME_DELIVERY_CONTRACT.md`. Platform has no delivery implementation yet, so
-this contract version reconciles character commands only; the delivery side follows the same rules
-(selection by generation, superseded history kept, one new outcome, acknowledgement after all are
-answered) when deliveries are implemented.
+`OTERYN_V2_ENTITLEMENT_GAME_DELIVERY_CONTRACT.md`. The Store implementation follows
+`OTERYN_V2_STORE_WIRE_CONTRACT.md` §7. It selects affected operations by generation,
+retains superseded receipts, and counts Store operations alongside character commands.
+Store delivery must be enabled on a qualified listener to reopen or resolve affected
+Store operations. The Store purchase flag may stay off throughout recovery.
 
 ## Related
 

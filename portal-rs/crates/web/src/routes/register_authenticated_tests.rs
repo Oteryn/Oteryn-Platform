@@ -29,9 +29,15 @@ async fn authenticated_registration_redirects_without_creating_account()
         .layer(Extension(axum::extract::ConnectInfo(
             "192.0.2.82:1234".parse::<std::net::SocketAddr>()?,
         )));
-    for method in [axum::http::Method::GET, axum::http::Method::POST] {
+    for (method, enabled) in [
+        (axum::http::Method::GET, true),
+        (axum::http::Method::POST, true),
+        (axum::http::Method::GET, false),
+        (axum::http::Method::POST, false),
+    ] {
         let response = app
             .clone()
+            .layer(Extension(AccountOverview(enabled)))
             .oneshot(
                 Request::builder()
                     .method(method)
@@ -43,7 +49,10 @@ async fn authenticated_registration_redirects_without_creating_account()
             )
             .await?;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
-        assert_eq!(response.headers()["location"], "/account");
+        assert_eq!(
+            response.headers()["location"],
+            if enabled { "/account" } else { "/en" }
+        );
     }
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM accounts")
@@ -119,16 +128,76 @@ async fn r7_registration_leaves_both_sessions_anonymous() -> Result<(), Box<dyn 
         )));
     let version = oteryn_identity::consents::DEFAULT_LEGAL_VERSION;
     oteryn_db::test_support::seed_final_signup_editions(&db.pool, version).await?;
-    for raw in ["a".repeat(64), "c".repeat(64)] {
+    let csrf = "b".repeat(64);
+    let raw = "d".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,'registration validation',$2,now()+interval '1 hour',now()+interval '1 day')")
+        .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(&csrf).execute(&db.pool).await?;
+    let refused = app.clone().oneshot(Request::post("/en/register")
+        .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
+        .header("x-csrf-token", &csrf)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(format!("email=owner%40%5B192.0.2.1%5D&password=long-test-password99&password_confirmation=long-test-password99&terms={version}&privacy={version}")))?).await?;
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let mutations: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM accounts) OR EXISTS (SELECT FROM outbox WHERE kind='email.verify')").fetch_one(&db.pool).await?;
+    assert!(!mutations);
+    let first = sqlx::types::Uuid::now_v7();
+    let second = sqlx::types::Uuid::now_v7();
+    let first_target = "/oauth/authorize?response_type=code&state=first";
+    let second_target = "/oauth/authorize?response_type=code&state=second";
+    for (raw, selected, expected) in [
+        ("a".repeat(64), first, true),
+        ("c".repeat(64), second, false),
+    ] {
         let csrf = "b".repeat(64);
         sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,NULL,'registration-test',$2,now()+interval '1 hour',now()+interval '1 day')").bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(&csrf).execute(&db.pool).await?;
 
-        let response = app.clone().oneshot(Request::post("/en/register")
+        sqlx::query("UPDATE web_sessions SET data=$2 WHERE id_hash=$1")
+            .bind(Sha256::digest(raw.as_bytes()).to_vec())
+            .bind(serde_json::json!({"native_login_attempts": [
+                {"id": second, "target": second_target}, {"id": first, "target": first_target},
+            ]}))
+            .execute(&db.pool)
+            .await?;
+        let path = format!("/en/register?native_login={selected}");
+        let foreign = app
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty())?)
+            .await?;
+        assert_eq!(foreign.status(), StatusCode::BAD_REQUEST);
+        let page = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let html = String::from_utf8(
+            axum::body::to_bytes(page.into_body(), 100_000)
+                .await?
+                .to_vec(),
+        )?;
+        assert!(html.contains(&format!("action=\"{path}\"")));
+        let response = app.clone().oneshot(Request::post(&path)
             .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
             .header("x-csrf-token", &csrf)
             .header("content-type","application/x-www-form-urlencoded")
             .body(Body::from(format!("email=new%40example.test&password=long-test-password99&password_confirmation=long-test-password99&terms={version}&privacy={version}")))?).await?;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let rotated = response.headers()["set-cookie"]
+            .to_str()?
+            .split(';')
+            .next()
+            .and_then(|cookie| cookie.split_once('='))
+            .map(|(_, raw)| raw)
+            .ok_or("rotated cookie")?;
+        let saved: Option<String> = sqlx::query_scalar(
+            "SELECT data->'native_signups'->0->>'target' FROM web_sessions WHERE id_hash=$1",
+        )
+        .bind(Sha256::digest(rotated.as_bytes()).to_vec())
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(saved.as_deref(), expected.then_some(first_target));
         let signed_in: i64 =
             sqlx::query_scalar("SELECT count(*) FROM web_sessions WHERE account_id IS NOT NULL")
                 .fetch_one(&db.pool)

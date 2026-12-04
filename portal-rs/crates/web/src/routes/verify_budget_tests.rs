@@ -490,6 +490,12 @@ async fn pending_signup_email_correction_replaces_the_link()
             password,
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
+        (
+            &csrf,
+            "owner@[192.0.2.1]",
+            password,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
     ] {
         let response = app
             .clone()
@@ -643,5 +649,411 @@ async fn pending_signup_email_correction_shares_rate_limits_across_locales()
             assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         }
     }
+    db.close().await
+}
+
+#[tokio::test]
+async fn verification_carries_only_valid_anonymous_native_return()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .layer(Extension(ConnectInfo(
+        "192.0.2.82:1234".parse::<std::net::SocketAddr>()?,
+    )));
+    let target = "/oauth/authorize?response_type=code&state=signup";
+    let other = "/oauth/authorize?response_type=code&state=other-tab";
+    for (index, saved, authenticated, expected) in [
+        (1, target, false, Some(target)),
+        (
+            2,
+            "//other.example.test/oauth/authorize?state=signup",
+            false,
+            None,
+        ),
+        (3, target, true, None),
+        (4, other, false, Some(target)),
+        (5, other, false, Some(other)),
+    ] {
+        let account: oteryn_identity::AccountId = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused','en') RETURNING id",
+        )
+        .bind(format!("oauth-signup-{index}@example.test"))
+        .fetch_one(&db.pool).await?;
+        let token = format!("{index:064x}");
+        let raw = format!("{index:064x}").chars().rev().collect::<String>();
+        let csrf = "f".repeat(64);
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,data)
+          VALUES($1,$2,'oauth verification',$3,now()+interval '1 hour',now()+interval '1 day',jsonb_build_object('oauth_return',$4::text,'discard',true))")
+            .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(authenticated.then_some(account))
+            .bind(&csrf).bind(saved).execute(&db.pool).await?;
+        if index >= 4 {
+            let owner = if index == 4 {
+                account
+            } else {
+                oteryn_identity::AccountId::now_v7()
+            };
+            sqlx::query(
+                "UPDATE web_sessions SET data=data||jsonb_build_object('native_signups',
+                jsonb_build_array(jsonb_build_object('account',$2::uuid,'target',$3::text)))
+                WHERE id_hash=$1",
+            )
+            .bind(Sha256::digest(raw.as_bytes()).to_vec())
+            .bind(owner)
+            .bind(target)
+            .execute(&db.pool)
+            .await?;
+        }
+        sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',now()+interval '1 hour')")
+            .bind(account).bind(verify::token_hash(&token)).execute(&db.pool).await?;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/en/verify-email?token={token}"))
+                    .header("x-csrf-token", &csrf)
+                    .header("cookie", format!("{}={raw}", crate::session::COOKIE_NAME))
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .ok_or("verification must reissue a cookie")?
+            .to_str()?;
+        let next = cookie
+            .split(';')
+            .next()
+            .and_then(|s| s.split_once('='))
+            .ok_or("missing cookie value")?
+            .1;
+        let (target, discard, owner): (Option<String>, bool, Option<oteryn_identity::AccountId>) = sqlx::query_as(
+            "SELECT COALESCE(data->>'native_oauth_return',data->>'oauth_return'), data ? 'discard', account_id FROM web_sessions WHERE id_hash=$1",
+        ).bind(Sha256::digest(next.as_bytes()).to_vec()).fetch_one(&db.pool).await?;
+        assert_eq!(target.as_deref(), expected);
+        assert!(!discard);
+        assert!(owner.is_none());
+    }
+    db.close().await
+}
+
+async fn verification_test_app(
+    db: &database::Database,
+) -> Result<(Router, String, String, AccountId, String), Box<dyn std::error::Error>> {
+    let app = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .layer(Extension(ConnectInfo(
+        "192.0.2.83:1234".parse::<std::net::SocketAddr>()?,
+    )));
+    let id = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-target@example.test','unused','en') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let raw = "a".repeat(64);
+    let csrf = "c".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at)
+        VALUES($1,'verification regression',$2,now()+interval '1 hour',now()+interval '1 day')")
+        .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(&csrf).execute(&db.pool).await?;
+    let token = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at)
+        VALUES($1,$2,'verify_email',now()+interval '1 hour')",
+    )
+    .bind(id)
+    .bind(verify::token_hash(&token))
+    .execute(&db.pool)
+    .await?;
+    Ok((
+        app,
+        format!("{}={raw}", crate::session::COOKIE_NAME),
+        csrf,
+        id,
+        token,
+    ))
+}
+
+#[tokio::test]
+async fn verification_accepts_browser_origin_with_configured_trailing_slash()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (app, cookie, csrf, _, token) = verification_test_app(&db).await?;
+    let app = super::super::register::configured_with_origin(
+        app,
+        Some("https://PORTAL.example.test:443/"),
+    );
+    for (origin, csrf, status) in [
+        (
+            "https://untrusted.example.test",
+            csrf.as_str(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "https://portal.example.test:444",
+            csrf.as_str(),
+            StatusCode::FORBIDDEN,
+        ),
+        ("https://portal.example.test", "", StatusCode::FORBIDDEN),
+        ("https://portal.example.test", csrf.as_str(), StatusCode::OK),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/en/verify-email?token={token}"))
+                    .header("cookie", &cookie)
+                    .header("x-csrf-token", csrf)
+                    .header("origin", origin)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), status, "{origin}");
+        assert_eq!(
+            verify::available(&db.pool, &token).await?,
+            status != StatusCode::OK
+        );
+    }
+    db.close().await
+}
+
+#[tokio::test]
+async fn verification_reports_committed_success_when_session_flash_write_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (app, cookie, csrf, id, token) = verification_test_app(&db).await?;
+    sqlx::query(
+        "ALTER TABLE web_sessions ADD CONSTRAINT reject_verification_flash
+        CHECK (NOT data ? 'identity.verification_flash')",
+    )
+    .execute(&db.pool)
+    .await?;
+    for (token, csrf, expected) in [
+        ("invalid", csrf.as_str(), StatusCode::UNPROCESSABLE_ENTITY),
+        (token.as_str(), "", StatusCode::FORBIDDEN),
+        (token.as_str(), csrf.as_str(), StatusCode::OK),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/en/verify-email?token={token}"))
+                    .header("cookie", &cookie)
+                    .header("x-csrf-token", csrf)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::OK {
+            let html = axum::body::to_bytes(response.into_body(), crate::MAX_BODY_BYTES).await?;
+            assert!(std::str::from_utf8(&html)?.contains("Your e-mail has been verified."));
+        }
+    }
+    let committed: bool = sqlx::query_scalar("SELECT a.status='active' AND a.email_verified_at IS NOT NULL AND t.used_at IS NOT NULL
+        FROM accounts a JOIN account_email_tokens t ON t.account_id=a.id WHERE a.id=$1 AND t.token_hash=$2")
+        .bind(id).bind(verify::token_hash(&token)).fetch_one(&db.pool).await?;
+    assert!(committed);
+    let replay = app
+        .oneshot(Request::get(format!("/en/verify-email?token={token}")).body(Body::empty())?)
+        .await?;
+    assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    db.close().await
+}
+
+#[tokio::test]
+async fn expired_verification_link_allows_resend_for_a_different_account_while_signed_in()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let (app, cookie, csrf, pending, token) = verification_test_app(&db).await?;
+    let signed_in: AccountId = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+        VALUES('signed-in@example.test','unused','en','active',now()) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    sqlx::query("UPDATE web_sessions SET account_id=$1")
+        .bind(signed_in)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE account_email_tokens SET expires_at=now()-interval '1 hour',updated_at=now()-interval '1 hour'")
+        .execute(&db.pool).await?;
+    let expired = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/en/verify-email?token={token}"))
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(expired.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let html = axum::body::to_bytes(expired.into_body(), crate::MAX_BODY_BYTES).await?;
+    assert!(std::str::from_utf8(&html)?.contains("href=\"/en/verify-email/resend\""));
+
+    let form = app
+        .clone()
+        .oneshot(
+            Request::get("/en/verify-email/resend")
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(form.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(form.into_body(), crate::MAX_BODY_BYTES).await?;
+    let html = std::str::from_utf8(&html)?;
+    assert!(html.contains("name=\"email\""));
+    assert!(!html.contains("verify-target@example.test"));
+
+    for (address, csrf, status) in [
+        ("verify-target@example.test", "", StatusCode::FORBIDDEN),
+        ("absent@example.test", csrf.as_str(), StatusCode::SEE_OTHER),
+        (
+            "signed-in@example.test",
+            csrf.as_str(),
+            StatusCode::SEE_OTHER,
+        ),
+        (
+            "verify-target@example.test",
+            csrf.as_str(),
+            StatusCode::SEE_OTHER,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/en/verify-email/resend")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(serde_urlencoded::to_string([
+                        ("email", address),
+                        ("_csrf", csrf),
+                    ])?))?,
+            )
+            .await?;
+        assert_eq!(response.status(), status);
+        assert!(!response.headers().contains_key("set-cookie"));
+        if status == StatusCode::SEE_OTHER {
+            assert_eq!(response.headers()["location"], "/en/register/check-inbox");
+        }
+    }
+    let recipients: Vec<String> =
+        sqlx::query_scalar("SELECT payload->>'account_id' FROM outbox WHERE kind='email.verify'")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(recipients, vec![pending.to_string()]);
+    assert_eq!(
+        sqlx::query_scalar::<_, AccountId>("SELECT account_id FROM web_sessions")
+            .fetch_one(&db.pool)
+            .await?,
+        signed_in
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn verification_language_switch_keeps_pending_confirmation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let account: oteryn_identity::AccountId = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale) VALUES('verify-switch@example.test','unused','pl') RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let token = "a1".repeat(32);
+    sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',now()+interval '1 hour')")
+        .bind(account).bind(verify::token_hash(&token)).execute(&db.pool).await?;
+    let raw = "c".repeat(64);
+    let csrf = "d".repeat(64);
+    sqlx::query("INSERT INTO web_sessions(id_hash,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES($1,'regression',$2,now()+interval '1 hour',now()+interval '1 day')")
+        .bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(&csrf).execute(&db.pool).await?;
+    let cookie = format!("{}={raw}", crate::session::COOKIE_NAME);
+    let app = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .layer(axum::middleware::from_fn_with_state(
+        crate::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: crate::session::SessionLayer::new(db.pool.clone()),
+        },
+        crate::chrome::middleware,
+    ))
+    .layer(Extension(ConnectInfo(
+        "192.0.2.82:1234".parse::<std::net::SocketAddr>()?,
+    )));
+    let pl = format!("/pl/verify-email?token={token}");
+    let en = format!("/en/verify-email?token={token}");
+    for (lang, current, other, alternate) in [("pl", &pl, "en", &en), ("en", &en, "pl", &pl)] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(current)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers().clone();
+        let html = axum::body::to_bytes(response.into_body(), 100_000).await?;
+        let html = std::str::from_utf8(&html)?;
+        assert!(html.contains(&format!(
+            r#"href="{alternate}" lang="{other}" hreflang="{other}""#
+        )));
+        assert!(html.contains(&format!(r#"action="{current}""#)));
+        assert!(html.contains(&format!(r#"<html lang="{lang}""#)));
+        assert_eq!(headers["referrer-policy"], "no-referrer");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert!(verify::available(&db.pool, &token).await?);
+    }
+    let blocked = app
+        .clone()
+        .oneshot(
+            Request::post(&en)
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+    assert_eq!(blocked.headers()["referrer-policy"], "no-referrer");
+    assert!(verify::available(&db.pool, &token).await?);
+    let accepted = app
+        .clone()
+        .oneshot(
+            Request::post(&en)
+                .header("cookie", &cookie)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    assert!(!verify::available(&db.pool, &token).await?);
+    let replay = app
+        .oneshot(
+            Request::get(&pl)
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(replay.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(replay.headers()["referrer-policy"], "no-referrer");
+    assert!(!replay.headers().contains_key("set-cookie"));
+    let html = axum::body::to_bytes(replay.into_body(), 100_000).await?;
+    assert!(!std::str::from_utf8(&html)?.contains(&token));
     db.close().await
 }

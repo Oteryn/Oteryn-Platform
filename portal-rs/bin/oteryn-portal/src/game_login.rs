@@ -272,7 +272,10 @@ async fn start_admission_listener_with(
             admission::AdmissionConfig::default(),
         )
     };
-    let readiness = crate::readiness::issuer_routes(pool.clone(), &issuance, &projection, &config);
+    let readiness = admission::authenticated_release(
+        crate::readiness::issuer_routes(pool.clone(), &issuance, &projection, &config),
+        config.tokens.clone(),
+    );
     let app = admission::router(
         pool,
         config,

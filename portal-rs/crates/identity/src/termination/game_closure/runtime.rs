@@ -23,6 +23,19 @@ impl Config {
             Some("true") => true,
             _ => return Err(Error::InvalidInput),
         };
+        if !enabled {
+            return Ok(Self {
+                enabled,
+                authority: String::new(),
+                portfolio_authority: String::new(),
+                key_id: String::new(),
+                public_key: None,
+                recovery_generation: None,
+                worker_interval_seconds: 60,
+                limits: Limits::default(),
+                final_disposition: FinalDisposition::default(),
+            });
+        }
         let authority = get("PORTAL_ACCOUNT_CLOSURE_SOURCE_AUTHORITY")
             .unwrap_or_else(|| "oteryn:character-authority:primary".into());
         let key_id = get("PORTAL_ACCOUNT_CLOSURE_KEY_ID").unwrap_or_default();
@@ -38,9 +51,7 @@ impl Config {
             .transpose()?;
         let worker_interval_seconds = get("PORTAL_ACCOUNT_CLOSURE_WORKER_INTERVAL_SECONDS")
             .map_or(Ok(5), |s| s.parse().map_err(|_| Error::InvalidInput))?;
-        if !(1..=60).contains(&worker_interval_seconds)
-            || (enabled && recovery_generation.is_none())
-        {
+        if !(1..=60).contains(&worker_interval_seconds) || recovery_generation.is_none() {
             return Err(Error::InvalidInput);
         }
         let final_disposition =
@@ -80,7 +91,7 @@ impl Config {
         if !self.enabled || !termination_enabled {
             return Ok(None);
         }
-        let mut boundary = GameBoundary::new(
+        let boundary = GameBoundary::new(
             Settings {
                 enabled: true,
                 v2_qualified: true,
@@ -95,12 +106,10 @@ impl Config {
             self.public_key,
             self.authority.clone(),
         )?;
-        boundary
-            .portfolio_authority
-            .clone_from(&self.portfolio_authority);
         Ok(Some(Arc::new(
             boundary
                 .with_limits(self.limits)?
+                .with_portfolio_authority(self.portfolio_authority.clone())
                 .with_final_disposition(self.final_disposition),
         )))
     }

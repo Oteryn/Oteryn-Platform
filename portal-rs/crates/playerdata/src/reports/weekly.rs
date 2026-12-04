@@ -15,6 +15,12 @@ pub const DELIVERY_MODE_ENV: &str = "OTERYN_JOURNAL_WEEKLY_EMAIL_DELIVERY";
 const MAX_DELIVERY_ATTEMPTS: i32 = 5;
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Complete,
+    SourceUnavailable,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reference {
@@ -147,7 +153,7 @@ impl WeeklyEmail {
         Ok(())
     }
 
-    pub async fn deliver_queued(&self, job: &Job) -> Result<()> {
+    pub async fn deliver_queued(&self, job: &Job) -> Result<Delivery> {
         let result = self.deliver(job).await;
         if result == Err(Error::UnconfirmedHandoff) {
             // The handler observed the failure and will acknowledge its live
@@ -166,9 +172,9 @@ impl WeeklyEmail {
         result
     }
 
-    pub async fn deliver(&self, job: &Job) -> Result<()> {
+    pub async fn deliver(&self, job: &Job) -> Result<Delivery> {
         if !self.enabled() {
-            return Ok(());
+            return Ok(Delivery::Complete);
         }
         if job.kind != DELIVERY_JOB {
             return Err(Error::Invalid);
@@ -178,7 +184,7 @@ impl WeeklyEmail {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         match Week::new(reference.week_start, now) {
             Ok(_) => {}
-            Err(Error::Denied) => return Ok(()), // The week aged out of retention.
+            Err(Error::Denied) => return Ok(Delivery::Complete), // The week aged out of retention.
             Err(error) => return Err(error),
         }
         let handoff: Option<(bool, bool)> = sqlx::query_as(
@@ -190,7 +196,7 @@ impl WeeklyEmail {
         .fetch_optional(&self.reports.pool)
         .await?;
         match handoff {
-            None | Some((_, true)) => return Ok(()),
+            None | Some((_, true)) => return Ok(Delivery::Complete),
             Some((true, false)) => return Err(Error::UnconfirmedHandoff),
             Some((false, false)) => {}
         }
@@ -206,20 +212,36 @@ impl WeeklyEmail {
         .is_some();
         preflight.commit().await?;
         if !eligible {
-            return Ok(());
+            return Ok(Delivery::Complete);
         }
-        self.reports
+        let source_unavailable = match self
+            .reports
             .weekly(reference.account_id, reference.week_start, now)
-            .await?;
+            .await
+        {
+            Ok(_) => false,
+            Err(Error::Unavailable) => true,
+            Err(Error::Denied | Error::Invalid | Error::Disabled) => return Ok(Delivery::Complete),
+            Err(error) => return Err(error),
+        };
 
         // Hold the account and consent locks from recipient resolution through SMTP.
         let mut tx = self.reports.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
-        let Some((address, locale)) =
+        let Some((address, locale, source_retry_open)) =
             recipient(&mut tx, reference.account_id, Some(reference.week_start)).await?
         else {
-            return Ok(());
+            return Ok(Delivery::Complete);
         };
+        // Give the source 24 hours from enqueue to recover. After that,
+        // persistent outages use the ordinary failure budget.
+        if source_unavailable {
+            return if source_retry_open {
+                Ok(Delivery::SourceUnavailable)
+            } else {
+                Err(Error::Unavailable)
+            };
+        }
         let (locale, notify_locale) = match locale.as_str() {
             "en" => (Locale::En, oteryn_notify::Locale::En),
             "pl" => (Locale::Pl, oteryn_notify::Locale::Pl),
@@ -294,7 +316,7 @@ impl WeeklyEmail {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(Delivery::Complete)
     }
 }
 
@@ -308,16 +330,17 @@ async fn recipient(
     tx: &mut Transaction<'_, Postgres>,
     account: Uuid,
     queued_week: Option<i64>,
-) -> Result<Option<(String, String)>> {
+) -> Result<Option<(String, String, bool)>> {
     Ok(sqlx::query_as(
-        "SELECT a.email,a.locale FROM accounts a
+        "SELECT a.email,coalesce(a.mail_locale,a.locale),
+                coalesce(d.created_at>statement_timestamp()-interval '24 hours',false)
+         FROM accounts a
          JOIN pd_report_preferences r ON r.account_id=a.id
          JOIN account_notification_prefs n ON n.account_id=a.id
+         LEFT JOIN pd_report_deliveries d ON d.account_id=a.id AND d.week_start=$2
          WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL
            AND r.email_enabled AND n.category='news' AND n.email_enabled
-           AND ($2::bigint IS NULL OR EXISTS (
-               SELECT 1 FROM pd_report_deliveries d WHERE d.account_id=a.id AND d.week_start=$2
-           ))
+           AND ($2::bigint IS NULL OR d.account_id IS NOT NULL)
          FOR SHARE OF a,r,n",
     )
     .bind(account)

@@ -147,6 +147,9 @@ struct Db {
 }
 impl Db {
     async fn new() -> Option<Self> {
+        Self::new_at(None).await
+    }
+    async fn new_at(version: Option<i64>) -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED T30 PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -177,7 +180,11 @@ impl Db {
             .connect(&url)
             .await
             .unwrap();
-        oteryn_db::migrate(&pool).await.unwrap();
+        if let Some(version) = version {
+            oteryn_db::MIGRATOR.run_to(version, &pool).await.unwrap();
+        } else {
+            oteryn_db::migrate(&pool).await.unwrap();
+        }
         let delivery = Delivery::new(pool.clone(), settings());
         Some(Self {
             pool,
@@ -1038,19 +1045,21 @@ async fn postgres_restore_selection_is_bounded_and_atomic() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let started = std::time::Instant::now();
     let Some(db) = Db::new().await else { return };
-    // Reopened operations already qualify without manufacturing receipts.
+    let mut first_receipt = None;
     for _ in 0..129 {
-        let (id, _, _) = db.seed(true).await;
-        sqlx::query("UPDATE store_operations SET state='REOPENED' WHERE operation_id=$1")
-            .bind(id)
-            .execute(&db.pool)
-            .await
-            .unwrap();
+        let (_, _, receipt) = db.seed(false).await;
+        db.delivery.receipt(&receipt).await.unwrap();
+        first_receipt.get_or_insert(receipt);
     }
     let mut tx = db.pool.begin().await.unwrap();
-    let result = db.delivery.reopen_in(&mut tx, Uuid::now_v7(), 7, 8).await;
+    let event = Uuid::now_v7();
+    let invalid = Delivery::new(db.pool.clone(), Settings::default());
+    assert_eq!(
+        invalid.reopen_in(&mut tx, event, 7, 8).await,
+        Err(Error::Unavailable)
+    );
+    assert_eq!(db.delivery.reopen_in(&mut tx, event, 7, 8).await, Ok(129));
     tx.rollback().await.unwrap();
-    assert_eq!(result, Err(Error::Unavailable));
     assert_eq!(db.count("store_reconcile_state").await, 0);
     let generation: String = sqlx::query_scalar(
         "SELECT new_recovery_generation::text FROM store_delivery_fence WHERE id=1",
@@ -1059,6 +1068,24 @@ async fn postgres_restore_selection_is_bounded_and_atomic() {
     .await
     .unwrap();
     assert_eq!(generation, "0");
+    let mut tx = db.pool.begin().await.unwrap();
+    assert_eq!(db.delivery.reopen_in(&mut tx, event, 7, 8).await, Ok(129));
+    tx.commit().await.unwrap();
+    assert_eq!(db.count("store_reconcile_state").await, 129);
+    assert_eq!(db.count("store_receipts").await, 129);
+    let reopened: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM store_operations WHERE state='REOPENED'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(reopened, 129);
+    let raw = first_receipt.unwrap();
+    assert_eq!(db.delivery.receipt(&raw).await, Err(Error::Conflict));
+    db.delivery
+        .receipt(&change(&raw, "recovery_generation", text("8")))
+        .await
+        .unwrap();
+    assert_eq!(db.count("store_receipts").await, 130);
     db.close().await;
     eprintln!(
         "PG postgres_restore_selection_is_bounded_and_atomic {:.3}s",
@@ -1110,4 +1137,238 @@ async fn acknowledged_notice_binds_new_store_receipts() {
         .await
         .unwrap();
     db.close().await;
+}
+
+#[tokio::test]
+async fn populated_upgrade_reopens_premature_acknowledgement_until_store_receipt() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::new_at(Some(20261201160000)).await.unwrap();
+    let (_, _, receipt) = db.seed(false).await;
+    db.delivery.receipt(&receipt).await.unwrap();
+    let event = Uuid::now_v7();
+    let previously_complete = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count,acknowledged_at)
+         VALUES($1,'{}','00000000000000000008',1,now()),($2,'{}','00000000000000000006',0,now())",
+    )
+    .bind(event).bind(previously_complete).execute(&db.pool).await.unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    assert_eq!(db.delivery.reopen_in(&mut tx, event, 7, 8).await, Ok(1));
+    tx.commit().await.unwrap();
+
+    oteryn_db::migrate(&db.pool).await.unwrap();
+    let pending =
+        || async {
+            sqlx::query_scalar::<_, Uuid>(
+            "SELECT restore_event_id FROM character_restore_notices WHERE acknowledged_at IS NULL",
+        ).fetch_optional(&db.pool).await.unwrap()
+        };
+    assert_eq!(pending().await, Some(event));
+    assert_eq!(db.delivery.receipt(&receipt).await, Err(Error::Conflict));
+    let replacement = change(&receipt, "recovery_generation", text("9"));
+    assert_eq!(
+        db.delivery
+            .receipt(&change(
+                &replacement,
+                "binding_digest",
+                text("0".repeat(64))
+            ))
+            .await,
+        Err(Error::Conflict)
+    );
+    db.delivery.receipt(&replacement).await.unwrap();
+    db.delivery.receipt(&replacement).await.unwrap();
+    assert_eq!(
+        db.delivery
+            .receipt(&change(&replacement, "recovery_generation", text("10")))
+            .await,
+        Err(Error::Conflict)
+    );
+    assert_eq!(pending().await, None);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn populated_upgrade_reconciles_restore_acknowledgements_from_all_participants() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::new_at(Some(20261201160000)).await.unwrap();
+    let (_, _, store_receipt) = db.seed(false).await;
+    db.delivery.receipt(&store_receipt).await.unwrap();
+    let store_event = Uuid::now_v7();
+    let mixed_event = Uuid::now_v7();
+    let pool = &db.pool;
+    let acknowledged = |event| async move {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT acknowledged_at IS NOT NULL FROM character_restore_notices WHERE restore_event_id=$1",
+        )
+        .bind(event)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count)
+         VALUES($1,'{}','00000000000000000008',1)",
+    )
+    .bind(store_event)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        db.delivery.reopen_in(&mut tx, store_event, 7, 8).await,
+        Ok(1)
+    );
+    tx.commit().await.unwrap();
+    let store_replacement = change(&store_receipt, "recovery_generation", text("8"));
+    db.delivery.receipt(&store_replacement).await.unwrap();
+
+    let character_operation = Uuid::now_v7();
+    let account = Uuid::now_v7();
+    let enforcement_operation = Uuid::now_v7();
+    let command = include_bytes!(
+        "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/command-apply.json"
+    );
+    sqlx::query(
+        "INSERT INTO character_commands(id,issuer_decision_id,request_key,command,account_id,binding_json,intent_json)
+         VALUES($1,uuidv7(),'mixed-restore','CreateCharacter',$2,'{}','{}')",
+    )
+    .bind(character_operation)
+    .bind(account)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let publish_character = |generation| async move {
+        sqlx::query("UPDATE character_commands SET state='TERMINAL',receipt_json=$2 WHERE id=$1")
+            .bind(character_operation)
+            .bind(format!(
+                r#"{{"recovery_generation":"{generation}","outcome":"COMMITTED"}}"#
+            ))
+            .execute(pool)
+            .await
+            .unwrap();
+    };
+    publish_character(8).await;
+    sqlx::query(
+        "INSERT INTO support_enforcement_commands(
+            position,operation_id,sanction_stream_id,decision_revision,intent,profile,
+            account_id,character_id,command,command_digest)
+         VALUES(1,$1,uuidv7(),1,'APPLY','MUTE',$2,uuidv7(),$3,$4)",
+    )
+    .bind(enforcement_operation)
+    .bind(account)
+    .bind(command.as_slice())
+    .bind(format!("{:x}", Sha256::digest(command)))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query(
+        "WITH notice AS (
+            INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation,reopened_count)
+            VALUES($1,'{}','00000000000000000009',2) RETURNING restore_event_id
+         ), enforcement AS (
+            INSERT INTO support_enforcement_restore_events(restore_event_id,restored_generation,new_generation)
+            SELECT restore_event_id,8,9 FROM notice RETURNING new_generation
+         ), reopen AS (
+            INSERT INTO support_enforcement_reopens(operation_id,new_generation)
+            SELECT $2,new_generation FROM enforcement
+         )
+         INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id)
+         SELECT notice.restore_event_id,r.operation_id,r.id FROM notice,character_restore_receipts r
+         WHERE r.operation_id=$3",
+    )
+    .bind(mixed_event)
+    .bind(enforcement_operation)
+    .bind(character_operation)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE character_commands SET state='PENDING',receipt_json=NULL WHERE id=$1")
+        .bind(character_operation)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    publish_character(9).await;
+    let pending_result = br#"{"recovery_generation":9,"state":"ACCEPTED_PENDING"}"#;
+    sqlx::query(
+        "INSERT INTO support_enforcement_replacement_results(
+            operation_id,result_epoch,receipt_revision,state,terminal,result,result_digest)
+         VALUES($1,9,1,'ACCEPTED_PENDING',false,$2,$3)",
+    )
+    .bind(enforcement_operation)
+    .bind(pending_result.as_slice())
+    .bind(format!("{:x}", Sha256::digest(pending_result)))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        (
+            acknowledged(store_event).await,
+            acknowledged(mixed_event).await
+        ),
+        (false, true)
+    );
+    oteryn_db::migrate(&db.pool).await.unwrap();
+    assert_eq!(
+        db.delivery.receipt(&store_replacement).await.unwrap(),
+        ACCEPTED
+    );
+    assert_eq!(
+        (
+            acknowledged(store_event).await,
+            acknowledged(mixed_event).await
+        ),
+        (true, false)
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_restore_refuses_v2_operations_outside_the_delivery_world()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Db::new().await else {
+        return Ok(());
+    };
+    let (id, _, receipt) = db.seed(false).await;
+    db.delivery.receipt(&receipt).await?;
+    // Use the v1 receipt fixture for the same retained operation identity,
+    // then qualify its delivery scope as a v2 operation.
+    sqlx::raw_sql("ALTER TABLE store_operations DISABLE TRIGGER store_operations_wire_version_immutable;
+                  UPDATE store_operations SET wire_version=2;
+                  ALTER TABLE store_operations ENABLE TRIGGER store_operations_wire_version_immutable")
+        .execute(&db.pool).await?;
+    let world: Uuid = sqlx::query_scalar(
+        "SELECT s.world_id FROM store_operations o JOIN store_fulfilment_units u USING(entitlement_id)
+         JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id) WHERE o.operation_id=$1"
+    ).bind(id).fetch_one(&db.pool).await?;
+    for scope in [None, Some(Uuid::now_v7()), Some(world)] {
+        let mut settings = settings();
+        settings.v2_capability = scope
+            .map(|world| {
+                serde_json::from_value(serde_json::json!({
+                    "contract_version":2, "peer_identity":PEER, "source_authority":SOURCE,
+                    "world_id":world, "catalog_revision":"c".repeat(64),
+                }))
+            })
+            .transpose()?;
+        let delivery = Delivery::new(db.pool.clone(), settings);
+        let mut tx = db.pool.begin().await?;
+        let result = delivery.reopen_in(&mut tx, Uuid::now_v7(), 7, 8).await;
+        if scope == Some(world) {
+            assert_eq!(result?, 1);
+            tx.commit().await?;
+        } else {
+            assert_eq!(result, Err(Error::Unavailable));
+            tx.rollback().await?;
+            assert_eq!(db.count("store_reconcile_state").await, 0);
+        }
+    }
+    assert_eq!(db.count("store_reconcile_state").await, 1);
+    db.close().await;
+    Ok(())
 }

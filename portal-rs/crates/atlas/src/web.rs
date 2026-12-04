@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::tiles::{Manifest, NpcMarker};
+use crate::tiles::{Bounds, Manifest, NpcMarker};
 use askama::Template;
 use axum::{
     Extension, Router,
@@ -21,6 +21,7 @@ use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_world::{Entity, WorldOptions, WorldStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::{fs::File, io::AsyncReadExt};
 use uuid::Uuid;
 
 /// Public Wiki detail resolver supplied by the portal composition.
@@ -38,6 +39,10 @@ pub struct Viewer {
     pub directory: PathBuf,
     pub world: WorldStore,
 }
+
+/// Whether the application enables public Wiki entity routes. Absent means disabled.
+#[derive(Debug, Clone, Copy)]
+pub struct WikiEntityLinks(pub bool);
 
 /// Requires explicit enablement and a private T40 output directory, outside static/.
 pub fn configured_router(pool: sqlx::PgPool) -> Router {
@@ -115,15 +120,15 @@ impl Coordinates {
         let zoom = self
             .zoom
             .unwrap_or_else(|| m.levels.last().map_or(0, |l| l.z));
-        if !contains(m, x, y) || !m.levels.iter().any(|l| l.z == zoom) {
+        if !contains(&m.bounds, x, y) || !m.levels.iter().any(|l| l.z == zoom) {
             return Err(StatusCode::BAD_REQUEST);
         }
         Ok((x, y, zoom))
     }
 }
 
-pub(crate) fn contains(m: &Manifest, x: u32, y: u32) -> bool {
-    (m.bounds.min_x..m.bounds.max_x).contains(&x) && (m.bounds.min_y..m.bounds.max_y).contains(&y)
+pub(crate) fn contains(bounds: &Bounds, x: u32, y: u32) -> bool {
+    (bounds.min_x..bounds.max_x).contains(&x) && (bounds.min_y..bounds.max_y).contains(&y)
 }
 
 pub(crate) async fn active_world(world: &WorldStore) -> Result<(Uuid, String), StatusCode> {
@@ -143,7 +148,8 @@ pub(crate) async fn active_world(world: &WorldStore) -> Result<(Uuid, String), S
     Ok((id, report.source_commit))
 }
 pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Option<Manifest> {
-    let bytes = tokio::fs::read(
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    let file = File::open(
         directory
             .join(version)
             .join(floor.to_string())
@@ -151,7 +157,12 @@ pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Op
     )
     .await
     .ok()?;
-    if bytes.len() > 8 * 1024 * 1024 {
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
     let m: Manifest = serde_json::from_slice(&bytes).ok()?;
@@ -168,6 +179,7 @@ pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Op
 #[derive(Serialize)]
 struct MapData {
     publication: Uuid,
+    wiki_entities: bool,
     manifests: Vec<Manifest>,
     markers: Vec<NpcMarker>,
     wiki_npcs: HashSet<String>,
@@ -234,15 +246,17 @@ fn unavailable(lang: &str) -> Result<Response, StatusCode> {
 
 async fn page(
     State(v): State<Arc<Viewer>>,
+    wiki_enabled: Option<Extension<WikiEntityLinks>>,
     Path(lang): Path<String>,
     Query(coords): Query<Coordinates>,
     wiki: Option<Extension<Arc<dyn WikiLinks>>>,
 ) -> Result<Response, StatusCode> {
-    render_page(&v, &lang, coords, wiki).await
+    render_page(&v, &lang, coords, wiki_enabled, wiki).await
 }
 
 async fn coordinate_page(
     State(v): State<Arc<Viewer>>,
+    wiki_enabled: Option<Extension<WikiEntityLinks>>,
     Path((lang, floor, x, y)): Path<(String, u8, u32, u32)>,
     Query(mut coords): Query<Coordinates>,
     wiki: Option<Extension<Arc<dyn WikiLinks>>>,
@@ -253,13 +267,14 @@ async fn coordinate_page(
     coords.x = Some(x);
     coords.y = Some(y);
     coords.z = Some(floor);
-    render_page(&v, &lang, coords, wiki).await
+    render_page(&v, &lang, coords, wiki_enabled, wiki).await
 }
 
 async fn render_page(
     v: &Viewer,
     lang: &str,
     coords: Coordinates,
+    wiki_enabled: Option<Extension<WikiEntityLinks>>,
     wiki: Option<Extension<Arc<dyn WikiLinks>>>,
 ) -> Result<Response, StatusCode> {
     if lang != "pl" && lang != "en" {
@@ -329,7 +344,7 @@ async fn render_page(
             npcs.contains_key(marker.entity_key.as_str())
                 && manifests
                     .iter()
-                    .any(|m| m.floor == marker.floor && contains(m, marker.x, marker.y))
+                    .any(|m| m.floor == marker.floor && contains(&m.bounds, marker.x, marker.y))
         })
         .collect();
     let cell_order = |a: &NpcMarker, b: &NpcMarker| {
@@ -353,6 +368,7 @@ async fn render_page(
     }
     let data = serde_json::to_string(&MapData {
         publication: id,
+        wiki_entities: wiki_enabled.is_some_and(|Extension(links)| links.0),
         manifests,
         markers,
         wiki_npcs,

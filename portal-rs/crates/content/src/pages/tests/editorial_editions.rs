@@ -103,7 +103,33 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
         pool.clone(),
         oteryn_admin::web::PortalIdentity::configured(pool.clone()),
     )));
-    let app = router_with_support_tickets(pool.clone(), true);
+    // pages.rs:363 uses the shell's registration mount when rendering signup links.
+    let mut registry = oteryn_ui::Registry::default();
+    registry.login = true;
+    registry.registration = true;
+    let app = oteryn_web::router_with_portal_entry_points(
+        oteryn_web::AppState { db: pool.clone() },
+        "static",
+    )
+    .merge(router_with_actions(
+        pool.clone(),
+        PublicActions {
+            tickets: true,
+            password_reset: true,
+            worlds: true,
+            login: true,
+        },
+    ))
+    .layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry,
+            sessions: oteryn_web::session::SessionLayer::new(pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    let app = oteryn_web::register::configured(app)
+        .layer(axum::Extension(oteryn_web::register::SignupAvailable(true)));
+    let disabled = router_with_actions(pool.clone(), PublicActions::default());
     let start = time::OffsetDateTime::now_utc() - time::Duration::minutes(1);
     let start = start.format(&time::format_description::well_known::Rfc3339)?;
     let expected_window = crate::editorial::Window::parse(&start, "")?;
@@ -159,6 +185,13 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
             assert!(html.contains(&rendered), "{slug}/{locale}");
             if slug == "support" {
                 assert!(read_public(&app, locale, "help").await?.contains(&rendered));
+                for path in [path, "help"] {
+                    let limited = read_public(&disabled, locale, path).await?;
+                    assert!(limited.contains(&format!("<h1>{title}</h1>")));
+                    assert!(!limited.contains(&format!("href=\"/{locale}/support/tickets")));
+                    assert!(!limited.contains(&format!("href=\"/{locale}/forgot-password")));
+                    assert!(limited.contains(&format!("href=\"/{locale}/support/report-a-bug\"")));
+                }
             }
             let saved: bool = sqlx::query_scalar(
                 "SELECT EXISTS (

@@ -1,6 +1,8 @@
 //! Audit-before-response admin boundary, using the panel's trusted identity adapters.
 #[path = "economy.rs"]
 mod economy;
+#[path = "health.rs"]
+mod health;
 use super::{Config, wire};
 use crate::{
     audit::{self, AuditContext, Entry},
@@ -179,7 +181,7 @@ async fn denial(
     context: AuditContext,
     target: &str,
 ) -> Result<(), crate::rbac::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     audit::append(
         &mut tx,
         Entry {
@@ -249,28 +251,22 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
     let Some(context) = request.extensions().get::<AuditContext>().copied() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if request.uri().path().starts_with("/admin/analytics/economy") {
-        return economy::read(s, request, context).await;
+    match request.uri().path() {
+        "/admin/analytics/economy" | "/admin/analytics/economy/data" => {
+            return economy::read(s, request, context).await;
+        }
+        "/admin/analytics/health" | "/admin/analytics/health/data" => {
+            return health::read(s, request, context).await;
+        }
+        _ => {}
     }
     let selection = match selection(request.uri().query(), request.uri().path()) {
         Ok(selection) => selection,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let mut tx = match s.pool.begin().await {
-        Ok(t) => t,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    };
-    if sqlx::query("SET LOCAL statement_timeout = '3s'")
-        .execute(&mut *tx)
-        .await
-        .is_err()
-        || !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(71140001)")
-            .fetch_one(&mut *tx)
-            .await
-            .unwrap_or(false)
-    {
+    let Ok(mut tx) = read_transaction(&s.pool).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
+    };
     // Freshness starts at the locked read cut, after any commit/connection queue.
     let now = super::now();
     let mut cells = Vec::new();
@@ -375,25 +371,9 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
     };
     let available = covered;
     let metadata = json!({"result":state,"family":selection.family,"world":selection.world,"start":selection.start,"end":selection.end,"epoch":cells.first().map(|c|&c.epoch),"revision":cells.first().map(|c|&c.revision),"privacy_policy_revision":s.config.privacy,"source_revisions":if covered {provenance} else {Vec::new()}});
-    if audit::append(
-        &mut tx,
-        Entry {
-            context,
-            action: "admin.analytics.read",
-            target: request.uri().path(),
-            before: Value::Null,
-            after: metadata,
-        },
-    )
-    .await
-    .is_err()
-        || tx.commit().await.is_err()
-    {
+    let Ok(request) = audit_read(tx, request, context, metadata).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    if let Some(attempt) = request.extensions().get::<Attempt>() {
-        attempt.recorded.store(true, Ordering::SeqCst);
-    }
+    };
     if request.uri().path().ends_with("/data") {
         return axum::Json(json!({"state":state,"cells":cells})).into_response();
     }
@@ -409,8 +389,6 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
         ("/admin/analytics/activity", false) => "Aktywność godzinowa — dokładna liczba ONLINE",
         ("/admin/analytics/levels", true) => "Daily level distribution",
         ("/admin/analytics/levels", false) => "Dzienny rozkład poziomów",
-        ("/admin/analytics/health", true) => "Analytics feed health",
-        ("/admin/analytics/health", false) => "Stan źródła analitycznego",
         (_, true) => "Admin analytics overview",
         (_, false) => "Przegląd analityki administratora",
     };
@@ -455,6 +433,47 @@ async fn read_bounded<I: StaffSession, A: AccountStateReader>(
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
+async fn read_transaction(
+    pool: &PgPool,
+) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
+    if !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(71140001)")
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Err(sqlx::Error::Protocol("analytics read lock busy".into()));
+    }
+    Ok(tx)
+}
+
+async fn audit_read(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    request: Request,
+    context: AuditContext,
+    metadata: Value,
+) -> Result<Request, StatusCode> {
+    if audit::append(
+        &mut tx,
+        Entry {
+            context,
+            action: "admin.analytics.read",
+            target: request.uri().path(),
+            before: Value::Null,
+            after: metadata,
+        },
+    )
+    .await
+    .is_err()
+        || tx.commit().await.is_err()
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if let Some(attempt) = request.extensions().get::<Attempt>() {
+        attempt.recorded.store(true, Ordering::SeqCst);
+    }
+    Ok(request)
+}
+
 fn selection(query: Option<&str>, path: &str) -> Result<Selection, ()> {
     let query = query.unwrap_or_default();
     if query.len() > 512 {

@@ -2,7 +2,7 @@
 use crate::{
     AppState, Language,
     ratelimit::{ClientSource, Keys, NamedPolicy, RateLimiter},
-    session::{BrowserSession, SessionKey},
+    session::{BrowserSession, SessionKey, SupersededVerification},
 };
 use askama::Template;
 use axum::{
@@ -16,13 +16,11 @@ use oteryn_identity::{
     AccountId,
     accounts::{address_available, claim_lock, normalize_email},
     consents::FeatureFlags,
-    login::{RETURN_KEY, authorize_return},
     password, reset, verify,
 };
 use serde::Deserialize;
 /// Pending referral code set by the community referral link (anonymous browsers).
-const REFERRAL: SessionKey<String> = SessionKey::new("referral.code");
-const OAUTH_RETURN: SessionKey<serde_json::Value> = SessionKey::new(RETURN_KEY);
+const REFERRAL: SessionKey<serde_json::Value> = SessionKey::new("referral.code");
 const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -62,9 +60,9 @@ struct VerifyPage {
     lang: &'static str,
     language: Language,
     key: &'static str,
-    csrf: String,
     authenticated: bool,
     correction_enabled: bool,
+    native_query: String,
 }
 impl VerifyPage {
     fn text(&self, key: &str) -> String {
@@ -79,56 +77,68 @@ pub(crate) async fn message(
     session: &BrowserSession,
     key: &'static str,
     status: StatusCode,
-) -> Result<Response, StatusCode> {
+) -> Response {
+    render_message(
+        language,
+        key,
+        status,
+        session.account_id().await.is_some(),
+        String::new(),
+    )
+}
+
+fn render_message(
+    language: Language,
+    key: &'static str,
+    status: StatusCode,
+    authenticated: bool,
+    native_query: String,
+) -> Response {
     let page = VerifyPage {
         lang: language.code(),
         language,
         key,
-        authenticated: session.account_id().await.is_some(),
+        authenticated,
         correction_enabled: correction_enabled(),
-        csrf: if key == "verify-success" {
-            String::new()
-        } else {
-            session
-                .csrf_token()
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        },
+        native_query,
     };
     let mut response = crate::render(&page);
     *response.status_mut() = status;
-    Ok(response)
+    response
 }
 #[derive(Template)]
 #[template(
     ext = "html",
-    source = r#"{% extends "account/register_base.html" %}
+    source = r#"{% extends "layout.html" %}
 {% block title %}{{ title }}{% endblock %}
 {% block content %}<h1>{{ title }}</h1>
-<form method="post" action="/{{ lang }}/verify-email?token={{ token }}">
+<form method="post" action="/{{ chrome.lang }}/verify-email?token={{ token }}">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
-<button type="submit">{{ confirm }}</button></form>{% endblock %}"#
+<button class="op-button" type="submit">{{ confirm }}</button></form>{% endblock %}
+{% block footer %}
+<footer class="wrap foot-bottom">
+  <nav class="foot-langs" aria-label="{{ chrome.text("thais-foot-language") }}">
+    <a href="/{{ other }}/verify-email?token={{ token }}" lang="{{ other }}" hreflang="{{ other }}">{{ other_label }}</a>
+  </nav>
+</footer>
+{% endblock %}"#
 )]
 struct Confirmation<'a> {
-    lang: &'static str,
-    language: Language,
+    chrome: oteryn_ui::Chrome,
     title: String,
     confirm: &'static str,
+    other: &'static str,
+    other_label: &'static str,
     token: &'a str,
     csrf: String,
 }
 
-impl Confirmation<'_> {
-    fn text(&self, key: &str) -> String {
-        self.language.text(key)
-    }
-}
 async fn verification(
     State(state): State<AppState>,
     Extension(limiter): Extension<crate::ratelimit::RateLimiter>,
-    Extension(language): Extension<Language>,
+    (Extension(language), chrome): (Extension<Language>, Option<Extension<oteryn_ui::Chrome>>),
     Extension(session): Extension<BrowserSession>,
-    Extension(query): Extension<Token>,
+    (Extension(query), superseded): (Extension<Token>, Option<Extension<SupersededVerification>>),
     peer: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     (method, headers): (axum::http::Method, axum::http::HeaderMap),
 ) -> Result<Response, StatusCode> {
@@ -154,14 +164,31 @@ async fn verification(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         {
-            return Ok(crate::render(&Confirmation {
-                lang: language.code(),
-                language,
-                title: language.text("verify-title"),
-                confirm: match language {
-                    Language::En => "Verify e-mail address",
-                    Language::Pl => "Potwierdź adres e-mail",
+            if superseded.is_some() {
+                return Ok(crate::session::session_changed(language == Language::En));
+            }
+            let (confirm, other, other_label) = match language {
+                Language::En => ("Verify e-mail address", "pl", "Polski"),
+                Language::Pl => ("Potwierdź adres e-mail", "en", "English"),
+            };
+            let lang = language.code();
+            let mut chrome = chrome.map_or_else(
+                || {
+                    oteryn_ui::Registry::default().chrome(
+                        lang,
+                        "/verify-email",
+                        oteryn_ui::Account::Anonymous,
+                    )
                 },
+                |Extension(chrome)| chrome,
+            );
+            chrome.lang = lang.to_owned();
+            return Ok(crate::render(&Confirmation {
+                chrome,
+                title: language.text("verify-title"),
+                confirm,
+                other,
+                other_label,
                 token,
                 csrf: session
                     .csrf_token()
@@ -169,56 +196,122 @@ async fn verification(
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
             }));
         }
-        return message(
+        return Ok(message(
             language,
             &session,
             "verify-invalid",
             StatusCode::UNPROCESSABLE_ENTITY,
         )
-        .await;
+        .await);
     }
+    let replace_legacy_session = session.account_id().await.is_some()
+        && session
+            .get(SessionKey::<String>::new(
+                oteryn_identity::login::RETURN_KEY,
+            ))
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|target| oteryn_identity::login::authorize_return(&target));
     let valid = verify::consume(&state.db, token)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if let Some(id) = valid {
-        let actor = session.account_id().await;
-        if actor.is_none_or(|account| account == id) {
-            let mut carry = serde_json::Map::new();
-            if let Some(code) = session
-                .get(REFERRAL)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            {
-                carry.insert("referral.code".to_owned(), serde_json::json!(code));
-            }
-            if actor.is_none()
-                && let Some(target) = session
-                    .get(OAUTH_RETURN)
-                    .await
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                    .filter(|target| target.as_str().is_some_and(authorize_return))
-            {
-                carry.insert(RETURN_KEY.to_owned(), target);
-            }
-            let carry = (!carry.is_empty()).then_some(serde_json::Value::Object(carry));
-            if actor.is_none() {
-                session.replace_anonymous(carry).await
-            } else {
-                session.retire(carry).await
-            }
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        }
-        message(language, &session, "verify-success", StatusCode::OK).await
-    } else {
-        message(
+    let Some(id) = valid else {
+        return Ok(message(
             language,
             &session,
             "verify-invalid",
             StatusCode::UNPROCESSABLE_ENTITY,
         )
-        .await
-    }
+        .await);
+    };
+    // Activation has committed. Browser session storage cannot change the result.
+    let native_query = match refresh_verified_session(&session, id, replace_legacy_session).await {
+        Ok(query) => query,
+        Err(_) => {
+            tracing::warn!("verification browser session cleanup or continuation failed");
+            String::new()
+        }
+    };
+    Ok(render_message(
+        language,
+        "verify-success",
+        StatusCode::OK,
+        false,
+        native_query,
+    ))
 }
+
+async fn refresh_verified_session(
+    session: &BrowserSession,
+    id: AccountId,
+    replace_legacy_session: bool,
+) -> Result<String, sqlx::Error> {
+    let Some(mut data) =
+        crate::session::logout_for_verification(session, id, replace_legacy_session).await?
+    else {
+        return Ok(String::new());
+    };
+    if let Some(code) = data.remove("referral.code") {
+        session.set(REFERRAL, &code).await?;
+    }
+    let id_text = id.to_string();
+    let mut signups = data
+        .remove("native_signups")
+        .and_then(|value| value.as_array().cloned())
+        .unwrap_or_default();
+    let mut target = None;
+    signups.retain(|signup| {
+        if signup["account"].as_str() != Some(&id_text) {
+            return true;
+        }
+        target = signup["target"]
+            .as_str()
+            .filter(|target| oteryn_identity::login::authorize_return(target))
+            .map(str::to_owned);
+        false
+    });
+    if !signups.is_empty() {
+        session
+            .set(SessionKey::new("native_signups"), &signups)
+            .await?;
+    }
+    if let Some(attempts) = data.remove("native_login_attempts") {
+        session
+            .set(SessionKey::new("native_login_attempts"), &attempts)
+            .await?;
+    } else {
+        // Compatibility for a signup started before selectors were issued.
+        for key in [
+            oteryn_identity::login::NATIVE_RETURN_KEY,
+            oteryn_identity::login::RETURN_KEY,
+        ] {
+            if let Some(value) = data
+                .get(key)
+                .and_then(|value| value.as_str())
+                .filter(|target| oteryn_identity::login::authorize_return(target))
+            {
+                session.set(SessionKey::new(key), &value).await?;
+                break;
+            }
+        }
+    }
+    let native_query = if let Some(target) = target {
+        session
+            .set(
+                SessionKey::new(oteryn_identity::login::NATIVE_RETURN_KEY),
+                &target,
+            )
+            .await?;
+        let selector = sqlx::types::Uuid::now_v7();
+        session.store_native_login(selector, &target, None).await?;
+        format!("?native_login={selector}")
+    } else {
+        String::new()
+    };
+    Ok(native_query)
+}
+
 #[derive(Template)]
 #[template(
     ext = "html",
@@ -245,23 +338,20 @@ impl ResendPage {
 }
 #[derive(Deserialize)]
 struct ResendForm {
-    email: String,
+    email: Option<String>,
 }
 async fn resend_form(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    if session.account_id().await.is_none() {
-        return Ok(crate::render(&ResendPage {
-            lang: language.code(),
-            language,
-            csrf: session
-                .csrf_token()
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        }));
-    }
-    message(language, &session, "verify-resend", StatusCode::OK).await
+    Ok(crate::render(&ResendPage {
+        lang: language.code(),
+        language,
+        csrf: session
+            .csrf_token()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    }))
 }
 async fn resend(
     State(state): State<AppState>,
@@ -289,7 +379,8 @@ async fn resend(
     {
         return Ok(error.response(language, false));
     }
-    let actor = if let Some(id) = session.account_id().await {
+    let account = session.account_id().await;
+    if let Some(id) = account {
         keys.account = Some(id.to_string());
         if let Err(error) = limiter
             .check(
@@ -300,28 +391,34 @@ async fn resend(
         {
             return Ok(error.response(language, false));
         }
-        Some(oteryn_identity::mutation_actor::MutationActor::browser(
-            id,
-            session
-                .csrf_token()
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        ))
-    } else {
-        let axum::Form(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
-        sqlx::query_scalar::<_, oteryn_identity::AccountId>(
-            "SELECT id FROM accounts WHERE lower(email)=$1 AND status='pending_verification'",
-        )
-        .bind(oteryn_identity::accounts::normalize_email(&form.email))
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .map(Into::into)
+    }
+    let email = match form {
+        Ok(axum::Form(form)) => form.email,
+        Err(axum::extract::rejection::FormRejection::InvalidFormContentType(_))
+            if account.is_some() =>
+        {
+            None
+        }
+        Err(_) => return Err(StatusCode::BAD_REQUEST),
     };
-    if let Some(actor) = actor {
+    if let Some(email) = email {
+        let email = normalize_email(&email);
+        if reset::valid_email(&email) {
+            verify::resend_to_email(&state.db, &email)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+    } else if let Some(id) = account {
+        let binding = session
+            .csrf_token()
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let actor = oteryn_identity::mutation_actor::MutationActor::browser(id, binding);
         verify::resend(&state.db, actor)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    } else {
+        return Err(StatusCode::BAD_REQUEST);
     }
     Ok(Redirect::to(&format!("/{}/register/check-inbox", language.code())).into_response())
 }
@@ -444,7 +541,7 @@ async fn correct(
     let email = normalize_email(&form.email);
     let new_email = normalize_email(&form.new_email);
     if !reset::valid_email(&email)
-        || !reset::valid_email(&new_email)
+        || !oteryn_identity::register::valid_verification_email(&new_email)
         || email == new_email
         || form.password.is_empty()
         || form.password.len() > 256
@@ -528,16 +625,20 @@ async fn correct_pending_email(
     Ok(true)
 }
 
+pub(crate) fn is_verification_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/verify-email" | "/pl/verify-email" | "/en/verify-email"
+    )
+}
+
 /// Remove bearer query material before the HTTP trace layer creates its request span.
 /// The parsed value lives only in request memory and is never included in Debug output.
 pub async fn protect_token(
     mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if matches!(
-        request.uri().path(),
-        "/verify-email" | "/pl/verify-email" | "/en/verify-email"
-    ) {
+    if is_verification_path(request.uri().path()) {
         let query = serde_urlencoded::from_str::<Token>(request.uri().query().unwrap_or_default())
             .unwrap_or(Token { token: None });
         request.extensions_mut().insert(query);
@@ -552,3 +653,25 @@ pub async fn protect_token(
 #[cfg(test)]
 #[path = "verify_budget_tests.rs"]
 mod budget_tests;
+
+#[cfg(test)]
+#[test]
+fn r2_expired_anonymous_verification_offers_resend() -> Result<(), askama::Error> {
+    for language in [Language::En, Language::Pl] {
+        let mut page = VerifyPage {
+            lang: language.code(),
+            language,
+            key: "verify-invalid",
+            authenticated: false,
+            correction_enabled: false,
+            native_query: String::new(),
+        };
+        let resend = format!("href=\"/{}/verify-email/resend\"", language.code());
+        let html = page.render()?;
+        assert!(html.contains(&resend));
+        assert!(!html.contains(&format!("href=\"/{}/login\"", language.code())));
+        page.key = "verify-success";
+        assert!(!page.render()?.contains(&resend));
+    }
+    Ok(())
+}

@@ -9,7 +9,7 @@ reset-notice = If an account exists for that email, a password reset link has be
 reset-error = This password reset link is invalid or expired, or the passwords do not match. Request a new link if needed.
 reset-breached = This new password appears in known data breaches. Choose a different password. If your reset link has expired, request a new one.
 reset-mail-subject = Reset your Oteryn password
-reset-mail-body = Open this link within 60 minutes to reset your password. If you did not request this, ignore this message.
+reset-mail-body = Use this link to reset your password. It expires 60 minutes after it was first requested. If you did not request a reset, ignore this message.
 
 reset-reissue-title = Replace recovery key
 reset-reissue-help = To replace your recovery key, enter the verified backup email that received this link.
@@ -20,3 +20,5 @@ reset-reissue-save = Save this key somewhere safe. Enter it below to replace you
 reset-reissue-key = Recovery key
 reset-reissue-confirm = Confirm new key
 reset-reissue-new-link = Request a new link
+
+reset-completed = Your password has been reset.

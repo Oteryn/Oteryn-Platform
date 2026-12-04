@@ -1,6 +1,6 @@
 use super::{wire::*, *};
 use oteryn_internal_api::canonical::Value;
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 use subtle::ConstantTimeEq;
 fn status(row: sqlx::postgres::PgRow) -> Result<CommandStatus, Error> {
     Ok(CommandStatus {
@@ -77,14 +77,7 @@ impl Commands {
                 return Err(Error::Conflict);
             }
         }
-        // A retired create stays pending for receipt reconciliation, but
-        // exchange no longer offers it to Game.
-        let count: i64 = sqlx::query_scalar(
-            r#"SELECT count(*) FROM character_commands WHERE state='PENDING'
-               AND (command<>'CreateCharacter' OR starts_with(intent_json,'{"contract_version":2,'))"#,
-        )
-        .fetch_one(&mut *conn)
-        .await?;
+        let count = pending_count(conn).await?;
         if count >= i64::from(self.settings.max_pending) {
             return Err(Error::BacklogFull);
         }
@@ -305,4 +298,14 @@ impl Commands {
 
 pub(super) fn service_status(row: sqlx::postgres::PgRow) -> Result<CommandStatus, Error> {
     status(row)
+}
+
+// Retired creates cannot be delivered, so they do not count against issuance.
+pub(super) async fn pending_count(conn: &mut PgConnection) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT count(*) FROM character_commands WHERE state='PENDING'
+           AND (command<>'CreateCharacter' OR starts_with(intent_json,'{"contract_version":2,'))"#,
+    )
+    .fetch_one(conn)
+    .await?)
 }

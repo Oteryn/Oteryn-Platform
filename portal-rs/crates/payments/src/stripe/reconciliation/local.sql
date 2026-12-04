@@ -43,7 +43,8 @@ WITH captures AS NOT MATERIALIZED (
         SELECT dispute_id, order_id, minor_units, currency, capture_id, status
         FROM stripe_dispute_revisions
         WHERE environment = $1 AND merchant = $2 AND dispute_id = keys.dispute_id
-        ORDER BY provider_time DESC, event_id DESC LIMIT 1
+        ORDER BY provider_time DESC,
+                 (status IN ('won','lost','withdrawn','prevented')) DESC, event_id DESC LIMIT 1
     ) d
 ), facts AS (
 SELECT 'charge' AS kind, capture_id AS reference, minor_units AS amount, currency,

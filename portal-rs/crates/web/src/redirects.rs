@@ -45,7 +45,6 @@ pub const MAPPINGS: &[(&str, &str)] = &[
     ("/servers", "/worlds"),
     ("/getting-started", "/start"),
     ("/start", "/start"),
-    ("/wiki/{slug}", "/wiki/articles/{slug}"),
     ("/wiki/items/{slug}", "/wiki/items/{slug}"),
     ("/wiki/creatures/{slug}", "/wiki/creatures/{slug}"),
 ];
@@ -95,21 +94,7 @@ pub async fn redirect(OriginalUri(uri): OriginalUri) -> Response {
         };
         if matched {
             let mut location = format!("/pl{target}");
-            // Preserve only non-sensitive pagination/search parameters, never redirect controls.
-            if let Some(query) = uri.query() {
-                let query: Vec<_> = query
-                    .split('&')
-                    .filter(|pair| {
-                        pair.split_once('=').is_some_and(|(key, _)| {
-                            matches!(key, "page" | "q" | "world" | "vocation")
-                        })
-                    })
-                    .collect();
-                if !query.is_empty() {
-                    location.push('?');
-                    location.push_str(&query.join("&"));
-                }
-            }
+            append_public_query(&uri, &mut location);
             return (
                 StatusCode::MOVED_PERMANENTLY,
                 [(header::LOCATION, location)],
@@ -119,6 +104,23 @@ pub async fn redirect(OriginalUri(uri): OriginalUri) -> Response {
     }
     StatusCode::NOT_FOUND.into_response()
 }
+/// Preserve only public legacy pagination and search parameters.
+pub fn append_public_query(uri: &axum::http::Uri, location: &mut String) {
+    if let Some(query) = uri.query() {
+        let query: Vec<_> = query
+            .split('&')
+            .filter(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(key, _)| matches!(key, "page" | "q" | "world" | "vocation"))
+            })
+            .collect();
+        if !query.is_empty() {
+            location.push('?');
+            location.push_str(&query.join("&"));
+        }
+    }
+}
+
 // Forward the encoded spelling so the profile route decodes the name once.
 fn valid_character_segment(segment: &str) -> bool {
     let bytes = segment.as_bytes();

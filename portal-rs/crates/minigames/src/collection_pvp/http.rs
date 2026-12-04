@@ -122,7 +122,7 @@ struct Page<'a> {
     available: bool,
     journal_available: bool,
     collection_home: bool,
-    pvp: bool,
+    pvp_enabled: bool,
     sets: bool,
     csrf: String,
     standings: Option<Uuid>,
@@ -179,6 +179,7 @@ struct TournamentView {
     joined: bool,
     can_join: bool,
     can_start: bool,
+    can_cancel: bool,
 }
 
 struct BattleView {
@@ -213,18 +214,20 @@ async fn page<C: Collection, P: SetPayment>(
     Path(lang): Path<String>,
     Query(query): Query<PageQuery>,
     Extension(session): Extension<BrowserSession>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Response {
     if !matches!(lang.as_str(), "pl" | "en") {
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(actor) = session.account_id().await else {
-        return Redirect::to(&format!("/{lang}/login")).into_response();
+        return crate::browser::require_login(&lang, chrome.as_deref());
     };
     let result = async {
         let mut tx = crate::browser::begin(&s.pool).await?;
         if !oteryn_wallet::value_eligible_snapshot_in(&mut tx, actor).await? {
             return Err(Error::Refused);
         }
+        let pvp_enabled = s.flags.pvp && s.collection.available();
         let available = s.collection.available()
             && (!s.collection.catalogue_required()
                 || !card_names(&mut tx, &lang, None, None, 1).await?.is_empty());
@@ -271,7 +274,8 @@ async fn page<C: Collection, P: SetPayment>(
         let mut battles = Vec::new();
         let mut next_tournament = None;
         let mut next_battle = None;
-        if s.flags.pvp && available {
+        // Recovery and history must stay visible before the new catalogue has cards.
+        if pvp_enabled {
             let mut rows = s.tournament_page(actor, query.tournaments_before, 51).await?;
             if rows.len() > 50 {
                 rows.pop();
@@ -279,8 +283,9 @@ async fn page<C: Collection, P: SetPayment>(
             }
             tournaments = rows.into_iter().map(|row| TournamentView {
                 id: row.id,
-                can_join: row.status == "registration" && !row.joined && row.entrants < i64::from(row.capacity),
-                can_start: row.status == "registration" && row.organizer == actor && row.entrants >= 2,
+                can_join: available && row.status == "registration" && !row.catalogue_rotated && !row.joined && row.entrants < i64::from(row.capacity),
+                can_start: available && row.status == "registration" && !row.catalogue_rotated && row.organizer == actor && row.entrants >= 2,
+                can_cancel: row.catalogue_rotated && row.organizer == actor && matches!(row.status.as_str(), "registration" | "active"),
                 status: row.status,
                 entrants: row.entrants,
                 capacity: row.capacity,
@@ -311,6 +316,7 @@ async fn page<C: Collection, P: SetPayment>(
                     status: match row.status.as_str() {
                         "pending" => "pending",
                         "declined" => "declined",
+                        "cancelled" => "cancelled",
                         "active" => "active",
                         "completed" if row.winner == Some(actor) => "won",
                         "completed" if row.winner.is_some() => "lost",
@@ -324,7 +330,7 @@ async fn page<C: Collection, P: SetPayment>(
             }).collect();
         }
         Page {
-            lang: &lang, actor, available, pvp: s.flags.pvp, sets: s.flags.sets,
+            lang: &lang, actor, available, pvp_enabled, sets: s.flags.sets,
             journal_available, collection_home: std::env::var("OTERYN_COLLECTION_ENABLED").as_deref() == Ok("true"), csrf: session.csrf_token().await?, standings: query.standings,
             tournaments, next_tournament, rankings, offers, receipts, battles, next_battle, decks, cards,
             tournaments_before: query.tournaments_before.is_some(), battles_before: query.battles_before.is_some(),
@@ -505,6 +511,7 @@ async fn action<C: Collection, P: SetPayment>(
             }
             "join" => s.join(actor, parse(&c.id)?, parse(&c.deck)?).await?,
             "start" => s.start(actor, parse(&c.id)?).await?,
+            "cancel-tournament" => s.cancel_rotated_tournament(actor, parse(&c.id)?).await?,
             "save-deck" => {
                 let cards = [c.card1, c.card2, c.card3]
                     .into_iter()

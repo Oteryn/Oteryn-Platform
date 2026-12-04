@@ -15,6 +15,10 @@ pub struct Shell {
     pub registry: Registry,
     pub sessions: SessionLayer,
 }
+
+/// A localized destination resolved by the page handler from validated data.
+#[derive(Clone, Debug)]
+pub struct AlternateUrl(pub String);
 /// CSP for portal HTML that only loads same-origin scripts and styles.
 pub const PORTAL_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
@@ -266,11 +270,17 @@ async fn wrap_document(
     };
     let wrapped = std::str::from_utf8(&bytes).ok().and_then(|page| {
         let lang = document_locale(page);
-        let localized = lang.filter(|lang| *lang != chrome.lang).map(|lang| {
+        let mut localized = lang.filter(|lang| *lang != chrome.lang).map(|lang| {
             let mut localized = registry.chrome(lang, path, chrome.account.clone());
             customize(&mut localized);
             localized
         });
+        if let Some(alternate) = parts.extensions.get::<AlternateUrl>() {
+            localized
+                .get_or_insert_with(|| chrome.clone())
+                .alternate_url
+                .clone_from(&alternate.0);
+        }
         let (top, bottom) = oteryn_ui::shell_parts(localized.as_ref().unwrap_or(chrome))?;
         Some((inject(page, &top, &bottom)?, lang))
     });

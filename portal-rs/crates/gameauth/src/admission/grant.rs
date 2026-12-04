@@ -106,8 +106,8 @@ impl Issuance {
 /// The issuer's signing boundary. Implementations hold the private key; the
 /// returned token is never persisted (contract §6.1).
 pub trait GrantSigner: Send + Sync + fmt::Debug {
-    /// Read-only rollout check for a currently trusted active signing key.
-    fn check_ready(&self) -> Future<'_, ()> {
+    /// Qualify the active signing key for release readiness without issuing a grant.
+    fn release_ready(&self) -> Future<'_, ()> {
         Box::pin(async { Err(Error::Unavailable) })
     }
     /// Refresh the §9.2 trust self-check. Call before reading the issuer clock.
@@ -199,7 +199,7 @@ impl<S: KeyStorage> KeyringSigner<S> {
     }
 }
 impl<S: KeyStorage + Send + 'static> GrantSigner for KeyringSigner<S> {
-    fn check_ready(&self) -> Future<'_, ()> {
+    fn release_ready(&self) -> Future<'_, ()> {
         Box::pin(async move {
             let snapshot = self
                 .registry

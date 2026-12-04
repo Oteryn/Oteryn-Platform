@@ -93,6 +93,8 @@ pub enum Command {
         status: String,
         public_outcome: String,
         moderator_notes: String,
+        #[serde(default, deserialize_with = "form_bool")]
+        clear_moderator_notes: bool,
     },
     Sanction {
         #[serde(default, deserialize_with = "form_bool")]
@@ -167,6 +169,7 @@ impl Command {
                 status,
                 public_outcome,
                 moderator_notes,
+                clear_moderator_notes,
             } => {
                 matches!(
                     status.as_str(),
@@ -176,6 +179,7 @@ impl Command {
                     4000,
                     matches!(status.as_str(), "actioned" | "rejected" | "closed"),
                 ) && text(moderator_notes, 8000, false)
+                    && (!clear_moderator_notes || moderator_notes.trim().is_empty())
             }
             Self::Sanction {
                 status,
@@ -311,7 +315,13 @@ pub struct Record {
     pub messages: Vec<Message>,
     pub next_message: Option<Uuid>,
     pub forum_post: Option<Uuid>,
+    pub report: Option<ReportDetails>,
     pub enforcement: Option<EnforcementDetails>,
+}
+#[derive(Debug, Clone)]
+pub struct ReportDetails {
+    pub category: String,
+    pub map_publication: Option<Uuid>,
 }
 #[derive(Debug, Clone)]
 pub struct EnforcementDetails {

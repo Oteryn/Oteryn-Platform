@@ -158,6 +158,7 @@ async fn fixture(name: &str, mode: &str) -> Result {
             );
     }
     if name == "missing_mail_refuses_admission" {
+        command.env("OTERYN_ACCOUNT_LOGIN", "true");
         command.env_remove("OTERYN_SMTP_HOST");
     }
     if name == "recovery_mail_admission_matches_consumers" {
@@ -455,6 +456,136 @@ async fn production_proxy_budgets() -> Result {
     );
     Ok(())
 }
+#[tokio::test]
+async fn signup_delivery_controls_localized_links_and_forms() -> Result {
+    let db = database().await?;
+    sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
+        .execute(&db.pool)
+        .await?;
+    let consents = oteryn_identity::consents::ConsentConfig::published(
+        oteryn_identity::consents::DEFAULT_LEGAL_VERSION.into(),
+        oteryn_identity::consents::DEFAULT_LEGAL_VERSION.into(),
+        false,
+    );
+    for (delivery, login) in [(false, true), (true, false), (true, true)] {
+        let signup = delivery && login;
+        let mut registry = oteryn_ui::Registry::default();
+        registry.login = login;
+        registry.registration = signup;
+        let app = oteryn_web::register::configured(
+            oteryn_web::router_with_portal_entry_points(
+                oteryn_web::AppState {
+                    db: db.pool.clone(),
+                },
+                "static",
+            )
+            .merge(oteryn_content::pages::router(db.pool.clone())),
+        )
+        .layer(axum::Extension(consents.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry,
+                sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+            },
+            oteryn_web::chrome::middleware,
+        ));
+        let app = crate::registration_delivery::admission(app, delivery, signup);
+        for locale in ["en", "pl"] {
+            let guide = app
+                .clone()
+                .oneshot(Request::get(format!("/{locale}/start")).body(Body::empty())?)
+                .await?;
+            assert_eq!(guide.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(guide.into_body(), 1_000_000).await?.to_vec())?;
+            assert_eq!(
+                html.contains(&format!("href=\"/{locale}/register\"")),
+                signup
+            );
+        }
+        for (prefix, language) in [
+            ("", oteryn_web::Language::Pl),
+            ("/pl", oteryn_web::Language::Pl),
+            ("/en", oteryn_web::Language::En),
+        ] {
+            let locale = language.code();
+            let path = format!("{prefix}/register");
+            let action = format!("/{locale}/register");
+            let page = app
+                .clone()
+                .oneshot(
+                    Request::get(&path)
+                        .header(header::ACCEPT, "text/html")
+                        .header(header::ACCEPT_LANGUAGE, locale)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(
+                page.status(),
+                if signup {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            );
+            let html = String::from_utf8(to_bytes(page.into_body(), 1_000_000).await?.to_vec())?;
+            assert_eq!(html.contains(&format!("action=\"{action}\"")), signup);
+            assert_eq!(
+                html.contains(&language.text("register-paused-title")),
+                !signup,
+                "{path}: {:?}",
+                html.split_once("<title>")
+                    .and_then(|(_, rest)| rest.split_once("</title>").map(|(title, _)| title)),
+            );
+            let post = app
+                .clone()
+                .oneshot(Request::post(&path).body(Body::empty())?)
+                .await?;
+            assert_eq!(
+                post.status(),
+                if signup {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            );
+            let email = format!(
+                "signup-{}@example.test",
+                if prefix.is_empty() { "default" } else { locale }
+            );
+            let browser = browser(&db.pool, None).await?;
+            let body = if signup {
+                registration_body(&app, &db.pool, &browser, &email, "192.0.2.2").await?
+            } else {
+                String::new()
+            };
+            let response = app
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    &path,
+                    &browser,
+                    "10.0.0.1:1234",
+                    "192.0.2.2",
+                    &body,
+                )?)
+                .await?;
+            assert_eq!(
+                response.status(),
+                if signup {
+                    StatusCode::SEE_OTHER
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            );
+        }
+        let accounts: i64 = sqlx::query_scalar("SELECT count(*) FROM accounts")
+            .fetch_one(&db.pool)
+            .await?;
+        assert_eq!(accounts, if signup { 3 } else { 0 });
+    }
+    db.close().await
+}
+
 #[tokio::test]
 async fn production_legal_signup_refusals() -> Result {
     if std::env::var("L9_CHILD").is_err() {
@@ -941,7 +1072,7 @@ async fn production_suspended_report_notification() -> Result {
         .execute(&db.pool)
         .await?;
     let report:uuid::Uuid=sqlx::query_scalar("INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,target_reference) VALUES($1,$2,'player','conduct','Reported player') RETURNING id").bind(owner).bind(uuid::Uuid::now_v7()).fetch_one(&db.pool).await?;
-    let app = oteryn_support::tickets::configured_staff_router(db.pool.clone())?;
+    let app = oteryn_support::tickets::configured_staff_router(db.pool.clone(), false)?;
     let mut request = request(
         "POST",
         &format!("/admin/moderation/reports/{report}"),
@@ -1050,7 +1181,9 @@ async fn missing_mail_refuses_admission() -> Result {
     sqlx::query("UPDATE registration_abuse_policy SET enabled=true")
         .execute(&db.pool)
         .await?;
-    let app = crate::registration_delivery::admission(app(db.pool.clone()), db.pool.clone());
+    let delivery = crate::registration_delivery::ready();
+    let signup = oteryn_identity::login::enabled() && delivery;
+    let app = crate::registration_delivery::admission(app(db.pool.clone()), delivery, signup);
     let body = registration_body(
         &app,
         &db.pool,
@@ -1164,7 +1297,8 @@ async fn recovery_mail_admission_matches_consumers() -> Result {
     let browser = browser(&db.pool, None).await?;
     let app = crate::registration_delivery::admission(
         app(db.pool.clone()).merge(crate::reset_http::configured_router(db.pool.clone())),
-        db.pool.clone(),
+        crate::registration_delivery::ready(),
+        oteryn_identity::login::enabled() && crate::registration_delivery::ready(),
     );
     let mut outcomes = Vec::new();
     for (path, body) in [

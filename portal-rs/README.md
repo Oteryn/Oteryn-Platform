@@ -65,6 +65,13 @@ Gateway login contract §19 (N4P-4) runs only behind these default-off flags. Pr
 - Features that touch the game or money are off by default behind a flag.
 - Never commit secrets. Configuration comes from `OTERYN_*` environment variables.
 
+For staff to issue MUTE/JAIL from the support enforcement creation page, enable
+`OTERYN_ADMIN_PANEL` and `PORTAL_GAME_ENFORCEMENT_ENABLED`, configure the accepted profiles
+as a JSON list in `PORTAL_GAME_ENFORCEMENT_PROFILES`, and set `PORTAL_GAME_ENFORCEMENT_POLICY_REVISION`
+to the positive revision of the current Platform moderation policy. The form offers
+only the accepted profiles. Issuance verifies the character against the current
+LCFA snapshot and commits the decision, audit, and Game command together.
+
 ## Game journal flags (T72)
 
 All default to off; `bin/oteryn-portal` mounts the ingest only on a qualified internal mTLS listener and keeps refusing it in production.
@@ -77,9 +84,13 @@ All default to off; `bin/oteryn-portal` mounts the ingest only on a qualified in
 
 Ownership comes from the character projection and a receipt chain: the committed `CreateCharacter` receipt is the initial cut (an accepted `pd_ownership_baselines` row only where no create receipt exists), and each committed transfer must name the previous owner as its seller. A pending transfer, missing creation evidence or a broken chain answers 503; a wrong owner or a stale cut answers 409. At the transfer cut the character's earlier login sessions are hidden from both accounts (G-11): the seller sees none of them, and the buyer sees only sessions after its cut. A sold character, or one whose ownership cannot be proven, is hidden from the login history; the rest of the page stays readable.
 
-Operators can run `oteryn-portal catalog import <file> --actor <account-uuid>` (prints the revision), then `oteryn-portal catalog activate <catalog_revision> --actor <account-uuid>`. The active account needs `store.catalog.import` or `store.catalog.activate`, respectively; the explicit command enables catalog operations and audits changes.
+Operators can run `oteryn-portal catalog import <file> --actor <account-uuid>` to import a catalog and print its revision. Run `oteryn-portal catalog activate <catalog_revision> --actor <account-uuid>` to request activation and print its request ID. A different active operator runs `oteryn-portal catalog approve <request-id> --actor <account-uuid>` to activate the exact requested revision and print the revision. Both operators need `store.catalog.activate`, and import requires `store.catalog.import`. A request expires when the active generation changes. Requesting the current revision prints that revision without creating a request.
 
-Operators can run `oteryn-portal game-route publish --actor <account-uuid> '<json>'` to publish a world, one channel in it and that channel's native route record (gateway contract §7.3) in any environment, for example as a one-off `docker compose run` on the host. The JSON keys are `worldId`, `name`, `region`, `channelId`, `host`, `port`, `tlsServerName`, `version` and `nativeLoginEnabled`. The command is idempotent: an identical rerun changes nothing. A higher `version` rotates the route; the same version with other values is a conflict. Each change is audited as `game.route.published`. The active account needs `game.world.admin`.
+Operators can run `oteryn-portal game-route publish --actor <account-uuid> '<json>'` to publish a world, one channel in it and that channel's native route record (gateway contract §7.3) in any environment, for example as a one-off `docker compose run` on the host. The JSON keys are `worldId`, `name`, `region`, `channelId`, `host`, `port`, `tlsServerName`, `version` and `nativeLoginEnabled`. The command is idempotent: an identical rerun changes nothing. Set optional `channelKey` to the exact Registry key before enabling protocol 3 in testing or preprod. Republish an identical legacy route with its existing version and the Registry key to qualify it. Omission preserves a stored key. Replacing a published key directly is a conflict. A higher `version` rotates the route; the same version with other values is a conflict. Each change is audited as `game.route.published`. The active account needs `game.world.admin`.
+
+Publish the Registry key before enabling protocol 3. Add `"channelKey":"antica"` to the publication JSON. Keys are unique per world and match `[a-z0-9][a-z0-9-]{0,63}`. To publish a channel in the ticket-enabled client directory, add `"directory":{"name":"Antica","pvpType":"OPEN_PVP","region":"EU"}`. The alternative PvP type is `OPTIONAL_PVP`. The directory name and region accept 1–96 and 1–32 UTF-8 bytes respectively, without control characters.
+
+Republish an identical route at its current version to add a key or update directory metadata. Omit either property to retain its stored value, or set it to `null` to withdraw it. Metadata changes are audited with the route publication. Registry world names must fit the same 96-byte control-free rule. Before enablement, identify legacy labels with `SELECT id, name FROM world_status WHERE NOT client_directory_world_name_valid(name)` and republish them with corrected names. The directory uses `World <uuid>` for an affected world until its label is corrected.
 
 Both `game-route publish` and `seed route` accept the optional Registry-issued
 `channelKey` for protocol 3. Supply it when publishing a channel or when

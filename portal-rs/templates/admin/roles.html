@@ -33,6 +33,10 @@
 {% if let Some(label) = operational_mail_link %}<a href="/admin/operational-mail">{{ label }}</a>{% endif %}
 <a href="/admin/referrals?lang={{ lang }}">{{ self.referral_operations() }}</a>
 {% if hireling_status.is_some() %}<a href="#hireling-status">{{ self.hireling_text("hireling-status-title") }}</a>{% endif %}
+<form method="post" action="/{{ lang }}/logout">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<button class="op-button op-button--secondary" type="submit">{% if lang == "pl" %}Wyloguj się{% else %}Sign out{% endif %}</button>
+</form>
 </nav>
 {% if let Some(status) = account_reads %}
 <section class="op-panel op-stack" aria-labelledby="account-read-status">

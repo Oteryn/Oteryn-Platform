@@ -78,6 +78,10 @@ test('approved account grant reads the owner and leaves journal data unavailable
   const lang = info.project.metadata.locale;
   const owner = seedAccount(lang);
   const other = seedAccount(lang);
+  // The OAuth endpoints share the password sign-in source budget. Give this
+  // browser its own synthetic source through the trusted loopback E2E proxy.
+  const source = crypto.randomBytes(8).toString('hex').match(/.{4}/g).join(':');
+  await page.context().setExtraHTTPHeaders({ 'x-forwarded-for': `2001:db8::${source}` });
   await login(page, lang, owner);
   const db = pool();
   try {

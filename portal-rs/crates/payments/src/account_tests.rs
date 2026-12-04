@@ -135,7 +135,10 @@ async fn login(
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
-async fn cookie(pool: &PgPool, account: Uuid) -> Result<String, Box<dyn std::error::Error>> {
+pub(crate) async fn cookie(
+    pool: &PgPool,
+    account: Uuid,
+) -> Result<String, Box<dyn std::error::Error>> {
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES($1,$1::text||'@example.invalid','test','active',clock_timestamp(),'en') ON CONFLICT (id) DO NOTHING")
         .bind(account)
         .execute(pool)
@@ -628,5 +631,127 @@ async fn cancelled_coin_order_is_labelled_in_payment_history() -> TestResult {
     assert_eq!(response.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
     assert!(html.contains("Cancelled after 24 hours without payment"));
+    pool.finish().await
+}
+
+#[tokio::test]
+async fn db_round_two_history_only_links_matching_refund_surface() -> TestResult {
+    let pool = database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let account = Uuid::now_v7();
+    let own_cookie = cookie(&pool, account).await?;
+    let foreign_cookie = cookie(&pool, Uuid::now_v7()).await?;
+    let order: Uuid = sqlx::query_scalar(
+        "WITH q AS (
+            INSERT INTO coin_purchase_quotes
+                (id,payer_account_id,package_id,coins,minor_units,currency,exponent,environment,expires_at)
+            VALUES (uuidv7(),$1,uuidv7(),100,499,'PLN',2,'stripe:testing',now()+'1 minute'::interval)
+            RETURNING *
+         ), p AS (
+            INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+            VALUES(uuidv7(),$1,'stripe','cs_history_fixture',499,'PLN','succeeded')
+            RETURNING *
+         ), i AS (
+            INSERT INTO invoices(id,intent_id,account_id,amount,currency)
+            SELECT uuidv7(),id,account_id,amount,currency FROM p RETURNING *
+         )
+         INSERT INTO coin_purchase_orders
+            (id,payer_account_id,request_id,quote_id,package_id,coins,minor_units,currency,exponent,
+             environment,payment_intent_id,state,code,receipt_id)
+         SELECT uuidv7(),$1,uuidv7(),q.id,q.package_id,q.coins,q.minor_units,q.currency,q.exponent,
+                q.environment,i.intent_id,'paid','COIN_ORDER_PAID',i.id FROM q,i RETURNING id",
+    ).bind(account).fetch_one(&*pool).await?;
+    sqlx::query(
+        "WITH checkout AS (
+            INSERT INTO stripe_checkouts(order_id,session_id,payment_intent,captured_at)
+            VALUES($1,'cs_history_fixture','pi_history_fixture',now()) RETURNING order_id
+         ), binding AS (
+            INSERT INTO stripe_checkout_requests(order_id,environment,merchant,request_key,minor_units,currency,request_body,status)
+            SELECT o.id,o.environment,'acct_qualification',o.payment_intent_id,o.minor_units,o.currency,'{}','bound'
+            FROM coin_purchase_orders o JOIN checkout s ON s.order_id=o.id RETURNING *
+         )
+         INSERT INTO stripe_capture_evidence(order_id,environment,merchant,capture_id,payment_intent,captured_at,method,market,authentication,minor_units,currency)
+         SELECT order_id,environment,merchant,'ch_fixture','pi_history_fixture',now(),'card','PL','authenticated',minor_units,currency FROM binding",
+    ).bind(order).execute(&*pool).await?;
+    let stripe = crate::stripe::tests::provider_for_offer_fixture(pool.pool.clone());
+    let dispatch = |environment: &str, stripe| {
+        crate::refund_policy::Dispatch::for_checkout(pool.pool.clone(), environment.into(), stripe)
+    };
+    let surface = Some(dispatch("stripe:testing", Some(stripe.clone())));
+    let request = || {
+        Request::get("/pl/panel/payments")
+            .header(header::COOKIE, &own_cookie)
+            .body(Body::empty())
+    };
+    let assert_link = |html: &str, visible| {
+        assert_eq!(
+            html.contains(&format!("{}?lang=pl", crate::coin::checkout_path(order))),
+            visible
+        );
+    };
+    let flags = Flags {
+        panel_premium_payments: true,
+    };
+    let response = router_with_refunds(pool.pool.clone(), flags, surface.clone())
+        .oneshot(request()?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_link(
+        &String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
+        false,
+    );
+    sqlx::query("INSERT INTO wallet_accounts(account_id) VALUES($1)")
+        .bind(account)
+        .execute(&*pool)
+        .await?;
+    sqlx::query(
+        "WITH credit AS (
+             INSERT INTO wallet_operations(id,kind,account_id,amount)
+             SELECT payment_intent_id,'adjustment',payer_account_id,coins
+             FROM coin_purchase_orders WHERE id=$1 RETURNING id,account_id,amount
+         )
+         INSERT INTO wallet_purchase_lots(purchase_id,account_id,credit_operation_id,provider,capture_id,
+             method_code,sandbox,purchased_at,matures_at,hold_days,policy_revision,credited,remaining)
+         SELECT $1,account_id,id,'stripe','ch_fixture','card',true,now(),now(),0,'fixture',amount,20
+         FROM credit",
+    ).bind(order).execute(&*pool).await?;
+    for (surface, cookie, visible) in [
+        (surface.clone(), &own_cookie, true),
+        (None, &own_cookie, false),
+        (Some(dispatch("testing", None)), &own_cookie, false),
+        (
+            Some(dispatch("stripe:preprod", Some(stripe))),
+            &own_cookie,
+            false,
+        ),
+        (surface.clone(), &foreign_cookie, false),
+    ] {
+        let response = router_with_refunds(pool.pool.clone(), flags, surface)
+            .oneshot(
+                Request::get("/pl/panel/payments")
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert_eq!(
+            html.contains(&format!("{}?lang=pl", crate::coin::checkout_path(order))),
+            visible
+        );
+    }
+    sqlx::query("UPDATE wallet_purchase_lots SET remaining=0 WHERE purchase_id=$1")
+        .bind(order)
+        .execute(&*pool)
+        .await?;
+    let response = router_with_refunds(pool.pool.clone(), flags, surface)
+        .oneshot(request()?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_link(
+        &String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
+        false,
+    );
     pool.finish().await
 }

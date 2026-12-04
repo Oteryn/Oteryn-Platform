@@ -2,19 +2,26 @@
 use std::sync::Arc;
 
 use oteryn_wallet::{AccountStateReader, AuditHook, Ledger, TransferBlockCheck};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use uuid::Uuid;
 
 use super::{Error, FutureResult, Package, PurchaseForm};
 use crate::{
-    catalog::{Catalog, CatalogFlags, CatalogStore},
+    catalog::{Catalog, CatalogFlags, CatalogStore, Offer},
     purchase,
 };
 
 /// Implementations must resolve current account restrictions and ownership. Unknown denies.
 pub trait Access: Send + Sync {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool>;
-    fn target(&self, account: Uuid, character: Uuid, world: Uuid) -> FutureResult<'_, bool>;
+    fn target<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        account: Uuid,
+        character: Uuid,
+        world: Uuid,
+    ) -> FutureResult<'a, bool>;
+    fn has_purchase_target(&self, account: Uuid) -> FutureResult<'_, bool>;
 }
 
 /// The caller binds a package to server-side pricing and conversion policy. Creation
@@ -22,6 +29,9 @@ pub trait Access: Send + Sync {
 pub trait TopUps: Send + Sync {
     fn test_checkout(&self) -> bool {
         false
+    }
+    fn checkout_status_available(&self) -> bool {
+        self.test_checkout()
     }
     fn checkout(
         &self,
@@ -37,9 +47,12 @@ pub trait TopUps: Send + Sync {
 
 /// Purchase adapter uses the public T29 API, preserving its transactional decisions.
 pub trait Buy: Send + Sync {
-    fn buy(&self, bytes: Vec<u8>) -> FutureResult<'_, Vec<u8>>;
+    /// An exact decision is account-bound. A fresh decision requires current target access.
+    fn buy<'a>(&'a self, bytes: Vec<u8>, access: &'a dyn Access) -> FutureResult<'a, Vec<u8>>;
     fn authority(&self) -> &str;
-    fn accepts_offer(&self, offer: &crate::catalog::Offer) -> bool;
+    fn allows_browser_offer(&self, _offer: &Offer) -> bool {
+        true
+    }
 }
 impl<A, B, H, C> Buy for purchase::Purchases<A, B, H, C>
 where
@@ -48,14 +61,18 @@ where
     H: AuditHook + 'static,
     C: purchase::Accounts + 'static,
 {
-    fn buy(&self, bytes: Vec<u8>) -> FutureResult<'_, Vec<u8>> {
-        Box::pin(async move { self.purchase_browser(&bytes).await.map_err(Error::from) })
+    fn buy<'a>(&'a self, bytes: Vec<u8>, access: &'a dyn Access) -> FutureResult<'a, Vec<u8>> {
+        Box::pin(async move {
+            self.purchase_browser(&bytes, access)
+                .await
+                .map_err(Error::from)
+        })
+    }
+    fn allows_browser_offer(&self, offer: &Offer) -> bool {
+        purchase::Purchases::allows_browser_offer(self, offer)
     }
     fn authority(&self) -> &str {
         &self.settings().source_authority
-    }
-    fn accepts_offer(&self, offer: &crate::catalog::Offer) -> bool {
-        self.accepts_offer_units(offer)
     }
 }
 
@@ -63,8 +80,11 @@ where
 pub trait Backend: Send + Sync {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool>;
     fn catalog(&self) -> FutureResult<'_, Option<Catalog>>;
-    fn accepts_offer(&self, _offer: &crate::catalog::Offer) -> bool {
+    fn can_purchase_offer(&self, _offer: &Offer) -> bool {
         true
+    }
+    fn has_purchase_target(&self, _account: Uuid) -> FutureResult<'_, bool> {
+        Box::pin(async { Ok(false) })
     }
     fn balance(&self, account: Uuid) -> FutureResult<'_, oteryn_wallet::Balance>;
     fn maturity_balance(
@@ -92,6 +112,7 @@ pub trait Backend: Send + Sync {
     }
     fn grant_authorization<'a>(
         &'a self,
+        _pool: &'a PgPool,
         _account: Uuid,
         _form: &'a PurchaseForm,
     ) -> FutureResult<'a, Option<(i64, String)>> {
@@ -100,6 +121,9 @@ pub trait Backend: Send + Sync {
     fn purchase(&self, account: Uuid, form: PurchaseForm) -> FutureResult<'_, ()>;
     fn test_checkout(&self) -> bool {
         false
+    }
+    fn checkout_status_available(&self) -> bool {
+        self.test_checkout()
     }
     fn checkout(
         &self,
@@ -136,6 +160,14 @@ where
     }
     fn catalog(&self) -> FutureResult<'_, Option<Catalog>> {
         Box::pin(async { self.catalog.active().await.map_err(|_| Error::Unavailable) })
+    }
+    fn can_purchase_offer(&self, offer: &Offer) -> bool {
+        self.purchases
+            .as_ref()
+            .is_some_and(|purchases| purchases.allows_browser_offer(offer))
+    }
+    fn has_purchase_target(&self, account: Uuid) -> FutureResult<'_, bool> {
+        self.access.has_purchase_target(account)
     }
     fn balance(&self, account: Uuid) -> FutureResult<'_, oteryn_wallet::Balance> {
         Box::pin(async move { self.wallet.balance(account).await.map_err(Error::from) })
@@ -199,6 +231,7 @@ where
     }
     fn grant_authorization<'a>(
         &'a self,
+        pool: &'a PgPool,
         account: Uuid,
         form: &'a PurchaseForm,
     ) -> FutureResult<'a, Option<(i64, String)>> {
@@ -217,12 +250,16 @@ where
             else {
                 return Ok(None);
             };
+            if !self.can_purchase_offer(offer) {
+                return Err(Error::Unavailable);
+            }
             if offer.allows_pending_coins() {
                 return Ok(None);
             }
+            let mut conn = pool.acquire().await.map_err(|_| Error::Unavailable)?;
             if !self
                 .access
-                .target(account, form.character, form.world)
+                .target(&mut conn, account, form.character, form.world)
                 .await?
             {
                 return Err(Error::Denied);
@@ -240,23 +277,11 @@ where
             Ok(Some((total, format!("{:x}", Sha256::digest(bytes)))))
         })
     }
-    fn accepts_offer(&self, offer: &crate::catalog::Offer) -> bool {
-        self.purchases
-            .as_ref()
-            .is_some_and(|buy| buy.accepts_offer(offer))
-    }
     fn purchase(&self, account: Uuid, form: PurchaseForm) -> FutureResult<'_, ()> {
         Box::pin(async move {
-            if !self
-                .access
-                .target(account, form.character, form.world)
-                .await?
-            {
-                return Err(Error::Denied);
-            }
-            let purchases = self.purchases.as_ref().ok_or(Error::Unavailable)?;
+            let purchases = self.purchases.as_ref().ok_or(Error::Denied)?;
             let bytes = purchase_body(purchases.authority(), account, &form)?;
-            let bytes = purchases.buy(bytes).await?;
+            let bytes = purchases.buy(bytes, self.access.as_ref()).await?;
             let result: serde_json::Value =
                 serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
             match result.get("result").and_then(|v| v.as_str()) {
@@ -269,6 +294,11 @@ where
     }
     fn test_checkout(&self) -> bool {
         self.top_ups.as_ref().is_some_and(|t| t.test_checkout())
+    }
+    fn checkout_status_available(&self) -> bool {
+        self.top_ups
+            .as_ref()
+            .is_some_and(|top_ups| top_ups.checkout_status_available())
     }
     fn checkout(
         &self,
@@ -377,24 +407,44 @@ impl Access for ReadAccounts {
     fn active(&self, account: Uuid) -> FutureResult<'_, bool> {
         Box::pin(active(&self.pool, account))
     }
-    fn target(&self, account: Uuid, character: Uuid, world: Uuid) -> FutureResult<'_, bool> {
-        Box::pin(async move {
-            let Some(authority) = self.roster_authority.as_deref() else {
-                return Ok(false);
-            };
-            let mut connection = self.pool.acquire().await.map_err(|_| Error::Unavailable)?;
-            roster_target(&mut connection, authority, account, character, world)
-                .await
-                .map_err(|_| Error::Unavailable)
-        })
+    fn target<'a>(
+        &'a self,
+        conn: &'a mut PgConnection,
+        account: Uuid,
+        character: Uuid,
+        world: Uuid,
+    ) -> FutureResult<'a, bool> {
+        Box::pin(self.roster_has_target(conn, account, Some(character), Some(world)))
+    }
+
+    fn has_purchase_target(&self, account: Uuid) -> FutureResult<'_, bool> {
+        Box::pin(self.roster_has_target(&self.pool, account, None, None))
     }
 }
-pub(crate) async fn roster_target(
-    connection: &mut PgConnection,
+
+impl ReadAccounts {
+    async fn roster_has_target<'a>(
+        &'a self,
+        db: impl PgExecutor<'a>,
+        account: Uuid,
+        character: Option<Uuid>,
+        world: Option<Uuid>,
+    ) -> Result<bool, Error> {
+        let Some(authority) = self.roster_authority.as_deref() else {
+            return Ok(false);
+        };
+        roster_target(db, authority, account, character, world)
+            .await
+            .map_err(|_| Error::Unavailable)
+    }
+}
+
+pub(crate) async fn roster_target<'a>(
+    connection: impl PgExecutor<'a>,
     authority: &str,
     account: Uuid,
-    character: Uuid,
-    world: Uuid,
+    character: Option<Uuid>,
+    world: Option<Uuid>,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
                 "SELECT EXISTS (
@@ -403,7 +453,7 @@ pub(crate) async fn roster_target(
                     JOIN account_character_feed f ON f.id=1
                         AND s.projection_epoch=f.highest_epoch AND f.highest_epoch=f.watermark_epoch
                         AND s.source_authority=f.source_authority
-                    WHERE c.account_id=$1 AND c.character_id=$2 AND c.world_id=$3
+                    WHERE c.account_id=$1 AND ($2::uuid IS NULL OR c.character_id=$2) AND ($3::uuid IS NULL OR c.world_id=$3)
                         AND c.availability='AVAILABLE' AND NOT s.invalid AND f.source_authority=$4
                         AND f.complete_through BETWEEN extract(epoch FROM statement_timestamp())-29
                                                    AND extract(epoch FROM statement_timestamp())+1

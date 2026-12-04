@@ -10,6 +10,13 @@ use std::{future::Future, pin::Pin, sync::Arc};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Enabled(pub bool);
 impl Enabled {
+    pub fn for_browser(flags: Option<&FeatureFlags>) -> Self {
+        Self(
+            std::env::var("OTERYN_ACCOUNT_RECOVERY_KEYS").as_deref() == Ok("true")
+                || flags.is_some_and(|flags| flags.contains(FEATURE)),
+        )
+    }
+
     pub(crate) fn check(self) -> Result<(), Error> {
         if self.0 { Ok(()) } else { Err(Error::Disabled) }
     }
@@ -383,7 +390,7 @@ pub(crate) fn validate_key(raw: &str) -> Result<(), Error> {
     }
 }
 const ARGON2_CONCURRENCY: u32 = 2;
-static ARGON2_SLOTS: tokio::sync::Semaphore =
+pub(super) static ARGON2_SLOTS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(ARGON2_CONCURRENCY as usize);
 
 /// Bound the Argon2 work for a recovery request before it opens its transaction.

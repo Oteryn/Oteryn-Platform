@@ -343,6 +343,62 @@ async fn db_codes_production_dispatch_issues_redeems_and_refuses_unfulfillable_i
         .await?,
         1
     );
+    for (disabled_flag, disabled_kind, enabled_kind) in [
+        ("OTERYN_WALLET_ENABLED", "coins", "premium_days"),
+        ("OTERYN_PREMIUM_ENABLED", "premium_days", "coins"),
+    ] {
+        let limited = configured_from(pool.clone(), &|key| {
+            if key == disabled_flag {
+                Some("false".into())
+            } else {
+                config(key)
+            }
+        })?;
+        for lang in ["en", "pl"] {
+            let form = limited
+                .clone()
+                .oneshot(
+                    Request::get(format!("/{lang}/admin/store/codes"))
+                        .header("host", "admin.example.test")
+                        .header("cookie", format!("__Host-oteryn_session={cookie}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(form.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(form.into_body(), 8192).await?.to_vec())?;
+            assert!(!html.contains(&format!("value=\"{disabled_kind}\"")));
+            assert!(html.contains(&format!("value=\"{enabled_kind}\"")));
+        }
+        let submit = |data: serde_json::Value| {
+            let request = Request::post("/en/admin/store/codes")
+                .header("host", "admin.example.test")
+                .header("cookie", format!("__Host-oteryn_session={cookie}"))
+                .header("x-csrf-token", &csrf)
+                .header("content-type", "application/json")
+                .body(Body::from(data.to_string()))?;
+            Ok::<_, axum::http::Error>(limited.clone().oneshot(request))
+        };
+        let mut disabled = batch.clone();
+        let fresh = Uuid::now_v7();
+        disabled["request_id"] = serde_json::json!(fresh);
+        disabled["kind"] = serde_json::json!(disabled_kind);
+        assert_eq!(
+            submit(disabled)?.await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(
+            !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM code_batches WHERE id=$1)")
+                .bind(fresh)
+                .fetch_one(&pool)
+                .await?
+        );
+        let replay = submit(batch.clone())?.await?;
+        assert_eq!(replay.status(), StatusCode::OK);
+        let replay: serde_json::Value =
+            serde_json::from_slice(&to_bytes(replay.into_body(), 8192).await?)?;
+        assert_eq!(replay["batch_id"], result["batch_id"]);
+        assert_eq!(replay["codes"], serde_json::json!([]));
+    }
     let redemption = serde_json::json!({"code":result["codes"][0],"operation":Uuid::now_v7()});
     for _ in 0..2 {
         assert_eq!(

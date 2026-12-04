@@ -47,6 +47,7 @@ pub struct Revision {
     pub editor: Uuid,
     pub change_note: String,
     pub source_version: Option<i64>,
+    pub entity_binding: Option<String>,
 }
 #[derive(Debug)]
 pub struct Repository<A> {
@@ -157,10 +158,10 @@ impl<A: AccountStateReader> Repository<A> {
     ) -> Result<Vec<Revision>, Error> {
         self.authorize(context, Permission::ManageWikiArticles)
             .await?;
-        Ok(sqlx::query_as("SELECT version,locale,title,slug,summary,markdown,editor,change_note,source_version FROM wiki_revisions WHERE guide_id=$1 AND version IN (SELECT DISTINCT version FROM wiki_revisions WHERE guide_id=$1 AND ($2::bigint IS NULL OR version<$2) ORDER BY version DESC LIMIT $3) ORDER BY version DESC,locale").bind(id).bind(before).bind(HISTORY_PAGE_VERSIONS).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT version,locale,title,slug,summary,markdown,editor,change_note,source_version,entity_binding FROM wiki_revisions WHERE guide_id=$1 AND version IN (SELECT DISTINCT version FROM wiki_revisions WHERE guide_id=$1 AND ($2::bigint IS NULL OR version<$2) ORDER BY version DESC LIMIT $3) ORDER BY version DESC,locale").bind(id).bind(before).bind(HISTORY_PAGE_VERSIONS).fetch_all(&self.pool).await?)
     }
-    pub(crate) async fn has_restore_permission(&self, context: CheckContext) -> bool {
-        // History already checks staff MFA, panel access, wiki access and editorial permission.
+    pub(crate) async fn can_publish(&self, context: CheckContext) -> bool {
+        // Callers already authorize the staff editor before rendering actions.
         self.auth
             .check(context, Permission::PublishWiki)
             .await
@@ -176,9 +177,10 @@ impl<A: AccountStateReader> Repository<A> {
         self.authorize(context, Permission::ManageWikiArticles)
             .await?;
         domain::translations(values, false)?;
-        if note.chars().count() > domain::NOTE_CHARS || invalid_entity_key(entity) {
+        if note.chars().count() > domain::NOTE_CHARS {
             return Err(Error::Invalid);
         }
+        domain::binding(entity)?;
         let mut tx = self.pool.begin().await?;
         oteryn_admin::rbac::authorize_mutation_with_resources(
             &mut tx,
@@ -209,7 +211,19 @@ impl<A: AccountStateReader> Repository<A> {
             .bind(extended)
             .execute(&mut *tx)
             .await?;
-        append(&mut tx, id, 1, values, context.account, note, None).await?;
+        append(
+            &mut tx,
+            id,
+            1,
+            values,
+            context.account,
+            RevisionChange {
+                note,
+                source: None,
+                binding: entity,
+            },
+        )
+        .await?;
         record(
             &mut tx,
             context,
@@ -250,9 +264,10 @@ impl<A: AccountStateReader> Repository<A> {
         self.authorize(context, Permission::ManageWikiArticles)
             .await?;
         domain::translations(input, false)?;
-        if note.chars().count() > domain::NOTE_CHARS || invalid_entity_key(entity) {
+        if note.chars().count() > domain::NOTE_CHARS {
             return Err(Error::Invalid);
         }
+        domain::binding(entity)?;
         let mut tx = self.pool.begin().await?;
         oteryn_admin::rbac::authorize_mutation_with_resources(
             &mut tx,
@@ -284,11 +299,24 @@ impl<A: AccountStateReader> Repository<A> {
         editable(&guide, expected)?;
         reserve(&mut tx, input, Some(id)).await?;
         let next = guide.version.checked_add(1).ok_or(Error::Conflict)?;
-        append(&mut tx, id, next, input, context.account, note, None).await?;
         let binding = match entity_field {
             Some(_) => entity,
             None => guide.entity_key.as_deref(),
         };
+        domain::binding(binding)?;
+        append(
+            &mut tx,
+            id,
+            next,
+            input,
+            context.account,
+            RevisionChange {
+                note,
+                source: None,
+                binding,
+            },
+        )
+        .await?;
         update_revision(&mut tx, id, next, binding).await?;
         record(
             &mut tx,
@@ -311,6 +339,19 @@ impl<A: AccountStateReader> Repository<A> {
         id: Uuid,
         expected: i64,
         source: i64,
+    ) -> Result<(), Error> {
+        self.restore_with_binding(context, id, expected, source, None)
+            .await
+    }
+
+    /// For a historical revision, an explicit empty choice clears the binding.
+    pub(crate) async fn restore_with_binding(
+        &self,
+        context: CheckContext,
+        id: Uuid,
+        expected: i64,
+        source: i64,
+        historical_binding: Option<&str>,
     ) -> Result<(), Error> {
         self.authorize(context, Permission::PublishWiki).await?;
         let mut tx = self.pool.begin().await?;
@@ -344,9 +385,35 @@ impl<A: AccountStateReader> Repository<A> {
         let input = values(&mut tx, id, source).await?;
         domain::translations(&input, false)?;
         reserve(&mut tx, &input, Some(id)).await?;
+        let recorded: Option<String> = sqlx::query_scalar(
+            "SELECT entity_binding FROM wiki_revisions
+             WHERE guide_id=$1 AND version=$2 ORDER BY locale LIMIT 1",
+        )
+        .bind(id)
+        .bind(source)
+        .fetch_one(&mut *tx)
+        .await?;
+        let binding = recorded
+            .as_deref()
+            .or(historical_binding)
+            .ok_or(Error::BindingChoiceRequired)?;
+        let binding = Some(binding).filter(|key| !key.is_empty());
+        domain::binding(binding)?;
         let next = expected.checked_add(1).ok_or(Error::Conflict)?;
-        append(&mut tx, id, next, &input, context.account, "", Some(source)).await?;
-        update_revision(&mut tx, id, next, guide.entity_key.as_deref()).await?;
+        append(
+            &mut tx,
+            id,
+            next,
+            &input,
+            context.account,
+            RevisionChange {
+                note: "",
+                source: Some(source),
+                binding,
+            },
+        )
+        .await?;
+        update_revision(&mut tx, id, next, binding).await?;
         record(
             &mut tx,
             context,
@@ -411,8 +478,10 @@ impl<A: AccountStateReader> Repository<A> {
             if !submitted {
                 return Err(Error::Conflict);
             }
-            if let Some(binding) = &guide.entity_key {
-                let bound: bool = sqlx::query_scalar(
+            let binding = guide.entity_key.as_deref();
+            domain::binding(binding)?;
+            if let Some(binding) = binding {
+                let occupied: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM wiki_guides
                      WHERE status='published' AND id<>$1
                        AND COALESCE(entity_key_extended,entity_key)=$2)",
@@ -421,7 +490,7 @@ impl<A: AccountStateReader> Repository<A> {
                 .bind(binding)
                 .fetch_one(&mut *tx)
                 .await?;
-                if bound {
+                if occupied {
                     return Err(Error::Conflict);
                 }
             }
@@ -443,20 +512,6 @@ impl<A: AccountStateReader> Repository<A> {
     }
 }
 const LEGACY_BINDING_BYTES: usize = 256;
-
-fn invalid_entity_key(entity: Option<&str>) -> bool {
-    entity.is_some_and(|value| {
-        value.is_empty()
-            || value.contains('\0')
-            || (value.len() > LEGACY_BINDING_BYTES
-                && !value.split_once(':').is_some_and(|(kind, key)| {
-                    domain::ENTITY_KINDS.contains(&kind)
-                        && !key.is_empty()
-                        && key.len() <= domain::WORLD_KEY_BYTES
-                        && !key.chars().any(char::is_control)
-                }))
-    })
-}
 
 fn entity_columns(entity: Option<&str>) -> (Option<&str>, Option<&str>) {
     match entity {
@@ -501,17 +556,22 @@ async fn reserve(
     }
     Ok(())
 }
+struct RevisionChange<'a> {
+    note: &'a str,
+    source: Option<i64>,
+    binding: Option<&'a str>,
+}
+
 async fn append(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
     version: i64,
     input: &[Translation],
     editor: Uuid,
-    note: &str,
-    source: Option<i64>,
+    change: RevisionChange<'_>,
 ) -> Result<(), Error> {
     for value in input {
-        sqlx::query("INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note,source_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)").bind(Uuid::now_v7()).bind(id).bind(version).bind(&value.locale).bind(&value.title).bind(&value.slug).bind(&value.summary).bind(&value.markdown).bind(editor).bind(note).bind(source).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note,source_version,entity_binding) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)").bind(Uuid::now_v7()).bind(id).bind(version).bind(&value.locale).bind(&value.title).bind(&value.slug).bind(&value.summary).bind(&value.markdown).bind(editor).bind(change.note).bind(change.source).bind(change.binding.unwrap_or_default()).execute(&mut **tx).await?;
     }
     Ok(())
 }
@@ -554,15 +614,73 @@ async fn record(
 pub struct PublicRepository {
     pool: PgPool,
 }
+/// Match filtered guides through the public projection for this selection.
+#[derive(Clone, Copy)]
+pub(crate) struct GuideEntityFilters<'a> {
+    pub version: Uuid,
+    pub kinds: &'a [&'a str],
+    pub category: &'a str,
+    pub classification: &'a str,
+}
+
 impl PublicRepository {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
+    pub(crate) async fn published_locale(
+        &self,
+        slug: &str,
+        preferred: &str,
+    ) -> Result<String, Error> {
+        if !domain::slug(slug) {
+            return Err(Error::NotFound);
+        }
+        sqlx::query_scalar(
+            "SELECT r.locale FROM wiki_revisions r
+             JOIN wiki_guides g ON g.id=r.guide_id AND g.revision_version=r.version
+             WHERE r.slug=$1 AND g.status='published' AND g.published_at<=now()
+             ORDER BY (r.locale=$2) DESC LIMIT 1",
+        )
+        .bind(slug)
+        .bind(preferred)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::NotFound)
+    }
+
     pub async fn article(&self, locale: &str, slug: &str) -> Result<Translation, Error> {
+        self.article_with_alternate(locale, slug)
+            .await
+            .map(|(article, _)| article)
+    }
+    pub(crate) async fn article_with_alternate(
+        &self,
+        locale: &str,
+        slug: &str,
+    ) -> Result<(Translation, Option<String>), Error> {
         if !matches!(locale, "pl" | "en") || !domain::slug(slug) {
             return Err(Error::NotFound);
         }
-        sqlx::query_as("SELECT r.locale,r.title,r.slug,r.summary,r.markdown FROM wiki_revisions r JOIN wiki_guides g ON g.id=r.guide_id AND g.revision_version=r.version WHERE g.status='published' AND g.published_at<=now() AND r.locale=$1 AND r.slug=$2").bind(locale).bind(slug).fetch_optional(&self.pool).await?.ok_or(Error::NotFound)
+        #[derive(sqlx::FromRow)]
+        struct Edition {
+            #[sqlx(flatten)]
+            article: Translation,
+            alternate_slug: Option<String>,
+        }
+        let edition: Edition = sqlx::query_as(
+            "SELECT r.locale,r.title,r.slug,r.summary,r.markdown,a.slug AS alternate_slug
+             FROM wiki_revisions r
+             JOIN wiki_guides g ON g.id=r.guide_id AND g.revision_version=r.version
+             LEFT JOIN wiki_revisions a ON a.guide_id=r.guide_id AND a.version=r.version
+               AND a.locale=CASE r.locale WHEN 'en' THEN 'pl' ELSE 'en' END
+             WHERE g.status='published' AND g.published_at<=now() AND r.locale=$1 AND r.slug=$2",
+        )
+        .bind(locale)
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::NotFound)?;
+        Ok((edition.article, edition.alternate_slug))
     }
     pub async fn search(
         &self,
@@ -571,6 +689,17 @@ impl PublicRepository {
         page: i64,
         browse: bool,
     ) -> Result<Vec<Translation>, Error> {
+        self.search_scoped(locale, query, page, browse, None).await
+    }
+
+    pub(crate) async fn search_scoped(
+        &self,
+        locale: &str,
+        query: &str,
+        page: i64,
+        browse: bool,
+        filters: Option<GuideEntityFilters<'_>>,
+    ) -> Result<Vec<Translation>, Error> {
         if !matches!(locale, "pl" | "en") {
             return Err(Error::Invalid);
         }
@@ -578,6 +707,50 @@ impl PublicRepository {
         if query.is_empty() && !browse {
             return Ok(Vec::new());
         }
-        Ok(sqlx::query_as("SELECT r.locale,r.title,r.slug,r.summary,''::text AS markdown FROM wiki_revisions r JOIN wiki_guides g ON g.id=r.guide_id AND g.revision_version=r.version WHERE g.status='published' AND g.published_at<=now() AND r.locale=$1 AND ($2='' OR r.search_document @@ plainto_tsquery('simple',$2)) ORDER BY ts_rank(r.search_document,plainto_tsquery('simple',$2)) DESC,r.title,g.id LIMIT 12 OFFSET $3").bind(locale).bind(query).bind((page-1)*12).fetch_all(&self.pool).await?)
+        let mut sql = sqlx::QueryBuilder::new(
+            "SELECT r.locale,r.title,r.slug,r.summary,''::text AS markdown
+             FROM wiki_revisions r
+             JOIN wiki_guides g ON g.id=r.guide_id AND g.revision_version=r.version
+             WHERE g.status='published' AND g.published_at<=now() AND r.locale=",
+        );
+        sql.push_bind(locale);
+        sql.push(" AND (")
+            .push_bind(&query)
+            .push("='' OR r.search_document @@ plainto_tsquery('simple',")
+            .push_bind(&query)
+            .push("))");
+        if let Some(filters) = filters {
+            sql.push(
+                " AND EXISTS (
+                    SELECT 1 FROM world_entities e
+                    JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed
+                    CROSS JOIN LATERAL (SELECT COALESCE(g.entity_key_extended,g.entity_key) AS binding) b
+                    CROSS JOIN LATERAL (
+                        SELECT COALESCE(e.data->'definition', e.data->'declaration', e.data#>'{bundle,spell}', e.data) AS body
+                    ) d
+                    WHERE e.publishable
+                      AND strpos(b.binding, ':') > 0
+                      AND e.key=substr(b.binding, strpos(b.binding, ':')+1)
+                      AND e.kind=world_canonical_kind(split_part(b.binding, ':', 1))
+                      AND e.version_id=",
+            ).push_bind(filters.version)
+                .push(" AND split_part(b.binding, ':', 1)=ANY(").push_bind(filters.kinds).push(")");
+            if !filters.category.is_empty() {
+                sql.push(" AND d.body->'category'=to_jsonb(")
+                    .push_bind(filters.category)
+                    .push("::text)");
+            }
+            if !filters.classification.is_empty() {
+                sql.push(" AND d.body->'classification'=to_jsonb(")
+                    .push_bind(filters.classification)
+                    .push("::text)");
+            }
+            sql.push(")");
+        }
+        sql.push(" ORDER BY ts_rank(r.search_document,plainto_tsquery('simple',")
+            .push_bind(&query)
+            .push(")) DESC,r.title,g.id LIMIT 12 OFFSET ")
+            .push_bind((page - 1) * 12);
+        Ok(sql.build_query_as().fetch_all(&self.pool).await?)
     }
 }

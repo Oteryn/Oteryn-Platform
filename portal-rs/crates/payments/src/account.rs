@@ -37,11 +37,19 @@ pub struct Flags {
 
 /// Route construction keeps the feature absent by default, including receipts.
 pub fn router(pool: PgPool, flags: Flags) -> Router {
+    let refunds =
+        crate::refund_policy::Dispatch::configured(pool.clone(), |key| std::env::var(key).ok());
+    router_with_refunds(pool, flags, refunds)
+}
+
+fn router_with_refunds(
+    pool: PgPool,
+    flags: Flags,
+    refunds: Option<crate::refund_policy::Dispatch>,
+) -> Router {
     if !flags.panel_premium_payments {
         return Router::new();
     }
-    let refunds =
-        crate::refund_policy::Dispatch::configured(pool.clone(), |key| std::env::var(key).ok());
     panel_router(pool, refunds)
 }
 
@@ -376,7 +384,7 @@ async fn entries(
              WHEN o.code='COIN_ORDER_REFUND_REFUSED' THEN 'coin-refund-refused'
              ELSE p.state END AS state,p.created_at,i.id AS receipt,
         CASE WHEN o.state='paid' AND NOT o.review_required AND p.state='succeeded'
-                  AND o.code=$3
+                  AND o.code=$3 AND EXISTS (SELECT FROM refundable_coin_purchase_lots l WHERE l.order_id=o.id)
              THEN o.id END AS refund_order
         FROM payment_intents p
         LEFT JOIN coin_purchase_orders o ON o.payment_intent_id=p.id AND o.payer_account_id=p.account_id
@@ -415,7 +423,7 @@ async fn entries(
                 refund_checkout: row
                     .try_get::<Option<Uuid>, _>("refund_order")?
                     .filter(|order| refund_orders.contains(order))
-                    .map(crate::coin::checkout_path),
+                    .map(|id| format!("{}?lang={}", crate::coin::checkout_path(id), locale.0)),
             })
         })
         .collect()
@@ -508,3 +516,6 @@ async fn receipt(
 #[cfg(test)]
 #[path = "account_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::cookie as test_session_cookie;

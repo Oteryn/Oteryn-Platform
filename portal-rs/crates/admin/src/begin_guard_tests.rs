@@ -5,16 +5,6 @@ use std::collections::BTreeMap;
 /// Sites whose budget is armed elsewhere or which take no request-path lock.
 const EXEMPT: &[(&str, usize, &str)] = &[
     (
-        "analytics/economy.rs",
-        1,
-        "read: its first statement sets statement_timeout 3s, then only pg_try_advisory_xact_lock",
-    ),
-    (
-        "analytics/web.rs",
-        2,
-        "read: first statement sets statement_timeout 3s then try-lock only; denial: one audit_log INSERT",
-    ),
-    (
         "console/dashboard.rs",
         1,
         "metrics: READ ONLY snapshot of plain SELECTs, takes no row or advisory lock",

@@ -83,7 +83,12 @@ test('parallel Store purchases and delivery receipts commit one debit and grant 
   await query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'", [operator.id]);
   const revision = portalCommand(['catalog', 'import',
     path.join(contracts, 'store-price-list-v1/price-list.valid.json'), '--actor', operator.id]);
-  expect(portalCommand(['catalog', 'activate', revision, '--actor', operator.id])).toBe(revision);
+  const approver = seedAccount(lang);
+  await query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'", [approver.id]);
+  const request = portalCommand(['catalog', 'activate', revision, '--actor', operator.id]);
+  if (request !== revision) {
+    expect(portalCommand(['catalog', 'approve', request, '--actor', approver.id])).toBe(revision);
+  }
 
   const game = privateStoreClient();
   try {

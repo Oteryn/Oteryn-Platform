@@ -49,6 +49,10 @@ test('a public quest item resolves to its NPC offer, drop and Atlas location', a
     ['NPC.ShopOffer', `${key('offer')}.hidden`, { ...offer, npc: hidden, unit_price: 918273 }, true],
     ['Item.Sprite', item, { appearance_id: 7, manifest_sha256: manifestHash }, true],
   ];
+  // crates/atlas/src/delivery/http.rs:435 resolves creature links through the
+  // Wiki publication. Use the launcher's verified pin with this test's projection.
+  await expectUnpublishedCatalog();
+  const snapshot = process.env.OTERYN_WORLD_CATALOG_SNAPSHOT_ID;
   const db = pool();
   const client = await db.connect();
   let previous;
@@ -75,6 +79,11 @@ test('a public quest item resolves to its NPC offer, drop and Atlas location', a
       await client.query('INSERT INTO world_visibility(kind,key,allowed) VALUES ($1,$2,$3)', [kind, key, allowed]);
     }
     await client.query('UPDATE world_active_version SET version_id=$1 WHERE singleton', [version]);
+    await client.query(
+      "INSERT INTO world_catalog_versions(snapshot_id,version_id,capabilities) VALUES ($1,$2,ARRAY['creature'])",
+      [snapshot, version],
+    );
+    await client.query('UPDATE world_catalog_publication SET snapshot_id=$1 WHERE singleton', [snapshot]);
     await client.query('COMMIT');
 
     await page.goto(`/${lang}/news`);
@@ -108,6 +117,11 @@ test('a public quest item resolves to its NPC offer, drop and Atlas location', a
       await client.query('ROLLBACK');
       await client.query('BEGIN');
       await client.query('UPDATE world_active_version SET version_id=$1 WHERE version_id=$2', [previous ?? null, version]);
+      await client.query(
+        'UPDATE world_catalog_publication SET snapshot_id=NULL WHERE snapshot_id=(SELECT snapshot_id FROM world_catalog_versions WHERE version_id=$1)',
+        [version],
+      );
+      await client.query('DELETE FROM world_catalog_versions WHERE version_id=$1', [version]);
       await client.query('DELETE FROM world_entities WHERE version_id=$1', [version]);
       await client.query('DELETE FROM world_versions WHERE id=$1', [version]);
       for (const [kind, key] of records) {

@@ -2,6 +2,7 @@ import {test,expect} from '../fixtures.mjs';
 import {routeRows as rows, routeCase} from '../matrix.mjs';
 import {register,login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
+import {actor, listing} from '../game-sim-helpers.mjs';
 import {query, seededAccount, seededStaff} from '../staff-rbac-helpers.mjs';
 export const sample=(route,lang)=>route.replaceAll('{lang}',lang).replaceAll('{kind}',route.includes('stats/rankings')?'yesterday':route.includes('rankings')?'experience':'items').replaceAll('{tab}','experience').replaceAll('{slug}',route.startsWith('/admin/pages/')?'rules':'missing-e2e').replaceAll('{action}','approve').replace(/\{(?:floor|zoom|x|y)\}/g,'0').replace(/\{(?:name|slug|key|family|channel|filename|\*target|\*rest)\}/g,'missing-e2e').replace(/\{[^}]+\}/g,'019a541b-a000-7000-8000-000000000001');
 // One test per route: let the shards split this file by test, not as one block.
@@ -11,7 +12,7 @@ test.beforeAll(async({browser},info)=>{
  const context=await browser.newContext({ignoreHTTPSErrors:true,baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',locale:info.project.metadata.locale,viewport:info.project.use.viewport});
  const page=await context.newPage();account=await register(page,info.project.metadata.locale);await login(page,info.project.metadata.locale,account);cookies=await context.cookies();await context.close();
 });
-for(const row of rows)test(routeCase(row),async({page,context},info)=>{
+for(const row of rows)test(routeCase(row),async({page,context,browser},info)=>{
  const lang=info.project.metadata.locale;
  if(row.actor==='staff') {
    if (!staffCookies) {
@@ -47,6 +48,18 @@ for(const row of rows)test(routeCase(row),async({page,context},info)=>{
      body: JSON.stringify({account_id: owner.id, ...portfolio}),
    });
    expect(publication.status, 'ownership fixture is published').toBe(200);
+ }
+ if (row.route==='/{lang}/account/bazaar/{listing}/report') {
+   // The moderation route accepts reports on visible active listings from non-owners.
+   expect((await page.request.get(target)).status()).toBe(404);
+   const [buyer] = await query('SELECT id FROM accounts WHERE email=$1', [account.email]);
+   const seller = await actor(browser, info, {mfa: true});
+   try {
+     const active = await listing(seller, buyer, lang);
+     target = `/${lang}/account/bazaar/${active.id}/report`;
+   } finally {
+     await seller.context.close();
+   }
  }
  const errors=[];
  let documentPath=new URL(target,'https://localhost:18443').pathname;

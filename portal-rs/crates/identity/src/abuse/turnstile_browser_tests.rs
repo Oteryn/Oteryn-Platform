@@ -108,6 +108,9 @@ pub(super) fn configure_child(command: &mut Command, mode: &str) {
             })
             .to_string(),
         );
+    if matches!(mode, "on" | "mfa") {
+        command.env("PORTAL_GAME_TICKETS_ENABLED", "true");
+    }
     if mode == "off" {
         command.env_remove("OTERYN_TURNSTILE_ENABLED");
     } else if mode.starts_with("OTERYN_") {
@@ -542,7 +545,7 @@ fn disabled_page_baseline(path: &str, mode: &str) -> TestResult<(&'static str, &
             STANDARD,
         )),
         "/en/register" => Ok((
-            "dd86596eb455ebbfbade8d88fccaf79f8ceaf0d162c19b662a3bde47d263c28f",
+            "b45ed00733b65129e4ef7ea2042d12a2d813b7aa12fb54adb80af25f8a425c77",
             STANDARD,
         )),
         _ => Err("no disabled form baseline".into()),

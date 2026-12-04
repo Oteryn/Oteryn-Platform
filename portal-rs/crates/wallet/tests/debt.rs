@@ -186,6 +186,121 @@ async fn top_up(db: &Database, account: Uuid, coins: i64) -> Receipt {
     receipt
 }
 
+async fn paid_browser_topup(db: &Database, account: Uuid, coins: i64) -> Uuid {
+    let intent = id();
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES($1,$2,'test',$1::uuid::text,149,'EUR','created')")
+        .bind(intent).bind(account).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,intended_payment_intent_id) VALUES($1,$2,'fixture', $3,149,'EUR',$4)")
+        .bind(id()).bind(account).bind(coins).bind(intent).execute(&mut *tx).await.unwrap();
+    let before = db.ledger().balance_in(&mut tx, account).await.unwrap();
+    let capacity = incoming_capacity_with_topup_in(&mut tx, account, coins)
+        .await
+        .unwrap();
+    assert!(before.available + before.reserved + capacity <= MAX_BALANCE);
+    sqlx::query("UPDATE payment_intents SET state='succeeded' WHERE id=$1")
+        .bind(intent)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    intent
+}
+
+async fn deliver_browser_topup(
+    db: &Database,
+    intent: Uuid,
+    account: Uuid,
+    coins: i64,
+) -> Result<Receipt, Error> {
+    let mut tx = db.pool.begin().await?;
+    let receipt = db
+        .ledger()
+        .with_adjustment_kind(AdjustmentKind::TopUp)
+        .adjust_in(
+            &mut tx,
+            intent,
+            account,
+            coins,
+            account,
+            &format!("wallet-top-up:{intent}"),
+        )
+        .await?;
+    tx.commit().await?;
+    Ok(receipt)
+}
+
+#[tokio::test]
+async fn round3_paid_topup_capacity_survives_competing_credits_and_reservations()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let account = create_account(&db).await?;
+    let ledger = db.ledger();
+    grant(&ledger, account, MAX_BALANCE - 10).await;
+    let intent = paid_browser_topup(&db, account, 9).await;
+    let mut tx = db.pool.begin().await?;
+    ledger.balance_in(&mut tx, account).await?;
+    refused(
+        reserve_incoming_in(&mut tx, id(), account, 2).await,
+        Refusal::Overflow,
+    );
+    tx.rollback().await?;
+    refused(
+        ledger.adjust(id(), account, 2, id(), "capacity test").await,
+        Refusal::Overflow,
+    );
+    assert_eq!(db.available(account).await, MAX_BALANCE - 10);
+    ledger
+        .adjust(id(), account, 1, id(), "capacity test")
+        .await?;
+    let delivered = deliver_browser_topup(&db, intent, account, 9).await?;
+    assert_eq!(delivered.available_after, MAX_BALANCE);
+    assert!(
+        deliver_browser_topup(&db, intent, account, 9)
+            .await?
+            .replayed
+    );
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn round3_paid_topup_rechecks_debt_after_intervening_repayment()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let account = create_account(&db).await?;
+    let first = db.debt(account, 100, 500).await;
+    for age in (0..128).rev() {
+        db.debt(account, 1, age).await;
+    }
+    let intent = paid_browser_topup(&db, account, 227).await;
+    grant(&db.ledger(), account, 99).await;
+    assert_eq!(db.owed_on(first).await, 1);
+    refused(
+        db.ledger()
+            .adjust(id(), account, 227, id(), "ordinary credit")
+            .await,
+        Refusal::TransferStateUnknown,
+    );
+    let delivered = deliver_browser_topup(&db, intent, account, 227).await?;
+    assert_eq!(delivered.available_after, 98);
+    assert_eq!(db.owed(account).await, 0);
+    assert!(
+        deliver_browser_topup(&db, intent, account, 227)
+            .await?
+            .replayed
+    );
+    let repairs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action='wallet.coin_debt_settled' AND request_id=$1",
+    )
+    .bind(intent)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(repairs, 129);
+    db.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn credit_smaller_equal_and_larger_than_the_debt() {
     let Some(db) = Database::open().await else {
@@ -806,6 +921,10 @@ async fn outgoing_guard_holds_after_credential_changes() -> Result<(), Box<dyn s
         "INSERT INTO audit_log (actor,action,target,before,after,request_id)
             VALUES ($1,'mfa.enrolled','mfa','{}','{}',uuidv7())",
         "INSERT INTO account_recovery_key_events (account_id,kind) VALUES ($1,'generated')",
+        "INSERT INTO account_email_changes (account_id,kind,old_email,new_email,confirmation_hash,revert_hash,
+            immediate,apply_after,expires_at,revert_until,applied_at,reverted_at)
+         SELECT $1,'backup','old@example.test','backup@example.test',sha256(uuid_send($1)),
+            sha256(uuid_send(uuidv7())),true,instant,instant,instant,instant,instant FROM wallet_fixture_clock",
     ] {
         sqlx::query(sqlx::AssertSqlSafe(event))
             .bind(normal)
@@ -1105,12 +1224,52 @@ async fn postgres_credential_hold_migration_preserves_existing_events_and_lifts(
     .fetch_one(&db.pool)
     .await?;
 
-    let mut migrator = db.pool.acquire().await?;
+    // The legacy view treats both backup timestamps as credential events.
+    // Seed them before the durable hold backfill, as on an upgraded database.
+    let backup: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_email_changes(account_id,kind,old_email,new_email,confirmation_hash,
+            revert_hash,immediate,apply_after,expires_at,revert_until,applied_at,reverted_at)
+         VALUES ($1,'backup','old@example.test','backup@example.test',$2,$3,true,
+            now(),now()+interval '1 day',now()+interval '2 days',now(),now())
+         RETURNING id",
+    )
+    .bind(account)
+    .bind(vec![4u8; 32])
+    .bind(vec![5u8; 32])
+    .fetch_one(&db.pool)
+    .await?;
+    let backup_events = [
+        format!("email-applied:{backup}"),
+        format!("email-reverted:{backup}"),
+    ];
+    let legacy: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM wallet_credential_changes WHERE account_id=$1 AND event_key=ANY($2)",
+    )
+    .bind(account)
+    .bind(&backup_events[..])
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(legacy, 2);
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let upgrade = Database::pool(&url, &db.schema, 1, false).await;
+    let mut migrator = upgrade.acquire().await?;
     sqlx::query("SELECT set_config('oteryn.wallet_sensitive_hold_hours','12',false)")
         .execute(&mut *migrator)
         .await?;
-    oteryn_db::MIGRATOR.run(&mut *migrator).await?;
+    let result = oteryn_db::MIGRATOR.run(&mut *migrator).await;
     drop(migrator);
+    upgrade.close().await;
+    result?;
+
+    let stale: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM wallet_credential_holds WHERE account_id=$1 AND event_key=ANY($2)",
+    )
+    .bind(account)
+    .bind(&backup_events[..])
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(stale, 0);
 
     let mut view = db.pool.begin().await?;
     let snapshot = admin_view::read_in(&mut view, account, None)

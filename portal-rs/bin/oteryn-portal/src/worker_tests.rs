@@ -80,6 +80,99 @@ impl Database {
     }
 }
 
+#[test]
+fn legacy_invitation_mail_pauses_and_defers_live_key_mismatch() -> TestResult {
+    use oteryn_admin::rbac::staff::MAIL_JOB;
+
+    const SCHEMA_ENV: &str = "PORTAL_TEST_LEGACY_INVITATION_SCHEMA";
+    if let Ok(schema) = std::env::var(SCHEMA_ENV) {
+        return tokio::runtime::Runtime::new()?.block_on(async {
+            let options: sqlx::postgres::PgConnectOptions =
+                std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+            let pool = outbox::PgPoolOptions::new()
+                .connect_with(options.options([("search_path", schema)]))
+                .await?;
+            let registry = configured(pool.clone()).await?;
+            let enabled = std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true");
+            assert_eq!(registry.batch(&pool).await?, usize::from(enabled));
+            Ok(())
+        });
+    }
+
+    tokio::runtime::Runtime::new()?.block_on(async {
+        let db = Database::new().await?.ok_or("PostgreSQL required")?;
+        let invitation: Uuid = query_scalar(
+            "WITH inviter AS (
+                INSERT INTO accounts(email,password_hash,locale,status,email_verified_at)
+                VALUES ('inviter@example.test','fixture','en','active',now()) RETURNING id
+             )
+             INSERT INTO staff_invitations(inviter,email,role_id,locale,token_hash,expires_at)
+             SELECT inviter.id,'recipient@example.test',r.id,'en',sha256('different token'::bytea),
+                    now()+interval '1 hour'
+             FROM inviter,roles r WHERE r.key='support' RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await?;
+        let mut tx = db.pool.begin().await?;
+        let job = outbox::enqueue(
+            &mut tx,
+            MAIL_JOB,
+            &serde_json::json!({"invitation": invitation}).to_string(),
+            &invitation.to_string(),
+            OffsetDateTime::now_utc(),
+            1,
+        )
+        .await?;
+        tx.commit().await?;
+
+        for (panel, expected) in [
+            ("false", ("pending", 0)),
+            ("true", ("pending", 0)),
+            ("true", ("done", 1)),
+        ] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "worker::tests::legacy_invitation_mail_pauses_and_defers_live_key_mismatch",
+                ])
+                .env(SCHEMA_ENV, &db.schema)
+                .env("OTERYN_ADMIN_PANEL", panel)
+                .env("OTERYN_ADMIN_HOST", "staff.example.test")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+                .env("OTERYN_MFA_KEY", "12".repeat(32))
+                .env("OTERYN_SMTP_HOST", "smtp.example.test")
+                .env("OTERYN_SMTP_USERNAME", "fixture")
+                .env("OTERYN_SMTP_PASSWORD", "fixture")
+                .env("OTERYN_SMTP_FROM", "security@example.test")
+                .env("OTERYN_MAIL_FROM", "portal@example.test")
+                .output()?;
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let (state, attempts): (String, i32) =
+                outbox::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+                    .bind(job)
+                    .fetch_one(&db.pool)
+                    .await?;
+            assert_eq!((state.as_str(), attempts), expected);
+            if panel == "true" && state == "pending" {
+                query("UPDATE staff_invitations SET revoked_at=clock_timestamp() WHERE id=$1")
+                    .bind(invitation)
+                    .execute(&db.pool)
+                    .await?;
+                query("UPDATE outbox SET run_after=clock_timestamp() WHERE id=$1")
+                    .bind(job)
+                    .execute(&db.pool)
+                    .await?;
+            }
+        }
+        db.close().await
+    })
+}
+
 #[tokio::test]
 async fn enqueue_rolls_back_with_caller() -> TestResult {
     let Some(db) = Database::new().await? else {
@@ -195,7 +288,7 @@ async fn retry_then_dead_and_unknown_kind() -> TestResult {
 }
 
 #[tokio::test]
-async fn rollback_worker_preserves_new_producer_jobs_without_claiming_them() -> TestResult {
+async fn rollback_worker_preserves_staff_invite_lease_and_refuses_unknown_kind() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -2337,8 +2430,31 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     assert_eq!(state, "done");
     assert_eq!(
         *alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?,
-        [late.to_string(), overdue.to_string()]
+        [overdue.to_string()]
     );
+    // A fresh worker and an already queued legacy kind share the durable result.
+    let restored_registry = configured(db.pool.clone()).await?;
+    for registry in [&registry, &restored_registry] {
+        for kind in [KIND, "support.enforcement.result-overdue"] {
+            registry.handlers.get(kind).ok_or("missing overdue handler")?
+                .run(&Job { id: Uuid::now_v7(), kind: kind.into(), payload: "{}".into(), attempts: 1 })
+                .await?;
+        }
+    }
+    assert_eq!(
+        *alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?,
+        [overdue.to_string()]
+    );
+    for operation in [late, overdue] {
+        assert_eq!(
+            query_scalar::<_, i64>("SELECT count(*) FROM audit_log WHERE action=$1 AND target=$2")
+                .bind(ALARM)
+                .bind(operation.to_string())
+                .fetch_one(&db.pool)
+                .await?,
+            1
+        );
+    }
     assert_eq!(journal().await?, before);
     db.close().await
 }
@@ -2346,6 +2462,8 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
 #[derive(Debug)]
 struct WeeklyTestSource {
     unavailable: Vec<Uuid>,
+    interrupted: Uuid,
+    outage: AtomicBool,
 }
 
 impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
@@ -2356,7 +2474,9 @@ impl oteryn_playerdata::reports::JournalSource for WeeklyTestSource {
     ) -> oteryn_playerdata::reports::SourceFuture<'_, oteryn_playerdata::reports::Snapshot> {
         use oteryn_playerdata::reports::{Error, Session, Snapshot};
         Box::pin(async move {
-            if self.unavailable.contains(&account) {
+            if self.unavailable.contains(&account)
+                || (account == self.interrupted && self.outage.load(Ordering::Relaxed))
+            {
                 return Err(Error::Unavailable);
             }
             Ok(Snapshot {
@@ -2431,11 +2551,14 @@ async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> Tes
 
     let origin = "https://portal.example.test";
     let capture = Arc::new(oteryn_notify::CaptureSender::default());
+    let source = Arc::new(WeeklyTestSource {
+        unavailable: vec![accounts["unavailable"]],
+        interrupted: accounts["send"],
+        outage: AtomicBool::new(false),
+    });
     let reports = Reports {
         pool: db.pool.clone(),
-        source: Arc::new(WeeklyTestSource {
-            unavailable: vec![accounts["unavailable"]],
-        }),
+        source: source.clone(),
         flags: Flags {
             enabled: true,
             weekly_email: false,
@@ -2535,11 +2658,57 @@ async fn postgres_weekly_email_worker_deduplicates_and_rechecks_consent() -> Tes
         .await?;
     assert_eq!(disabled.batch(&db.pool).await?, 0);
     registry.disabled.clear();
+    let delivery_id: Uuid = query_scalar("SELECT id FROM outbox WHERE kind=$1 AND idempotency_key=$2")
+        .bind(weekly::DELIVERY_JOB)
+        .bind(format!("{}:{week}", accounts["send"]))
+        .fetch_one(&db.pool).await?;
+    source.outage.store(true, Ordering::Relaxed);
     assert_eq!(registry.batch(&db.pool).await?, 4);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 5);
+    // Advance the due time directly instead of sleeping through the retry window.
+    for _ in 0..5 {
+        let state: (String, i32, bool, bool) = outbox::query_as(
+            "SELECT state,attempts,run_after>now(),leased_until IS NULL FROM outbox WHERE id=$1",
+        )
+        .bind(delivery_id)
+        .fetch_one(&db.pool)
+        .await?;
+        assert_eq!(state, ("pending".into(), 0, true, true));
+        query("UPDATE outbox SET run_after=now() WHERE id=$1")
+            .bind(delivery_id)
+            .execute(&db.pool)
+            .await?;
+        assert_eq!(registry.batch(&db.pool).await?, 1);
+    }
+    assert!(capture.emails.lock().map_err(|e| e.to_string())?.is_empty());
+    query("UPDATE pd_report_deliveries SET created_at=now()-interval '25 hours' WHERE account_id=$1 AND week_start=$2")
+        .bind(accounts["send"])
+        .bind(week)
+        .execute(&db.pool)
+        .await?;
+    query("UPDATE outbox SET run_after=now() WHERE id=$1")
+        .bind(delivery_id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    assert_eq!(
+        query_scalar::<_, i32>("SELECT attempts FROM outbox WHERE id=$1")
+            .bind(delivery_id)
+            .fetch_one(&db.pool)
+            .await?,
+        1
+    );
+    source.outage.store(false, Ordering::Relaxed);
+    query("UPDATE outbox SET run_after=now() WHERE id=$1")
+        .bind(delivery_id)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
     assert_eq!(outbox::counts(&db.pool).await?.done, 6);
     {
         let emails = capture.emails.lock().map_err(|e| e.to_string())?;
         assert_eq!(emails.len(), 1);
+        assert_eq!(emails[0].id, delivery_id);
         assert_eq!(emails[0].recipient, "send@example.test");
         assert_eq!(
             emails[0].text.trim(),
@@ -2584,6 +2753,8 @@ async fn weekly_worker_fixture(
             pool: db.pool.clone(),
             source: Arc::new(WeeklyTestSource {
                 unavailable: vec![],
+                interrupted: Uuid::nil(),
+                outage: AtomicBool::new(false),
             }),
             flags: reports::Flags {
                 enabled: true,
@@ -2639,6 +2810,8 @@ async fn postgres_weekly_worker_retries_source_outage_before_handoff() -> TestRe
         reports::Reports {
             source: Arc::new(WeeklyTestSource {
                 unavailable: vec![account],
+                interrupted: Uuid::nil(),
+                outage: AtomicBool::new(false),
             }),
             ..reports
         },
@@ -2990,20 +3163,19 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
     let registry = configured(db.pool.clone()).await?;
     registry.schedule(&db.pool).await?;
     let scheduled: Vec<String> = query_scalar(
-        "SELECT kind FROM outbox WHERE kind LIKE 'support.enforcement.%' ORDER BY kind",
+        r#"SELECT kind FROM outbox WHERE kind LIKE 'support.enforcement%' ORDER BY kind COLLATE "C""#,
     )
     .fetch_all(&db.pool)
     .await?;
     assert_eq!(
         scheduled,
-        [
-            "support.enforcement.expire",
-            "support.enforcement.result-overdue"
-        ]
+        ["support.enforcement-result-overdue", "support.enforcement.expire"]
     );
     db.enqueue("support.enforcement.expire", "parallel-expiry", 1)
         .await?;
-    query("DELETE FROM outbox WHERE kind NOT LIKE 'support.enforcement.%'")
+    db.enqueue("support.enforcement.result-overdue", "retained-alarm", 1)
+        .await?;
+    query("DELETE FROM outbox WHERE kind NOT LIKE 'support.enforcement%'")
         .execute(&db.pool)
         .await?;
 
@@ -3034,8 +3206,8 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
     alarm.run(&alarm_job).with_subscriber(subscriber).await?;
     assert_eq!(overdue.load(Ordering::SeqCst), 1);
 
-    assert_eq!(registry.batch(&db.pool).await?, 3);
-    assert_eq!(outbox::counts(&db.pool).await?.done, 3);
+    assert_eq!(registry.batch(&db.pool).await?, 4);
+    assert_eq!(outbox::counts(&db.pool).await?.done, 4);
     let expired: Vec<(Uuid, i64, Vec<u8>)> = outbox::query_as("SELECT sanction_stream_id,decision_revision,command FROM support_enforcement_commands WHERE intent='EXPIRE'")
         .fetch_all(&db.pool).await?;
     assert_eq!(expired.len(), 1);
@@ -3097,4 +3269,195 @@ async fn configured_worker_schedules_and_cancels_unpaid_coin_orders() -> TestRes
     ).bind(older).fetch_one(&db.pool).await?;
     assert_eq!((code.as_str(), checkout_url, audits), ("COIN_ORDER_CANCELLED", None, 1));
     db.close().await
+}
+
+#[tokio::test]
+async fn rollback_worker_preserves_new_producer_jobs_without_claiming_them() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let registry = configured(db.pool.clone()).await?;
+    db.enqueue("email.staff-invite", "invite", 5).await?;
+    db.enqueue("operations.refresh-statistics", "statistics", 1).await?;
+    db.enqueue("unknown.fixture-kind", "unknown", 5).await?;
+
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    let rows: Vec<(String, String, i32, bool, Option<String>)> =
+        outbox::query_as("SELECT kind,state,attempts,leased_until IS NULL,last_error FROM outbox ORDER BY kind")
+            .fetch_all(&db.pool)
+            .await?;
+    assert_eq!(
+        rows,
+        [
+            ("email.staff-invite".into(), "pending".into(), 0, true, None),
+            (
+                "operations.refresh-statistics".into(),
+                "pending".into(),
+                0,
+                true,
+                None,
+            ),
+            (
+                "unknown.fixture-kind".into(),
+                "dead".into(),
+                1,
+                true,
+                Some("unknown job kind: unknown.fixture-kind".into()),
+            ),
+        ]
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn missing_reset_smtp_refuses_browser_admission_but_preserves_other_jobs() -> TestResult {
+    use axum::{
+        Extension,
+        body::{Body, to_bytes},
+        extract::ConnectInfo,
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    const CASE: &str = "PORTAL_TEST_RESET_SMTP_CASE";
+    if let Ok(mode) = std::env::var(CASE) {
+        let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+        let app = crate::reset_http::configured_router(db.pool.clone()).layer(Extension(
+            ConnectInfo("127.0.0.2:2345".parse::<std::net::SocketAddr>()?),
+        ));
+        let response = app
+            .clone()
+            .oneshot(Request::get("/en/forgot-password").body(Body::empty())?)
+            .await?;
+        if mode == "invalid_override" {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(matches!(
+                configured(db.pool.clone()).await,
+                Err(error) if error.to_string() == "SMTP configuration invalid"
+            ));
+            return db.close().await;
+        }
+        let registry = configured(db.pool.clone()).await?;
+        let reset_kind = "email.password-reset";
+        if mode != "missing" {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(registry.handlers.contains_key(reset_kind));
+            assert!(registry.handlers.contains_key(oteryn_notify::EMAIL_JOB));
+            if mode == "portal_sender" {
+                query(
+                    "INSERT INTO accounts (email,password_hash,locale,status,email_verified_at)
+                     VALUES ('reset@example.test','unused','en','active',now())",
+                )
+                .execute(&db.pool)
+                .await?;
+                let cookie = response.headers()[header::SET_COOKIE]
+                    .to_str()?
+                    .split(';')
+                    .next()
+                    .ok_or("reset session cookie missing")?
+                    .to_owned();
+                let html =
+                    String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+                let csrf = html
+                    .split_once("name=\"_csrf\" value=\"")
+                    .and_then(|(_, value)| value.split_once('"'))
+                    .map(|(token, _)| token)
+                    .ok_or("reset form CSRF token missing")?;
+                let submit = |csrf| {
+                    Request::post("/en/forgot-password")
+                        .header(header::COOKIE, &cookie)
+                        .header(header::ORIGIN, "https://portal.example.test")
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(format!(
+                            "_csrf={csrf}&email=reset%40example.test"
+                        )))
+                };
+                let refused = app.clone().oneshot(submit("invalid")?).await?;
+                assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+                assert_eq!(outbox::counts(&db.pool).await?.pending, 0);
+                let accepted = app.oneshot(submit(csrf)?).await?;
+                assert_eq!(accepted.status(), StatusCode::FOUND);
+                let queued: bool = query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM outbox WHERE kind=$1 AND state='pending')",
+                )
+                .bind(reset_kind)
+                .fetch_one(&db.pool)
+                .await?;
+                assert!(queued);
+            }
+        } else {
+            assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+            assert!(registry.disabled.iter().any(|kind| kind == reset_kind));
+            let completion = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::get("/en/reset-password")
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(completion.status(), axum::http::StatusCode::OK);
+            let post = app
+                .oneshot(
+                    axum::http::Request::post("/en/forgot-password")
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(post.status(), axum::http::StatusCode::FORBIDDEN);
+            assert_eq!(outbox::counts(&db.pool).await?.pending, 0);
+            db.enqueue(reset_kind, "preserved", 5).await?;
+            db.enqueue("cleanup.tokens", "unrelated", 1).await?;
+            assert_eq!(registry.batch(&db.pool).await?, 1);
+            assert_eq!(outbox::counts(&db.pool).await?.done, 1);
+            let state: (String, i32) = outbox::query_as(
+                "SELECT state,attempts FROM outbox WHERE kind='email.password-reset'",
+            )
+            .fetch_one(&db.pool)
+            .await?;
+            assert_eq!(state, ("pending".into(), 0));
+        }
+        return db.close().await;
+    }
+
+    for mode in ["portal_sender", "configured", "invalid_override", "missing"] {
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.args([
+            "--exact",
+            "worker::tests::missing_reset_smtp_refuses_browser_admission_but_preserves_other_jobs",
+            "--nocapture",
+        ])
+        .env(CASE, mode)
+        .env_remove("OTERYN_ACCOUNT_SESSIONS")
+        .env_remove("OTERYN_ACCOUNT_LOGIN")
+        .env_remove("OTERYN_ACCOUNT_PASSKEYS")
+        .env_remove("OTERYN_ACCOUNT_CREDENTIALS")
+        .env_remove("OTERYN_ACCOUNT_EMAIL_CHANGE")
+        .env_remove(weekly::DELIVERY_MODE_ENV)
+        .env_remove("OTERYN_SMTP_TLS_MODE")
+        .env_remove("OTERYN_SMTP_PORT")
+        .env("OTERYN_ACCOUNT_PASSWORD_RESET", "true")
+        .env("OTERYN_RESET_DELIVERY_KEY", "11".repeat(32))
+        .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+        .env_remove("OTERYN_SMTP_HOST")
+        .env_remove("OTERYN_SMTP_USERNAME")
+        .env_remove("OTERYN_SMTP_PASSWORD")
+        .env_remove("OTERYN_MAIL_FROM")
+        .env_remove("OTERYN_SMTP_FROM");
+        if mode != "missing" {
+            cmd.env("OTERYN_SMTP_HOST", "smtp.example.test")
+                .env("OTERYN_SMTP_USERNAME", "fixture")
+                .env("OTERYN_SMTP_PASSWORD", "fixture")
+                .env("OTERYN_MAIL_FROM", "fixture@example.test");
+        }
+        match mode {
+            "configured" => cmd.env("OTERYN_SMTP_FROM", "security@example.test"),
+            "invalid_override" => cmd.env("OTERYN_SMTP_FROM", "invalid sender"),
+            _ => &mut cmd,
+        };
+        let output = cmd.output()?;
+        assert!(
+            output.status.success(),
+            "{mode}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
 }

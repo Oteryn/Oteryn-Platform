@@ -157,8 +157,7 @@ impl WorldStore {
         }
         sqlx::query("UPDATE world_versions SET status = 'ready', document_count = $2, updated_at = now() WHERE id = $1")
             .bind(id).bind(documents.len() as i64).execute(&mut *tx).await?;
-        sqlx::query("UPDATE world_active_version SET version_id = $1, previous_version_id = $2, updated_at = now() WHERE singleton")
-            .bind(id).bind(previous).execute(&mut *tx).await?;
+        switch_active(&mut tx, id, previous).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -170,8 +169,7 @@ impl WorldStore {
         let mut tx = self.pool.begin().await?;
         let (active, previous) = lock_active(&mut tx).await?;
         let previous = previous.ok_or(WorldError::NoPreviousVersion)?;
-        sqlx::query("UPDATE world_active_version SET version_id = $1, previous_version_id = $2, updated_at = now() WHERE singleton")
-            .bind(previous).bind(active).execute(&mut *tx).await?;
+        switch_active(&mut tx, previous, active).await?;
         tx.commit().await?;
         Ok(previous)
     }
@@ -385,4 +383,29 @@ async fn lock_active(
 ) -> Result<(Option<Uuid>, Option<Uuid>), sqlx::Error> {
     sqlx::query_as("SELECT version_id, previous_version_id FROM world_active_version WHERE singleton FOR UPDATE")
         .fetch_one(&mut **tx).await
+}
+
+/// The caller holds the active-pointer row lock. Puzzle publication takes a
+/// share lock on that same row before inserting its immutable definition.
+pub(crate) async fn switch_active(
+    tx: &mut Transaction<'_, Postgres>,
+    version: Uuid,
+    active: Option<Uuid>,
+) -> Result<(), WorldError> {
+    let result = sqlx::query(
+        "UPDATE world_active_version SET version_id=$1,previous_version_id=$2,updated_at=now()
+         WHERE singleton AND NOT EXISTS (
+            SELECT 1 FROM puzzles_daily
+            WHERE day=(clock_timestamp() AT TIME ZONE 'UTC')::date
+              AND world_version=$2 AND world_version<>$1
+         )",
+    )
+    .bind(version)
+    .bind(active)
+    .execute(&mut **tx)
+    .await?;
+    if result.rows_affected() == 0 {
+        return Err(WorldError::ReleasedPuzzles);
+    }
+    Ok(())
 }

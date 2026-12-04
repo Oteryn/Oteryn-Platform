@@ -132,6 +132,30 @@ impl Database {
         Ok(())
     }
 }
+
+fn run_with_browser_login(test: &str, enabled: bool) -> Result<bool> {
+    const CHILD: &str = "PORTAL_RECOVERY_KEY_BROWSER_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return Ok(false);
+    }
+    // The web router links its own identity library and reads the actual login
+    // flag. Set it in a child process so parallel tests keep their own settings.
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test)
+        .env(
+            "OTERYN_ACCOUNT_LOGIN",
+            if enabled { "true" } else { "false" },
+        )
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
+    Ok(true)
+}
 #[tokio::test]
 async fn normalization_and_input() -> Result {
     assert_eq!(normalize(" oteryn-ab cd_12! "), "OTERYNABCD12");
@@ -532,6 +556,12 @@ async fn postgres_browser_csrf_authorization_locales_and_rate_limit() -> Result 
 }
 #[tokio::test]
 async fn postgres_browser_recovery_success_bad_input_and_no_secret_echo() -> Result {
+    if run_with_browser_login(
+        "recovery_key::tests::postgres_browser_recovery_success_bad_input_and_no_secret_echo",
+        true,
+    )? {
+        return Ok(());
+    }
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -580,6 +610,12 @@ async fn postgres_browser_recovery_success_bad_input_and_no_secret_echo() -> Res
 
 #[tokio::test]
 async fn recovery_preserves_other_account_session() -> Result {
+    if run_with_browser_login(
+        "recovery_key::tests::recovery_preserves_other_account_session",
+        true,
+    )? {
+        return Ok(());
+    }
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let id = db.account().await?;
     let key = db.key(id).await?;
@@ -822,28 +858,6 @@ async fn pg_recovery_requests_keep_single_worker_timers_responsive() -> Result {
 }
 
 #[tokio::test]
-async fn postgres_recovery_key_generation_starts_budget_after_crypto_queue() -> Result {
-    let db = Database::new()
-        .await?
-        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
-    let id = db.account().await?;
-    let keys = db.keys();
-    let permits = ARGON2_SLOTS.acquire_many(2).await?;
-    let generation = keys.generate(id, CURRENT);
-    tokio::pin!(generation);
-    // Keep Argon2 queued past the database transaction deadline.
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(4), &mut generation)
-            .await
-            .is_err()
-    );
-    drop(permits);
-    let raw = generation.await?;
-    keys.confirm(id, CURRENT, &raw).await?;
-    db.close().await
-}
-
-#[tokio::test]
 async fn audit3_revoked_session_cannot_confirm_after_account_lock() -> Result {
     let started = std::time::Instant::now();
     let db = Database::new()
@@ -1023,4 +1037,67 @@ async fn r10_recovery_charges_shared_source_once() -> Result {
     db.close().await?;
     assert_eq!(count, 1);
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_recovery_key_generation_starts_budget_after_crypto_queue() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = db.account().await?;
+    let keys = db.keys();
+    let permits = ARGON2_SLOTS.acquire_many(2).await?;
+    let generation = keys.generate(id, CURRENT);
+    tokio::pin!(generation);
+    // Keep Argon2 queued past the database transaction deadline.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(4), &mut generation)
+            .await
+            .is_err()
+    );
+    drop(permits);
+    let raw = generation.await?;
+    assert!(matches!(
+        keys.confirm(id, "wrong password", &raw).await,
+        Err(Error::Rejected)
+    ));
+    keys.confirm(id, CURRENT, &raw).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn browser_recovery_completes_with_login_disabled() -> Result {
+    if run_with_browser_login(
+        "recovery_key::tests::browser_recovery_completes_with_login_disabled",
+        false,
+    )? {
+        return Ok(());
+    }
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = db.account().await?;
+    let key = db.key(id).await?;
+    let cookie = db.session(None).await?;
+    let form = |proof: &str| {
+        serde_urlencoded::to_string([
+            ("_csrf", "b".repeat(64)),
+            ("email", "owner@example.test".into()),
+            ("recovery_key", proof.into()),
+            ("password", NEW.into()),
+            ("password_confirmation", NEW.into()),
+        ])
+    };
+    let app = db.app();
+    let denied = app
+        .clone()
+        .oneshot(post("/pl/recovery-key", &cookie, &form("wrong key")?)?)
+        .await?;
+    assert_eq!(denied.status(), StatusCode::FOUND);
+    let success = app
+        .oneshot(post("/pl/recovery-key", &cookie, &form(&key)?)?)
+        .await?;
+    assert_eq!(success.status(), StatusCode::OK);
+    assert_eq!(success.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(!success.headers().contains_key(header::LOCATION));
+    let body = String::from_utf8(to_bytes(success.into_body(), 65536).await?.to_vec())?;
+    assert!(body.contains("Twoje nowe hasło jest aktywne."));
+    assert!(!body.contains(&key));
+    db.close().await
 }

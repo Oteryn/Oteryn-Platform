@@ -3,7 +3,7 @@
 //! transaction with [`super::ownership`]; journal rows are never ownership.
 use super::{
     LiveFeed, Ownership, OwnershipCut, account, account_epoch_with_feed, live_feed, ownership,
-    ownership_with_feed, restore_generation, shared_fences,
+    ownership_with_feed, restore_generation, shared_issuance_fence, shared_restore_fence,
 };
 use crate::items::{
     model::{self as item_model, Cut as ItemCut, Item},
@@ -67,8 +67,9 @@ impl JournalLoginAuthority {
         feed: Option<&LiveFeed>,
     ) -> Result<Option<Cut>, Error> {
         // Account (hierarchy level 3) precedes the shared issuance fence.
+        shared_restore_fence(tx).await?;
         account(tx, account_id).await?;
-        shared_fences(tx).await?;
+        shared_issuance_fence(tx).await?;
         let restored = restore_generation(tx).await?;
         let checked_feed;
         let feed = match feed {
@@ -301,8 +302,9 @@ impl JournalEvidence {
         character: Option<Uuid>,
         family: &str,
     ) -> Result<ItemScope, Error> {
+        shared_restore_fence(db).await?;
         account(db, actor).await?;
-        shared_fences(db).await?;
+        shared_issuance_fence(db).await?;
         let restored = restore_generation(db).await?;
         let cut = match character {
             None => None,
@@ -430,8 +432,9 @@ impl CollectionEvidence {
         actor: Uuid,
     ) -> Result<Vec<(Uuid, String, Uuid)>, Error> {
         store::lock_account(&mut tx, &actor.to_string()).await?;
+        shared_restore_fence(&mut tx).await?;
         collection_account(&mut tx, actor).await?;
-        shared_fences(&mut tx).await?;
+        shared_issuance_fence(&mut tx).await?;
         restore_generation(&mut tx).await?;
         let feed = live_feed(&mut tx).await?;
         account_epoch_with_feed(&mut tx, actor, &feed).await?;
@@ -477,8 +480,9 @@ impl CollectionEvidence {
             return Err(Error::Invalid);
         }
         Self::lock_bestiary(tx, actor, source).await?;
+        shared_restore_fence(tx).await?;
         collection_account(tx, actor).await?;
-        shared_fences(tx).await?;
+        shared_issuance_fence(tx).await?;
         let restored = restore_generation(tx).await?;
         let feed = live_feed(tx).await?;
         let cut = listed_collection_cut(tx, actor, character, &feed).await?;
@@ -587,8 +591,9 @@ impl CollectionEvidence {
             return Err(Error::Invalid);
         }
         store::lock_account(&mut tx, &actor.to_string()).await?;
+        shared_restore_fence(&mut tx).await?;
         collection_account(&mut tx, actor).await?;
-        shared_fences(&mut tx).await?;
+        shared_issuance_fence(&mut tx).await?;
         let restored = restore_generation(&mut tx).await?;
         let feed = live_feed(&mut tx).await?;
         let cut = listed_collection_cut(&mut tx, actor, character, &feed).await?;

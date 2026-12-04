@@ -3,7 +3,7 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -18,6 +18,11 @@ use std::{
 };
 
 mod directory;
+pub use directory::{MAX_PUBLIC_DIRECTORY_BYTES, public_directory_size};
+
+pub const MAX_DIRECTORY_WORLDS: u16 = 256;
+pub const MAX_DIRECTORY_CHANNELS: u16 = 128;
+const MAX_OWNER_CHARACTERS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct Api {
@@ -34,7 +39,11 @@ pub fn configured_router(
     accounts: Arc<dyn AccountStateLookup>,
 ) -> Router {
     let api = Api {
-        tickets: Tickets::new(pool.clone(), settings(|key| std::env::var(key).ok()), oauth),
+        tickets: Tickets::new(
+            pool.clone(),
+            Settings::configured(|key| std::env::var(key).ok()),
+            oauth,
+        ),
         projection: Some(Projection::new(
             pool.clone(),
             oteryn_characters::overview::configured_projection(),
@@ -42,12 +51,6 @@ pub fn configured_router(
         )),
     };
     router(api.clone()).merge(directory::router(api, pool))
-}
-fn settings(lookup: impl Fn(&str) -> Option<String>) -> Settings {
-    Settings {
-        enabled: lookup("PORTAL_GAME_TICKETS_ENABLED").as_deref() == Some("true"),
-        nonproduction: matches!(lookup("OTERYN_ENV").as_deref(), Some("testing" | "preprod")),
-    }
 }
 pub fn router(api: Api) -> Router {
     Router::new()
@@ -77,20 +80,28 @@ fn bearer(headers: &HeaderMap) -> Result<&str, Error> {
     if values.next().is_some() {
         return Err(Error::Unauthorized);
     }
-    let token = value.strip_prefix("Bearer ").ok_or(Error::Unauthorized)?;
-    if token.is_empty() || token.len() > 8192 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+    let (scheme, token) = value.split_once(' ').ok_or(Error::Unauthorized)?;
+    if !scheme.eq_ignore_ascii_case("bearer")
+        || token.is_empty()
+        || token.len() > 8192
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
         return Err(Error::Unauthorized);
     }
     Ok(token)
 }
+fn unauthorized(reason: &'static str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(serde_json::json!({"error": reason})),
+    )
+        .into_response()
+}
 fn failure(error: Error) -> Response {
     match error {
-        Error::Unauthorized => (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({"error": "unauthenticated"})),
-        )
-            .into_response(),
+        Error::Unauthorized => unauthorized("unauthenticated"),
         Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        // The native picker and ticket wire fixtures pin this retry hint.
         Error::RateLimited => {
             (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "30")]).into_response()
         }
@@ -107,11 +118,7 @@ async fn issue(State(api): State<Api>, headers: HeaderMap, body: Bytes) -> Respo
         Err(error) => return failure(error),
     };
     if !api.tickets.available() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            axum::Json(serde_json::json!({"error":"game_login_unavailable"})),
-        )
-            .into_response();
+        return unauthorized("game_login_unavailable");
     }
     if let Err(error) = api.tickets.account(token).await {
         return failure(error);
@@ -149,13 +156,17 @@ struct CharacterList {
     protocol_version: u8,
     characters: Vec<Character>,
 }
-async fn characters(State(api): State<Api>, headers: HeaderMap) -> Response {
+async fn characters(State(api): State<Api>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+    if uri.query().is_some() || !body.is_empty() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let token = match bearer(&headers) {
         Ok(token) => token,
         Err(error) => return failure(error),
     };
     let result = async {
-        let principal = owner_principal(&api, token).await?;
+        let principal = api.tickets.account(token).await?;
+        api.tickets.budget(token, false).await?;
         let characters = projected_characters(&api, principal).await?;
         recheck_owner(&api, token, principal).await?;
         Ok(characters)
@@ -188,12 +199,6 @@ async fn characters(State(api): State<Api>, headers: HeaderMap) -> Response {
     }
 }
 
-async fn owner_principal(api: &Api, token: &str) -> Result<Principal, Error> {
-    let principal = api.tickets.account(token).await?;
-    api.tickets.budget(token, false).await?;
-    Ok(principal)
-}
-
 async fn projected_characters(
     api: &Api,
     principal: Principal,
@@ -207,10 +212,12 @@ async fn projected_characters(
         .and_then(|time| i64::try_from(time.as_secs()).ok())
         .ok_or(Error::Unavailable)?;
     let view = projection
-        .list_characters(account, now)
+        .list_unique_characters(account, now)
         .await
         .map_err(|_| Error::Unavailable)?;
-    if view.characters.len() > 64 || !matches!(view.state, ReadState::Ready | ReadState::Missing) {
+    if view.characters.len() > MAX_OWNER_CHARACTERS
+        || !matches!(view.state, ReadState::Ready | ReadState::Missing)
+    {
         return Err(Error::Unavailable);
     }
     Ok(view.characters)

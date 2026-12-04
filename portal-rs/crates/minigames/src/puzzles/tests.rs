@@ -358,6 +358,20 @@ fn media_are_verified_and_monster_pixels_are_silhouettes() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn new_quiz_rejects_aliases_for_the_same_source() {
+    let mut quiz = definition(Uuid::now_v7(), Kind::Quiz);
+    quiz.choices[0].source.kind = "Creature".into();
+    quiz.choices[1].source.kind = "creatures".into();
+    assert!(quiz.validate_publication().is_ok());
+    quiz.choices[1].source.key = quiz.choices[0].source.key.clone();
+    assert!(
+        quiz.validate().is_ok(),
+        "previously stored choices remain readable"
+    );
+    assert!(matches!(quiz.validate_publication(), Err(Error::Invalid)));
+}
+
 #[tokio::test]
 async fn postgres_publication_is_immutable_and_validates_media_and_sources() -> TestResult {
     let Some(db) = Database::new().await? else {
@@ -457,10 +471,78 @@ async fn postgres_atlas_publication_uses_builder_commit_and_fences_active_uuid()
             .await,
         Err(Error::Unavailable)
     ));
+    assert_eq!(db.service.today(db.account).await?[0].id, id);
+    assert!(!db.service.image(db.account, id).await?.is_empty());
+    assert!(db.service.answer(db.account, id, 1).await?.correct);
+    db.world.deny("synthetic-creature", "wolf").await?;
+    assert!(matches!(
+        db.service.today(db.account).await,
+        Err(Error::Unavailable)
+    ));
+    assert!(matches!(
+        db.service.answer(db.account, id, 1).await,
+        Err(Error::Unavailable)
+    ));
     assert!(matches!(
         db.service.image(db.account, id).await,
         Err(Error::Unavailable)
     ));
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_world_switch_preserves_released_puzzles_and_rejects_mixed_days() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let replacement = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions (id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(replacement)
+        .bind(COMMIT)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO world_entities (version_id,kind,key,data,publishable) SELECT $1,kind,key,data,publishable FROM world_entities WHERE version_id=$2")
+        .bind(replacement).bind(db.version).execute(&db.pool).await?;
+    sqlx::query("UPDATE world_active_version SET previous_version_id=$1")
+        .bind(replacement)
+        .execute(&db.pool)
+        .await?;
+
+    let released = db.publish(Kind::Quiz).await?;
+    assert!(db.service.answer(db.account, released, 1).await?.correct);
+    assert!(matches!(
+        db.world.rollback().await,
+        Err(oteryn_world::WorldError::ReleasedPuzzles)
+    ));
+    let daily = db.service.today(db.account).await?;
+    assert_eq!(daily[0].id, released);
+    assert!(
+        daily[0]
+            .answer
+            .as_ref()
+            .is_some_and(|answer| answer.correct)
+    );
+    assert!(db.service.answer(db.account, released, 1).await?.replayed);
+
+    let tomorrow = db.today.next_day().ok_or("date overflow")?;
+    let staged = tomorrow.next_day().ok_or("date overflow")?;
+    db.service
+        .publish(
+            staged,
+            definition(db.version, Kind::Atlas),
+            media(Kind::Atlas),
+        )
+        .await?;
+    test_clock::set(&db.pool, tomorrow.midnight().assume_utc()).await?;
+    assert_eq!(db.world.rollback().await?, replacement);
+    assert!(matches!(
+        db.service
+            .publish(staged, definition(replacement, Kind::Quiz), None)
+            .await,
+        Err(Error::Conflict)
+    ));
+    db.service
+        .publish(tomorrow, definition(replacement, Kind::Quiz), None)
+        .await?;
+    assert_eq!(db.service.today(db.account).await?.len(), 1);
     db.close().await
 }
 
@@ -562,6 +644,21 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
         app.clone().oneshot(no_csrf).await?.status(),
         StatusCode::FORBIDDEN
     );
+    // Both publication attempts share the same canonical creature rows.
+    let mut quiz = definition(db.version, Kind::Quiz);
+    for (choice, family) in quiz.choices.iter_mut().zip(["Creature", "creatures"]) {
+        choice.source.kind = family.into();
+        sqlx::query("INSERT INTO world_entities (version_id,kind,key,data,publishable) VALUES ($1,'Creature',$2,'{}',true)")
+            .bind(db.version).bind(&choice.source.key).execute(&db.pool).await?;
+        db.world.allow(family, &choice.source.key).await?;
+    }
+    let mut duplicates = quiz.clone();
+    duplicates.choices[1].source.key = duplicates.choices[0].source.key.clone();
+    let duplicate = serde_json::json!({ "day": db.today.to_string(), "definition": duplicates });
+    assert_eq!(
+        submit(Some(editor), duplicate).await?.status(),
+        StatusCode::BAD_REQUEST
+    );
     let response = submit(Some(editor), payload.clone()).await?;
     assert_eq!(response.status(), StatusCode::CREATED);
     let response: serde_json::Value =
@@ -638,6 +735,25 @@ async fn postgres_staff_atlas_publication_requires_editorial_authority() -> Test
             })
         )]
     );
+    let mut duplicate = quiz.clone();
+    duplicate.choices[1].source.key = duplicate.choices[0].source.key.clone();
+    let quiz_payload = |definition| {
+        serde_json::json!({
+            "day": db.today.to_string(),
+            "definition": definition,
+        })
+    };
+    assert_eq!(
+        submit(Some(editor), quiz_payload(duplicate))
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        submit(Some(editor), quiz_payload(quiz)).await?.status(),
+        StatusCode::CREATED
+    );
+
     db.close().await
 }
 
@@ -859,17 +975,77 @@ async fn postgres_hidden_inactive_or_disabled_sources_fail_closed() -> TestResul
 }
 
 #[tokio::test]
+async fn postgres_landing_pages_hide_only_the_puzzle_with_a_withdrawn_source() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    sqlx::query("INSERT INTO world_entities (version_id,kind,key,data,publishable) VALUES ($1,'synthetic-creature','hare','{}',true)")
+        .bind(db.version)
+        .execute(&db.pool)
+        .await?;
+    db.world.allow("synthetic-creature", "hare").await?;
+    let monster = db.publish(Kind::Monster).await?;
+    let mut quiz = definition(db.version, Kind::Quiz);
+    quiz.question = text("Which creature has long ears?");
+    quiz.choices[1].label = text("hare");
+    quiz.choices[1].source.key = "hare".into();
+    let quiz_id = db.service.publish(db.today, quiz, None).await?;
+    assert_eq!(db.service.today(db.account).await?.len(), 2);
+
+    db.world.deny("synthetic-creature", "wolf").await?;
+    let (cookie, csrf) = db.login().await?;
+    let app = db.router();
+    for lang in ["en", "pl"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/{lang}/puzzles"))
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK, "{lang} landing page");
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&format!("/{lang}/puzzles/{quiz_id}/answer")));
+        assert!(!html.contains(&monster.to_string()));
+        assert!(!html.contains("Which creature lives here?"));
+    }
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/en/puzzles/{monster}/image"))
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    for (id, expected) in [
+        (monster, StatusCode::SERVICE_UNAVAILABLE),
+        (quiz_id, StatusCode::SEE_OTHER),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/en/puzzles/{id}/answer"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ORIGIN, "https://portal.example.invalid")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("choice=1&_csrf={csrf}")))?,
+            )
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn postgres_browser_flow_localization_csrf_bad_input_and_replay() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
     let id = db.publish(Kind::Quiz).await?;
-    let anonymous = db
-        .router()
-        .oneshot(Request::get("/en/puzzles").body(Body::empty())?)
-        .await?;
-    assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
-    assert_eq!(anonymous.headers()[header::LOCATION], "/en/login");
+    crate::browser::assert_login_availability(db.router(), "/en/puzzles").await?;
     let (cookie, csrf) = db.login().await?;
     for (lang, title) in [("en", "Daily puzzles"), ("pl", "Codzienne zagadki")] {
         let response = db

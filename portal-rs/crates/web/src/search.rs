@@ -108,11 +108,11 @@ async fn no_store(request: axum::extract::Request, next: axum::middleware::Next)
 struct Page {
     lang: &'static str,
     filters: Filters,
+    kinds: Vec<&'static str>,
     hits: Vec<Hit>,
     next: i64,
     more: bool,
     unavailable: bool,
-    kinds: Vec<&'static str>,
 }
 impl Page {
     fn t(&self, id: &str) -> String {
@@ -264,20 +264,16 @@ async fn show(
     hits.truncate(20);
     let next = filters.page.unwrap_or(1) + 1;
     let mut kinds = vec!["news", "pages", "events", "wiki"];
-    if state.world.is_some() {
-        kinds.push("world");
-    }
-    if state.characters.is_some() {
-        kinds.push("characters");
-    }
+    kinds.extend(state.world.as_ref().map(|_| "world"));
+    kinds.extend(state.characters.as_ref().map(|_| "characters"));
     let mut response = crate::render(&Page {
         lang,
         filters,
+        kinds,
         hits,
         next,
         more: more && next <= 1000,
         unavailable,
-        kinds,
     });
     if unavailable {
         *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
