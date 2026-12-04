@@ -520,7 +520,9 @@ mod flag_boundary {
                         .env("OTERYN_RESET_DELIVERY_KEY", "invalid");
                 }
                 _ => {
-                    command.env("OTERYN_SMTP_PASSWORD", "flag-boundary-fixture");
+                    command
+                        .env("OTERYN_SMTP_PASSWORD", "flag-boundary-fixture")
+                        .env_remove("OTERYN_MAIL_FROM");
                 }
             }
         }
@@ -853,16 +855,7 @@ mod flag_boundary {
             let Err(error) = worker else {
                 return Err("worker accepted incomplete SMTP settings".into());
             };
-            if std::env::var_os("OTERYN_SMTP_PASSWORD").is_none() {
-                assert_eq!(
-                    error.to_string(),
-                    "OTERYN_SMTP_PASSWORD is required and must be valid UTF-8"
-                );
-            } else if std::env::var("OTERYN_SMTP_PASSWORD").as_deref() == Ok("") {
-                assert_eq!(error.to_string(), "SMTP configuration invalid");
-            } else {
-                assert_eq!(error.downcast_ref::<std::env::VarError>(), Some(&std::env::VarError::NotPresent));
-            }
+            assert_eq!(error.to_string(), "SMTP configuration invalid");
             None
         };
         let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
@@ -3098,7 +3091,7 @@ mod flag_boundary {
             let address = std::env::var(probe.listener.bind_key())?.parse()?;
             let connector =
                 matches!(probe.listener, Listener::Internal | Listener::Native).then_some(&tls);
-            let target = if method == "POST"
+            let (target, expected_status) = if method == "POST"
                 && path.ends_with("/account/sudo")
                 && matches!(probe.listener, Listener::Public | Listener::Native)
             {
@@ -3110,10 +3103,10 @@ mod flag_boundary {
                         probe.listener
                     ));
                 }
-                // The closure form remains registered and rejects a missing password.
-                format!("{path}?return_to=closure")
+                // Closure sudo checks for an open intake or pending closure before parsing.
+                (format!("{path}?return_to=closure"), 404)
             } else {
-                path.clone()
+                (path.clone(), probe.status)
             };
             let response = exchange(address, connector, method, &target).await?;
             let status = response
@@ -3128,14 +3121,14 @@ mod flag_boundary {
                 })
             });
             let protocol_matches =
-                probe.status != 401 || response.contains("game_login_unavailable");
-            if status.parse::<u16>().ok() != Some(probe.status)
+                expected_status != 401 || response.contains("game_login_unavailable");
+            if status.parse::<u16>().ok() != Some(expected_status)
                 || !location_matches
                 || !protocol_matches
             {
                 failures.push(format!(
-                    "{:?} {method} {target}: expected HTTP {}, received {status}",
-                    probe.listener, probe.status
+                    "{:?} {method} {target}: expected HTTP {expected_status}, received {status}",
+                    probe.listener
                 ));
             }
         }

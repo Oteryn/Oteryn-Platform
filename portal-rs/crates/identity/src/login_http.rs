@@ -56,6 +56,7 @@ pub(crate) fn router(pool: PgPool, enabled: bool, sessions: SessionLayer) -> Rou
             .route("/en/login", oteryn_web::html::get(show).post(submit));
     }
     let routes = routes
+        .layer(Extension(LoginAvailability(enabled)))
         .route_layer(axum::middleware::from_fn_with_state(
             pool.clone(),
             turnstile_submission,

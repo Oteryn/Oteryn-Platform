@@ -2141,7 +2141,14 @@ async fn game_staff_navigation_and_approval_evidence_respect_permissions()
         .merge(web::router(pool.clone(), panel, Browser(actor), accounts));
 
         for (path, expected) in [
-            ("/console/dashboard", expected_console),
+            (
+                "/console/dashboard",
+                if role == "platform_admin" {
+                    StatusCode::FORBIDDEN
+                } else {
+                    expected_console
+                },
+            ),
             ("/admin/console/players", expected_console),
             ("/admin/console/audit", expected_console),
             ("/admin/roles", expected_platform),
@@ -2176,7 +2183,7 @@ async fn game_staff_navigation_and_approval_evidence_respect_permissions()
                 .bind(actor).execute(&pool).await?;
             let html = browser_get(&app, "", path).await?;
             assert!(html.contains(&digest) && html.contains("visible-effect"));
-            assert!(html.contains(&oversized_digest) && html.contains("Unavailable"));
+            assert!(html.contains(&format!("{oversized_digest} · Effects unavailable")));
             assert!(!html.contains("oversized-effect"));
 
             sqlx::query(

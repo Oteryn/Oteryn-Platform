@@ -2445,8 +2445,8 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     };
     use tracing_subscriber::{Layer, layer::SubscriberExt};
 
-    const KIND: &str = "support.enforcement.result-overdue";
-    const LEGACY_KIND: &str = "support.enforcement-result-overdue";
+    const KIND: &str = "support.enforcement-result-overdue";
+    const LEGACY_KIND: &str = "support.enforcement.result-overdue";
     const ALARM: &str = "support.enforcement_result_overdue";
     const FLAG: &str = "PORTAL_GAME_ENFORCEMENT_ENABLED";
     const CHILD: &str = "PORTAL_TEST_ENFORCEMENT_ALARM_CHILD";
@@ -2609,7 +2609,7 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     // A fresh worker and an already queued legacy kind share the durable result.
     let restored_registry = configured(db.pool.clone()).await?;
     for registry in [&registry, &restored_registry] {
-        for kind in [KIND, "support.enforcement.result-overdue"] {
+        for kind in [KIND, LEGACY_KIND] {
             registry.handlers.get(kind).ok_or("missing overdue handler")?
                 .run(&Job { id: Uuid::now_v7(), kind: kind.into(), payload: "{}".into(), attempts: 1 })
                 .await?;
@@ -3874,8 +3874,8 @@ async fn configured_enforcement_alarm_scans_history_and_recovers_after_restart()
     };
     use tracing_subscriber::{Layer, layer::SubscriberExt};
 
-    const KIND: &str = "support.enforcement.result-overdue";
-    const LEGACY_KIND: &str = "support.enforcement-result-overdue";
+    const KIND: &str = "support.enforcement-result-overdue";
+    const LEGACY_KIND: &str = "support.enforcement.result-overdue";
     const ALARM: &str = "support.enforcement_result_overdue";
     const FLAG: &str = "PORTAL_GAME_ENFORCEMENT_ENABLED";
     const CHILD: &str = "PORTAL_TEST_ENFORCEMENT_ALARM_CHILD";
@@ -3950,11 +3950,15 @@ async fn configured_enforcement_alarm_scans_history_and_recovers_after_restart()
     let late_applied = Uuid::now_v7();
     let late_pending = Uuid::now_v7();
     let older_due: Vec<_> = (1..=64).map(|_| Uuid::now_v7()).collect();
-    let mut expected: Vec<_> = older_due
+    let mut expected_scan: Vec<_> = older_due
         .iter()
-        .chain([&overdue, &late_applied, &late_pending])
+        .chain([&overdue])
         .map(Uuid::to_string)
         .collect();
+    expected_scan.sort();
+    // Late receipts record their alarms during ingestion, before the worker scans.
+    let mut expected = expected_scan.clone();
+    expected.extend([late_applied.to_string(), late_pending.to_string()]);
     expected.sort();
     // Neither a page of settled history nor the former 64-row cursor limit
     // should delay an alarm when all due candidates fit in one batch.
@@ -4060,7 +4064,7 @@ async fn configured_enforcement_alarm_scans_history_and_recovers_after_restart()
         operations.sort();
         Ok(operations)
     };
-    assert_eq!(logged()?, expected);
+    assert_eq!(logged()?, expected_scan);
     assert_eq!(journal().await?, before);
 
     // A queued legacy invocation after a worker restart shares the same
@@ -4079,7 +4083,7 @@ async fn configured_enforcement_alarm_scans_history_and_recovers_after_restart()
         .await?;
     targets.sort();
     assert_eq!(targets, expected);
-    assert_eq!(logged()?, expected);
+    assert_eq!(logged()?, expected_scan);
     assert_eq!(journal().await?, before);
     db.close().await
 }
