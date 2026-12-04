@@ -1341,10 +1341,6 @@ for (const { actor, group } of crawls) {
           }, {timeout: 65_000, intervals: [1000]}).toBeLessThanOrEqual(7);
         }
         const accountOverview = group === 'account' && url.pathname === '/account';
-        if (accountOverview || (group === 'account' && url.pathname === publicProfile)) {
-          await ensureFreshOwnership();
-          await publishPublicProfileWatermark();
-        }
         if (url.pathname === `/${locale}/characters/missing-e2e`) {
           await ensureFreshOwnership();
           await publishPublicProfileWatermark();
@@ -1365,7 +1361,7 @@ for (const { actor, group } of crawls) {
           }, {timeout: 35_000, intervals: [1000]}).toBe(false);
         }
         const missingOwnedProfile = actor === 'player' && missingProfiles.includes(url.pathname);
-        if (missingOwnedProfile) {
+        if (accountOverview || missingOwnedProfile) {
           if (!ownedProfileChecked) {
             const ownedProfile = `/${locale}/account/characters/${encodeURIComponent(ownedCharacterName)}/profile`;
             await ensureFreshOwnership();
@@ -1381,7 +1377,11 @@ for (const { actor, group } of crawls) {
             documents.add(ownedProfile);
             ownedProfileChecked = true;
           }
+          if (missingOwnedProfile) await ensureFreshOwnership();
+        }
+        if (accountOverview || (group === 'account' && url.pathname === publicProfile)) {
           await ensureFreshOwnership();
+          await publishPublicProfileWatermark();
         }
         if (group === 'account' && url.pathname === `/${locale}/account/bazaar/${missingSampleId}/report`) {
           expect((await page.request.get(url.href)).status()).toBe(404);
