@@ -523,6 +523,7 @@ function sample(route, locale) {
     .replaceAll('{kind}', route.includes('stats/rankings') ? 'yesterday' : route.includes('rankings') ? 'experience' : 'items')
     .replaceAll('{tab}', 'experience')
     .replaceAll('{title}', 'players')
+    .replace('/static/status/{asset}', '/static/status/status.css')
     .replaceAll('{slug}', route.startsWith('/admin/pages/') ? 'rules' : 'missing-e2e')
     .replace(/\{(?:floor|zoom|x|y)\}/gu, '0')
     .replace(/\{(?:name|key|family|channel|filename|\*target|\*rest)\}/gu, 'missing-e2e')
@@ -562,6 +563,7 @@ const resources = new Map([
   ['/sitemap.xml', 'application/xml'],
   ['/status/incidents.atom', 'application/atom+xml'],
   ['/static/playerdata/hunts.css', 'text/css'],
+  ['/static/status/status.css', 'text/css'],
 ]);
 const playerJson = new Set(['/account/journal/reports/notes/export', '/account/journal/reports/weekly-note/export', '/atlas/places/participation', '/atlas/private-markers']);
 
