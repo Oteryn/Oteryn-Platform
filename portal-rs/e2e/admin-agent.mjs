@@ -66,6 +66,7 @@ const results = {
   }),
   'player.inventory.get': () => ({
     items: [{ instance_id: itemId, type_id: 42, parent_id: null, location: 'bag', count: '2' }],
+    stash_balances: [],
   }),
   'sanction.list': ({ target }, accountRef, sanctionCharacter = target.character_id) => ({
     sanctions: [{
@@ -408,7 +409,7 @@ export function adminAgent({ internalPort, caFile, client, resultKey, signerKey 
   const ledger = [];
   // Workers restart between projects. A newer epoch supersedes the last hello.
   const session = { agent_id: agentId, owner_epoch: Date.now() };
-  function post(route, value) {
+  function post(route, value, operation) {
     return new Promise((resolve, reject) => {
       const body = JSON.stringify(value);
       const request = https.request({
@@ -422,7 +423,7 @@ export function adminAgent({ internalPort, caFile, client, resultKey, signerKey 
         response.on('error', reject);
         response.on('end', () => {
           if (response.statusCode !== 200) {
-            reject(new Error(`Admin Agent ${route} returned HTTP ${response.statusCode}`));
+            reject(new Error(`Admin Agent ${route}${operation ? ` (${operation})` : ''} returned HTTP ${response.statusCode}`));
             return;
           }
           try { resolve(JSON.parse(data)); } catch (error) { reject(error); }
@@ -477,7 +478,11 @@ export function adminAgent({ internalPort, caFile, client, resultKey, signerKey 
         completed_at: completed, agent_id: agentId, agent_build: build,
       };
       const signature = sign(null, signingBytes(envelope), { key: resultKey, format: 'jwk' }).toString('base64url');
-      assert.deepEqual(await post('results', { ...envelope, signature }), { status: 'recorded' });
+      const submitted = post('results', { ...envelope, signature }, request.operation);
+      if (success && request.operation === 'player.character.get' && request.target.character_id === wrongCharacterId) {
+        return submitted;
+      }
+      assert.deepEqual(await submitted, { status: 'recorded' });
       ledger.push(entry);
       return completed;
     },

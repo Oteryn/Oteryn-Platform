@@ -186,6 +186,18 @@ test('staff console forms use the authenticated Admin Agent channel', async ({ p
     await expect(deniedPage.locator('main form')).toHaveCount(0);
     expect((await auditPage.goto(url(audit, { lang }))).status()).toBe(200);
     await unavailableSection(auditPage, copy.source, copy.unavailable);
+    for (const [locale, labels] of Object.entries({
+      en: ['Edit player email address', 'Edit player display name', 'Edit player language',
+        'Edit public account association', 'Edit public status visibility', 'Edit character profile visibility'],
+      pl: ['Zmień adres e-mail gracza', 'Zmień nazwę wyświetlaną gracza', 'Zmień język gracza',
+        'Zmień publiczne powiązanie konta', 'Zmień widoczność publicznego statusu', 'Zmień widoczność profili postaci'],
+    })) {
+      expect((await managerPage.goto(url('/admin/console/access', { lang: locale }))).status()).toBe(200);
+      for (const label of labels) {
+        await expect(managerPage.getByText(`platform_admin: ${label}`, { exact: true })).toBeVisible();
+      }
+      await expect(managerPage.locator('main')).not.toContainText('players.account.edit.');
+    }
     expect(await agent.hello()).toEqual({ status: 'registered' });
     expect((await managerPage.goto(url('/admin/console/access', { lang }))).status()).toBe(200);
     for (const [, operation] of operations) {

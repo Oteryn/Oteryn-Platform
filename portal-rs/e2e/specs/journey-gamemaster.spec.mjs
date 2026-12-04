@@ -43,12 +43,19 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
       return account;
     });
 
-    const accountId = await test.step('Platform admin grants only game_master_senior through the Roles form', async () => {
+    const accountId = await test.step('Only a role manager who holds all senior GM permissions can grant the role', async () => {
       const [{id}] = await query('SELECT id FROM accounts WHERE email=$1', [account.email]);
       gmId = id;
       expect((await admin.page.goto('/admin')).status()).toBe(200);
       await admin.page.getByRole('link', {name:lang === 'pl' ? 'Role' : 'Roles', exact:true}).click();
-      await grantSeniorRole(admin.page, id);
+      await grantSeniorRole(admin.page, id, false);
+      const delegator = await bootstrapAdmin(browser, info, ['platform_admin', 'game_master_senior']);
+      try {
+        expect((await delegator.page.goto('/admin/roles')).status()).toBe(200);
+        await grantSeniorRole(delegator.page, id);
+      } finally {
+        await delegator.close();
+      }
       return id;
     });
 
@@ -121,8 +128,9 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
       expect((await page.goto(`/console/dashboard?lang=${lang}`)).status()).toBe(200);
       const nav = page.locator('header nav.op-tabs');
       await expect(nav.locator('a')).toHaveText(lang === 'pl'
-        ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych']
-        : ['Game overview', 'Worlds', 'Nodes', 'Database']);
+        ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Stan katalogów światów']
+        : ['Game overview', 'Worlds', 'Nodes', 'Database', 'World directory status']);
+      await expect(nav.locator('a').last()).toHaveAttribute('href', `/admin/${lang}/world-directories`);
       for (const op of operations) {
         await nav.locator(`a[href="/console/${op.path}?lang=${lang}"]`).click();
         const selection = page.locator('main form[method="get"]');
@@ -220,31 +228,36 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
 
     await test.step('Compare Game and Platform analytics access and cold data responses', async () => {
       const analyticsPage = admin.page;
-      expect((await analyticsPage.goto('/admin/analytics')).status()).toBe(200);
-      for (const section of analytics) {
-        const path = `/admin/analytics${section}`;
-        expect((await get(path)).status(), path).toBe(200);
-        const gameData = await get(`${path}/data`);
-        expect(gameData.status(), path).toBe(200);
-        const gameBody = await gameData.json();
-        expect(gameBody.state).toBe('unavailable');
-        if (section === '/economy') expect(gameBody.groups).toHaveLength(5);
-        await analyticsPage.locator(`main nav a[href="${path}"]`).click();
-        await expect(analyticsPage.locator('html')).toHaveAttribute('lang', lang);
-        await expect(analyticsPage.locator('main [data-state="unavailable"]')).toHaveCount(section === '/economy' ? 5 : 1);
-        const data = await analyticsPage.request.get(`${path}/data`);
-        expect(data.status()).toBe(200);
-        expect((await data.json()).state).toBe(section === '/economy' ? 'available' : 'unavailable');
-        expect(data.headers()['cache-control']).toBe('no-store, private');
-        const filter = analyticsPage.locator('main form[method="get"]');
-        await filter.locator('[name="world"]').fill('019b0760-0000-7000-8000-000000000001');
-        // Reuse the server's valid default time window so it stays within retention.
-        await filter.getByRole('button').click();
-        await expect(analyticsPage).toHaveURL(/[?&]world=019b0760-0000-7000-8000-000000000001/);
-        await expect(analyticsPage.locator('main [data-state="unavailable"]')).toHaveCount(section === '/economy' ? 5 : 1);
-        if (section !== '/economy') {
-          await expect(analyticsPage.locator('main [data-state="unavailable"]')).toContainText(unavailable);
+      const analyst = await bootstrapAdmin(browser, info, ['game_master_senior', 'game_analyst']);
+      try {
+        expect((await analyticsPage.goto('/admin/analytics')).status()).toBe(200);
+        for (const section of analytics) {
+          const path = `/admin/analytics${section}`;
+          expect((await get(path)).status(), path).toBe(403);
+          expect((await get(`${path}/data`)).status(), path).toBe(403);
+          const analystStatus = section === '/economy' ? 403 : 200;
+          expect((await analyst.page.request.get(path)).status(), path).toBe(analystStatus);
+          const gameData = await analyst.page.request.get(`${path}/data`);
+          expect(gameData.status(), path).toBe(analystStatus);
+          if (analystStatus === 200) expect((await gameData.json()).state).toBe('unavailable');
+          await analyticsPage.locator(`main nav a[href="${path}"]`).click();
+          await expect(analyticsPage.locator('html')).toHaveAttribute('lang', lang);
+          await expect(analyticsPage.locator('main [data-state="unavailable"]')).toHaveCount(section === '/economy' ? 5 : 1);
+          const data = await analyticsPage.request.get(`${path}/data`);
+          expect(data.status()).toBe(200);
+          expect((await data.json()).state).toBe(section === '/economy' ? 'available' : 'unavailable');
+          expect(data.headers()['cache-control']).toBe('no-store, private');
+          const filter = analyticsPage.locator('main form[method="get"]');
+          await filter.locator('[name="world"]').fill('019b0760-0000-7000-8000-000000000001');
+          await filter.getByRole('button').click();
+          await expect(analyticsPage).toHaveURL(/[?&]world=019b0760-0000-7000-8000-000000000001/);
+          await expect(analyticsPage.locator('main [data-state="unavailable"]')).toHaveCount(section === '/economy' ? 5 : 1);
+          if (section !== '/economy') {
+            await expect(analyticsPage.locator('main [data-state="unavailable"]')).toContainText(unavailable);
+          }
         }
+      } finally {
+        await analyst.close();
       }
     });
   } finally {

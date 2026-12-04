@@ -226,6 +226,9 @@ pub(crate) async fn view<B: Backend>(
         }
         let mut page = Page::new(lang, "players");
         page.search = can_search;
+        if !can_search {
+            page.remediation_label.clear();
+        }
         for title in ["characters", "inventory", "sanctions"] {
             page.section(title, None);
         }

@@ -31,6 +31,7 @@ termination-none = No closure scheduled
 termination-pending = Pending closure
 character-services = Character services
 character-items = Character inventory
+character-outfit = Character outfit
 market-history = Market history
 trade-history = Trade history
 create-character = Create character

@@ -27,8 +27,8 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     if (invalidFirst) {
       await submit(page, form, { code: 'invalid-code' });
       await expect(main.getByRole('alert')).toHaveText(t(
-        'Nie udało się zweryfikować żądania. Sprawdź dane i spróbuj ponownie.',
-        'The request could not be verified. Check your details and try again.'));
+        'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji, nieużytego kodu odzyskiwania albo poproś o kod e-mailem.',
+        'The code could not be verified. Try a current authenticator code, an unused recovery code, or request a code by email.'));
     }
     if (!recoveryCode) {
       await expect.poll(() => Math.floor(Date.now() / 30_000), { timeout: 35_000 }).toBeGreaterThan(lastTotpWindow);
@@ -41,7 +41,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
   await test.step('Arrive anonymously and open the news archive', async () => {
     expect((await page.goto(path(''))).status()).toBe(200);
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
-    await expect(page.locator('.hero-news h1')).toHaveText(t('Aktualności', 'News'));
+    await expect(page.locator('.hero-news').getByRole('heading', { level: 2 })).toHaveText(t('Aktualności', 'News'));
     await follow(page, path('news'), 200);
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Aktualności', 'News'));
   });
@@ -59,18 +59,20 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Status światów', 'World status'));
     await expect(main).toContainText('Local Bazaar World');
     await follow(page, path('rankings/experience'), 503, t('Ranking doświadczenia', 'Experience ranking'));
-    await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Rankingi', 'Rankings'));
+    await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Rankingi · Doświadczenie', 'Rankings · Experience'));
     await follow(page, path('wiki'), 503, 'Wiki');
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t(
       'Dane świata są obecnie niedostępne.', 'World data is currently unavailable.'));
   });
 
   await test.step('Read the getting-started guide and check client information', async () => {
-    await follow(page, path('#jak-zaczac'));
+    await follow(page, path(''));
+    await follow(page, '#jak-zaczac');
     await expect(page.locator('#start-title')).toHaveText(t('Jak zacząć grę', 'How to start playing'));
     await follow(page, path('server-information'));
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Ta strona nie została jeszcze opublikowana.', 'This page has not been published yet.'));
-    await follow(page, path('#jak-zaczac'));
+    await follow(page, path(''));
+    await follow(page, '#jak-zaczac');
   });
 
   await test.step('Fix the registration validation error and accept the legal terms', async () => {

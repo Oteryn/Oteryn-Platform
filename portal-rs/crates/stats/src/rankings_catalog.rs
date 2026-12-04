@@ -195,7 +195,7 @@ impl GrowthCatalog {
         .bind(&self.ownership_source)
         .fetch_optional(db)
         .await?
-        .ok_or(Error::Unavailable)
+        .ok_or(Error::MissingGameData)
     }
 
     async fn candidates(

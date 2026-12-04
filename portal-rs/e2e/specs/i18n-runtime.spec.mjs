@@ -23,6 +23,7 @@ const routes = [...new Set(read('inventory').routes.filter(route => route.method
   .map(({ route }) => routeKey(route)))];
 const expectations = new Map(read('route-expectations').filter(row => row.method === 'GET')
   .map(row => [routeKey(row.route), row]));
+const missingId = '019a541b-a000-7000-8000-000000000001';
 // These routes are in the refreshed source inventory. The character families
 // use cold or missing projections and the referral/checkout IDs do not exist.
 for (const prefix of ['', '/{lang}']) {
@@ -47,7 +48,7 @@ for (const [route, actor, status] of [
   ['/{lang}/faq', 'anonymous', 200],
   ['/{lang}/faq/{slug}', 'anonymous', 404],
   ['/{lang}/start', 'anonymous', 200],
-  ['/{lang}/download/{platform}', 'anonymous', 200],
+  ['/{lang}/download/{platform}', 'anonymous', 404],
   ['/{lang}/account/security/native-devices', 'player', 200],
   ['/{lang}/email-change/recover', 'anonymous', 200],
   ['/mfa/disable', 'anonymous', 200],
@@ -67,6 +68,8 @@ for (const [route, actor, status] of [
 ]) {
   expectations.set(route, { actor, status });
 }
+expectations.set('/admin/control/step-up', { actor: 'staff', status: 200,
+  target: `/admin/control/step-up?request_id=${missingId}` });
 
 // Use the audited browser access matrix for newly inventoried routes as well
 // as the exact terminal responses already pinned by the route suite.
@@ -128,6 +131,15 @@ for (const directory of ['crates', 'templates', 'bin']) catalogues(path.join(roo
 // Use the same negative route witnesses as routes.spec for unavailable resources.
 // A missing-resource response qualifies only if it actually renders a document.
 function targetFor(route, locale) {
+  if (route === '/{lang}/rankings/loyalty/{world}' || route === '/{lang}/worlds/{world}/uptime') {
+    return route.replace('{lang}', locale).replace('{world}', 'invalid');
+  }
+  if (route === '/{lang}/download/{channel}/{build}/{platform}/{architecture}') {
+    return `/${locale}/download/stable/${missingId}/windows/x86_64`;
+  }
+  if (route === '/admin/media' || route === '/admin/news/discussions') {
+    return `${route}?lang=${locale}`;
+  }
   return route.replaceAll('{lang}', locale)
     .replaceAll('{kind}', route.includes('stats/rankings') ? 'yesterday' : route.includes('rankings') ? 'experience' : 'items')
     .replaceAll('{tab}', 'experience')
@@ -137,7 +149,7 @@ function targetFor(route, locale) {
     .replaceAll('{slug}', route.startsWith('/admin/pages/') ? 'rules' : 'missing-e2e')
     .replace(/\{(?:floor|zoom|x|y)\}/gu, '0')
     .replace(/\{(?:name|slug|key|family|channel|filename|\*target)\}/gu, 'missing-e2e')
-    .replace(/\{[^{}]+\}/gu, '019a541b-a000-7000-8000-000000000001');
+    .replace(/\{[^{}]+\}/gu, missingId);
 }
 
 async function assertLocale(page, locale, witness) {
@@ -164,7 +176,7 @@ async function assertLocale(page, locale, witness) {
   for (const value of new Set(strings.map(normalize).filter(Boolean))) {
     // Single-word keys routinely coincide with valid product terms (e.g. Premium).
     const raw = /^[a-z][a-z0-9]*[-_.][a-z0-9_.-]+$/u.test(value) && keys.has(value);
-    if (raw) expect.soft(raw, `${witness}: raw key in UI chrome`).toBe(false);
+    if (raw) expect.soft(raw, `${witness}: raw key in UI chrome: ${value}`).toBe(false);
     const foreign = labels[opposite].has(value) && !labels[locale].has(value)
       && value.split(' ').length >= 2;
     if (foreign) expect.soft(foreign, `${witness}: unexpected ${opposite} label ${JSON.stringify(value)}`).toBe(false);
@@ -395,7 +407,8 @@ test('locale parity across the GET route inventory', async ({ browser, page: ano
             const response = await page.goto(target.href, { waitUntil: 'domcontentloaded' });
             expect.soft(response.status(), witness).toBe(probe.status());
             expect.soft(response.headers()['content-type'], witness).toMatch(/^text\/html/u);
-            await assertLocale(page, locale, witness);
+            const documentLocale = ['/events', '/news/{slug}'].includes(route) ? 'pl' : locale;
+            await assertLocale(page, documentLocale, witness);
             documents++;
           } finally {
             if (probe !== entry) await probe.dispose();

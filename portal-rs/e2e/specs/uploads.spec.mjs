@@ -10,7 +10,7 @@ import { disposableDatabaseUrl, password, pool, submit } from '../helpers.mjs';
 import { loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
 
 const route = '/admin/media';
-const mediaUrl = lang => lang === 'en' ? `${route}?lang=en` : route;
+const mediaUrl = lang => `${route}?lang=${lang}`;
 const form = `main form[enctype="multipart/form-data"][action^="${route}"]`;
 const maxFileBytes = 8 * 1024 * 1024;
 const file = (ext, mimeType, basename = 'editorial') => ({
@@ -223,13 +223,14 @@ test('a native upload timeout shows a localized link back to the form', async ({
   await expect(page.locator(form)).toBeVisible();
 });
 
-test('an upload filename with path segments cannot select the stored media path', async ({ page }, { project }) => {
+test('an upload filename with path segments is rejected before media is stored', async ({ page }, { project }) => {
   const lang = project.metadata.locale;
   const alt = mediaLabel();
   await openMedia(page, lang);
   const csrf = await page.locator(form).locator('input[name=_csrf]').inputValue();
-  const image = { ...png, name: '../editorial.png' };
-  expect((await postImage(page, image, alt, csrf)).status()).toBe(302);
+  expect((await postImage(page, { ...png, name: '../editorial.png' }, alt, csrf)).status()).toBe(422);
+  await expectNoMedia(alt);
+  expect((await postImage(page, png, alt, csrf)).status()).toBe(302);
   const rows = await query('SELECT id FROM media WHERE alt_text=$1', [alt]);
   expect(rows).toEqual([{ id: expect.stringMatching(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/) }]);
   const media = `${route}/${rows[0].id}`;
@@ -258,11 +259,15 @@ test('media pagination uses the selected language', async ({ page }, { project }
   );
   try {
     await openMedia(page, lang);
-    await expect(page.locator('main ul > li')).toHaveCount(100);
+    const search = page.locator('main form[role=search]');
+    await search.locator('[name=q]').fill(alt);
+    await search.getByRole('button').click();
+    const entries = page.getByRole('img', { name: alt, exact: true });
+    await expect(entries).toHaveCount(100);
     const next = page.getByRole('link', { name: lang === 'en' ? 'Next page' : 'Następna strona', exact: true });
-    await expect(next).toHaveAttribute('href', `?page=1&lang=${lang}`);
+    await expect(next).toHaveAttribute('href', `?page=1&lang=${lang}&q=${encodeURIComponent(alt)}`);
     await next.click();
-    await expect(page).toHaveURL(`${route}?page=1&lang=${lang}`);
+    await expect(page).toHaveURL(`${route}?page=1&lang=${lang}&q=${encodeURIComponent(alt)}`);
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
     await expect(page.getByRole('img', { name: alt, exact: true })).toHaveCount(1);
   } finally {

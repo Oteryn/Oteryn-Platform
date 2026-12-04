@@ -3,6 +3,7 @@ import {createHash, createHmac, randomBytes, randomUUID} from 'node:crypto';
 import {test, expect} from '../fixtures.mjs';
 import {login, logout, mailLink, register, seedPasswordRange, submit, waitForLoginBudget} from '../helpers.mjs';
 import {enrollMfa, query} from '../staff-rbac-helpers.mjs';
+import {withAtlasPublication} from '../public-depth-helpers.mjs';
 
 test('MFA aliases accept a real challenge and revoke its remembered device', async ({page}, info) => {
   const lang = info.project.metadata.locale;
@@ -86,18 +87,20 @@ test('player creates and deletes a private atlas marker with a session CSRF toke
   const before = await page.request.get(path);
   expect(before.status()).toBe(200);
   const {csrf_token} = await before.json();
-  const data = {x: 100, y: 200, floor: 7, text: 'Ledger marker'};
-  expect((await page.request.post(path, {data, headers: {origin}})).status()).toBe(403);
-  const headers = {origin, 'x-csrf-token': csrf_token};
-  const created = await page.request.post(path, {data, headers});
-  expect(created.status()).toBe(201);
-  const {id} = await created.json();
-  const read = await page.request.get(path);
-  expect(read.status()).toBe(200);
-  expect(read.headers()['cache-control']).toBe('private, no-store');
-  expect((await read.json()).markers).toEqual([{id, x: 100, y: 200, floor: 7, label: data.text}]);
-  expect((await page.request.delete(`${path}/${id}`, {headers})).status()).toBe(204);
-  expect((await (await page.request.get(path)).json()).markers).toEqual([]);
+  await withAtlasPublication(async version => {
+    const data = {version, x: 100, y: 101, floor: 7, text: 'Ledger marker'};
+    expect((await page.request.post(path, {data, headers: {origin}})).status()).toBe(403);
+    const headers = {origin, 'x-csrf-token': csrf_token};
+    const created = await page.request.post(path, {data, headers});
+    expect(created.status()).toBe(201);
+    const {id} = await created.json();
+    const read = await page.request.get(path);
+    expect(read.status()).toBe(200);
+    expect(read.headers()['cache-control']).toBe('private, no-store');
+    expect((await read.json()).markers).toEqual([{id, version, x: 100, y: 101, floor: 7, label: data.text}]);
+    expect((await page.request.delete(`${path}/${id}`, {headers})).status()).toBe(204);
+    expect((await (await page.request.get(path)).json()).markers).toEqual([]);
+  });
 });
 
 test('stats watch API rejects browser authentication for write operations', async ({page}, info) => {
@@ -122,8 +125,9 @@ test('player updates privacy with PUT and revokes other sessions through both DE
   expect((await page.request.get(privacy, {maxRedirects: 0})).status()).toBe(200);
   expect((await page.goto(privacy)).status()).toBe(200);
   const token = await page.locator('main form [name=_csrf]').inputValue();
+  const baseline = await page.locator('main form [name=baseline]').inputValue();
   const changed = await page.request.put(privacy, {
-    form: {_csrf: token, locale: lang, public_status_visible: '1'},
+    form: {_csrf: token, baseline, locale: lang, public_status_visible: '1'},
     headers: {origin}, maxRedirects: 0,
   });
   expect(changed.status()).toBe(303);
@@ -139,9 +143,10 @@ test('player updates privacy with PUT and revokes other sessions through both DE
       expect((await page.goto(`/${lang}/account/sessions`)).status()).toBe(200);
       const csrf = await page.locator('main form[action$="/others"] [name=_csrf]').inputValue();
       const revoked = await page.request.delete(target, {
-        headers: {origin, 'x-csrf-token': csrf}, maxRedirects: 0,
+        headers: {origin, 'accept-language': lang, 'x-csrf-token': csrf}, maxRedirects: 0,
       });
-      expect(revoked.status()).toBe(302);
+      expect(revoked.status()).toBe(303);
+      expect(revoked.headers().location).toBe(`/${lang}/account/sessions`);
       const denied = await other.request.get(privacy, {maxRedirects: 0});
       expect(denied.status()).toBe(303);
       expect(denied.headers().location).toBe(`/${lang}/login`);
@@ -226,7 +231,7 @@ for (const localized of [false, true]) {
     const prefix = localized ? `/${lang}` : '';
     expect((await page.goto(manage)).status()).toBe(200);
     const csrf = await page.locator('main form [name=_csrf]').inputValue();
-    const headers = {origin: new URL(page.url()).origin};
+    const headers = {origin: new URL(page.url()).origin, 'accept-language': lang};
     const form = {_csrf: csrf, current_password: account.password};
     const generated = await page.request.post(manage, {form, headers});
     expect(generated.status()).toBe(200);
@@ -305,8 +310,10 @@ test('signed unsubscribe form disables optional mail for its account', async ({p
   const target = `/${lang}/unsubscribe`;
   await logout(page, lang);
   expect((await page.goto(`${target}?token=${encodeURIComponent(`${payload}:${signature}`)}`)).status()).toBe(200);
+  const confirmation = `${target}/confirm`;
+  await expect(page.locator('main form')).toHaveAttribute('action', confirmation);
   const [response] = await Promise.all([
-    page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname === target),
+    page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname === confirmation),
     page.locator('main form button[type=submit]').click(),
   ]);
   expect(response.status()).toBe(200);

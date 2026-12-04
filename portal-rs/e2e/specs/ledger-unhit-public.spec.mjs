@@ -67,6 +67,7 @@ test('world and ranking statistics submit their filters without disclosing unava
   await page.locator('main select[name=pvp]').selectOption('open');
   const filtered = await applyFilter(page, rankings, null, null, 503);
   expect(new URL(filtered.url()).searchParams.get('pvp')).toBe('open');
+  expect(filtered.headers()['cache-control']).toContain('no-store');
   await expect(page.locator('main article')).toHaveCount(0);
 });
 
@@ -82,10 +83,19 @@ test('character history and comparison submit date filters and refuse cold proje
     await form.locator('[name=start]').fill(date);
     await form.locator('[name=end]').fill(date);
     if (path === comparePath) {
-      await form.locator('[name=ids]').fill(`${character},${uuid7()}`);
+      await form.locator('[name=first]').fill('Unlisted Aldric');
+      await form.locator('[name=second]').fill('Unlisted Beatrice');
     }
     const selected = await applyFilter(page, path, null, null, 503);
     expect(new URL(selected.url()).searchParams.get('start')).toBe(date);
+    expect(new URL(selected.url()).searchParams.get('end')).toBe(date);
+    if (path === comparePath) {
+      expect(new URL(selected.url()).searchParams.get('first')).toBe('Unlisted Aldric');
+      expect(new URL(selected.url()).searchParams.get('second')).toBe('Unlisted Beatrice');
+      const byId = await page.goto(`${comparePath}?${new URLSearchParams({ids: `${character},${uuid7()}`, start: date, end: date})}`);
+      expect(byId.status()).toBe(503);
+      expect(byId.headers()['cache-control']).toContain('no-store');
+    }
     expect(selected.headers()['cache-control']).toContain('no-store');
     await expect(page.locator('main figure, main article')).toHaveCount(0);
   }

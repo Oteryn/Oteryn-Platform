@@ -337,33 +337,6 @@ async fn page<C: Collection, P: SetPayment>(
     }
 }
 
-async fn card_names(
-    tx: &mut Transaction<'_, Postgres>,
-    lang: &str,
-    owner: Option<Uuid>,
-    ids: Option<&[Uuid]>,
-    limit: i64,
-) -> Result<BTreeMap<Uuid, String>> {
-    let rows = sqlx::query_as(
-        "SELECT c.id,c.definition->'name'->>$1 AS name FROM collection_cards c
-         JOIN world_active_version a ON a.version_id::text=c.definition->>'world_version'
-         JOIN world_entities e ON e.version_id=a.version_id AND e.kind=c.definition->>'kind'
-             AND e.key=c.definition->>'key' AND e.publishable
-         JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed
-         WHERE c.definition->'name'->>$1 IS NOT NULL
-         AND ($2::uuid IS NULL OR EXISTS(SELECT 1 FROM collection_pvp_purchases p
-                                       WHERE p.account_id=$2 AND p.cards ? c.id::text))
-         AND ($3::uuid[] IS NULL OR c.id=ANY($3)) ORDER BY c.id LIMIT $4",
-    )
-    .bind(lang)
-    .bind(owner)
-    .bind(ids)
-    .bind(limit)
-    .fetch_all(&mut **tx)
-    .await?;
-    Ok(rows.into_iter().collect())
-}
-
 #[derive(sqlx::FromRow)]
 struct OfferRow {
     id: Uuid,

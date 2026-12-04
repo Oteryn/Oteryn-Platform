@@ -25,11 +25,26 @@ for(const section of inventory.sections) test(navigationCase(section),async({pag
  page.on('console',m=>{if(m.type()==='error'&&!/^Failed to load resource: the server responded with a status of 503 \(Service Unavailable\)$/.test(m.text()))errors.push(m.text());});
  const response=await page.goto(path);
  expect(response.status(),path).toBe(unavailable.has(section.section)?503:200);
+ const landed = new URL(page.url());
  if(response.status()===503)expect(response.headers()['cache-control']).toContain('no-store');
  await assertShell(page);
  const destination = `a[href="${path}"]:not([hreflang])`;
  const currentLinks = page.locator(`header ${destination}, #podglad-konta ${destination}, footer.foot ${destination}`);
- if (section.section === 'wiki-places') {
+ if (section.section === 'account-remembered-devices') {
+   expect(landed.pathname + landed.hash).toBe(path);
+   await expect(page.locator('main h2#remembered-devices')).toBeVisible();
+   const mfa = `a[href="/${lang}/mfa"][aria-current="page"]`;
+   await expect(page.locator(`header ${mfa}, #podglad-konta ${mfa}, footer.foot ${mfa}`).first()).toBeAttached();
+   expect(await currentLinks.count()).toBeGreaterThan(0);
+ } else if (section.section === 'account-export-confirmation') {
+   expect(landed.pathname + landed.search).toBe(`/${lang}/account/sudo?return_to=export`);
+   await expect(page.locator(`main a[href="${path}"]`)).toBeVisible();
+   expect(await currentLinks.count()).toBeGreaterThan(0);
+ } else if (section.section === 'atlas-bestiary') {
+   expect(landed.pathname).toBe(path);
+   await expect(currentLinks).toHaveCount(0);
+   await expect(page.locator(`header a[href="/${lang}/atlas"][aria-current="page"]`)).toHaveCount(1);
+ } else if (section.section === 'wiki-places') {
    // The local profile has no qualified Places source. The route stays
    // addressable, and the published Wiki parent is the active destination.
    await expect(currentLinks).toHaveCount(0);

@@ -171,7 +171,11 @@ test('owner creates a character, sees Game results and reads their outfit', asyn
     await expect(owner.page.locator('main')).toContainText(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/);
     await expect(owner.page.locator('main form[method=post]')).toHaveCount(0);
     const outfit = `/${lang}/account/characters/${encodeURIComponent(name)}/outfit`;
-    await row.locator(`[href="${outfit}"]`).click();
+    const [outfitResponse] = await Promise.all([
+      owner.page.waitForResponse(response => new URL(response.url()).pathname === outfit),
+      row.locator(`a[href="${outfit}"]`).click(),
+    ]);
+    expect(outfitResponse.status()).toBe(200);
     await expect(owner.page.locator('main')).toContainText('outfit.citizen');
     expect((await other.page.request.get(outfit)).status()).toBe(404);
     await expectLoginRedirect(page, outfit, lang);

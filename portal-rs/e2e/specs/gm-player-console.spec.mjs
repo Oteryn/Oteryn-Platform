@@ -293,9 +293,14 @@ test('GM player reads use signed results from the mTLS Admin Agent', async ({pag
     const mismatch = await agent.poll(3);
     expect(mismatch).toHaveLength(1);
     expectRequest(mismatch[0], 'player.character.get', gm.accountId, wrongCharacterId);
-    await agent.answer(mismatch[0], 'success');
+    await assert.rejects(agent.answer(mismatch[0], 'success'), {
+      message: 'Admin Agent results (player.character.get) returned HTTP 400',
+    });
+    expect(await query('SELECT request_id FROM admin_control_results WHERE request_id=$1',
+      [mismatch[0].request_id])).toEqual([]);
     const rejectedProjection = await page.reload();
-    expect(rejectedProjection.status()).toBe(503);
+    expect(rejectedProjection.status()).toBe(200);
+    await expect(page.getByText(copy.unavailable, {exact: true}).first()).toBeVisible();
     expect(await rejectedProjection.text()).not.toContain(characterName);
     expect(await query("SELECT id FROM audit_log WHERE request_id=$1 AND outcome='succeeded'",
       [mismatch[0].request_id])).toEqual([]);

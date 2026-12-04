@@ -31,6 +31,7 @@ termination-none = Brak zaplanowanego zamknięcia
 termination-pending = Zamknięcie w toku
 character-services = Usługi postaci
 character-items = Ekwipunek postaci
+character-outfit = Strój postaci
 market-history = Historia rynku
 trade-history = Historia wymian
 create-character = Utwórz postać

@@ -899,10 +899,18 @@ async fn render_record(
         ));
     }
     let mut actions: Vec<(&str, &[&str])> = match area {
-        Area::Tickets => vec![
-            ("reply", &["body", "reason"]),
-            ("ticket_status", &["status", "reason"]),
-        ],
+        Area::Tickets
+            if matches!(
+                record.status.as_str(),
+                "open" | "waiting_user" | "waiting_staff"
+            ) =>
+        {
+            vec![
+                ("reply", &["body", "reason"]),
+                ("ticket_status", &["status", "reason"]),
+            ]
+        }
+        Area::Tickets => vec![("ticket_status", &["status", "reason"])],
         Area::Reports if report_status_choices(&record.status).is_empty() => vec![],
         Area::Reports => vec![("moderate", &["status", "public_outcome", "moderator_notes"])],
         Area::Enforcement => {

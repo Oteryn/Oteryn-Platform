@@ -654,6 +654,7 @@ pub(crate) struct Page {
     pub character_enforcement: Option<String>,
     pub retries: Vec<super::players::Retry>,
     pub retry_csrf: String,
+    pub retry_query: String,
     pub search: bool,
     pub csrf: String,
     pub audit_filter: Option<super::audit::Filter>,
@@ -665,7 +666,7 @@ pub(crate) struct Page {
     pub operation_label: String,
     pub target_label: String,
     pub(super) remediation: Option<super::remediation::View>,
-    remediation_label: String,
+    pub(super) remediation_label: String,
 }
 #[derive(Debug)]
 pub(crate) struct Section {
@@ -701,6 +702,7 @@ impl Page {
             character_enforcement: None,
             retries: Vec::new(),
             retry_csrf: String::new(),
+            retry_query: tr(lang, "retry-query"),
             search: false,
             csrf: String::new(),
             audit_filter: None,
@@ -769,6 +771,19 @@ impl Page {
             .into_response())
     }
 }
+fn role_permission_label(lang: &str, permission: &str) -> String {
+    let key = match permission.parse() {
+        Ok(Permission::EditPlayerEmail) => "permission-edit-player-email",
+        Ok(Permission::EditPlayerDisplayName) => "permission-edit-player-display-name",
+        Ok(Permission::EditPlayerLocale) => "permission-edit-player-locale",
+        Ok(Permission::EditPlayerPublicAccountAssociation) => "permission-edit-player-association",
+        Ok(Permission::EditPlayerPublicStatusVisible) => "permission-edit-player-status",
+        Ok(Permission::EditPlayerCharacterProfilesHidden) => "permission-edit-player-profiles",
+        _ => return permission.to_owned(),
+    };
+    tr(lang, key)
+}
+
 pub(crate) async fn page<B: Backend>(
     State(state): State<Arc<Console<B>>>,
     Extension(actor): Extension<CheckContext>,
@@ -797,7 +812,9 @@ pub(crate) async fn page<B: Backend>(
         Some(
             roles
                 .into_iter()
-                .map(|(role, permission)| format!("{role}: {permission}"))
+                .map(|(role, permission)| {
+                    format!("{role}: {}", role_permission_label(lang, &permission))
+                })
                 .collect(),
         ),
     );

@@ -100,6 +100,11 @@ const gatedListings = new Map([
   ['/highscores', ranksUnavailable],
   ...growth.map(kind => [`stats/rankings/${kind}`, growthUnavailable]),
   ...['oldest', 'anniversaries', 'sold'].map(kind => [`stats/rankings/${kind}`, unsupportedRanking]),
+  ...['name-changes', 'transfers'].map(kind => [`stats/rankings/${kind}`, {
+    ...growthUnavailable,
+    validStatus: 404,
+    notice: {pl: 'Nie znaleziono rankingu.', en: 'Ranking not found.'},
+  }]),
   ['online', {
     control: {sort: 'level'},
     notice: {pl: 'Tymczasowo niedostępne.', en: 'Temporarily unavailable.'},
@@ -128,7 +133,8 @@ const gatedListings = new Map([
     noticeCount: 2,
   }],
   ['stats/compare', {
-    notice: {pl: 'Niedostępne', en: 'Unavailable'},
+    validStatus: 404,
+    notice: {pl: 'Nie znaleziono statystyk postaci.', en: 'Character statistics not found.'},
   }],
   ['wiki/places', {
     notice: {pl: 'Brak zatwierdzonych danych.', en: 'No qualified data available.'},
@@ -145,6 +151,10 @@ const invalidMessages = [
   [/^(?:rankings\/|\/highscores$)/, {pl: 'Nieprawidłowe zapytanie', en: 'Invalid query'}],
   [/^(?:stats\/rankings\/|atlas\/delivery$)/, {pl: 'Nieprawidłowe filtry', en: 'Invalid filters'}],
   [/^stats\/compare$/, {pl: 'Nieprawidłowe zapytanie o statystyki', en: 'Invalid statistics request'}],
+  [/^stats\/world$/, {
+    pl: 'Wybierz zarejestrowany świat i zakres do 31 kolejnych dni UTC, kończący się dziś lub wcześniej.',
+    en: 'Select a registered world and up to 31 consecutive UTC dates ending today or earlier.',
+  }],
   [/^shop\/history$/, {pl: 'Sprawdź przesłane wartości.', en: 'Check the submitted values.'}],
   [/^wiki\/places$/, {
     pl: 'Wybierz obsługiwany cel, liczbę graczy i sposób sortowania.',
@@ -227,7 +237,7 @@ function expectedStatus(route, parameter, probe, gated) {
     // Punctuation and Unicode are well-formed in these bounded text fields.
     const wellFormed = probe === 'valid'
       || gated.textParameters?.includes(parameter) && boundedText.includes(probe);
-    return wellFormed ? 503 : 400;
+    return wellFormed ? (gated.validStatus ?? 503) : 400;
   }
   return acceptedProbes.get(route)?.[parameter]?.includes(probe) ? 200 : 400;
 }
@@ -291,9 +301,14 @@ async function checkRoute(page, locale, [route, parameters, required = {}, desti
           );
           expect.soft(document.markerCount, `${label} inert HTML marker in DOM`).toBe(0);
           if (status === 400) {
-            expectLocalizedError(document, expectedLocale, route, label, bazaarCursor ? bazaarRefusal : undefined);
+            if (route === 'today') {
+              expect.soft(document.lang, label).toBe(expectedLocale);
+              expect.soft(document.content, label).toContain(expectedLocale === 'pl' ? 'Dzisiaj w Oterynie' : 'Today in Oteryn');
+            } else {
+              expectLocalizedError(document, expectedLocale, route, label, bazaarCursor ? bazaarRefusal : undefined);
+            }
           }
-          if (status === 503) {
+          if (gated && status !== 400) {
             expect.soft(document.lang, label).toBe(expectedLocale);
             expect.soft(document.mainCount, `${label} unavailable page`).toBe(1);
             expect.soft(document.notices, `${label} unavailable message`).toEqual(
@@ -301,6 +316,7 @@ async function checkRoute(page, locale, [route, parameters, required = {}, desti
             );
           }
           if (response.status === 200) {
+            expect.soft(document.lang, label).toBe(expectedLocale);
             expect.soft(document.mainCount, `${label} listing content`).toBe(1);
           }
           const wikiFacet = /^wiki\/(search|items)$/.test(route)
@@ -327,6 +343,18 @@ async function checkRoute(page, locale, [route, parameters, required = {}, desti
   });
   test.info().annotations.push({type: 'query-timing', description: `${path} max ${Math.round(slowest)} ms`});
 }
+
+test('today alias validates lang while the localized path takes precedence', async ({page}, info) => {
+  const locale = info.project.metadata.locale;
+  const alternative = locale === 'pl' ? 'en' : 'pl';
+  const selected = await page.goto(`/today?lang=${alternative}`);
+  expect(selected.status()).toBe(200);
+  await expect(page.locator('html')).toHaveAttribute('lang', alternative);
+  expect((await page.goto(`/today?lang=${unknown}`)).status()).toBe(404);
+  const localized = await page.goto(`/${locale}/today?lang=${alternative}`);
+  expect(localized.status()).toBe(200);
+  await expect(page.locator('html')).toHaveAttribute('lang', locale);
+});
 
 test('wiki landing and entity aliases reject impossible pagination', async ({page}, info) => {
   const locale = info.project.metadata.locale;
@@ -478,8 +506,8 @@ async function editorialControls(page, locale) {
 }
 
 async function partyControl(page, locale) {
-  const {id} = await seedPlayer(locale);
   const marker = `Party ${randomUUID()}`;
+  const accounts = [];
   try {
     const fixtures = [
       [world, 'hunt', 50, 150, 'any'],
@@ -499,7 +527,13 @@ async function partyControl(page, locale) {
     };
     const portfolios = [];
     for (const [index, [worldId, purpose, min, max, profession]] of fixtures.entries()) {
+      const {id} = await seedPlayer(locale);
+      accounts.push(id);
       const {character, name} = await publishFixturePortfolio(id, uuid7(), worldId);
+      await query(`INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,
+        from_projection_revision,to_projection_revision,projection_epoch,recovery_generation)
+        SELECT $1,$2,$3,1,1,s.projection_revision::numeric,s.projection_epoch::numeric,1
+        FROM account_character_snapshots s WHERE s.account_id=$2`, [character, id, worldId]);
       portfolios.push({character, name, worldId});
       await query(`INSERT INTO pd_party_posts(account_id,character_id,character_name,world_id,purpose,
         min_level,max_level,profession,note,starts_at,expires_at)
@@ -527,7 +561,7 @@ async function partyControl(page, locale) {
       await expect(filtered.getByText(`${marker} ${index}`, {exact: true})).toHaveCount(0);
     }
   } finally {
-    await query('DELETE FROM pd_party_posts WHERE account_id=$1', [id]);
+    await query('DELETE FROM pd_party_posts WHERE account_id=ANY($1::uuid[])', [accounts]);
   }
 }
 

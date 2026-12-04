@@ -338,6 +338,7 @@ async fn load(
         .is_ok_and(|source| !source.is_empty());
     let items = items_source && enabled("PLAYERDATA_G10_ITEMS_ENABLED");
     let history = items_source && enabled("PLAYERDATA_G10_HISTORY_ENABLED");
+    let outfit = outfit_enabled();
     if let Some(view) = ready {
         let world_ids: Vec<_> = view
             .characters
@@ -375,6 +376,12 @@ async fn load(
                 links.push(Link {
                     url: format!("/{lang}/panel/items/{world}/{character}"),
                     label: t("character-items"),
+                });
+            }
+            if outfit && available {
+                links.push(Link {
+                    url: format!("/{lang}/account/characters/{name}/outfit"),
+                    label: t("character-outfit"),
                 });
             }
             if history && available {

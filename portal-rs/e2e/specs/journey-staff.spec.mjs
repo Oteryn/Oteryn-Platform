@@ -138,11 +138,16 @@ test('staff publish content and handle a player’s support, safety and account 
       const root = await staffActor(browser, info, null, [], contexts);
       admin = root.page;
       adminId = root.id;
+      expect(await query(
+        'INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key=ANY($2) AND built_in RETURNING role_id',
+        [adminId, ['moderator', 'game_admin', 'game_support']],
+      )).toHaveLength(3);
       await signInWithMfa(admin, lang, root.credentials, true);
       await confirmStaffPassword(admin, lang, root.credentials.password);
       await open(admin, '/admin');
       await expect(admin.locator('main h1')).toHaveText(pl ? 'Panel zespołu' : 'Staff panel');
-      await admin.locator('main a[href="/admin/roles"]').click();
+      const rolesLink = 'main a:is([href="/admin/roles"], [href^="/admin/roles?lang="])';
+      await admin.locator(rolesLink).click();
       roles = Object.fromEntries((await query('SELECT id,key FROM roles WHERE built_in')).map(row => [row.key, row.id]));
       const assignments = [
         ['content_editor', ''],
@@ -167,7 +172,7 @@ test('staff publish content and handle a player’s support, safety and account 
         evidenceLog.push(['rbac.role.granted', actors[key].id]);
         actors[key].recovery = await signInWithMfa(actors[key].page, lang, actors[key].credentials);
         await open(actors[key].page, '/admin');
-        await expect(actors[key].page.locator('main a[href="/admin/roles"]')).toHaveCount(0);
+        await expect(actors[key].page.locator(rolesLink)).toHaveCount(0);
         expect((await actors[key].page.request.get('/admin/roles')).status()).toBe(403);
       }
       const membershipForm = 'main form:has(input[name=account])';
@@ -178,7 +183,7 @@ test('staff publish content and handle a player’s support, safety and account 
       expect((await responseForForm(admin, membershipForm, { ...self, account: 'bad-id' }, admin, 'grant')).status()).toBe(422);
       await withSoleRoleHolder(roles.platform_admin, adminId, async () => {
         expect((await responseForForm(admin, membershipForm, {
-          account: adminId, role: roles.platform_admin,
+          account: adminId, role: roles.platform_admin, reason: 'role_assignment',
         }, admin, 'revoke')).status()).toBe(403);
       });
     });

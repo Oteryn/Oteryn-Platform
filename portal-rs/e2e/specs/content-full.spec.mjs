@@ -223,7 +223,7 @@ for (const [slug, route] of legalPages) {
   const save = 'button[value="save"]';
   const unpublished = 'Ta strona nie została jeszcze opublikowana.';
   const assertUnpublished = async () => {
-   await title(anonymous.page, slug === 'terms-of-service' ? 'Regulamin Oteryn' : unpublished, 'pl');
+   await title(anonymous.page, slug === 'terms-of-service' ? 'Regulamin' : unpublished, 'pl');
    await expect(anonymous.page.locator('main')).toContainText(unpublished);
    await expect(anonymous.page.locator('main')).not.toContainText(translation.title);
   };

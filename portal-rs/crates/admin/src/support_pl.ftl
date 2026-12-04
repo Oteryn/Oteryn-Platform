@@ -10,6 +10,7 @@ moderator_notes = Prywatne notatki moderatora
 close-report-notes-hint = Pozostaw pole notatek puste, aby zachować zapisane notatki. Aby je usunąć, zaznacz pole wyboru i pozostaw pole notatek puste.
 clear-report-notes = Usuń prywatne notatki moderatora
 appeal_status = Status odwołania
+choose_decision = Wybierz rozstrzygnięcie
 appeal_outcome = Publiczny wynik odwołania
 reply = Dodaj odpowiedź lub notatkę
 ticket_status = Zmień status zgłoszenia

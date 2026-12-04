@@ -83,15 +83,15 @@ async function refusedLink(page, path, fields, version, status) {
   expect(response.headers()['cache-control']).toContain('no-store');
 }
 
-async function audit(id, action, actor, reason, before, after) {
+async function audit(id, action, actor, reason, before, after, staffReason = reason) {
   const rows = await query(
-    'SELECT actor,before,after FROM audit_log WHERE target=$1 AND action=$2 ORDER BY id',
+    'SELECT actor,before,after,staff_reason FROM audit_log WHERE target=$1 AND action=$2 ORDER BY id',
     [id, action],
   );
-  expect(rows.filter(row => row.after.reason_sha256 === digest(reason))).toEqual([
-    { actor, before, after: { ...after, reason_sha256: digest(reason) } },
+  expect(rows.filter(row => row.after.lock_version === after.lock_version)).toEqual([
+    { actor, before, after, staff_reason: staffReason },
   ]);
-  expect(JSON.stringify(rows)).not.toContain(reason);
+  expect(JSON.stringify(rows.map(({before, after}) => ({before, after})))).not.toContain(reason);
 }
 
 function reportAuditState(status, lockVersion, {
@@ -183,7 +183,7 @@ test('ticket queue and moderation preserve owner privacy and refuse invalid writ
     const assignReason = unique();
     await refused(team.page, 'assign_ticket', { assignee: 'bad-id', reason: assignReason }, 422);
     await refused(team.page, 'assign_ticket', { assignee: outsiderAccount.id, reason: assignReason }, 403);
-    await refused(team.page, 'assign_ticket', { assignee: '', reason: '' }, 422);
+    await refused(team.page, 'assign_ticket', { assignee: '', reason: 'short' }, 422);
     await mutate(team.page, 'assign_ticket', { assignee: '', reason: assignReason });
     await expect(team.page.locator('main')).toContainText(team.id);
     expect(await query('SELECT assigned_to FROM tickets WHERE id=$1', [id]))
@@ -197,7 +197,7 @@ test('ticket queue and moderation preserve owner privacy and refuse invalid writ
     for (const [fields, status] of [
       [{ body: ' ', reason: replyReason }, 422],
       [{ body: 'x'.repeat(8001), reason: replyReason }, 422],
-      [{ body: reply, reason: ' ' }, 422],
+      [{ body: reply, reason: 'short' }, 422],
       [{ body: reply, reason: 'x'.repeat(501) }, 422],
       [{ body: reply, reason: replyReason, _csrf: 'invalid' }, 403],
     ]) {
@@ -300,12 +300,12 @@ test('moderation triages private reports and applies or revokes a bounded Platfo
     await audit(report.id, 'support.report_status_changed', ticketTeam.id, escalated,
       reportAuditState('submitted', 1), reportAuditState('reviewing', 2, {
         assignee: ticketTeam.id, notes: escalated,
-      }));
+      }), null);
     await audit(report.id, 'support.report_status_changed', ticketTeam.id, dismiss.moderator_notes,
       reportAuditState('reviewing', 2, { assignee: ticketTeam.id, notes: escalated }),
       reportAuditState('rejected', 3, {
         assignee: ticketTeam.id, outcome: dismiss.public_outcome, notes: dismiss.moderator_notes,
-      }));
+      }), null);
 
     await visit(moderator.page, `${sanctions}/create`, lang, pl ? 'Kary platformy' : 'Platform sanctions');
     const applied = { target: target.id, category: 'restriction', duration_hours: '3',
@@ -345,7 +345,7 @@ test('moderation triages private reports and applies or revokes a bounded Platfo
       .toHaveText(pl ? 'Zweryfikuj zgłoszone konto' : 'Verify reported account');
     await refused(ticketTeam.page, 'verify_report_target', { ...verification, target: 'bad-id' }, 422);
     await refused(ticketTeam.page, 'verify_report_target', { ...verification, target: randomUUID() }, 404);
-    await refused(ticketTeam.page, 'verify_report_target', { ...verification, reason: ' ' }, 422);
+    await refused(ticketTeam.page, 'verify_report_target', { ...verification, reason: 'short' }, 422);
     await refused(ticketTeam.page, 'verify_report_target', { ...verification, _csrf: 'invalid' }, 403);
     await refused(ticketTeam.page, 'verify_report_target', { ...verification, lock_version: '2' }, 409);
     await mutate(ticketTeam.page, 'verify_report_target', verification);
@@ -372,7 +372,7 @@ test('moderation triages private reports and applies or revokes a bounded Platfo
       }),
       reportAuditState('closed', 4, {
         assignee: dualRole.id, outcome: closure.public_outcome, notes: closure.moderator_notes,
-      }));
+      }), null);
     const history = await query(
       "SELECT before,after FROM audit_log WHERE target=$1 AND action='support.report_status_changed'",
       [report.id],
@@ -387,7 +387,7 @@ test('moderation triages private reports and applies or revokes a bounded Platfo
     await refused(dualRole.page, 'link_sanction', linking, 422);
     await visit(dualRole.page, linkedPath, lang);
     await refused(dualRole.page, 'link_sanction', { ...linking, sanction: 'bad-id' }, 422);
-    await refused(dualRole.page, 'link_sanction', { ...linking, reason: ' ' }, 422);
+    await refused(dualRole.page, 'link_sanction', { ...linking, reason: 'short' }, 422);
     await refused(dualRole.page, 'link_sanction', { ...linking, lock_version: '1' }, 409);
     await mutate(dualRole.page, 'link_sanction', linking);
     await expect(dualRole.page.locator('main')).toContainText(sanction);
