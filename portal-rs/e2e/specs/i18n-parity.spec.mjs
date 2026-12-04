@@ -587,7 +587,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (target === '/forgot-password') pathname = `/${locale}${target}`;
   if (target === '/events') pathname = '/pl/events';
   const consoleRoute = /^\/console(?:\/|$)/u.test(route);
-  if (actor === 'staff' && consoleRoute) status = 403;
+  if (actor === 'staff' && (consoleRoute || /^\/admin\/operational-mail(?:\/|$)/u.test(route))) status = 403;
   if (actor === 'anonymous') {
     if (consoleRoute) return { status: 200, pathname: '/login', document: true };
     if (signInRequired.test(route) || route === '/password/change') {
