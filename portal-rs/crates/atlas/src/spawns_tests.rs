@@ -715,9 +715,8 @@ impl crate::web::WikiLinks for BrowserWikiLinks {
         &'a self,
         kind: &'a str,
         keys: &'a [&'a str],
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = std::collections::HashSet<String>> + Send + 'a>,
-    > {
+    ) -> std::pin::Pin<Box<dyn Future<Output = std::collections::HashSet<String>> + Send + 'a>>
+    {
         Box::pin(async move {
             keys.iter()
                 .filter(|&&key| kind == "creatures" && key == "visible")
@@ -782,10 +781,10 @@ async fn browser_check(
         .layer(middleware::from_fn(
             |mut request: axum::extract::Request, next: middleware::Next| async move {
                 if request.headers().contains_key("x-atlas-test-wiki") {
-                    request.extensions_mut().insert(
-                        std::sync::Arc::new(BrowserWikiLinks)
-                            as std::sync::Arc<dyn crate::web::WikiLinks>,
-                    );
+                    request
+                        .extensions_mut()
+                        .insert(std::sync::Arc::new(BrowserWikiLinks)
+                            as std::sync::Arc<dyn crate::web::WikiLinks>);
                 }
                 next.run(request).await
             },

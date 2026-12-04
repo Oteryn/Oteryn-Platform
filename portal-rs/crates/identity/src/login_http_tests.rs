@@ -1422,7 +1422,12 @@ async fn postgres_login_returns_only_to_the_localized_create_form() -> TestResul
     for (app, entry, lang, target) in [
         (&app, "/en/login?continue=//example.invalid", "en", "/en/"),
         (&app, location, "pl", create),
-        (&mfa_app, "/en/login?continue=//example.invalid", "en", "/en/"),
+        (
+            &mfa_app,
+            "/en/login?continue=//example.invalid",
+            "en",
+            "/en/",
+        ),
         (&mfa_app, location, "pl", create),
     ] {
         let email = format!("create-{}@example.test", uuid::Uuid::now_v7());
