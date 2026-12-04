@@ -63,6 +63,7 @@ test('owner filters and compares hunts; malformed comparisons and unavailable sh
   expect((await page.goto(path)).status()).toBe(200);
   await compare.locator('[name=first]').selectOption(first);
   await compare.locator('[name=second]').selectOption(second);
+  await publishFixturePortfolio(owner, character, world);
   const [compared] = await Promise.all([
     page.waitForResponse(r => r.request().isNavigationRequest() && new URL(r.url()).pathname === `${path}/compare`),
     compare.getByRole('button').click(),
