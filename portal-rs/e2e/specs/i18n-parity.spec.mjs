@@ -5,7 +5,8 @@ import * as OTPAuth from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { login, pool, register, seedPasswordRange, submit, waitForWikiBudget } from '../helpers.mjs';
 import { catalogCommand, importGameCatalog, uuid7 } from '../staff-commerce-helpers.mjs';
-import { action, isolatedAdmin, loginWithRecoveryCode, player, query, seedAccount, unique } from '../staff-rbac-helpers.mjs';
+import { actor as bazaarActor, listing, publishFixturePortfolio } from '../game-sim-helpers.mjs';
+import { action, isolatedAdmin, loginWithRecoveryCode, player, query, seedAccount, seededAccount, unique } from '../staff-rbac-helpers.mjs';
 
 const read = (path) => fs.readFileSync(new URL(path, import.meta.url), 'utf8');
 const inventory = JSON.parse(read('../inventory.json'));
@@ -521,6 +522,7 @@ function sample(route, locale) {
     .replace(/\{(?:lang|locale|language)\}/gu, locale)
     .replaceAll('{kind}', route.includes('stats/rankings') ? 'yesterday' : route.includes('rankings') ? 'experience' : 'items')
     .replaceAll('{tab}', 'experience')
+    .replaceAll('{title}', 'players')
     .replaceAll('{slug}', route.startsWith('/admin/pages/') ? 'rules' : 'missing-e2e')
     .replace(/\{(?:floor|zoom|x|y)\}/gu, '0')
     .replace(/\{(?:name|key|family|channel|filename|\*target|\*rest)\}/gu, 'missing-e2e')
@@ -550,6 +552,8 @@ const resources = new Map([
   ['/api/v1/worlds', 'application/json'],
   ['/atlas/delivery.css', 'text/css'],
   ['/favicon.ico', 'image/svg+xml'],
+  ['/events/calendar.css', 'text/css'],
+  ['/events/upcoming.ics', 'text/calendar'],
   ['/healthz', 'text/plain'],
   ['/oauth/authorize', 'application/json'],
   ['/readyz', ''],
@@ -589,12 +593,14 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (actor === 'player') {
     if (route === '/atlas/bestiary') status = 503;
     if (consoleRoute) status = 403;
-    if (route === '/mfa/challenge') pathname = `/${lang}/`;
+    if (route === '/login' || route === '/mfa/challenge') pathname = `/${lang}/`;
     if (route === '/register') pathname = '/account';
     if (route === '/account/security') pathname = `/${lang}/password/change`;
     if (route === '/account/privacy/export') pathname = `/${lang}/account/sudo`;
   }
   if (fragments.has(route)) return { status, pathname, document: false };
+  if (route === '/status/notices') return { status: 204, pathname, mediaType: '', document: false };
+  if (route === '/events/missing-e2e/event.ics') return { status: 404, pathname, mediaType: '', document: false };
   const json = /^\/atlas\/spawns-text\/(?:pl|en)$/u.test(route) || (actor === 'player' && playerJson.has(route));
   const mediaType = json ? 'application/json' : resources.get(route);
   if (mediaType !== undefined) return { status, pathname, mediaType, document: false };
@@ -1104,7 +1110,7 @@ async function assertCheckout(page, locale, state) {
   await expect(page.locator('main h1')).toHaveText(copy('title'));
   await expect(page.locator('main dt')).toHaveText(['order', 'coins', 'price', 'status'].map(copy));
   await expect(page.locator('main dt').filter({ hasText: new RegExp(`^${copy('price')}$`, 'u') }).locator('+ dd'))
-    .toHaveText('10.00 PLN');
+    .toHaveText(locale === 'pl' ? '10,00 PLN' : '10.00 PLN');
   await expect(page.locator('main dt').filter({ hasText: new RegExp(`^${copy('status')}$`, 'u') }).locator('+ dd'))
     .toHaveText(copy(state));
   await expect(page.locator('main > p').first()).toHaveText(copy('description'));
@@ -1172,7 +1178,8 @@ test('panel detail forms return localized server validation', async ({ page, bro
       const { accountId: importer } = await seedAccount(locale, 'platform_admin');
       const candidate = importGameCatalog(importer, offer, 41);
       const [previous] = await query('SELECT catalog_revision, activated_by, updated_at::text FROM store_active_catalog WHERE id=1');
-      catalogCommand(['activate', current], staffId);
+      const request = catalogCommand(['activate', current], staffId);
+      expect(catalogCommand(['approve', request], importer)).toBe(current);
       try {
         const staged = `/admin/store-catalog?lang=${locale}`;
         await assertRouteResponse(await staff.page.goto(staged), '/admin/store-catalog');
@@ -1263,7 +1270,7 @@ const crawls = [
 ];
 for (const { actor, group } of crawls) {
   const scope = group ? `${actor} ${group}` : actor;
-  test(`${scope} HTML pages use the requested language`, async ({ page }, info) => {
+  test(`${scope} HTML pages use the requested language`, async ({ page, browser }, info) => {
     test.setTimeout(600_000);
     const locale = info.project.metadata.locale;
     const ownedCharacterName = `Parity ${uuid7()}`;
@@ -1323,7 +1330,14 @@ for (const { actor, group } of crawls) {
           await ensureFreshOwnership();
           await publishPublicProfileWatermark();
         }
-        if (url.pathname === `/${locale}/characters/missing-e2e`) await publishPublicProfileWatermark();
+        if (url.pathname === `/${locale}/characters/missing-e2e`) {
+          await ensureFreshOwnership();
+          await publishPublicProfileWatermark();
+        }
+        if (group === 'commerce' && url.pathname === `/${locale}/collection/${missingSampleId}`) {
+          const owner = await seededAccount(locale);
+          await publishFixturePortfolio(owner.id);
+        }
         if (url.pathname === `/${locale}/stats/characters/${missingSampleId}/experience` && status === 503) {
           await expect.poll(async () => {
             const [projection] = await query(`SELECT EXISTS (
@@ -1353,6 +1367,18 @@ for (const { actor, group } of crawls) {
             ownedProfileChecked = true;
           }
           await ensureFreshOwnership();
+        }
+        if (group === 'account' && url.pathname === `/${locale}/account/bazaar/${missingSampleId}/report`) {
+          expect((await page.request.get(url.href)).status()).toBe(404);
+          const seller = await bazaarActor(browser, info, { mfa: true });
+          try {
+            // The crawl player already has a portfolio from the direct projection fixture.
+            const buyer = await seededAccount(locale);
+            const active = await listing(seller, buyer, locale);
+            url.pathname = `/${locale}/account/bazaar/${active.id}/report`;
+          } finally {
+            await seller.context.close();
+          }
         }
         const contract = routeContract(url.pathname, status, actor, locale);
         const headers = {

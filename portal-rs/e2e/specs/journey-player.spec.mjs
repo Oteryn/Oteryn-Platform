@@ -60,7 +60,12 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     await expect(main).toContainText('Local Bazaar World');
     await follow(page, path('rankings/experience'), 503, t('Ranking doświadczenia', 'Experience ranking'));
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Rankingi · Doświadczenie', 'Rankings · Experience'));
-    await follow(page, path('wiki'), 503, 'Wiki');
+    await expect(page.getByRole('link', { name: 'Wiki', exact: true }).first()).toHaveAttribute('href', path('wiki'));
+    const wiki = await page.goto(path('wiki?kind=items'));
+    expect(wiki.status()).toBe(503);
+    expect(new URL(page.url()).pathname).toBe(path('wiki'));
+    expect(wiki.headers()['cache-control']).toContain('no-store');
+    await expect(page.locator('html')).toHaveAttribute('lang', lang);
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t(
       'Dane świata są obecnie niedostępne.', 'World data is currently unavailable.'));
   });
@@ -70,7 +75,8 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     await follow(page, '#jak-zaczac');
     await expect(page.locator('#start-title')).toHaveText(t('Jak zacząć grę', 'How to start playing'));
     await follow(page, path('server-information'));
-    await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Ta strona nie została jeszcze opublikowana.', 'This page has not been published yet.'));
+    await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Informacje o serwerach', 'Server information'));
+    await expect(main.locator(`a[href="/${lang}/worlds"]`)).toBeVisible();
     await follow(page, path(''));
     await follow(page, '#jak-zaczac');
   });

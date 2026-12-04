@@ -1,6 +1,6 @@
 <!doctype html>
-<html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ self.text(title) }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
-<body class="op-theme"><main class="op-panel op-stack"><h1>{{ self.text(title) }}</h1>
+<html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
+<body class="op-theme"><main class="op-panel op-stack"><h1>{{ title }}</h1>
 {% include "admin/analytics_nav.html" %}
 <form method="get" class="op-stack"><label>{% if lang == "en" %}World{% else %}Świat{% endif %}<input class="op-input" name="world" value="{{ world }}" required></label>
 <label>{% if lang == "en" %}Metric{% else %}Metryka{% endif %}<select class="op-input" name="family">

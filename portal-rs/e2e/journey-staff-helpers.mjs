@@ -241,13 +241,12 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
     }
 
     const wikiIndex = `/${locale}/wiki`;
+    expect((await visitor.request.get(`${wikiIndex}?kind=items`)).status()).toBe(503);
     const indexResponse = visitor.waitForResponse(response =>
       response.request().isNavigationRequest() && new URL(response.url()).pathname === wikiIndex);
     await visitor.locator(`footer a[href="${wikiIndex}"]`).click();
-    expect((await indexResponse).status()).toBe(503);
-    // The combined listing needs Game catalogue data. Published guides have
-    // an independent public read even when the listing cannot show a link.
-    await open(visitor, `/${locale}/wiki/articles/${key}`);
+    expect((await indexResponse).status()).toBe(200);
+    await visitor.locator(`main a[href="/${locale}/wiki/articles/${key}"]`).click();
     await verify(copy.wiki);
 
     for (const [, policy, english, polish] of legalPolicies) {
