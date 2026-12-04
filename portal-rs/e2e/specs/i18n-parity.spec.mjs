@@ -1340,8 +1340,7 @@ for (const { actor, group } of crawls) {
           }, {timeout: 65_000, intervals: [1000]}).toBeLessThanOrEqual(7);
         }
         const accountOverview = group === 'account' && url.pathname === '/account';
-        if (accountOverview) await ensureFreshOwnership();
-        if (group === 'account' && url.pathname === publicProfile) {
+        if (accountOverview || (group === 'account' && url.pathname === publicProfile)) {
           await ensureFreshOwnership();
           await publishPublicProfileWatermark();
         }
