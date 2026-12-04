@@ -207,6 +207,17 @@ async fn finish_mfa(
         assert!(html.contains("href=\"/en/register\""));
     }
 
+    if host == STAFF {
+        let other_tab = app
+            .clone()
+            .oneshot(
+                browser_request("/en/login?next=%2Fadmin%2Fclient-build", host)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(other_tab.status(), StatusCode::OK);
+    }
     let post = |path: &str, cookie: &str, data: String| {
         browser_request(path, host)
             .method(Method::POST)
@@ -383,7 +394,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .merge(oteryn_admin::console::access::configured_router(
             pool.clone(),
         )?);
-    let app = crate::mfa_http::configured(app, pool.clone(), None)?;
+    let app = crate::mfa_http::configured(app, pool.clone(), None).await?;
     let app = app.layer(middleware::from_fn_with_state(
         Shell {
             registry: oteryn_ui::Registry::default(),
@@ -391,6 +402,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         },
         shell,
     ));
+    let app = crate::registration_delivery::admission(app, true, true);
     let app = configured(oteryn_web::register::configured(app))?;
 
     let response = app
@@ -420,6 +432,43 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     assert_eq!(admin.status(), StatusCode::OK);
     staff_links_use_public_origin(&app, pool, account, &cookie).await?;
     let cookie = postgres_staff_sanction_confirmation(&app, pool, account, cookie).await?;
+    let admin = app
+        .clone()
+        .oneshot(
+            browser_request("/admin", STAFF)
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(admin.status(), StatusCode::OK);
+    let dashboard = String::from_utf8(to_bytes(admin.into_body(), 128 * 1024).await?.to_vec())?;
+    let form = dashboard
+        .split_once("action=\"/en/logout\"")
+        .ok_or("dashboard sign-out form")?
+        .1;
+    let token = csrf_token(form)?;
+    for (csrf, status) in [("bad", StatusCode::FORBIDDEN), (token, StatusCode::FOUND)] {
+        let logout = app
+            .clone()
+            .oneshot(
+                browser_request("/en/logout", STAFF)
+                    .method(Method::POST)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ORIGIN, format!("https://{STAFF}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("_csrf={csrf}")))?,
+            )
+            .await?;
+        assert_eq!(logout.status(), status);
+        if status == StatusCode::FOUND {
+            assert_eq!(logout.headers()[header::LOCATION], "/en/login");
+            assert!(
+                logout.headers()[header::SET_COOKIE]
+                    .to_str()?
+                    .contains("Max-Age=0")
+            );
+        }
+    }
 
     let path = "/admin/roles?view=active";
     let response = app
@@ -810,13 +859,16 @@ async fn auth_regression_login_recovery_links_follow_locales_hosts_and_flags() -
                 );
             }
             if enabled {
-                app = app.merge(crate::reset_http::router(
-                    pool.clone(),
-                    DeliveryKey::parse(&"11".repeat(32)).ok_or("delivery key")?,
-                    sessions,
-                    Enabled(true),
-                    true,
-                ));
+                app = app.merge(
+                    crate::reset_http::router(
+                        pool.clone(),
+                        Some(DeliveryKey::parse(&"11".repeat(32)).ok_or("delivery key")?),
+                        sessions,
+                        Enabled(true),
+                        true,
+                    )
+                    .layer(axum::Extension(oteryn_identity::login::BrowserLogin(true))),
+                );
             }
             let flags = if enabled {
                 FeatureFlags::from([FEATURE.to_owned()])

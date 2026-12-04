@@ -3,11 +3,9 @@
 {% block content %}
 <h1>{{ self.text("discussion-review") }}</h1>
 <p><a href="/admin/news/discussions?lang={{ lang }}">{{ self.text("discussion-queue") }}</a></p>
-{% if reply.open %}
-  {% if let Some(slug) = reply.slug %}
+{% if let Some(url) = discussion_url %}
   {% if let Some(title) = reply.article %}
-  <p><a href="{{ public_origin }}/en/news/{{ slug }}/discussion">{{ title }}</a></p>
-  {% endif %}
+  <p><a href="{{ url }}">{{ title }}</a></p>
   {% endif %}
 {% else %}
 <p>{{ self.text("discussion-article-unavailable") }}</p>

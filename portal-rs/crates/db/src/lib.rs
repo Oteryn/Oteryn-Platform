@@ -181,6 +181,7 @@ async fn migrate_once(pool: &PgPool) -> Result<(), MigrateError> {
     if let Some(version) = connection.dirty_version(&migrator.table_name).await? {
         return Err(MigrateError::Dirty(version));
     }
+    prepare_store_catalog(connection, &migrator).await?;
     let applied = connection
         .list_applied_migrations(&migrator.table_name)
         .await?;
@@ -290,6 +291,48 @@ async fn migrate_once(pool: &PgPool) -> Result<(), MigrateError> {
     Ok(())
 }
 
+async fn prepare_store_catalog(
+    connection: &mut PgConnection,
+    migrator: &Migrator,
+) -> Result<(), MigrateError> {
+    let offers_exist: bool = sqlx::query_scalar("SELECT to_regclass('store_offers') IS NOT NULL")
+        .fetch_one(&mut *connection)
+        .await?;
+    let legacy_version = if offers_exist {
+        sqlx::query_scalar(
+            "SELECT NOT EXISTS (SELECT FROM _sqlx_migrations WHERE version=20261112100004)",
+        )
+        .fetch_one(&mut *connection)
+        .await?
+    } else {
+        false
+    };
+    if legacy_version {
+        let mut tx = connection.begin().await?;
+        // Prevent catalogue activation or insertion while historical rows are staged.
+        sqlx::query("LOCK TABLE store_active_catalog, store_offers IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        let legacy: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM store_offers WHERE currency <> 'COINS')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if legacy {
+            sqlx::raw_sql(include_str!("store_catalog_upgrade.sql"))
+                .execute(&mut *tx)
+                .await?;
+            migrator
+                .run_direct(Some(20261203110000), &mut *tx, false)
+                .await?;
+            tx.commit().await?;
+            return Ok(());
+        }
+        tx.rollback().await?;
+    }
+    Ok(())
+}
+
 /// Readiness probe: one round trip to PostgreSQL.
 pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
     sqlx::query("SELECT 1").execute(pool).await.map(|_| ())
@@ -389,4 +432,88 @@ pub async fn protected_role_survives(
     .bind(role)
     .fetch_one(connection)
     .await
+}
+
+#[cfg(test)]
+mod store_catalog_upgrade_tests {
+    use super::*;
+    use sqlx::AssertSqlSafe;
+
+    #[tokio::test]
+    async fn postgres_migrate_preserves_legacy_store_catalog_and_enforces_active_currency()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let root = PgPool::connect(&url).await?;
+        let schema: String =
+            sqlx::query_scalar("SELECT 'store_upgrade_'||replace(uuidv7()::text,'-','')")
+                .fetch_one(&root)
+                .await?;
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&root)
+            .await?;
+        let search = schema.clone();
+        let pool = PgPoolOptions::new()
+            .after_connect(move |db, _| {
+                let search = search.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('search_path',$1,false)")
+                        .bind(search)
+                        .execute(db)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await?;
+        MIGRATOR.run_to(20261112090003, &pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO store_price_list_imports(catalog_revision,canonical_bytes,imported_by)
+             VALUES(repeat('a',64),'legacy document',uuidv7()),(repeat('b',64),'current document',uuidv7());
+             INSERT INTO store_offers(catalog_revision,offer_key,currency,unit_price,max_quantity,purchasable,canonical_bytes)
+             VALUES(repeat('a',64),'legacy','TRANSFERABLE_COINS',25,1,true,'legacy offer'),
+                   (repeat('b',64),'current','COINS',25,1,true,'current offer');
+             UPDATE store_active_catalog SET catalog_revision=repeat('a',64), activated_by=uuidv7();",
+        ).execute(&pool).await?;
+        migrate(&pool).await?;
+        migrate(&pool).await?;
+        let history: (String, Vec<u8>, Vec<u8>) = sqlx::query_as(
+            "SELECT currency,o.canonical_bytes,i.canonical_bytes
+             FROM store_offers o JOIN store_price_list_imports i USING(catalog_revision)
+             WHERE offer_key='legacy'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(
+            history,
+            (
+                "TRANSFERABLE_COINS".into(),
+                b"legacy offer".to_vec(),
+                b"legacy document".to_vec()
+            )
+        );
+        let active: Option<String> =
+            sqlx::query_scalar("SELECT catalog_revision FROM store_active_catalog")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(active, None);
+        assert!(
+            sqlx::query("UPDATE store_active_catalog SET catalog_revision=repeat('a',64)")
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+        assert!(sqlx::query("INSERT INTO store_offers(catalog_revision,offer_key,currency,unit_price,max_quantity,purchasable,canonical_bytes)
+            VALUES(repeat('b',64),'invalid','TRANSFERABLE_COINS',25,1,true,'invalid')")
+            .execute(&pool).await.is_err());
+        sqlx::query("UPDATE store_active_catalog SET catalog_revision=repeat('b',64)")
+            .execute(&pool)
+            .await?;
+        pool.close().await;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        Ok(())
+    }
 }

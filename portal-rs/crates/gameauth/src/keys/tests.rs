@@ -165,6 +165,29 @@ fn disabled_bad_input_and_unknown_state_deny() -> TestResult {
     Ok(())
 }
 #[test]
+fn release_readiness_requires_a_current_matching_active_key() -> TestResult {
+    let mut ring = ring()?;
+    let mut trust = Trust::default();
+    let key = ring.generate_next("candidate")?;
+    trust.publish(&key, 100)?;
+    assert_eq!(
+        ring.check_active_key(107, &trust),
+        Err(KeyError::InvalidState)
+    );
+    ring.activate("candidate", 107, &trust)?;
+    ring.check_active_key(107, &trust)?;
+    let published = trust
+        .0
+        .get_mut("candidate")
+        .ok_or("missing published key")?;
+    published.public_key = [0; 32];
+    assert_eq!(ring.check_active_key(107, &trust), Err(KeyError::Untrusted));
+    trust.publish(&key, 108)?;
+    assert_eq!(ring.check_active_key(107, &trust), Err(KeyError::Untrusted));
+    Ok(())
+}
+
+#[test]
 fn revoked_wrong_key_bad_replay_and_future_trust_deny() -> TestResult {
     let mut ring = ring()?;
     let mut trust = Trust::default();

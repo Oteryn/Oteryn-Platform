@@ -3,10 +3,11 @@
 use crate::worker::{Cleanup, DeliveryFuture, DeliveryOutcome, Handler, HandlerFuture, Registry};
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor, message::SinglePart};
 use oteryn_admin::{
-    rbac::staff::{self, InvitationKey},
+    rbac::staff::{self, InvitationKey, InvitationMail, InvitationMailError},
     staff_invites,
 };
 use oteryn_identity::{reset::DeliveryKey, verify::token_hash};
+use oteryn_notify::smtp::AccountMail;
 use sqlx::PgPool;
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ struct Mailer {
     smtp: AsyncSmtpTransport<Tokio1Executor>,
     from: lettre::message::Mailbox,
     origin: String,
+    invitation_key: Option<InvitationKey>,
 }
 impl std::fmt::Debug for Mailer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -46,40 +48,16 @@ fn mail_settings_present() -> bool {
         .any(|name| std::env::var_os(name).is_some())
 }
 
-fn required_mail_env(name: &str) -> Result<String, String> {
-    std::env::var(name).map_err(|_| format!("{name} is required and must be valid UTF-8"))
-}
-
 fn mail_transport() -> Result<Option<MailTransport>, Box<dyn std::error::Error>> {
     if !mail_settings_present() {
         return Ok(None);
     }
-    let host = required_mail_env("OTERYN_SMTP_HOST")?;
-    let origin = required_mail_env("OTERYN_PUBLIC_ORIGIN")?;
-    let uri: axum::http::Uri = origin
-        .parse()
-        .map_err(|_| "invalid registration mail origin")?;
-    if uri.scheme_str() != Some("https")
-        || uri.authority().is_none()
-        || uri.path() != "/"
-        || uri.query().is_some()
-    {
-        return Err("registration mail origin must be an HTTPS origin".into());
-    }
-    let smtp = oteryn_notify::smtp::transport(
-        &host,
-        required_mail_env("OTERYN_SMTP_USERNAME")?,
-        required_mail_env("OTERYN_SMTP_PASSWORD")?,
-    )
-    .map_err(|_| "SMTP configuration invalid")?;
-    let from = required_mail_env("OTERYN_MAIL_FROM")?
-        .parse()
-        .map_err(|_| "invalid registration sender address")?;
-    Ok(Some(MailTransport {
-        smtp,
+    let AccountMail {
+        transport: smtp,
         from,
-        origin: origin.trim_end_matches('/').into(),
-    }))
+        origin,
+    } = AccountMail::configured().map_err(|_| "SMTP configuration invalid")?;
+    Ok(Some(MailTransport { smtp, from, origin }))
 }
 
 pub fn staff_invite_key(pool: &PgPool) -> Option<DeliveryKey> {
@@ -181,6 +159,11 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
         smtp,
         from,
         origin,
+        invitation_key: if std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true") {
+            InvitationKey::configured()
+        } else {
+            None
+        },
     });
     let panel_enabled = std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true");
     if let Some(key) = staff_invite_key_from(panel_enabled, true, invite_key_env) {
@@ -192,9 +175,7 @@ pub fn register(registry: &mut Registry, pool: PgPool) -> Result<(), Box<dyn std
         registry.cleanup("cleanup.staff-invite-rollback", 60, invite_mailer)?;
     }
     registry.register("email.verify", mailer.clone())?;
-    if std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true")
-        && InvitationKey::configured().is_some()
-    {
+    if mailer.invitation_key.is_some() {
         registry.register(staff::MAIL_JOB, mailer.clone())?;
     }
     registry.register("email.account_exists", mailer)?;
@@ -218,33 +199,26 @@ struct InvitationPayload {
 }
 
 impl Mailer {
-    async fn prepare_invitation(
-        &self,
-        payload: InvitationPayload,
-    ) -> Result<Option<Message>, String> {
-        let key = InvitationKey::configured().ok_or("invitation mail configuration unavailable")?;
-        let mail = staff::mail(&self.pool, &key, payload.invitation, &self.origin)
-            .await
-            .map_err(|_| "invitation delivery unavailable")?;
-        mail.map(|mail| {
-            Message::builder()
-                .from(self.from.clone())
-                .to(mail
-                    .recipient
-                    .parse()
-                    .map_err(|_| "invalid invitation recipient")?)
-                .subject(mail.subject)
-                .body(mail.body)
-                .map_err(|_| "invitation message unavailable".into())
-        })
-        .transpose()
+    fn invitation_message(&self, mail: InvitationMail) -> Result<Message, String> {
+        Message::builder()
+            .from(self.from.clone())
+            .to(mail
+                .recipient
+                .parse()
+                .map_err(|_| "invalid invitation recipient")?)
+            .subject(mail.subject)
+            .singlepart(SinglePart::plain(mail.body))
+            .map_err(|_| "invitation message unavailable".into())
     }
     async fn prepare_existing(&self, payload: &ExistingPayload) -> Result<Option<Message>, String> {
-        // Primary email changes permanently advance the hold from its initial -infinity.
-        // A legacy payload has no address to match once that has happened.
+        // Legacy jobs lack a recipient snapshot. Pending signup correction can
+        // change the address without advancing the primary email change hold.
+        let Some(original_email) = payload.email.as_deref() else {
+            return Ok(None);
+        };
         let account: Option<(String, String)> = sqlx::query_as(
-            "SELECT email,locale FROM accounts WHERE id=$1 AND (lower(email)=$2 OR ($2::text IS NULL AND email_change_blocked_until='-infinity')) AND status IN ('active','pending_verification','suspended')"
-        ).bind(payload.account_id).bind(&payload.email).fetch_optional(&self.pool).await
+            "SELECT email,locale FROM accounts WHERE id=$1 AND lower(email)=$2 AND status IN ('active','pending_verification','suspended')"
+        ).bind(payload.account_id).bind(original_email).fetch_optional(&self.pool).await
             .map_err(|_| "account-exists delivery unavailable")?;
         let Some((email, locale)) = account else {
             return Ok(None);
@@ -320,26 +294,49 @@ impl Mailer {
 impl Handler for Mailer {
     fn run<'a>(&'a self, job: &'a oteryn_db::outbox::Job) -> HandlerFuture<'a> {
         Box::pin(async move {
+            match self.deliver(job).await? {
+                DeliveryOutcome::Complete => Ok(()),
+                DeliveryOutcome::Deferred => Err("invitation signing key does not match".into()),
+            }
+        })
+    }
+
+    fn deliver<'a>(&'a self, job: &'a oteryn_db::outbox::Job) -> DeliveryFuture<'a> {
+        Box::pin(async move {
             let message = if job.kind == "email.account_exists" {
                 let payload = serde_json::from_str(&job.payload)
                     .map_err(|_| "invalid account-exists payload")?;
                 self.prepare_existing(&payload).await?
             } else if job.kind == staff::MAIL_JOB {
-                let payload =
+                let payload: InvitationPayload =
                     serde_json::from_str(&job.payload).map_err(|_| "invalid invitation payload")?;
-                self.prepare_invitation(payload).await?
+                let key = self
+                    .invitation_key
+                    .as_ref()
+                    .ok_or("invitation mail configuration unavailable")?;
+                match staff::mail(&self.pool, key, payload.invitation, &self.origin).await {
+                    Ok(Some(mail)) => Some(self.invitation_message(mail)?),
+                    Ok(None) => None,
+                    Err(InvitationMailError::KeyMismatch) => {
+                        tracing::warn!(id = %job.id, "staff invitation signing key does not match; delivery deferred");
+                        return Ok(DeliveryOutcome::Deferred);
+                    }
+                    Err(InvitationMailError::Database(_)) => {
+                        return Err("invitation delivery unavailable".into());
+                    }
+                }
             } else {
                 let payload = serde_json::from_str(&job.payload)
                     .map_err(|_| "invalid verification payload")?;
                 self.prepare(&payload).await?
             };
             let Some(message) = message else {
-                return Ok(());
+                return Ok(DeliveryOutcome::Complete);
             };
             self.smtp
                 .send(message)
                 .await
-                .map(|_| ())
+                .map(|_| DeliveryOutcome::Complete)
                 .map_err(|_| "outbox mail delivery failed".into())
         })
     }
@@ -351,6 +348,104 @@ mod tests {
     use crate::reset_http::tests::db;
 
     #[tokio::test]
+    async fn r2_mail_admission_requires_the_worker_security_sender()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{
+            Router,
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        const TEST: &str =
+            "registration_delivery::tests::r2_mail_admission_requires_the_worker_security_sender";
+        if let Ok(case) = std::env::var("R2_ACCOUNT_MAIL_CASE") {
+            let pool =
+                sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+            let ready_expected = case == "valid";
+            let mut registry = Registry::default();
+            assert_eq!(
+                register(&mut registry, pool.clone()).is_ok(),
+                ready_expected
+            );
+            let mut reset_registry = Registry::default();
+            crate::reset_delivery::register(&mut reset_registry, pool)?;
+            assert_eq!(
+                reset_registry.handles("email.password-reset"),
+                ready_expected
+            );
+            assert_eq!(
+                oteryn_identity::reset::DeliveryKey::configured_for_browser().is_some(),
+                ready_expected
+            );
+            let delivery = ready();
+            let app = admission(
+                Router::new().fallback(|| async { StatusCode::OK }),
+                delivery,
+                delivery && oteryn_identity::login::enabled(),
+            );
+            for prefix in ["", "/en", "/pl"] {
+                for route in [
+                    "/register",
+                    "/verify-email/resend",
+                    "/verify-email/correct",
+                    "/verify-email",
+                ] {
+                    let response = app
+                        .clone()
+                        .oneshot(Request::post(format!("{prefix}{route}")).body(Body::empty())?)
+                        .await?;
+                    let expected = if ready_expected || route == "/verify-email" {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    };
+                    assert_eq!(response.status(), expected, "{prefix}{route}");
+                }
+            }
+            return Ok(());
+        }
+        for case in [
+            "valid",
+            "missing-sender",
+            "malformed-sender",
+            "missing-host",
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child
+                .args(["--exact", TEST])
+                .env("R2_ACCOUNT_MAIL_CASE", case)
+                .env("OTERYN_SMTP_HOST", "smtp.example.test")
+                .env("OTERYN_SMTP_USERNAME", "fixture-user")
+                .env("OTERYN_SMTP_PASSWORD", "fixture-password")
+                .env("OTERYN_SMTP_FROM", "security@example.test")
+                .env("OTERYN_MAIL_FROM", "account@example.test")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
+                .env("OTERYN_ACCOUNT_LOGIN", "true")
+                .env("OTERYN_ACCOUNT_PASSWORD_RESET", "true")
+                .env("OTERYN_RESET_DELIVERY_KEY", "11".repeat(32))
+                .env_remove("OTERYN_SMTP_PORT")
+                .env_remove("OTERYN_SMTP_TLS_MODE");
+            match case {
+                "missing-sender" => {
+                    child
+                        .env_remove("OTERYN_SMTP_FROM")
+                        .env_remove("OTERYN_MAIL_FROM");
+                }
+                "malformed-sender" => {
+                    child.env("OTERYN_SMTP_FROM", "bad");
+                }
+                "missing-host" => {
+                    child.env_remove("OTERYN_SMTP_HOST");
+                }
+                _ => {}
+            }
+            assert!(child.status()?.success(), "{case}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unavailable_delivery_blocks_resend_aliases() -> Result<(), Box<dyn std::error::Error>>
     {
         use axum::{
@@ -360,8 +455,11 @@ mod tests {
         };
         use tower::ServiceExt;
 
-        let app =
-            admission_with_readiness(Router::new().fallback(|| async { StatusCode::OK }), false);
+        let app = admission(
+            Router::new().fallback(|| async { StatusCode::OK }),
+            false,
+            false,
+        );
         for path in [
             "/verify-email/resend",
             "/en/verify-email/resend",
@@ -372,6 +470,61 @@ mod tests {
                 .oneshot(Request::post(path).body(Body::empty())?)
                 .await?;
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn signup_requires_login_and_correction_requires_delivery()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{
+            Extension, Router,
+            body::Body,
+            http::{Method, Request, StatusCode},
+        };
+        use tower::ServiceExt;
+        for (delivery, login, signup, correction) in [
+            (true, true, StatusCode::OK, StatusCode::OK),
+            (true, false, StatusCode::SERVICE_UNAVAILABLE, StatusCode::OK),
+            (
+                false,
+                true,
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let app = admission(
+                Router::new().fallback(
+                    |method: Method, Extension(signup): Extension<oteryn_web::register::SignupAvailable>| async move {
+                        if method == Method::GET && !signup.0 {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::OK
+                        }
+                    },
+                ),
+                delivery,
+                delivery && login,
+            );
+            for prefix in ["", "/en", "/pl"] {
+                for (method, path, expected) in [
+                    ("POST", "/register", signup),
+                    ("GET", "/register", signup),
+                    ("POST", "/verify-email/correct", correction),
+                    ("POST", "/verify-email", StatusCode::OK),
+                ] {
+                    let result = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method(method)
+                                .uri(format!("{prefix}{path}"))
+                                .body(Body::empty())?,
+                        )
+                        .await?;
+                    assert_eq!(result.status(), expected, "{method} {prefix}{path}");
+                }
+            }
         }
         Ok(())
     }
@@ -397,6 +550,7 @@ mod tests {
             smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
             from: "portal@example.test".parse()?,
             origin: "https://portal.example.test".into(),
+            invitation_key: None,
         };
         let raw = String::from_utf8(
             mailer
@@ -410,6 +564,8 @@ mod tests {
         assert!(raw.contains("MIME-Version: 1.0\r\n"));
         assert!(raw.contains("Content-Type: text/plain; charset=utf-8\r\n"));
         assert!(raw.contains(&format!("/pl/verify-email?token={}", payload.token)));
+        assert!(raw.contains("MIME-Version: 1.0"));
+        assert!(raw.contains("Content-Type: text/plain; charset=utf-8"));
         payload.locale = "en".into();
         assert!(mailer.prepare(&payload).await.is_err());
         payload.locale = "pl".into();
@@ -488,6 +644,7 @@ mod account_exists_tests {
             smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
             from: "portal@example.test".parse()?,
             origin: "https://portal.example.test".into(),
+            invitation_key: None,
         };
         let mut registry = Registry::default();
         registry.register("email.account_exists", Arc::new(mailer))?;
@@ -523,6 +680,7 @@ mod account_exists_tests {
             smtp: AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous("127.0.0.1").build(),
             from: "portal@example.test".parse()?,
             origin: "https://portal.example.test".into(),
+            invitation_key: None,
         };
         let payload = ExistingPayload {
             account_id: id,
@@ -533,7 +691,12 @@ mod account_exists_tests {
         // Pending jobs created by the reviewed base carry only account ID/locale.
         let legacy: ExistingPayload =
             serde_json::from_value(serde_json::json!({"account_id": id, "locale": "en"}))?;
-        assert!(mailer.prepare_existing(&legacy).await?.is_some());
+        assert!(mailer.prepare_existing(&legacy).await?.is_none());
+        // The correction route changes the address without advancing the hold.
+        sqlx::query("UPDATE accounts SET email='corrected@example.test',status='pending_verification',email_verified_at=NULL WHERE id=$1")
+            .bind(id).execute(&db.pool).await?;
+        assert!(mailer.prepare_existing(&legacy).await?.is_none());
+        assert!(mailer.prepare_existing(&payload).await?.is_none());
         sqlx::query("UPDATE accounts SET email='changed@example.test',email_change_blocked_until=now()-interval '1 day' WHERE id=$1")
             .bind(id)
             .execute(&db.pool)
@@ -560,33 +723,33 @@ mod account_exists_tests {
     }
 }
 
-/// Freeze delivery readiness at startup, before registration body/session work.
-/// Serve and worker use the identical validated configuration.
-pub fn admission(app: axum::Router) -> axum::Router {
-    let ready = mail_transport().is_ok_and(|transport| transport.is_some());
-    admission_with_readiness(app, ready)
+pub fn ready() -> bool {
+    mail_transport().is_ok_and(|transport| transport.is_some())
 }
-fn admission_with_readiness(app: axum::Router, ready: bool) -> axum::Router {
+
+/// Apply the same startup decision used by navigation. Keep delivery-dependent
+/// writes outside browser body/session processing when their consumer is off.
+pub fn admission(app: axum::Router, delivery: bool, signup: bool) -> axum::Router {
     app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| async move {
             use axum::{
                 http::{Method, StatusCode},
                 response::IntoResponse,
             };
-            if !ready
-                && request.method() == Method::POST
-                && matches!(
-                    request.uri().path(),
-                    "/register"
-                        | "/pl/register"
-                        | "/en/register"
-                        | "/verify-email/resend"
-                        | "/pl/verify-email/resend"
-                        | "/en/verify-email/resend"
-                        | "/verify-email/correct"
-                        | "/pl/verify-email/correct"
-                        | "/en/verify-email/correct"
-                )
+            let path = request.uri().path();
+            let registration = matches!(path, "/register" | "/pl/register" | "/en/register");
+            if request.method() == Method::POST
+                && ((!signup && registration)
+                    || (!delivery
+                        && matches!(
+                            path,
+                            "/verify-email/resend"
+                                | "/pl/verify-email/resend"
+                                | "/en/verify-email/resend"
+                                | "/verify-email/correct"
+                                | "/pl/verify-email/correct"
+                                | "/en/verify-email/correct"
+                        )))
             {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -597,6 +760,9 @@ fn admission_with_readiness(app: axum::Router, ready: bool) -> axum::Router {
             next.run(request).await
         },
     ))
+    .layer(axum::Extension(oteryn_web::register::SignupAvailable(
+        signup,
+    )))
 }
 
 #[cfg(test)]

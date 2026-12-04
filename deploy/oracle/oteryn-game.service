@@ -12,7 +12,9 @@ ExecStart=/usr/bin/python3 /opt/oteryn-oracle/game-supervisor.py
 Restart=on-failure
 RestartSec=30
 RestartPreventExitStatus=78
-TimeoutStopSec=90
+# Let an in-flight Compose command return before the supervisor stops Game.
+KillMode=mixed
+TimeoutStopSec=280
 
 [Install]
 WantedBy=multi-user.target

@@ -83,6 +83,8 @@ pub(super) async fn list<I: StaffSession, A: AccountStateReader>(
         && allowed(&panel, actor, Permission::RevokeStaffInvite)
             .await
             .map_err(unavailable)?;
+    let delivery_unavailable = can_create && issuance_key().is_none();
+    let can_create = can_create && !delivery_unavailable;
     let roles = if can_create {
         staff::delegable_roles(&panel.pool, actor.account)
             .await
@@ -104,6 +106,7 @@ pub(super) async fn list<I: StaffSession, A: AccountStateReader>(
     let notice = match query.result.as_deref() {
         Some("created") => Some("invite-created"),
         Some("revoked") => Some("invite-revoked"),
+        _ if delivery_unavailable => Some("invite-service-unavailable"),
         _ => None,
     };
     Ok(oteryn_web::render(&ListPage {
@@ -127,6 +130,19 @@ pub(super) struct CreateForm {
     days: i32,
 }
 
+fn issuance_key() -> Option<InvitationKey> {
+    let mail_configured = [
+        "OTERYN_SMTP_HOST",
+        "OTERYN_SMTP_USERNAME",
+        "OTERYN_SMTP_PASSWORD",
+        "OTERYN_MAIL_FROM",
+        "OTERYN_PUBLIC_ORIGIN",
+    ]
+    .into_iter()
+    .all(|setting| std::env::var_os(setting).is_some_and(|value| !value.is_empty()));
+    mail_configured.then(InvitationKey::configured).flatten()
+}
+
 pub(super) async fn create<I: StaffSession, A: AccountStateReader>(
     State(panel): State<Arc<Panel<I, A>>>,
     Extension(actor): Extension<CheckContext>,
@@ -145,16 +161,7 @@ pub(super) async fn create<I: StaffSession, A: AccountStateReader>(
             return admin_notice(lang, status, "invite-invalid-input");
         }
     };
-    let mail_configured = [
-        "OTERYN_SMTP_HOST",
-        "OTERYN_SMTP_USERNAME",
-        "OTERYN_SMTP_PASSWORD",
-        "OTERYN_MAIL_FROM",
-        "OTERYN_PUBLIC_ORIGIN",
-    ]
-    .into_iter()
-    .all(|setting| std::env::var_os(setting).is_some_and(|value| !value.is_empty()));
-    let Some(key) = InvitationKey::configured().filter(|_| mail_configured) else {
+    let Some(key) = issuance_key() else {
         return admin_notice(
             lang,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -284,6 +291,7 @@ struct Confirmation {
     csrf: String,
     role: String,
     staff_login: String,
+    registration_available: bool,
 }
 impl Confirmation {
     fn label(&self, key: &str) -> String {
@@ -334,6 +342,7 @@ fn confirmation(lang: &str) -> Result<Confirmation, StatusCode> {
         csrf: String::new(),
         role: String::new(),
         staff_login: String::new(),
+        registration_available: false,
     })
 }
 
@@ -344,13 +353,18 @@ async fn confirm(
     source: ClientSource,
     Path(lang): Path<String>,
     Query(link): Query<Link>,
+    signup: Option<Extension<oteryn_web::register::SignupAvailable>>,
 ) -> Result<Response, StatusCode> {
     let mut page = confirmation(&lang)?;
+    if link.token.is_empty() {
+        return Ok(page.response(StatusCode::OK));
+    }
     if !staff::valid_token(&link.token) {
         return Ok(page.response(StatusCode::NOT_FOUND));
     }
     let Some(account) = session.account_id().await else {
         page.message = "invite-sign-in";
+        page.registration_available = signup.is_some_and(|Extension(signup)| signup.0);
         return Ok(page.response(StatusCode::OK));
     };
     if let Err(denial) = check_link(&limiter, source, &link.token).await {
@@ -375,11 +389,11 @@ async fn confirm(
 
 async fn accept(
     State(pool): State<PgPool>,
-    Extension(staff_origin): Extension<String>,
-    Extension(session): Extension<BrowserSession>,
+    (Extension(staff_origin), Extension(session)): (Extension<String>, Extension<BrowserSession>),
     Extension(limiter): Extension<RateLimiter>,
     source: ClientSource,
     Path(lang): Path<String>,
+    signup: Option<Extension<oteryn_web::register::SignupAvailable>>,
     Form(link): Form<Link>,
 ) -> Result<Response, StatusCode> {
     let mut page = confirmation(&lang)?;
@@ -387,6 +401,7 @@ async fn accept(
         (session.account_id().await, session.identity_hash().await)
     else {
         page.message = "invite-sign-in";
+        page.registration_available = signup.is_some_and(|Extension(signup)| signup.0);
         return Ok(page.response(StatusCode::UNAUTHORIZED));
     };
     if !staff::valid_token(&link.token) {

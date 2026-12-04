@@ -1023,7 +1023,16 @@ pub(super) fn failure(locale: Locale, error: Error) -> Response {
         _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
     // Only repository-owned Fluent resources are interpolated.
-    (status,axum::response::Html(format!("<!doctype html><html lang=\"{}\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><main><h1>{}</h1><a href=\"/admin/commerce\">{}</a></main></html>",locale.0,locale.text(key),locale.text("back")))).into_response()
+    let message = locale.text(key);
+    (
+        status,
+        axum::response::Html(format!(
+            "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{message}</title></head><body><main><h1>{message}</h1><a href=\"/admin/commerce\">{}</a></main></body></html>",
+            locale.0,
+            locale.text("back"),
+        )),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

@@ -304,6 +304,7 @@ async fn revoke(
     Ok(response)
 }
 async fn recover(
+    login: Option<Extension<crate::login::BrowserLogin>>,
     Extension(value): Extension<RecoveryKeys>,
     Extension(context): Extension<BrowserContext>,
     enabled: Option<Extension<Enabled>>,
@@ -333,7 +334,19 @@ async fn recover(
             if let Err(response) = (context.flash)("recovered", Some(recovered)).await {
                 return Ok(response);
             }
-            redirect(&format!("/{}/login", context.language))
+            if login
+                .map(|v| v.0)
+                .unwrap_or_else(crate::login::BrowserLogin::configured)
+                .0
+            {
+                redirect(&format!("/{}/login", context.language))
+            } else {
+                crate::login::recovery_completion(
+                    context.language,
+                    &text(context.language, "title"),
+                    &text(context.language, "recovery-completed"),
+                )
+            }
         }
         Err(error) => failure(error, &context, "recover").await,
     }

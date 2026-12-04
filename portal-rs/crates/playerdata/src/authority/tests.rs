@@ -2050,6 +2050,78 @@ async fn postgres_pd2_02_upgrade_recovers_acknowledged_transfer_purges() {
 }
 
 #[tokio::test]
+async fn round3_journal_admission_waits_for_restore_before_publication() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::open().await.expect("test database required");
+    db.account(SELLER, "1", "1").await;
+    let mut disposition = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+        .execute(&mut *disposition)
+        .await
+        .unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *disposition)
+        .await
+        .unwrap();
+    let pool = db.pool.clone();
+    let admission = tokio::spawn(async move {
+        let mut tx = pool.begin().await.unwrap();
+        let scope = Scope {
+            authority: "test".into(),
+            account: SELLER.into(),
+            world: None,
+            character: None,
+            character_revision: None,
+            projection_revision: None,
+            from_projection_revision: None,
+            epoch: None,
+            recovery: "0".into(),
+            family: "ITEMS".into(),
+        };
+        assert!(matches!(admit(&mut tx, &scope).await, Ok(Admission::Owner)));
+        tx.commit().await.unwrap();
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("admission did not reach the restore fence");
+    // The staff disposition locks its account and publication in this order.
+    sqlx::query("SELECT id FROM accounts WHERE id=$1::text::uuid FOR SHARE")
+        .bind(SELLER)
+        .execute(&mut *disposition)
+        .await
+        .unwrap();
+    let available: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(22_005_160_000_i64)
+        .fetch_one(&mut *disposition)
+        .await
+        .unwrap();
+    disposition.commit().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), admission)
+        .await
+        .expect("admission did not finish after the restore fence was released")
+        .unwrap();
+    assert!(
+        available,
+        "the admission held publication while waiting for the staff disposition"
+    );
+    db.close().await;
+}
+
+#[tokio::test]
 async fn drc_creation_account_precedes_admission_issuance_fence() {
     let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Some(db) = Db::open().await else { return };

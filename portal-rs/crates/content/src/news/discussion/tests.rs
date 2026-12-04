@@ -1,8 +1,9 @@
 use super::*;
 use axum::{
     body::Body,
-    http::{Request, StatusCode},
+    http::{Request, StatusCode, header},
 };
+use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use tower::ServiceExt;
 
@@ -161,7 +162,53 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
         .fetch_one(pool)
         .await?;
 
-    let app = super::super::public_router(pool.clone());
+    let app = super::super::configured_router_from(pool.clone(), &|key| match key {
+        "OTERYN_PUBLIC_ORIGIN" => Some("https://players.example.test/".into()),
+        "OTERYN_ADMIN_PANEL" => Some("true".into()),
+        "OTERYN_ADMIN_HOST" => Some("staff.example.test".into()),
+        "OTERYN_MFA_KEY" => Some("11".repeat(32)),
+        _ => None,
+    })?;
+    let staff_path = format!("/admin/news/discussions/{id}?lang=pl");
+    let visit_review = async |host, cookie: &str| {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&staff_path)
+                    .header(header::HOST, host)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        Ok::<_, Box<dyn std::error::Error>>(response)
+    };
+    let anonymous = visit_review("staff.example.test", "").await?;
+    assert_eq!(anonymous.status(), StatusCode::SEE_OTHER);
+
+    let bearer = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
+         VALUES($1,now()+interval '1 hour',now()+interval '1 day','discussion-review',$2)",
+    )
+    .bind(Sha256::digest(bearer.as_bytes()).to_vec())
+    .bind("a".repeat(64))
+    .execute(pool)
+    .await?;
+    let cookie = format!("{}={bearer}", oteryn_web::session::COOKIE_NAME);
+    crate::test_staff::browser(pool, editor.account, &cookie).await?;
+    let wrong_host = visit_review("players.example.test", &cookie).await?;
+    assert_eq!(wrong_host.status(), StatusCode::NOT_FOUND);
+    let review = visit_review("staff.example.test", &cookie).await?;
+    assert_eq!(review.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(review.into_body(), 64 * 1024).await?;
+    let href = format!("https://players.example.test/en/news/{slug}/discussion");
+    assert!(String::from_utf8_lossy(&html).contains(&format!("href=\"{href}\"")));
+    let linked = app
+        .clone()
+        .oneshot(Request::get(&href).body(Body::empty())?)
+        .await?;
+    assert_eq!(linked.status(), StatusCode::OK);
+
     let encoded = "A reply with 2 &#60; 3";
     for lang in ["en", "pl"] {
         let response = app
@@ -298,6 +345,11 @@ async fn lifecycle(pool: &PgPool) -> TestResult {
     .bind(slug)
     .execute(pool)
     .await?;
+    let review = visit_review("staff.example.test", &cookie).await?;
+    assert_eq!(review.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(review.into_body(), 64 * 1024).await?;
+    assert!(!String::from_utf8_lossy(&html).contains(&href));
+
     let expired = app
         .clone()
         .oneshot(Request::get(format!("/en/news/{slug}/discussion")).body(Body::empty())?)

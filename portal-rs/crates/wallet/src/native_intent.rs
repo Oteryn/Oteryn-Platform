@@ -307,13 +307,18 @@ impl IssueRequest {
         .fetch_optional(&mut *tx)
         .await?;
         let intent = existing.unwrap_or_else(Uuid::now_v7);
-        let Value::Object(mut members) = self.value else {
+        let Value::Object(members) = self.value else {
             return Err(Refusal::InvalidIdentifier.into());
         };
-        members.push(("intent_id".into(), text(intent)));
-        members.push(("session_id".into(), text(self.session.family)));
-        let value = Value::Object(members);
-        let bytes = canonical::encode(&value).map_err(|_| Refusal::InvalidIdentifier)?;
+        let request_with_proof = |intent| {
+            let mut fields = members.clone();
+            fields.push(("intent_id".into(), text(intent)));
+            fields.push(("session_id".into(), text(self.session.family)));
+            let value = Value::Object(fields);
+            let bytes = canonical::encode(&value).map_err(|_| Refusal::InvalidIdentifier)?;
+            Ok::<_, Error>((value, bytes))
+        };
+        let (mut value, bytes) = request_with_proof(intent)?;
         let binding = op_auth::Binding {
             operation: scope.operation,
             effect: op_auth::Effect::BrowserTransfer,
@@ -324,21 +329,13 @@ impl IssueRequest {
         };
         if existing.is_none() {
             // The mutation evaluates recovery with the actual funding policy and balance.
-            let step_up = binding.needs_step_up_with_native(&mut tx, true).await?;
+            let step_up = binding.needs_step_up(&mut tx).await?;
             let factor = match (step_up, totp) {
                 (false, _) => "none",
                 (true, true) => "totp",
                 (true, false) => "email",
             };
-            let email = if factor == "email" {
-                Some(
-                    sqlx::query_scalar::<_, Uuid>("SELECT gen_random_uuid()")
-                        .fetch_one(&mut *tx)
-                        .await?,
-                )
-            } else {
-                None
-            };
+            let email = confirmation_token(&mut tx, factor).await?;
             let inserted = sqlx::query(
                 "INSERT INTO wallet_coin_wire_intents
                  (operation_id,intent_id,route,publisher,account_id,security_generation,
@@ -370,9 +367,11 @@ impl IssueRequest {
                 op_auth::enqueue_confirmation(&mut tx, &binding, code).await?;
             }
         }
-        let (factor, confirmed, live): (String, bool, bool) = sqlx::query_as(
+        let (factor, mut ready, live, renewable): (String, bool, bool, bool) = sqlx::query_as(
             "SELECT native_factor, confirmed_at IS NOT NULL,
-                    consumed_at IS NOT NULL OR (expires_at>clock_timestamp() AND security_generation=$9)
+                    consumed_at IS NOT NULL OR (expires_at>clock_timestamp() AND security_generation=$9),
+                    consumed_at IS NULL AND security_generation=$9
+                      AND maturity_eligible_at IS NOT NULL AND route IN ('transfers','market/offers')
              FROM wallet_coin_wire_intents
              WHERE operation_id=$1 AND intent_id=$2 AND route=$3 AND publisher=$4 AND account_id=$5
                AND session_id=$6 AND request_digest=sha256($7)
@@ -392,9 +391,30 @@ impl IssueRequest {
         .await?
         .ok_or(Refusal::IdempotencyConflict)?;
         if !live {
-            return Err(Refusal::AuditDenied.into());
+            if !renewable {
+                return Err(Refusal::AuditDenied.into());
+            }
+            let renewed_intent = Uuid::now_v7();
+            let (renewed_value, renewed_bytes) = request_with_proof(renewed_intent)?;
+            let email = confirmation_token(&mut tx, &factor).await?;
+            ready = sqlx::query_scalar(
+                "UPDATE wallet_coin_wire_intents
+                 SET intent_id=$2,request_digest=sha256($3),expires_at=clock_timestamp()+interval '10 minutes',
+                     confirmation_digest=sha256(convert_to($4::uuid::text,'UTF8')),
+                     confirmed_at=CASE WHEN native_factor='none' THEN clock_timestamp() END
+                 WHERE operation_id=$1 RETURNING confirmed_at IS NOT NULL",
+            )
+            .bind(scope.operation)
+            .bind(renewed_intent)
+            .bind(renewed_bytes)
+            .bind(email)
+            .fetch_one(&mut *tx)
+            .await?;
+            if let Some(code) = email {
+                op_auth::enqueue_confirmation(&mut tx, &binding, code).await?;
+            }
+            value = renewed_value;
         }
-        let mut ready = confirmed;
         if !ready && let Some(code) = self.confirmation {
             let email = if factor == "email" {
                 Uuid::parse_str(&code).ok()
@@ -445,6 +465,17 @@ impl IssueRequest {
             ))
         }
     }
+}
+
+async fn confirmation_token(db: &mut PgConnection, factor: &str) -> Result<Option<Uuid>, Error> {
+    if factor != "email" {
+        return Ok(None);
+    }
+    Ok(Some(
+        sqlx::query_scalar("SELECT gen_random_uuid()")
+            .fetch_one(db)
+            .await?,
+    ))
 }
 
 /// The same exact publisher, request, actor and operation are required for

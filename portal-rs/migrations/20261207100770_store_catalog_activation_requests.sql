@@ -1,4 +1,4 @@
-CREATE TABLE store_catalog_activation_requests (
+CREATE TABLE store_catalog_browser_activation_requests (
     request_id uuid PRIMARY KEY,
     previous_revision text REFERENCES store_price_list_imports,
     catalog_revision text NOT NULL REFERENCES store_price_list_imports,
@@ -9,6 +9,6 @@ CREATE TABLE store_catalog_activation_requests (
 );
 
 -- Approval records the request ID in the existing immutable activation history.
-CREATE TRIGGER store_catalog_activation_requests_immutable
-    BEFORE UPDATE OR DELETE ON store_catalog_activation_requests
+CREATE TRIGGER store_catalog_browser_activation_requests_immutable
+    BEFORE UPDATE OR DELETE ON store_catalog_browser_activation_requests
     FOR EACH ROW EXECUTE FUNCTION store_catalog_reject_mutation();

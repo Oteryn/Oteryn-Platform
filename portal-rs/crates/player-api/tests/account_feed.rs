@@ -179,6 +179,7 @@ async fn postgres_private_reads() {
     };
     let config = oauth::Config {
         enabled: true,
+        game_ticket_enabled: true,
         clients: vec![oauth::Client {
             client_id: "account-read-client".into(),
             redirect_uris: vec!["http://127.0.0.1:12345/callback".into()],
@@ -224,6 +225,7 @@ async fn postgres_private_reads() {
         pool.clone(),
         oauth::Config {
             enabled: true,
+            game_ticket_enabled: false,
             clients: vec![oauth::Client {
                 client_id: "second-client".into(),
                 redirect_uris: vec!["http://127.0.0.1:12345/callback".into()],

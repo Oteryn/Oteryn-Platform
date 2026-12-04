@@ -67,21 +67,7 @@ impl RetainedReceipt {
         }
         let intent = Intent::parse(&self.intent)?;
         let receipt = Receipt::parse(&self.receipt)?;
-        let decided_generation = wire::number(&receipt.recovery_generation, true)?;
-        if decided_generation > current {
-            return Err(Error::Conflict);
-        }
-        // A retained close can bind in its original generation. Its historical
-        // result still needs independent closure and roster evidence.
-        let historical = intent.command == "CloseAccount" && decided_generation < current;
-        receipt.bind(
-            &intent,
-            if historical {
-                decided_generation
-            } else {
-                current
-            },
-        )?;
+        let historical = bind_retained_receipt(&receipt, &intent, current)?;
         if receipt.source_authority != authority || receipt.outcome != "COMMITTED" {
             return Err(Error::UnknownState);
         }
@@ -233,7 +219,6 @@ impl GameBoundary {
             || intent.lifecycle_generation != generation.to_string()
             || intent.scheduled_for != work.scheduled_for.unix_timestamp().to_string()
             || intent.decision != work.resolution
-            || (historical && work.resolution.is_some())
             || (work.resolution.is_some()
                 && intent.close_operation_id != work.close_operation_id.map(|id| id.to_string()))
         {
@@ -311,6 +296,19 @@ impl GameBoundary {
     }
 }
 
+pub(super) fn bind_retained_receipt(
+    receipt: &Receipt,
+    intent: &Intent,
+    current: u64,
+) -> Result<bool> {
+    let decided_generation = wire::number(&receipt.recovery_generation, true)?;
+    if decided_generation > current {
+        return Err(Error::Conflict);
+    }
+    receipt.bind(intent, decided_generation)?;
+    Ok(decided_generation < current)
+}
+
 pub(super) fn require_matching_projection(
     projection: &Projection,
     wm: &Watermark,
@@ -324,9 +322,6 @@ pub(super) fn require_matching_projection(
     if projection.account_id != result.account_id
         || projection.source_authority != wm.source_authority
         || projection.projection_epoch != wm.projection_epoch
-        || (historical
-            && wire::number(&projection.projection_epoch, true)?
-                <= wire::number(&result.projection_epoch, true)?)
         || observed > wire::number(&wm.complete_through, false)?
         || observed < wire::number(&receipt.decided_at, false)?
         || record.termination_id != result.termination_id
@@ -335,6 +330,10 @@ pub(super) fn require_matching_projection(
         || record.closure_state != result.closure_state
         || record.receipt_digest != wire::hex(receipt_hash)
         || record.proof_sha256 != result.proof_sha256
+        // A new epoch must independently attest the surviving receipt.
+        || (historical
+            && wire::number(&projection.projection_epoch, true)?
+                <= wire::number(&result.projection_epoch, true)?)
     {
         return Err(Error::UnknownState);
     }

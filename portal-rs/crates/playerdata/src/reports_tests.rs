@@ -40,12 +40,16 @@ struct Source {
     owner: Uuid,
     deny: std::sync::atomic::AtomicBool,
     experience_gained: &'static str,
+    unavailable: std::sync::atomic::AtomicBool,
 }
 impl JournalSource for Source {
     fn snapshot(&self, account: Uuid, week: Week) -> SourceFuture<'_, Snapshot> {
         Box::pin(async move {
             if account != self.owner || self.deny.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(Error::Denied);
+            }
+            if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Unavailable);
             }
             let mut data = snapshot(account);
             let delta = week.start - START;
@@ -131,12 +135,36 @@ fn localized_pages_escape_notes() -> TestResult {
             std::fs::write(format!("{directory}/note-{}.html", locale.code()), &html)?;
         }
         let report = build(id(1), Week::new(START, NOW)?, snapshot(id(1)))?;
+        let preference = EmailPreference {
+            news_enabled: true,
+            ..Default::default()
+        };
+        let settings = render::email_settings(locale, START, "token", &preference, true)?;
+        let enabled = render::weekly(locale, &report, &settings)?;
+        assert!(!enabled.contains("604800"));
+        assert!(enabled.contains("action=\"reports/email\""));
+        assert!(enabled.contains(&render::message(locale, "optin")?));
+        let subscribed = EmailPreference {
+            enabled: true,
+            ..preference
+        };
+        let settings = render::email_settings(locale, START, "token", &subscribed, false)?;
+        let subscribed = render::weekly(locale, &report, &settings)?;
+        assert!(subscribed.contains(&render::message(locale, "email-withdraw")?));
+        assert!(!subscribed.contains(&render::message(locale, "optin")?));
+        let settings =
+            render::email_settings(locale, START, "token", &EmailPreference::default(), false)?;
+        let unsubscribed = render::weekly(locale, &report, &settings)?;
+        assert!(!unsubscribed.contains("reports/email"));
         let settings =
             render::email_settings(locale, START, "token", &EmailPreference::default(), true)?;
-        let html = render::weekly(locale, &report, &settings)?;
-        assert!(!html.contains("604800"));
+        let default_preferences = render::weekly(locale, &report, &settings)?;
+        assert!(!default_preferences.contains("604800"));
         if let Ok(directory) = std::env::var("PORTAL_REPORTS_RENDER_DIR") {
-            std::fs::write(format!("{directory}/week-{}.html", locale.code()), html)?;
+            std::fs::write(
+                format!("{directory}/week-{}.html", locale.code()),
+                default_preferences,
+            )?;
         }
     }
     Ok(())
@@ -225,6 +253,7 @@ impl Database {
             owner: id(1),
             deny: false.into(),
             experience_gained: "9223372036854775807",
+            unavailable: false.into(),
         });
         (
             Reports {
@@ -665,11 +694,49 @@ async fn postgres_weekly_note_browser_round_trip() -> TestResult {
     let saved = std::str::from_utf8(&saved)?;
     assert!(saved.contains("private &lt;note&gt;") || saved.contains("private &#60;note&#62;"));
     assert!(!saved.contains("private <note>"));
+    let older = format!("?week={START}");
+    let english = format!("{path}{older}");
+    let polish = format!("/pl/account/journal/reports/weekly-note{older}");
+    let with_chrome = app.clone().layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    for (from, to, other) in [(&english, &polish, "pl"), (&polish, &english, "en")] {
+        let response = with_chrome
+            .clone()
+            .oneshot(request("GET", from, "a").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 100_000).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(&format!(r#"href="{to}" lang="{other}" hreflang="{other}""#)));
+        assert!(html.contains(&format!(r#"action="{older}""#)));
+    }
+    let anonymous = app
+        .clone()
+        .oneshot(Request::get(&english).body(Body::empty())?)
+        .await?;
+    assert_eq!(anonymous.status(), StatusCode::FORBIDDEN);
+    assert!(
+        anonymous
+            .extensions()
+            .get::<oteryn_web::chrome::AlternateUrl>()
+            .is_none()
+    );
     let invalid_week = app
         .clone()
         .oneshot(request("GET", &format!("{path}?week=1"), "a").body(Body::empty())?)
         .await?;
     assert_eq!(invalid_week.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        invalid_week
+            .extensions()
+            .get::<oteryn_web::chrome::AlternateUrl>()
+            .is_none()
+    );
     let export = format!("{path}/export");
     let response = app
         .clone()
@@ -802,22 +869,30 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         journal_request(&disabled, &report, "a", None).await?.0,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    let report_settings = |key: &str| match key {
-        "OTERYN_JOURNAL_REPORTS_ENABLED" => Some("true".into()),
-        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
-        _ => None,
+    let configured = |delivery_mode: Option<&str>| {
+        http::configured_router_from(db.pool.clone(), |key| match key {
+            "OTERYN_JOURNAL_REPORTS_ENABLED" => Some("true".into()),
+            "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY" => Some("game.test".into()),
+            weekly::DELIVERY_MODE_ENV => delivery_mode.map(str::to_owned),
+            _ => None,
+        })
     };
-    let app = http::configured_router_from(db.pool.clone(), report_settings);
-    let smtp_app = http::configured_router_from(db.pool.clone(), |key| match key {
-        weekly::DELIVERY_MODE_ENV => Some("smtp".into()),
-        _ => report_settings(key),
-    });
+    let app = configured(None);
+    let smtp_app = configured(Some("smtp"));
+    let smtp = &smtp_app;
     for format in ["html", "csv&dataset=drops", "json"] {
         let (status, body) =
             journal_request(&app, &format!("{report}&format={format}"), "a", None).await?;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{format}");
         assert!(!body.contains("item:ruby"));
     }
+    sqlx::query(
+        "INSERT INTO account_notification_prefs(account_id,category,email_enabled)
+         VALUES($1,'news',true)",
+    )
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
     let (status, foreign) =
         journal_request(&app, &format!("{report}&format=json"), "b", None).await?;
     assert_ne!(status, StatusCode::OK);
@@ -828,6 +903,7 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         owner: id(1),
         deny: false.into(),
         experience_gained: "100",
+        unavailable: false.into(),
     });
     let qualified = http::router(qualified);
     for (format, expected) in [
@@ -871,21 +947,30 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(html.contains("name=\"enabled\" value=\"true\">"));
         assert!(html.contains(opt_in_label));
-        for (body, status) in [
-            ("_csrf=wrong&enabled=true".to_owned(), StatusCode::FORBIDDEN),
+        for (input, expected) in [
             (
-                format!("{optin}&enabled=true"),
+                format!("_csrf=wrong&revision={revision}&enabled=true"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                format!("{csrf}&revision={revision}&enabled=invalid"),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
-            (optin, StatusCode::NO_CONTENT),
+            (
+                format!("{csrf}&enabled=true"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
         ] {
             assert_eq!(
-                journal_request(&smtp_app, &email, "a", Some(&body))
-                    .await?
-                    .0,
-                status
+                journal_request(smtp, &email, "a", Some(&input)).await?.0,
+                expected
             );
+            assert!(!service.email_enabled(id(1)).await?);
         }
+        assert_eq!(
+            journal_request(smtp, &email, "a", Some(&optin)).await?.0,
+            StatusCode::NO_CONTENT
+        );
         assert!(service.email_enabled(id(1)).await?);
 
         let (status, html) = journal_request(&app, &page, "a", None).await?;
@@ -1786,6 +1871,157 @@ async fn journal_request(
         response.status(),
         String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?,
     ))
+}
+
+#[tokio::test]
+async fn weekly_email_retries_unavailable_source_and_checks_consent_and_mail_locale() -> TestResult
+{
+    use oteryn_db::outbox::{self, Cleanup};
+    use oteryn_notify::{Email, EmailSender, NotifyFuture, Unsubscribe};
+    use std::sync::{Mutex, atomic::Ordering};
+
+    #[derive(Debug, Default)]
+    struct Sender(Mutex<Vec<(Uuid, String)>>);
+    impl EmailSender for Sender {
+        fn send<'a>(&'a self, email: &'a Email) -> NotifyFuture<'a, ()> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .map_err(|_| "mail capture unavailable")?
+                    .push((email.id, email.text.clone()));
+                Ok(())
+            })
+        }
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let (service, source) = db.service();
+    let revision = sqlx::query_scalar("SELECT pd_report_email_revision FROM accounts WHERE id=$1")
+        .bind(id(1))
+        .fetch_one(&db.pool)
+        .await?;
+    service.email_preference(id(1), revision, true).await?;
+    sqlx::query(
+        "INSERT INTO account_notification_prefs(account_id,category,email_enabled)
+                 VALUES($1,'news',true)",
+    )
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+    sqlx::query("UPDATE accounts SET mail_locale='pl' WHERE id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    let sender = Arc::new(Sender::default());
+    let worker = weekly::WeeklyEmail::new(
+        service,
+        sender.clone(),
+        Unsubscribe::new(
+            vec![7; 32],
+            "https://portal.example.invalid/unsubscribe".into(),
+        )
+        .map_err(|e| e.to_string())?,
+        "https://portal.example.invalid".into(),
+    )?;
+    worker.clean().await?;
+    let (job_id, max_attempts): (Uuid, i32) =
+        sqlx::query_as("SELECT id,max_attempts FROM outbox WHERE kind=$1")
+            .bind(weekly::DELIVERY_JOB)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(max_attempts, 5);
+
+    let jobs = outbox::claim(&db.pool, 1, 60).await?;
+    let [job] = jobs.as_slice() else {
+        return Err("expected one weekly email claim".into());
+    };
+    assert_eq!(job.id, job_id);
+    assert_eq!(job.attempts, 1);
+    source.unavailable.store(true, Ordering::SeqCst);
+    // The worker test covers acknowledging and reclaiming deferred deliveries.
+    for _ in 0..max_attempts {
+        assert_eq!(
+            worker.deliver(job).await,
+            Ok(weekly::Delivery::SourceUnavailable)
+        );
+    }
+    source.unavailable.store(false, Ordering::SeqCst);
+    worker.clean().await?;
+    assert!(outbox::claim(&db.pool, 2, 60).await?.is_empty());
+    source.deny.store(true, Ordering::SeqCst);
+    assert_eq!(worker.deliver(job).await?, weekly::Delivery::Complete);
+    source.deny.store(false, Ordering::SeqCst);
+    sqlx::query("UPDATE account_notification_prefs SET email_enabled=false WHERE account_id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(worker.deliver(job).await?, weekly::Delivery::Complete);
+    assert!(
+        sender
+            .0
+            .lock()
+            .map_err(|_| "mail capture unavailable")?
+            .is_empty()
+    );
+
+    sqlx::query("UPDATE account_notification_prefs SET email_enabled=true WHERE account_id=$1")
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(worker.deliver(job).await?, weekly::Delivery::Complete);
+    assert!(outbox::finish(&db.pool, job, None, false).await?);
+    let emails = sender
+        .0
+        .lock()
+        .map_err(|_| "mail capture unavailable")?
+        .clone();
+    assert_eq!(emails.len(), 1);
+    assert_eq!(emails[0].0, job_id);
+    assert!(emails[0].1.contains("/pl/account/journal/reports"));
+    let mut job = job.clone();
+    job.payload = "{}".into();
+    assert_eq!(worker.deliver(&job).await, Err(Error::Invalid));
+
+    // An older delivery already outside its recovery window exhausts normally.
+    let mut payload: serde_json::Value =
+        sqlx::query_scalar("SELECT payload FROM outbox WHERE id=$1")
+            .bind(job_id)
+            .fetch_one(&db.pool)
+            .await?;
+    let earlier_week = payload["week_start"].as_i64().ok_or("missing week")? - 604800;
+    payload["week_start"] = earlier_week.into();
+    sqlx::query(
+        "INSERT INTO pd_report_deliveries (account_id,week_start,created_at)
+         VALUES ($1,$2,now()-interval '2 days')",
+    )
+    .bind(id(1))
+    .bind(earlier_week)
+    .execute(&db.pool)
+    .await?;
+    let aged_job: Uuid = sqlx::query_scalar(
+        "INSERT INTO outbox (kind,payload,idempotency_key,created_at,attempts,max_attempts)
+         VALUES ($1,$2,$3,now()-interval '2 days',4,5) RETURNING id",
+    )
+    .bind(weekly::DELIVERY_JOB)
+    .bind(payload)
+    .bind(format!("{}:{earlier_week}", id(1)))
+    .fetch_one(&db.pool)
+    .await?;
+    source.unavailable.store(true, Ordering::SeqCst);
+    let jobs = outbox::claim(&db.pool, 1, 60).await?;
+    let [job] = jobs.as_slice() else {
+        return Err("expected the aged weekly email job".into());
+    };
+    assert_eq!(job.id, aged_job);
+    assert_eq!(worker.deliver(job).await, Err(Error::Unavailable));
+    let retry_error = Error::Unavailable.to_string();
+    assert!(outbox::finish(&db.pool, job, Some(&retry_error), false).await?);
+    let state: String = sqlx::query_scalar("SELECT state FROM outbox WHERE id=$1")
+        .bind(aged_job)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(state, "dead");
+    db.close().await
 }
 
 #[tokio::test]

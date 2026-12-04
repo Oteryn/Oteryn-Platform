@@ -592,6 +592,11 @@ mod flag_boundary {
             ("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "flag-boundary-notification-key-00000000"),
             ("OTERYN_NOTIFY_UNSUBSCRIBE_URL", "https://localhost/unsubscribe"),
             ("OTERYN_WEBAUTHN_RP_ID", "localhost"),
+            ("OTERYN_SMTP_HOST", "localhost"),
+            ("OTERYN_SMTP_USERNAME", "fixture"),
+            ("OTERYN_SMTP_PASSWORD", "fixture"),
+            ("OTERYN_MAIL_FROM", "fixture@example.test"),
+            ("OTERYN_LCFA_SOURCE_AUTHORITY", "oteryn:character-authority:primary"),
             ("OTERYN_SHOP_TOP_UP_PACKAGES", r#"[{"key":"coins-100","coins":100,"minor_units":250,"currency":"PLN"}]"#),
             ("OTERYN_SHOP_TEST_PAYMENT_KEY", "flag-boundary-shop-test-key-0000000000"),
             ("PORTAL_ATLAS_DELIVERY_ENABLED", "1"),
@@ -1900,6 +1905,7 @@ mod flag_boundary {
         "OTERYN_SHOP_TOP_UPS_ENABLED",
         "OTERYN_SHOP_TRANSFERS_ENABLED",
         "OTERYN_STORE_CODES_ENABLED",
+        "OTERYN_STRIPE_DISPUTE_REINSTATEMENT_ENABLED",
         "OTERYN_STRIPE_ENABLED",
         "OTERYN_SUPPORT_TICKETS",
         "OTERYN_WALLET_ENABLED",
@@ -2362,11 +2368,13 @@ mod flag_boundary {
             disabled_status: None,
         },
         RoutePrerequisites {
-            flags: &[
-                "OTERYN_SHOP_ENABLED",
-                "OTERYN_SHOP_TOP_UPS_ENABLED",
-                "OTERYN_SHOP_TEST_PAYMENTS_ENABLED",
-            ],
+            flags: &["OTERYN_SHOP_ENABLED", "OTERYN_SHOP_TOP_UPS_ENABLED"],
+            paths: &["/{lang}/shop/test-checkout"],
+            registration_removed: false,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["OTERYN_SHOP_TEST_PAYMENTS_ENABLED"],
             paths: &["/{lang}/shop/test-checkout"],
             registration_removed: true,
             disabled_status: None,
@@ -2381,6 +2389,20 @@ mod flag_boundary {
 
     async fn exercise_prerequisite(pool: &PgPool, flag: &str) -> TestResult {
         let (account, _) = seed_browser_accounts(pool).await?;
+        let checkout_paused = matches!(flag, "OTERYN_SHOP_ENABLED" | "OTERYN_SHOP_TOP_UPS_ENABLED");
+        if checkout_paused {
+            // Use the inventory probe UUID for the account's existing checkout.
+            sqlx::query(
+                "WITH intent AS (
+                    INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+                    VALUES($1,$1,'test','boundary-checkout',250,'PLN','pending') RETURNING id
+                 ) INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id)
+                   SELECT uuidv7(),$1,'coins-100',100,250,'PLN',id FROM intent",
+            )
+            .bind(account)
+            .execute(pool)
+            .await?;
+        }
         sqlx::query(
             "INSERT INTO tickets(id,account_id,request_key,category,subject)
             VALUES($1,$1,uuidv7(),'other','route fixture')",
@@ -2447,6 +2469,12 @@ mod flag_boundary {
                     if flag == "OTERYN_REPORTS_ENABLED" {
                         assert!(registered, "forum report moderation must remain available");
                     }
+                    if checkout_paused {
+                        assert!(
+                            registered,
+                            "test checkout must remain reachable during the pause"
+                        );
+                    }
                     for probe in probes.iter().filter(|probe| {
                         probe.listener == *listener
                             && probe.method == *method
@@ -2454,7 +2482,17 @@ mod flag_boundary {
                     }) {
                         let response =
                             exchange(address, None, http_method(*method)?, &probe.path).await?;
-                        let status = if flag == "OTERYN_REPORTS_ENABLED"
+                        let status = if checkout_paused {
+                            if *method == 'G' {
+                                assert!(
+                                    !response.contains("value=\"pay\""),
+                                    "paused checkout offered payment"
+                                );
+                                200
+                            } else {
+                                503
+                            }
+                        } else if flag == "OTERYN_REPORTS_ENABLED"
                             && probe.path == "/admin/moderation/reports"
                         {
                             assert!(
@@ -2479,6 +2517,16 @@ mod flag_boundary {
                     "{flag} has no enabled production probes for {path}"
                 );
             }
+        }
+        if checkout_paused {
+            let state: String = sqlx::query_scalar("SELECT state FROM payment_intents WHERE id=$1")
+                .bind(account)
+                .fetch_one(pool)
+                .await?;
+            assert_eq!(
+                state, "pending",
+                "the paused checkout must preserve the payment intent"
+            );
         }
         eprintln!(
             "{flag}=false: checked {checks} enabled method/path pairs with other prerequisites on"
@@ -2923,6 +2971,8 @@ mod flag_boundary {
             "&revision=0&body=flag-boundary"
         } else if path.ends_with("/journal/reports/email") {
             "&enabled=true&revision=0"
+        } else if path.contains("/shop/test-checkout/") {
+            "&action=pay"
         } else {
             ""
         };
@@ -3048,7 +3098,24 @@ mod flag_boundary {
             let address = std::env::var(probe.listener.bind_key())?.parse()?;
             let connector =
                 matches!(probe.listener, Listener::Internal | Listener::Native).then_some(&tls);
-            let response = exchange(address, connector, method, path).await?;
+            let target = if method == "POST"
+                && path.ends_with("/account/sudo")
+                && matches!(probe.listener, Listener::Public | Listener::Native)
+            {
+                // With credentials off, ordinary sudo stops before form parsing.
+                let ordinary = exchange(address, connector, method, path).await?;
+                if !ordinary.starts_with("HTTP/1.1 404 ") {
+                    failures.push(format!(
+                        "{:?} {method} {path}: expected HTTP 404, received {ordinary}",
+                        probe.listener
+                    ));
+                }
+                // The closure form remains registered and rejects a missing password.
+                format!("{path}?return_to=closure")
+            } else {
+                path.clone()
+            };
+            let response = exchange(address, connector, method, &target).await?;
             let status = response
                 .split_ascii_whitespace()
                 .nth(1)
@@ -3067,7 +3134,7 @@ mod flag_boundary {
                 || !protocol_matches
             {
                 failures.push(format!(
-                    "{:?} {method} {path}: expected HTTP {}, received {status}",
+                    "{:?} {method} {target}: expected HTTP {}, received {status}",
                     probe.listener, probe.status
                 ));
             }

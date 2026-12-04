@@ -13,7 +13,7 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::StripeProvider;
-use crate::{Error, coin::CoinSettings, coin_store::audit_order};
+use crate::{Error, coin_store::audit_order};
 
 const MAX_FACTS: usize = 4_000;
 const DISPUTE_REVISITS: i64 = 8;
@@ -88,6 +88,7 @@ struct Observation {
     local: BTreeMap<Key, Local>,
     remote: BTreeMap<Key, Remote>,
     dispute_after: Option<String>,
+    refunds: provider::RefundActivity,
 }
 
 struct Checkpoint {
@@ -153,12 +154,10 @@ impl Reconciliation {
     pub const JOB: &str = "stripe.payment-reconciliation";
 
     pub fn configured(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        if lookup("OTERYN_PAYMENTS_ENABLED").as_deref() != Some("true")
-            || CoinSettings::from_lookup(&lookup).enabled
-        {
+        if !StripeProvider::selected(&lookup) {
             return None;
         }
-        let (_, provider) = StripeProvider::configured(pool, lookup)?;
+        let (_, provider) = StripeProvider::configured_settlement(pool, lookup)?;
         Some(Self(provider))
     }
 
@@ -169,6 +168,10 @@ impl Reconciliation {
             "SELECT COALESCE(
                  (SELECT min(window_end) FROM stripe_reconciliation_windows
                   WHERE environment=$1 AND merchant=$2),
+                 (SELECT min(window_start) + interval '3 days' FROM stripe_reconciliation_pages p
+                  WHERE environment=$1 AND merchant=$2 AND NOT EXISTS (
+                     SELECT FROM payment_reconciliation_runs r WHERE r.environment=p.environment
+                       AND r.merchant=p.merchant AND r.window_start=p.window_start)),
                  date_trunc('hour', clock_timestamp(), 'UTC') - interval '1 hour'
              )",
         )
@@ -244,7 +247,7 @@ impl Reconciliation {
     }
 
     #[cfg(test)]
-    async fn scan(&self, window: Window) -> Result<(), ScanError> {
+    async fn scan(&self, window: Window) -> Result<(), Error> {
         self.scan_slice(
             Slice {
                 window,
@@ -254,6 +257,10 @@ impl Reconciliation {
             None,
         )
         .await
+        .map_err(|error| match error {
+            ScanError::Capacity => Error::Unavailable,
+            ScanError::Payment(error) => error,
+        })
     }
 
     async fn scan_slice(&self, slice: Slice, dispute_after: Option<&str>) -> Result<(), ScanError> {
@@ -287,7 +294,6 @@ impl Reconciliation {
             return Ok(());
         }
 
-        provider.verify_merchant(merchant).await?;
         sqlx::query(
             "INSERT INTO stripe_reconciliation_windows(environment,merchant,window_end)
              VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
@@ -297,7 +303,8 @@ impl Reconciliation {
         .bind(slice.window.end)
         .execute(&provider.pool)
         .await?;
-        let scan = provider::Scan::load(provider, merchant, slice.window).await?;
+        provider.verify_merchant(merchant).await?;
+        let scan = provider::Scan::new(provider, merchant, slice.window);
 
         let width = (slice.range.end - slice.range.start).whole_seconds();
         let mut next_page = None;
@@ -381,7 +388,7 @@ impl Reconciliation {
             start: window.end,
             end: window.end,
         };
-        let (local, remote, after, dispute_after) = if cursor.source == PageSource::Local {
+        let (local, remote, after, dispute_after, refunds) = if cursor.source == PageSource::Local {
             let position = cursor
                 .after
                 .as_deref()
@@ -439,9 +446,15 @@ impl Reconciliation {
             } else {
                 revisit_cursor(&revisits)
             };
-            (local, remote, after, dispute_after)
+            (
+                local,
+                remote,
+                after,
+                dispute_after,
+                provider::RefundActivity::default(),
+            )
         } else {
-            let (remote, after) = scan.list_fact_page(window, cursor).await?;
+            let (remote, refunds, after) = scan.list_fact_page(window, cursor).await?;
             let local = local_facts(
                 &provider.pool,
                 &provider.environment,
@@ -452,13 +465,20 @@ impl Reconciliation {
                 None,
             )
             .await?;
-            (local, remote, after, dispute_after.map(str::to_owned))
+            (
+                local,
+                remote,
+                after,
+                dispute_after.map(str::to_owned),
+                refunds,
+            )
         };
         Ok((
             Observation {
                 local,
                 remote,
                 dispute_after,
+                refunds,
             },
             cursor.next(after),
         ))
@@ -473,7 +493,7 @@ impl Reconciliation {
     ) -> Result<Observation, ScanError> {
         let provider = &self.0;
         let pool = &provider.pool;
-        let mut remote = scan.list_facts(window).await?;
+        let (mut remote, refunds) = scan.list_facts(window).await?;
         let revisits =
             revisit_disputes(pool, &provider.environment, merchant, dispute_after).await?;
         let local = local_facts(
@@ -509,6 +529,7 @@ impl Reconciliation {
             local,
             remote,
             dispute_after: revisit_cursor(&revisits),
+            refunds,
         })
     }
 
@@ -548,11 +569,61 @@ impl Reconciliation {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(run) = run else { return Ok(()) };
-        let Some(Observation { local, remote, .. }) = evidence else {
+        let Some(Observation {
+            local,
+            remote,
+            refunds,
+            ..
+        }) = evidence
+        else {
             tx.commit().await?;
             return Ok(());
         };
         let discrepancies = compare(local, remote)?;
+        let written = sqlx::query(
+            "INSERT INTO stripe_reconciliation_pending_refunds AS pending
+                 (environment,merchant,refund_id,capture_id,last_checked)
+             SELECT $1,$2,refund_id,capture_id,clock_timestamp()
+             FROM unnest($3::text[],$4::text[]) AS keys(refund_id,capture_id)
+             ON CONFLICT (environment,merchant,refund_id) DO UPDATE SET last_checked=EXCLUDED.last_checked
+             WHERE pending.capture_id=EXCLUDED.capture_id",
+        )
+        .bind(&provider.environment).bind(merchant)
+        .bind(refunds.pending.keys().collect::<Vec<_>>())
+        .bind(refunds.pending.values().collect::<Vec<_>>())
+        .execute(&mut *tx).await?.rows_affected();
+        if written != refunds.pending.len() as u64 {
+            return Err(Error::Unavailable.into());
+        }
+        let terminal_ids: Vec<_> = refunds.terminal.keys().collect();
+        let terminal_captures: Vec<_> = refunds.terminal.values().cloned().collect();
+        let conflicting_terminal: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM stripe_reconciliation_pending_refunds AS pending
+                JOIN unnest($3::text[],$4::text[]) AS terminal(refund_id,capture_id)
+                  USING (refund_id)
+                WHERE pending.environment=$1 AND pending.merchant=$2
+                  AND pending.capture_id IS DISTINCT FROM terminal.capture_id
+            )",
+        )
+        .bind(&provider.environment)
+        .bind(merchant)
+        .bind(&terminal_ids)
+        .bind(&terminal_captures)
+        .fetch_one(&mut *tx)
+        .await?;
+        if conflicting_terminal {
+            return Err(Error::Unavailable.into());
+        }
+        sqlx::query(
+            "DELETE FROM stripe_reconciliation_pending_refunds
+             WHERE environment=$1 AND merchant=$2 AND refund_id=ANY($3)",
+        )
+        .bind(&provider.environment)
+        .bind(merchant)
+        .bind(&terminal_ids)
+        .execute(&mut *tx)
+        .await?;
         let digest = evidence_digest(&(
             &local.iter().collect::<Vec<_>>(),
             &remote.iter().collect::<Vec<_>>(),
@@ -594,6 +665,9 @@ impl Reconciliation {
         )
         .await?;
         if checkpoint.slice_end.is_none() {
+            sqlx::query("DELETE FROM stripe_reconciliation_pages WHERE environment=$1 AND merchant=$2 AND window_start=$3")
+                .bind(&provider.environment).bind(merchant).bind(slice.window.start)
+                .execute(&mut *tx).await?;
             sqlx::query(
                 "DELETE FROM stripe_reconciliation_windows
                  WHERE environment=$1 AND merchant=$2 AND window_end=$3",
@@ -643,7 +717,8 @@ async fn revisit_disputes(
         "SELECT dispute_id FROM (
             SELECT DISTINCT ON (dispute_id) dispute_id,status FROM stripe_dispute_revisions
             WHERE environment=$1 AND merchant=$2 AND dispute_id>COALESCE($3,'')
-            ORDER BY dispute_id,provider_time DESC,event_id DESC
+            ORDER BY dispute_id,provider_time DESC,
+                     (status IN ('won','lost','withdrawn','prevented')) DESC,event_id DESC
          ) latest WHERE status IN ('open','inquiry','lost')
          ORDER BY dispute_id LIMIT $4",
     )

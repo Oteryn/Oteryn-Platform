@@ -40,3 +40,4 @@ historical-entity-key = Powiązanie tej wersji z encją (pozostaw puste, aby je 
 confirm-historical-binding = Potwierdź wybrane powiązanie.
 
 game-evidence = Stan danych z gry
+invalid-entity-key = Powiązanie musi zawierać typ encji z wiki i poprawny klucz, na przykład items:100.

@@ -3,17 +3,17 @@
 {% block account_header %}{% if !staff %}{{ super() }}{% endif %}{% endblock %}
 {% block content %}
 <h1>{{ self.title() }}</h1>
-{% if failed %}<p class="op-error" role="alert" id="mfa-error" tabindex="-1" autofocus>{% if (mode == "challenge" || mode == "oauth") %}{{ self.text("mfa-code-error") }}{% else if mode == "disable" %}{{ self.text("mfa-disable-error") }}{% else %}{{ self.text("mfa-error") }}{% endif %}</p>{% endif %}
+{% if failed %}<p class="op-error" role="alert" id="mfa-error" tabindex="-1" autofocus>{% if mode == "challenge" %}{{ self.text("mfa-code-error") }}{% else if mode == "disable" %}{{ self.text("mfa-disable-error") }}{% else %}{{ self.text("mfa-error") }}{% endif %}</p>{% endif %}
 {% if mode == "login" %}
-<form class="op-stack" method="post" action="{{ login_url }}{{ oauth_query }}">
+<form class="op-stack" method="post" action="/{{ lang }}/login{{ native_query }}">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <div class="op-field"><label for="email">{{ self.text("register-email") }}</label><input class="op-input" id="email" name="email" type="email" autocomplete="username" maxlength="254" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
 <div class="op-field"><label for="password">{{ self.text("mfa-password") }}</label><input class="op-input" id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
 {% include "account/turnstile.html" %}<button class="op-button op-button--primary" type="submit">{{ self.text("shell-login") }}</button></form>
 {% if passkeys_enabled %}<p><a class="op-button" href="/{{ lang }}/account/passkeys{{ oauth_query }}">{{ self.text("mfa-passkey") }}</a></p>{% endif %}
-{% include "account/login/recovery_links.html" %}
-{% if recovery_links.key %}<p><a href="/{{ lang }}/mfa/disable">{{ self.text("mfa-disable-title") }}</a></p>{% endif %}
-{% if !staff %}<p>{{ self.text("mfa-no-account") }} <a class="op-button" href="/{{ lang }}/register">{{ self.text("register-title") }}</a></p>{% endif %}
+{% if !step_up %}{% include "account/login/recovery_links.html" %}{% endif %}
+{% if recovery_links.key && !step_up %}<p><a href="/{{ lang }}/mfa/disable">{{ self.text("mfa-disable-title") }}</a></p>{% endif %}
+{% if !staff && !step_up && registration_available %}<p>{{ self.text("mfa-no-account") }} <a class="op-button" href="/{{ lang }}/register{{ oauth_query }}">{{ self.text("register-title") }}</a></p>{% endif %}
 {% else if mode == "disable" %}
 <p>{{ self.text("mfa-disable-help") }}</p>
 <form class="op-stack" method="post" action="/{{ lang }}/mfa/disable">
@@ -23,12 +23,12 @@
 <button class="op-button op-button--primary">{{ self.text("mfa-disable-title") }}</button></form>
 <p><a href="/{{ lang }}/login">{{ self.text("shell-login") }}</a></p>
 {% else if mode == "challenge" || mode == "oauth" %}
-<form class="op-stack" method="post" action="/{{ lang }}/mfa/{% if mode == "oauth" %}oauth{% else %}challenge{% endif %}{{ oauth_query }}">
+<form class="op-stack" method="post" action="/{{ lang }}/mfa/{% if mode == "oauth" %}oauth{{ oauth_query }}{% else %}challenge{% endif %}">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
-<div class="op-field"><label for="code">{{ self.text("mfa-code") }}</label><input class="op-input" id="code" name="code" autocomplete="one-time-code" maxlength="64" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
-{% if mode == "challenge" %}<label><input type="checkbox" name="remember" value="yes"> {{ self.text("mfa-remember") }}</label>{% endif %}
+<div class="op-field"><label for="code">{{ self.text("mfa-code") }}</label><input class="op-input" id="code" name="code" autocomplete="one-time-code" {% if step_up %}inputmode="numeric" pattern="[0-9]{6}" maxlength="6"{% else %}maxlength="64"{% endif %} required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
+{% if mode == "challenge" && !step_up %}<label><input type="checkbox" name="remember" value="yes"> {{ self.text("mfa-remember") }}</label>{% endif %}
 <button class="op-button op-button--primary">{{ self.text("mfa-verify") }}</button></form>
-{% if mode == "challenge" %}<form method="post" action="/{{ lang }}/mfa/email{{ oauth_query }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button">{{ self.text("mfa-send-email") }}</button></form>{% endif %}
+{% if mode == "challenge" && !step_up %}<form method="post" action="/{{ lang }}/mfa/email{{ oauth_query }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><button class="op-button">{{ self.text("mfa-send-email") }}</button></form>{% endif %}
 {% else if mode == "management-refused" %}
 <a class="op-button" href="/{{ lang }}/mfa">{{ self.text("mfa-back-to-settings") }}</a>
 {% else if mode == "enrollment" || mode == "replacement" %}

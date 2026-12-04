@@ -4,7 +4,8 @@
   if (!view) return;
   const data = JSON.parse(view.dataset.map);
   const wikiNpcs = new Set(data.wiki_npcs);
-  const atlasPath = `/${document.documentElement.lang}/atlas`;
+  const lang = document.documentElement.lang;
+  const atlasPath = `/${lang}/atlas`;
   const pathCoordinates = location.pathname.split('/').length === 6;
   const canvas = view.querySelector('canvas'), ctx = canvas.getContext('2d');
   if (!ctx) return;
@@ -63,14 +64,7 @@
       if (updateMarkerList) {
         const li = document.createElement('li');
         const label = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
-        if (wikiNpcs.has(marker.entity_key)) {
-          const link = document.createElement('a');
-          link.href = `/${document.documentElement.lang}/wiki/npcs/${encodeURIComponent(marker.entity_key)}`;
-          link.textContent = label;
-          li.append(link);
-        } else {
-          li.textContent = label;
-        }
+        li.append(wikiEntityLabel(wikiNpcs.has(marker.entity_key), lang, 'npcs', marker.entity_key, label));
         list.append(li);
       }
     }
@@ -126,6 +120,14 @@
 
 function announce(node, value) {
   if (node.textContent !== value) node.textContent = value;
+}
+
+function wikiEntityLabel(enabled, lang, kind, key, label = key) {
+  if (!enabled) return document.createTextNode(label);
+  const link = document.createElement('a');
+  link.href = `/${lang}/wiki/${kind}/${encodeURIComponent(key)}`;
+  link.textContent = label;
+  return link;
 }
 
 // Uses the shared viewer coordinate frame and its keyboard navigation.
@@ -258,12 +260,12 @@ async function atlasSpawns(publication, redraw, install) {
       item.append(link(cell,`${text.monsters}: ${group.length}; ${text.sites}: ${new Set(group.map(p=>p.spawn)).size} (${cell.x}, ${cell.y}, ${cell.floor})`));
       const details=element('details'), summary=element('summary',text.spawns); details.append(summary);
       for(const point of group) {
-        const row=element('p'), wiki=element(point.wiki_link ? 'a' : 'span',point.creature);
-        if (point.wiki_link) wiki.href=`/${lang}/wiki/creatures/${encodeURIComponent(point.creature)}`;
+        const row=element('p');
+        const creature = wikiEntityLabel(point.wiki_link === true, lang, 'creatures', point.creature);
         const respawn = point.respawn_ms == null
           ? text['no-ordinary-respawn']
           : `${text.respawn}: ${point.respawn_ms / 1000}`;
-        row.append(wiki,document.createTextNode(`; ${respawn}; `),link(point.cell,`${point.cell.x}, ${point.cell.y}, ${point.cell.floor}`));
+        row.append(creature,document.createTextNode(`; ${respawn}; `),link(point.cell,`${point.cell.x}, ${point.cell.y}, ${point.cell.floor}`));
         details.append(row);
       }
       item.append(details); list.append(item);

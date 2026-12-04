@@ -411,12 +411,19 @@ impl<S: KeyStorage> Keyring<S> {
     pub fn active_key_id(&self) -> Option<&str> {
         self.active_record().map(|record| record.kid.as_str())
     }
-
     fn active_record(&self) -> Option<&Record> {
         self.state
             .records
             .iter()
             .find(|r| r.state == KeyState::Active)
+    }
+    pub(crate) fn check_active_key(
+        &self,
+        now: u64,
+        trust: &dyn SigningTrust,
+    ) -> Result<(), KeyError> {
+        self.enabled()?;
+        self.trusted_active(now, trust).map(|_| ())
     }
     pub fn state(&self, kid: &str) -> Option<KeyState> {
         self.state
@@ -600,8 +607,7 @@ impl<S: KeyStorage> Keyring<S> {
     }
     /// Check whether custody holds an active key trusted by the current snapshot.
     pub(crate) fn check_active(&self, trust: &TrustSnapshot) -> Result<(), KeyError> {
-        self.enabled()?;
-        self.trusted_active(trust.observed_at(), trust).map(|_| ())
+        self.check_active_key(trust.observed_at(), trust)
     }
     fn trusted_active(&self, now: u64, trust: &dyn SigningTrust) -> Result<&Record, KeyError> {
         let record = self.active_record().ok_or(KeyError::InvalidState)?;

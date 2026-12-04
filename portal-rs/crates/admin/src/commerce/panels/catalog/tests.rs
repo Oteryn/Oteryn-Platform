@@ -187,7 +187,7 @@ async fn postgres_catalog_activation_requires_independent_approval_at_current_ge
         StatusCode::SEE_OTHER
     );
     let request_id: Uuid = sqlx::query_scalar(
-        "SELECT request_id FROM store_catalog_activation_requests WHERE catalog_revision=$1",
+        "SELECT request_id FROM store_catalog_browser_activation_requests WHERE catalog_revision=$1",
     )
     .bind(first)
     .fetch_one(&pool)

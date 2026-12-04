@@ -101,7 +101,7 @@ pub struct PlacesState {
     pub enabled: bool,
     pub source: Arc<dyn PublicPlaces>,
 }
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     std::env::var("PORTAL_WIKI_PLACES_ENABLED").as_deref() == Ok("true")
 }
 
@@ -214,6 +214,7 @@ struct Page {
     locale: String,
     text: Text,
     state: Option<&'static str>,
+    enabled: bool,
     filters: Filters,
     cards: Vec<Card>,
 }
@@ -266,6 +267,7 @@ async fn page(
     if !matches!(locale.as_str(), "pl" | "en") {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let enabled = state.enabled;
     let (status, filters, cards) = match filters {
         Ok(Query(filters)) if filters.validate().is_ok() => {
             let cards = if state.enabled {
@@ -301,6 +303,7 @@ async fn page(
             locale,
             text,
             state,
+            enabled,
             filters,
             cards,
         },

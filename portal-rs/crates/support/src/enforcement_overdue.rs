@@ -17,15 +17,13 @@ impl Scan {
         Self { pool }
     }
 
-    /// Record one batch of due alarms using the database clock.
     pub async fn overdue(&self) -> Result<Vec<Uuid>, Error> {
-        let now = sqlx::query_scalar("SELECT statement_timestamp()")
-            .fetch_one(&self.pool)
-            .await?;
-        self.overdue_at(now).await
+        self.overdue_at(None).await
     }
 
-    pub(crate) async fn overdue_at(&self, now: OffsetDateTime) -> Result<Vec<Uuid>, Error> {
+    /// Claim due candidates in publication order. A receipt or alarm retires
+    /// the candidate until a restore opens a new result epoch.
+    pub(crate) async fn overdue_at(&self, now: Option<OffsetDateTime>) -> Result<Vec<Uuid>, Error> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
@@ -41,7 +39,7 @@ impl Scan {
                  SELECT operation_id FROM support_enforcement_commands
                  WHERE operation_id=due.operation_id FOR UPDATE SKIP LOCKED
              ) locked
-             WHERE due.published_at <= $1::timestamptz - interval '5 minutes'
+             WHERE due.published_at <= coalesce($1::timestamptz, statement_timestamp()) - interval '5 minutes'
              ORDER BY due.published_at, due.operation_id, due.result_epoch LIMIT $2",
         )
         .bind(now)
@@ -65,7 +63,7 @@ impl Scan {
                  INSERT INTO audit_log (action, target, before, after, request_id, created_at)
                  SELECT 'support.enforcement_result_overdue', operation_id::text, 'null'::jsonb,
                         jsonb_build_object('published_at', published_at, 'result_epoch', result_epoch),
-                        uuidv7(), $3
+                        operation_id, coalesce($3, statement_timestamp())
                  FROM claimed RETURNING id, target, after
              )
              SELECT target::uuid FROM alarms

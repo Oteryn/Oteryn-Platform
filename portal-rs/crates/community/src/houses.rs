@@ -428,18 +428,24 @@ async fn page(
         back,
         picker,
     };
-    match page.render() {
-        Ok(html) => (
-            if unavailable {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::OK
-            },
-            Html(html),
-        )
-            .into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let Ok(html) = page.render() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let status = if unavailable {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    };
+    let mut response = (status, Html(html)).into_response();
+    if let (Some(key), Some(world)) = (key, world.as_deref()) {
+        let other = if en { "pl" } else { "en" };
+        response
+            .extensions_mut()
+            .insert(oteryn_web::chrome::AlternateUrl(format!(
+                "/{other}/houses/{key}?world={world}"
+            )));
     }
+    response
 }
 async fn headers(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut response = next.run(request).await;

@@ -10,6 +10,7 @@ from pathlib import Path
 from contextlib import nullcontext
 import stat
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import DEFAULT, Mock, call, patch
@@ -18,8 +19,8 @@ HERE = Path(__file__).resolve().parent
 SHA = 'a' * 40
 
 
-def load_helper():
-    spec = importlib.util.spec_from_file_location('staging_deploy', HERE / 'staging-deploy.py')
+def load_helper(filename='staging-deploy'):
+    spec = importlib.util.spec_from_file_location(filename.replace('-', '_'), HERE / f'{filename}.py')
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -55,9 +56,7 @@ class StagingDeploy(unittest.TestCase):
             self.assertEqual(list(self.root.iterdir()), [])
 
     def test_default_and_explicit_qualification_modes_through_ssh_adapter(self):
-        spec = importlib.util.spec_from_file_location('staging_ssh', HERE / 'staging-ssh.py')
-        adapter = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(adapter)
+        adapter = load_helper('staging-ssh')
         for options, expected in (
             ('', ('', [])),
             ('--full-suite --pg-tests oteryn-db', ('', ['oteryn-db'])),
@@ -89,7 +88,8 @@ class StagingDeploy(unittest.TestCase):
             (directory / 'summary.txt').write_text(sha + '\n')
         staging.write(self.root / 'run' / 'latest', other + '\n')
         for command in ('status', 'logs'):
-            with self.subTest(command=command), patch.object(staging.os, 'geteuid', return_value=0), \
+            with self.subTest(command=command), staging.deploy_lock(), \
+                    patch.object(staging.os, 'geteuid', return_value=0), \
                     patch('sys.stdout', new=io.StringIO()) as output:
                 self.assertEqual(staging.main([command]), 2)
                 self.assertIn(other, output.getvalue())
@@ -99,6 +99,123 @@ class StagingDeploy(unittest.TestCase):
                 self.assertIn(SHA, output.getvalue())
                 self.assertIn('failed', output.getvalue())
                 self.assertNotIn(other, output.getvalue())
+
+    def test_exact_sha_status_fails_when_portal_stops_after_pass(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed')
+        staging.write(directory.parent / 'current', SHA + '\n')
+        staging.write(directory.parent / 'latest', SHA + '\n')
+        staging.write(directory / 'summary.txt', 'Qualification passed\n')
+
+        with patch.object(staging.os, 'geteuid', return_value=0), \
+                patch.object(staging.http.client, 'HTTPConnection') as http, \
+                patch.object(staging, 'compose') as compose, \
+                patch('sys.stdout', new=io.StringIO()) as output:
+            http.return_value.request.side_effect = ConnectionRefusedError
+            self.assertEqual(staging.main(['status', SHA]), 1)
+            lines = output.getvalue().splitlines()
+            self.assertEqual(json.loads(lines[0]), {'current_sha': SHA, 'ready': False})
+            self.assertEqual(json.loads(lines[1]), {'sha': SHA, 'phase': 'passed'})
+            self.assertEqual(lines[2], 'Qualification passed')
+            compose.assert_not_called()
+
+        for args, expected_output in (
+                (['logs', SHA], 'passed\nQualification passed\n'),
+                (['status'], 'Qualification passed\n')):
+            with self.subTest(args=args), patch.object(staging.os, 'geteuid', return_value=0), \
+                    patch.object(staging, 'ready', return_value=False), \
+                    patch('sys.stdout', new=io.StringIO()) as output:
+                self.assertEqual(staging.main(args), 0)
+                self.assertTrue(output.getvalue().endswith(expected_output))
+
+    def test_exact_sha_status_requires_the_requested_sha_to_be_current(self):
+        staging = self.staging
+        other = 'b' * 40
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed')
+        current = directory.parent / 'current'
+        staging.write(current, other + '\n')
+
+        with patch.object(staging, 'ready', return_value=True) as probe, \
+                patch('sys.stdout', new=io.StringIO()) as output:
+            self.assertEqual(staging.observe('status', SHA), 1)
+            self.assertEqual(json.loads(output.getvalue().splitlines()[0]),
+                             {'current_sha': other, 'ready': True})
+            probe.assert_called_once_with(directory.parent / other)
+
+        current.unlink()
+        with patch.object(staging, 'ready') as probe, patch('sys.stdout', new=io.StringIO()):
+            self.assertEqual(staging.observe('status', SHA), 1)
+            probe.assert_not_called()
+
+    def test_exact_sha_status_refuses_success_if_current_changes_during_probe(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed')
+        current = directory.parent / 'current'
+        staging.write(current, SHA + '\n')
+
+        def replace_during_probe(_directory):
+            staging.write(current, 'b' * 40 + '\n')
+            return True
+
+        with patch.object(staging, 'ready', side_effect=replace_during_probe), \
+                patch('sys.stdout', new=io.StringIO()):
+            self.assertEqual(staging.observe('status', SHA), 1)
+    def test_interrupted_qualification_unblocks_ssh_deploy(self):
+        staging = self.staging
+        adapter = load_helper('staging-ssh')
+        other = 'b' * 40
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'running Playwright')
+        for name in ('latest', 'qualifying'):
+            staging.write(directory.parent / name, SHA + '\n')
+
+        def cli(argv, capture=False):
+            with patch('sys.stdout', new=io.StringIO()) as output:
+                return subprocess.CompletedProcess(argv, staging.main(argv), stdout=output.getvalue())
+
+        command = {'SSH_ORIGINAL_COMMAND': f'deploy {other} --deploy-only'}
+        with patch.object(adapter, 'cli', side_effect=cli), \
+                patch.object(staging.os, 'geteuid', return_value=0), \
+                patch.object(staging.os, 'fork', return_value=123) as fork, \
+                patch.object(staging, 'production_idle') as idle:
+            with staging.qualification_lock(), patch('sys.stderr', new=io.StringIO()):
+                self.assertEqual(cli(['status']).returncode, 2)
+                self.assertEqual(adapter.main(command), 75)
+                fork.assert_not_called()
+                idle.assert_not_called()
+
+            status = cli(['status'])
+            self.assertEqual(status.returncode, 1)
+            self.assertEqual(json.loads(status.stdout.splitlines()[1]),
+                             {'sha': SHA, 'phase': 'interrupted'})
+            logs = cli(['logs', SHA])
+            self.assertEqual(logs.returncode, 1)
+            self.assertEqual(logs.stdout, 'running Playwright\ninterrupted\n')
+            self.assertEqual(adapter.main(command), 0)
+            self.assertEqual(staging.pointer('latest'), other)
+            fork.assert_called_once_with()
+
+    def test_logs_reconcile_abandoned_run_during_other_qualification(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        other = 'b' * 40
+        other_directory = directory.with_name(other)
+        other_directory.mkdir()
+        staging.progress(directory, SHA, 'queued')
+        staging.progress(other_directory, other, 'running Playwright')
+        staging.write(directory.parent / 'qualifying', other + '\n')
+        with staging.qualification_lock(), patch('sys.stdout', new=io.StringIO()) as output:
+            self.assertEqual(staging.observe('logs', SHA), 1)
+            self.assertEqual(output.getvalue(), 'queued\ninterrupted\n')
+            self.assertEqual(staging.observe('status', other), 2)
 
     def test_source_must_be_current_allowed_codex_or_staging_head(self):
         staging = self.staging
@@ -186,13 +303,82 @@ class StagingDeploy(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'provenance'):
                     staging.verify_image('oteryn-staging:aaaaaaaa-arm64', SHA)
 
+    def test_browser_image_exposes_the_atlas_at_the_local_launcher_path(self):
+        dockerfile = (HERE / 'staging.Dockerfile').read_text()
+        _, browser = dockerfile.split(' AS browser\n')
+        self.assertIn('COPY --from=runtime /app /app', browser)
+        self.assertIn('COPY --from=runtime /app/staging-atlas /workspace/test-support/staging-atlas', browser)
+        launcher = (HERE.parents[1] / 'portal-rs/e2e/local.mjs').read_text()
+        self.assertIn("path.join(root,'test-support','staging-atlas')", launcher)
+        self.assertTrue((HERE.parents[1] / 'portal-rs/test-support/staging-atlas').is_dir())
+
+    def test_builder_image_supplies_identity_compile_time_inputs(self):
+        staging = self.staging
+        checkout = self.root / 'src' / SHA
+        with patch.object(staging, 'verify_image'), patch.object(staging, 'run') as run:
+            staging.build(checkout, SHA, 'builder')
+        self.assertIn(f'oracle={checkout / "deploy/oracle"}', run.call_args.args[0])
+        dockerfile = (HERE / 'staging.Dockerfile').read_text()
+        builder = dockerfile.split(' AS builder\n')[1].split('\nFROM ')[0]
+        identity_tests = (HERE.parents[1] / 'portal-rs/crates/identity/src/login_http_tests.rs').read_text()
+        for name in ('Caddyfile', 'public-platform.compose.yml'):
+            with self.subTest(name=name):
+                self.assertIn(f'deploy/oracle/{name}', identity_tests)
+                self.assertTrue((HERE / name).is_file())
+                self.assertIn(f'COPY --from=oracle {name} /deploy/oracle/{name}', builder)
+
+    def test_builder_image_supplies_bazaar_lifecycle_table(self):
+        staging = self.staging
+        checkout = HERE.parents[1]
+        spec = 'BAZAAR_LIFECYCLE_STATE_TABLE.md'
+        architecture = checkout / 'docs/architecture'
+        staging.build_context(checkout, pg=True, browser=False)
+        with patch.object(staging, 'verify_image'), patch.object(staging, 'run') as run:
+            staging.build(checkout, SHA, 'builder')
+        self.assertIn(f'architecture={architecture}', run.call_args.args[0])
+        dockerfile = (HERE / 'staging.Dockerfile').read_text()
+        builder = dockerfile.split(' AS builder\n')[1].split('\nFROM ')[0]
+        self.assertIn(f'COPY --from=architecture {spec} /docs/architecture/{spec}', builder)
+
+    def test_pg_context_refuses_missing_or_symlinked_bazaar_lifecycle_table(self):
+        staging = self.staging
+        checkout = self.root / 'src' / SHA
+        portal = checkout / 'portal-rs'
+        portal.mkdir(parents=True)
+        (portal / 'Cargo.lock').write_text('package = []\n')
+        architecture = checkout / 'docs/architecture'
+        architecture.mkdir(parents=True)
+        spec = architecture / 'BAZAAR_LIFECYCLE_STATE_TABLE.md'
+        staging.build_context(checkout, browser=False)
+        with self.assertRaisesRegex(staging.Refusal, 'Bazaar lifecycle table is missing'):
+            staging.build_context(checkout, pg=True, browser=False)
+        outside = self.root / spec.name
+        outside.touch()
+        spec.symlink_to(outside)
+        with self.assertRaisesRegex(staging.Refusal, 'must be within the checkout'):
+            staging.build_context(checkout, pg=True, browser=False)
+    def test_builder_image_supplies_admin_control_fixture(self):
+        staging = self.staging
+        checkout = self.root / 'src' / SHA
+        with patch.object(staging, 'verify_image'), patch.object(staging, 'run') as run:
+            staging.build(checkout, SHA, 'builder')
+        self.assertIn(f'e2e={checkout / "portal-rs/e2e"}', run.call_args.args[0])
+
+        fixture = 'support/admin-control-results.json'
+        dockerfile = (HERE / 'staging.Dockerfile').read_text()
+        builder = dockerfile.split(' AS builder\n')[1].split('\nFROM ')[0]
+        self.assertIn(f'COPY --from=e2e {fixture} /src/e2e/{fixture}\n', builder)
+        self.assertTrue((HERE.parents[1] / 'portal-rs/e2e' / fixture).is_file())
+
     def test_daemon_queues_before_parent_returns_and_preserves_pending_status(self):
         staging = self.staging
         with patch.object(staging, 'production_idle'), patch.object(staging.os, 'fork', return_value=123), \
                 patch('sys.stdout', new=io.StringIO()) as stdout:
             self.assertEqual(staging.launch(SHA, '', []), 0)
             self.assertIn(SHA, stdout.getvalue())
-            self.assertEqual(staging.observe('status'), 2)
+            # The mocked fork has no child to retain the lock.
+            with staging.deploy_lock():
+                self.assertEqual(staging.observe('status'), 2)
             self.assertIn('"phase": "queued"', stdout.getvalue())
             self.assertEqual(staging.pointer('latest'), SHA)
         with staging.deploy_lock():
@@ -380,6 +566,26 @@ class StagingDeploy(unittest.TestCase):
                 self.assertFalse(any(volume.get('source') == str(path)
                                      for volume in service.get('volumes', [])))
 
+    def test_staff_character_search_uses_sample_authority(self):
+        staging = self.staging
+        (self.root / 'staging.compose.yml').write_bytes((HERE / 'staging.compose.yml').read_bytes())
+        (self.root / 'public-origin').write_text('https://staging.example.com\n')
+        for staff_host in ('', 'staging-admin.example.com'):
+            with self.subTest(staff_host=staff_host):
+                if staff_host:
+                    (self.root / 'admin-origin').write_text(f'https://{staff_host}\n')
+                staging.configure(self.root, SHA)
+                raw = staging.compose(self.root, 'config', '--format', 'json', output=True)
+                services = json.loads(raw)['services']
+                public = services['portal-public']['environment']
+                self.assertEqual(public['OTERYN_ADMIN_HOST'], staff_host)
+                for flag in ('OTERYN_ADMIN_PANEL', 'OTERYN_ADMIN_PLAYERS', 'OTERYN_ADMIN_PLAYER_CHARACTERS'):
+                    self.assertEqual(public[flag], 'true' if staff_host else 'false')
+                if staff_host:
+                    for service in ('portal-public', 'portal'):
+                        self.assertEqual(services[service]['environment'].get('OTERYN_ACCOUNT_CHARACTERS_AUTHORITY'),
+                                         'staging-sample')
+
     def test_env_is_fresh_private_and_partitioned(self):
         staging = self.staging
         _, _, _, first = staging.configure(self.root, SHA)
@@ -428,6 +634,26 @@ class StagingDeploy(unittest.TestCase):
         with self.assertRaises(OSError):
             staging.test_accounts()
         self.assertTrue(path.is_symlink())
+
+    def test_worker_email_links_use_public_origin(self):
+        staging = self.staging
+        compose = (HERE / 'staging.compose.yml').read_text()
+        worker = compose.split('\n  worker:\n', 1)[1].split('\n  sample-feed:', 1)[0]
+        self.assertIn('env_file:\n      - portal.env', worker)
+        self.assertIn('- path: worker.env\n        required: false', worker)
+
+        for origin in (staging.ORIGIN, 'https://staging.example.com'):
+            with self.subTest(origin=origin):
+                if origin != staging.ORIGIN:
+                    (self.root / 'public-origin').write_text(origin + '\n')
+                staging.configure(self.root, SHA)
+                env = (self.root / 'worker.env').read_text().splitlines()
+                self.assertIn(f'OTERYN_PUBLIC_ORIGIN={origin}', env)
+                self.assertNotIn('OTERYN_ADMIN_PANEL=false', env)
+
+        (self.root / 'public-origin').write_text('http://staging.example.com\n')
+        with self.assertRaises(staging.Refusal):
+            staging.configure(self.root, SHA)
 
     def test_public_origin_defaults_to_loopback_and_rejects_bad_values(self):
         staging = self.staging
@@ -541,7 +767,7 @@ class StagingDeploy(unittest.TestCase):
             'oteryn-staging_browser_tls',
         ])
         self.assertEqual(staging.pointer('current'), SHA)
-        ready.assert_called_once()
+        ready.assert_called_once_with(directory)
         self.assert_isolated(commands)
 
     def test_stack_pulls_connector_before_replacement_and_enables_it_with_trust_mode(self):
@@ -559,6 +785,79 @@ class StagingDeploy(unittest.TestCase):
             'portal', 'portal-public', 'worker', 'ingress', 'sample-feed',
             'cloudflared', env=tunnel))
 
+    def test_refresh_fixtures_uses_current_stack_and_retries_mail_restart(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.write(directory.parent / 'current', SHA + '\n')
+        staging.write(directory.parent / 'latest', 'b' * 40 + '\n')
+        receipt = directory / staging.MAIL_TLS_RECEIPT
+        receipt.touch()
+        expired = staging.time.time() - 8 * 24 * 60 * 60
+        os.utime(receipt, (expired, expired))
+        restart = call(directory, 'restart', 'mail', 'portal', 'portal-public', 'worker')
+        with patch.object(staging, 'production_idle'), patch.object(staging, 'install_tls') as tls, \
+                patch.object(staging, 'wait_ready') as ready, \
+                patch.object(staging.os, 'geteuid', return_value=0), \
+                patch.object(staging, 'compose', side_effect=[
+                    'f\n', None, subprocess.CalledProcessError(1, ['docker']),
+                    't\n', None, 't\n',
+                ]) as compose, patch('sys.stderr', new=io.StringIO()):
+            self.assertEqual(staging.main(['refresh-fixtures']), 1)
+            self.assertEqual(staging.main(['refresh-fixtures']), 0)
+            self.assertEqual(staging.main(['refresh-fixtures']), 0)
+        self.assertEqual(tls.call_args_list, [call(directory)] * 2)
+        ready.assert_called_once_with(directory)
+        self.assertEqual(compose.call_args_list[2], restart)
+        self.assertEqual(compose.call_args_list[4], restart)
+        psql = ('exec', '-T', 'postgres', 'psql', '-X', '-v', 'ON_ERROR_STOP=1',
+                '-U', 'portal', '-d', staging.PORTAL_DB)
+        self.assertEqual(compose.call_args_list[1],
+                         call(directory, *psql, data=staging.PASSWORD_RANGE_FIXTURE, timeout=600))
+        self.assertNotIn(b'registration_abuse_policy', staging.PASSWORD_RANGE_FIXTURE)
+        self.assertEqual(staging.pointer('current'), SHA)
+
+    def test_refresh_fixtures_refuses_invalid_inputs_and_does_not_race_deploy(self):
+        staging = self.staging
+        with patch('sys.stderr', new=io.StringIO()), patch.object(staging, 'compose') as compose, \
+                patch.object(staging, 'production_idle'), patch.object(staging.os, 'geteuid', return_value=0):
+            self.assertEqual(staging.main(['refresh-fixtures']), 0)
+            (self.root / 'run').mkdir()
+            staging.write(self.root / 'run' / 'current', '../other\n')
+            self.assertEqual(staging.main(['refresh-fixtures']), 1)
+            with staging.deploy_lock():
+                self.assertEqual(staging.main(['refresh-fixtures']), 1)
+            with self.assertRaises(SystemExit):
+                staging.main(['refresh-fixtures', SHA])
+            with patch.object(staging.os, 'geteuid', return_value=1000):
+                self.assertEqual(staging.main(['refresh-fixtures']), 1)
+            compose.assert_not_called()
+        adapter = importlib.util.spec_from_file_location('staging_ssh', HERE / 'staging-ssh.py')
+        ssh = importlib.util.module_from_spec(adapter)
+        adapter.loader.exec_module(ssh)
+        with self.assertRaises(ssh.Refusal):
+            ssh.parse('refresh-fixtures')
+
+    def test_rotated_mail_certificate_verifies_mail_host_and_preserves_auth(self):
+        staging = self.staging
+        with patch.object(staging, 'compose') as compose:
+            staging.install_tls(self.root, 'test-smtp-password')
+            staging.install_tls(self.root)
+        original, rotated = (entry.kwargs['data'] for entry in compose.call_args_list)
+        with tarfile.open(fileobj=io.BytesIO(original)) as archive:
+            original_ca = archive.extractfile('trust/ca.pem').read()
+            self.assertEqual(archive.extractfile('mail/auth').read(), b'portal:test-smtp-password\n')
+        with tarfile.open(fileobj=io.BytesIO(rotated)) as archive:
+            self.assertCountEqual(archive.getnames(), ['trust/ca.pem', 'mail/key.pem', 'mail/leaf.pem'])
+            rotated_ca = archive.extractfile('trust/ca.pem').read()
+            self.assertNotEqual(original_ca, rotated_ca)
+            (self.root / 'ca.pem').write_bytes(rotated_ca)
+            (self.root / 'leaf.pem').write_bytes(archive.extractfile('mail/leaf.pem').read())
+        verify = ['openssl', 'verify', '-purpose', 'sslserver', '-CAfile', 'ca.pem', '-verify_hostname']
+        staging.run([*verify, 'mail', 'leaf.pem'], cwd=self.root)
+        self.assertNotEqual(staging.run([*verify, 'other', 'leaf.pem'], cwd=self.root,
+                                        check=False).returncode, 0)
+
     def assert_isolated(self, commands, project='oteryn-staging'):
         denied = ('/opt/oteryn-portal', '/opt/oteryn-oracle', 'oteryn-oracle_private',
                   'oteryn-portal', 'platform.env', 'platform-migrate.env', 'prune')
@@ -575,12 +874,44 @@ class StagingDeploy(unittest.TestCase):
         staging = self.staging
         with patch.object(staging, 'ready', side_effect=[False, True]) as probe, \
                 patch.object(staging.time, 'sleep'):
-            staging.wait_ready()
+            staging.wait_ready(self.root)
         self.assertEqual(probe.call_count, 2)
         with patch.object(staging, 'ready', return_value=False), \
                 patch.object(staging.time, 'monotonic', side_effect=[0, 0, 2]), \
                 patch.object(staging.time, 'sleep'), self.assertRaisesRegex(ValueError, 'deadline'):
-            staging.wait_ready(1)
+            staging.wait_ready(self.root, 1)
+
+    def test_staging_readiness_requires_progress_from_the_running_worker(self):
+        staging = self.staging
+        directory = self.root / 'run' / SHA
+        directory.mkdir(parents=True)
+        staging.progress(directory, SHA, 'passed')
+        staging.write(directory.parent / 'current', SHA + '\n')
+        worker = 'a' * 64
+        started = '2026-11-29T00:00:00Z'
+        restarted = '2026-11-29T00:00:01Z'
+        stale = subprocess.CalledProcessError(1, ['check-readiness', 'worker'])
+        timeout = subprocess.TimeoutExpired(['check-readiness', 'worker'], 3)
+        for states, expected in [
+            ([''], False),
+            ([started, stale], False),
+            ([started, timeout], False),
+            ([started, None, restarted], False),
+            ([started, None, started], True),
+        ]:
+            with self.subTest(states=states), \
+                    patch.object(staging.http.client, 'HTTPConnection') as http, \
+                    patch.object(staging, 'compose', return_value=worker + '\n') as compose, \
+                    patch.object(staging, 'run', side_effect=states) as run, \
+                    patch('sys.stdout', new=io.StringIO()) as output:
+                http.return_value.getresponse.return_value.status = 200
+                self.assertEqual(staging.observe('status', SHA), 0 if expected else 1)
+                self.assertIs(json.loads(output.getvalue().splitlines()[0])['ready'], expected)
+                compose.assert_called_once_with(directory, 'ps', '--all', '--quiet',
+                                                '--no-trunc', 'worker', output=True, timeout=2)
+                if len(states) > 1:
+                    run.assert_any_call(['docker', 'exec', worker, '/app/oteryn-portal',
+                                         'check-readiness', 'worker', started], timeout=3)
 
     def test_playwright_keeps_no_failure_artifacts_in_the_bounded_tmp(self):
         for option in ("trace: 'off'", "screenshot: 'off'", "video: 'off'"):

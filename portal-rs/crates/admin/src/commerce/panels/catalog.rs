@@ -177,7 +177,7 @@ async fn revision_page(
                SELECT i.catalog_revision,i.canonical_bytes,i.created_at,i.imported_by,r.request_id,r.requested_by,
                       (r.request_id IS NOT NULL) AS pending
                FROM store_price_list_imports i
-               LEFT JOIN store_catalog_activation_requests r
+               LEFT JOIN store_catalog_browser_activation_requests r
                  ON r.catalog_revision=i.catalog_revision AND r.generation=$2
                  AND r.previous_revision IS NOT DISTINCT FROM $1
            )
@@ -487,7 +487,7 @@ async fn apply_activation(
     let ActivationDecision::Approve(id) = decision else {
         let id = Uuid::now_v7();
         let inserted = sqlx::query(
-            "INSERT INTO store_catalog_activation_requests
+            "INSERT INTO store_catalog_browser_activation_requests
              (request_id,previous_revision,catalog_revision,generation,requested_by)
              VALUES ($1,$2,$3,$4,$5) ON CONFLICT (generation,catalog_revision) DO NOTHING",
         )
@@ -511,7 +511,7 @@ async fn apply_activation(
 
     // The pointer lock serializes request creation and consumption with all activations.
     let requester: Uuid = sqlx::query_scalar(
-        "SELECT r.requested_by FROM store_catalog_activation_requests r
+        "SELECT r.requested_by FROM store_catalog_browser_activation_requests r
          WHERE r.request_id=$1 AND r.catalog_revision=$2 AND r.generation=$3
            AND r.previous_revision IS NOT DISTINCT FROM $4
            AND NOT EXISTS (SELECT 1 FROM store_catalog_activations a WHERE a.activation_id=r.request_id)",

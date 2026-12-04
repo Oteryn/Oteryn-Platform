@@ -71,10 +71,39 @@ impl Transport for HttpTransport {
             if !response.status().is_success() {
                 return Err(Error::Unavailable);
             }
-            let bytes = to_bytes(Body::new(response.into_body()), 256 * 1024)
-                .await
-                .map_err(|_| Error::Unavailable)?;
-            Ok(bytes.to_vec())
+            read_body(Body::new(response.into_body())).await
         })
+    }
+}
+
+async fn read_body(body: Body) -> Result<Vec<u8>, Error> {
+    let bytes = to_bytes(body, 256 * 1024).await.map_err(|error| {
+        if std::error::Error::source(&error)
+            .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
+        {
+            Error::ProviderResponseTooLarge
+        } else {
+            Error::Unavailable
+        }
+    })?;
+    Ok(bytes.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn round_three_stripe_transport_distinguishes_body_limit() -> Result<(), Error> {
+        let within_limit = vec![0; 256 * 1024];
+        assert_eq!(
+            read_body(Body::from(within_limit.clone())).await?,
+            within_limit
+        );
+        assert!(matches!(
+            read_body(Body::from(vec![0; 256 * 1024 + 1])).await,
+            Err(Error::ProviderResponseTooLarge)
+        ));
+        Ok(())
     }
 }

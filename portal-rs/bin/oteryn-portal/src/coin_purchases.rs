@@ -28,30 +28,39 @@ use uuid::Uuid;
 use crate::wallet_topup::Policy;
 
 pub fn configured_router(pool: PgPool) -> Router {
-    let settings = CoinSettings::from_lookup(|key| std::env::var(key).ok());
     let host = Host {
         pool: pool.clone(),
         oauth: oauth::Config::from_env(),
         projection: FencedProjection::new(pool.clone(), overview::configured_projection()),
     };
+    configured_router_with(pool, |key| std::env::var(key).ok(), Arc::new(host))
+}
+
+fn configured_router_with(
+    pool: PgPool,
+    lookup: impl Fn(&str) -> Option<String>,
+    host: Arc<dyn CoinHost>,
+) -> Router {
+    let settings = CoinSettings::from_lookup(&lookup);
     let service = if settings.enabled {
         sandbox_provider().map(|provider| {
             let coins = Arc::new(CoinPurchases::new(
                 pool.clone(),
                 settings,
                 provider.clone(),
-                Arc::new(host),
+                host,
             ));
             (coins, provider)
         })
     } else if let Some((settings, provider)) =
-        StripeProvider::configured(pool.clone(), |key| std::env::var(key).ok())
+        StripeProvider::configured_coin_purchases(pool.clone(), &lookup)
+            .or_else(|| StripeProvider::configured_settlement(pool.clone(), &lookup))
     {
         let coins = Arc::new(CoinPurchases::with_stripe(
             pool.clone(),
             settings,
             provider.clone(),
-            Arc::new(host),
+            host,
         ));
         let webhook = provider_webhook::stripe_router(coins.clone(), provider);
         return checkout_routes(pool, Some(coins)).merge(webhook);
@@ -325,36 +334,35 @@ impl FencedProjection {
         sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR SHARE")
             .fetch_one(&mut *connection)
             .await?;
-        let evidence: Option<(bool, bool, Option<bool>, bool)> = sqlx::query_as(
+        let evidence: Option<(bool, Option<bool>, bool, bool)> = sqlx::query_as(
             "SELECT coalesce(f.highest_epoch=f.watermark_epoch AND f.source_authority=$3
                        AND f.complete_through<=t.seconds+$4
                        AND t.seconds-f.complete_through+$4<=$5, false),
+                    NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$3,
+                    EXISTS (SELECT FROM account_characters WHERE account_id=$1 AND character_id=$2)
+                    AND (last_transfer.target_account_id IS NULL
+                         OR (last_transfer.target_account_id=$1
+                             AND ((s.projection_epoch::numeric,s.projection_revision::numeric)
+                                  >= (last_transfer.epoch,last_transfer.revision)) IS TRUE)),
                     EXISTS (
                         SELECT FROM character_commands
                         WHERE command='TransferCharacterOwnership' AND state='PENDING'
                           AND binding_json::jsonb->>'character_id'=$2::uuid::text
-                    ),
-                    NOT s.invalid AND s.projection_epoch=f.highest_epoch AND s.source_authority=$3,
-                    EXISTS (SELECT FROM account_characters WHERE account_id=$1 AND character_id=$2)
-                    AND NOT EXISTS (
-                        SELECT FROM (
-                            SELECT target_account_id,
-                                   (receipt_json::jsonb->>'projection_epoch')::numeric AS epoch,
-                                   (receipt_json::jsonb->>'to_projection_revision')::numeric AS revision
-                            FROM character_commands
-                            WHERE command='TransferCharacterOwnership' AND state='TERMINAL'
-                              AND binding_json::jsonb->>'character_id'=$2::uuid::text
-                              AND receipt_json::jsonb->>'outcome'='COMMITTED'
-                            ORDER BY epoch DESC,
-                                     (receipt_json::jsonb->>'character_revision')::numeric DESC
-                            LIMIT 1
-                        ) transfer
-                        WHERE transfer.target_account_id IS DISTINCT FROM $1
-                           OR ((s.projection_epoch::numeric,s.projection_revision::numeric)
-                               >= (transfer.epoch,transfer.revision)) IS NOT TRUE
                     )
              FROM account_character_feed f
              LEFT JOIN account_character_snapshots s ON s.account_id=$1
+             LEFT JOIN LATERAL (
+                 SELECT target_account_id,
+                        (receipt_json::jsonb->>'projection_epoch')::numeric AS epoch,
+                        (receipt_json::jsonb->>'to_projection_revision')::numeric AS revision
+                 FROM character_commands
+                 WHERE command='TransferCharacterOwnership' AND state='TERMINAL'
+                   AND binding_json::jsonb->>'character_id'=$2::uuid::text
+                   AND receipt_json::jsonb->>'outcome'='COMMITTED'
+                 ORDER BY (receipt_json::jsonb->>'recovery_generation')::numeric DESC,
+                          (receipt_json::jsonb->>'character_revision')::numeric DESC
+                 LIMIT 1
+             ) last_transfer ON true
              CROSS JOIN (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS seconds) t
              WHERE f.id=1",
         )
@@ -366,8 +374,8 @@ impl FencedProjection {
         .fetch_optional(connection)
         .await?;
         Ok(match evidence {
-            Some((true, false, Some(true), true)) => Ownership::Owned,
-            Some((true, false, Some(true), false) | (true, false, None, _)) => Ownership::NotOwned,
+            Some((true, Some(true), true, false)) => Ownership::Owned,
+            Some((true, Some(true), false, false) | (true, None, _, false)) => Ownership::NotOwned,
             _ => Ownership::Unavailable,
         })
     }

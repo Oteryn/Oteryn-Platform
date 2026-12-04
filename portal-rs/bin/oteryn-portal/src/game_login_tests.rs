@@ -64,6 +64,7 @@ impl Database {
             .bind(client).execute(&pool).await?;
         let config = oauth::Config {
             enabled: true,
+            game_ticket_enabled: true,
             clients: vec![oauth::Client {
                 client_id: client.to_string(),
                 redirect_uris: vec![REDIRECT.into()],
@@ -1592,7 +1593,110 @@ async fn check_release_issuer(db: &Database) -> TestResult {
     );
     db.execute("UPDATE native_game_signing_trust_profiles SET issuer_revision=issuer_revision-1")
         .await?;
-    assert_eq!(status(route(pool)).await?, StatusCode::OK);
+    let app = route(pool.clone());
+    assert_eq!(status(app.clone()).await?, StatusCode::OK);
+    check_release_recovery(db, &grants, &projection, &config).await?;
+
+    let witness = grants.lookup(&[])(admission::WITNESS_DIRECTORY).ok_or("missing witness")?;
+    let registry = oteryn_gameauth::keys::PublicTrustRegistry::new(
+        pool,
+        oteryn_gameauth::keys::Settings {
+            enabled: true,
+            key_purpose: PURPOSE.into(),
+            clock_uncertainty_seconds: 1,
+        },
+        witness.into(),
+    )?;
+    registry.revoke(KID).await?;
+    // The witness and registry still agree after revocation.
+    registry.snapshot().await?;
+    assert_eq!(status(app).await?, StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+async fn check_release_recovery(
+    db: &Database,
+    grants: &Grants,
+    projection: &lcfa::Settings,
+    config: &admission::AdmissionConfig,
+) -> TestResult {
+    use oteryn_gameauth::keys::{self, Scope};
+    use std::os::unix::fs::PermissionsExt;
+
+    let wrapping = grants._dir.path().join("recovery-wrapping");
+    std::fs::write(&wrapping, Sha256::digest(Uuid::now_v7().as_bytes()))?;
+    std::fs::set_permissions(&wrapping, std::fs::Permissions::from_mode(0o600))?;
+    let custody = grants._dir.path().join("recovery-custody");
+    let settings = keys::Settings {
+        enabled: true,
+        key_purpose: keys::RECOVERY_KEY_PURPOSE.into(),
+        clock_uncertainty_seconds: 1,
+    };
+    let witness = grants.lookup(&[])(admission::WITNESS_DIRECTORY).ok_or("missing witness")?;
+    let registry = keys::PublicTrustRegistry::new_scoped(
+        db.pool.clone(),
+        settings.clone(),
+        Scope::Recovery,
+        witness.into(),
+    )?;
+    let open_storage = || keys::EncryptedFileStorage::from_key_file(&custody, &wrapping);
+    let mut ring =
+        keys::Keyring::create_scoped(settings.clone(), Scope::Recovery, open_storage()?)?;
+    let kid = "release-recovery";
+    let public = ring.generate_next(kid)?;
+    registry.publish(&public).await?;
+    sqlx::query("UPDATE native_game_signing_trust_key_versions SET trusted_at=clock_timestamp()-interval '10 seconds' WHERE key_id=$1")
+        .bind(kid)
+        .execute(&db.pool)
+        .await?;
+    let protocol3 = admission::Protocol3 {
+        runtime: grants.issuance.runtime.clone(),
+        handles: admission::Handles::On {
+            lifetime_seconds: 3600,
+            require_device_binding: true,
+            devices_enabled: true,
+        },
+    };
+    let routes = |ring| {
+        let recovery = admission::RecoveryIssuer {
+            signer: Some(Arc::new(admission::KeyringSigner::recovery(
+                ring,
+                registry.clone(),
+            ))),
+            projection_authority: projection.source_authority.clone(),
+            ttl_seconds: 20,
+            clock_uncertainty_seconds: 1,
+        };
+        crate::readiness::issuer_routes(
+            db.pool.clone(),
+            &grants.issuance,
+            projection,
+            &admission::AdmissionConfig {
+                protocol3: Some(protocol3.clone()),
+                recovery: Some(recovery),
+                ..config.clone()
+            },
+        )
+    };
+    let status = |app: Router, path: &'static str| async move {
+        let response = app.oneshot(bearer("GET", path, SERVICE, "")).await?;
+        Ok::<_, Box<dyn std::error::Error>>(response.status())
+    };
+    let staged = routes(ring);
+    let path = "/release-protocol3/health";
+    assert_eq!(
+        status(staged.clone(), "/release/health").await?,
+        StatusCode::OK
+    );
+    assert_eq!(status(staged, path).await?, StatusCode::SERVICE_UNAVAILABLE);
+
+    let mut ring = keys::Keyring::open_scoped(settings, Scope::Recovery, open_storage()?)?;
+    let snapshot = registry.snapshot().await?;
+    ring.activate(kid, u64::try_from(db.now().await?)?, &snapshot)?;
+    let active = routes(ring);
+    assert_eq!(status(active.clone(), path).await?, StatusCode::OK);
+    registry.revoke(kid).await?;
+    assert_eq!(status(active, path).await?, StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
 }
 
@@ -1692,7 +1796,11 @@ async fn pg_gateway_release_readiness_authenticates_both_rotation_slots() -> Tes
                 "OTERYN_PLATFORM_SERVICE_TOKEN_FILE" => Some(token_file.display().to_string()),
                 _ => None,
             })?;
-            assert_eq!(crate::readiness::gateway(&gateway).await?, expected);
+            let issuer = oteryn_gateway::issuer::IssuerClient::from_config(&gateway)?;
+            assert_eq!(
+                crate::readiness::gateway(&issuer, gateway.enabled, protocol3).await,
+                expected
+            );
         }
     }
     server.abort();

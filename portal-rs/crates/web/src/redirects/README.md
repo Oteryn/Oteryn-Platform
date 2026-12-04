@@ -39,9 +39,10 @@ Targets use the default Polish locale. Unknown paths return 404. Only page, q, w
 | /online | /pl/online |
 | /servers | /pl/worlds |
 | /getting-started | /pl/start |
-| /wiki/{slug} | /pl/wiki/articles/{slug} |
 | /wiki/items/{slug} | /pl/wiki/items/{slug} |
 | /wiki/creatures/{slug} | /pl/wiki/creatures/{slug} |
+
+`/wiki/{slug}` is handled by Wiki. It redirects only when the slug belongs to a currently published translation.
 
 Issued email-change confirmation and revert links return HTTP 503 with `Cache-Control: no-store` while the email-change routes are unavailable.
 

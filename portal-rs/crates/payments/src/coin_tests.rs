@@ -169,6 +169,7 @@ fn origins_and_packages_are_validated() {
         exponent,
     };
     assert_eq!(price(5, 2).display(), "0.05 PLN");
+    assert_eq!(price(199, 2).display_for_locale("pl"), "1,99 PLN");
     assert_eq!(price(1234, 0).display(), "1234 PLN");
     assert_eq!(price(1000, 3).display(), "1.000 PLN");
     assert_eq!(price(5, 2).display_for_locale("pl"), "0,05 PLN");

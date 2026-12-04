@@ -28,13 +28,22 @@ test('staff suspend and approve listing invalidation with audited reasons', asyn
     expect((await sellerPage.request.get(route, {maxRedirects: 0})).status()).toBe(403);
 
     const reportRoute = `/${lang}/account/bazaar/${id}/report`;
-    expect((await buyerPage.goto(reportRoute)).status()).toBe(200);
+    expect((await sellerPage.request.get(reportRoute)).status()).toBe(403);
+    await expect.poll(async () => (await buyerPage.goto(reportRoute)).status()).toBe(200);
     const report = await buyerPage.locator('main form').evaluate(node => Object.fromEntries(new FormData(node)));
     const refused = await postFromPage(buyerPage, reportRoute, {
+      ...report, category: 'other', detail: 'Short',
+    });
+    expect(refused.status()).toBe(422);
+    expect(await query('SELECT id FROM bazaar_reports WHERE listing_id=$1', [id])).toEqual([]);
+
+    const submitted = await postFromPage(buyerPage, reportRoute, {
       ...report, category: 'other', detail: 'Please review the details of this listing',
     });
-    expect(refused.status()).toBe(403);
-    expect(await query('SELECT id FROM bazaar_reports WHERE listing_id=$1', [id])).toEqual([]);
+    expect(submitted.status()).toBe(303);
+    expect(await query(
+      'SELECT id, reporter, state FROM bazaar_reports WHERE listing_id=$1', [id],
+    )).toEqual([{id: report.id, reporter: buyer.id, state: 'pending'}]);
 
     const requester = await seededStaff(page, lang, 'moderator');
     const secondPage = await newPage();
@@ -45,18 +54,6 @@ test('staff suspend and approve listing invalidation with audited reasons', asyn
     const post = (screen, data) => screen.request.post(route, {
       form: data, headers: {origin: new URL(screen.url()).origin}, maxRedirects: 0,
     });
-    // The public report producer remains disabled. Seed a pending Platform report
-    // for the active listing and its eligible, verified third-party reporter.
-    const seeded = await query(
-      `INSERT INTO bazaar_reports (id, listing_id, reporter, category, detail)
-       SELECT $1, listing.id, reporter.id, 'other', 'Fixture report for staff review'
-       FROM bazaar_listings listing JOIN accounts reporter ON reporter.id=$3
-       WHERE listing.id=$2 AND listing.state='active' AND listing.owner<>reporter.id
-         AND reporter.status='active' AND reporter.email_verified_at IS NOT NULL
-       RETURNING id, reporter`,
-      [report.id, id, buyer.id],
-    );
-    expect(seeded).toEqual([{id: report.id, reporter: buyer.id}]);
     expect(requester).not.toBe(buyer.id);
     expect((await page.reload()).status()).toBe(200);
     const review = `${form('review')}:has(input[name=id][value="${report.id}"])`;

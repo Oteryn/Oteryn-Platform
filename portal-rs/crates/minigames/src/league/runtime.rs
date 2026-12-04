@@ -13,26 +13,20 @@ pub(super) fn now() -> Result<u64> {
 #[derive(Debug, Clone)]
 pub struct GameAuthority {
     pub(super) config: Option<Arc<Config>>,
-    unconfigured: bool,
+    missing_source: bool,
 }
 impl GameAuthority {
     pub fn configured() -> Self {
+        let config = Config::from_env();
         Self {
-            config: Config::from_env().ok().map(Arc::new),
-            unconfigured: [
-                "OTERYN_LEAGUE_SOURCE_AUTHORITY",
-                "OTERYN_LEAGUE_BASE_URL",
-                "OTERYN_LEAGUE_CLIENT_SPKI_SHA256",
-                "OTERYN_LEAGUE_RECOVERY_FILE",
-            ]
-            .iter()
-            .all(|name| std::env::var_os(name).is_none()),
+            missing_source: matches!(config, Err(Error::MissingGameData)),
+            config: config.ok().map(Arc::new),
         }
     }
     pub fn new(config: Config) -> Self {
         Self {
             config: Some(Arc::new(config)),
-            unconfigured: false,
+            missing_source: false,
         }
     }
     async fn checked_fence(
@@ -46,13 +40,10 @@ impl GameAuthority {
         } else {
             Error::Unavailable
         };
-        let Some(c) = self.config.as_ref() else {
-            return Err(if self.unconfigured {
-                unavailable
-            } else {
-                Error::Unavailable
-            });
-        };
+        if self.missing_source {
+            return Err(unavailable);
+        }
+        let c = self.config.as_ref().ok_or(Error::Unavailable)?;
         let recovery = c.recovery()?;
         let database_now: i64 =
             sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")

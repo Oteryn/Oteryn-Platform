@@ -39,9 +39,11 @@ known device and T36 security email/outbox job commit together. A failed enqueue
 refuses the login response and removes its session. A crash before observation does
 not release a successful cookie. Security messages bypass optional preferences.
 
-The worker registers T36 delivery with the active verified account adapter when the
-flag is enabled. It then requires `OTERYN_SMTP_HOST`, `OTERYN_SMTP_USERNAME`,
-`OTERYN_SMTP_PASSWORD`, and `OTERYN_SMTP_FROM`; STARTTLS validates certificates.
+The worker registers T36 delivery with the active verified account adapter when
+an SMTP host is set or a security producer is enabled. Delivery requires
+`OTERYN_SMTP_HOST`, `OTERYN_SMTP_USERNAME`,
+and `OTERYN_SMTP_PASSWORD`. The sender uses `OTERYN_SMTP_FROM` when set and
+`OTERYN_MAIL_FROM` otherwise. STARTTLS validates certificates.
 Deploy the worker configuration alongside the flag before enabling logins. No SMTP
 service is contacted by tests: they use T36's capture sender. The private security-only
 notification factory generates an ephemeral unused unsubscribe signer because T36

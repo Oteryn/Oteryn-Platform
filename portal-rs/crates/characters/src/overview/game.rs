@@ -56,7 +56,10 @@ pub(super) async fn profiles(
            AND NOT EXISTS (
                SELECT FROM account_characters other
                JOIN accounts owner ON owner.id=other.account_id AND owner.status='active'
+               JOIN account_character_snapshots other_snapshot ON other_snapshot.account_id=other.account_id
                WHERE other.character_id=c.character_id AND other.account_id<>c.account_id
+                 AND NOT other_snapshot.invalid AND other_snapshot.projection_epoch=f.highest_epoch
+                 AND other_snapshot.source_authority=f.source_authority
            )",
     )
     .bind(account)

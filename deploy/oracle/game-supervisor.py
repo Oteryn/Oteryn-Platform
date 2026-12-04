@@ -4,6 +4,7 @@
 An uncertain registration without its receipt stops for explicit reconciliation.
 No spent launch authorization is replayed by Docker or systemd.
 """
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -27,6 +28,8 @@ REPORT = '/srv/oteryn/game-ops/report.toml'
 STOP = False
 UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 STEP_WAIT_ENV = 'OTERYN_STEP_WAIT_RECEIPTS'
+CERTIFICATE_PENDING = 'gameplay-tls-restart-pending'
+CERTIFICATES = Path('/var/lib/docker/volumes/oteryn-oracle-edge_caddy_data/_data/caddy/certificates')
 
 
 def atomic(path, data, uid=0):
@@ -47,17 +50,34 @@ def atomic(path, data, uid=0):
         os.close(parent)
 
 
-def invoke(args, *, check=True):
+def invoke(args, *, check=True, timeout=180):
     result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            timeout=180, text=True)
+                            timeout=timeout, text=True)
     if check and result.returncode:
         raise RuntimeError('command failed: ' + args[0])
     return result
 
 
+class GameInspectionError(RuntimeError):
+    pass
+
+
 def inspect():
-    result = invoke(['docker', 'inspect', CONTAINER], check=False)
-    return json.loads(result.stdout)[0] if result.returncode == 0 else None
+    try:
+        result = invoke(['docker', 'container', 'inspect', CONTAINER], check=False)
+        if result.returncode:
+            # Only a successful listing that includes stopped containers can confirm absence.
+            containers = invoke(['docker', 'container', 'ls', '--all', '--quiet',
+                                 '--filter', f'name=^/{CONTAINER}$'], check=False)
+            if containers.returncode == 0 and not containers.stdout.strip():
+                return None
+            raise GameInspectionError('Docker did not confirm Game container absence')
+        current, = json.loads(result.stdout)
+        if not isinstance(current['State']['Running'], bool):
+            raise ValueError('invalid running state')
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        raise GameInspectionError('could not determine Game container state') from None
+    return current
 
 
 def save(state):
@@ -81,24 +101,54 @@ def fail(reason):
     raise RuntimeError(reason)
 
 
+@contextmanager
+def certificate_lock():
+    fd = os.open(ROOT / 'certificate-lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'r+') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def certificate_refresh_state():
+    try:
+        return json.loads((ROOT / 'certificate-refresh.json').read_text())
+    except FileNotFoundError:
+        return None
+
+
 def copy_certificate():
-    directory = Path('/var/lib/docker/volumes/oteryn-oracle-edge_caddy_data/_data/caddy/certificates')
-    certificates = list(directory.glob('*/game.oteryn.com/game.oteryn.com.crt'))
+    """Reconcile both files under the certificate lock and return any pending generation."""
+    certificates = list(CERTIFICATES.glob('*/game.oteryn.com/game.oteryn.com.crt'))
     if len(certificates) != 1:
         raise RuntimeError('expected one managed game.oteryn.com certificate')
     cert = certificates[0]
-    invoke(['openssl', 'x509', '-in', str(cert), '-noout', '-checkhost', 'game.oteryn.com'])
-    invoke(['openssl', 'x509', '-in', str(cert), '-noout', '-checkend', '0'])
-    changed = False
+    invoke(['openssl', 'x509', '-in', str(cert), '-noout', '-checkhost', 'game.oteryn.com'], timeout=10)
+    invoke(['openssl', 'x509', '-in', str(cert), '-noout', '-checkend', '0'], timeout=10)
+    updates = []
     for source, target in [(cert, BASE / 'node/secrets/gameplay.crt'),
                            (cert.with_suffix('.key'), BASE / 'node/secrets/gameplay.key')]:
         if source.is_symlink() or target.is_symlink():
             raise RuntimeError('certificate symlink refused')
         data = source.read_bytes()
         if not target.exists() or target.read_bytes() != data:
-            atomic(target, data, 1001)
-            changed = True
-    return changed
+            updates.append((target, data))
+    refresh = certificate_refresh_state()
+    if updates or refresh is None or (ROOT / CERTIFICATE_PENDING).exists():
+        # Persist the restart intent before touching either file. The first run
+        # also establishes what legacy installations are actually serving.
+        refresh = dict(generation=uuid.uuid4().hex, pending=True)
+        atomic(ROOT / 'certificate-refresh.json', json.dumps(refresh).encode())
+        (ROOT / CERTIFICATE_PENDING).unlink(missing_ok=True)
+    for target, data in updates:
+        atomic(target, data, 1001)
+    return refresh['generation'] if refresh['pending'] else None
+
+
+def acknowledge_certificate(generation):
+    """Acknowledge a ready launch under the certificate lock."""
+    if generation is not None and certificate_refresh_state() == dict(generation=generation, pending=True):
+        receipt = dict(generation=generation, pending=False)
+        atomic(ROOT / 'certificate-refresh.json', json.dumps(receipt).encode())
 
 
 def step_wait_receipts():
@@ -125,11 +175,31 @@ def step_wait_receipts():
     return '1' if data in (b'1', b'1\n') else '0'
 
 
-def stop_game(*_):
+def request_stop(*_):
     global STOP
     STOP = True
-    subprocess.run(['docker', 'stop', '-t', '60', CONTAINER],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=75)
+
+
+class RetryableStopError(RuntimeError):
+    pass
+
+
+def stop_game():
+    try:
+        subprocess.run(['docker', 'stop', '-t', '60', CONTAINER],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=75)
+    except (OSError, subprocess.SubprocessError):
+        # The stop can time out after Docker has already stopped the container.
+        pass
+    try:
+        running = subprocess.run(
+            ['docker', 'container', 'ls', '--quiet', '--filter', f'name=^/{CONTAINER}$'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise RetryableStopError('could not verify the Game container stopped') from None
+    if running.stdout.strip():
+        raise RetryableStopError('Game container is still running after stop')
 
 
 def wait_registration(state):
@@ -137,9 +207,13 @@ def wait_registration(state):
         if STOP:
             return False
         current = inspect()
+        if STOP:
+            return False
         if current is None or current['Config']['Labels'].get('io.oteryn.launch-cycle') != state['cycle']:
             fail('launch container identity differs; reconcile the retained cycle')
         logs = invoke(['docker', 'logs', '--tail', '500', CONTAINER], check=False).stdout
+        if STOP:
+            return False
         match = re.search(r'event=registered .*?node_id=(' + UUID + r') registration_revision=([1-9][0-9]*)', logs)
         if match:
             state.update(node_id=match[1], revision=match[2], phase='assigning')
@@ -151,7 +225,9 @@ def wait_registration(state):
     fail('registered receipt deadline exceeded; reconcile before another launch')
 
 
-def start(state, baseline):
+def start(state, baseline, certificate_generation=None):
+    if STOP:
+        return
     os.environ['OTERYN_GAME_CYCLE'] = state['cycle']
     if state['phase'] == 'authorizing':
         launch = BASE / 'state' / state['launch']
@@ -160,6 +236,8 @@ def start(state, baseline):
         else:
             result = ops(state, 'authorization', 'issue', '--file', state['launch'],
                          '--binding', 'oracle-' + state['cycle'], '--supersedes', state['previous'])
+            if STOP:
+                return
             if result.returncode and launch.exists():
                 result = ops(state, 'authorization', 'reconcile', '--file', state['launch'])
         if result.returncode:
@@ -174,15 +252,23 @@ def start(state, baseline):
         atomic(NODE, document.encode(), 1001)
         state['phase'] = 'starting'
         save(state)
+    if STOP:
+        return
     if state['phase'] == 'starting':
         current = inspect()
         if current is None or current['Config']['Labels'].get('io.oteryn.launch-cycle') != state['cycle']:
             # Game reads the switch once per process, so the marker applies per incarnation.
             os.environ[STEP_WAIT_ENV] = step_wait_receipts()
             print('oracle_game_step_wait_receipts=' + os.environ[STEP_WAIT_ENV], flush=True)
+            if STOP:
+                return
+            state['certificate_generation'] = certificate_generation
+            save(state)
             invoke(COMPOSE + ['up', '-d', '--no-deps', '--force-recreate', 'game'])
         if not wait_registration(state):
             return
+    if STOP:
+        return
     if state['phase'] == 'assigning':
         request = 'assign-oracle-' + state['cycle'] + '.json'
         common = ['--report-config', REPORT, '--node-config', INSIDE + '/node/node.toml']
@@ -193,6 +279,8 @@ def start(state, baseline):
                          '--node-identity', baseline['node_identity'], '--world', baseline['world_id'],
                          '--channel', baseline['channel_id'], '--node-id', state['node_id'],
                          '--revision', state['revision'])
+        if STOP:
+            return
         if result.returncode and (BASE / 'state' / request).exists():
             result = ops(state, 'assignment', 'reconcile', *common, '--request', request)
         if result.returncode or 'assignment=absent' in result.stdout:
@@ -201,10 +289,16 @@ def start(state, baseline):
             if STOP:
                 return
             current = inspect()
+            if STOP:
+                return
             logs = invoke(['docker', 'logs', '--tail', '500', CONTAINER], check=False).stdout
+            if STOP:
+                return
             if current and current['State']['Running'] and re.search(r'readiness.*ready=true', logs):
                 state['phase'] = 'ready'
                 save(state)
+                if current['Config']['Labels'].get('io.oteryn.launch-cycle') == state['cycle']:
+                    acknowledge_certificate(state.pop('certificate_generation', None))
                 print('oracle_game_ready node_id=' + state['node_id'], flush=True)
                 return
             if not current or not current['State']['Running']:
@@ -223,29 +317,53 @@ def supervise():
     if node['scope']['world_id'] != baseline['world_id'] or node['scope']['channel_id'] != baseline['channel_id']:
         raise RuntimeError('node differs from root-owned migration scope')
     for _ in range(120):
-        db = invoke(['docker', 'inspect', 'oteryn-oracle-game-postgres-1'], check=False)
-        if db.returncode == 0 and json.loads(db.stdout)[0]['State'].get('Health', {}).get('Status') == 'healthy':
-            break
+        if STOP:
+            return
+        try:
+            # Leave time for stop_game() within the unit's 90-second stop budget.
+            db = invoke(['docker', 'inspect', 'oteryn-oracle-game-postgres-1'], check=False, timeout=3)
+        except subprocess.TimeoutExpired:
+            db = None
+        if STOP:
+            return
+        if db is not None and db.returncode == 0:
+            health = json.loads(db.stdout)[0]['State'].get('Health', {})
+            if health.get('Status') == 'healthy':
+                break
         time.sleep(1)
     else:
-        raise RuntimeError('Game database startup deadline exceeded')
-    copy_certificate()
-    signal.signal(signal.SIGTERM, stop_game)
-    signal.signal(signal.SIGINT, stop_game)
+        if not STOP:
+            raise RuntimeError('Game database startup deadline exceeded')
+    if STOP:
+        return
     state = json.loads((ROOT / 'current.json').read_text()) if (ROOT / 'current.json').exists() else None
     while not STOP:
-        current = inspect()
+        try:
+            current = inspect()
+        except GameInspectionError as error:
+            print('oracle_game_supervisor_inspect_retry: ' + str(error), file=sys.stderr, flush=True)
+            time.sleep(3)
+            continue
         if state and state['phase'] == 'ready' and current and current['State']['Running']:
             if current['Config']['Labels'].get('io.oteryn.launch-cycle') != state['cycle']:
                 fail('running container differs from the retained ready incarnation')
+            generation = state.pop('certificate_generation', None)
+            if generation is not None:
+                with certificate_lock():
+                    acknowledge_certificate(generation)
         if state is None or (state['phase'] == 'ready' and (not current or not current['State']['Running'])):
             previous = state['node_id'] if state else baseline['previous']
             cycle = uuid.uuid4().hex
             state = dict(cycle=cycle, previous=previous, launch='launch-oracle-' + cycle + '.json', phase='authorizing')
             save(state)
         if state['phase'] != 'ready':
-            start(state, baseline)
-        time.sleep(3)
+            # Keep the timer from changing either file while Game loads them.
+            with certificate_lock():
+                generation = copy_certificate()
+                if not STOP:
+                    start(state, baseline, generation)
+        if not STOP:
+            time.sleep(3)
 
 
 def main():
@@ -254,23 +372,35 @@ def main():
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     if len(sys.argv) == 2 and sys.argv[1] == '--refresh-certificate':
-        if copy_certificate():
-            invoke(['systemctl', 'try-restart', 'oteryn-game.service'])
+        with certificate_lock():
+            pending = copy_certificate()
+        # The new supervisor needs the certificate lock while launching Game.
+        if pending is not None:
+            invoke(['systemctl', 'try-restart', 'oteryn-game.service'], timeout=300)
         return
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
     fd = os.open(ROOT / 'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             supervise()
-        except Exception:
-            # Stop an unqualified process before releasing controller ownership.
+        finally:
+            # Confirm shutdown before releasing controller ownership.
             stop_game()
-            raise
+
+
+def exit_status():
+    try:
+        main()
+    except RetryableStopError as error:
+        print('oracle_game_supervisor_stop_retry: ' + str(error), file=sys.stderr, flush=True)
+        return 1
+    except Exception as error:
+        print('oracle_game_supervisor_stopped: ' + str(error), file=sys.stderr, flush=True)
+        return 78
+    return 0
 
 
 if __name__ == '__main__':
-    try:
-        main()
-    except Exception as error:
-        print('oracle_game_supervisor_stopped: ' + str(error), file=sys.stderr, flush=True)
-        sys.exit(78)
+    sys.exit(exit_status())

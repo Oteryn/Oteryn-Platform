@@ -41,13 +41,17 @@ impl Puzzles {
         }
     }
     async fn visible(&self, definition: &Definition) -> Result<(), Error> {
-        self.visible_using(definition, None).await
+        if self.sources_visible(definition, None).await? {
+            Ok(())
+        } else {
+            Err(Error::Unavailable)
+        }
     }
-    async fn visible_using(
+    async fn sources_visible(
         &self,
         definition: &Definition,
         mut connection: Option<&mut PgConnection>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         definition.validate()?;
         // Released definitions keep their original version. Resolve every source
         // in the same current public catalogue, even if that version has rotated.
@@ -55,18 +59,20 @@ impl Puzzles {
         for choice in &definition.choices {
             let kind = &choice.source.kind;
             let key = &choice.source.key;
-            let entity = match connection.as_deref_mut() {
+            let Some(entity) = (match connection.as_deref_mut() {
                 Some(connection) => self.world.get_entity_using(connection, kind, key).await,
                 None => self.world.get_entity(kind, key).await,
-            }
+            })
             .map_err(|_| Error::Unavailable)?
-            .ok_or(Error::Unavailable)?;
+            else {
+                return Ok(false);
+            };
             if active_version.is_some_and(|version| version != entity.version_id) {
-                return Err(Error::Unavailable);
+                return Ok(false);
             }
             active_version = Some(entity.version_id);
         }
-        Ok(())
+        Ok(true)
     }
     async fn visible_locked(
         &self,
@@ -74,7 +80,6 @@ impl Puzzles {
         definition: &Definition,
         publication_version: Option<Uuid>,
     ) -> Result<(), Error> {
-        definition.validate()?;
         for choice in &definition.choices {
             oteryn_db::mutation_budget(tx).await?;
             let entity = self
@@ -263,11 +268,16 @@ impl Puzzles {
         rows: Vec<PgRow>,
         mut connection: Option<&mut PgConnection>,
     ) -> Result<Vec<Daily>, Error> {
+        let has_scheduled_puzzles = !rows.is_empty();
         let mut daily = Vec::new();
         for row in rows {
             let definition: sqlx::types::Json<Definition> = row.try_get("definition")?;
-            self.visible_using(&definition, connection.as_deref_mut())
-                .await?;
+            if !self
+                .sources_visible(&definition, connection.as_deref_mut())
+                .await?
+            {
+                continue;
+            }
             let choice: Option<i16> = row.try_get("choice")?;
             daily.push(Daily {
                 id: row.try_get("id")?,
@@ -291,6 +301,9 @@ impl Puzzles {
                     })
                     .transpose()?,
             });
+        }
+        if has_scheduled_puzzles && daily.is_empty() {
+            return Err(Error::Unavailable);
         }
         Ok(daily)
     }

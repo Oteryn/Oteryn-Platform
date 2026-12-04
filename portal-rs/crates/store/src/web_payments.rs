@@ -139,7 +139,7 @@ impl TopUps for PaymentTopUps {
             };
             let mut intent = self
                 .payments
-                .intent(id)
+                .checkout_status(id, account)
                 .await
                 .map_err(|_| Error::Unavailable)?;
             if intent.account_id != account {
@@ -181,7 +181,7 @@ impl TopUps for PaymentTopUps {
                     let outcome = self.payments.webhook(&body, &signature).await;
                     intent = self
                         .payments
-                        .intent(id)
+                        .checkout_status(id, account)
                         .await
                         .map_err(|_| Error::Unavailable)?;
                     if outcome.is_err()
@@ -195,7 +195,16 @@ impl TopUps for PaymentTopUps {
                             },
                         );
                     }
-                } else if state == IntentState::Succeeded && intent.state == IntentState::Succeeded
+                } else if state == IntentState::Succeeded
+                    && intent.state == IntentState::Succeeded
+                    && sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT FROM outbox WHERE kind='wallet.top_up'
+                         AND idempotency_key=$1 AND state='dead')",
+                    )
+                    .bind(id.to_string())
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|_| Error::Unavailable)?
                 {
                     self.payments
                         .retry_browser_top_up(id, account)
@@ -352,30 +361,34 @@ fn packages_for_creation(raw: Option<&str>) -> Vec<Package> {
         .filter(|packages| valid_packages(packages))
         .unwrap_or_default()
 }
-pub(super) fn router(pool: PgPool) -> axum::Router {
+pub(super) fn router(pool: PgPool, store: oteryn_store::purchase::Settings) -> axum::Router {
     // T31 currently supplies a local test provider only. It is never selected in
     // production, and no payment or wallet effect is inferred from a return URL.
     let testing = std::env::var("OTERYN_ENV").as_deref() == Ok("testing");
     let enabled = std::env::var("OTERYN_SHOP_TEST_PAYMENTS_ENABLED").as_deref() == Ok("true");
-    router_for(pool, testing, enabled)
+    router_for(pool, testing, enabled, store)
 }
-fn router_for(pool: PgPool, testing: bool, enabled: bool) -> axum::Router {
-    router_for_lookup(pool, testing, enabled, |name| std::env::var(name).ok())
+fn router_for(
+    pool: PgPool,
+    testing: bool,
+    enabled: bool,
+    store: oteryn_store::purchase::Settings,
+) -> axum::Router {
+    router_for_lookup(pool, testing, enabled, store, |name| {
+        std::env::var(name).ok()
+    })
 }
 
 fn router_for_lookup(
     pool: PgPool,
     testing: bool,
     enabled: bool,
+    store: oteryn_store::purchase::Settings,
     get: impl Fn(&str) -> Option<String>,
 ) -> axum::Router {
     let on = |name| get(name).as_deref() == Some("true");
-    let qualified = testing
-        && enabled
-        && on("OTERYN_SHOP_ENABLED")
-        && on("OTERYN_SHOP_TOP_UPS_ENABLED")
-        && on("OTERYN_WALLET_ENABLED")
-        && on("OTERYN_PAYMENTS_ENABLED");
+    let qualified =
+        testing && enabled && on("OTERYN_WALLET_ENABLED") && on("OTERYN_PAYMENTS_ENABLED");
     let provider = qualified
         .then(|| {
             TestProvider::configured_browser(|key| match key {
@@ -386,7 +399,7 @@ fn router_for_lookup(
         })
         .flatten();
     let Some(provider) = provider else {
-        return oteryn_store::web::configured_router_with_topups(pool, None);
+        return oteryn_store::web::configured_router_with_topups(pool, None, store);
     };
     // Missing packages disable creation. Existing checkout operations
     // continue using their persisted commercial terms.
@@ -402,13 +415,17 @@ fn router_for_lookup(
         pool: pool.clone(),
         packages: packages_for_creation(raw.as_deref()),
     });
+    let shop = oteryn_store::web::configured_router_with_topups(pool.clone(), Some(topups), store);
+    if !on("OTERYN_SHOP_ENABLED") || !on("OTERYN_SHOP_TOP_UPS_ENABLED") {
+        return shop;
+    }
     let payments = Arc::new(Payments::new(
         pool.clone(),
         provider,
         Accounts(pool.clone()),
         PaymentFlags { enabled: true },
     ));
-    oteryn_store::web::configured_router_with_topups(pool, Some(topups)).merge(
+    shop.merge(
         axum::Router::new()
             .route(
                 "/__test/payments/webhook",

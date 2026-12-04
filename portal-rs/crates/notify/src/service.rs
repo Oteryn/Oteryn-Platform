@@ -299,6 +299,10 @@ impl Unsubscribe {
         let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&self.key)?;
         mac.update(payload.as_bytes());
         mac.verify_slice(&hex::decode(signature)?)?;
+        Self::parse_payload(payload, now)
+    }
+
+    fn parse_payload(payload: &str, now: i64) -> Result<(Uuid, Category)> {
         let parts: Vec<_> = payload.split(':').collect();
         if parts.len() != 4 || parts[0] != "unsubscribe" || parts[3].parse::<i64>()? <= now {
             return Err(invalid());
@@ -308,6 +312,21 @@ impl Unsubscribe {
             return Err(invalid());
         }
         Ok((Uuid::parse_str(parts[1])?, category))
+    }
+
+    fn queued_news_link_is_current(link: &str, account: Uuid, now: i64) -> bool {
+        // The producer already signed this stored link. The shared mail worker
+        // only checks dispatch eligibility; the unsubscribe endpoint verifies the MAC.
+        let Some((_, token)) = link.split_once("?token=") else {
+            return false;
+        };
+        let Some((payload, signature)) = token.rsplit_once(':') else {
+            return false;
+        };
+        token.len() <= 256
+            && signature.len() == 64
+            && signature.bytes().all(|b| b.is_ascii_hexdigit())
+            && matches!(Self::parse_payload(payload, now), Ok(target) if target == (account, Category::News))
     }
 }
 #[derive(Debug, Clone)]
@@ -342,12 +361,28 @@ pub struct SmtpSender {
     from: String,
 }
 impl SmtpSender {
+    /// Uses the portal mail sender when the dedicated SMTP sender is unset.
     pub fn configured() -> Result<Self> {
+        Self::configured_from_lookup(|key| std::env::var(key), None)
+    }
+
+    /// Uses the portal mail sender when the notification sender override is unset.
+    pub fn configured_with_portal_sender() -> Result<Self> {
+        Self::configured_from_lookup(|key| std::env::var(key), Some("OTERYN_MAIL_FROM"))
+    }
+
+    fn configured_from_lookup(
+        get: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+        fallback: Option<&str>,
+    ) -> Result<Self> {
         Self::new(
-            &std::env::var("OTERYN_SMTP_HOST")?,
-            std::env::var("OTERYN_SMTP_USERNAME")?,
-            std::env::var("OTERYN_SMTP_PASSWORD")?,
-            std::env::var("OTERYN_SMTP_FROM")?,
+            &get("OTERYN_SMTP_HOST")?,
+            get("OTERYN_SMTP_USERNAME")?,
+            get("OTERYN_SMTP_PASSWORD")?,
+            match (get("OTERYN_SMTP_FROM"), fallback) {
+                (Err(std::env::VarError::NotPresent), Some(fallback)) => get(fallback)?,
+                (sender, _) => sender?,
+            },
         )
     }
 
@@ -499,27 +534,21 @@ impl Notifications {
         .await?;
         Ok(Some(id))
     }
-    /// HTTP adapters must invoke only for a one-click POST, never a GET.
+    /// HTTP adapters must invoke only for a confirmed browser POST or a one-click POST.
     pub async fn unsubscribe(&self, tx: &mut Transaction<'_, Postgres>, token: &str) -> Result<()> {
         let (account, category) = self
             .unsubscribe
             .verify(token, OffsetDateTime::now_utc().unix_timestamp())?;
-        if category.email_only() || category == Category::Support {
-            // The signed link can withdraw existing consent even when sign-in is
-            // disabled. Creating a new preference requires an active account.
-            outbox::query(
-                "UPDATE account_notification_prefs SET email_enabled=false,updated_at=clock_timestamp()
-                 WHERE account_id=$1 AND category=$2 AND email_enabled",
-            )
-            .bind(account)
-            .bind(category.as_str())
-            .execute(&mut **tx)
-            .await?;
-        } else {
-            self.account_in(tx, account).await?;
-            outbox::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled) VALUES($1,$2,false) ON CONFLICT(account_id,category) DO UPDATE SET email_enabled=false,updated_at=now()")
-                .bind(account).bind(category.as_str()).execute(&mut **tx).await?;
-        }
+        // The signed link authorizes withdrawal of existing consent even when
+        // the account cannot sign in.
+        outbox::query(
+            "UPDATE account_notification_prefs SET email_enabled=false,updated_at=clock_timestamp()
+             WHERE account_id=$1 AND category=$2 AND email_enabled",
+        )
+        .bind(account)
+        .bind(category.as_str())
+        .execute(&mut **tx)
+        .await?;
         Ok(())
     }
     pub async fn list(
@@ -649,6 +678,16 @@ impl Notifications {
                 return Ok(());
             }
         }
+        if category == Category::News
+            && let Some(link) = email.unsubscribe.as_deref()
+            && !Unsubscribe::queued_news_link_is_current(
+                link,
+                account,
+                OffsetDateTime::now_utc().unix_timestamp(),
+            )
+        {
+            return Ok(());
+        }
         sender.send(&email).await?;
         outbox::query("UPDATE email_outbox SET delivered_at=now(),updated_at=now() WHERE id=$1")
             .bind(id)
@@ -735,6 +774,50 @@ fn smtp_message(from: &str, email: &Email) -> Result<Message> {
 mod tests {
     use super::*;
 
+    fn configured_smtp_sender(
+        smtp_from: Option<&str>,
+        mail_from: Option<&str>,
+    ) -> Result<SmtpSender> {
+        SmtpSender::configured_from_lookup(
+            |key| {
+                match key {
+                    "OTERYN_SMTP_HOST" => Some("smtp.example.invalid"),
+                    "OTERYN_SMTP_USERNAME" | "OTERYN_SMTP_PASSWORD" => Some("fixture"),
+                    "OTERYN_SMTP_FROM" => smtp_from,
+                    "OTERYN_MAIL_FROM" => mail_from,
+                    _ => None,
+                }
+                .map(str::to_owned)
+                .ok_or(std::env::VarError::NotPresent)
+            },
+            Some("OTERYN_MAIL_FROM"),
+        )
+    }
+
+    #[test]
+    fn smtp_sender_uses_portal_mail_sender_when_override_is_absent() -> Result<()> {
+        let mail_from = "portal@example.invalid";
+        let smtp_from = "notifications@example.invalid";
+        assert_eq!(
+            configured_smtp_sender(None, Some(mail_from))?.from,
+            mail_from
+        );
+        assert_eq!(
+            configured_smtp_sender(Some(smtp_from), Some(mail_from))?.from,
+            smtp_from
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn smtp_sender_refuses_missing_or_invalid_sender() {
+        assert!(configured_smtp_sender(None, None).is_err());
+        assert!(configured_smtp_sender(None, Some("invalid address")).is_err());
+        for invalid in ["", "invalid address"] {
+            assert!(configured_smtp_sender(Some(invalid), Some("portal@example.invalid")).is_err());
+        }
+    }
+
     #[test]
     fn newsletter_formats_both_parts() -> Result<()> {
         let template = EmailTemplate::Newsletter {
@@ -756,6 +839,47 @@ mod tests {
             );
             assert!(rendered.html.contains("Line one<br>Line "));
             assert!(!rendered.html.contains("<two>"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn smtp_sender_uses_portal_sender_only_when_override_is_absent() -> Result<()> {
+        use std::env::VarError;
+
+        let configured = |override_sender: Option<&str>, portal_sender: Option<&str>, fallback| {
+            SmtpSender::configured_from_lookup(
+                |key| {
+                    match key {
+                        "OTERYN_SMTP_HOST" => Some("smtp.example.test"),
+                        "OTERYN_SMTP_USERNAME" | "OTERYN_SMTP_PASSWORD" => Some("fixture"),
+                        "OTERYN_SMTP_FROM" => override_sender,
+                        "OTERYN_MAIL_FROM" => portal_sender,
+                        _ => None,
+                    }
+                    .map(str::to_owned)
+                    .ok_or(VarError::NotPresent)
+                },
+                fallback,
+            )
+        };
+        let fallback = Some("OTERYN_MAIL_FROM");
+        let portal = "portal@example.test";
+        let override_sender = "security@example.test";
+        assert_eq!(configured(None, Some(portal), fallback)?.from, portal);
+        assert_eq!(
+            configured(Some(override_sender), Some(portal), fallback)?.from,
+            override_sender
+        );
+        assert_eq!(
+            configured(Some(override_sender), None, fallback)?.from,
+            override_sender
+        );
+        assert!(configured(None, Some(portal), None).is_err());
+        assert!(configured(None, None, fallback).is_err());
+        assert!(configured(None, Some("invalid sender"), fallback).is_err());
+        for invalid in ["", "invalid sender"] {
+            assert!(configured(Some(invalid), Some(portal), fallback).is_err());
         }
         Ok(())
     }
@@ -1006,6 +1130,147 @@ mod reminder_tests {
     }
 
     #[tokio::test]
+    async fn suspended_account_can_withdraw_signed_news_and_forum_consent() -> Result<()> {
+        with_database(async |pool| {
+            let account = Uuid::now_v7();
+            outbox::query(
+                "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+                 VALUES($1,'suspended@example.invalid','fixture','suspended','en',now())",
+            )
+            .bind(account)
+            .execute(&pool)
+            .await?;
+            outbox::query(
+                "INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled)
+                 VALUES($1,'news',true,true),($1,'forum',true,false)",
+            )
+            .bind(account)
+            .execute(&pool)
+            .await?;
+            let service = Notifications {
+                pool,
+                accounts: Arc::new(DenyAccounts),
+                unsubscribe: Unsubscribe::new(
+                    vec![42; 32],
+                    "https://portal.example.invalid/unsubscribe".into(),
+                )?,
+            };
+            let fresh = OffsetDateTime::now_utc().unix_timestamp() + 60;
+            let news = service.unsubscribe.token(account, Category::News, fresh)?;
+            let forum = service.unsubscribe.token(account, Category::Forum, fresh)?;
+            let expired_forum = service.unsubscribe.token(account, Category::Forum, 1)?;
+            let mut tx = service.pool.begin().await?;
+            assert!(service.unsubscribe(&mut tx, &format!("{news}0")).await.is_err());
+            assert!(service.unsubscribe(&mut tx, &expired_forum).await.is_err());
+            let enabled: Vec<String> = outbox::query_scalar(
+                "SELECT category FROM account_notification_prefs
+                 WHERE account_id=$1 AND email_enabled ORDER BY category",
+            )
+            .bind(account)
+            .fetch_all(&mut *tx)
+            .await?;
+            assert_eq!(enabled, ["forum", "news"]);
+
+            service.unsubscribe(&mut tx, &news).await?;
+            let enabled: Vec<String> = outbox::query_scalar(
+                "SELECT category FROM account_notification_prefs
+                 WHERE account_id=$1 AND email_enabled",
+            )
+            .bind(account)
+            .fetch_all(&mut *tx)
+            .await?;
+            assert_eq!(enabled, ["forum"]);
+            service.unsubscribe(&mut tx, &forum).await?;
+            service.unsubscribe(&mut tx, &forum).await?;
+            tx.commit().await?;
+            let prefs: Vec<(String, bool, bool)> = outbox::query_as(
+                "SELECT category,email_enabled,portal_enabled FROM account_notification_prefs
+                 WHERE account_id=$1 ORDER BY category",
+            )
+            .bind(account)
+            .fetch_all(&service.pool)
+            .await?;
+            assert_eq!(prefs, [("forum".into(), false, false), ("news".into(), false, true)]);
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn newsletter_delivery_suppresses_expired_unsubscribe_links() -> Result<()> {
+        with_database(async |pool| {
+            let account = Uuid::now_v7();
+            let service = Notifications {
+                pool,
+                accounts: Arc::new(ReminderAccounts(None)),
+                unsubscribe: Unsubscribe::new(
+                    vec![42; 32],
+                    "https://portal.example.invalid/unsubscribe".into(),
+                )?,
+            };
+            let template = EmailTemplate::Newsletter {
+                title: "Newsletter".into(),
+                body: "Campaign copy".into(),
+            };
+            let mut tx = service.pool.begin().await?;
+            service
+                .preferences(&mut tx, account, Category::News, true, false)
+                .await?;
+            let fresh = service
+                .enqueue(&mut tx, account, &template)
+                .await?
+                .ok_or("missing fresh mail")?;
+            let expired = service
+                .enqueue(&mut tx, account, &template)
+                .await?
+                .ok_or("missing expired mail")?;
+            let old = OffsetDateTime::now_utc().unix_timestamp() - 31 * 86_400;
+            let old_link = service.unsubscribe.link(account, Category::News, old)?;
+            let old_copy = template.render_for_delivery(Locale::En, Some(&old_link))?;
+            outbox::query(
+                "UPDATE email_outbox SET unsubscribe_url=$2,text_body=$3,html_body=$4 WHERE id=$1",
+            )
+            .bind(expired)
+            .bind(old_link)
+            .bind(old_copy.text)
+            .bind(old_copy.html)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+
+            let capture = CaptureSender::default();
+            let jobs = outbox::claim(&service.pool, 2, 60).await?;
+            assert_eq!(jobs.len(), 2);
+            for job in &jobs {
+                service.deliver(job, &capture).await?;
+                service.deliver(job, &capture).await?;
+                assert!(outbox::finish(&service.pool, job, None, false).await?);
+            }
+            let emails = capture.emails.lock().map_err(|_| invalid())?;
+            assert_eq!(emails.len(), 1);
+            let email = &emails[0];
+            assert_eq!(email.id, fresh);
+            let link = email
+                .unsubscribe
+                .as_deref()
+                .ok_or("missing unsubscribe link")?;
+            let (_, token) = link
+                .split_once("?token=")
+                .ok_or("missing unsubscribe token")?;
+            assert_eq!(
+                service
+                    .unsubscribe
+                    .verify(token, OffsetDateTime::now_utc().unix_timestamp())?,
+                (account, Category::News),
+            );
+            assert!(email.text.contains(link));
+            assert!(email.html.contains(link));
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
     async fn suspended_account_can_withdraw_signed_support_email_consent() -> Result<()> {
         with_database(async |pool| {
             let account = Uuid::now_v7();
@@ -1021,10 +1286,10 @@ mod reminder_tests {
                 unsubscribe: Unsubscribe::new(vec![42; 32], "https://portal.example.invalid/unsubscribe".into())?,
             };
             let token = service.unsubscribe.token(account, Category::Support, i64::MAX)?;
-            let news = service.unsubscribe.token(account, Category::News, i64::MAX)?;
+            let modified_category = token.replace(":support:", ":news:");
             let mut tx = service.pool.begin().await?;
             assert!(service.unsubscribe(&mut tx, &format!("{token}0")).await.is_err());
-            assert!(service.unsubscribe(&mut tx, &news).await.is_err());
+            assert!(service.unsubscribe(&mut tx, &modified_category).await.is_err());
             let before: bool = outbox::query_scalar("SELECT email_enabled FROM account_notification_prefs
                 WHERE account_id=$1 AND category='support'").bind(account).fetch_one(&mut *tx).await?;
             assert!(before);

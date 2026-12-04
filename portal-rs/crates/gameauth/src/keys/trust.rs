@@ -37,7 +37,7 @@ pub struct TrustSnapshot {
     keys: BTreeMap<String, TrustedKey>,
 }
 impl TrustSnapshot {
-    pub(super) fn observed_at(&self) -> u64 {
+    pub(crate) fn observed_at(&self) -> u64 {
         self.observed_at
     }
 }

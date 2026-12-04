@@ -35,3 +35,7 @@ grade = Grade
 points = Points
 cooldown_ms = Cooldown (ms)
 skip = Skip to content
+item-sources = Find item sources
+creature-loot = Look up creature loot
+partial = Published catalogue evidence is unavailable for:
+partial-empty = No results in the available types.

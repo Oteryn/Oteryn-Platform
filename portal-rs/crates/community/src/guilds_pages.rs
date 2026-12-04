@@ -179,13 +179,18 @@ fn date(s: &str) -> Result<String, Unavailable> {
 fn encoded(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
+const PAGE_SIZE: usize = 50;
+const MAX_PAGE: usize = 1_000_000;
+
 async fn load(
     state: &Guilds,
     lang: &str,
     labels: &[String],
     name: Option<&str>,
     picker: &WorldPicker,
-) -> Result<Vec<Guild>, Unavailable> {
+    search: &str,
+    start: usize,
+) -> Result<(Vec<Guild>, bool), Unavailable> {
     if !state.serving_qualified {
         return Err(Unavailable::Evidence);
     }
@@ -215,27 +220,57 @@ async fn load(
     {
         return Err(Unavailable::Evidence);
     }
-    let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
-        "SELECT subject, payload FROM public_snapshots
-         WHERE family='guild' AND NOT is_watermark AND epoch=$1::numeric
-           AND NOT public_projection_conflicted('guild')
-           AND ($2::text IS NULL OR payload->'guild'->0->>'name'=$2)
-           AND ($3::text IS NULL OR payload->'guild'->0->>'world_id'=$3)
-         ORDER BY subject LIMIT 257",
+    // Select a bounded page of registered-world guilds before reading member
+    // profiles. Count duplicate names before slicing so a page boundary cannot
+    // hide ambiguous evidence. Count same-world case variants together before
+    // matching the exact detail spelling and checking for cross-world ties.
+    let (world_ids, world_names): (Vec<_>, Vec<_>) = picker.options().iter().cloned().unzip();
+    let mut rows: Vec<(String, serde_json::Value, i64)> = sqlx::query_as(
+        r#"WITH scoped AS (
+             SELECT s.subject, s.payload, w.name AS world_name,
+                    s.payload->'guild'->0->>'name' AS guild_name,
+                    count(*) OVER (PARTITION BY w.id,
+                        lower((s.payload->'guild'->0->>'name') COLLATE pg_unicode_fast)) AS copies
+             FROM public_snapshots s
+             JOIN unnest($4::text[], $5::text[]) AS w(id, name)
+               ON w.id=s.payload->'guild'->0->>'world_id'
+             WHERE s.family='guild' AND NOT s.is_watermark AND s.epoch=$1::numeric
+               AND NOT public_projection_conflicted('guild')
+               AND ($2::text IS NULL OR
+                    lower((s.payload->'guild'->0->>'name') COLLATE pg_unicode_fast) =
+                    lower($2 COLLATE pg_unicode_fast))
+               AND ($3::text IS NULL OR w.id=$3)
+         )
+         SELECT subject, payload, copies FROM scoped
+         WHERE CASE WHEN $2 IS NOT NULL THEN guild_name=$2
+                    ELSE strpos(lower(guild_name COLLATE pg_unicode_fast),
+                                lower($6::text COLLATE pg_unicode_fast)) > 0 END
+         ORDER BY guild_name COLLATE "C", world_name COLLATE "C", subject
+         LIMIT $7 OFFSET $8"#,
     )
     .bind(&epoch)
     .bind(name)
     .bind(picker.selected())
+    .bind(&world_ids)
+    .bind(&world_names)
+    .bind(search)
+    .bind(if name.is_some() {
+        2
+    } else {
+        PAGE_SIZE as i64 + 1
+    })
+    .bind(if name.is_some() { 0 } else { start as i64 })
     .fetch_all(&state.db)
     .await
     .map_err(|_| Unavailable::Database)?;
-    if rows.len() > 256 {
+    if (name.is_some() && rows.len() > 1) || rows.iter().any(|(_, _, copies)| *copies != 1) {
         return Err(Unavailable::Evidence);
     }
+    let more = rows.len() > PAGE_SIZE;
+    rows.truncate(PAGE_SIZE);
     let mut identities = vec![];
     let mut result = vec![];
-    let mut names = std::collections::HashSet::new();
-    for (subject, payload) in rows {
+    for (subject, payload, _) in rows {
         identities.push(("guild", subject.clone(), payload.clone()));
         if payload["contract_version"] != 2
             || payload["source_authority"].as_str() != Some(state.config.source_authority.as_str())
@@ -252,10 +287,6 @@ async fn load(
             let Some(world) = picker.name(&g.world_id) else {
                 continue;
             };
-            let uniqueness_scope = if name.is_some() { "" } else { &g.world_id };
-            if !names.insert((uniqueness_scope.to_owned(), g.name.to_lowercase())) {
-                return Err(Unavailable::Evidence);
-            }
             let mut eligible = Vec::new();
             for member in &g.members {
                 let profile =
@@ -382,8 +413,7 @@ async fn load(
     {
         return Err(Unavailable::Evidence);
     }
-    result.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.world.cmp(&b.world)));
-    Ok(result)
+    Ok((result, more))
 }
 async fn page(
     State(state): State<Guilds>,
@@ -409,7 +439,7 @@ async fn page(
             .as_deref()
             .is_some_and(|id| !crate::world_directories::world_id(id))
         || index == 0
-        || index > 1000000
+        || index > MAX_PAGE
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -436,9 +466,19 @@ async fn page(
     } else {
         None
     };
+    let start = (index - 1) * PAGE_SIZE;
     let (picker, result) = match WorldPicker::load(&state.db, world.as_deref()).await {
         Ok(picker) => {
-            let result = load(&state, lang, &labels, name.as_deref(), &picker).await;
+            let result = load(
+                &state,
+                lang,
+                &labels,
+                name.as_deref(),
+                &picker,
+                &search,
+                start,
+            )
+            .await;
             (picker, result)
         }
         Err(StatusCode::NOT_FOUND) => return StatusCode::NOT_FOUND.into_response(),
@@ -450,31 +490,19 @@ async fn page(
     } else {
         StatusCode::OK
     };
-    let mut guilds = result.unwrap_or_default();
-    if let Some(name) = name {
-        guilds.retain(|g| g.name == name);
+    let (mut guilds, mut more) = result.unwrap_or_default();
+    if detail {
         if !unavailable && guilds.is_empty() {
             return StatusCode::NOT_FOUND.into_response();
         }
-    } else {
-        guilds.retain(|g| g.name.to_lowercase().contains(&search.to_lowercase()));
-    }
-    let count = if detail {
-        guilds.first().map_or(0, |g| g.members.len())
-    } else {
-        guilds.len()
-    };
-    let start = (index - 1) * 50;
-    if detail {
         for g in &mut guilds {
+            more = start + PAGE_SIZE < g.members.len();
             g.members = std::mem::take(&mut g.members)
                 .into_iter()
                 .skip(start)
-                .take(50)
+                .take(PAGE_SIZE)
                 .collect();
         }
-    } else {
-        guilds = guilds.into_iter().skip(start).take(50).collect();
     }
     let world_query = picker
         .selected()
@@ -495,11 +523,19 @@ async fn page(
     } else {
         String::new()
     };
-    let next = if start.saturating_add(50) < count {
+    let next = if more && index < MAX_PAGE {
         link(index + 1)
     } else {
         String::new()
     };
+    let other = if lang == "en" { "pl" } else { "en" };
+    let suffix = name
+        .as_deref()
+        .map_or_else(String::new, |name| format!("/{}", encoded(name)));
+    let alternate = format!(
+        "/{other}/guilds{suffix}?q={}&page={index}{world_query}",
+        encoded(&search)
+    );
     let page = Page {
         lang,
         labels,
@@ -514,7 +550,12 @@ async fn page(
         picker,
     };
     match page.render() {
-        Ok(html) => (status, Html(html)).into_response(),
+        Ok(html) => (
+            status,
+            axum::Extension(oteryn_web::chrome::AlternateUrl(alternate)),
+            Html(html),
+        )
+            .into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

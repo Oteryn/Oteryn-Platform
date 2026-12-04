@@ -15,7 +15,9 @@ pub use grant::{
     configured_recovery_signer, configured_signer, header, lock_route_publication,
     route_names_valid, route_revision,
 };
-pub use http::{AdmissionConfig, ServiceTokens, router, start_private_listener};
+pub use http::{
+    AdmissionConfig, ServiceTokens, authenticated_release, router, start_private_listener,
+};
 pub use protocol3::{
     HANDLE_LIFETIME_SECONDS, Handles, MAX_HANDLE_LIFETIME_SECONDS, PROTOCOL3_ENABLED, Protocol3,
     RECOVERY_ENABLED, REQUIRE_DEVICE_BINDING, handle_hash,

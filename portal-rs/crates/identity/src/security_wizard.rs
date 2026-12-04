@@ -166,6 +166,7 @@ async fn page(
     State(wizard): State<Wizard>,
     Path(lang): Path<String>,
     viewer: Option<Extension<Viewer>>,
+    flags: Option<Extension<crate::recovery_key::FeatureFlags>>,
     chrome: Option<Extension<oteryn_ui::Chrome>>,
 ) -> Response {
     let response = async {
@@ -192,7 +193,12 @@ async fn page(
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         };
         match assess(account.email_verified_at, facts, OffsetDateTime::now_utc()) {
-            Ok(assessment) => match render(&lang, &assessment, chrome.map(|value| value.0)) {
+            Ok(assessment) => match render(
+                &lang,
+                &assessment,
+                chrome.map(|value| value.0),
+                crate::recovery_key::Enabled::for_browser(flags.as_ref().map(|flags| &flags.0)).0,
+            ) {
                 Ok(html) => Html(html).into_response(),
                 Err(status) => status.into_response(),
             },
@@ -226,6 +232,7 @@ fn render(
     lang: &str,
     assessment: &Assessment,
     chrome: Option<oteryn_ui::Chrome>,
+    recovery_key_available: bool,
 ) -> Result<String, StatusCode> {
     let source = match lang {
         "pl" => include_str!("security_wizard_pl.ftl"),
@@ -269,7 +276,7 @@ fn render(
             Evidence::Missing => "missing",
             Evidence::Unknown => "unknown",
         };
-        if id == "key" {
+        if id == "key" && recovery_key_available {
             html.push_str(&format!(
                 "<li><a href=\"/{lang}/account/recovery-key\">{}</a>: {}</li>",
                 text(id)?,

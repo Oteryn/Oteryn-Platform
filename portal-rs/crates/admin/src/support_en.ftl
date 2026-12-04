@@ -9,6 +9,7 @@ public_outcome = Public outcome
 moderator_notes = Private moderator notes
 close-report-notes-hint = Leave the notes field blank to keep the saved notes. To clear them, select the checkbox and leave the notes field blank.
 clear-report-notes = Clear private moderator notes
+clear_moderator_notes = Clear existing private notes
 appeal_status = Appeal status
 choose_decision = Choose a decision
 appeal_outcome = Public appeal outcome
@@ -125,4 +126,6 @@ moderator_reason = Private reason
 enforcement-profile = Character restriction
 game-request = Latest Game request
 
+
+map-publication = Map publication
 game-confirmed = Decision confirmed by Game

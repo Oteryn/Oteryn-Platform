@@ -108,6 +108,9 @@ pub(super) fn configure_child(command: &mut Command, mode: &str) {
             })
             .to_string(),
         );
+    if matches!(mode, "on" | "mfa") {
+        command.env("PORTAL_GAME_TICKETS_ENABLED", "true");
+    }
     if mode == "off" {
         command.env_remove("OTERYN_TURNSTILE_ENABLED");
     } else if mode.starts_with("OTERYN_") {

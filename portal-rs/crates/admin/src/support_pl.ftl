@@ -9,6 +9,7 @@ public_outcome = Publiczny wynik
 moderator_notes = Prywatne notatki moderatora
 close-report-notes-hint = Pozostaw pole notatek puste, aby zachować zapisane notatki. Aby je usunąć, zaznacz pole wyboru i pozostaw pole notatek puste.
 clear-report-notes = Usuń prywatne notatki moderatora
+clear_moderator_notes = Usuń dotychczasowe prywatne notatki
 appeal_status = Status odwołania
 choose_decision = Wybierz rozstrzygnięcie
 appeal_outcome = Publiczny wynik odwołania
@@ -125,4 +126,6 @@ moderator_reason = Prywatne uzasadnienie
 enforcement-profile = Sankcja postaci
 game-request = Ostatnie żądanie do gry
 
+
+map-publication = Publikacja mapy
 game-confirmed = Decyzja potwierdzona przez grę

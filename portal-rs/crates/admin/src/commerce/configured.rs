@@ -253,6 +253,13 @@ impl PaymentActions for ConfiguredPayments {
             {
                 return Err(Error::Conflict);
             }
+            if let RefundRoute::ExactLot(None) = route {
+                let policy = self.coin_refunds.as_ref().ok_or(Error::Disabled)?;
+                let current = policy.preview_in(tx, request.target, None).await?;
+                if review["coins"].as_i64() != Some(current.coins) {
+                    return Err(Error::Conflict);
+                }
+            }
         }
         if let RefundRoute::ExactLot(coins) = route {
             let policy = self.coin_refunds.as_ref().ok_or(Error::Disabled)?;

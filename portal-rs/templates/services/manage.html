@@ -10,7 +10,7 @@
 </head>
 <body class="op-theme">
 <main class="op-stack op-panel">
-<a href="/account">{{ self.t("back-account") }}</a>
+{% if self.overview_enabled() %}<a href="/account">{{ self.t("back-account") }}</a>{% endif %}
 <h1>{{ self.t("title") }}</h1>
 <h2>{{ name }}</h2>
 <p role="status">{{ self.t(lifecycle) }}</p>

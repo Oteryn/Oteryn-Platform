@@ -246,7 +246,12 @@ impl Registry {
             .iter()
             .filter(|entry| {
                 !matches!(account, Account::Anonymous)
-                    || !matches!(entry.section, "pass" | "places")
+                    || (!matches!(entry.section, "pass" | "places")
+                        && (self.login
+                            || !matches!(
+                                entry.section,
+                                "puzzles" | "collection" | "collection-pvp"
+                            )))
             })
             .filter(|entry| {
                 entry.section != "account-passkeys"
@@ -781,6 +786,30 @@ mod tests {
         }
     }
     #[test]
+    fn private_minigame_links_follow_login_for_anonymous_players() {
+        let mut registry = Registry::default();
+        for section in ["puzzles", "collection", "collection-pvp"] {
+            registry.section(true, section, "shell-puzzles", section, Group::Play, false);
+        }
+        assert!(
+            registry
+                .chrome("en", "/", Account::Anonymous)
+                .entries
+                .is_empty()
+        );
+        let signed_in = Account::SignedIn {
+            csrf: "token".into(),
+            passkeys_eligible: false,
+        };
+        assert_eq!(registry.chrome("en", "/", signed_in).entries.len(), 3);
+        registry.login = true;
+        assert_eq!(
+            registry.chrome("en", "/", Account::Anonymous).entries.len(),
+            3
+        );
+    }
+
+    #[test]
     fn only_the_most_specific_navigation_section_is_current() {
         let mut registry = registry();
         registry.section(
@@ -919,6 +948,38 @@ mod tests {
             assert!(html.contains(&format!("href=\"/{lang}/panel/payments/coin-checkout\"")));
             assert!(!html.contains("/login\""));
             assert!(!html.contains("/register\""));
+        }
+        Ok(())
+    }
+    #[test]
+    fn r2_logout_remains_visible_with_password_login_disabled() -> Result<(), askama::Error> {
+        for account_mounted in [false, true] {
+            let mut registry = Registry {
+                account: account_mounted,
+                ..Registry::default()
+            };
+            if account_mounted {
+                registry.section(
+                    true,
+                    "account-overview",
+                    "shell-account-overview",
+                    "/account",
+                    Group::Account,
+                    false,
+                );
+            }
+            let chrome = registry.chrome(
+                "en",
+                "/",
+                Account::SignedIn {
+                    csrf: "logout-csrf".into(),
+                    passkeys_eligible: false,
+                },
+            );
+            let html = Home::new(&chrome, &HomeData::default()).render()?;
+            assert!(html.contains("action=\"/en/logout\" method=\"post\""));
+            assert!(html.contains("name=\"_csrf\" value=\"logout-csrf\""));
+            assert!(!html.contains("href=\"/en/login\""));
         }
         Ok(())
     }

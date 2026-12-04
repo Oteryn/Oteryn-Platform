@@ -641,6 +641,226 @@ async fn tibia_manual_payment_requires_step_up_and_uses_persisted_deadline() {
     db.end().await;
 }
 
+#[tokio::test]
+async fn r3_manual_payment_can_retry_after_escrow_proof_recovers() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, true).await;
+    let buyer = uid("13");
+    fund(&db, buyer, 13).await;
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+    close(&db, listing, 1).await;
+    assert!(awaiting_payment(&db, listing).await);
+    fund(&db, buyer, 87).await;
+    authorize_buyer(&db).await;
+
+    // Simulate an interruption of the current escrow proof at the materialized watermark.
+    let watermark: String = sqlx::query_scalar(
+        "DELETE FROM bazaar_game_projections WHERE kind='WATERMARK' RETURNING canonical_body",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let request = Uuid::now_v7();
+    let app = db.runtime.browser_router();
+    let post = |csrf: String| {
+        let mut post = Request::post(format!("/en/account/bazaar/{listing}/control"))
+            .header(
+                "cookie",
+                format!("{}={BUYER_SESSION_TOKEN}", oteryn_web::session::COOKIE_NAME),
+            )
+            .header("origin", "https://portal.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&request_id={request}&action=pay"
+            )))
+            .unwrap();
+        post.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))));
+        app.clone().oneshot(post)
+    };
+    assert_eq!(
+        post("invalid".into()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post("c".repeat(64)).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(awaiting_payment(&db, listing).await);
+    assert_eq!(portfolio(&db, buyer).await, (87, 13));
+    assert_eq!(available(&db).await, 50, "seller deposit stays held");
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM bazaar_auction_funding_failures WHERE listing_id=$1)",
+        )
+        .bind(listing)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    );
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    Outbox {
+        settings: Settings {
+            preparation_enabled: true,
+            game_enabled: false,
+        },
+    }
+    .ingest(
+        &mut tx,
+        &db.runtime.authority().config.projection_authority,
+        watermark.as_bytes(),
+        now,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(
+            post("c".repeat(64)).await.unwrap().status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    assert_eq!(portfolio(&db, buyer).await, (0, 100));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn r3_legacy_coin_auction_closes_after_projection_rebuild() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (mut db, listing, _) = tibia_fixture(false, false).await;
+    let buyer = uid("13");
+    fund(&db, buyer, 150).await;
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+
+    recovery_tests::recover_character(&mut db, listing).await;
+    let (_, catalogue) = db.get("/en/bazaar").await;
+    assert!(!catalogue.contains(&listing.to_string()));
+    assert!(matches!(
+        coin_bid(&db, listing, buyer, 130).await,
+        Err(Error::Unavailable)
+    ));
+
+    close(&db, listing, 1).await;
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    let settlement: (Uuid, i64) =
+        sqlx::query_as("SELECT buyer,amount FROM bazaar_settlements WHERE listing_id=$1")
+            .bind(listing)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(settlement, (buyer, 100));
+    assert_eq!(portfolio(&db, buyer).await, (29, 121));
+    db.end().await;
+}
+
+#[tokio::test]
+async fn tibia_manual_payment_retries_after_stale_watermark() {
+    use axum::{
+        body::Body,
+        extract::ConnectInfo,
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (db, listing, _) = tibia_fixture(true, false).await;
+    let buyer = uid("13");
+    fund(&db, buyer, 13).await;
+    coin_bid(&db, listing, buyer, 121).await.unwrap();
+    close(&db, listing, 1).await;
+    assert!(awaiting_payment(&db, listing).await);
+    fund(&db, buyer, 87).await;
+    authorize_buyer(&db).await;
+
+    let app = db.runtime.browser_router();
+    let request_id = Uuid::now_v7();
+    let post = || {
+        let request = Request::post(format!("/en/account/bazaar/{listing}/control"))
+            .extension(ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))))
+            .header(
+                header::COOKIE,
+                format!("{}={BUYER_SESSION_TOKEN}", oteryn_web::session::COOKIE_NAME),
+            )
+            .header(header::ORIGIN, "https://portal.test")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "request_id={request_id}&action=pay&_csrf={}",
+                "c".repeat(64)
+            )))
+            .unwrap();
+        app.clone().oneshot(request)
+    };
+
+    sqlx::query("UPDATE web_sessions SET sudo_until=NULL WHERE id_hash=$1")
+        .bind(buyer_session_hash().as_slice())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(post().await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(portfolio(&db, buyer).await, (87, 13));
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '15 minutes' WHERE id_hash=$1")
+        .bind(buyer_session_hash().as_slice())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let mut tx = db.pool.begin().await.unwrap();
+    stale_watermark(db.runtime.authority(), &mut tx).await;
+    tx.commit().await.unwrap();
+    assert_eq!(
+        post().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(portfolio(&db, buyer).await, (87, 13));
+    let (failed, cancelling): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM bazaar_auction_funding_failures WHERE listing_id=$1),
+                cancel_requested FROM bazaar_authority_assets WHERE listing_id=$1",
+    )
+    .bind(listing)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!((failed, cancelling), (false, false));
+
+    let mut tx = db.pool.begin().await.unwrap();
+    let now = runtime::now(&mut tx).await.unwrap();
+    let watermark = format!(
+        r#"{{"contract_version":2,"operation":"PublishBazaarWatermarkV1","source_authority":"oteryn:game:primary","projection_epoch":"3","complete_through":"{now}","observed_at":"{now}"}}"#
+    );
+    publish_fixture_projection(&db, &mut tx, &watermark, now).await;
+    tx.commit().await.unwrap();
+    assert_eq!(post().await.unwrap().status(), StatusCode::SEE_OTHER);
+    assert_eq!(post().await.unwrap().status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        listing_state(&db, listing).await,
+        crate::State::AwaitingDelivery
+    );
+    assert_eq!(portfolio(&db, buyer).await, (0, 100));
+    db.end().await;
+}
+
 async fn assert_buyer_payment_page(
     db: &BrowserFixture,
     listing: Uuid,
@@ -1994,6 +2214,203 @@ async fn review_rollback_honors_stored_winning_bid_and_payment_proof() {
     assert_eq!(portfolio(&db, buyer).await, (137 - remaining, price));
     assert_eq!(portfolio(&db, Uuid::nil()).await, (0, 0));
     db.end().await;
+}
+
+#[tokio::test]
+async fn r2_sell_form_offers_supported_pairs_with_maturity_enabled()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let mut db = fixture(100).await;
+    std::sync::Arc::make_mut(&mut db.runtime.config).coin_maturity = true;
+    let token = "a".repeat(64);
+    let csrf = "c".repeat(64);
+    sqlx::query("UPDATE web_sessions SET id_hash=$1,csrf_token=$2 WHERE id_hash=$3")
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(&csrf)
+        .bind([1u8; 32].as_slice())
+        .execute(&db.pool)
+        .await?;
+    let request = |method| {
+        Request::builder()
+            .method(method)
+            .uri("/pl/account/bazaar/sell")
+            .header(
+                "cookie",
+                format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+            )
+    };
+    let app = db.runtime.browser_router();
+    let response = app
+        .clone()
+        .oneshot(request("GET").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    for value in ["character-gold", "item-coins", "item-gold"] {
+        assert!(html.contains(&format!("value=\"{value}\"")));
+    }
+    assert!(!html.contains(r#"<select name="currency""#));
+    assert!(html.contains(r#"name="currency" value="PAIR""#));
+    assert!(html.contains("Aukcje postaci za monety są obecnie niedostępne."));
+    let id = html
+        .split_once(r#"name="request_id" value=""#)
+        .ok_or("missing quote")?
+        .1
+        .split_once('"')
+        .ok_or("unclosed quote")?
+        .0;
+    for (pair, csrf, expected) in [
+        (
+            "kind=character&currency=COINS",
+            csrf.as_str(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "kind=character-gold&currency=PAIR",
+            "invalid",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "kind=character-gold&currency=PAIR",
+            csrf.as_str(),
+            StatusCode::SEE_OTHER,
+        ),
+    ] {
+        let character = uid("61");
+        let mut post = request("POST")
+            .header("origin", "https://portal.test")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&request_id={id}&{pair}&world_id={}&seller_character_id={character}&asset_id={character}&expected_revision=7&quantity=1&definition_key=item&definition_revision=v1&starting_bid=100&duration_days=1&publish_snapshot=true",
+                uid("12"),
+            )))?;
+        post.extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                12345,
+            ))));
+        assert_eq!(app.clone().oneshot(post).await?.status(), expected);
+    }
+    let currency: crate::Currency = sqlx::query_scalar(
+        "SELECT currency FROM bazaar_listings WHERE owner=$1 AND kind='character'",
+    )
+    .bind(uid("11"))
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(currency, crate::Currency::Gold);
+    assert_eq!(character_count(&db).await, 1);
+    db.end().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn r3_item_only_sell_form_hides_character_options_in_both_locales()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let mut db = fixture(100).await;
+    let token = "a".repeat(64);
+    let csrf = "c".repeat(64);
+    sqlx::query("UPDATE web_sessions SET id_hash=$1,csrf_token=$2 WHERE id_hash=$3")
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(&csrf)
+        .bind([1u8; 32].as_slice())
+        .execute(&db.pool)
+        .await?;
+    let recent_history = {
+        let mut db = db.pool.acquire().await?;
+        runtime::now(&mut db).await?
+    };
+    for (escrow, since, maturity) in [
+        (None, Some(1), false),
+        (Some(uid("40")), None, true),
+        (Some(uid("40")), Some(recent_history), true),
+    ] {
+        let config = std::sync::Arc::make_mut(&mut db.runtime.config);
+        config.escrow_account = escrow;
+        config.authority.config.escrow_account_id = escrow;
+        config.fence.character_history_complete_since = since;
+        config.authority.config.character_history_complete_since = since;
+        config.coin_maturity = maturity;
+        std::fs::write(
+            &config.fence_file,
+            serde_json::json!({
+                "projection_epoch": config.fence.projection_epoch,
+                "recovery_generation": config.fence.recovery_generation,
+                "incarnation": config.fence.incarnation,
+                "character_history_complete_since": since,
+            })
+            .to_string(),
+        )?;
+
+        let app = db.runtime.browser_router();
+        for lang in ["en", "pl"] {
+            let request = Request::get(format!("/{lang}/account/bazaar/sell"))
+                .header(
+                    "cookie",
+                    format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+                )
+                .body(Body::empty())?;
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let html =
+                String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+            assert!(!html.contains(r#"value="character""#));
+            assert!(!html.contains(r#"value="character-gold""#));
+            for option in if maturity {
+                ["item-coins", "item-gold"]
+            } else {
+                ["item", "GOLD"]
+            } {
+                assert!(html.contains(&format!(r#"value="{option}""#)));
+            }
+        }
+
+        let post = |kind, currency, character, asset| -> Result<_, axum::http::Error> {
+            let mut post = Request::post("/en/account/bazaar/sell")
+                .header("cookie", format!("{}={token}", oteryn_web::session::COOKIE_NAME))
+                .header("origin", "https://portal.test")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&request_id={}&kind={kind}&currency={currency}&world_id={}&seller_character_id={character}&asset_id={asset}&expected_revision=7&quantity=1&definition_key=fixture-sword&definition_revision=v1&starting_bid=100&duration_days=1&publish_snapshot=true",
+                    Uuid::now_v7(), uid("12"),
+                )))?;
+            post.extensions_mut()
+                .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                    [127, 0, 0, 1],
+                    12345,
+                ))));
+            Ok(app.clone().oneshot(post))
+        };
+        if since != Some(recent_history) {
+            assert_eq!(
+                post("character", "GOLD", uid("61"), uid("61"))?
+                    .await?
+                    .status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        if escrow.is_none() {
+            assert_eq!(
+                post("item", "COINS", uid("21"), uid("62"))?.await?.status(),
+                StatusCode::SEE_OTHER
+            );
+        }
+    }
+    assert_eq!(character_count(&db).await, 0);
+    assert_eq!(available(&db).await, 100);
+    db.end().await;
+    Ok(())
 }
 
 #[tokio::test]

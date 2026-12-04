@@ -2,7 +2,7 @@ import {test,expect} from '../fixtures.mjs';
 import {routeRows as rows, routeCase} from '../matrix.mjs';
 import {register,login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
-import {publishFixturePortfolio} from '../game-sim-helpers.mjs';
+import {actor, listing, publishFixturePortfolio} from '../game-sim-helpers.mjs';
 import {query, seededAccount, seededStaff} from '../staff-rbac-helpers.mjs';
 export const sample=(route,lang)=>route.replaceAll('{lang}',lang).replaceAll('{kind}',route.includes('stats/rankings')?'yesterday':route.includes('rankings')?'experience':'items').replaceAll('{tab}','experience').replaceAll('{slug}',route.startsWith('/admin/pages/')?'rules':'missing-e2e').replaceAll('{action}','approve').replace(/\{(?:floor|zoom|x|y)\}/g,'0').replace(/\{(?:name|slug|key|family|channel|filename|\*target|\*rest)\}/g,'missing-e2e').replace(/\{[^}]+\}/g,'019a541b-a000-7000-8000-000000000001');
 // One test per route: let the shards split this file by test, not as one block.
@@ -12,10 +12,10 @@ for (const row of rows) {
  const title = routeCase(row);
  if (seen.has(title)) throw new Error('Duplicate route expectation: ' + title);
  seen.add(title);
- test(title, async ({page}, info) => verify(row, page, info));
+ test(title, async ({page, browser}, info) => verify(row, page, browser, info));
 }
 
-async function verify(row, page, info) {
+async function verify(row, page, browser, info) {
  const lang=info.project.metadata.locale;
  const gmRoute=row.actor==='game_master_senior';
  const playerRoute=row.actor==='player'||row.actor==='owner';
@@ -46,6 +46,18 @@ async function verify(row, page, info) {
    // a shard may run this file before any other spec publishes one.
    const owner = await seededAccount(lang);
    await publishFixturePortfolio(owner.id);
+ }
+ if (row.route==='/{lang}/account/bazaar/{listing}/report') {
+   // The moderation route accepts reports on visible active listings from non-owners.
+   expect((await page.request.get(target)).status()).toBe(404);
+   const [buyer] = await query('SELECT id FROM accounts WHERE email=$1', [account.email]);
+   const seller = await actor(browser, info, {mfa: true});
+   try {
+     const active = await listing(seller, buyer, lang);
+     target = `/${lang}/account/bazaar/${active.id}/report`;
+   } finally {
+     await seller.context.close();
+   }
  }
  const errors=[];
  let documentPath=new URL(target,'https://localhost:18443').pathname;

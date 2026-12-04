@@ -3,10 +3,11 @@ use super::*;
 use oteryn_admin::support::{
     Area, Backend, CharacterEnforcement, Command, Details, EnforcementDetails, EnforcementProfile,
     Error as StaffError, GameSanction, GameSanctionIssuer, GameSanctionProfile,
-    Message as StaffMessage, Record, TicketFilter,
+    Message as StaffMessage, Record, ReportDetails, TicketFilter,
 };
 use oteryn_notify::EmailTemplate;
 use sqlx::Row;
+use std::{future::Future, pin::Pin};
 
 #[derive(Debug, Clone)]
 pub struct StaffSupport {
@@ -20,6 +21,7 @@ pub struct StaffSupport {
     issuer: Option<crate::sanctions::enforcement::StaffIssuer>,
     issuance_profiles: Vec<GameSanctionProfile>,
     policy_revision: Option<i64>,
+    legacy_character_creation: bool,
 }
 impl StaffSupport {
     pub fn configured(pool: PgPool) -> std::result::Result<Self, Box<dyn std::error::Error>> {
@@ -29,6 +31,14 @@ impl StaffSupport {
     pub fn configured_from(
         pool: PgPool,
         lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
+        Self::configured_for_exchange(pool, lookup, false)
+    }
+
+    fn configured_for_exchange(
+        pool: PgPool,
+        lookup: &dyn Fn(&str) -> Option<String>,
+        game_exchange_available: bool,
     ) -> std::result::Result<Self, Box<dyn std::error::Error>> {
         let tickets_enabled = lookup("OTERYN_SUPPORT_TICKETS").as_deref() == Some("true");
         let pending_limit =
@@ -40,14 +50,22 @@ impl StaffSupport {
             && unjustified_limit > 0;
         let sanctions_enabled = lookup("OTERYN_ADMIN_PANEL").as_deref() == Some("true");
         let enforcement = crate::sanctions::enforcement::Settings::from_lookup(lookup);
-        let policy_revision =
-            lookup("PORTAL_STAFF_ENFORCEMENT_POLICY_REVISION").and_then(|value| {
-                value
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|n| *n > 0 && n.to_string() == value)
-            });
+        let parse_revision = |value: String| {
+            value
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n > 0 && n.to_string() == value)
+        };
+        let staff_revision = lookup("PORTAL_STAFF_ENFORCEMENT_POLICY_REVISION");
+        let game_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION");
+        let legacy_character_creation = staff_revision.is_some();
+        let policy_revision = match (staff_revision, game_revision) {
+            (Some(staff), Some(game)) if staff == game => parse_revision(staff),
+            (Some(value), None) | (None, Some(value)) => parse_revision(value),
+            _ => None,
+        };
         let issuance_profiles = if sanctions_enabled
+            && game_exchange_available
             && policy_revision.is_some()
             && enforcement.reader_enabled
             && enforcement.results_enabled
@@ -130,6 +148,7 @@ impl StaffSupport {
             issuer: None,
             issuance_profiles,
             policy_revision,
+            legacy_character_creation,
         })
     }
     fn available(&self, area: Area) -> std::result::Result<(), StaffError> {
@@ -149,17 +168,23 @@ impl StaffSupport {
 /// The same composition used by the portal binary; admin supplies guards, support supplies services.
 pub fn configured_staff_router(
     pool: PgPool,
+    game_exchange_available: bool,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
-    configured_staff_router_from(pool, &|key| std::env::var(key).ok())
+    configured_staff_router_from(
+        pool,
+        &|key| std::env::var(key).ok(),
+        game_exchange_available,
+    )
 }
 /// [`configured_staff_router`] reading its configuration through `lookup`.
 pub fn configured_staff_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
+    game_exchange_available: bool,
 ) -> std::result::Result<axum::Router, Box<dyn std::error::Error>> {
     oteryn_admin::support::web::configured_router_from(
         pool.clone(),
-        StaffSupport::configured_from(pool, lookup)?,
+        StaffSupport::configured_for_exchange(pool, lookup, game_exchange_available)?,
         lookup,
     )
 }
@@ -236,15 +261,21 @@ impl GameSanctionIssuer for StaffSupport {
         context: CheckContext,
         request_key: Uuid,
         sanction: &'a GameSanction,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::result::Result<(), StaffError>> + Send + 'a>,
-    > {
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<(), StaffError>> + Send + 'a>> {
         Box::pin(async move {
             let policy_revision = self.policy_revision.ok_or(StaffError::NotFound)?;
-            self.sanctions
+            if !self.issuance_profiles.contains(&sanction.profile) {
+                return Err(StaffError::NotFound);
+            }
+            if self
+                .sanctions
                 .issue_staff_character(tx, context, request_key, sanction, policy_revision, true)
                 .await
-                .map_err(crate::sanctions::staff_error)
+                .map_err(crate::sanctions::staff_error)?
+            {
+                self.notify_sanction(tx, sanction).await?;
+            }
+            Ok(())
         })
     }
 }
@@ -260,7 +291,7 @@ impl Backend for StaffSupport {
     }
 
     fn character_sanction_creation(&self) -> bool {
-        self.sanctions_enabled && self.policy_revision.is_some()
+        self.sanctions_enabled && self.legacy_character_creation && self.policy_revision.is_some()
     }
 
     fn retained_character_revocation(&self) -> bool {
@@ -290,7 +321,7 @@ impl Backend for StaffSupport {
             | Command::VerifyReportTarget { .. }
             | Command::LinkSanction { .. } => {
                 let (owner, report_type): (Uuid, String) = sqlx::query_as(
-                    "SELECT q.reporter_account_id,q.report_type FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)",
+                    "SELECT q.reporter_account_id,q.report_type FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR q.report_type='atlas' OR p.forum_post_id IS NOT NULL)",
                 )
                 .bind(id)
                 .bind(self.reports_enabled)
@@ -417,7 +448,7 @@ impl Backend for StaffSupport {
                 "SELECT id,lock_version,subject,status,NULL::text FROM tickets WHERE ($2 = '' OR status=$2) AND ($3 = '' OR category=$3) ORDER BY last_message_at DESC,id DESC LIMIT 30 OFFSET $1"
             }
             Area::Reports => {
-                "SELECT q.id,q.lock_version,q.target_reference,q.status,NULL::text FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
+                "SELECT q.id,q.lock_version,q.target_reference,q.status,NULL::text FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE ($2 OR q.report_type='atlas' OR p.forum_post_id IS NOT NULL) ORDER BY q.created_at DESC,q.id DESC LIMIT 30 OFFSET $1"
             }
             Area::Enforcement => {
                 "SELECT q.id,lock_version,public_reason,
@@ -450,6 +481,7 @@ impl Backend for StaffSupport {
                 messages: vec![],
                 next_message: None,
                 forum_post: None,
+                report: None,
                 enforcement: None,
             })
             .collect())
@@ -607,6 +639,9 @@ impl Backend for StaffSupport {
                 expires_at,
                 ..
             } => {
+                if !self.character_sanction_creation() {
+                    return Err(StaffError::NotFound);
+                }
                 let policy_revision = self.policy_revision.ok_or(StaffError::NotFound)?;
                 let sanction = GameSanction {
                     profile: match profile {
@@ -621,10 +656,14 @@ impl Backend for StaffSupport {
                     effective_at: *effective_at,
                     expires_at: *expires_at,
                 };
-                self.sanctions
+                if self
+                    .sanctions
                     .issue_staff_character(tx, context, id, &sanction, policy_revision, false)
                     .await
-                    .map_err(crate::sanctions::staff_error)?;
+                    .map_err(crate::sanctions::staff_error)?
+                {
+                    self.notify_sanction(tx, &sanction).await?;
+                }
                 Ok((
                     serde_json::Value::Null,
                     serde_json::json!({"profile": profile.as_str()}),
@@ -717,6 +756,7 @@ impl StaffSupport {
                 Record {
                     next_message,
                     forum_post: None,
+                    report: None,
                     enforcement: None,
                     id: t.id,
                     version: t.lock_version,
@@ -737,7 +777,7 @@ impl StaffSupport {
         }
         let query = match area {
             Area::Reports => {
-                "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,p.forum_post_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' WHERE q.id=$1 AND ($2 OR p.forum_post_id IS NOT NULL)"
+                "SELECT q.id,q.lock_version,q.target_reference AS title,q.status,q.evidence_summary AS public_message,q.public_outcome,q.moderator_notes AS private_message,NULL::text AS appeal_status,p.forum_post_id,q.category,a.world_version_id FROM support_report_queue q LEFT JOIN player_reports p ON p.id=q.id AND q.report_type<>'atlas' LEFT JOIN atlas_map_reports a ON a.id=q.id AND q.report_type='atlas' WHERE q.id=$1 AND ($2 OR q.report_type='atlas' OR p.forum_post_id IS NOT NULL)"
             }
             _ => {
                 "SELECT q.id,q.lock_version,coalesce(d.public_reason,q.public_reason) AS title,
@@ -801,6 +841,14 @@ impl StaffSupport {
             Ok((
                 Record {
                     enforcement,
+                    report: if area == Area::Reports {
+                        Some(ReportDetails {
+                            category: row.try_get("category")?,
+                            map_publication: row.try_get("world_version_id")?,
+                        })
+                    } else {
+                        None
+                    },
                     id: row.try_get("id")?,
                     version: row.try_get("lock_version")?,
                     title: row.try_get(if area == Area::Enforcement && use_queue_title {
@@ -840,6 +888,28 @@ fn ticket_error(error: Error) -> StaffError {
 /// Support can decide reports from unverified accounts and sanctions on suspended
 /// accounts. Unverified addresses receive portal notices only; verified recipients
 /// retain the notification service's email preferences and transactional outbox.
+impl StaffSupport {
+    async fn notify_sanction(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        sanction: &GameSanction,
+    ) -> std::result::Result<(), StaffError> {
+        notify(
+            tx,
+            self.notifications.as_deref(),
+            sanction.target,
+            |locale| {
+                format!(
+                    "{}: {}",
+                    crate::reports::web::Locale::from(locale).text("active"),
+                    sanction.public_reason.trim()
+                )
+            },
+        )
+        .await
+    }
+}
+
 pub(crate) async fn notify(
     tx: &mut Transaction<'_, Postgres>,
     notifications: Option<&Notifications>,

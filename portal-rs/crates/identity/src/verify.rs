@@ -97,7 +97,30 @@ pub async fn resend(
     if !actor.live(&mut tx).await? {
         return Ok(false);
     }
+    resend_locked(tx, id, &locale).await
+}
 
+/// Public resend targets the submitted address, including after concurrent corrections.
+pub async fn resend_to_email(pool: &PgPool, email: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let account: Option<(AccountId, String)> = sqlx::query_as(
+        "SELECT id,locale FROM accounts WHERE lower(email)=$1
+         AND status='pending_verification' AND email_verified_at IS NULL FOR UPDATE",
+    )
+    .bind(email)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id, locale)) = account else {
+        return Ok(false);
+    };
+    resend_locked(tx, id, &locale).await
+}
+
+async fn resend_locked(
+    mut tx: Transaction<'_, Postgres>,
+    id: AccountId,
+    locale: &str,
+) -> Result<bool, sqlx::Error> {
     let recent: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM account_email_tokens WHERE account_id=$1 AND purpose='verify_email' AND updated_at>clock_timestamp()-interval '60 seconds')").bind(id).fetch_one(&mut *tx).await?;
     if recent {
         return Ok(false);
@@ -112,7 +135,7 @@ pub async fn resend(
         let Some(token) = token else {
             return Ok(false);
         };
-        enqueue(&mut tx, id, &locale, &token).await?;
+        enqueue(&mut tx, id, locale, &token).await?;
         sqlx::query(
             "UPDATE account_email_tokens SET updated_at=clock_timestamp() WHERE token_hash=$1",
         )
@@ -122,7 +145,7 @@ pub async fn resend(
     } else {
         // Give queued mail time to arrive and let the previous link expire
         // naturally. Either link can activate the account only once.
-        queue_new_token(&mut tx, id, &locale).await?;
+        queue_new_token(&mut tx, id, locale).await?;
     }
     tx.commit().await?;
     Ok(true)

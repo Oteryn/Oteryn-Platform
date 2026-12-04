@@ -594,6 +594,94 @@ fn family_bytes(family: &str, entity: &str, payload: &str, account: bool) -> Vec
     }
     canonical::encode(&value).unwrap()
 }
+#[tokio::test]
+async fn postgres_progress_rejects_invalid_tombstones_and_pauses_reserved_family()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let Some(db) = Db::open().await? else {
+        return Ok(());
+    };
+    let authority = TestAuthority::default();
+    let identity = Identity::dns_san("progress.test")?;
+    let identities = Arc::new(IdentityMap::new(vec![Binding {
+        identity: identity.clone(),
+        group: http::PROGRESS_GROUP.into(),
+    }])?);
+    let app = http::router(
+        http::HttpState::new(db.store(&authority), Arc::new(TestClock)).with_sources(sources(true)),
+        identities,
+    );
+    let send = |path, bytes| {
+        let app = app.clone();
+        let identity = identity.clone();
+        async move {
+            let mut request = Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(bytes))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(VerifiedClient::from_verified_tls13_http11(identity));
+            app.oneshot(request).await.unwrap().status()
+        }
+    };
+    let mut valid = canonical::decode(
+        &family_bytes("achievement", "oteryn:achievement/example", "{}", false),
+        262144,
+        9,
+    )?;
+    changed_field(&mut valid, "record_kind", Value::String("REMOVE".into()));
+    changed_field(&mut valid, "payload", Value::Null);
+    let valid = canonical::encode(&valid)?;
+    let scope = playerdata::progress(&valid)?.scope;
+    authority.allow(scope.clone()).await;
+    authority.allow(watermark_scope(&scope)).await;
+
+    let bad = String::from_utf8(valid.clone())?.replace("oteryn:achievement/example", "example");
+    let bad_status = send(http::PROGRESS_RECORD_PATH, bad.into_bytes()).await;
+    let reserved = String::from_utf8(valid.clone())?
+        .replace(r#""family":"achievement""#, r#""family":"house_rent""#);
+    let record_status = send(http::PROGRESS_RECORD_PATH, reserved.into_bytes()).await;
+    let accepted_watermark = String::from_utf8(watermark(1, NOW).bytes)?
+        .replace(r#""family":"stamina""#, r#""family":"achievement""#);
+    let reserved_watermark =
+        accepted_watermark.replace(r#""family":"achievement""#, r#""family":"house_rent""#);
+    let watermark_status = send(
+        http::PROGRESS_WATERMARK_PATH,
+        reserved_watermark.into_bytes(),
+    )
+    .await;
+    assert_eq!(
+        (bad_status, record_status, watermark_status),
+        (
+            StatusCode::BAD_REQUEST,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE
+        )
+    );
+    let records: i64 = sqlx::query_scalar("SELECT count(*) FROM pd_records")
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(records, 0);
+    assert_eq!(
+        send(http::PROGRESS_RECORD_PATH, valid).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            http::PROGRESS_WATERMARK_PATH,
+            accepted_watermark.into_bytes()
+        )
+        .await,
+        StatusCode::OK
+    );
+    let row: (String, String) = sqlx::query_as(
+        "SELECT r.kind, s.stored_through::text FROM pd_records r JOIN pd_streams s USING (stream_key)",
+    ).fetch_one(&db.pool).await?;
+    assert_eq!(row, ("REMOVE".to_owned(), "1".to_owned()));
+    db.close().await?;
+    Ok(())
+}
+
 #[test]
 fn all_defined_progress_families_have_closed_payloads() {
     let cases = [

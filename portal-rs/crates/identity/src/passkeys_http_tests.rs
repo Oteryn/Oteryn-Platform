@@ -354,7 +354,10 @@ async fn postgres_passkey_navigation_matches_route_eligibility() {
     db.close().await.unwrap();
 }
 
-async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Value) {
+async fn finish_browser_login(
+    db: &database::Database,
+    native_checkout: Option<&str>,
+) -> (Uuid, serde_json::Value) {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -387,8 +390,18 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
     .await
     .unwrap();
     let app = app(db, None).await;
-    sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('oauth_return',$1::text,'mfa_pending','previous challenge','mfa_grant','previous grant')")
-        .bind(RETURN_TARGET).execute(&db.pool).await.unwrap();
+    let attempt = Uuid::now_v7();
+    let data = json!({
+        "oauth_return": native_checkout.unwrap_or(RETURN_TARGET),
+        "mfa_pending": "previous challenge",
+        "mfa_grant": "previous grant",
+        "native_login_attempts": [{"id":attempt,"target":RETURN_TARGET}],
+    });
+    sqlx::query("UPDATE web_sessions SET data=$1")
+        .bind(data)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     let start = app
         .clone()
         .oneshot(request("authenticate/start", "{}", CSRF, true))
@@ -409,13 +422,27 @@ async fn finish_browser_login(db: &database::Database) -> (Uuid, serde_json::Val
         "response":{"userHandle":b64.encode(id),"authenticatorData":b64.encode(data),
         "clientDataJSON":b64.encode(client),"signature":b64.encode(signing.sign(&signed).unwrap())}
     }});
+    let finish = finish.to_string();
+    if native_checkout.is_some() {
+        let bad = app
+            .clone()
+            .oneshot(request(
+                &format!("authenticate/finish?native_login={}", Uuid::now_v7()),
+                &finish,
+                CSRF,
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+    }
+    let uri = if native_checkout.is_some() {
+        format!("authenticate/finish?native_login={attempt}")
+    } else {
+        "authenticate/finish".into()
+    };
     let response = app
-        .oneshot(request(
-            "authenticate/finish",
-            &finish.to_string(),
-            CSRF,
-            true,
-        ))
+        .oneshot(request(&uri, &finish, CSRF, true))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -433,7 +460,7 @@ async fn passkey_login_discards_pending_mfa_and_grant() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, _) = finish_browser_login(&db).await;
+    let (account, _) = finish_browser_login(&db, None).await;
     let data: serde_json::Value =
         sqlx::query_scalar("SELECT data FROM web_sessions WHERE account_id=$1")
             .bind(account)
@@ -455,7 +482,7 @@ async fn passkey_login_consumes_oauth_return() {
         .await
         .unwrap()
         .expect("PostgreSQL required");
-    let (account, result) = finish_browser_login(&db).await;
+    let (account, result) = finish_browser_login(&db, None).await;
     assert_eq!(result["location"], RETURN_TARGET);
     let stored: Option<String> =
         sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
@@ -464,6 +491,25 @@ async fn passkey_login_consumes_oauth_return() {
             .await
             .unwrap();
     assert_eq!(stored, None);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_passkey_login_preserves_checkout_return() {
+    let db = database::Database::open()
+        .await
+        .unwrap()
+        .expect("PostgreSQL required");
+    let checkout = oteryn_payments::coin::checkout_path(Uuid::now_v7());
+    let (account, result) = finish_browser_login(&db, Some(&checkout)).await;
+    assert_eq!(result["location"], RETURN_TARGET);
+    let stored: String =
+        sqlx::query_scalar("SELECT data->>'oauth_return' FROM web_sessions WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, checkout);
     db.close().await.unwrap();
 }
 

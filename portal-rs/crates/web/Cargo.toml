@@ -54,3 +54,6 @@ workspace = true
 
 [dependencies.oteryn-identity]
 workspace = true
+
+[dependencies.oteryn-notify]
+workspace = true

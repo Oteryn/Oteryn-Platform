@@ -40,3 +40,4 @@ historical-entity-key = Entity binding for this historical revision (leave blank
 confirm-historical-binding = Confirm this binding choice.
 
 game-evidence = Game evidence status
+invalid-entity-key = Entity binding must contain a wiki route kind and a valid key, for example items:100.

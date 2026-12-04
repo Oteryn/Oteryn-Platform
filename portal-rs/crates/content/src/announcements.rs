@@ -332,7 +332,7 @@ pub async fn banner(
         ]
         .iter()
         .any(|p| path.starts_with(p));
-    let lang = oteryn_web::document_language(request.uri(), request.headers()).code();
+    let fallback = oteryn_web::document_language(request.uri(), request.headers()).code();
     let response = next.run(request).await;
     if !eligible
         || response.headers().contains_key(header::CONTENT_ENCODING)
@@ -360,6 +360,15 @@ pub async fn banner(
         .or_else(|| html.find("<main").map(|start| start..start));
     // Fragments and non-page responses are left intact.
     if let Some(placement) = placement {
+        let lang = match parts
+            .headers
+            .get(header::CONTENT_LANGUAGE)
+            .map(HeaderValue::as_bytes)
+        {
+            Some(b"en") => "en",
+            Some(b"pl") => "pl",
+            _ => fallback,
+        };
         let ticker = crate::today::render_ticker(&pool, lang, OffsetDateTime::now_utc()).await;
         html.replace_range(placement, &ticker);
         parts.headers.remove(header::CONTENT_LENGTH);

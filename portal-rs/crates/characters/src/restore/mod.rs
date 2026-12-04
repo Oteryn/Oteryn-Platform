@@ -4,6 +4,7 @@
 mod http;
 pub mod operator;
 mod storage;
+pub(crate) use storage::enforcement_outstanding;
 mod wire;
 pub use http::router;
 use sqlx::{PgPool, Postgres, Transaction};
@@ -59,6 +60,7 @@ impl From<sqlx::Error> for Error {
 pub struct Restore {
     pool: PgPool,
     settings: Arc<Settings>,
+    services_exchange_available: bool,
     store: Option<Arc<dyn StoreReconciliation>>,
     enforcement: Option<EnforcementExchange>,
 }
@@ -67,8 +69,17 @@ pub type ReconciliationCountFuture<'a> =
 pub type CountFuture<'a> = ReconciliationCountFuture<'a>;
 pub type ReopenFuture<'a> = ReconciliationCountFuture<'a>;
 
+pub type ReconciliationAvailabilityFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, Error>> + Send + 'a>>;
+
 /// Store supplies this adapter only when its receipt exchange is available.
 pub trait StoreReconciliation: std::fmt::Debug + Send + Sync {
+    fn outstanding_reachable<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        event: Uuid,
+    ) -> ReconciliationAvailabilityFuture<'a>;
+
     fn reopen<'a>(
         &'a self,
         tx: &'a mut Transaction<'_, Postgres>,
@@ -113,11 +124,17 @@ impl Restore {
     pub fn new(pool: PgPool, settings: Settings) -> Self {
         Self {
             pool,
+            services_exchange_available: settings.exchange_available,
             settings: Arc::new(settings),
             store: None,
             enforcement: None,
         }
     }
+    pub(crate) fn with_services_exchange(mut self, available: bool) -> Self {
+        self.services_exchange_available = available;
+        self
+    }
+
     pub fn with_store_reconciliation(
         mut self,
         store: Option<Arc<dyn StoreReconciliation>>,

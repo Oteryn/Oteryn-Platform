@@ -16,13 +16,15 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 fn unavailable(_: impl std::fmt::Display) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
-pub fn configured_router(pool: PgPool) -> Router {
+pub fn configured_router(pool: PgPool, wiki_entities: bool) -> Router {
     let flag = |name| std::env::var(name).is_ok_and(|v| v == "true");
     let flags = crate::config::Flags::configured();
-    router(
+    router_with_directory(
         pool,
         flag("OTERYN_ATLAS_SPAWNS_ENABLED"),
         flags.viewer && flags.world,
+        configured_directory(),
+        wiki_entities,
     )
     .layer(Extension(oteryn_web::csrf::CsrfConfig {
         trusted_origins: std::env::var("OTERYN_PUBLIC_ORIGIN")
@@ -33,7 +35,7 @@ pub fn configured_router(pool: PgPool) -> Router {
     }))
 }
 pub fn router(pool: PgPool, enabled: bool, world_enabled: bool) -> Router {
-    router_with_directory(pool, enabled, world_enabled, configured_directory())
+    router_with_directory(pool, enabled, world_enabled, configured_directory(), false)
 }
 
 #[derive(Clone)]
@@ -53,12 +55,20 @@ fn router_with_directory(
     enabled: bool,
     world_enabled: bool,
     directory: PathBuf,
+    wiki_entities: bool,
 ) -> Router {
     if !enabled || !world_enabled {
         return Router::new();
     }
     Router::new()
-        .route("/atlas/spawns-text/{lang}", get(texts))
+        .route(
+            "/atlas/spawns-text/{lang}",
+            get(move |lang| async move {
+                let text = texts(lang).await?;
+                let enabled = if wiki_entities { "true" } else { "false" };
+                Ok::<_, StatusCode>(([("x-atlas-wiki-creatures", enabled)], text))
+            }),
+        )
         .route("/atlas/spawns", get(spawn_layer))
         .route("/atlas/private-markers", get(markers).post(add_marker))
         .route(
@@ -317,7 +327,7 @@ async fn validate_publication(
     let floor = manifest(&state.directory, &commit, input.floor)
         .await
         .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
-    if !contains(&floor, u32::from(input.x), u32::from(input.y)) {
+    if !contains(&floor.bounds, u32::from(input.x), u32::from(input.y)) {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
     Ok(())

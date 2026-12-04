@@ -115,14 +115,8 @@ impl Edit {
         let value = raw.trim();
         let valid = match field {
             Field::Email => {
-                value.len() <= 254
-                    && value.is_ascii()
-                    && !raw.chars().any(char::is_control)
-                    && email_address::EmailAddress::parse_with_options(
-                        value,
-                        email_address::Options::default().without_display_text(),
-                    )
-                    .is_ok()
+                !raw.chars().any(char::is_control)
+                    && crate::register::valid_verification_email(value)
             }
             Field::DisplayName => value.chars().count() <= 80 && !raw.chars().any(char::is_control),
             Field::Locale => matches!(value, "pl" | "en"),
@@ -231,6 +225,28 @@ impl Edit {
         .await?;
         sessions::revoke_staff_credentials(tx, id).await?;
         verify::issue(tx, id, locale).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staff_reverification_requires_a_deliverable_email() -> Result<(), Error> {
+        let edit = Edit::parse(Field::Email, " Owner+tag@Example.Test ")?;
+        assert_eq!(edit.value, "owner+tag@example.test");
+        for invalid in [
+            "owner@[192.0.2.1]",
+            "Owner <owner@example.test>",
+            "owner@example.test\r\n",
+        ] {
+            assert!(matches!(
+                Edit::parse(Field::Email, invalid),
+                Err(Error::BadInput)
+            ));
+        }
         Ok(())
     }
 }

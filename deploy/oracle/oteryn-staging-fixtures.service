@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh Oracle staging mail TLS and password range fixtures
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/oteryn-staging/staging-deploy.py refresh-fixtures

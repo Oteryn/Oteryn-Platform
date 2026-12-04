@@ -74,6 +74,11 @@ struct Page<'a> {
     roster: String,
     roster_state: String,
 }
+impl Page<'_> {
+    fn overview_enabled(&self) -> bool {
+        oteryn_identity::navigation::overview_enabled()
+    }
+}
 /// One required radio option: `value` is the exact wire name, `label` is localized.
 struct Choice {
     value: &'static str,

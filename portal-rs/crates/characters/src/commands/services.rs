@@ -86,10 +86,7 @@ pub async fn enqueue_in(
         if row.try_get::<String,_>("command")? != intent.action.command() || row.try_get::<String,_>("binding_json")? != binding_json || row.try_get::<Uuid,_>("issuer_decision_id")? != decision { return Err(Error::Conflict); }
         return storage::service_status(row);
     }
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM character_commands WHERE state='PENDING'")
-            .fetch_one(&mut **tx)
-            .await?;
+    let count = storage::pending_count(tx).await?;
     if count >= 40 {
         return Err(Error::BacklogFull);
     }
@@ -267,30 +264,31 @@ pub fn display_name(s: &str) -> Result<(), Error> {
 /// Validate echoes against the immutable intent before any financial effect.
 pub fn validate_binding(v: &Value, raw: &str) -> Result<(), Error> {
     let intent = decode(raw.as_bytes(), 4096)?;
-    if intent.get("contract_version") != Some(&Value::Unsigned(2))
-        || get(v, "command")? != get(&intent, "command")?
-    {
+    if intent.get("contract_version") != Some(&Value::Unsigned(2)) {
         return Err(Error::Conflict);
+    }
+    if get(v, "command")? != get(&intent, "command")? {
+        return Err(Error::BadInput);
     }
     if get(v, "outcome")? == "COMMITTED" {
         for k in ["account_id", "character_id"] {
             if get(v, k)? != get(&intent, k)? {
-                return Err(Error::Conflict);
+                return Err(Error::BadInput);
             }
         }
         if counter(get(v, "character_revision")?, false)?
             <= counter(get(&intent, "expected_character_revision")?, false)?
         {
-            return Err(Error::Conflict);
+            return Err(Error::BadInput);
         }
         match get(v, "command")? {
             CANCEL
                 if get(v, "deletion_operation_id")? != get(&intent, "deletion_operation_id")? =>
             {
-                return Err(Error::Conflict);
+                return Err(Error::BadInput);
             }
             RENAME if get(v, "name")? != get(&intent, "requested_name")? => {
-                return Err(Error::Conflict);
+                return Err(Error::BadInput);
             }
             _ => {}
         }

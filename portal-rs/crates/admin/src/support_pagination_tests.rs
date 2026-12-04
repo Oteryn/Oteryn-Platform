@@ -117,6 +117,7 @@ fn queue_records(area: Area, count: usize) -> Vec<Record> {
             messages: vec![],
             next_message: None,
             forum_post: None,
+            report: None,
             enforcement: None,
         })
         .collect()
@@ -414,6 +415,7 @@ async fn postgres_staff_appeal_queue_pages_only_open_owned_workflows()
                 messages: vec![],
                 next_message: None,
                 forum_post: None,
+                report: None,
                 enforcement: None,
             })),
         )

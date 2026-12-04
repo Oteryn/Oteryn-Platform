@@ -135,6 +135,7 @@ public G /verify-email/resend
 public G /wiki
 public G /wiki/articles/{slug}
 public G /wiki/search
+public G /wiki/{slug}
 public G /{language}/account/dashboard
 public G /{lang}/account/bazaar/history
 public G /{lang}/account/display

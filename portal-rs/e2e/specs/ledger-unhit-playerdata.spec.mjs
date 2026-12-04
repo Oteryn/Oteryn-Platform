@@ -32,11 +32,13 @@ test('owner filters and compares hunts; malformed comparisons and unavailable sh
   const {character, world} = await publishFixturePortfolio(owner);
   const source = process.env.PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY;
   expect(source, 'local journal source authority').toBeTruthy();
-  const baseline = await query(`UPDATE pd_ownership_baselines b SET accepted_at=now()-interval '15 minutes',
-      from_projection_revision=s.projection_revision::numeric, to_projection_revision=s.projection_revision::numeric,
-      projection_epoch=s.projection_epoch::numeric
-    FROM account_character_snapshots s WHERE b.account_id=$1 AND b.character_id=$2 AND s.account_id=b.account_id
-    RETURNING b.character_revision::text, b.recovery_generation::text`, [owner, character]);
+  const baseline = await query(`INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,
+      from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at)
+    SELECT c.character_id,c.account_id,c.world_id,1,s.projection_revision::numeric,s.projection_revision::numeric,
+      s.projection_epoch::numeric,3,clock_timestamp()-interval '15 minutes'
+    FROM account_characters c JOIN account_character_snapshots s USING(account_id)
+    WHERE c.account_id=$1 AND c.character_id=$2 AND c.world_id=$3 AND NOT s.invalid
+    RETURNING character_revision::text, recovery_generation::text`, [owner, character, world]);
   expect(baseline, 'published portfolio has an ownership baseline').toHaveLength(1);
   const [{character_revision: revision, recovery_generation: recovery}] = baseline;
   await query(`INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,recovery_generation,
@@ -82,10 +84,12 @@ test('owner filters and compares hunts; malformed comparisons and unavailable sh
 test('journal notes refuse writes to an unknown hunt session', async ({page}, info) => {
   const lang = info.project.metadata.locale;
   await login(page, lang, await register(page, lang));
-  expect((await page.goto(`/${lang}/account/privacy`)).status()).toBe(200);
+  const coldOrigin = process.env.PORTAL_E2E_NATIVE_PANEL_OFF_ORIGIN;
+  expect(coldOrigin, 'local portal without journal source authority').toBeTruthy();
+  expect((await page.goto(new URL(`/${lang}/account/privacy`, coldOrigin).href)).status()).toBe(200);
   const csrf = await page.locator('main form [name=_csrf]').inputValue();
   const path = `/${lang}/account/journal/reports/notes?kind=session&id=${uuid7()}`;
-  const response = await page.request.post(path, {
+  const response = await page.request.post(new URL(path, coldOrigin).href, {
     form: {_csrf: csrf, revision: '0', body: 'Private note for a missing session.'},
     headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
   });

@@ -1351,13 +1351,9 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         .filter(|rows| rows.len() == ROLE_PAGE_SIZE as usize)
         .and_then(|rows| rows.last())
         .map(|grant| grant.id);
-    let csrf = if manage {
-        match session.csrf_token().await {
-            Ok(v) => v,
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
-    } else {
-        String::new()
+    let csrf = match session.csrf_token().await {
+        Ok(token) => token,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let lang = language_for(query.lang.as_deref(), &headers);
     let mail_link = match s.auth.check(context, Permission::MailView).await {

@@ -131,8 +131,8 @@ export async function seedBreachRange(prefix, suffixes) {
     expect(result.rowCount).toBe(1);
   } finally { await db.end(); }
 }
-export async function selectSignupCharacter(page) {
-  const form = page.locator('main form[action$="/register"]');
+export async function selectSignupCharacter(page, selector = 'main form[action$="/register"]') {
+  const form = page.locator(selector);
   const world = form.locator('select[name=world]');
   if (!(await world.count())) return false;
   // Keep the portal's suggested name and choose an available world.

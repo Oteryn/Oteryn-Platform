@@ -17,6 +17,9 @@ const test = browserTest.extend({
         PORTAL_API_NATIVE_PORT: String(port + 4),
         PORTAL_API_SMTP_PORT: String(port + 5),
         PORTAL_E2E_KEEP_DATABASE: '0',
+        // The private exchange and browser request must use the same authority.
+        PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY: authority,
+        PORTAL_CHARACTER_SERVICES_PROJECTION_AUTHORITY: authority,
       },
       portalOptions: {
         OTERYN_ACCOUNT_OVERVIEW_ENABLED: 'true',

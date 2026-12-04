@@ -80,6 +80,9 @@ pub const PORTAL_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src
 #[derive(Clone, Debug)]
 pub struct TurnstileCsp(String);
 
+#[derive(Clone, Debug)]
+pub struct AlternateUrl(pub String);
+
 impl TurnstileCsp {
     pub fn mark(response: &mut Response, widget: &oteryn_identity::abuse::turnstile::Widget) {
         if !widget.site_key.is_empty() {
@@ -420,7 +423,7 @@ async fn wrap_document(
     };
     let wrapped = std::str::from_utf8(&bytes).ok().and_then(|page| {
         let lang = document_locale(page);
-        let localized = lang.filter(|lang| *lang != chrome.lang).map(|lang| {
+        let mut localized = lang.filter(|lang| *lang != chrome.lang).map(|lang| {
             let mut localized = registry.chrome(lang, path, chrome.account.clone());
             localized
                 .staff_dashboard
@@ -428,6 +431,12 @@ async fn wrap_document(
             customize(&mut localized);
             localized
         });
+        if let Some(alternate) = parts.extensions.get::<AlternateUrl>() {
+            localized
+                .get_or_insert_with(|| chrome.clone())
+                .alternate_url
+                .clone_from(&alternate.0);
+        }
         let (top, bottom) = oteryn_ui::shell_parts(localized.as_ref().unwrap_or(chrome))?;
         Some((inject(page, &top, &bottom)?, lang))
     });

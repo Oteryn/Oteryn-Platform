@@ -10,8 +10,10 @@ async function accountID(email){const db=pool();try{return (await db.query('SELE
 async function enroll(page,lang,account){
  await page.goto(`/${lang}/mfa`);await submit(page,'main form[action$="/mfa/enroll"]',{password:account.password});
  const encoded=(await page.locator('main p.op-prose').innerText()).trim();const totp=new TOTP({secret:Secret.fromBase32(encoded),algorithm:'SHA1',digits:6,period:30});
- const enrollmentStep=Math.floor(Date.now()/30000);
- await submit(page,'main form[action$="/mfa/confirm"]',{password:account.password,code:totp.generate()});
+ // Wait past the exact step used for enrollment so sign-in cannot replay its code.
+ const enrollmentTime=Date.now();
+ const enrollmentStep=Math.floor(enrollmentTime/30000);
+ await submit(page,'main form[action$="/mfa/confirm"]',{password:account.password,code:totp.generate({timestamp:enrollmentTime})});
  await expect(page.locator('main textarea')).not.toHaveCount(0);
  await expect.poll(()=>Math.floor(Date.now()/30000),{timeout:35000,intervals:[500]}).toBeGreaterThan(enrollmentStep);
  await login(page,lang,account);await expect(page).toHaveURL(/mfa\/challenge/);

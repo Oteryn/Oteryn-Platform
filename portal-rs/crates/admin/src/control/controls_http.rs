@@ -29,7 +29,12 @@ pub fn router<
     }
     let pool = service.pool.clone();
     crate::web::guarded(
-        routes(Arc::new(service)),
+        step_routes()
+            .route(
+                "/admin/control/approvals/{id}",
+                get(approval_page::<A, T>).post(approval_submit::<A, T>),
+            )
+            .with_state(Arc::new(service)),
         pool,
         config,
         identity,
@@ -37,34 +42,43 @@ pub fn router<
         rbac::Permission::Access,
     )
 }
-fn routes<A: Authority, T: TotpVerifier>(s: Arc<Controls<A, T>>) -> Router {
-    Router::new()
-        .route(
-            "/admin/control/step-up",
-            get(step_page::<A, T>).post(step_submit::<A, T>),
-        )
-        .route(
-            "/admin/control/approvals/{id}",
-            get(approval_page::<A, T>).post(approval_submit::<A, T>),
-        )
-        .with_state(s)
+fn step_routes<A: Authority, T: TotpVerifier>() -> Router<Arc<Controls<A, T>>> {
+    Router::new().route(
+        "/admin/control/step-up",
+        get(step_page::<A, T>).post(step_submit::<A, T>),
+    )
 }
-/// Catalog/RBAC authority remains fail-closed until wired by the application.
+
+/// Session authority supports step-up. Approval routes require a router
+/// supplied with a target-specific operation authority.
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    let enabled = std::env::var("OTERYN_ADMIN_CONTROL").as_deref() == Ok("true");
-    if !enabled {
+    configured_router_from(pool, &|key| std::env::var(key).ok())
+}
+
+fn configured_router_from(
+    pool: PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let enabled = lookup("OTERYN_ADMIN_CONTROL").as_deref() == Some("true");
+    if !enabled || !crate::web::config_from(lookup)?.admin_panel {
         return Ok(Router::new());
     }
+    let mfa = oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup)?;
     let s = Arc::new(Controls::new(
         pool.clone(),
         SessionAuthority {
             pool: pool.clone(),
-            mfa: oteryn_identity::mfa::Mfa::configured(pool.clone())?,
+            mfa: mfa.clone(),
         },
-        oteryn_identity::mfa::Mfa::configured(pool.clone())?,
+        mfa,
         enabled,
     ));
-    crate::web::configured_guard(routes(s), pool, rbac::Permission::Access)
+    crate::web::configured_guard_from(
+        step_routes().with_state(s),
+        pool,
+        rbac::Permission::Access,
+        lookup,
+    )
 }
 #[derive(Clone, Copy)]
 struct Locale(&'static str);
@@ -347,3 +361,81 @@ impl Authority for SessionAuthority {
 
 #[path = "../console/enforcement/step_up.rs"]
 pub(crate) mod enforcement_step_up;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn disabled_staff_panel_does_not_require_control_mfa_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        for key in [None, Some("invalid")] {
+            let config = |name: &str| match name {
+                "OTERYN_ADMIN_CONTROL" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_MFA_KEY" => key.map(str::to_owned),
+                _ => None,
+            };
+            let disabled = |name: &str| match name {
+                "OTERYN_ADMIN_PANEL" => Some("false".into()),
+                _ => config(name),
+            };
+            let app = Router::new()
+                .route("/health", get(|| async { StatusCode::OK }))
+                .merge(configured_router_from(pool.clone(), &disabled)?);
+            for (path, status) in [
+                ("/health", StatusCode::OK),
+                ("/admin/control/step-up", StatusCode::NOT_FOUND),
+            ] {
+                let request = Request::get(path)
+                    .header("host", "staff.test")
+                    .body(Body::empty())?;
+                assert_eq!(app.clone().oneshot(request).await?.status(), status);
+            }
+            assert!(
+                configured_router_from(pool.clone(), &|name| match name {
+                    "OTERYN_ADMIN_PANEL" => Some("true".into()),
+                    _ => config(name),
+                })
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn configured_control_routes_require_authority_for_approval()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        let app = configured_router_from(pool, &|key| match key {
+            "OTERYN_ADMIN_CONTROL" | "OTERYN_ADMIN_PANEL" => Some("true".into()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
+            _ => None,
+        })?;
+        let step_up = Request::get(format!(
+            "/admin/control/step-up?request_id={}",
+            Uuid::now_v7()
+        ))
+        .header("host", "staff.test")
+        .body(Body::empty())?;
+        assert_eq!(
+            app.clone().oneshot(step_up).await?.status(),
+            StatusCode::SEE_OTHER
+        );
+        for method in ["GET", "POST"] {
+            let approval = Request::builder()
+                .method(method)
+                .uri(format!("/admin/control/approvals/{}", Uuid::now_v7()))
+                .header("host", "staff.test")
+                .body(Body::empty())?;
+            assert_eq!(
+                app.clone().oneshot(approval).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        Ok(())
+    }
+}

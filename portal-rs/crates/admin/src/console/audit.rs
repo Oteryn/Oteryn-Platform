@@ -614,6 +614,13 @@ pub(crate) async fn page<B: Backend>(
     filter.validate()?;
     let lang = super::locale::select(filter.lang.as_deref(), &headers).ok_or(Error::BadInput)?;
     let mut page = Page::new(lang, "audit");
+    if state
+        .check(actor, super::approvals::PERMISSION.as_str())
+        .await
+        .is_ok()
+    {
+        page.show_approvals();
+    }
     if platform {
         let binding_alerts = state
             .check(actor, crate::audit::BINDING_ALARM_PERMISSION.as_str())

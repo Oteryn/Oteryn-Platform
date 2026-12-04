@@ -5,6 +5,7 @@ use crate::purchase::{Settings, encode, number, object, text};
 use oteryn_internal_api::canonical::{self, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 #[path = "delivery_http.rs"]
 pub mod http;
@@ -246,7 +247,7 @@ impl Delivery {
             return Err(Error::Unavailable);
         }
         let stale: bool = sqlx::query_scalar(
-            "SELECT new_recovery_generation > $1::text::numeric OR COALESCE((SELECT max(new_recovery_generation)::numeric <> $1::text::numeric FROM character_restore_notices), false) FROM store_delivery_fence WHERE id=1",
+            "SELECT new_recovery_generation > $1::text::numeric OR COALESCE((SELECT max(new_recovery_generation)::numeric > $1::text::numeric FROM character_restore_notices), false) FROM store_delivery_fence WHERE id=1",
         )
         .bind(get(&v, "recovery_generation")?)
         .fetch_one(&mut *tx)
@@ -284,7 +285,7 @@ impl Delivery {
         {
             claim(&mut tx, &intent, id, unit, profile.version()).await?;
         }
-        refresh_unit(&mut tx, unit).await?;
+        refresh_units(&mut tx, &[unit]).await?;
         sqlx::query("UPDATE store_reconcile_state SET resolved_receipt_id=$2,updated_at=clock_timestamp() WHERE operation_id=$1 AND resolved_receipt_id IS NULL").bind(id).bind(receipt_id).execute(&mut *tx).await?;
         tx.commit().await?;
         accepted(profile)
@@ -292,8 +293,7 @@ impl Delivery {
     /// Called by the restore-notice owner inside its notice transaction, before
     /// locking any intent. The caller must validate and persist the notice and
     /// verify exchange availability before committing. No receipt is discarded.
-    /// More than 128 affected operations refuses without advancing the fence;
-    /// the caller must roll back rather than publish a partial restore.
+    /// Process bounded batches under the same fence and commit them together.
     pub async fn reopen_in(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -321,36 +321,124 @@ impl Delivery {
         sqlx::query("SELECT pg_advisory_xact_lock(29,1)")
             .execute(&mut **tx)
             .await?;
-        let ambiguous: bool = sqlx::query_scalar(
+        let restored = restored.to_string();
+        let world = self
+            .settings
+            .selected_v2()
+            .map(|capability| capability.delivery_world())
+            .transpose()?;
+        let invalid_history: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM store_operations o
                 LEFT JOIN store_receipts r ON r.operation_id=o.operation_id AND r.superseded_by_restore_event_id IS NULL
                 WHERE (o.state IN ('COMMITTED','REJECTED')) IS DISTINCT FROM (r.receipt_id IS NOT NULL)
                    OR (r.receipt_id IS NOT NULL AND o.state<>r.outcome)
+                   OR ((r.recovery_generation >= $1::text::numeric OR o.state='REOPENED')
+                       AND (o.issuer_authority<>$2 OR NOT (
+                           o.wire_version=1 OR (o.wire_version=2 AND EXISTS (
+                               SELECT FROM store_fulfilment_units u
+                               JOIN store_order_lines l USING(line_id)
+                               JOIN store_orders s USING(order_id)
+                               WHERE u.entitlement_id=o.entitlement_id AND s.world_id=$3
+                           ))
+                       )))
             )",
         )
+        .bind(&restored)
+        .bind(ISSUER)
+        .bind(world)
         .fetch_one(&mut **tx)
         .await?;
-        if ambiguous {
+        if invalid_history {
             return Err(Error::Unavailable);
         }
-        let rows = sqlx::query("SELECT o.operation_id,o.entitlement_id,o.operation_kind FROM store_operations o LEFT JOIN store_receipts r ON r.operation_id=o.operation_id AND r.superseded_by_restore_event_id IS NULL WHERE r.recovery_generation >= $1::text::numeric OR o.state='REOPENED' ORDER BY o.source_revision LIMIT 129 FOR UPDATE OF o")
-            .bind(restored.to_string()).fetch_all(&mut **tx).await?;
-        // Refuse atomically; the caller rolls back without a partial generation.
-        if rows.len() > 128 {
-            return Err(Error::Unavailable);
+        let generation = generation.to_string();
+        let mut cursor = None;
+        let mut reopened = 0;
+        loop {
+            let rows: Vec<(i64, Uuid)> = sqlx::query_as(
+                "SELECT o.source_revision,o.operation_id
+                 FROM store_operations o
+                 LEFT JOIN store_receipts r ON r.operation_id=o.operation_id
+                    AND r.superseded_by_restore_event_id IS NULL
+                 WHERE ($2::bigint IS NULL OR o.source_revision > $2)
+                   AND (r.recovery_generation >= $1::text::numeric OR o.state='REOPENED')
+                 ORDER BY o.source_revision,o.operation_id LIMIT 128 FOR UPDATE OF o",
+            )
+            .bind(&restored)
+            .bind(cursor)
+            .fetch_all(&mut **tx)
+            .await?;
+            let Some(&(revision, _)) = rows.last() else {
+                break;
+            };
+            cursor = Some(revision);
+            let operations: Vec<_> = rows.iter().map(|row| row.1).collect();
+            sqlx::query("UPDATE store_receipts SET superseded_by_restore_event_id=$2 WHERE operation_id=ANY($1) AND superseded_by_restore_event_id IS NULL")
+                .bind(&operations).bind(event).execute(&mut **tx).await?;
+            sqlx::query("UPDATE store_operations SET state='REOPENED',updated_at=clock_timestamp() WHERE operation_id=ANY($1)")
+                .bind(&operations).execute(&mut **tx).await?;
+            sqlx::query("INSERT INTO store_reconcile_state(restore_event_id,operation_id,new_recovery_generation) SELECT $1,id,$3::text::numeric FROM unnest($2::uuid[]) AS ids(id)")
+                .bind(event).bind(&operations).bind(&generation).execute(&mut **tx).await?;
+            reopened += operations.len() as u64;
         }
-        for row in &rows {
-            let id: Uuid = row.try_get("operation_id")?;
-            sqlx::query("UPDATE store_receipts SET superseded_by_restore_event_id=$2 WHERE operation_id=$1 AND superseded_by_restore_event_id IS NULL").bind(id).bind(event).execute(&mut **tx).await?;
-            sqlx::query("UPDATE store_operations SET state='REOPENED',updated_at=clock_timestamp() WHERE operation_id=$1").bind(id).execute(&mut **tx).await?;
-            sqlx::query("INSERT INTO store_reconcile_state(restore_event_id,operation_id,new_recovery_generation) VALUES($1,$2,$3::text::numeric)").bind(event).bind(id).bind(generation.to_string()).execute(&mut **tx).await?;
+        // Compute fulfilment from the final surviving evidence, including units
+        // with operations in multiple batches.
+        let mut cursor = None;
+        loop {
+            let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+                "SELECT r.operation_id,o.entitlement_id
+                 FROM store_reconcile_state r JOIN store_operations o USING(operation_id)
+                 WHERE r.restore_event_id=$1 AND ($2::uuid IS NULL OR r.operation_id > $2)
+                 ORDER BY r.operation_id LIMIT 128",
+            )
+            .bind(event)
+            .bind(cursor)
+            .fetch_all(&mut **tx)
+            .await?;
+            let Some(&(operation, _)) = rows.last() else {
+                break;
+            };
+            cursor = Some(operation);
+            let units: Vec<_> = rows.iter().map(|row| row.1).collect();
+            refresh_units(tx, &units).await?;
         }
-        for row in &rows {
-            refresh_unit(tx, row.try_get("entitlement_id")?).await?;
-        }
-        sqlx::query("UPDATE store_delivery_fence SET new_recovery_generation=$1::text::numeric,updated_at=clock_timestamp() WHERE id=1").bind(generation.to_string()).execute(&mut **tx).await?;
-        Ok(rows.len() as u64)
+        sqlx::query("UPDATE store_delivery_fence SET new_recovery_generation=$1::text::numeric,updated_at=clock_timestamp() WHERE id=1")
+            .bind(generation).execute(&mut **tx).await?;
+        Ok(reopened)
+    }
+
+    /// Restore holds the exclusive reconciliation fence while checking pending work.
+    pub async fn outstanding_reachable_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        event: Uuid,
+    ) -> Result<bool, Error> {
+        self.check()?;
+
+        let world = self
+            .settings
+            .selected_v2()
+            .map(|c| c.delivery_world())
+            .transpose()?;
+        Ok(sqlx::query_scalar(
+            "SELECT NOT EXISTS (
+                 SELECT FROM store_reconcile_state r JOIN store_operations o USING(operation_id)
+                 WHERE r.restore_event_id=$1 AND r.resolved_receipt_id IS NULL
+                   AND (o.issuer_authority<>$2 OR NOT (
+                       o.wire_version=1 OR (o.wire_version=2 AND EXISTS (
+                           SELECT FROM store_fulfilment_units u
+                           JOIN store_order_lines l USING(line_id) JOIN store_orders s USING(order_id)
+                           WHERE u.entitlement_id=o.entitlement_id AND s.world_id=$3
+                       ))
+                   ))
+             )",
+        )
+        .bind(event)
+        .bind(ISSUER)
+        .bind(world)
+        .fetch_one(&mut **tx)
+        .await?)
     }
 }
 const ACCEPTED: &[u8] = br#"{"contract_version":1,"result":"accepted"}"#;
@@ -367,17 +455,22 @@ async fn lock_restore(tx: &mut Transaction<'_, Postgres>, exclusive: bool) -> Re
     }
     Ok(())
 }
-async fn refresh_unit(tx: &mut Transaction<'_, Postgres>, unit: Uuid) -> Result<(), Error> {
+async fn refresh_units(tx: &mut Transaction<'_, Postgres>, units: &[Uuid]) -> Result<(), Error> {
     // Derive presentation from all current evidence, so a surviving claim or
     // reversal cannot be downgraded by a re-decided delivery after restore.
-    let current = sqlx::query("SELECT r.operation_kind,r.outcome,r.result_code FROM store_receipts r JOIN store_operations o USING(operation_id) WHERE o.entitlement_id=$1 AND r.superseded_by_restore_event_id IS NULL")
-        .bind(unit).fetch_all(&mut **tx).await?;
-    let mut state = "DELIVERY_PENDING";
-    let mut priority = 0;
-    for row in current {
-        let kind: String = row.try_get("operation_kind")?;
-        let outcome: String = row.try_get("outcome")?;
-        let code: String = row.try_get("result_code")?;
+    let current: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT o.entitlement_id,r.operation_kind,r.outcome,r.result_code
+         FROM store_receipts r JOIN store_operations o USING(operation_id)
+         WHERE o.entitlement_id=ANY($1) AND r.superseded_by_restore_event_id IS NULL",
+    )
+    .bind(units)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut states: BTreeMap<_, _> = units
+        .iter()
+        .map(|&id| (id, (0, "DELIVERY_PENDING")))
+        .collect();
+    for (unit, kind, outcome, code) in current {
         let (rank, next) = match (kind.as_str(), outcome.as_str(), code.as_str()) {
             ("RECLAIM", "COMMITTED", "STORE_RECLAIM_SHORTFALL") => (7, "REVERSAL_PARTIAL"),
             (_, "REJECTED", "STORE_LINE_REVOKED") => (4, "REVOKED"),
@@ -389,13 +482,23 @@ async fn refresh_unit(tx: &mut Transaction<'_, Postgres>, unit: Uuid) -> Result<
             ("DELIVER", "COMMITTED", _) => (1, "DELIVERED"),
             _ => return Err(Error::Unavailable),
         };
-        if rank > priority {
-            priority = rank;
-            state = next;
+        let state = states.get_mut(&unit).ok_or(Error::Unavailable)?;
+        if rank > state.0 {
+            *state = (rank, next);
         }
     }
-    sqlx::query("UPDATE store_fulfilment_units SET state=$2,updated_at=clock_timestamp() WHERE entitlement_id=$1")
-        .bind(unit).bind(state).execute(&mut **tx).await?;
+    let (ids, labels): (Vec<_>, Vec<_>) = states
+        .into_iter()
+        .map(|(id, (_, label))| (id, label))
+        .unzip();
+    sqlx::query(
+        "UPDATE store_fulfilment_units u SET state=next.state,updated_at=clock_timestamp()
+         FROM unnest($1::uuid[],$2::text[]) AS next(id,state) WHERE u.entitlement_id=next.id",
+    )
+    .bind(&ids)
+    .bind(&labels)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 async fn reclaim(

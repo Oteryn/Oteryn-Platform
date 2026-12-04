@@ -694,6 +694,84 @@ async fn journal_ingest_binds_its_purpose_source_and_environment() -> TestResult
 }
 
 #[tokio::test]
+async fn journal_records_use_the_configured_peer_purpose_while_paused() -> TestResult {
+    let sessions_san = "sessions.oteryn.internal";
+    let mut values = enabled();
+    values.insert(sessions::IDENTITY.into(), sessions_san.into());
+    values.insert(
+        "PORTAL_PLAYERDATA_G9_SOURCE_AUTHORITY".into(),
+        "game.test".into(),
+    );
+    for (sessions_on, items_on) in [(true, false), (false, true), (true, true)] {
+        values.insert(
+            "PORTAL_PLAYERDATA_G9_INGEST_ENABLED".into(),
+            sessions_on.to_string(),
+        );
+        values.insert(
+            "PORTAL_PLAYERDATA_G10_INGEST_ENABLED".into(),
+            items_on.to_string(),
+        );
+        let app = app_without_lcfa(&values).await?;
+        for (san, on) in [(sessions_san, sessions_on), (JOURNAL_ITEMS, items_on)] {
+            let expected = if on {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            assert_eq!(status(&app, san, sessions::RECORDS).await?, expected);
+        }
+        assert_eq!(
+            status(&app, STRANGER, sessions::RECORDS).await?,
+            StatusCode::UNAUTHORIZED
+        );
+        if !items_on {
+            assert_eq!(
+                status(&app, JOURNAL_ITEMS, JOURNAL_ITEMS_PATHS[1]).await?,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_bazaar_routes_are_mounted_on_the_san_listener() -> TestResult {
+    let app = app_without_lcfa(&Values::new()).await?;
+    for suffix in [
+        "commands/pending",
+        "commands/read",
+        "commands/reconcile",
+        "transferability",
+        "status",
+        "watermark",
+    ] {
+        let scoped = crate::internal_tls::scoped(
+            app.clone(),
+            Some(VerifiedClient::from_verified_tls13_http11(
+                Identity::dns_san(STRANGER)?,
+            )),
+            None,
+            "127.0.0.1:9".parse()?,
+        );
+        let request =
+            Request::post(format!("/internal/v1/bazaar/{suffix}")).body(Body::from("bad input"))?;
+        let response = scoped.oneshot(request).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{suffix}"
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(to_bytes(response.into_body(), 1).await?.is_empty());
+    }
+    assert_eq!(
+        status(&app, STRANGER, "/internal/v1/bazaar/unknown").await?,
+        StatusCode::NOT_FOUND
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn store_purchases_stay_off_outside_testing_and_preproduction() -> TestResult {
     // On, a stranger is refused at the identity check: the route is mounted.
     let app = app_without_lcfa(&enabled()).await?;
@@ -976,6 +1054,51 @@ async fn enforcement_routes_bind_their_two_identities_behind_their_flag() -> Tes
 }
 
 #[tokio::test]
+async fn blank_analytics_san_does_not_block_game_routes_when_ingest_is_off() -> TestResult {
+    let mut values = enabled();
+    values.insert("OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(), String::new());
+    let analytics = oteryn_admin::analytics::router(
+        pool()?,
+        oteryn_admin::analytics::Config::default(),
+        Arc::new(IdentityMap::default()),
+    );
+    let app = build(
+        pool()?,
+        environment(&values),
+        Configuration::new(values.clone())?,
+    )
+    .await
+    .mount(analytics);
+    assert_eq!(
+        status(&app, PREMIUM, PREMIUM_PATH).await?,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        status(&app, STRANGER, PREMIUM_PATH).await?,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(
+            &app,
+            "game-admin-analytics",
+            "/internal/v1/admin-analytics/page"
+        )
+        .await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    values.insert("OTERYN_ADMIN_ANALYTICS_INGEST".into(), "true".into());
+    let app = build(pool()?, environment(&values), Configuration::new(values)?)
+        .await
+        .mount(Router::new());
+    assert_eq!(
+        status(&app, PREMIUM, PREMIUM_PATH).await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn global_registry_refuses_analytics_and_public_before_dispatch() -> TestResult {
     let mut values = enabled();
     values.remove("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
@@ -1012,13 +1135,9 @@ async fn global_registry_refuses_analytics_and_public_before_dispatch() -> TestR
     );
     let configuration = Configuration::new(values.clone())?;
     assert!(configuration.identities_valid());
-    let app = mount(
-        analytics.clone(),
-        pool()?,
-        oteryn_core::Environment::Testing,
-        configuration,
-    )
-    .await;
+    let app = build(pool()?, oteryn_core::Environment::Testing, configuration)
+        .await
+        .mount(analytics.clone());
     let path = "/internal/v1/admin-analytics/page";
     assert_eq!(
         call(&app, "game-admin-analytics", path, "not json")
@@ -1034,13 +1153,9 @@ async fn global_registry_refuses_analytics_and_public_before_dispatch() -> TestR
     values.insert(PUBLIC_IDENTITY.into(), "game-admin-analytics".into());
     let configuration = Configuration::new(values)?;
     assert!(!configuration.identities_valid());
-    let app = mount(
-        analytics,
-        pool()?,
-        oteryn_core::Environment::Testing,
-        configuration,
-    )
-    .await;
+    let app = build(pool()?, oteryn_core::Environment::Testing, configuration)
+        .await
+        .mount(analytics);
     for path in [
         "/internal/v1/admin-analytics/page",
         ONLINE_SESSION_PATH,
@@ -1314,7 +1429,8 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
             "\"result_code\":\"OK\"",
             "\"result_code\":\"PENDING_RUNTIME\"",
         );
-    let values = enforcement_on(false);
+    let mut values = enforcement_on(false);
+    values.insert("OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(), String::new());
     let app = Routes::configured(pool.clone(), &values, environment(&values))
         .await
         .mount(Router::new());
@@ -1444,8 +1560,9 @@ async fn enforcement_restore_notice_reconciles_through_mounted_routes() -> TestR
     assert_eq!(call(&app, RESTORE, RESTORE_PATH, &notice).await?, response);
 
     // The next notice loses a character receipt, but no enforcement evidence.
-    let intent =
-        include_str!("../../../crates/characters/src/commands/fixtures/create-intent.json");
+    let intent = include_str!(
+        "../../../../docs/contracts/fixtures/character-create-v2/create-intent-knight.json"
+    );
     let intent_fields: serde_json::Value = serde_json::from_str(intent)?;
     let field_id = |key: &str| -> Result<Uuid, Box<dyn std::error::Error>> {
         Ok(intent_fields[key]
@@ -1579,4 +1696,56 @@ impl restore::EnforcementReconciliation for TestEnforcementReconciliation {
             u64::try_from(pending).map_err(|_| restore::Error::Unavailable)
         })
     }
+}
+
+#[tokio::test]
+async fn documented_restore_environment_configures_guard_and_rate() -> TestResult {
+    let contract = include_str!(
+        "../../../../docs/contracts/OTERYN_V2_GAME_RESTORE_RECONCILIATION_CONTRACT.md"
+    );
+    let mut values: Values = contract
+        .lines()
+        .filter_map(|line| line.strip_prefix("export "))
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+    assert_eq!(values.len(), 4);
+    let peer = values
+        .get(RESTORE_IDENTITY)
+        .ok_or("restore identity")?
+        .clone();
+    let notice = include_str!("../../../crates/characters/src/restore/fixtures/notice.json");
+    let wrong_source = notice.replace("oteryn-game-eu1", "other-game");
+    values.insert(
+        "PORTAL_GAME_RESTORE_NOTICE_REQUESTS_PER_MINUTE".into(),
+        "2".into(),
+    );
+    let router = app(&values).await?;
+    assert_eq!(
+        call(&router, STRANGER, RESTORE_PATH, notice).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&router, &peer, RESTORE_PATH, &wrong_source).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(&router, &peer, RESTORE_PATH).await?,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&router, &peer, RESTORE_PATH, notice).await?.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    values.insert(
+        "PORTAL_GAME_RESTORE_NOTICE_REQUESTS_PER_MINUTE".into(),
+        "601".into(),
+    );
+    assert_eq!(
+        call(&app(&values).await?, &peer, RESTORE_PATH, notice)
+            .await?
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    Ok(())
 }

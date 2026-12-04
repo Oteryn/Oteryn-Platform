@@ -2,6 +2,10 @@ use super::{Error, QueueItem, Restore, wire};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+const EXCHANGE_UNAVAILABLE: &str = "character_authority.restore_notice_exchange_unavailable";
+const STORE_EXCHANGE_UNAVAILABLE: &str =
+    "character_authority.restore_notice_store_exchange_unavailable";
+
 pub(super) async fn lock(tx: &mut Transaction<'_, Postgres>, exclusive: bool) -> Result<(), Error> {
     let sql = if exclusive {
         "SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE"
@@ -75,22 +79,22 @@ impl Restore {
                 .await?;
                 return Err(Error::Conflict);
             }
-            // The character receipt trigger alone cannot establish that the
-            // enforcement participant has closed all work for this event.
-            if self.enforcement.is_none() && row.try_get::<bool, _>("acknowledged")? {
+            // Legacy receipt triggers could acknowledge before every participant
+            // finished. Check persisted evidence even with enforcement disabled.
+            if self.enforcement.is_none()
+                && row.try_get::<bool, _>("acknowledged")?
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM character_restore_reopens
+                     WHERE restore_event_id=$1 AND new_receipt_id IS NULL)",
+                ).bind(notice.id).fetch_one(&mut *tx).await?
+                && (!store_installed || store_outstanding(&mut tx, notice.id).await? == 0)
+                && !enforcement_outstanding(&mut tx, Some(notice.id)).await?
+            {
                 let response = wire::status(notice.id, row.try_get("reopened_count")?, 0);
                 tx.commit().await?;
                 return Ok(response);
             }
         } else {
-            if store_installed
-                && self.store.is_none()
-                && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM store_operations)")
-                    .fetch_one(&mut *tx)
-                    .await?
-            {
-                return Err(Error::Unavailable);
-            }
             // Game can have lost either closure operation at the restored generation.
             let closure_installed: bool =
                 sqlx::query_scalar("SELECT to_regclass('plat3_closure_receipts') IS NOT NULL")
@@ -134,6 +138,9 @@ impl Restore {
             let store_count = if let Some(store) = &self.store {
                 store.reopen(&mut tx, notice.id, restored, generation).await?
             } else {
+                if store_installed && store_needs_exchange(&mut tx, &notice.restored).await? {
+                    return self.reject_unavailable_exchange(tx, notice.id, STORE_EXCHANGE_UNAVAILABLE).await;
+                }
                 0
             };
             let enforcement_count = if let Some(exchange) = &self.enforcement {
@@ -146,17 +153,41 @@ impl Restore {
             };
             sqlx::query("INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id) SELECT DISTINCT ON (r.operation_id) $1,r.operation_id,r.superseded_receipt_id FROM character_restore_reopens r JOIN character_commands c ON c.id=r.operation_id WHERE r.new_receipt_id IS NULL AND c.state='PENDING' ORDER BY r.operation_id,r.created_at,r.restore_event_id ON CONFLICT DO NOTHING").bind(notice.id).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO character_restore_reopens(restore_event_id,operation_id,superseded_receipt_id) SELECT $1,c.id,r.id FROM character_commands c JOIN character_restore_receipts r ON r.operation_id=c.id AND r.superseded_at IS NULL WHERE c.state='TERMINAL' AND r.recovery_generation >= $2 ON CONFLICT DO NOTHING").bind(notice.id).bind(&notice.restored).execute(&mut *tx).await?;
-            let count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM character_restore_reopens WHERE restore_event_id=$1",
+            let creates: Vec<(Uuid, String)> = sqlx::query_as(
+                "SELECT c.id,c.intent_json FROM character_restore_reopens r
+                 JOIN character_commands c ON c.id=r.operation_id
+                 WHERE r.restore_event_id=$1 AND c.command=$2 ORDER BY c.id",
+            )
+            .bind(notice.id)
+            .bind(crate::commands::CREATE)
+            .fetch_all(&mut *tx)
+            .await?;
+            if let Some((operation, _)) = creates
+                .into_iter()
+                .find(|(_, intent)| crate::commands::create_intent(intent.as_bytes()).is_err())
+            {
+                tx.rollback().await?;
+                alarm(&self.pool, Some(notice.id), Some(operation),
+                      "character_authority.restore_retired_create_unavailable").await?;
+                return Err(Error::Unavailable);
+            }
+            let (count, v1, v2): (i64, i64, i64) = sqlx::query_as(
+                "SELECT count(*),
+                        count(*) FILTER (WHERE c.command IN ('CreateCharacter','TransferCharacterOwnership')),
+                        count(*) FILTER (WHERE c.command IN ('RenameCharacter','ScheduleCharacterDeletion','CancelCharacterDeletion'))
+                 FROM character_restore_reopens r JOIN character_commands c ON c.id=r.operation_id
+                 WHERE r.restore_event_id=$1",
             )
             .bind(notice.id)
             .fetch_one(&mut *tx)
             .await?;
-            if (count > 0 && !self.settings.exchange_available)
+            if (v1 > 0 && !self.settings.exchange_available)
+                || (v2 > 0 && !self.services_exchange_available)
+                || v1.checked_add(v2) != Some(count)
                 || (enforcement_count > 0
                     && self.enforcement.as_ref().is_some_and(|exchange| !exchange.available))
             {
-                return self.reject_unavailable_exchange(tx, notice.id).await;
+                return self.reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE).await;
             }
             sqlx::query("UPDATE character_commands SET receipt_json=NULL,state='PENDING',updated_at=clock_timestamp() WHERE state='TERMINAL' AND id IN (SELECT operation_id FROM character_restore_reopens WHERE restore_event_id=$1)").bind(notice.id).execute(&mut *tx).await?;
             let reopened = add_count(add_count(count, store_count)?, enforcement_count)?;
@@ -170,22 +201,45 @@ impl Restore {
         }
         let row=sqlx::query("SELECT reopened_count,(SELECT count(*) FROM character_restore_reopens WHERE restore_event_id=$1 AND new_receipt_id IS NULL) AS outstanding FROM character_restore_notices WHERE restore_event_id=$1").bind(notice.id).fetch_one(&mut *tx).await?;
         let mut outstanding: i64 = row.try_get("outstanding")?;
+        if outstanding > 0 && unservable_create(&mut tx, notice.id).await? {
+            return self
+                .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
+                .await;
+        }
         if store_installed {
-            let store_outstanding: i64 = sqlx::query_scalar("SELECT count(*) FROM store_reconcile_state WHERE restore_event_id=$1 AND resolved_receipt_id IS NULL")
-                .bind(notice.id).fetch_one(&mut *tx).await?;
-            outstanding = outstanding
-                .checked_add(store_outstanding)
-                .ok_or(Error::Unavailable)?;
+            let pending = store_outstanding(&mut tx, notice.id).await?;
+            if pending > 0 {
+                let reachable = if let Some(store) = &self.store {
+                    store.outstanding_reachable(&mut tx, notice.id).await?
+                } else {
+                    false
+                };
+                if !reachable {
+                    return self
+                        .reject_unavailable_exchange(tx, notice.id, STORE_EXCHANGE_UNAVAILABLE)
+                        .await;
+                }
+            }
+            outstanding = outstanding.checked_add(pending).ok_or(Error::Unavailable)?;
         }
         if let Some(exchange) = &self.enforcement {
             let pending = exchange.participant.outstanding(&mut tx, notice.id).await?;
             if pending > 0 && !exchange.available {
-                return self.reject_unavailable_exchange(tx, notice.id).await;
+                return self
+                    .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
+                    .await;
             }
             outstanding = add_count(outstanding, pending)?;
-        } else if enforcement_results_exist(&mut tx).await? {
+        } else if enforcement_outstanding(&mut tx, Some(notice.id)).await?
+            || (enforcement_results_exist(&mut tx).await?
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM support_enforcement_restore_events WHERE restore_event_id=$1)",
+                ).bind(notice.id).fetch_one(&mut *tx).await?)
+        {
             // Historical results cannot be qualified without the participant.
-            return self.reject_unavailable_exchange(tx, notice.id).await;
+            return self
+                .reject_unavailable_exchange(tx, notice.id, EXCHANGE_UNAVAILABLE)
+                .await;
         }
         if outstanding == 0 {
             sqlx::query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp() WHERE restore_event_id=$1 AND acknowledged_at IS NULL").bind(notice.id).execute(&mut *tx).await?;
@@ -199,17 +253,58 @@ impl Restore {
         &self,
         tx: Transaction<'_, Postgres>,
         event: Uuid,
+        reason: &str,
     ) -> Result<String, Error> {
         tx.rollback().await?;
-        alarm(
-            &self.pool,
-            Some(event),
-            None,
-            "character_authority.restore_notice_exchange_unavailable",
-        )
-        .await?;
+        alarm(&self.pool, Some(event), None, reason).await?;
         Err(Error::Unavailable)
     }
+}
+
+// Use the same create-intent decoder as commands/read. Receipt reconciliation
+// can still settle a historical reopen, but Game cannot fetch this intent.
+async fn unservable_create(tx: &mut Transaction<'_, Postgres>, event: Uuid) -> Result<bool, Error> {
+    let intents: Vec<String> = sqlx::query_scalar(
+        "SELECT c.intent_json FROM character_restore_reopens r
+         JOIN character_commands c ON c.id=r.operation_id
+         WHERE r.restore_event_id=$1 AND r.new_receipt_id IS NULL AND c.command=$2",
+    )
+    .bind(event)
+    .bind(crate::commands::CREATE)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(intents
+        .iter()
+        .any(|intent| crate::commands::create_intent(intent.as_bytes()).is_err()))
+}
+
+async fn store_needs_exchange(
+    tx: &mut Transaction<'_, Postgres>,
+    restored: &str,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM store_operations o
+            LEFT JOIN store_receipts r ON r.operation_id=o.operation_id
+                AND r.superseded_by_restore_event_id IS NULL
+            WHERE o.state='REOPENED' OR r.recovery_generation >= $1::text::numeric
+                OR (o.state IN ('COMMITTED','REJECTED')) IS DISTINCT FROM (r.receipt_id IS NOT NULL)
+                OR (r.receipt_id IS NOT NULL AND o.state<>r.outcome)
+        )",
+    )
+    .bind(restored)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+async fn store_outstanding(tx: &mut Transaction<'_, Postgres>, event: Uuid) -> Result<i64, Error> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM store_reconcile_state
+         WHERE restore_event_id=$1 AND resolved_receipt_id IS NULL",
+    )
+    .bind(event)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 async fn enforcement_results_exist(tx: &mut Transaction<'_, Postgres>) -> Result<bool, Error> {
@@ -225,4 +320,32 @@ async fn enforcement_results_exist(tx: &mut Transaction<'_, Postgres>) -> Result
             .fetch_one(&mut **tx)
             .await?,
     )
+}
+
+pub(crate) async fn enforcement_outstanding(
+    tx: &mut Transaction<'_, Postgres>,
+    event: Option<Uuid>,
+) -> Result<bool, sqlx::Error> {
+    let installed: bool =
+        sqlx::query_scalar("SELECT to_regclass('support_enforcement_restore_events') IS NOT NULL")
+            .fetch_one(&mut **tx)
+            .await?;
+    if !installed {
+        return Ok(false);
+    }
+    // Match Support's terminal replacement rule, including replacement from a
+    // later generation that also settles this earlier reopen.
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT FROM support_enforcement_restore_events e
+           JOIN support_enforcement_reopens o USING (new_generation)
+           WHERE ($1::uuid IS NULL OR e.restore_event_id=$1) AND NOT EXISTS (
+               SELECT FROM support_enforcement_replacement_results r
+               WHERE r.operation_id=o.operation_id AND r.terminal AND r.result_epoch>=o.new_generation
+           )
+        )",
+    )
+    .bind(event)
+    .fetch_one(&mut **tx)
+    .await
 }

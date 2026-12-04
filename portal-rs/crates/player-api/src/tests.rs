@@ -13,6 +13,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 // crates/platform-client/src/native_login/tests.rs, owner character response shape.
 const GOLDEN_EMPTY: &[u8] = br#"{"protocol_version":2,"characters":[]}"#;
 const ACCOUNT: &str = "0190f2a1-3b4c-7d5e-8f60-718293a4b5c6";
+const OTHER: &str = "0190f2a1-3b4c-7d5e-8f60-718293a4b5c7";
 
 struct Database {
     pool: PgPool,
@@ -119,7 +120,8 @@ impl OAuthAuthority for TestOAuth {
                 .map_err(|_| Error::Unavailable)?;
             }
             Ok(Principal {
-                account_id: Uuid::parse_str(ACCOUNT).map_err(|_| Error::Unavailable)?,
+                account_id: Uuid::parse_str(if bearer == "access-2" { OTHER } else { ACCOUNT })
+                    .map_err(|_| Error::Unavailable)?,
                 status: if active {
                     AccountStatus::Active
                 } else {
@@ -535,7 +537,7 @@ fn ticket_flag_is_off_by_default_and_refuses_production() {
                 .map(|(_, value)| (*value).to_owned())
         }
     };
-    let off = settings(lookup(&[]));
+    let off = Settings::configured(lookup(&[]));
     assert!(!off.enabled && !off.nonproduction);
     for (pairs, available) in [
         (
@@ -568,7 +570,249 @@ fn ticket_flag_is_off_by_default_and_refuses_production() {
         ),
         (&[("OTERYN_ENV", "testing")][..], false),
     ] {
-        let settings = settings(lookup(pairs));
+        let settings = Settings::configured(lookup(pairs));
         assert_eq!(settings.enabled && settings.nonproduction, available);
     }
+}
+
+#[tokio::test]
+async fn round2_directory_and_picker_have_independent_bearer_budgets() -> TestResult {
+    let db = Database::new().await?.ok_or("test PostgreSQL required")?;
+    let mut api = db.api();
+    api.projection = Some(Projection::new(
+        db.pool.clone(),
+        oteryn_characters::lcfa::Settings {
+            enabled: true,
+            environment: oteryn_core::Environment::Testing,
+            source_authority: "oteryn:character-authority:primary".into(),
+            ..Default::default()
+        },
+        Arc::new(ActiveAccounts),
+    ));
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+        source_authority='oteryn:character-authority:primary',
+        complete_through=extract(epoch FROM now())::bigint,observed_at=extract(epoch FROM now())::bigint")
+        .execute(&db.pool).await?;
+    let app = router(api.clone()).merge(directory::router(api, db.pool.clone()));
+    const DIRECTORY: &str = "/v1/client/directory";
+    for (path, body) in [
+        ("/api/v1/game-auth/native-characters?world=us", ""),
+        (CHARACTERS, "{}"),
+    ] {
+        assert_eq!(
+            call(app.clone(), "GET", path, body, true).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for (path, retry_after) in [(DIRECTORY, "60"), (CHARACTERS, "30")] {
+        for _ in 0..10 {
+            assert_eq!(
+                call(app.clone(), "GET", path, "", true).await.status(),
+                StatusCode::OK
+            );
+        }
+        let limited = call(app.clone(), "GET", path, "", true).await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()[header::RETRY_AFTER], retry_after);
+    }
+    assert_eq!(
+        call(app.clone(), "GET", DIRECTORY, "", false)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    sqlx::query("UPDATE test_oauth SET revoked=true")
+        .execute(&db.pool)
+        .await?;
+    for path in [DIRECTORY, CHARACTERS] {
+        assert_eq!(
+            call(app.clone(), "GET", path, "", true).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    db.close().await
+}
+
+#[test]
+fn bearer_accepts_case_insensitive_scheme_with_strict_credentials() -> TestResult {
+    for value in ["Bearer sample", "bearer sample", "bEaReR sample"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, value.parse()?);
+        assert_eq!(bearer(&headers), Ok("sample"));
+        headers.append(header::AUTHORIZATION, "Bearer other".parse()?);
+        assert_eq!(bearer(&headers), Err(Error::Unauthorized));
+    }
+    for value in [
+        "Basic sample",
+        "Bearer",
+        "bearer ",
+        "bearer  sample",
+        "Bearer sample extra",
+        "Bearer\tsample",
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, value.parse()?);
+        assert_eq!(bearer(&headers), Err(Error::Unauthorized));
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        header::HeaderValue::from_bytes(b"Bearer \xff")?,
+    );
+    assert_eq!(bearer(&headers), Err(Error::Unauthorized));
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ConcurrentOAuth(tokio::sync::Barrier);
+
+impl OAuthAuthority for ConcurrentOAuth {
+    fn verify<'a>(
+        &'a self,
+        connection: &'a mut PgConnection,
+        bearer: &'a str,
+        consume: bool,
+    ) -> ResultFuture<'a, Principal> {
+        Box::pin(async move {
+            if consume {
+                // Both requests have passed preliminary authentication before
+                // either one can reach the transaction that consumes the token.
+                tokio::time::timeout(std::time::Duration::from_secs(5), self.0.wait())
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+            }
+            TestOAuth.verify(connection, bearer, consume).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn postgres_concurrent_ticket_replay_is_unauthenticated() -> TestResult {
+    let db = Database::new().await?.ok_or("test PostgreSQL required")?;
+    let app = router(Api {
+        tickets: Tickets::new(
+            db.pool.clone(),
+            Settings {
+                enabled: true,
+                nonproduction: true,
+            },
+            Arc::new(ConcurrentOAuth(tokio::sync::Barrier::new(2))),
+        ),
+        projection: None,
+    });
+    let issue = || {
+        call(
+            app.clone(),
+            "POST",
+            TICKETS,
+            r#"{"protocol_version":1}"#,
+            true,
+        )
+    };
+    let (first, second) = tokio::join!(issue(), issue());
+    let (issued, refused) = if first.status() == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(issued.status(), StatusCode::OK);
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        to_bytes(refused.into_body(), 2048).await?.as_ref(),
+        br#"{"error":"unauthenticated"}"#
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM game_login_tickets")
+            .fetch_one(&db.pool)
+            .await?,
+        1
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_native_rosters_refuse_competing_live_claims() -> TestResult {
+    let db = Database::new().await?.ok_or("test PostgreSQL required")?;
+    let mut api = db.api();
+    api.projection = Some(Projection::new(
+        db.pool.clone(),
+        oteryn_characters::lcfa::Settings {
+            enabled: true,
+            environment: oteryn_core::Environment::Testing,
+            source_authority: "oteryn:character-authority:primary".into(),
+            ..Default::default()
+        },
+        Arc::new(ActiveAccounts),
+    ));
+    sqlx::raw_sql(
+        "INSERT INTO test_oauth(token) VALUES ('access-2');
+         INSERT INTO accounts(id,email,password_hash,status,locale) VALUES
+           ('0190f2a1-3b4c-7d5e-8f60-718293a4b5c6','seller@example.test','test','active','en'),
+           ('0190f2a1-3b4c-7d5e-8f60-718293a4b5c7','buyer@example.test','test','active','en');
+         INSERT INTO world_status(id,name)
+           VALUES ('01890a5d-ac96-774b-bcce-b302099a8059','Realm');
+         UPDATE account_character_feed SET highest_epoch='2',watermark_epoch='2',
+           source_authority='oteryn:character-authority:primary',
+           complete_through=extract(epoch FROM now())::bigint,observed_at=extract(epoch FROM now())::bigint;
+         INSERT INTO account_character_snapshots
+           (account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest)
+           SELECT id,'oteryn:character-authority:primary',CASE WHEN email LIKE 'buyer%' THEN '1' ELSE '2' END,
+             '1',0,sha256('test-roster') FROM accounts;
+         INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+           SELECT id,'01890a5d-ac96-774b-bcce-b302099a8058',
+             '01890a5d-ac96-774b-bcce-b302099a8059','Ari','AVAILABLE' FROM accounts;",
+    )
+    .execute(&db.pool)
+    .await?;
+    let app = router(api.clone()).merge(directory::router(api, db.pool.clone()));
+    for path in [CHARACTERS, "/v1/client/directory"] {
+        // A prior-epoch claim does not hide the owner's current roster.
+        let request = |token| {
+            Request::get(path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+        };
+        let ready = app.clone().oneshot(request("access-1")?).await?;
+        assert_eq!(ready.status(), StatusCode::OK);
+        assert!(
+            String::from_utf8(to_bytes(ready.into_body(), 4096).await?.to_vec())?.contains("Ari")
+        );
+    }
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='2' WHERE account_id=$1")
+        .bind(Uuid::parse_str(OTHER)?)
+        .execute(&db.pool)
+        .await?;
+    for path in [CHARACTERS, "/v1/client/directory"] {
+        for token in ["access-1", "access-2"] {
+            let refused = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(to_bytes(refused.into_body(), 4096).await?.is_empty());
+        }
+    }
+    sqlx::query("DELETE FROM account_characters WHERE account_id=$1")
+        .bind(Uuid::parse_str(ACCOUNT)?)
+        .execute(&db.pool)
+        .await?;
+    for path in [CHARACTERS, "/v1/client/directory"] {
+        let ready = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::AUTHORIZATION, "Bearer access-2")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(ready.status(), StatusCode::OK);
+        assert!(
+            String::from_utf8(to_bytes(ready.into_body(), 4096).await?.to_vec())?.contains("Ari")
+        );
+    }
+    db.close().await
 }

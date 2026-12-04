@@ -386,8 +386,11 @@ impl<'a> Args<'a> {
             None => Ok(()),
         }
     }
+    pub(crate) fn value(&self, key: &str) -> Option<&'a Value> {
+        self.0.get(key)
+    }
     pub(crate) fn text(&self, key: &str) -> Result<Option<&'a str>, SeedError> {
-        match self.0.get(key) {
+        match self.value(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(value)) => Ok(Some(value)),
             Some(_) => Err(bad(format!("{key} must be a string"))),
@@ -468,14 +471,39 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
         return Err(bad("accountId is reserved for the commerce seed actor"));
     }
     let mut tx = pool.begin().await?;
-    let existing =
+    let find_account = || {
         sqlx::query("SELECT id, password_hash, email_verified_at IS NOT NULL AS verified FROM accounts WHERE lower(email)=$1 FOR UPDATE")
             .bind(&email)
-            .fetch_optional(&mut *tx)
+    };
+    let (id, existing): (Uuid, _) = if let Some(row) =
+        find_account().fetch_optional(&mut *tx).await?
+    {
+        (row.try_get("id")?, Some(row))
+    } else {
+        let id = requested.unwrap_or_else(Uuid::now_v7);
+        let hash = oteryn_identity::password::hash(password)
+            .map_err(|_| SeedError::Unavailable("password hashing"))?;
+        let inserted = sqlx::query("INSERT INTO accounts (id, email, email_verified_at, password_hash, status, locale, native_security_generation) VALUES ($1, $2, CASE WHEN $5 THEN now() END, $3, 'active', $4, 1) ON CONFLICT DO NOTHING")
+            .bind(id)
+            .bind(&email)
+            .bind(hash)
+            .bind(locale)
+            .bind(verified)
+            .execute(&mut *tx)
             .await?;
-    let already_exists = existing.is_some();
-    let id: Uuid = if let Some(row) = existing {
-        let id: Uuid = row.try_get("id")?;
+        if inserted.rows_affected() == 1 {
+            (id, None)
+        } else {
+            // A concurrent insert can win either unique constraint. Read the
+            // committed email row before deciding whether this is a conflict.
+            let row = find_account()
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| SeedError::Conflict("accountId belongs to another email".into()))?;
+            (row.try_get("id")?, Some(row))
+        }
+    };
+    if let Some(row) = &existing {
         if id == commerce::SEED_ACTOR {
             return Err(SeedError::Conflict(
                 "email belongs to the commerce seed actor id".into(),
@@ -495,33 +523,14 @@ async fn account(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
                 "account exists with a different password".into(),
             ));
         }
-        id
-    } else {
-        let id = requested.unwrap_or_else(Uuid::now_v7);
-        let hash = oteryn_identity::password::hash(password)
-            .map_err(|_| SeedError::Unavailable("password hashing"))?;
-        let inserted = sqlx::query("INSERT INTO accounts (id, email, email_verified_at, password_hash, status, locale, native_security_generation) VALUES ($1, $2, CASE WHEN $5 THEN now() END, $3, 'active', $4, 1) ON CONFLICT (id) DO NOTHING")
-            .bind(id)
-            .bind(&email)
-            .bind(hash)
-            .bind(locale)
-            .bind(verified)
-            .execute(&mut *tx)
-            .await?;
-        if inserted.rows_affected() != 1 {
-            return Err(SeedError::Conflict(
-                "accountId belongs to another email".into(),
-            ));
-        }
-        id
-    };
+    }
     if let Some(role) = role {
         let role_id: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key=$1 AND built_in")
             .bind(role)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| bad("role must be built in"))?;
-        if already_exists {
+        if existing.is_some() {
             let assigned: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM account_roles WHERE account_id=$1 AND role_id=$2)",
             )
@@ -561,11 +570,15 @@ async fn world(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
         .uuid("worldId", true)?
         .ok_or_else(|| bad("worldId is required"))?;
     let name = args.required("name")?;
-    bounded("name", name, 96)?;
     let region = args.text("region")?.unwrap_or("local");
     bounded("region", region, 96)?;
-    let mut tx = pool.begin().await?;
-    ensure_world(&mut tx, id, name, region).await?;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    let previous_size = lock_directory_publication(&mut tx).await?;
+    if ensure_world(&mut tx, id, name, region).await? {
+        check_directory_publication(&mut tx, previous_size).await?;
+    }
     tx.commit().await?;
     let not_stored: Vec<&str> = UNSTORED
         .into_iter()
@@ -586,6 +599,30 @@ async fn world(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     Ok(out)
 }
 
+/// Serialize directory writers before any World or channel row is changed.
+pub(crate) async fn lock_directory_publication(
+    conn: &mut sqlx::PgConnection,
+) -> Result<usize, SeedError> {
+    sqlx::query("SELECT id FROM client_directory_epoch WHERE id=1 FOR UPDATE")
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(oteryn_player_api::public_directory_size(conn).await?)
+}
+
+pub(crate) async fn check_directory_publication(
+    conn: &mut sqlx::PgConnection,
+    previous_size: usize,
+) -> Result<(), SeedError> {
+    let size = oteryn_player_api::public_directory_size(conn).await?;
+    // Permit operators to shrink a legacy oversized directory in several steps.
+    if size > oteryn_player_api::MAX_PUBLIC_DIRECTORY_BYTES && size > previous_size {
+        return Err(SeedError::Conflict(
+            "client directory response size limit reached".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Upsert one `world_status` row; true when the row was inserted or changed.
 pub(crate) async fn ensure_world(
     tx: &mut sqlx::PgConnection,
@@ -593,6 +630,21 @@ pub(crate) async fn ensure_world(
     name: &str,
     region: &str,
 ) -> Result<bool, SeedError> {
+    bounded("name", name, 96)?;
+    display_label("name", name, 96)?;
+    let full: bool = sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT FROM world_status WHERE id=$1)
+             AND (SELECT count(*) FROM world_status) >= $2",
+    )
+    .bind(id)
+    .bind(i64::from(oteryn_player_api::MAX_DIRECTORY_WORLDS))
+    .fetch_one(&mut *tx)
+    .await?;
+    if full {
+        return Err(SeedError::Conflict(
+            "client directory world limit reached".into(),
+        ));
+    }
     let done = sqlx::query("INSERT INTO world_status (id, name, location) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET name=excluded.name, location=excluded.location, updated_at=now() WHERE (world_status.name, world_status.location) IS DISTINCT FROM (excluded.name, excluded.location)")
         .bind(id)
         .bind(name)
@@ -677,9 +729,9 @@ async fn channel(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     Ok(tagged("channel", record))
 }
 
-type DirectoryMetadata<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
+pub(crate) type DirectoryMetadata<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
 
-fn directory_metadata<'a>(args: &Args<'a>) -> Result<DirectoryMetadata<'a>, SeedError> {
+pub(crate) fn directory_metadata<'a>(args: &Args<'a>) -> Result<DirectoryMetadata<'a>, SeedError> {
     if ["name", "pvpType", "region"]
         .iter()
         .all(|key| args.0.get(*key) == Some(&Value::Null))
@@ -690,44 +742,40 @@ fn directory_metadata<'a>(args: &Args<'a>) -> Result<DirectoryMetadata<'a>, Seed
     let name = args.required("name")?;
     let pvp_type = args.required("pvpType")?;
     let region = args.required("region")?;
-    for (key, value, max) in [("name", name, 96), ("region", region, 32)] {
-        if !(1..=max).contains(&value.len()) || value.chars().any(char::is_control) {
-            return Err(bad(format!(
-                "{key} must be 1..={max} bytes with no control characters"
-            )));
-        }
-    }
+    display_label("name", name, 96)?;
+    display_label("region", region, 32)?;
     if !matches!(pvp_type, "OPTIONAL_PVP" | "OPEN_PVP") {
         return Err(bad("pvpType must be OPTIONAL_PVP or OPEN_PVP"));
     }
     Ok((Some(name), Some(pvp_type), Some(region)))
 }
 
+fn display_label(key: &str, value: &str, max: usize) -> Result<(), SeedError> {
+    if !(1..=max).contains(&value.len()) || value.chars().any(char::is_control) {
+        return Err(bad(format!(
+            "{key} must be 1..={max} bytes with no control characters"
+        )));
+    }
+    Ok(())
+}
+
 async fn channel_directory(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     args.only(&["worldId", "channelId", "name", "pvpType", "region"])?;
     let world = route_world_id(args)?;
     let (name, pvp_type, region) = directory_metadata(args)?;
-    let mut tx = pool.begin().await?;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+        .await?;
+    let previous_size = lock_directory_publication(&mut tx).await?;
     let channel = scope(&mut tx, args, world).await?;
     sqlx::query("SELECT 1 FROM game_channels WHERE world_id=$1 AND channel_id=$2 FOR UPDATE")
         .bind(world)
         .bind(channel)
         .fetch_one(&mut *tx)
         .await?;
-    sqlx::query(
-        "UPDATE game_channels \
-         SET directory_name=$3, directory_pvp_type=$4, directory_region=$5 \
-         WHERE world_id=$1 AND channel_id=$2 \
-           AND (directory_name, directory_pvp_type, directory_region) \
-               IS DISTINCT FROM ($3, $4, $5)",
-    )
-    .bind(world)
-    .bind(channel)
-    .bind(name)
-    .bind(pvp_type)
-    .bind(region)
-    .execute(&mut *tx)
-    .await?;
+    if write_channel_directory(&mut tx, world, channel, (name, pvp_type, region)).await? {
+        check_directory_publication(&mut tx, previous_size).await?;
+    }
     tx.commit().await?;
     Ok(tagged(
         "channelDirectory",
@@ -741,6 +789,40 @@ async fn channel_directory(pool: &PgPool, args: &Args<'_>) -> Result<Value, Seed
     ))
 }
 
+pub(crate) async fn write_channel_directory(
+    tx: &mut sqlx::PgConnection,
+    world: Uuid,
+    channel: Uuid,
+    (name, pvp_type, region): DirectoryMetadata<'_>,
+) -> Result<bool, SeedError> {
+    if name.is_some() {
+        let full: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT FROM game_channels WHERE world_id=$1 AND channel_id=$2 AND directory_name IS NOT NULL)
+                 AND (SELECT count(*) FROM game_channels WHERE world_id=$1 AND directory_name IS NOT NULL) >= $3",
+        ).bind(world).bind(channel).bind(i64::from(oteryn_player_api::MAX_DIRECTORY_CHANNELS)).fetch_one(&mut *tx).await?;
+        if full {
+            return Err(SeedError::Conflict(
+                "client directory channel limit reached".into(),
+            ));
+        }
+    }
+    let changed = sqlx::query(
+        "UPDATE game_channels \
+         SET directory_name=$3, directory_pvp_type=$4, directory_region=$5 \
+         WHERE world_id=$1 AND channel_id=$2 \
+           AND (directory_name, directory_pvp_type, directory_region) \
+               IS DISTINCT FROM ($3, $4, $5)",
+    )
+    .bind(world)
+    .bind(channel)
+    .bind(name)
+    .bind(pvp_type)
+    .bind(region)
+    .execute(&mut *tx)
+    .await?;
+    Ok(changed.rows_affected() > 0)
+}
+
 async fn route(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
     args.only(&[
         "worldId",
@@ -751,6 +833,7 @@ async fn route(pool: &PgPool, args: &Args<'_>) -> Result<Value, SeedError> {
         "tlsServerName",
         "version",
         "nativeLoginEnabled",
+        "channelKey",
     ])?;
     let world = route_world_id(args)?;
     let mut tx = pool

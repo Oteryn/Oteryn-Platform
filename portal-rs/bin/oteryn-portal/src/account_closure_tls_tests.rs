@@ -100,12 +100,14 @@ async fn shared_closure_listener_refuses_untrusted_unpinned_and_cross_purpose_cl
     let tls = crate::internal_tls::server_config(roots.clone(), vec![server], key)?;
     let ([character, portfolio_id], identities) = purpose_identities()?;
     let public_key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]).verifying_key();
-    let config = runtime::Config::load(|_| None)?;
+    let config = runtime::Config::load(|key| match key {
+        "PORTAL_ACCOUNT_CLOSURE_ENABLED" => Some("true".into()),
+        "PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION" => Some("1".into()),
+        "PORTAL_ACCOUNT_CLOSURE_KEY_ID" => Some("tls-test".into()),
+        _ => None,
+    })?;
     let config = runtime::Config {
-        enabled: true,
         public_key: Some(public_key),
-        recovery_generation: Some(1),
-        key_id: "tls-test".into(),
         ..config
     };
     let game = config

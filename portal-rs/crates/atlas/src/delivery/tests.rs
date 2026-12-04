@@ -68,6 +68,10 @@ fn discovery_joins_and_filters() {
     let src = &d.sources[0];
     assert_eq!(src.tier, Some(1));
     assert_eq!(src.spawns[0].floor, 7);
+    assert_eq!(
+        serde_json::to_value(&src.spawns).unwrap()[0]["respawn_ms"],
+        60000
+    );
     assert_eq!(src.estimate.as_ref().unwrap().expected_kills, 40.0);
     assert!(d.requirements[1].item.is_none());
     for f in [
@@ -99,6 +103,40 @@ fn discovery_joins_and_filters() {
                 .is_empty()
         );
     }
+}
+#[test]
+fn discovery_keeps_spawn_locations_without_respawn_timers() {
+    let mut s = snapshot();
+    let spawn = s
+        .entities
+        .get_mut(&("Spawn.Source".into(), "spawn:one".into()))
+        .unwrap();
+    spawn["points"] = json!([
+        {"cell":{"x":10,"y":20,"floor":7},"creature":"creature:rat","respawn_ms":null},
+        {"cell":{"x":11,"y":20,"floor":7},"creature":"creature:rat"},
+        {"cell":{"x":12,"y":20,"floor":7},"creature":"creature:rat","respawn_ms":0},
+        {"cell":{"x":13,"y":20,"floor":7},"creature":"creature:rat","respawn_ms":"60000"},
+        {"cell":{"x":-1,"y":20,"floor":7},"creature":"creature:rat","respawn_ms":null},
+        {"cell":{"x":14,"y":20,"floor":8},"creature":"creature:rat","respawn_ms":60000}
+    ]);
+    let delivery = s
+        .discover(
+            Options { enabled: true },
+            &Filters {
+                floor: Some(7),
+                city: Some("Town".into()),
+                ..filters()
+            },
+        )
+        .unwrap();
+    assert_eq!(delivery.sources.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&delivery.sources[0].spawns).unwrap(),
+        json!([
+            {"x":10,"y":20,"floor":7,"respawn_ms":null,"city":"Town"},
+            {"x":11,"y":20,"floor":7,"respawn_ms":null,"city":"Town"}
+        ])
+    );
 }
 #[test]
 fn refusal_and_bad_input() {
@@ -390,11 +428,32 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
     )
     .await
     .unwrap();
+    let linked = http::with_static(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+        "static".into(),
+        None,
+        http::WikiCreatures::Legacy,
+    )
+    .oneshot(
+        Request::get("/en/atlas/delivery?item=item%3Aore&count=770")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(linked.status(), 200);
+    let linked = to_bytes(linked.into_body(), 1_000_000).await.unwrap();
+    let linked = std::str::from_utf8(&linked).unwrap();
+    assert!(linked.contains(r#"<h2><a href="/en/wiki/creatures/creature%3Arat">creature:rat</a>"#));
     cleanup(pool, schema).await;
 
     assert_eq!(response.status(), 200);
     let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
     let body = std::str::from_utf8(&body).unwrap();
+    assert!(body.contains("<h2>creature:rat</h2>"));
+    assert!(!body.contains("href=\"/en/wiki/creatures/"));
     let label = "Estimated kills (expected, P50, P80, P95)";
     let estimate = body
         .split_once(label)
@@ -411,23 +470,189 @@ async fn postgres_http_delivery_renders_rare_drop_percentiles() {
 }
 
 #[tokio::test]
+async fn postgres_http_delivery_links_only_selected_wiki_creatures() {
+    use axum::{body::Body, body::to_bytes, http::Request};
+    use oteryn_world::catalog::{CatalogStore, Fence, Source};
+    use tower::ServiceExt;
+
+    let Some((pool, schema)) = database().await else {
+        return;
+    };
+    for migration in [
+        include_str!("../../../../migrations/20261105220207_t14c_world_names.sql"),
+        include_str!("../../../../migrations/20261107120001_world_catalog_candidates.up.sql"),
+        include_str!("../../../../migrations/20261107120003_world_catalog_publication.up.sql"),
+        include_str!(
+            "../../../../migrations/20261115120014_fix_a2-13-world-atlas-wiki_authority.sql"
+        ),
+        include_str!(
+            "../../../../migrations/20261128134700_gap_contract_12_world_catalog_rollback_selection.sql"
+        ),
+    ] {
+        sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    }
+    let version = Uuid::now_v7();
+    let fence = Fence {
+        snapshot_id: format!("sha256:{}", "b".repeat(64)),
+        source_revision: "c".repeat(40),
+        authority_epoch: "test-epoch".into(),
+        ruleset_id: "test-ruleset".into(),
+        content_profile_id: "test-profile".into(),
+    };
+    let digest = "d".repeat(64);
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(version)
+        .bind(&fence.source_revision)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO world_catalog_candidates(
+            snapshot_id, artifact_sha256, source_revision, authority_epoch,
+            ruleset_id, content_profile_id, artifact
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(&fence.snapshot_id)
+    .bind(&digest)
+    .bind(&fence.source_revision)
+    .bind(&fence.authority_epoch)
+    .bind(&fence.ruleset_id)
+    .bind(&fence.content_profile_id)
+    .bind(b"synthetic projection fixture".as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO world_catalog_versions VALUES ($1,$2,ARRAY['creature'])")
+        .bind(&fence.snapshot_id)
+        .bind(version)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE world_catalog_publication SET snapshot_id=$1")
+        .bind(&fence.snapshot_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let catalog = CatalogStore::new(
+        pool.clone(),
+        Some(Source::local("unused.json".into(), fence, digest)),
+    );
+    let app = http::with_static(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+        "static".into(),
+        None,
+        http::WikiCreatures::Catalog(std::sync::Arc::new(catalog.clone())),
+    );
+    for publishable in [None, Some(false), Some(true)] {
+        if let Some(publishable) = publishable {
+            sqlx::query(
+                "INSERT INTO world_entities(version_id, kind, key, data, publishable)
+                 VALUES ($1,'Creature','creature:rat','{}',$2)
+                 ON CONFLICT (version_id, kind, key) DO UPDATE SET publishable=EXCLUDED.publishable",
+            )
+            .bind(version)
+            .bind(publishable)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let expected_link = publishable == Some(true);
+        assert_eq!(
+            catalog
+                .get_entity("Creature", "creature:rat")
+                .await
+                .unwrap()
+                .is_some(),
+            expected_link,
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/en/atlas/delivery?item=item%3Aore")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains("creature:rat</"));
+        assert_eq!(
+            html.contains(r#"href="/en/wiki/creatures/creature%3Arat""#),
+            expected_link,
+        );
+    }
+    cleanup(pool, schema).await;
+}
+
+#[tokio::test]
 async fn postgres_http_delivery_map_link_reaches_viewer() {
     let started = std::time::Instant::now();
     use axum::{
         body::{Body, to_bytes},
-        http::Request,
+        http::{Request, StatusCode},
     };
     use tower::ServiceExt;
     let Some((pool, schema)) = database().await else {
         return;
     };
+    let version = WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true })
+        .active_version_id()
+        .await
+        .unwrap()
+        .unwrap();
+    let unavailable = [
+        (11, 21, 8, StatusCode::SERVICE_UNAVAILABLE),
+        (256, 20, 7, StatusCode::BAD_REQUEST),
+        (10, 256, 7, StatusCode::BAD_REQUEST),
+    ];
+    let points = unavailable.map(|(x, y, floor, _)| {
+        json!({
+            "cell": {"x":x,"y":y,"floor":floor},
+            "creature": "creature:rat",
+            "respawn_ms": 60000
+        })
+    });
+    sqlx::query(
+        "UPDATE world_entities
+         SET data=jsonb_set(data, '{declaration,points}', (data #> '{declaration,points}') || $1)
+         WHERE version_id=$2 AND kind='Spawn.Source' AND key='spawn:one'",
+    )
+    .bind(json!(points))
+    .bind(version)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let without_viewer = router(
+        pool.clone(),
+        Options { enabled: true },
+        oteryn_world::WorldOptions { enabled: true },
+    );
+    let response = without_viewer
+        .oneshot(
+            Request::get("/en/atlas/delivery?item=item%3Aore")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let html = to_bytes(response.into_body(), 1_000_000).await.unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains("<li>(10, 20, 7)</li>"));
+    assert!(!html.contains(r#"href="/en/atlas?"#));
+
     let directory = tempfile::tempdir().unwrap();
-    let version = "a".repeat(40);
-    let target = directory.path().join(&version).join("7");
+    let commit = "a".repeat(40);
+    let target = directory.path().join(&commit).join("7");
     std::fs::create_dir_all(&target).unwrap();
     let manifest = crate::tiles::Manifest {
         format_version: 1,
-        world_version: version,
+        world_version: commit,
         floor: 7,
         tile_size: 256,
         bounds: crate::tiles::Bounds {
@@ -451,10 +676,13 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
     )
     .unwrap();
     // Use the same route registrations merged by production dispatch.
-    let app = router(
+    let app = http::with_static(
         pool.clone(),
         Options { enabled: true },
         oteryn_world::WorldOptions { enabled: true },
+        "static".into(),
+        Some(directory.path().into()),
+        http::WikiCreatures::Disabled,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
@@ -525,11 +753,6 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
             .await
             .unwrap();
         assert_eq!(response.status(), 200);
-        let version = WorldStore::new(pool.clone(), oteryn_world::WorldOptions { enabled: true })
-            .active_version_id()
-            .await
-            .unwrap()
-            .unwrap();
         assert_eq!(
             link,
             format!("/{lang}/atlas?x=10&y=20&z=7&version={version}")
@@ -544,6 +767,25 @@ async fn postgres_http_delivery_map_link_reaches_viewer() {
         for coordinate in ["&#34;x&#34;:10", "&#34;y&#34;:20", "&#34;floor&#34;:7"] {
             assert!(viewer.contains(coordinate), "missing {coordinate}");
         }
+        for (x, y, floor, status) in unavailable {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!(
+                        "/{lang}/atlas?x={x}&y={y}&z={floor}&version={version}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert!(
+                body.contains(&format!("<li>({x}, {y}, {floor})</li>")),
+                "unavailable coordinate ({x}, {y}, {floor}) must be plain text"
+            );
+        }
+        assert_eq!(body.matches(&format!("href=\"/{lang}/atlas?")).count(), 1);
         assert!(body.contains("P95:"));
         assert!(body.contains(&format!("lang=\"{lang}\"")));
     }
@@ -588,7 +830,7 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
             "Spawn.Source",
             "spawn:lower",
             json!({"city":"Town","points":[
-                {"cell":{"x":30,"y":40,"floor":8},"creature":"creature:weaker","respawn_ms":60000},
+                {"cell":{"x":30,"y":40,"floor":8},"creature":"creature:weaker","respawn_ms":null},
                 {"cell":{"x":50,"y":60,"floor":8},"creature":"creature:unrelated","respawn_ms":60000}
             ]}),
         ),
@@ -648,6 +890,7 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
         world,
         "static".into(),
         Some(directory.path().into()),
+        http::WikiCreatures::Legacy,
     )
     .merge(crate::web::router(crate::web::Viewer {
         enabled: true,
@@ -756,6 +999,9 @@ async fn postgres_delivery_overlay_uses_ranked_sources_and_matching_tiles() {
     }
     assert_eq!(filtered.matches("class=\"delivery-map\"").count(), 1);
     assert!(filtered.contains("<circle cx=\"30\" cy=\"40\""));
+    assert!(filtered.contains(&format!(
+        "/en/atlas?x=30&amp;y=40&amp;z=8&amp;version={version}"
+    )));
     assert!(!filtered.contains("<circle cx=\"10\" cy=\"20\""));
     assert!(!unselected.contains("class=\"delivery-map\""));
     assert!(!mismatched.contains("class=\"delivery-map\""));

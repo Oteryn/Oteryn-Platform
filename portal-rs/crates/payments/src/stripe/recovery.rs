@@ -302,7 +302,7 @@ impl Recovery {
         if CoinSettings::from_lookup(lookup).enabled {
             return None;
         }
-        let (settings, provider) = StripeProvider::configured(pool.clone(), lookup)?;
+        let (settings, provider) = StripeProvider::configured_settlement(pool.clone(), lookup)?;
         let host = Arc::new(super::settlement::Host(pool.clone()));
         let coins = Arc::new(CoinPurchases::with_stripe(
             pool,

@@ -211,6 +211,7 @@ impl Database {
             .bind(Uuid::parse_str(ACCOUNT)?).execute(&pool).await?;
         let config = oauth::Config {
             enabled: true,
+            game_ticket_enabled: true,
             clients: vec![oauth::Client {
                 client_id: client.into(),
                 redirect_uris: vec![text(&m, "redirect_uri").into()],

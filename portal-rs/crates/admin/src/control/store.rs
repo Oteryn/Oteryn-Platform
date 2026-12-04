@@ -591,7 +591,12 @@ impl Store {
                 AND a.advertised_operations @> jsonb_build_array(jsonb_build_object(
                     'operation',r.operation,'operation_version',r.operation_version,'kind',r.kind))
                 AND (
-                    (r.kind='query' AND r.operation=ANY($4)
+                    (r.kind='query' AND (r.operation=ANY($4) OR (
+                         r.operation='player.search' AND cardinality(a.served_worlds)>0
+                         AND EXISTS (SELECT 1 FROM audit_log admission
+                             WHERE admission.request_id=r.request_id AND admission.actor=r.actor
+                             AND admission.action='console.query.admitted' AND admission.target=a.agent_id
+                             AND admission.after->>'owner_epoch'=a.owner_epoch::text)))
                      AND r.target->>'world_id' IS NULL AND r.target->>'node_id' IS NULL
                      AND r.target->>'character_id' IS NULL AND r.target->>'account_ref' IS NULL
                      AND NOT EXISTS (SELECT 1 FROM audit_log admission
@@ -609,7 +614,9 @@ impl Store {
                 AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
                     WHERE other.agent_id<>a.agent_id AND other.owner_epoch>=a.owner_epoch
                     AND (r.target->>'world_id'=ANY(other.served_worlds)
-                         OR r.target->>'node_id'=ANY(other.served_nodes)))
+                         OR r.target->>'node_id'=ANY(other.served_nodes)
+                         OR (r.operation='player.search' AND r.target->>'world_id' IS NULL
+                             AND a.served_worlds && other.served_worlds)))
                 ORDER BY r.issued_at,r.request_id LIMIT $3 FOR UPDATE OF r SKIP LOCKED
              ) UPDATE admin_control_requests r SET status='delivered',agent_id=$1,
                  delivered_at=clock_timestamp(),updated_at=clock_timestamp() FROM pending
@@ -901,8 +908,12 @@ fn normalized_reason(reason: &Value) -> Value {
 }
 
 fn validate_request(input: &NewRequest) -> Result<(), Error> {
-    let global_read = input.kind == Kind::Query
-        && super::catalog::GLOBAL_READS.contains(&input.operation.as_str());
+    let unscoped_read = input.kind == Kind::Query
+        && (super::catalog::GLOBAL_READS.contains(&input.operation.as_str())
+            || (input.operation == "player.search"
+                && input.operation_version == 1
+                && input.target.character_id.is_none()
+                && input.target.account_ref.is_none()));
     if input.request_id.get_version_num() != 7
         || input.admin_operation_id.get_version_num() != 7
         || input.actor.is_nil()
@@ -910,7 +921,7 @@ fn validate_request(input: &NewRequest) -> Result<(), Error> {
         || input.operation_version <= 0
         || (input.kind == Kind::Query && input.admin_operation_id != input.request_id)
         || !input.target.valid()
-        || (!global_read && input.target.world_id.is_none() && input.target.node_id.is_none())
+        || (!unscoped_read && input.target.world_id.is_none() && input.target.node_id.is_none())
         || (input.kind == Kind::Query
             && !super::catalog::valid_read_target(&input.operation, &input.target))
         || !input.params.is_object()

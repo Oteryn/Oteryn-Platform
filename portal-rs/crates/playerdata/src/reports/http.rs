@@ -324,24 +324,38 @@ async fn weekly_note(
     Path(lang): Path<String>,
     headers: HeaderMap,
     Query(query): Query<NoteWeek>,
-) -> std::result::Result<Html<String>, StatusCode> {
+) -> std::result::Result<Response, StatusCode> {
     let locale = Locale::parse(&lang).map_err(status)?;
     let (account, token) = browser_actor(&service, &headers).await?;
     let clock = now()?;
     let week = Week::closed(query.week, clock).map_err(status)?;
     let (revision, body) = service.weekly_note(account, week).await.map_err(status)?;
-    Ok(Html(
-        render::weekly_note(
-            locale,
-            week,
-            clock,
-            &token,
-            (revision, body.as_deref().unwrap_or_default()),
-            service.flags.enabled,
-            false,
-        )
-        .map_err(status)?,
-    ))
+    let html = render::weekly_note(
+        locale,
+        week,
+        clock,
+        &token,
+        (revision, body.as_deref().unwrap_or_default()),
+        service.flags.enabled,
+        false,
+    )
+    .map_err(status)?;
+    Ok(weekly_note_response(locale, week, StatusCode::OK, html))
+}
+
+fn weekly_note_response(locale: Locale, week: Week, status: StatusCode, html: String) -> Response {
+    let other = match locale {
+        Locale::En => "pl",
+        Locale::Pl => "en",
+    };
+    let mut response = (status, Html(html)).into_response();
+    response
+        .extensions_mut()
+        .insert(oteryn_web::chrome::AlternateUrl(format!(
+            "/{other}/account/journal/reports/weekly-note?week={}",
+            week.start
+        )));
+    response
 }
 
 async fn save_weekly_note(
@@ -376,7 +390,12 @@ async fn save_weekly_note(
                 true,
             )
             .map_err(status)?;
-            return Ok((StatusCode::UNPROCESSABLE_ENTITY, Html(html)).into_response());
+            return Ok(weekly_note_response(
+                locale,
+                week,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                html,
+            ));
         }
         return Err(status(error));
     }

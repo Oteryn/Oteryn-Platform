@@ -6,7 +6,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
-use oteryn_identity::email_change::*;
+use oteryn_identity::{
+    email_change::*,
+    login::{BrowserLogin, recovery_completion},
+};
 use oteryn_web::{
     Language,
     ratelimit::{Denial, Keys, NamedPolicy, RateLimiter},
@@ -19,7 +22,7 @@ use uuid::Uuid;
 const FLASH: SessionKey<String> = SessionKey::new("email_change_status");
 pub fn configured_router(pool: PgPool) -> Router {
     let enabled = std::env::var("OTERYN_ACCOUNT_EMAIL_CHANGE").as_deref() == Ok("true");
-    let origin = std::env::var("OTERYN_PUBLIC_ORIGIN").unwrap_or_default();
+    let origin = oteryn_notify::smtp::configured_public_origin().unwrap_or_default();
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = vec![origin.clone()];
     let Ok(mfa) = oteryn_identity::mfa::Mfa::configured(pool.clone()) else {
@@ -39,6 +42,7 @@ pub fn configured_router(pool: PgPool) -> Router {
         sessions,
         mail_ready,
     )
+    .layer(Extension(BrowserLogin::configured()))
 }
 
 #[derive(Clone, Copy)]
@@ -171,11 +175,16 @@ async fn page(
     Ok(response)
 }
 async fn show(
+    Extension(login): Extension<BrowserLogin>,
     Extension(l): Extension<Language>,
     Extension(s): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
     if s.account_id().await.is_none() {
-        return Ok(redirect(&format!("/{}/login", l.code())));
+        return if login.0 {
+            Ok(redirect(&format!("/{}/login", l.code())))
+        } else {
+            Err(StatusCode::UNAUTHORIZED)
+        };
     }
     page(l, s, "request").await
 }
@@ -257,10 +266,6 @@ async fn finish(
         Outcome::Reverted => "reverted",
         Outcome::Refused => "failed",
     };
-    // Changes revoke authenticated sessions. Do not write into a deleted session.
-    if matches!(outcome, Outcome::Changed | Outcome::Reverted) {
-        return Ok(redirect(&format!("/{}/login", l.code())));
-    }
     s.set(FLASH, &key.to_owned())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -275,8 +280,9 @@ async fn finish(
 }
 async fn request(
     State(service): State<Service>,
-    (Extension(l), Extension(MailDeliveryReady(mail_ready))): (
+    (Extension(l), Extension(login), Extension(MailDeliveryReady(mail_ready))): (
         Extension<Language>,
+        Extension<BrowserLogin>,
         Extension<MailDeliveryReady>,
     ),
     Extension(s): Extension<BrowserSession>,
@@ -286,7 +292,11 @@ async fn request(
     form: Result<Form<Request>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, StatusCode> {
     let Some(account) = s.account_id().await else {
-        return Ok(redirect(&format!("/{}/login", l.code())));
+        return if login.0 {
+            Ok(redirect(&format!("/{}/login", l.code())))
+        } else {
+            Err(StatusCode::UNAUTHORIZED)
+        };
     };
     if let Err(r) = limit(l, &limiter, peer, &headers, Some(account), None).await {
         return Ok(*r);
@@ -385,6 +395,7 @@ async fn token_action(
     s: BrowserSession,
     token: String,
     revert: bool,
+    login: BrowserLogin,
 ) -> Result<Response, StatusCode> {
     let outcome = if revert {
         service.revert(&token).await
@@ -392,6 +403,18 @@ async fn token_action(
         service.confirm(&token).await
     }
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    // Changes revoke authenticated sessions, so there is no session flash to update.
+    if matches!(outcome, Outcome::Changed | Outcome::Reverted) {
+        if login.0 {
+            return Ok(redirect(&format!("/{}/login", l.code())));
+        }
+        let localized = |key| text(l.code(), key).map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
+        return recovery_completion(
+            l.code(),
+            &localized("title")?,
+            &localized(if revert { "reverted" } else { "changed" })?,
+        );
+    }
     finish(
         l,
         s,
@@ -408,7 +431,7 @@ macro_rules! token_handler {
     ($name:ident,$revert:expr) => {
         async fn $name(
             State(service): State<Service>,
-            Extension(l): Extension<Language>,
+            (Extension(l), Extension(login)): (Extension<Language>, Extension<BrowserLogin>),
             Extension(s): Extension<BrowserSession>,
             Extension(limiter): Extension<RateLimiter>,
             peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -431,7 +454,7 @@ macro_rules! token_handler {
                 )
                 .await;
             }
-            token_action(service, l, s, token, $revert).await
+            token_action(service, l, s, token, $revert, login).await
         }
     };
 }

@@ -123,3 +123,5 @@ deposit-waived = Listing deposit waived
 deposit-refunded = Listing deposit refunded
 deposit-retained = Listing deposit retained
 deposit-charged = Listing deposit charged
+auction-type = Auction type
+character-coins-unavailable = Character auctions in Coins are currently unavailable.

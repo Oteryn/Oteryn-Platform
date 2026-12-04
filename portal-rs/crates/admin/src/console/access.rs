@@ -268,11 +268,10 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> StoredMetadata<A> {
                 super::stored::SnapshotAdmission {
                     session: self.session.as_ref(),
                     retry,
-                    world: input.world.as_deref(),
                 },
                 operation,
                 permission,
-                input.character.as_deref(),
+                Some(input),
                 params,
             )
             .await
@@ -386,7 +385,6 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 super::stored::SnapshotAdmission {
                     session: self.session.as_ref(),
                     retry: None,
-                    world: None,
                 },
                 "admin.ledger.query",
                 "game.audit.read",
@@ -453,7 +451,6 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 super::stored::SnapshotAdmission {
                     session: self.session.as_ref(),
                     retry: None,
-                    world: None,
                 },
                 "admin.policy.get",
                 "game.ops.read",
@@ -472,7 +469,10 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         &self,
         actor: CheckContext,
     ) -> Result<Option<Vec<super::approvals::Pending>>, Error> {
-        if !self.permitted(actor, "admin.roles.manage").await {
+        if !self
+            .permitted(actor, super::approvals::PERMISSION.as_str())
+            .await
+        {
             return Err(Error::Denied);
         }
         if self.store.enabled().is_err() {
@@ -502,7 +502,9 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 preview_digest: row.try_get("preview_digest")?,
                 effects: super::projection::preview(
                     &row.try_get::<serde_json::Value, _>("preview")?,
-                )?,
+                )
+                .ok()
+                .flatten(),
             });
         }
         Ok(Some(pending))
@@ -551,7 +553,7 @@ where
         ("/admin/console/access", Permission::ManageRoles, "access"),
         (
             "/admin/console/approvals",
-            Permission::ManageRoles,
+            super::approvals::PERMISSION,
             "approvals",
         ),
     ] {
@@ -644,12 +646,13 @@ pub(crate) struct Page {
     pub sections: Vec<Section>,
     pub audit_diff: Option<super::audit::DiffLabels>,
 
+    pub next_page_label: String,
     pub players: String,
     pub audit: String,
     pub access: String,
     pub invitations: Option<String>,
     pub is_access: bool,
-    pub approvals: String,
+    pub approvals: Option<String>,
     pub sanction_reviews: Option<String>,
     pub character_enforcement: Option<String>,
     pub retries: Vec<super::players::Retry>,
@@ -661,6 +664,9 @@ pub(crate) struct Page {
     pub submit: String,
     pub query_label: String,
     pub character_label: String,
+    pub character_world_label: String,
+    pub characters_label: String,
+    pub character_links: Vec<(String, Option<String>)>,
     pub request_label: String,
     pub admin_label: String,
     pub operation_label: String,
@@ -672,6 +678,7 @@ pub(crate) struct Page {
 pub(crate) struct Section {
     pub title: String,
     pub lines: Vec<SectionLine>,
+    pub next_query: Option<String>,
 }
 
 #[derive(Debug)]
@@ -692,12 +699,13 @@ impl Page {
             sections: vec![],
             audit_diff: None,
 
+            next_page_label: tr(lang, "next-page"),
             players: tr(lang, "players"),
             audit: tr(lang, "audit"),
             access: tr(lang, "access"),
             invitations: None,
             is_access: title == "access",
-            approvals: tr(lang, "approvals"),
+            approvals: None,
             sanction_reviews: None,
             character_enforcement: None,
             retries: Vec::new(),
@@ -709,6 +717,9 @@ impl Page {
             submit: tr(lang, "submit"),
             query_label: tr(lang, "query"),
             character_label: tr(lang, "character"),
+            character_world_label: tr(lang, "character-world"),
+            characters_label: tr(lang, "characters"),
+            character_links: vec![],
             request_label: tr(lang, "request"),
             admin_label: tr(lang, "admin"),
             operation_label: tr(lang, "operation"),
@@ -721,7 +732,19 @@ impl Page {
             },
         }
     }
+    pub fn show_approvals(&mut self) {
+        self.approvals = Some(tr(self.lang, "approvals"));
+    }
+
     pub fn section(&mut self, title: &str, lines: Option<Vec<String>>) {
+        self.paged_section(title, lines, None);
+    }
+    pub fn paged_section(
+        &mut self,
+        title: &str,
+        lines: Option<Vec<String>>,
+        next_query: Option<String>,
+    ) {
         let lines = lines.map(|lines| {
             lines
                 .into_iter()
@@ -731,9 +754,14 @@ impl Page {
                 })
                 .collect()
         });
-        self.section_with_lines(title, lines);
+        self.section_with_query(title, lines, next_query);
     }
-    pub fn section_with_lines(&mut self, title: &str, lines: Option<Vec<SectionLine>>) {
+    pub(super) fn section_with_query(
+        &mut self,
+        title: &str,
+        lines: Option<Vec<SectionLine>>,
+        next_query: Option<String>,
+    ) {
         self.sections.push(Section {
             title: tr(self.lang, title),
             lines: match lines {
@@ -750,6 +778,7 @@ impl Page {
                     changes: vec![],
                 }],
             },
+            next_query,
         });
     }
     pub fn response(self) -> Result<Response, Error> {
@@ -796,6 +825,7 @@ pub(crate) async fn page<B: Backend>(
     let roles: Vec<(String,String)> = sqlx::query_as("SELECT r.key, COALESCE(rp.permission,'') FROM roles r LEFT JOIN role_permissions rp ON rp.role_id = r.id ORDER BY r.key, rp.permission LIMIT 1000").fetch_all(&state.pool).await?;
     let metadata = state.backend.access().await?;
     let mut page = Page::new(lang, "access");
+    page.show_approvals();
     if state
         .backend
         .permitted(actor, Permission::ListStaffInvites.as_str())

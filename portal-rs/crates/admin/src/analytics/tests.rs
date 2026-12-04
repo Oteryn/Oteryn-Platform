@@ -80,6 +80,90 @@ fn configured_ingestion_requires_the_flag_and_its_peer_mapping() {
 }
 
 #[tokio::test]
+async fn analytics_startup_ignores_stale_settings_only_when_disabled() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    for (setting, stale) in [
+        ("OTERYN_ADMIN_ANALYTICS_RATE", "not-a-rate"),
+        ("OTERYN_ADMIN_ANALYTICS_RATE", "0"),
+        ("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES", "not-a-limit"),
+        ("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES", "8388607"),
+        ("OTERYN_ADMIN_ANALYTICS_PEER_SAN", "retired-peer"),
+    ] {
+        for (ingest, present) in [(false, false), (true, false), (false, true), (true, true)] {
+            let result = router_from_lookup(pool.clone(), &|key| {
+                match key {
+                    key if key == setting => Some(stale),
+                    "OTERYN_ADMIN_ANALYTICS_INGEST" => Some(if ingest { "true" } else { "false" }),
+                    "OTERYN_ADMIN_ANALYTICS_PRESENT" => {
+                        Some(if present { "true" } else { "false" })
+                    }
+                    "OTERYN_ADMIN_ANALYTICS_AUTHORITY" => Some("test-game"),
+                    "OTERYN_ADMIN_ANALYTICS_PRIVACY" => Some("policy-1"),
+                    _ => None,
+                }
+                .map(str::to_owned)
+            });
+            if ingest || present {
+                assert!(result.is_err(), "accepted {setting}={stale} while enabled");
+                continue;
+            }
+            let app =
+                result.unwrap_or_else(|error| panic!("disabled with {setting}={stale}: {error}"));
+            let request = Request::post("/internal/v1/admin-analytics/page")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                get(app, "/admin/analytics").await.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn analytics_startup_accepts_valid_ingest_configuration_and_checks_peer() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let app = router_from_lookup(pool, &|key| {
+        match key {
+            "OTERYN_ADMIN_ANALYTICS_INGEST" => Some("true"),
+            "OTERYN_ADMIN_ANALYTICS_AUTHORITY" => Some("test-game"),
+            "OTERYN_ADMIN_ANALYTICS_PRIVACY" => Some("policy-1"),
+            "OTERYN_ADMIN_ANALYTICS_PEER_SAN" => Some("game-admin-analytics"),
+            _ => None,
+        }
+        .map(str::to_owned)
+    })
+    .unwrap();
+    for (peer, probe, status) in [
+        ("retired-peer", false, StatusCode::UNAUTHORIZED),
+        ("game-admin-analytics", true, StatusCode::NO_CONTENT),
+        ("game-admin-analytics", false, StatusCode::BAD_REQUEST),
+    ] {
+        let mut request = Request::post("/internal/v1/admin-analytics/page")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(guard::VerifiedClient::from_verified_tls13_http11(
+                guard::Identity::san(peer).unwrap(),
+            ));
+        if probe {
+            request.extensions_mut().insert(guard::PeerAdmissionProbe);
+        }
+        assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+    }
+}
+
+#[tokio::test]
 async fn wrong_purpose_transport_and_bounds() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let pool = PgPoolOptions::new()
@@ -1316,7 +1400,7 @@ async fn accept_test_baseline(pool: &PgPool) {
     sqlx::query("UPDATE admin_analytics.fence SET active_generation=(SELECT id FROM admin_analytics.generations LIMIT 1)")
         .execute(pool).await.unwrap();
 }
-async fn economy_watermark(s: &store::Store, p: &wire::Page) {
+async fn publish_test_watermark(s: &store::Store, p: &wire::Page, cut: &str) {
     let current = now();
     let w = wire::Watermark {
         contract_version: 1,
@@ -1326,7 +1410,7 @@ async fn economy_watermark(s: &store::Store, p: &wire::Page) {
         world_id: p.world_id.clone(),
         analytics_epoch: p.analytics_epoch.clone(),
         privacy_policy_revision: p.privacy_policy_revision.clone(),
-        complete_through: p.bucket_end.clone(),
+        complete_through: cut.into(),
         observed_at: current.to_string(),
     };
     let raw = serde_json::to_vec(&w).unwrap();
@@ -1358,7 +1442,7 @@ async fn postgres_economy_members_panel_and_refusal_fence() {
         }
         publish(&s, p).await.unwrap();
         apply(&s, &commit(p)).await.unwrap();
-        economy_watermark(&s, p).await;
+        publish_test_watermark(&s, p, &p.source_observed_at).await;
     }
     accept_test_baseline(&pool).await;
     let p = &members[0];
@@ -2115,4 +2199,196 @@ async fn backlog_analytics_empty_page_matches_data_state() {
     .unwrap();
     clean(pool, root, name).await;
     assert!(html.contains("role=\"status\" data-state=\"available\""));
+}
+
+#[test]
+fn analytics_configuration_validates_only_enabled_surfaces() {
+    let disabled = |key: &str| match key {
+        "OTERYN_ADMIN_ANALYTICS_RATE" => Some("invalid".into()),
+        "OTERYN_ADMIN_ANALYTICS_STAGING_BYTES" => Some("0".into()),
+        "OTERYN_ADMIN_ANALYTICS_PEER_SAN" => Some("wrong-purpose".into()),
+        _ => None,
+    };
+    let config = Config::from_lookup(&disabled).unwrap();
+    assert!(!config.present && !config.ingest);
+    assert!(ingest_identities(config.ingest, &disabled).is_ok());
+
+    let configured = |key: &str| match key {
+        "OTERYN_ADMIN_ANALYTICS_AUTHORITY" => Some("test-game".into()),
+        "OTERYN_ADMIN_ANALYTICS_PRIVACY" => Some("policy-1".into()),
+        _ => None,
+    };
+    let present_only = |key: &str| match key {
+        "OTERYN_ADMIN_ANALYTICS_PRESENT" => Some("true".into()),
+        _ => disabled(key).or_else(|| configured(key)),
+    };
+    let config = Config::from_lookup(&present_only).unwrap();
+    assert!(config.present && !config.ingest);
+    assert!(ingest_identities(config.ingest, &present_only).is_ok());
+    assert!(Config::from_lookup(&|key| (key == "OTERYN_ADMIN_ANALYTICS_PRESENT").then(|| "true".into())).is_err());
+
+    let ingest = |key: &str| match key {
+        "OTERYN_ADMIN_ANALYTICS_INGEST" => Some("true".into()),
+        "OTERYN_ADMIN_ANALYTICS_PEER_SAN" => Some("game-admin-analytics".into()),
+        _ => configured(key),
+    };
+    let config = Config::from_lookup(&ingest).unwrap();
+    assert_eq!(config.requests_per_minute, 1200);
+    assert_eq!(config.max_staging_bytes, 268435456);
+    assert!(ingest_identities(config.ingest, &ingest).is_ok());
+    for (invalid_key, invalid_value) in [
+        ("OTERYN_ADMIN_ANALYTICS_RATE", "6001"),
+        ("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES", "invalid"),
+        ("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES", "0"),
+    ] {
+        assert!(
+            Config::from_lookup(&|key| {
+                if key == invalid_key {
+                    Some(invalid_value.into())
+                } else {
+                    ingest(key)
+                }
+            })
+            .is_err()
+        );
+    }
+    assert!(
+        ingest_identities(config.ingest, &|key| disabled(key).or_else(|| ingest(key))).is_err()
+    );
+}
+
+#[tokio::test]
+async fn postgres_economy_withholds_correction_until_watermark_covers_observation() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some((pool, root, name)) = database().await else {
+        return;
+    };
+    let s = store(pool.clone()).await;
+    let admin = staff(&pool, "platform_admin").await;
+    let mut page = economy_page("circulation");
+    page.source_authority = s.authority.clone();
+    page.privacy_policy_revision = s.privacy.clone();
+    publish(&s, &page).await.unwrap();
+    apply(&s, &commit(&page)).await.unwrap();
+    accept_test_baseline(&pool).await;
+    let mut correction = page.clone();
+    correction.snapshot_revision = "2".into();
+    correction.source_observed_at = (wire::uint(&page.source_observed_at).unwrap() + 1).to_string();
+    correction.rows[0].values[0] = "99987654321".into();
+    publish(&s, &correction).await.unwrap();
+    apply(&s, &commit(&correction)).await.unwrap();
+    let app = panel(pool.clone(), Some(admin), true);
+    for (cut, available) in [
+        (page.source_observed_at.clone(), false),
+        (correction.source_observed_at, true),
+    ] {
+        publish_test_watermark(&s, &page, &cut).await;
+        for suffix in ["", "/data"] {
+            let path = format!(
+                "/admin/analytics/economy{suffix}?world={}&start={}&end={}",
+                page.world_id, page.bucket_start, page.bucket_end,
+            );
+            let response = get(app.clone(), &path).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 200000).await.unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&body).contains("99987654321"),
+                available
+            );
+        }
+    }
+    clean(pool, root, name).await;
+}
+
+#[tokio::test]
+async fn postgres_analytics_health_reports_family_coverage_without_metric_values() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some((pool, root, name)) = database().await else {
+        return;
+    };
+    let s = store(pool.clone()).await;
+    let admin = staff(&pool, "platform_admin").await;
+    let mut page = page();
+    let current = now();
+    let end = (current - 86400) / 86400 * 86400;
+    page.bucket_start = (end - 86400).to_string();
+    page.bucket_end = end.to_string();
+    page.snapshot_revision = "2".into();
+    page.source_observed_at = current.to_string();
+    page.rows[0].values = vec!["7316753".into()];
+    for (op, raw) in [
+        ("page", serde_json::to_vec(&page).unwrap()),
+        ("commit", serde_json::to_vec(&commit(&page)).unwrap()),
+    ] {
+        s.ingest(wire::parse(op, &raw, current).unwrap(), &raw, current)
+            .await
+            .unwrap();
+    }
+    accept_test_baseline(&pool).await;
+    publish_test_watermark(&s, &page, &page.bucket_end).await;
+    let app = panel(pool.clone(), Some(admin), true);
+    let html_path = format!("/admin/analytics/health?world={}", page.world_id);
+    let data_path = format!("/admin/analytics/health/data?world={}", page.world_id);
+    for (path, json) in [(&html_path, false), (&data_path, true)] {
+        let response = get(app.clone(), path).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "no-store, private"
+        );
+        let body = to_bytes(response.into_body(), 200000).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("creature_kills_daily"));
+        assert!(text.contains("characters_created_daily"));
+        assert!(!text.contains("7316753"));
+        if json {
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            let feeds = value["feeds"].as_array().unwrap();
+            let feed = |family: &str| feeds.iter().find(|row| row["family"] == family).unwrap();
+            let creature = feed("creature_kills_daily");
+            assert_eq!(creature["state"], "awaiting_watermark");
+            assert_eq!(creature["correction"], "revised");
+            let as_of = value["as_of"].as_str().unwrap().parse::<u64>().unwrap();
+            assert_eq!(
+                creature["retained_after"],
+                (as_of - 400 * 86400).to_string()
+            );
+            assert_eq!(
+                feed("characters_created_daily")["state"],
+                "missing_watermark"
+            );
+        }
+        let viewer = staff(&pool, "game_viewer").await;
+        assert_eq!(
+            get(panel(pool.clone(), Some(viewer), true), path)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    publish_test_watermark(&s, &page, &page.source_observed_at).await;
+    let response = get(app.clone(), &data_path).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200000).await.unwrap()).unwrap();
+    assert!(
+        value["feeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|feed| { feed["family"] == "creature_kills_daily" && feed["state"] == "covered" })
+    );
+    assert_eq!(
+        get(panel(pool.clone(), Some(admin), false), &html_path)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(app, "/admin/analytics/health/data?world=invalid")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    clean(pool, root, name).await;
 }

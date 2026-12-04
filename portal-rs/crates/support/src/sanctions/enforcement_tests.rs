@@ -740,6 +740,12 @@ impl Database {
             include_str!(
                 "../../../../migrations/20261128134801_integration_enforcement_result_history.sql"
             ),
+            include_str!(
+                "../../../../migrations/20261204111000_support_enforcement_unsigned_generations.sql"
+            ),
+            include_str!(
+                "../../../../migrations/20261204111001_restore_enforcement_acknowledgements.sql"
+            ),
         ] {
             sqlx::raw_sql(migration).execute(&self.pool).await?;
         }
@@ -1823,7 +1829,7 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
     .bind(operation)
     .fetch_one(&db.pool)
     .await?;
-    assert_eq!(scan.overdue_at(due).await?, [operation]);
+    assert_eq!(scan.overdue_at(Some(due)).await?, [operation]);
     let restarted = Scan::new(db.pool.clone());
     assert!(restarted.overdue().await?.is_empty());
 
@@ -1834,6 +1840,64 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
     assert_eq!(db.count("support_enforcement_result_candidates").await?, 0);
     assert!(restarted.overdue().await?.is_empty());
     assert_eq!(db.count("audit_log").await?, 1);
+    db.cleanup().await
+}
+
+#[tokio::test]
+async fn enforcement_preserves_unsigned_restore_generations() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let signed_max = i64::MAX as u64;
+    let event = id(0x601);
+    let mut tx = db.pool.begin().await?;
+    insert_restore_notice(&mut tx, event, signed_max, signed_max + 1).await?;
+    assert_eq!(
+        reopen_in_tx(&mut tx, event, signed_max, signed_max + 1).await?,
+        0
+    );
+    tx.rollback().await?;
+
+    db.record(&apply()).await?;
+    let app = router(db.pool.clone(), on(6000), identities()?);
+    assert_eq!(
+        status(
+            &app,
+            request(RESULTS_PATH, receipt_at(signed_max), Some(RESULTS))
+        )
+        .await?,
+        StatusCode::OK
+    );
+
+    let mut tx = db.pool.begin().await?;
+    assert!(matches!(
+        reopen_in_tx(&mut tx, event, 0, signed_max).await,
+        Err(Error::Invalid)
+    ));
+    insert_restore_notice(&mut tx, event, signed_max, signed_max + 1).await?;
+    assert!(matches!(
+        reopen_in_tx(&mut tx, event, signed_max, signed_max + 1).await,
+        Err(Error::Encoding)
+    ));
+    tx.rollback().await?;
+    assert_eq!(db.count("character_restore_notices").await?, 0);
+    assert_eq!(db.count("support_enforcement_restore_events").await?, 0);
+    assert_eq!(db.count("support_enforcement_current_results").await?, 1);
+
+    // The retained A3 result precedes the cut, so there's no enforcement work.
+    let mut tx = db.pool.begin().await?;
+    insert_restore_notice(&mut tx, event, signed_max + 1, u64::MAX).await?;
+    for _ in 0..2 {
+        assert_eq!(
+            reopen_in_tx(&mut tx, event, signed_max + 1, u64::MAX).await?,
+            0
+        );
+    }
+    assert!(matches!(
+        reopen_in_tx(&mut tx, event, signed_max, u64::MAX).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(outstanding_count_in_tx(&mut tx, event).await?, 0);
+    tx.commit().await?;
     db.cleanup().await
 }
 

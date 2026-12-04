@@ -26,35 +26,49 @@ pub struct Config {
 }
 impl Config {
     pub fn from_env() -> Result<Self, guard::ConfigError> {
-        let rate = std::env::var("OTERYN_ADMIN_ANALYTICS_RATE")
-            .unwrap_or_else(|_| "1200".into())
-            .parse()
-            .map_err(|_| guard::ConfigError)?;
-        if !(1..=6000).contains(&rate) {
-            return Err(guard::ConfigError);
+        Self::from_lookup(&|key| std::env::var(key).ok())
+    }
+
+    fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, guard::ConfigError> {
+        let ingest = lookup("OTERYN_ADMIN_ANALYTICS_INGEST").as_deref() == Some("true");
+        let present = lookup("OTERYN_ADMIN_ANALYTICS_PRESENT").as_deref() == Some("true");
+        if !ingest && !present {
+            return Ok(Self::default());
         }
-        let config = Self {
-            ingest: std::env::var("OTERYN_ADMIN_ANALYTICS_INGEST").is_ok_and(|v| v == "true"),
-            present: std::env::var("OTERYN_ADMIN_ANALYTICS_PRESENT").is_ok_and(|v| v == "true"),
-            authority: std::env::var("OTERYN_ADMIN_ANALYTICS_AUTHORITY").unwrap_or_default(),
-            privacy: std::env::var("OTERYN_ADMIN_ANALYTICS_PRIVACY").unwrap_or_default(),
-            requests_per_minute: rate,
-            max_staging_bytes: std::env::var("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES")
-                .unwrap_or_else(|_| "268435456".into())
-                .parse()
-                .map_err(|_| guard::ConfigError)?,
+        let (requests_per_minute, max_staging_bytes) = if ingest {
+            ingest_limits(lookup)?
+        } else {
+            (1200, 268_435_456)
         };
-        if config.max_staging_bytes < 8388608 {
-            return Err(guard::ConfigError);
-        }
-        if (config.ingest || config.present)
-            && (config.authority.is_empty() || config.privacy.is_empty())
-        {
+        let config = Self {
+            ingest,
+            present,
+            authority: lookup("OTERYN_ADMIN_ANALYTICS_AUTHORITY").unwrap_or_default(),
+            privacy: lookup("OTERYN_ADMIN_ANALYTICS_PRIVACY").unwrap_or_default(),
+            requests_per_minute,
+            max_staging_bytes,
+        };
+        if config.authority.is_empty() || config.privacy.is_empty() {
             return Err(guard::ConfigError);
         }
         Ok(config)
     }
 }
+fn ingest_limits(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<(u32, u64), guard::ConfigError> {
+    let rate = lookup("OTERYN_ADMIN_ANALYTICS_RATE")
+        .map_or(Ok(1200), |value| value.parse())
+        .map_err(|_| guard::ConfigError)?;
+    let bytes = lookup("OTERYN_ADMIN_ANALYTICS_STAGING_BYTES")
+        .map_or(Ok(268_435_456), |value| value.parse())
+        .map_err(|_| guard::ConfigError)?;
+    if !(1..=6000).contains(&rate) || bytes < 8_388_608 {
+        return Err(guard::ConfigError);
+    }
+    Ok((rate, bytes))
+}
+
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -223,8 +237,23 @@ impl IngestAvailability {
 /// The TLS adapter uses the same global IdentityMap as every other internal purpose.
 /// Configuration here supplies only a SAN mapping, never a bearer credential.
 pub fn configured_router(pool: sqlx::PgPool) -> Result<Router, Box<dyn std::error::Error>> {
-    let config = Config::from_env()?;
-    let (identities, _) = configured_ingest(&config)?;
+    router_from_lookup(pool, &|key| std::env::var(key).ok())
+}
+
+fn router_from_lookup(
+    pool: sqlx::PgPool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let config = Config::from_lookup(lookup)?;
+    // The combined deployment validates supplied ingest settings whenever
+    // analytics is active, even if only the presentation routes are enabled.
+    if config.present && !config.ingest {
+        ingest_limits(lookup)?;
+        ingest_binding(lookup)?;
+    }
+    let identities = ingest_identities(config.ingest, lookup)?;
+    let internal = router(pool.clone(), config.clone(), Arc::new(identities));
+    let presentation = web::configured_router(pool.clone(), config)?;
     let maintenance = pool.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -233,10 +262,31 @@ pub fn configured_router(pool: sqlx::PgPool) -> Result<Router, Box<dyn std::erro
             let _ = store::purge(&maintenance, now()).await;
         }
     });
-    let internal = router(pool.clone(), config.clone(), Arc::new(identities));
-    let presentation = web::configured_router(pool.clone(), config)?;
     audit_retention::start(pool);
     Ok(internal.merge(presentation))
+}
+
+fn ingest_identities(
+    enabled: bool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<IdentityMap, guard::ConfigError> {
+    if !enabled {
+        return IdentityMap::new(Vec::new());
+    }
+    IdentityMap::new(ingest_binding(lookup)?.into_iter().collect())
+}
+
+fn ingest_binding(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<guard::Binding>, guard::ConfigError> {
+    match lookup("OTERYN_ADMIN_ANALYTICS_PEER_SAN") {
+        Some(san) if san == "game-admin-analytics" => Ok(Some(guard::Binding {
+            identity: guard::Identity::san(&san)?,
+            group: "game-admin-analytics".into(),
+        })),
+        Some(_) => Err(guard::ConfigError),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]

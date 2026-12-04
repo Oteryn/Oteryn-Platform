@@ -427,6 +427,66 @@ async fn pg_protocol3_recovery_handles_bind_fence_and_revoke() -> TestResult {
 mod recovery;
 
 #[tokio::test]
+async fn pg_protocol3_uses_channel_key_from_route_publisher() -> TestResult {
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let grants = db.grants().await?;
+    let account = db.account().await?;
+    db.publish(account).await?;
+    let app = db.protocol3_app(&grants, admission::Handles::Off)?;
+    let ticket = db.native_ticket(account).await?;
+    let attempt = Uuid::now_v7();
+    let login = login3(&ticket, attempt, None);
+    let (status, body) = admit(app.clone(), SERVICE, login.clone()).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        String::from_utf8(body)?,
+        refusal3(
+            "NATIVE_LOGIN_ROUTE_UNAVAILABLE",
+            "TEMPORARILY_UNAVAILABLE",
+            attempt,
+            &[],
+        )
+    );
+    assert!(!db.ticket_used(&ticket).await?);
+
+    let operator = db.account().await?;
+    let role = Uuid::now_v7();
+    sqlx::query("INSERT INTO roles(id,key,built_in) VALUES ($1,'route_test_operator',false)")
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES ($1,'game.world.admin')")
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+        .bind(operator)
+        .bind(role)
+        .execute(&db.pool)
+        .await?;
+    let published = crate::game_route_cli::execute(
+        &db.pool,
+        operator,
+        &serde_json::json!({
+            "worldId": WORLD, "name": "Oteryn", "channelId": CHANNEL,
+            "host": ROUTE_HOST, "port": 7172, "tlsServerName": ROUTE_HOST,
+            "version": 1, "channelKey": "antica",
+        }),
+    )
+    .await?;
+    assert_eq!(published["routeRevision"], grants.revision.as_str());
+    let (status, body) = admit(app, SERVICE, login).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        keys(&success3(&body, &login3(&ticket, attempt, None))?),
+        ["antica"]
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn published_registry_key_enables_existing_protocol3_channel() -> TestResult {
     let db = Database::open()
         .await?
@@ -435,6 +495,22 @@ async fn published_registry_key_enables_existing_protocol3_channel() -> TestResu
     let account = db.account().await?;
     db.publish(account).await?;
     let app = db.protocol3_app(&grants, admission::Handles::Off)?;
+    let ticket = db.native_ticket(account).await?;
+    let attempt = Uuid::now_v7();
+    let login = login3(&ticket, attempt, None);
+    let (status, body) = admit(app.clone(), SERVICE, login.clone()).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        String::from_utf8(body)?,
+        refusal3(
+            "NATIVE_LOGIN_ROUTE_UNAVAILABLE",
+            "TEMPORARILY_UNAVAILABLE",
+            attempt,
+            &[],
+        )
+    );
+    assert!(!db.ticket_used(&ticket).await?);
+
     let native = db.native_ticket(account).await?;
     let raw = login3(&native, Uuid::now_v7(), Some(CHANNEL));
     assert_eq!(
@@ -477,6 +553,15 @@ async fn published_registry_key_enables_existing_protocol3_channel() -> TestResu
     let (status, body) = admit(app, SERVICE, raw.clone()).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(keys(&success3(&body, &raw)?), ["oteryn-staging-1"]);
+
+    let (status, body) = admit(
+        db.protocol3_app(&grants, admission::Handles::Off)?,
+        SERVICE,
+        login.clone(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(keys(&success3(&body, &login)?), ["oteryn-staging-1"]);
 
     let settings = crate::seed::Settings::default();
     route["channelId"] = OBSCURA.into();

@@ -9,7 +9,9 @@ pub use cli_publication::{PreparedPublication, Publication as CliPublication};
 mod store;
 
 pub use assets::Media;
-pub use http::{configured_flags, configured_router, router};
+#[cfg(test)]
+pub(crate) use http::configured_router_from;
+pub use http::{configured_flags, configured_flags_from, configured_router, router};
 pub use publication::{
     Publication, PublicationAuthority, PublicationDirectories, configured_publication_router,
     publication_router,
@@ -147,17 +149,12 @@ impl Definition {
         }
         Ok(())
     }
-
-    // Immutable rows can predate alias-aware validation. Apply this additional
-    // rule only to new publications so those rows remain playable.
     fn validate_publication(&self) -> Result<(), Error> {
         self.validate()?;
-        for (index, choice) in self.choices.iter().enumerate() {
-            if self.choices[..index].iter().any(|other| {
-                other.source.key == choice.source.key
-                    && oteryn_world::canonical_kind(&other.source.kind)
-                        == oteryn_world::canonical_kind(&choice.source.kind)
-            }) {
+        let mut sources = std::collections::HashSet::new();
+        for choice in &self.choices {
+            let kind = oteryn_world::canonical_kind(&choice.source.kind);
+            if !sources.insert((kind, &choice.source.key)) {
                 return Err(Error::Invalid);
             }
         }

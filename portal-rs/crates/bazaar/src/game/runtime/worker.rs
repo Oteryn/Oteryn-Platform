@@ -93,17 +93,7 @@ impl Runtime {
             .ok_or(Error::Unavailable)?;
         let revision = number(&policy, "eligibility_revision")?;
         if l.kind == Kind::Character {
-            let now_coverage = now(tx).await?;
-            if self.config.escrow_account.is_none()
-                || self
-                    .config
-                    .fence
-                    .character_history_complete_since
-                    .is_none_or(|since| {
-                        since == 0
-                            || since > now_coverage.saturating_sub(self.config.cooldown_seconds)
-                    })
-            {
+            if !self.character_listings_available(tx).await? {
                 return Err(Error::Unavailable);
             }
             let recent:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_authority_assets a WHERE a.asset_id=$1 AND (EXISTS(SELECT 1 FROM bazaar_settlements s WHERE s.listing_id=a.listing_id AND s.completed_at>now()-make_interval(secs=>$2)) OR EXISTS(SELECT 1 FROM bazaar_authority_gold_sales s WHERE s.listing_id=a.listing_id AND s.completed_at>now()-make_interval(secs=>$2))))").bind(row.try_get::<Uuid,_>("asset_id")?).bind(self.config.cooldown_seconds as f64).fetch_one(&mut **tx).await?;
@@ -474,10 +464,23 @@ impl Runtime {
                 if !tibia
                     && !self
                         .authority()
-                        .escrow_ready(&mut tx, &l)
+                        .settlement_escrow_ready(&mut tx, &l)
                         .await
                         .map_err(core_error)?
                 {
+                    return Ok(());
+                }
+                let buyer = l.leader.ok_or(Error::Invalid)?;
+                if !tibia && self.close_refused(&mut tx, &l, buyer).await? {
+                    let reservation = l.reservation.ok_or(Error::Invalid)?;
+                    CoinReservations {
+                        authority: self.authority().clone(),
+                    }
+                    .release(&mut tx, reservation, buyer)
+                    .await
+                    .map_err(core_error)?;
+                    clear_cancelled_leader(&mut tx, id).await?;
+                    tx.commit().await?;
                     return Ok(());
                 }
                 let mut settlement = tx.begin().await?;
@@ -502,7 +505,7 @@ impl Runtime {
                         .await
                         .map_err(core_error)?;
                         sqlx::query("UPDATE bazaar_authority_assets SET cancel_requested=true,refusal_code='SELLER_BALANCE_OVERFLOW' WHERE listing_id=$1").bind(id).execute(&mut *tx).await?;
-                        sqlx::query("UPDATE bazaar_listings SET leader=NULL,leader_max=NULL,reservation=NULL,updated_at=now() WHERE id=$1").bind(id).execute(&mut *tx).await?;
+                        clear_cancelled_leader(&mut tx, id).await?;
                     }
                     Err(e) => return Err(core_error(e)),
                 }
@@ -975,6 +978,59 @@ impl Runtime {
         .await?;
         Ok(())
     }
+    // Called only for an expired active auction under the listing, party and
+    // issuer locks. Persist the return decision before waiting for Game so a
+    // later account reinstatement cannot send the auction down both paths.
+    pub(super) async fn close_refused(
+        &self,
+        tx: &mut PgConnection,
+        listing: &Listing,
+        buyer: Uuid,
+    ) -> Result<bool, Error> {
+        let accounts = self.accounts(None);
+        let mut refused = false;
+        for actor in [listing.owner, buyer] {
+            refused |= !accounts
+                .state(tx, actor)
+                .await
+                .map_err(core_error)?
+                .is_some_and(|state| state.allows_trade());
+        }
+        if !refused {
+            return Ok(false);
+        }
+        if listing.form != Form::Auction
+            || !self.authority().handoff_unissued(tx, listing.id).await?
+        {
+            return Err(Error::Denied);
+        }
+        for actor in [listing.owner, buyer] {
+            if !accounts.safe_return(tx, actor).await.map_err(core_error)? {
+                return Err(Error::Denied);
+            }
+        }
+        let other_obligations: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM bazaar_settlements WHERE listing_id=$1)
+                 OR EXISTS(SELECT 1 FROM bazaar_item_sales WHERE listing_id=$1)
+                 OR EXISTS(SELECT 1 FROM bazaar_authority_gold_sales WHERE listing_id=$1)
+                 OR EXISTS(SELECT 1 FROM bazaar_offers WHERE listing_id=$1 AND state='pending')",
+        )
+        .bind(listing.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if other_obligations {
+            return Err(Error::Denied);
+        }
+        sqlx::query(
+            "UPDATE bazaar_authority_assets SET cancel_requested=true,
+                refusal_code='CLOSE_PARTICIPANT_INELIGIBLE' WHERE listing_id=$1",
+        )
+        .bind(listing.id)
+        .execute(tx)
+        .await?;
+        Ok(true)
+    }
+
     pub(super) async fn return_unsold(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -1183,6 +1239,20 @@ impl Runtime {
         .map_err(core_error)
     }
 }
+pub(super) async fn clear_cancelled_leader(
+    db: &mut PgConnection,
+    listing: Uuid,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE bazaar_listings SET leader=NULL,leader_max=NULL,reservation=NULL,updated_at=now()
+         WHERE id=$1",
+    )
+    .bind(listing)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 async fn check_handoff_payer(db: &mut PgConnection, buyer: Uuid) -> Result<(), Error> {
     oteryn_wallet::check_payer_in(db, buyer)
         .await

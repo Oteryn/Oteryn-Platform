@@ -78,14 +78,13 @@ pub(crate) fn mount_configured(
             .filter(|value| !value.is_empty())
             .map(Into::into)
     };
-    let puzzle_flags = puzzles::Flags {
-        daily_puzzles: enabled("OTERYN_DAILY_PUZZLES_ENABLED")
-            && oteryn_world::configured_world_enabled_from(lookup),
-    };
+    let puzzle_flags = puzzles::configured_flags_from(lookup);
     let puzzles = puzzle_flags.daily_puzzles.then(|| {
         let world = oteryn_world::WorldStore::new(
             pool.clone(),
-            oteryn_world::WorldOptions { enabled: true },
+            oteryn_world::WorldOptions {
+                enabled: puzzle_flags.daily_puzzles,
+            },
         );
         (
             puzzles::publication_router(

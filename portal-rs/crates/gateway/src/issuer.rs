@@ -245,7 +245,6 @@ impl IssuerClient {
         .await
         .unwrap_or(false)
     }
-
     pub async fn admit(&self, request: &Request) -> Result<Success, Refusal> {
         let body = encode_request(request).map_err(Refusal::from)?;
         let mut written = false;

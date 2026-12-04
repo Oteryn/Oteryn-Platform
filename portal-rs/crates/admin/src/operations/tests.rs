@@ -344,12 +344,12 @@ async fn reads_success_and_bad_input() -> TestResult {
         let html = String::from_utf8_lossy(&body);
         assert!(html.contains(expected), "{path}");
         if path == "/admin/operations/rate-limits" {
-            assert!(html.contains("<th scope=\"row\">identity-registration-attempt</th><td>5</td><td>120</td><td>1</td>"));
+            assert!(html.contains("<th scope=\"row\"><code translate=\"no\">identity-registration-attempt</code></th><td>5</td><td>120</td><td>1</td>"));
             assert!(html.contains(
-                "<th scope=\"row\">downloads-publish</th><td>10</td><td>60</td><td>1</td>"
+                "<th scope=\"row\"><code translate=\"no\">downloads-publish</code></th><td>10</td><td>60</td><td>1</td>"
             ));
             assert!(html.contains(
-                "<th scope=\"row\">audit-evidence-export</th><td>5</td><td>60</td><td>1</td>"
+                "<th scope=\"row\"><code translate=\"no\">audit-evidence-export</code></th><td>5</td><td>60</td><td>1</td>"
             ));
         }
         if path == "/admin/operations/rate-limits.csv" {
@@ -382,8 +382,8 @@ async fn reads_success_and_bad_input() -> TestResult {
     for (path, attempt, challenge) in [
         (
             ROUTES[1].0,
-            "identity-registration-attempt</th><td>2</td><td>120</td><td>1</td>",
-            "identity-registration-challenge</th><td>2</td><td>120</td><td>0</td>",
+            "<th scope=\"row\"><code translate=\"no\">identity-registration-attempt</code></th><td>2</td><td>120</td><td>1</td>",
+            "<th scope=\"row\"><code translate=\"no\">identity-registration-challenge</code></th><td>2</td><td>120</td><td>0</td>",
         ),
         (
             ROUTES[2].0,

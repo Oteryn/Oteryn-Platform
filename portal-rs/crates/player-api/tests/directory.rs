@@ -66,6 +66,7 @@ async fn check_factory(enabled: bool) -> TestResult {
     let authority = Arc::new(PlatformAuthority {
         oauth: Config {
             enabled: true,
+            game_ticket_enabled: true,
             clients: vec![Client {
                 client_id: client.to_string(),
                 redirect_uris: vec!["http://127.0.0.1/callback".into()],
@@ -101,12 +102,55 @@ async fn check_factory(enabled: bool) -> TestResult {
         })
         .connect(&url)
         .await?;
+    oteryn_db::MIGRATOR.run_to(20261201160000, &pool).await?;
+    let legacy_world = Uuid::now_v7();
+    let legacy_name = "é".repeat(49);
+    sqlx::query("INSERT INTO world_status(id,name) VALUES($1,$2)")
+        .bind(legacy_world)
+        .bind(&legacy_name)
+        .execute(&pool)
+        .await?;
     oteryn_db::migrate(&pool).await?;
     let app = oteryn_player_api::configured_router(
         pool.clone(),
         authority,
         Arc::new(Accounts(pool.clone())),
     );
+    let snapshot = json(&call(&app, None, StatusCode::OK).await?)?;
+    assert_eq!(snapshot["worlds"][0]["id"], legacy_world.to_string());
+    assert_eq!(
+        snapshot["worlds"][0]["name"],
+        format!("World {legacy_world}")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT name FROM world_status WHERE id=$1")
+            .bind(legacy_world)
+            .fetch_one(&pool)
+            .await?,
+        legacy_name
+    );
+    for name in ["é".repeat(49), "Inner\u{0085}Control".into()] {
+        assert!(
+            sqlx::query("UPDATE world_status SET name=$2 WHERE id=$1")
+                .bind(legacy_world)
+                .bind(name)
+                .execute(&pool)
+                .await
+                .is_err()
+        );
+    }
+    sqlx::query("UPDATE world_status SET name=$2 WHERE id=$1")
+        .bind(legacy_world)
+        .bind("é".repeat(48))
+        .execute(&pool)
+        .await?;
+    let repaired = json(&call(&app, None, StatusCode::OK).await?)?;
+    assert_eq!(repaired["worlds"][0]["name"], "é".repeat(48));
+    assert!(repaired["epoch"].as_u64() > snapshot["epoch"].as_u64());
+    sqlx::query("DELETE FROM world_status WHERE id=$1")
+        .bind(legacy_world)
+        .execute(&pool)
+        .await?;
     assert_eq!(
         json(&call(&app, None, StatusCode::OK).await?)?["worlds"],
         serde_json::json!([])

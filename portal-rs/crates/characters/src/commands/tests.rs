@@ -675,7 +675,7 @@ async fn invalid_configuration_and_disabled_profiles_fail_closed() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        response(app, "read", READ, Some(1)).await,
+        response(app, "pending", LIST, Some(1)).await,
         (StatusCode::TOO_MANY_REQUESTS, String::new())
     );
 }

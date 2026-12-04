@@ -16,12 +16,14 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import https from 'node:https';
 import http from 'node:http';
+import { createServer } from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { crawlDatabase as createCrawlDatabase } from './crawl/database.mjs';
 import { localPostgresUrl } from './postgres-url.mjs';
 import { withDeadline } from './support/harness-deadline.mjs';
 import { executeFixtureDdl, fixtureDatabaseClaim, lockDatabaseName, removeDatabase, withAdminConnection } from './support/harness-database.mjs';
+import { probeStatus } from './support/probe-status.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 if (process.argv.slice(2).includes('--staff-console')) {
@@ -487,6 +489,17 @@ async function start() {
     await browserNetwork;
     if (closing) return;
   }
+  // Multiple harnesses can run in one job. Give each gateway its own loopback
+  // release endpoint instead of sharing the deployment default.
+  env.GATEWAY_RELEASE_PORT = await new Promise((resolve, reject) => {
+    const reservation = createServer();
+    reservation.once('error', reject);
+    reservation.listen(0, '127.0.0.1', () => {
+      const { port } = reservation.address();
+      reservation.close(error => error ? reject(error) : resolve(String(port)));
+    });
+  });
+  if (closing) return;
   fs.writeFileSync(path.join(dirs.secrets, 'env.json'), JSON.stringify(env), { mode: 0o600 });
 
   log('migrate');
@@ -513,6 +526,7 @@ async function start() {
   }
 
   // ---- services ----------------------------------------------------------------
+  if (closing) return;
   for (const role of roles) {
     const file = path.join(dirs.logs, `${role}.log`);
     const fd = fs.openSync(file, 'a');
@@ -527,21 +541,17 @@ async function start() {
     }
   }
 
-  const deadline = Date.now() + 120_000;
+  const deadline = AbortSignal.timeout(120_000);
   async function until(probe, what) {
     for (;;) {
-      const ready = await probe().catch(() => false);
+      const ready = !deadline.aborted && await probe().catch(() => false);
       if (closing) throw new Error('Harness is shutting down');
+      if (deadline.aborted) { log(`${what} not ready`); await close(1); }
       if (ready) return;
-      if (Date.now() > deadline) { log(`${what} not ready`); await close(1); }
       await new Promise(resolve => setTimeout(resolve, 250));
     }
   }
-  const status = (request, options, body) => new Promise((resolve, reject) => {
-    const req = request(options, res => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
-    req.on('error', reject);
-    req.end(body);
-  });
+  const status = (request, options, body) => probeStatus(request, options, deadline, body);
   // Internal listener: a probe with a generated client certificate must get an HTTP answer.
   const probe = clients['bootstrap-intents'];
   const internalRequest = (client, pathName, body) => status(https.request, {
@@ -583,8 +593,9 @@ async function start() {
         log(label + ' failed (' + result.status + '): ' + seedDiagnostic(output));
         throw new Error('Harness seed step failed');
       }
-      if (result.status === 3) { pending.push({ step: step.name, entity: step.entity, ...output }); seed[step.name] = output; continue; }
-      seed[step.name ?? step.entity] = output;
+      const reportName = step.name ?? step.entity;
+      if (result.status === 3) pending.push({ step: reportName, entity: step.entity, ...output });
+      seed[reportName] = output;
     }
   }
 

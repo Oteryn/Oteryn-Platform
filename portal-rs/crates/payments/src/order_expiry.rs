@@ -25,7 +25,7 @@ struct Candidate {
 }
 
 impl OrderExpiry {
-    /// Uses the same provider selection and default-off flags as checkout.
+    /// Expire obligations in the selected provider even when sales are paused.
     pub fn configured(pool: PgPool, lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
         let sandbox = CoinSettings::from_lookup(&lookup);
         if sandbox.enabled {
@@ -35,7 +35,7 @@ impl OrderExpiry {
                 stripe: None,
             });
         }
-        let (settings, stripe) = StripeProvider::configured(pool.clone(), lookup)?;
+        let (settings, stripe) = StripeProvider::configured_settlement(pool.clone(), lookup)?;
         Some(Self::with_stripe(pool, settings.environment, stripe))
     }
 

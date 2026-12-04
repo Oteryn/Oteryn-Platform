@@ -33,10 +33,34 @@ pub fn configured(app: Router, pool: PgPool) -> Router {
         .ok()
         .into_iter()
         .collect();
-    app.merge(router(pool.clone(), layer))
-        .layer(axum::middleware::from_fn_with_state(pool, observe_login))
+    app.merge(router_with_login(
+        pool.clone(),
+        layer,
+        oteryn_identity::login::enabled(),
+    ))
+    .layer(axum::middleware::from_fn_with_state(pool, observe_login))
 }
+#[cfg(test)]
 fn router(pool: PgPool, layer: SessionLayer) -> Router {
+    router_with_login(pool, layer, true)
+}
+
+#[derive(Clone, Copy)]
+struct LoginAvailable(bool);
+
+impl LoginAvailable {
+    fn signed_out(self, language: Language, method: Method) -> Response {
+        let suffix = if self.0 { "login" } else { "" };
+        let target = format!("/{}/{suffix}", language.code());
+        if method == Method::DELETE {
+            Redirect::to(&target).into_response()
+        } else {
+            redirect(&target)
+        }
+    }
+}
+
+fn router_with_login(pool: PgPool, layer: SessionLayer, login: bool) -> Router {
     let mut routes = Router::new();
     for prefix in ["", "/pl", "/en"] {
         routes = routes
@@ -64,6 +88,7 @@ fn router(pool: PgPool, layer: SessionLayer) -> Router {
             oteryn_web::ratelimit::supply,
         ))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(16 * 1024))
+        .layer(Extension(LoginAvailable(login)))
         .with_state(pool);
     oteryn_web::ratelimit::finish_routes(routes)
 }
@@ -181,9 +206,10 @@ async fn show(
     Extension(language): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     headers: HeaderMap,
+    Extension(login): Extension<LoginAvailable>,
 ) -> Result<Response, StatusCode> {
     if session.account_id().await.is_none() {
-        return Ok(redirect(&format!("/{}/login", language.code())));
+        return Ok(login.signed_out(language, Method::GET));
     }
     let actor = actor(&session, &headers).await?;
     let sessions = Sessions { pool };
@@ -286,6 +312,11 @@ async fn mutate(
             redirect(path)
         }
     };
+    let login = parts
+        .extensions
+        .get::<LoginAvailable>()
+        .copied()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let actor = actor(&session, &headers).await?;
     let Some(Extension(ConnectInfo(peer))) = peer else {
         return Ok(Denial::Unavailable.response(language, false));
@@ -307,7 +338,15 @@ async fn mutate(
         .await
         .map_err(|_| StatusCode::FORBIDDEN)?;
     if outcome == Outcome::SignedOut {
-        return Ok(redirect(&format!("/{}/login", language.code())));
+        if !login.0 {
+            session::rotate(&session, session::PrivilegeChange::LogoutUnlessRotated)
+                .await
+                .map_err(|error| match error {
+                    sqlx::Error::RowNotFound => StatusCode::CONFLICT,
+                    _ => StatusCode::SERVICE_UNAVAILABLE,
+                })?;
+        }
+        return Ok(login.signed_out(language, parts.method));
     }
     session
         .set(FLASH, &(outcome == Outcome::Inactive))
@@ -354,13 +393,19 @@ async fn revoke_one(
     .await?;
     Ok(revocation_redirect(method, response))
 }
+#[derive(Clone, Copy)]
+pub(crate) struct LoginRecorded;
+
 /// T04 remains unchanged: this composition middleware observes only login redirects
 /// carrying a newly rotated authenticated cookie. Refusals never create login events.
 async fn observe_login(State(pool): State<PgPool>, request: Request, next: Next) -> Response {
     let login = request.method() == Method::POST
         && ["/login", "/pl/login", "/en/login"].contains(&request.uri().path());
     let response = next.run(request).await;
-    if !login || response.status() != StatusCode::FOUND {
+    if !login
+        || response.status() != StatusCode::FOUND
+        || response.extensions().get::<LoginRecorded>().is_some()
+    {
         return response;
     }
     let hash = response
@@ -423,9 +468,8 @@ pub fn delivery(
     }
     let notifications = oteryn_identity::sessions::security_notifications(pool)
         .map_err(|_| "security notifications unavailable")?;
-    std::env::var("OTERYN_SMTP_FROM")?;
-    let sender =
-        oteryn_notify::SmtpSender::configured().map_err(|_| "SMTP configuration invalid")?;
+    let sender = oteryn_notify::SmtpSender::configured_with_portal_sender()
+        .map_err(|_| "SMTP configuration invalid")?;
     Ok(Some(oteryn_notify::Delivery {
         notifications,
         sender: std::sync::Arc::new(sender),

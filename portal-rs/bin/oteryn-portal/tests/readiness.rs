@@ -14,10 +14,15 @@ impl Drop for Role {
 }
 
 fn portal(url: &str, args: &[&str]) -> std::io::Result<Output> {
+    portal_with_env(url, args, &[])
+}
+
+fn portal_with_env(url: &str, args: &[&str], env: &[(&str, &str)]) -> std::io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_oteryn-portal"))
         .env_clear()
         .env("OTERYN_ENV", "testing")
         .env("OTERYN_DATABASE_URL", url)
+        .envs(env.iter().copied())
         .args(args)
         .output()
 }
@@ -51,6 +56,7 @@ async fn check_schema_and_worker(
     oteryn_db::migrate(db).await?;
     let status = portal(url, &serve)?;
     assert!(status.status.success(), "{status:?}");
+    check_signup_delivery(url)?;
 
     let started: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(db)
@@ -134,6 +140,43 @@ async fn check_schema_and_worker(
         .execute(db)
         .await?;
     assert!(!portal(url, &serve)?.status.success());
+    Ok(())
+}
+
+fn check_signup_delivery(url: &str) -> std::io::Result<()> {
+    let signup = ["check-readiness", "serve", "--require-signup"];
+    let unconfigured = portal(url, &signup)?;
+    assert!(!unconfigured.status.success());
+    assert!(
+        String::from_utf8_lossy(&unconfigured.stderr)
+            .contains("registration delivery is not configured")
+    );
+    let smtp = [
+        ("OTERYN_SMTP_HOST", "smtp.example.test"),
+        ("OTERYN_SMTP_USERNAME", "synthetic-user"),
+        ("OTERYN_SMTP_PASSWORD", "synthetic-password"),
+        ("OTERYN_MAIL_FROM", "signup@example.test"),
+        ("OTERYN_SMTP_FROM", "security@example.test"),
+        ("OTERYN_ACCOUNT_LOGIN", "true"),
+        ("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test"),
+    ];
+    let ready = portal_with_env(url, &signup, &smtp)?;
+    assert!(ready.status.success(), "{ready:?}");
+    let no_login: Vec<_> = smtp
+        .into_iter()
+        .filter(|(key, _)| *key != "OTERYN_ACCOUNT_LOGIN")
+        .collect();
+    let refusal = portal_with_env(url, &signup, &no_login)?;
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("browser login is not configured"));
+    let mut invalid = smtp.to_vec();
+    invalid.push(("OTERYN_SMTP_TLS_MODE", "plaintext"));
+    let refusal = portal_with_env(url, &signup, &invalid)?;
+    assert!(!refusal.status.success());
+    assert!(
+        String::from_utf8_lossy(&refusal.stderr)
+            .contains("registration delivery is not configured")
+    );
     Ok(())
 }
 
@@ -237,22 +280,29 @@ async fn release_gateway_uses_the_flagged_issuer_readiness_and_times_out()
     };
     use std::sync::{
         Arc,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     };
     use tokio::net::TcpListener;
 
     let state = Arc::new(AtomicU16::new(200));
+    let rotated = Arc::new(AtomicBool::new(false));
     let issuer = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route(
             "/release/health",
             get({
                 let state = state.clone();
+                let rotated = rotated.clone();
                 move |headers: HeaderMap| async move {
+                    let expected = if rotated.load(Ordering::Relaxed) {
+                        "Bearer different-valid-token"
+                    } else {
+                        "Bearer synthetic-test-token"
+                    };
                     if headers
                         .get(header::AUTHORIZATION)
-                        .and_then(|value| value.to_str().ok())
-                        != Some("Bearer synthetic-test-token")
+                        .and_then(|h| h.to_str().ok())
+                        != Some(expected)
                     {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
@@ -276,40 +326,233 @@ async fn release_gateway_uses_the_flagged_issuer_readiness_and_times_out()
 
     let token = tempfile::NamedTempFile::new()?;
     std::fs::write(token.path(), "synthetic-test-token")?;
-    let check = |url: &str, flags: &[(&str, &str)]| {
-        Command::new(env!("CARGO_BIN_EXE_oteryn-portal"))
+    let public = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let release = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = public.local_addr()?;
+    let release_address = release.local_addr()?;
+    drop((public, release));
+    let command = |url: &str, flags: &[(&str, &str)]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oteryn-portal"));
+        command
             .env_clear()
             .env("OTERYN_ENV", "testing")
             .env("OTERYN_PLATFORM_BASE_URL", url)
             .env("OTERYN_PLATFORM_SERVICE_TOKEN_FILE", token.path())
+            .env("GATEWAY_LISTEN_ADDR", address.to_string())
+            .env("GATEWAY_RELEASE_PORT", release_address.port().to_string())
             .env("GATEWAY_REQUEST_TIMEOUT", "120ms")
-            .envs(flags.iter().copied())
+            .envs(flags.iter().copied());
+        command
+    };
+    let start = |flags: &[(&str, &str)]| {
+        command(&base, flags)
+            .arg("gateway")
+            .stdout(Stdio::null())
+            .spawn()
+            .map(Role)
+    };
+    let enabled = [("GATEWAY_NATIVE_LOGIN_ENABLED", "true")];
+    let check = || {
+        command(&base, &enabled)
             .args(["check-readiness", "gateway"])
             .output()
     };
-    let enabled = [("GATEWAY_NATIVE_LOGIN_ENABLED", "true")];
-    assert!(check(&base, &enabled)?.status.success());
     assert!(
-        !check(
-            &base,
-            &[enabled[0], ("GATEWAY_NATIVE_PROTOCOL3_ENABLED", "true")]
-        )?
-        .status
-        .success()
+        !command("http://example.invalid", &enabled)
+            .arg("gateway")
+            .output()?
+            .status
+            .success()
     );
+    let mut gateway = start(&enabled)?;
+    wait_for_gateway(&mut gateway, address).await?;
+    assert!(check()?.status.success());
+    assert!(self::get(address, "/release/health", "")?.starts_with("HTTP/1.1 404"));
+
+    std::fs::write(token.path(), "different-valid-token")?;
+    rotated.store(true, Ordering::Relaxed);
+    assert!(
+        !check()?.status.success(),
+        "the issuer now refuses the serving credential"
+    );
+    rotated.store(false, Ordering::Relaxed);
+    assert!(
+        check()?.status.success(),
+        "the serving client still holds the accepted credential"
+    );
+    rotated.store(true, Ordering::Relaxed);
+    drop(gateway);
+    let mut gateway = start(&enabled)?;
+    wait_for_gateway(&mut gateway, address).await?;
+    assert!(
+        check()?.status.success(),
+        "restart loads the new credential"
+    );
+
+    std::fs::write(token.path(), "synthetic-test-token")?;
+    rotated.store(false, Ordering::Relaxed);
+    assert!(
+        !check()?.status.success(),
+        "the running service still holds the retired credential"
+    );
+    drop(gateway);
+
+    let mut protocol3 = start(&[enabled[0], ("GATEWAY_NATIVE_PROTOCOL3_ENABLED", "true")])?;
+    wait_for_gateway(&mut protocol3, address).await?;
+    assert!(!check()?.status.success());
+    drop(protocol3);
+
     std::fs::write(token.path(), "wrong-test-token")?;
-    assert!(!check(&base, &enabled)?.status.success());
+    assert!(!check()?.status.success());
     std::fs::write(token.path(), "synthetic-test-token")?;
     state.store(302, Ordering::Relaxed);
-    assert!(!check(&base, &enabled)?.status.success());
+    assert!(!check()?.status.success());
     state.store(503, Ordering::Relaxed);
-    assert!(!check(&base, &enabled)?.status.success());
-    assert!(check(&base, &[])?.status.success());
+    let mut disabled = start(&[])?;
+    wait_for_gateway(&mut disabled, address).await?;
+    assert!(check()?.status.success());
+    drop(disabled);
+
+    let mut gateway = start(&enabled)?;
+    wait_for_gateway(&mut gateway, address).await?;
+    assert!(!check()?.status.success());
+    state.store(302, Ordering::Relaxed);
+    assert!(!check()?.status.success());
     state.store(0, Ordering::Relaxed);
     let start = Instant::now();
-    assert!(!check(&base, &enabled)?.status.success());
+    assert!(!check()?.status.success());
     assert!(start.elapsed() < Duration::from_secs(2));
-    assert!(!check("http://example.invalid", &enabled)?.status.success());
+    drop(gateway);
+    assert!(!check()?.status.success());
+    server.abort();
+    Ok(())
+}
+
+async fn wait_for_gateway(gateway: &mut Role, address: SocketAddr) -> std::io::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if get(address, "/health", "")
+                .is_ok_and(|response| response.starts_with("HTTP/1.1 200"))
+            {
+                return Ok(());
+            }
+            if let Some(status) = gateway.0.try_wait()? {
+                return Err(std::io::Error::other(format!("gateway stopped: {status}")));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gateway_sigterm_drains_an_in_flight_login() -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{Router, http::StatusCode, routing::post};
+    use std::sync::Arc;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::Notify,
+        time::{sleep, timeout},
+    };
+
+    let example = include_str!("../../../crates/gateway/tests/fixtures/go_vectors.jsonl")
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .find_map(|line| {
+            let line = line.ok()?;
+            (line["kind"] == "success" && line["valid"] == true).then_some(line)
+        })
+        .ok_or("missing successful native login vector")?;
+    let request = serde_json::to_string(&example["request"])?;
+    let reply = example["input"]
+        .as_str()
+        .ok_or("missing issuer reply")?
+        .to_owned();
+    let entered = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let app = Router::new().route(
+        oteryn_gateway::issuer::ISSUER_PATH,
+        post({
+            let entered = entered.clone();
+            let resume = resume.clone();
+            move || async move {
+                entered.notify_one();
+                resume.notified().await;
+                (StatusCode::OK, reply)
+            }
+        }),
+    );
+    let issuer = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}", issuer.local_addr()?);
+    let server = tokio::spawn(async move { axum::serve(issuer, app).await });
+
+    let reserved = TcpListener::bind("127.0.0.1:0")?;
+    let release = TcpListener::bind("127.0.0.1:0")?;
+    let address = reserved.local_addr()?;
+    let release_port = release.local_addr()?.port();
+    let token = tempfile::NamedTempFile::new()?;
+    std::fs::write(token.path(), "synthetic-test-token")?;
+    drop((reserved, release));
+    let mut gateway = Role(
+        Command::new(env!("CARGO_BIN_EXE_oteryn-portal"))
+            .env_clear()
+            .env("OTERYN_ENV", "testing")
+            .env("GATEWAY_LISTEN_ADDR", address.to_string())
+            .env("GATEWAY_RELEASE_PORT", release_port.to_string())
+            .env("GATEWAY_NATIVE_LOGIN_ENABLED", "true")
+            .env("OTERYN_PLATFORM_BASE_URL", base)
+            .env("OTERYN_PLATFORM_SERVICE_TOKEN_FILE", token.path())
+            .arg("gateway")
+            .stdout(Stdio::null())
+            .spawn()?,
+    );
+    let mut client = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(client) = tokio::net::TcpStream::connect(address).await {
+                break client;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    client
+        .write_all(
+            format!(
+                "POST /v1/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{request}",
+                request.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+    timeout(Duration::from_secs(2), entered.notified()).await?;
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &gateway.0.id().to_string()])
+            .status()?
+            .success()
+    );
+    timeout(Duration::from_secs(2), async {
+        while tokio::net::TcpStream::connect(address).await.is_ok() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    resume.notify_one();
+
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(2), client.read_to_end(&mut response)).await??;
+    assert!(response.starts_with(b"HTTP/1.1 200"), "{response:?}");
+    let status = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(status) = gateway.0.try_wait()? {
+                break Ok::<_, std::io::Error>(status);
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert!(status.success(), "{status}");
     server.abort();
     Ok(())
 }

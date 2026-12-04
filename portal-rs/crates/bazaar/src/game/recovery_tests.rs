@@ -149,7 +149,7 @@ pub(super) async fn item_effect(db: &BrowserFixture, command: Command, refused: 
     tx.commit().await.unwrap();
 }
 
-async fn recover(db: &mut BrowserFixture) {
+pub(super) async fn recover(db: &mut BrowserFixture) {
     let config = std::sync::Arc::make_mut(&mut db.runtime.config);
     config.fence.recovery_generation = 4;
     let fence = serde_json::json!({"projection_epoch":3,"recovery_generation":4,"incarnation":config.fence.incarnation,"character_history_complete_since":null});
@@ -717,15 +717,20 @@ async fn replay_projections(
 
 async fn recovered_character_sale() -> BrowserFixture {
     let mut db = settling_character_fixture("coins").await;
-    recover_character(&mut db).await;
+    recover_character(&mut db, uid("30")).await;
     db
 }
 
-pub(super) async fn recover_character(db: &mut BrowserFixture) {
+pub(super) async fn recover_character(db: &mut BrowserFixture, listing: Uuid) {
     let config = std::sync::Arc::make_mut(&mut db.runtime.config);
     config.fence.projection_epoch = 4;
     config.fence.recovery_generation = 4;
-    let fence = serde_json::json!({"projection_epoch":4,"recovery_generation":4,"incarnation":config.fence.incarnation,"character_history_complete_since":null});
+    let fence = serde_json::json!({
+        "projection_epoch": 4,
+        "recovery_generation": 4,
+        "incarnation": config.fence.incarnation,
+        "character_history_complete_since": config.fence.character_history_complete_since,
+    });
     std::fs::write(&config.fence_file, fence.to_string()).unwrap();
     config.authority.fence.projection_epoch = 4;
     config.authority.fence.recovery_generation = 4;
@@ -761,7 +766,7 @@ pub(super) async fn recover_character(db: &mut BrowserFixture) {
             .unwrap();
     }
 
-    replay(a, &mut tx, uid("30")).await;
+    replay(a, &mut tx, listing).await;
     replay(a, &mut tx, uid("20")).await;
     replay_projections(a, &mut tx, now).await;
     a.finish_resync(&mut tx, &[uid("12")]).await.unwrap();

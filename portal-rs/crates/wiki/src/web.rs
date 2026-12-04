@@ -9,7 +9,9 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     body::{Body, to_bytes},
-    extract::{DefaultBodyLimit, MatchedPath, OriginalUri, Path, Query, Request, State},
+    extract::{
+        DefaultBodyLimit, FromRequestParts, MatchedPath, OriginalUri, Path, Query, Request, State,
+    },
     http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -55,6 +57,7 @@ pub fn public_router(pool: PgPool) -> Router {
         .route("/wiki", get(index))
         .route("/wiki/search", get(index))
         .route("/wiki/articles/{slug}", get(article))
+        .route("/wiki/{slug}", get(legacy_article))
         .route("/{locale}/wiki", get(index))
         .route("/{locale}/wiki/search", get(index))
         .route("/{locale}/wiki/articles/{slug}", get(article))
@@ -177,7 +180,7 @@ pub(crate) fn language(headers: &HeaderMap) -> &'static str {
         "en"
     }
 }
-fn locale(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<&'static str, Error> {
+pub(crate) fn locale(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<&'static str, Error> {
     match uri.path().split('/').nth(1) {
         Some("wiki") => Ok(oteryn_ui::preferred_language(headers)),
         Some("pl") => Ok("pl"),
@@ -192,6 +195,50 @@ pub(crate) fn language_vary(path: &str) -> &'static str {
         "Accept-Language"
     }
 }
+fn other_language(lang: &str) -> &'static str {
+    if lang == "en" { "pl" } else { "en" }
+}
+
+struct StaffLocale {
+    lang: &'static str,
+    alternate: String,
+}
+
+impl<S: Sync> FromRequestParts<S> for StaffLocale {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let query = url::form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes());
+        let lang = query
+            .clone()
+            .find_map(|(key, value)| match (key.as_ref(), value.as_ref()) {
+                ("lang", "pl") => Some("pl"),
+                ("lang", "en") => Some("en"),
+                _ => None,
+            })
+            .unwrap_or_else(|| language(&parts.headers));
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("lang", other_language(lang))
+            .extend_pairs(query.filter(|(key, _)| key == "before"))
+            .finish();
+        Ok(Self {
+            lang,
+            alternate: format!("{}?{query}", parts.uri.path()),
+        })
+    }
+}
+
+fn language_page(template: impl Template, alternate: String) -> Response {
+    let mut response = page(template);
+    response
+        .extensions_mut()
+        .insert(oteryn_web::chrome::AlternateUrl(alternate));
+    response
+}
+
 fn text(lang: &str, key: &str) -> String {
     let Ok(id) = lang.parse::<unic_langid::LanguageIdentifier>() else {
         return String::new();
@@ -223,6 +270,7 @@ fn page<T: Template>(template: T) -> Response {
 fn failure(error: Error, lang: &str) -> Response {
     let (status, key) = match error {
         Error::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "invalid"),
+        Error::InvalidBinding => (StatusCode::UNPROCESSABLE_ENTITY, "invalid-entity-key"),
         Error::BindingChoiceRequired => {
             (StatusCode::UNPROCESSABLE_ENTITY, "binding-choice-required")
         }
@@ -307,10 +355,36 @@ async fn index(
         Err(e) => failure(e, lang),
     }
 }
+async fn legacy_article(
+    State(repo): State<PublicRepository>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    let preferred = oteryn_web::Language::negotiate(&headers).code();
+    let slug = uri.path().rsplit('/').next().unwrap_or_default();
+    let edition = match repo.published_locale(slug, preferred).await {
+        Ok(edition) => edition,
+        Err(e) => return failure(e, preferred),
+    };
+    let mut location = format!("/{edition}/wiki/articles/{slug}");
+    oteryn_web::redirects::append_public_query(&uri, &mut location);
+    (
+        StatusCode::MOVED_PERMANENTLY,
+        [
+            (header::LOCATION, location),
+            (header::CACHE_CONTROL, "no-store".into()),
+        ],
+    )
+        .into_response()
+}
+
 #[derive(Template)]
 #[template(path = "wiki/article.html", config = "wiki_askama.toml")]
 struct Article<'a> {
     lang: &'a str,
+    other: &'a str,
+    alternate: &'a str,
+    home: &'a str,
     value: Translation,
     rendered: String,
 }
@@ -324,14 +398,25 @@ async fn article(
         Err(e) => return failure(e, "en"),
     };
     let slug = uri.path().rsplit('/').next().unwrap_or_default();
-    match repo.article(lang, slug).await {
-        Ok(value) => {
+    match repo.article_with_alternate(lang, slug).await {
+        Ok((value, alternate_slug)) => {
             let rendered = domain::render(&value.markdown);
-            page(Article {
-                lang,
-                value,
-                rendered,
-            })
+            let other = other_language(lang);
+            let alternate = match alternate_slug.filter(|slug| domain::slug(slug)) {
+                Some(slug) => format!("/{other}/wiki/articles/{slug}"),
+                None => format!("/{other}/wiki"),
+            };
+            language_page(
+                Article {
+                    lang,
+                    value,
+                    rendered,
+                    other,
+                    alternate: &alternate,
+                    home: &format!("/{lang}/wiki"),
+                },
+                alternate.clone(),
+            )
         }
         Err(e) => failure(e, lang),
     }
@@ -340,6 +425,7 @@ async fn article(
 #[template(path = "admin/wiki/list.html", config = "wiki_askama.toml")]
 struct List<'a> {
     lang: &'a str,
+    alternate: &'a str,
     rows: Vec<Guide>,
     next: Option<String>,
 }
@@ -365,9 +451,8 @@ async fn list<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
     Extension(context): Extension<CheckContext>,
     Query(query): Query<StaffListQuery>,
-    headers: HeaderMap,
+    StaffLocale { lang, alternate }: StaffLocale,
 ) -> Response {
-    let lang = language(&headers);
     let before = match query.before.as_deref().map(staff_cursor).transpose() {
         Ok(before) => before,
         Err(status) => return status.into_response(),
@@ -380,11 +465,15 @@ async fn list<A: AccountStateReader>(
                 .last()
                 .filter(|_| has_more)
                 .map(|row| format!("{}~{}", row.updated_at.unix_timestamp_nanos(), row.guide.id));
-            page(List {
-                lang,
-                rows: rows.into_iter().map(|row| row.guide).collect(),
-                next,
-            })
+            language_page(
+                List {
+                    alternate: &alternate,
+                    lang,
+                    rows: rows.into_iter().map(|row| row.guide).collect(),
+                    next,
+                },
+                alternate.clone(),
+            )
         }
         Err(e) => failure(e, lang),
     }
@@ -393,6 +482,7 @@ async fn list<A: AccountStateReader>(
 #[template(path = "admin/wiki/edit.html", config = "wiki_askama.toml")]
 struct Edit<'a> {
     lang: &'a str,
+    alternate: &'a str,
     id: String,
     version: i64,
     status: String,
@@ -400,6 +490,9 @@ struct Edit<'a> {
     csrf: String,
     existing: bool,
     entity_key: String,
+    can_publish: bool,
+    binding_error: bool,
+    note: String,
 }
 impl Edit<'_> {
     fn entity_binding_bytes(&self) -> usize {
@@ -423,9 +516,8 @@ async fn create_form<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
-    headers: HeaderMap,
+    StaffLocale { lang, alternate }: StaffLocale,
 ) -> Response {
-    let lang = language(&headers);
     if let Err(e) = s
         .repository
         .authorize(context, Permission::ManageWikiArticles)
@@ -434,16 +526,23 @@ async fn create_form<A: AccountStateReader>(
         return failure(e, lang);
     }
     match session.csrf_token().await {
-        Ok(csrf) => page(Edit {
-            lang,
-            id: String::new(),
-            version: 0,
-            status: "draft".into(),
-            values: vec![blank("pl"), blank("en")],
-            csrf,
-            existing: false,
-            entity_key: String::new(),
-        }),
+        Ok(csrf) => language_page(
+            Edit {
+                alternate: &alternate,
+                lang,
+                id: String::new(),
+                version: 0,
+                status: "draft".into(),
+                values: vec![blank("pl"), blank("en")],
+                csrf,
+                existing: false,
+                entity_key: String::new(),
+                can_publish: false,
+                binding_error: false,
+                note: String::new(),
+            },
+            alternate.clone(),
+        ),
         Err(e) => failure(e.into(), lang),
     }
 }
@@ -452,49 +551,98 @@ async fn edit_form<A: AccountStateReader>(
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     Path(id): Path<Uuid>,
-    headers: HeaderMap,
+    locale: StaffLocale,
 ) -> Response {
-    let lang = language(&headers);
-    if let Err(e) = s
-        .repository
+    existing_editor(&s.repository, context, &session, id, locale, None).await
+}
+
+async fn existing_editor<A: AccountStateReader>(
+    repo: &Repository<A>,
+    context: CheckContext,
+    session: &BrowserSession,
+    id: Uuid,
+    StaffLocale { lang, alternate }: StaffLocale,
+    rejected: Option<Write>,
+) -> Response {
+    if let Err(e) = repo
         .authorize(context, Permission::ManageWikiArticles)
         .await
     {
         return failure(e, lang);
     }
-    match s.repository.get(context, id).await {
-        Ok((guide, mut values)) => {
-            for locale in ["pl", "en"] {
-                if !values.iter().any(|v| v.locale == locale) {
-                    values.push(blank(locale));
-                }
-            }
-            match session.csrf_token().await {
-                Ok(csrf) => page(Edit {
-                    lang,
-                    id: id.to_string(),
-                    version: guide.version,
-                    status: guide.status,
-                    values,
-                    csrf,
-                    existing: true,
-                    entity_key: guide.entity_key.unwrap_or_default(),
-                }),
-                Err(e) => failure(e.into(), lang),
-            }
+    let (guide, stored) = match repo.get(context, id).await {
+        Ok(result) => result,
+        Err(e) => return failure(e, lang),
+    };
+    let binding_error = rejected.is_some();
+    let (mut values, entity_key, version, note) = match rejected {
+        Some(input) if !guide.is_editable() || input.lock_version != guide.version => {
+            return failure(Error::Conflict, lang);
         }
-        Err(e) => failure(e, lang),
+        Some(input) => (
+            input.values(),
+            input
+                .entity_key
+                .unwrap_or_else(|| guide.entity_key.clone().unwrap_or_default()),
+            input.lock_version,
+            input.note,
+        ),
+        None => (
+            stored,
+            guide.entity_key.unwrap_or_default(),
+            guide.version,
+            String::new(),
+        ),
+    };
+    for locale in ["pl", "en"] {
+        if !values.iter().any(|value| value.locale == locale) {
+            values.push(blank(locale));
+        }
     }
+    let csrf = match session.csrf_token().await {
+        Ok(csrf) => csrf,
+        Err(e) => return failure(e.into(), lang),
+    };
+    let can_publish = repo.can_publish(context).await;
+    let mut response = language_page(
+        Edit {
+            alternate: &alternate,
+            lang,
+            id: id.to_string(),
+            version,
+            status: guide.status,
+            values,
+            csrf,
+            existing: true,
+            entity_key,
+            can_publish,
+            binding_error,
+            note,
+        },
+        alternate.clone(),
+    );
+    if binding_error && response.status().is_success() {
+        *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    }
+    response
 }
 #[derive(Debug, Deserialize)]
 struct Write {
+    #[serde(default)]
     pl_title: String,
+    #[serde(default)]
     pl_slug: String,
+    #[serde(default)]
     pl_summary: String,
+    #[serde(default)]
     pl_markdown: String,
+    #[serde(default)]
     en_title: String,
+    #[serde(default)]
     en_slug: String,
+    #[serde(default)]
     en_summary: String,
+    #[serde(default)]
     en_markdown: String,
     #[serde(default)]
     note: String,
@@ -504,7 +652,7 @@ struct Write {
 }
 impl Write {
     fn values(&self) -> Vec<Translation> {
-        vec![
+        [
             Translation {
                 locale: "pl".into(),
                 title: self.pl_title.clone(),
@@ -520,6 +668,13 @@ impl Write {
                 markdown: self.en_markdown.clone(),
             },
         ]
+        .into_iter()
+        .filter(|value| {
+            [&value.title, &value.slug, &value.summary, &value.markdown]
+                .into_iter()
+                .any(|field| !field.is_empty())
+        })
+        .collect()
     }
 }
 async fn create<A: AccountStateReader>(
@@ -544,28 +699,35 @@ async fn create<A: AccountStateReader>(
 async fn edit<A: AccountStateReader>(
     State(s): State<Arc<Staff<A>>>,
     Extension(context): Extension<CheckContext>,
+    Extension(session): Extension<BrowserSession>,
     Path(id): Path<Uuid>,
-    headers: HeaderMap,
+    StaffLocale { lang, .. }: StaffLocale,
     input: Result<Form<Write>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     let Form(input) = match input {
         Ok(value) => value,
-        Err(_) => return failure(Error::Invalid, language(&headers)),
+        Err(_) => return failure(Error::Invalid, lang),
     };
-    changed(
-        s.repository
-            .edit_with_entity(
-                context,
-                id,
-                input.lock_version,
-                &input.values(),
-                &input.note,
-                input.entity_key.as_deref(),
-            )
-            .await,
-        id,
-        language(&headers),
-    )
+    let result = s
+        .repository
+        .edit_with_entity(
+            context,
+            id,
+            input.lock_version,
+            &input.values(),
+            &input.note,
+            input.entity_key.as_deref(),
+        )
+        .await;
+    if matches!(result, Err(Error::InvalidBinding)) {
+        let other = other_language(lang);
+        let locale = StaffLocale {
+            lang,
+            alternate: format!("/admin/wiki/articles/{id}/edit?lang={other}"),
+        };
+        return existing_editor(&s.repository, context, &session, id, locale, Some(input)).await;
+    }
+    changed(result, id, lang)
 }
 fn changed(result: Result<(), Error>, id: Uuid, lang: &str) -> Response {
     match result {
@@ -632,9 +794,8 @@ async fn history<A: AccountStateReader>(
     Extension(session): Extension<BrowserSession>,
     Path(id): Path<Uuid>,
     Query(query): Query<HistoryQuery>,
-    headers: HeaderMap,
+    StaffLocale { lang, alternate }: StaffLocale,
 ) -> Response {
-    let lang = language(&headers);
     let result = async {
         let (guide, _) = s.repository.get(context, id).await?;
         let rows = s.repository.history(context, id, query.before).await?;
@@ -655,21 +816,24 @@ async fn history<A: AccountStateReader>(
             0
         };
         let csrf = session.csrf_token().await?;
-        let has_restore_permission = s.repository.has_restore_permission(context).await;
+        let has_restore_permission = s.repository.can_publish(context).await;
         Ok::<_, Error>((guide, rows, csrf, older, has_restore_permission))
     }
     .await;
     match result {
-        Ok((guide, rows, csrf, older, has_restore_permission)) => page(History {
-            lang,
-            id,
-            version: guide.version,
-            older,
-            rows,
-            csrf,
-            editable: guide.is_editable(),
-            has_restore_permission,
-        }),
+        Ok((guide, rows, csrf, older, has_restore_permission)) => language_page(
+            History {
+                lang,
+                id,
+                version: guide.version,
+                older,
+                rows,
+                csrf,
+                editable: guide.is_editable(),
+                has_restore_permission,
+            },
+            alternate.clone(),
+        ),
         Err(e) => failure(e, lang),
     }
 }
@@ -724,17 +888,29 @@ async fn preview<A: AccountStateReader>(
         return failure(e, lang);
     }
     match s.repository.get(context, id).await {
-        Ok((_, values)) => match values.into_iter().find(|v| v.locale == locale) {
-            Some(value) => {
-                let rendered = domain::render(&value.markdown);
-                page(Article {
+        Ok((_, values)) => {
+            let other = other_language(&locale);
+            let has_alternate = values.iter().any(|value| value.locale == other);
+            let Some(value) = values.into_iter().find(|value| value.locale == locale) else {
+                return failure(Error::NotFound, lang);
+            };
+            let alternate = if has_alternate {
+                format!("/admin/wiki/articles/{id}/preview/{other}")
+            } else {
+                format!("/admin/wiki/articles/{id}/edit?lang={other}")
+            };
+            language_page(
+                Article {
                     lang: &locale,
+                    other,
+                    alternate: &alternate,
+                    home: &format!("/admin/wiki/articles?lang={locale}"),
+                    rendered: domain::render(&value.markdown),
                     value,
-                    rendered,
-                })
-            }
-            None => failure(Error::NotFound, lang),
-        },
+                },
+                alternate.clone(),
+            )
+        }
         Err(e) => failure(e, lang),
     }
 }

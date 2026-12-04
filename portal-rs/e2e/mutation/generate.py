@@ -298,7 +298,8 @@ def bindings(path, source, all_sources):
         }
     if path == "crates/content/src/news.rs":
         action = source.split("let action = id.map_or_else(", 1)[1].split(");", 1)[0]
-        return {"{action}": re.findall(r'"(/admin/news[^"]*)"', action)}
+        create, edit = re.findall(r'"(/admin/news[^"]*)"', action)
+        return {"{form_action}": [create, f"{create}?lang={{lang}}", f"{edit}?lang={{lang}}"]}
     if path == "crates/identity/src/consents_http.rs":
         consents = all_sources["crates/identity/src/consents.rs"]
         codes = consents.split("pub fn code(self)", 1)[1].split("}", 1)[0]

@@ -67,6 +67,7 @@ pub(super) async fn link_available(
 struct Confirmation {
     language: Language,
     csrf: Option<String>,
+    journal_available: bool,
 }
 
 impl Confirmation {
@@ -81,6 +82,13 @@ impl Confirmation {
     fn overview_enabled(&self) -> bool {
         navigation::overview_enabled()
     }
+
+    fn journal_action(&self) -> String {
+        format!(
+            "/{}/account/privacy/export?include_journal=true",
+            self.language.code()
+        )
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -93,6 +101,7 @@ async fn confirmation(
     State(state): State<ExportState>,
     Extension(language): Extension<Language>,
     Extension(browser): Extension<BrowserSession>,
+    source: Option<Extension<JournalExportSource>>,
     query: Result<Query<ConfirmationQuery>, axum::extract::rejection::QueryRejection>,
     method: Method,
     headers: HeaderMap,
@@ -107,6 +116,7 @@ async fn confirmation(
             Ok(csrf) => oteryn_web::render(&Confirmation {
                 language,
                 csrf: Some(csrf),
+                journal_available: state.journal_enabled && source.is_some(),
             }),
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
@@ -118,6 +128,7 @@ async fn confirmation(
             oteryn_web::render(&Confirmation {
                 language,
                 csrf: None,
+                journal_available: false,
             }),
         )
             .into_response(),

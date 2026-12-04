@@ -443,6 +443,17 @@ impl CatalogStore {
     pub async fn active_version_id(&self) -> Result<Option<Uuid>> {
         Ok(self.selection().await?.map(|s| s.0))
     }
+    /// Capabilities and the selected version from one catalogue read.
+    pub async fn active_kinds(&self) -> Result<Option<(Uuid, Vec<&'static str>)>> {
+        Ok(self.selection().await?.map(|(version, caps)| {
+            let kinds = KINDS
+                .iter()
+                .filter_map(|(cap, kind)| caps.iter().any(|c| c == cap).then_some(*kind))
+                .collect();
+            (version, kinds)
+        }))
+    }
+
     pub async fn available(&self, kind: &str) -> Result<bool> {
         let (_, caps) = self.selection().await?.ok_or(Error::Unavailable)?;
         Ok(KINDS
@@ -476,6 +487,32 @@ impl CatalogStore {
         }
         Ok(rows)
     }
+    /// Resolve a batch of keys through the same public selection as entity details.
+    pub async fn visible_keys(&self, kind: &str, keys: &[&str]) -> Result<Vec<String>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let version = self.selected_kind(kind).await?;
+        let keys = sqlx::query_scalar(
+            "SELECT e.key FROM world_entities e
+             JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed
+             JOIN world_catalog_versions cv ON cv.version_id=e.version_id
+             JOIN world_catalog_publication p ON p.snapshot_id=cv.snapshot_id
+             WHERE p.singleton AND e.version_id=$1 AND e.kind=$2
+               AND e.publishable AND e.key=ANY($3)",
+        )
+        .bind(version)
+        .bind(kind)
+        .bind(keys)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+        if self.active_version_id().await? != Some(version) {
+            return Err(Error::Unavailable);
+        }
+        Ok(keys)
+    }
+
     pub async fn get_entity(&self, kind: &str, key: &str) -> Result<Option<Entity>> {
         Ok(self.get_entities(kind, &[key]).await?.pop())
     }

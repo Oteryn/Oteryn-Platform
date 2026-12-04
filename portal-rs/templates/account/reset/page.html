@@ -19,5 +19,5 @@
 <button class="op-button" type="submit" formaction="/{{ lang }}/reset-password/reissue/start" formnovalidate>{{ self.text("reset-reissue-title") }}</button>
 {% endif %}
 </form>
-<a href="/{{ lang }}/login">{{ self.text("reset-login") }}</a>
+{% if login_available %}<a href="/{{ lang }}/login">{{ self.text("reset-login") }}</a>{% endif %}
 {% endblock %}

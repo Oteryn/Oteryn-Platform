@@ -318,6 +318,27 @@ async fn postgres_guild_ingest_privacy_replay_and_fence() -> TestResult {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Aldric"));
     assert!(!body.contains("Hidden Member"));
+    assert_eq!(
+        page_body(pages(), "/en/guilds/red%20rose").await.0,
+        StatusCode::NOT_FOUND
+    );
+    let collision = publication(
+        &GOLDEN
+            .replace(&p.subject, "01934f10-7c06-7001-805b-3b1122334402")
+            .replace("Red Rose", "red rose"),
+        false,
+    );
+    assert_eq!(apply(&db, &collision).await.unwrap(), "accepted");
+    for suffix in ["", "/Red%20Rose", "/red%20rose"] {
+        let path = format!("/en/guilds{suffix}?world={world}");
+        let (status, body) = page_body(pages(), &path).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+        assert!(!body.contains("Aldric"), "{path}");
+    }
+    sqlx::query("DELETE FROM public_snapshots WHERE family='guild' AND subject=$1")
+        .bind(&collision.subject)
+        .execute(&db)
+        .await?;
     equal.payload["guild"][0]["name"] = "Other".into();
     assert_eq!(apply(&db, &equal).await, Err(StatusCode::CONFLICT));
     assert_eq!(
@@ -814,4 +835,109 @@ async fn guild_migration_preserves_history_and_serves_both_versions() -> TestRes
     assert_eq!(blue_status, StatusCode::OK);
     assert!(blue_page.contains("Blue Rose"));
     Ok(())
+}
+
+#[tokio::test]
+async fn guild_directory_paginates_large_results_and_keeps_world_on_language_switch() -> TestResult
+{
+    use oteryn_web::chrome::{Shell, middleware};
+
+    let database = crate::audit06_test_db::Database::new().await?;
+    let db = &database.db;
+    register_world(db).await?;
+    let first = "01934f10-7c02-7001-805b-3b1122334401";
+    let second = "01934f10-7c02-7001-805b-3b1122334402";
+    sqlx::query("INSERT INTO world_status(id,name) VALUES ($1::text::uuid,'Second World')")
+        .bind(second)
+        .execute(db)
+        .await?;
+    sqlx::query("UPDATE public_projection_state SET highest_epoch=1")
+        .execute(db)
+        .await?;
+    let timestamp = i64::try_from(now())?;
+    let authority = "oteryn:game:primary";
+    sqlx::query(
+        "INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
+         VALUES ('guild','v2',true,1,1,$1,jsonb_build_object('source_authority',$2::text)),
+                ('character_profile','',true,1,1,$1,'null')",
+    )
+    .bind(timestamp)
+    .bind(authority)
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "WITH seeds AS (
+             SELECT uuidv7()::text AS id, 'Guild ' || lpad(n::text,3,'0') AS name, $3::text AS world
+             FROM generate_series(1,257) n
+             UNION ALL
+             SELECT uuidv7()::text, 'Red Rose', world FROM unnest(ARRAY[$3,$4]::text[]) world
+         )
+         INSERT INTO public_snapshots(family,subject,is_watermark,epoch,version,watermark,payload)
+         SELECT 'guild', id, false, 1, 1, $1,
+             jsonb_set(jsonb_set(jsonb_set(jsonb_set($2::jsonb, '{guild_id}', to_jsonb(id)),
+                 '{guild,0,name}',to_jsonb(name)), '{guild,0,world_id}',to_jsonb(world)),
+                 '{guild,0,members}','[]')
+         FROM seeds",
+    )
+    .bind(timestamp)
+    .bind(serde_json::from_str::<serde_json::Value>(GOLDEN)?)
+    .bind(first)
+    .bind(second)
+    .execute(db)
+    .await?;
+    let app = router(
+        db.clone(),
+        Arc::new(Visible),
+        Config {
+            enabled: true,
+            source_authority: authority.into(),
+        },
+    )
+    .layer(axum::middleware::from_fn_with_state(
+        Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: oteryn_web::session::SessionLayer::new(db.clone()),
+        },
+        middleware,
+    ));
+    for (page, included, excluded) in [(1, "Guild 001", "Guild 051"), (2, "Guild 051", "Guild 050")]
+    {
+        let (status, html) = page_body(
+            app.clone(),
+            &format!("/en/guilds?world={first}&page={page}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(included));
+        assert!(!html.contains(excluded));
+        assert!(html.contains(&format!(
+            "href=\"/pl/guilds?q=&#38;page={page}&#38;world={first}\""
+        )));
+    }
+    let (status, html) = page_body(
+        app.clone(),
+        &format!("/en/guilds?world={first}&q=guILD%20257"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("Guild 257"));
+    assert!(!html.contains("Guild 001"));
+    let (status, html) =
+        page_body(app.clone(), &format!("/en/guilds/Red%20Rose?world={first}")).await;
+    assert_eq!(status, StatusCode::OK);
+    let alternate = format!("/pl/guilds/Red%20Rose?q=&page=1&world={first}");
+    assert!(html.contains(&format!("href=\"{}\"", alternate.replace('&', "&#38;"))));
+    let (status, html) = page_body(app.clone(), &alternate).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("First World"));
+    assert!(!html.contains("Second World"));
+    assert_eq!(
+        page_body(app.clone(), "/pl/guilds/Red%20Rose").await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        page_body(app, "/en/guilds?world=invalid").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    database.close().await
 }

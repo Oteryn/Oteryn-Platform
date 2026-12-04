@@ -257,6 +257,68 @@ async fn issue(db: &Database, s: &Terminations, account: Uuid) -> (Termination, 
             .unwrap();
     (t, Intent::parse(&raw).unwrap())
 }
+
+#[tokio::test]
+async fn pre_game_requests_remain_cancellable_or_are_adopted_once_when_due() -> TestResult {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let game = boundary(settings(), Arc::new(Recovery(AtomicU64::new(3))));
+    let service = service(&db, game);
+    let (cancelled, adoptable, unverified) = (
+        db.account().await?,
+        db.account().await?,
+        db.account().await?,
+    );
+    let mut rows = Vec::new();
+    for account in [cancelled, adoptable, unverified] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO account_terminations(account_id,scheduled_for)
+             VALUES($1,now()+interval '14 days') RETURNING id",
+        )
+        .bind(account)
+        .fetch_one(&db.pool)
+        .await?;
+        if account != unverified {
+            sqlx::query("INSERT INTO account_termination_events(termination_id,kind) VALUES($1,'requested')")
+                .bind(id).execute(&db.pool).await?;
+        }
+        rows.push(id);
+    }
+    let password = "termination test password";
+    assert!(matches!(
+        service
+            .cancel(cancelled, &ActorProof(adoptable.to_string()), password)
+            .await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        service
+            .cancel(unverified, &ActorProof(unverified.to_string()), password)
+            .await,
+        Err(Error::UnknownState)
+    ));
+    service
+        .cancel(cancelled, &ActorProof(cancelled.to_string()), password)
+        .await?;
+    assert_eq!(
+        service
+            .latest_status(cancelled)
+            .await?
+            .ok_or("missing cancellation")?
+            .platform,
+        PlatformState::Cancelled
+    );
+    db.due(rows[1]).await?;
+    db.due(rows[2]).await?;
+    for _ in 0..2 {
+        assert_eq!(service.run_worker(10).await?.blocked, 2);
+    }
+    let issued: Vec<Uuid> = sqlx::query_scalar("SELECT termination_id FROM plat3_closure_commands")
+        .fetch_all(&db.pool)
+        .await?;
+    assert_eq!(issued, vec![rows[1]]);
+    db.close().await
+}
+
 fn publications(intent: &Intent, now: i64, authority: &str) -> (Vec<u8>, Projection, Watermark) {
     let mut receipt = Receipt::parse(&vectors().remove(1).1).unwrap();
     receipt.operation_id = intent.operation_id.clone();
@@ -1166,6 +1228,27 @@ fn runtime_config(enabled: bool) -> runtime::Config {
     })
     .unwrap()
 }
+
+#[test]
+fn disabled_closure_ignores_stale_game_settings() {
+    let config = |enabled| {
+        runtime::Config::load(|key| {
+            match key {
+                "PORTAL_ACCOUNT_CLOSURE_ENABLED" => Some(enabled),
+                "PORTAL_ACCOUNT_CLOSURE_WORKER_INTERVAL_SECONDS" => Some("0"),
+                "PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION" => Some("3"),
+                _ => None,
+            }
+            .map(str::to_owned)
+        })
+    };
+    let disabled = config("false").unwrap();
+    assert_eq!(disabled.worker_interval_seconds, 60);
+    assert!(disabled.boundary(Arc::new(Local), true).unwrap().is_none());
+    assert!(matches!(config("true"), Err(Error::InvalidInput)));
+    assert!(matches!(config("typo"), Err(Error::InvalidInput)));
+}
+
 #[test]
 fn production_owner_defaults_use_one_feature_switch_and_require_real_trust() {
     let off = runtime::Config::load(|_| None).unwrap();
@@ -1966,6 +2049,23 @@ async fn delayed_closure_rejections_retry_under_current_generation() -> TestResu
                 .ingest_receipt(&db.pool, &raw, &seed().sign(&raw).to_bytes())
                 .await;
             assert!(result.is_ok(), "delayed rejection: {result:?}");
+            if decision == Some("CANCEL") {
+                let status = s
+                    .latest_status(account)
+                    .await?
+                    .ok_or("missing cancellation")?;
+                assert_eq!(status.game_message(), Some("restoration-pending"));
+                assert!(matches!(
+                    s.request(
+                        account,
+                        &ActorProof(account.to_string()),
+                        "termination test password",
+                        "TERMINATE"
+                    )
+                    .await,
+                    Err(Error::UnknownState)
+                ));
+            }
             s.run_worker(100).await?;
             let pending = b.pending_intents(&db.pool, 0, 40).await?;
             let fresh = pending
@@ -2342,6 +2442,50 @@ async fn delayed_resolution_commit_resolves_original_command(
             .bind(t.id).fetch_one(&db.pool).await?,
         1
     );
+    let operator = db.account().await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(operator).execute(&db.pool).await?;
+    let mut alternate = receipt;
+    alternate.outcome = "REJECTED".into();
+    alternate.result_code = "CHAR_CMD_ACCOUNT_CLOSE_RESOLUTION_CONFLICT".into();
+    alternate.result_data = None;
+    let alternate = serde_json::to_vec(&alternate)?;
+    assert!(matches!(
+        b.ingest_receipt(&db.pool, &alternate, &seed().sign(&alternate).to_bytes())
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(
+        b.reconcile_quarantine(&db.pool, operator, t.id, &digest(&bytes))
+            .await
+            .is_err()
+    );
+    projection.projection_epoch = "6".into();
+    let fresh = serde_json::to_vec(&projection)?;
+    b.ingest_projection(&db.pool, &fresh, &seed().sign(&fresh).to_bytes())
+        .await?;
+    let mut watermark = Watermark::parse(include_bytes!("../fixtures/watermark.json"))?;
+    watermark.projection_epoch = "6".into();
+    watermark.source_authority.clone_from(&b.authority);
+    watermark
+        .complete_through
+        .clone_from(&projection.source_observed_at);
+    watermark
+        .observed_at
+        .clone_from(&projection.source_observed_at);
+    let watermark = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &watermark, &seed().sign(&watermark).to_bytes())
+        .await?;
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, account, t.id, &digest(&fresh))
+            .await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(
+        b.reconcile_quarantine(&db.pool, operator, t.id, &digest(&fresh))
+            .await?
+    );
+    assert_eq!(s.latest_status(account).await?.as_ref(), Some(&status));
     db.close().await
 }
 
@@ -2409,6 +2553,99 @@ async fn postgres_lifecycle_waits_for_gold_release_to_previous_leader() -> TestR
     let released: wire::LifecycleObservation =
         serde_json::from_slice(&b.read_lifecycle(&db.pool, &request).await?)?;
     assert!(released.financial_obligations_clear);
+    db.close().await
+}
+
+#[tokio::test]
+async fn postgres_operator_reconciles_retained_close_only_with_fresh_restore_evidence() -> TestResult
+{
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let recovery = Arc::new(Recovery(AtomicU64::new(3)));
+    let b = boundary(settings(), recovery.clone());
+    let s = service(&db, b.clone());
+    let actor = db.account().await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(actor).execute(&db.pool).await?;
+    let account = db.account().await?;
+    let (termination, intent) = issue(&db, &s, account).await;
+    let (original, mut projection) = publish(&db, &b, &intent, true).await;
+
+    let mut conflict = Receipt::parse(&original)?;
+    conflict.outcome = "REJECTED".into();
+    conflict.result_code = "CHAR_CMD_ACCOUNT_CLOSE_OBLIGATION".into();
+    conflict.result_data = None;
+    let conflict = serde_json::to_vec(&conflict)?;
+    assert!(matches!(
+        b.ingest_receipt(&db.pool, &conflict, &seed().sign(&conflict).to_bytes())
+            .await,
+        Err(Error::Conflict)
+    ));
+    recovery.0.store(5, Ordering::SeqCst);
+
+    // A higher revision within the old epoch would supersede the archived
+    // snapshot, but cannot attest that the receipt survived the restore.
+    projection.projection_revision =
+        (wire::number(&projection.projection_revision, true)? + 1).to_string();
+    let old_epoch = serde_json::to_vec(&projection)?;
+    b.ingest_projection(&db.pool, &old_epoch, &seed().sign(&old_epoch).to_bytes())
+        .await?;
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &digest(&old_epoch))
+            .await,
+        Err(Error::UnknownState | Error::Conflict)
+    ));
+
+    let now: i64 = sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::bigint")
+        .fetch_one(&db.pool)
+        .await?;
+    let (_, _, mut watermark) = publications(&intent, now, &b.authority);
+    projection.projection_epoch = "4".into();
+    projection.source_observed_at = now.to_string();
+    let fresh = serde_json::to_vec(&projection)?;
+    b.ingest_projection(&db.pool, &fresh, &seed().sign(&fresh).to_bytes())
+        .await?;
+    watermark.projection_epoch = projection.projection_epoch.clone();
+    let watermark = serde_json::to_vec(&watermark)?;
+    b.ingest_watermark(&db.pool, &watermark, &seed().sign(&watermark).to_bytes())
+        .await?;
+    let hash = digest(&fresh);
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+            .await,
+        Err(Error::UnknownState | Error::Conflict)
+    ));
+
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='4',watermark_epoch='4',complete_through=$1,observed_at=$1 WHERE id=1")
+        .bind(now).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
+        .bind(account).bind(now).execute(&db.pool).await?;
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &digest(&old_epoch))
+            .await,
+        Err(Error::UnknownState | Error::Conflict)
+    ));
+    assert!(matches!(
+        b.reconcile_quarantine(&db.pool, account, termination.id, &hash)
+            .await,
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(
+        b.inspect_quarantine(&db.pool, actor, termination.id)
+            .await?
+            .ok_or("quarantine missing")?
+            .receipt_sha256,
+        Some(wire::hex(&digest(&original)))
+    );
+    assert!(
+        b.reconcile_quarantine(&db.pool, actor, termination.id, &hash)
+            .await?
+    );
+    assert!(
+        b.inspect_quarantine(&db.pool, actor, termination.id)
+            .await?
+            .is_none()
+    );
+    assert_eq!(s.run_worker(100).await?.finalized, 1);
     db.close().await
 }
 

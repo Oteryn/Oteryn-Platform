@@ -126,8 +126,8 @@ RUST_TEST_THREADS=1 cargo test --locked
 
 The thread bound limits concurrent PostgreSQL schemas; it does not skip tests. Read [REPORT.md](REPORT.md) for observed outcomes and [ENVIRONMENT.md](ENVIRONMENT.md) for source-derived variable names.
 
-The local sink serves implicit TLS on 465 for registration/reset and STARTTLS on 587
-for the existing notification/e-mail-change sender, sharing the captured mailbox.
+The local sink serves implicit TLS on 18465 for all portal mail senders,
+sharing the captured mailbox.
 Certificate verification and authenticated SMTP stay enabled. E-mail-change delivery
 runs on the existing one-minute worker schedule; its browser case waits for that
 schedule. Public navigation allows enough time to analyze every HTML refusal with

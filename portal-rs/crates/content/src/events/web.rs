@@ -55,36 +55,46 @@ pub fn public_router(pool: PgPool) -> Router {
         .route("/{locale}/events/{slug}/event.ics", get(ical::single))
         .route("/{locale}/events", get(index))
         .route("/{locale}/events/{slug}", get(show))
+        .route("/events/{slug}", get(redirect_event))
         .route_layer(middleware::from_fn(limit_events))
         .route_layer(middleware::from_fn_with_state(
             RateLimiter::new(pool.clone()),
             ratelimit::supply,
         ));
     Router::new()
-        .route("/events", get(|| async { Redirect::to("/pl/events") }))
+        .route("/events", get(redirect_archive))
         .route("/events/calendar.css", get(calendar::stylesheet))
         .merge(reads)
         .with_state(Events::new(pool))
         .layer(middleware::from_fn(headers))
 }
 
+async fn redirect_archive(Query(pagination): Query<crate::Pagination>) -> Redirect {
+    if pagination.page == 0 {
+        Redirect::to("/pl/events")
+    } else {
+        Redirect::to(&format!("/pl/events?page={}", pagination.page))
+    }
+}
+
 async fn redirect_event(
     State(events): State<Events>,
     Path(slug): Path<String>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
 ) -> Response {
     if !valid_slug(&slug) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let preferred = oteryn_ui::preferred_language(&headers);
     match events.public_destination(&slug, preferred).await {
-        Ok(Some((locale, slug))) => {
+        Ok(Some((locale, slug))) if valid_slug(&slug) => {
             Redirect::to(&format!("/{locale}/events/{slug}")).into_response()
         }
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => response(error),
     }
 }
+
 async fn limit_events(
     Extension(limiter): Extension<RateLimiter>,
     source: Option<ClientSource>,

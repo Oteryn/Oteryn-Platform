@@ -110,7 +110,7 @@ fn language(lang: &str) -> Result<Language, StatusCode> {
 struct Page {
     lang: &'static str,
     csrf: String,
-    oauth_query: String,
+    native_query: String,
     account: bool,
     ids: Vec<Uuid>,
 }
@@ -162,22 +162,23 @@ async fn manage(
     if session.account_id().await.is_none() {
         return Err(StatusCode::FORBIDDEN);
     }
-    page(state, lang, Extension(session), uri).await
+    page(state, lang, uri, Extension(session)).await
 }
 
 async fn page(
     State(service): State<Passkeys>,
     Path(lang): Path<String>,
-    Extension(session): Extension<BrowserSession>,
     uri: Uri,
+    Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
     let lang = language(&lang)?;
     let account = session.account_id().await;
-    let target = crate::login_http::oauth_return(&uri);
+    let attempt = crate::login_http::LoginAttempt::parse(&uri, false)?;
+    let target = attempt.target(&session).await?;
     if account.is_some()
-        && let Some(target) = &target
+        && let Some(target) = target
     {
-        return Ok(Redirect::to(target).into_response());
+        return Ok(Redirect::to(&target).into_response());
     }
     let ids = if let Some(id) = account {
         service.list(id).await.map_err(|error| match error {
@@ -193,7 +194,7 @@ async fn page(
             .csrf_token()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
-        oauth_query: crate::login_http::oauth_query(target.as_deref()),
+        native_query: attempt.query(),
         account: account.is_some(),
         ids,
     };
@@ -368,6 +369,19 @@ async fn end_authenticate(
     if session.account_id().await.is_some() {
         return Err(Error::Refused);
     }
+    let target = crate::login_http::LoginAttempt::parse(uri, false)
+        .map_err(|_| Error::Refused)?
+        .target(session)
+        .await
+        .map_err(|status| {
+            if status == StatusCode::BAD_REQUEST {
+                Error::Refused
+            } else {
+                Error::Storage(sqlx::Error::Protocol(
+                    "native login continuation unavailable".into(),
+                ))
+            }
+        })?;
     let proof = match service.finish_authorized(binding, input).await {
         Err(Error::Refused) => {
             crate::login_http::record_failure(&service.pool).await;
@@ -395,9 +409,7 @@ async fn end_authenticate(
         .await
         .map_err(|_| Error::Refused)?;
     let mut result = serde_json::json!({"ok":true});
-    if let Some(target) =
-        crate::login_http::return_after_login(session, crate::login_http::oauth_return(uri)).await?
-    {
+    if let Some(target) = crate::login_http::selected_return(session, target).await? {
         result["location"] = target.into();
     }
     Ok(result)

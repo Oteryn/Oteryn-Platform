@@ -11,6 +11,8 @@ use uuid::Uuid;
 mod player;
 mod web;
 pub use web::router;
+#[cfg(test)]
+pub(crate) use web::router_with_appeals;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Appeals {

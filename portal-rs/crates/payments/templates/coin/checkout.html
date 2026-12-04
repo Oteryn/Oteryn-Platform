@@ -18,6 +18,13 @@
     <dt>{{ locale.text("status") }}</dt><dd data-payment-state>{{ state }}</dd>
   </dl>
   {% if review %}<p>{{ locale.text("sandbox-review") }}</p>{% endif %}
+  {% if retry_credit %}
+  <form method="post">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="action" value="retry_credit">
+    <button class="op-button" type="submit">{{ locale.text("sandbox-retry-credit") }}</button>
+  </form>
+  {% endif %}
   {% if sandbox_actions %}
   <div class="op-row">
     <form method="post" action="/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}">
@@ -39,12 +46,12 @@
     <button class="op-button" type="submit">{{ locale.text("stripe-continue") }}</button>
   </form>
   {% endif %}
-  {% if refundable %}
+  {% if refundable_coins > 0 %}
   <form class="op-stack" method="post" action="/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="action" value="refund">
     <input type="hidden" name="refund_request" value="{{ refund_request }}">
-    <label>{{ locale.text("coin-refund-coins") }} <input class="op-input" name="coins" type="number" min="1" max="{{ coins }}" required></label>
+    <label>{{ locale.text("coin-refund-coins") }} <input class="op-input" name="coins" type="number" min="1" max="{{ refundable_coins }}" required></label>
     <button class="op-button op-button--secondary" type="submit">{{ locale.text("coin-refund-submit") }}</button>
   </form>
   {% endif %}

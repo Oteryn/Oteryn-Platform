@@ -3,7 +3,8 @@
 //! modules only shows up as a panic here, not in per-crate tests.
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 struct Server(Child);
@@ -80,27 +81,153 @@ fn serve_starts_and_answers_health_and_legacy_redirects() -> Result<(), Box<dyn 
     Ok(())
 }
 
+fn check_image(directory: impl AsRef<Path>, oracle: bool) -> std::io::Result<Output> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oteryn-portal"));
+    command
+        .env_clear()
+        .env("OTERYN_STATIC_DIR", directory.as_ref())
+        .arg("check-image");
+    if oracle {
+        command.env("OTERYN_ORACLE_DEPLOY_IMAGE", "1");
+    }
+    command.output()
+}
+
 #[test]
 fn oracle_candidate_accepts_predecessor_image_check() -> Result<(), Box<dyn std::error::Error>> {
-    let check = |directory: &str, oracle: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_oteryn-portal"));
-        command
-            .env_clear()
-            .env("OTERYN_STATIC_DIR", directory)
-            .arg("check-image");
-        if oracle {
-            command.env("OTERYN_ORACLE_DEPLOY_IMAGE", "1");
-        }
-        command.output()
-    };
     let static_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../static");
-    assert!(check(static_dir, true)?.status.success());
-    assert!(check(static_dir, false)?.status.success());
+    assert!(check_image(static_dir, true)?.status.success());
+    assert!(check_image(static_dir, false)?.status.success());
     assert!(
-        !check(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"), true)?
+        !check_image(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"), true)?
             .status
             .success()
     );
+    Ok(())
+}
+
+#[test]
+fn oracle_candidate_refuses_missing_or_non_file_stylesheet() -> std::io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let stylesheet = directory.path().join("css/tokens.css");
+    std::fs::create_dir(directory.path().join("css"))?;
+    let assert_refused = || -> std::io::Result<()> {
+        let output = check_image(directory.path(), true)?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("tokens.css"));
+        Ok(())
+    };
+    assert_refused()?;
+    std::fs::create_dir(&stylesheet)?;
+    assert_refused()
+}
+
+#[cfg(unix)]
+#[test]
+fn oracle_candidate_checks_stylesheet_access_as_runtime_user() -> std::io::Result<()> {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir(root.join("css"))?;
+    fs::create_dir(root.join("thais"))?;
+    for asset in [
+        "css/tokens.css",
+        "css/components.css",
+        "css/home.css",
+        "thais/shell.css",
+        "thais/interior.css",
+        "thais/home.css",
+    ] {
+        fs::write(root.join(asset), b":root {}")?;
+    }
+    assert!(check_image(root, true)?.status.success());
+
+    let stylesheet = root.join("css/tokens.css");
+    for (path, restricted_mode) in [(stylesheet.as_path(), 0o000), (root, 0o600)] {
+        let permissions = fs::metadata(path)?.permissions();
+        fs::set_permissions(path, Permissions::from_mode(restricted_mode))?;
+        let access = fs::File::open(&stylesheet);
+        let output = check_image(root, true);
+        fs::set_permissions(path, permissions)?;
+
+        // A privileged test process can legitimately bypass these mode bits.
+        let output = output?;
+        assert_eq!(output.status.success(), access.is_ok(), "{path:?}");
+        if let Err(error) = access {
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(String::from_utf8_lossy(&output.stderr).contains("tokens.css"));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn oracle_first_install_migrates_an_empty_schema_and_preserves_legal_gate()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_identity::consents::DEFAULT_LEGAL_VERSION;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let admin = oteryn_db::lazy_pool(&url)?;
+    let schema = format!("signup_first_install_{}", uuid::Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&admin)
+        .await?;
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let scoped_url = format!("{url}{separator}options=-csearch_path%3D{schema}");
+    let pool = oteryn_db::lazy_pool(&scoped_url)?;
+    let oracle = |role: &str| {
+        Command::new(env!("CARGO_BIN_EXE_oteryn-portal"))
+            .arg(role)
+            .env_clear()
+            .env("OTERYN_ENV", "production")
+            .env("OTERYN_DATABASE_URL", &scoped_url)
+            .env("OTERYN_TERMS_VERSION", DEFAULT_LEGAL_VERSION)
+            .env("OTERYN_PRIVACY_VERSION", DEFAULT_LEGAL_VERSION)
+            .env("OTERYN_ORACLE_DEPLOY_IMAGE", "1")
+            .output()
+    };
+
+    let upgrade = "check-signup-legal-upgrade";
+    // An unrelated relation alone is enough to distinguish an incomplete
+    // installation from a fresh schema.
+    sqlx::query("CREATE TABLE existing_data (id integer)")
+        .execute(&pool)
+        .await?;
+    assert!(!oracle(upgrade)?.status.success());
+    assert!(!oracle("migrate")?.status.success());
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('_sqlx_migrations') IS NULL")
+            .fetch_one(&pool)
+            .await?
+    );
+    sqlx::query("DROP TABLE existing_data")
+        .execute(&pool)
+        .await?;
+
+    assert!(oracle(upgrade)?.status.success());
+    let migrate = oracle("migrate")?;
+    assert!(
+        migrate.status.success(),
+        "first-install migration failed: {}{}",
+        String::from_utf8_lossy(&migrate.stdout),
+        String::from_utf8_lossy(&migrate.stderr)
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT to_regclass('pages') IS NOT NULL")
+            .fetch_one(&pool)
+            .await?
+    );
+    assert!(!oracle("check-signup-legal")?.status.success());
+    assert!(!oracle(upgrade)?.status.success());
+    assert!(!oracle("migrate")?.status.success());
+
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&admin)
+        .await?;
     Ok(())
 }
 

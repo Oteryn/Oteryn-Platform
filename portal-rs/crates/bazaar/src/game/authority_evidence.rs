@@ -1087,6 +1087,34 @@ impl Authority {
         listing: &Listing,
         state: &str,
     ) -> Result<Option<(Value, PreparedIntent, Receipt)>, Error> {
+        self.custody_with_snapshot(db, listing, state, true).await
+    }
+
+    // Closing an existing auction needs current custody proof. The retained
+    // Lock snapshot may have been signed before the projection was rebuilt.
+    pub(super) async fn settlement_escrow_ready(
+        &self,
+        db: &mut PgConnection,
+        listing: &Listing,
+    ) -> Result<bool, crate::Error> {
+        let state = if listing.kind == Kind::Item {
+            "ESCROWED"
+        } else {
+            "locked"
+        };
+        self.custody_with_snapshot(db, listing, state, false)
+            .await
+            .map(|proof| proof.is_some())
+            .map_err(domain)
+    }
+
+    async fn custody_with_snapshot(
+        &self,
+        db: &mut PgConnection,
+        listing: &Listing,
+        state: &str,
+        require_current_snapshot: bool,
+    ) -> Result<Option<(Value, PreparedIntent, Receipt)>, Error> {
         if !self.fresh(db).await? {
             return Ok(None);
         }
@@ -1128,7 +1156,8 @@ impl Authority {
             };
             // An active auction can prove custody after rebuilding, but an old
             // snapshot cannot authorize publication or a new bid.
-            if state == "locked"
+            if require_current_snapshot
+                && state == "locked"
                 && listing.state == crate::State::Active
                 && number(
                     signed.get("snapshot").ok_or(Error::Invalid)?,

@@ -261,10 +261,14 @@ fn transport(headers: &HeaderMap, policy: &RoutePolicy) -> Result<(), StatusCode
         return Err(StatusCode::BAD_REQUEST);
     }
     if let Some(length) = single_header(headers, header::CONTENT_LENGTH)? {
-        if policy.group == crate::playerdata::PROGRESS_GROUP
-            && (length.is_empty()
-                || !length.bytes().all(|b| b.is_ascii_digit())
-                || (length.len() > 1 && length.starts_with('0')))
+        if matches!(
+            policy.group.as_str(),
+            crate::playerdata::PROGRESS_GROUP
+                | crate::playerdata::ITEMS_GROUP
+                | crate::playerdata::sessions::GROUP
+        ) && (length.is_empty()
+            || !length.bytes().all(|b| b.is_ascii_digit())
+            || (length.len() > 1 && length.starts_with('0')))
         {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -370,6 +374,46 @@ pub async fn check_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_lengths_distinguish_bad_syntax_from_oversize()
+    -> Result<(), axum::http::header::InvalidHeaderValue> {
+        for group in [
+            "playerdata-journal-sessions",
+            "playerdata-journal-items",
+            "playerdata-journal-progress",
+        ] {
+            let policy = RoutePolicy {
+                enabled: true,
+                group: group.into(),
+                max_body_bytes: 1024,
+                max_json_depth: 9,
+                json: JsonRule::Object,
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, "application/json".parse()?);
+            for (length, expected) in [
+                ("2", Ok(())),
+                ("1024", Ok(())),
+                ("02", Err(StatusCode::BAD_REQUEST)),
+                ("+2", Err(StatusCode::BAD_REQUEST)),
+                ("", Err(StatusCode::BAD_REQUEST)),
+                ("1025", Err(StatusCode::PAYLOAD_TOO_LARGE)),
+                (
+                    "99999999999999999999999",
+                    Err(StatusCode::PAYLOAD_TOO_LARGE),
+                ),
+            ] {
+                headers.insert(header::CONTENT_LENGTH, length.parse()?);
+                assert_eq!(
+                    transport(&headers, &policy),
+                    expected,
+                    "{group}: {length:?}"
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn dns_san_boundaries() -> Result<(), ConfigError> {

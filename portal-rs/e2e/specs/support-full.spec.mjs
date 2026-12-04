@@ -258,7 +258,6 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
       const sanction = staffForm(staff, 'sanction');
       const appeal = staffForm(staff, 'appeal');
       for (const decision of ['accepted', 'rejected', 'revoked', 'expired']) {
-        if (decision === 'expired') values.expires_at = String(now - 1);
         values.public_reason = `Sanction ${decision} ${randomUUID()}`;
         await open(staff, enforcement);
         await staff.getByRole('link', { name: a.create }).click();
@@ -272,6 +271,11 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
         }
         // New sanctions start active. The terminal states are available only for an existing sanction.
         await expect(sanction.locator('select[name=status] option')).toHaveCount(1);
+        if (decision === 'expired') {
+          const [clock] = await query('SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS now');
+          values.effective_at = String(Number(clock.now) - 3600);
+          values.expires_at = String(Number(clock.now) + 15);
+        }
         await submitForm(sanction, values, { bad: { expires_at: values.effective_at } });
         await expect(staff).toHaveURL(new RegExp(`${enforcement}/[a-f0-9-]+$`));
         const id = recordId(staff);
@@ -286,6 +290,12 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
         await labels(staff, [a.internal, values.moderator_notes]);
         await expect(appeal).toHaveCount(0);
         if (decision === 'revoked' || decision === 'expired') {
+          if (decision === 'expired') {
+            await expect.poll(async () => {
+              const [clock] = await query('SELECT clock_timestamp() >= to_timestamp($1::bigint) AS expired', [values.expires_at]);
+              return clock.expired;
+            }, { timeout: 25_000 }).toBe(true);
+          }
           const bad = decision === 'revoked' ? { status: 'expired', expected: 409 } : { target: randomUUID() };
           await submitForm(sanction, { ...values, status: decision }, { bad });
           await expect(staff.locator('main > p').first()).toHaveText(a[decision]);
@@ -302,7 +312,7 @@ test('moderator creates sanctions, revokes them, and adjudicates requested appea
           expect(await decisionOptions.evaluateAll(options => options.map(option => option.value)))
             .toEqual(['', 'reviewing', 'accepted', 'rejected']);
           await expect(decisionOptions).toHaveText([a.choose_decision, a.reviewing, a.accepted, a.rejected]);
-          await expect(decisionOptions.first()).toBeDisabled();
+          await expect(decisionOptions.first()).toHaveJSProperty('disabled', true);
           const { _csrf, ...fields } = await appeal.evaluate(form => Object.fromEntries(new FormData(form)));
           const review = { ...fields, action: 'appeal', appeal_status: 'reviewing', appeal_outcome: 'Review started' };
           await mutation(staff, detail(staff), review, 403);

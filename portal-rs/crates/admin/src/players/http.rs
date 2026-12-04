@@ -42,13 +42,8 @@ pub(crate) fn configured_router_from(
     lookup: &dyn Fn(&str) -> Option<String>,
     delivery_origin: impl FnOnce(PgPool) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    let flags = Flags {
-        players: lookup("OTERYN_ADMIN_PLAYERS").is_some_and(|v| v == "true"),
-        characters: lookup("OTERYN_ADMIN_PLAYER_CHARACTERS").is_some_and(|v| v == "true"),
-        game_revocation_export: internal_listener_configured && export_available(lookup),
-        // Retained holds and their debt outlive checkout configuration.
-        coin_holds: true,
-    };
+    let mut flags = flags_from_lookup(lookup);
+    flags.game_revocation_export &= internal_listener_configured && export_available(lookup);
     if !flags.players {
         return Ok(Router::new());
     }
@@ -75,6 +70,17 @@ pub(crate) fn configured_router_from(
             .layer(Extension(oteryn_web::csrf::LocalizedRefusal)),
     )
 }
+pub(super) fn flags_from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Flags {
+    let players = lookup("OTERYN_ADMIN_PLAYERS").as_deref() == Some("true");
+    Flags {
+        players,
+        characters: lookup("OTERYN_ADMIN_PLAYER_CHARACTERS").as_deref() == Some("true"),
+        game_revocation_export: export_available(lookup),
+        // The staff player flag and release permission gate retained obligations.
+        coin_holds: players,
+    }
+}
+
 pub fn router<A, I, S>(
     pool: PgPool,
     flags: Flags,

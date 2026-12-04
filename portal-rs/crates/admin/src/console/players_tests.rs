@@ -17,7 +17,7 @@ fn audit_template_escapes_before_and_after_cells() -> Result<(), askama::Error> 
         before: "Before".into(),
         after: "After".into(),
     });
-    page.section_with_lines(
+    page.section_with_query(
         "platform-source",
         Some(vec![SectionLine {
             text: "Fixture".into(),
@@ -27,6 +27,7 @@ fn audit_template_escapes_before_and_after_cells() -> Result<(), askama::Error> 
                 after: "<i>after & more</i>".into(),
             }],
         }]),
+        None,
     );
     let html = page.render()?;
     assert!(html.contains("<td>&#60;b&#62;before&#60;/b&#62;</td>"));
@@ -265,6 +266,7 @@ async fn postgres_masked_view_writes_exactly_one_read_audit()
         inventory: Some(vec![]),
         stash_balances: vec![],
         sanctions: Some(vec![]),
+        has_next_page: false,
     };
     let state = Console {
         pool: pool.clone(),
@@ -556,6 +558,7 @@ async fn postgres_http_four_pages_filters_host_and_read_only()
                 inventory: None,
                 stash_balances: vec![],
                 sanctions: None,
+                has_next_page: false,
             }),
             ..fake(true, true)
         },
@@ -689,6 +692,7 @@ async fn a2_inventory_and_sanctions_audit_distinct_requests_and_fail_closed()
                 }]),
                 stash_balances: vec![],
                 sanctions: Some(vec![]),
+                has_next_page: false,
             }),
         },
     };

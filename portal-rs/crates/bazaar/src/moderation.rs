@@ -8,6 +8,8 @@ use std::future::Future;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+const MAX_REPORT_DETAIL_CHARS: usize = 1000;
+
 #[cfg(test)]
 #[path = "moderation_tests.rs"]
 mod tests;
@@ -178,6 +180,43 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
         tx.commit().await?;
         Ok(profile)
     }
+    pub(crate) async fn reportable(&self, actor: Uuid, listing: Uuid) -> Result<(), Error> {
+        self.enabled()?;
+        let mut tx = self.pool.begin().await?;
+        crate::locking::listing_gate(&mut tx).await?;
+        self.authorize(&mut tx, actor).await?;
+        self.require_new_report(&mut tx, actor, listing).await
+    }
+
+    async fn require_new_report(
+        &self,
+        db: &mut PgConnection,
+        actor: Uuid,
+        listing: Uuid,
+    ) -> Result<(), Error> {
+        let (owner, state) = lock_listing(db, listing).await?;
+        if actor == owner
+            || state != State::Active
+            || !self.views.listing_visible(db, listing).await?
+        {
+            return Err(Error::Denied);
+        }
+        let (pending, daily, duplicate): (i64, i64, bool) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE state='pending'),
+                    count(*) FILTER (WHERE created_at>clock_timestamp()-interval '1 day'),
+                    count(*) FILTER (WHERE state='pending' AND listing_id=$2)>0
+             FROM bazaar_reports WHERE reporter=$1",
+        )
+        .bind(actor)
+        .bind(listing)
+        .fetch_one(db)
+        .await?;
+        if pending >= 5 || daily >= 20 || duplicate {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
     /// Idempotency is bound to the reporter, listing, category and exact detail.
     pub async fn report(&self, actor: Uuid, input: ReportInput) -> Result<Uuid, Error> {
         self.enabled()?;
@@ -202,19 +241,8 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
                 Err(Error::IdempotencyConflict)
             };
         }
-        let (owner, state) = lock_listing(&mut tx, input.listing).await?;
-        if actor == owner
-            || state != State::Active
-            || !self.views.listing_visible(&mut tx, input.listing).await?
-        {
-            return Err(Error::Denied);
-        }
-        let (pending, daily): (i64,i64) = sqlx::query_as("SELECT count(*) FILTER(WHERE state='pending'), count(*) FILTER(WHERE created_at>clock_timestamp()-interval '1 day') FROM bazaar_reports WHERE reporter=$1")
-            .bind(actor).fetch_one(&mut *tx).await?;
-        let duplicate: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bazaar_reports WHERE reporter=$1 AND listing_id=$2 AND state='pending')").bind(actor).bind(input.listing).fetch_one(&mut *tx).await?;
-        if pending >= 5 || daily >= 20 || duplicate {
-            return Err(Error::Denied);
-        }
+        self.require_new_report(&mut tx, actor, input.listing)
+            .await?;
         sqlx::query("INSERT INTO bazaar_reports(id,listing_id,reporter,category,detail) VALUES($1,$2,$3,$4,$5)")
             .bind(input.id).bind(input.listing).bind(actor).bind(input.category).bind(input.detail).execute(&mut *tx).await?;
         tx.commit().await?;
@@ -354,7 +382,7 @@ impl ReportInput {
         valid_id(self.id)?;
         valid_id(self.listing)?;
         if !["fraud", "inappropriate", "other"].contains(&self.category.as_str())
-            || !text_valid(&self.detail, 10, 1000)
+            || !text_valid(&self.detail, 10, MAX_REPORT_DETAIL_CHARS)
         {
             return Err(Error::InvalidInput);
         }

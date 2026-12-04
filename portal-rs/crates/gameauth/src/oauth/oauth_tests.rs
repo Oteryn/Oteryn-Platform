@@ -62,6 +62,7 @@ impl Database {
 fn config() -> Config {
     Config {
         enabled: true,
+        game_ticket_enabled: true,
         clients: vec![Client {
             client_id: "native-test".into(),
             redirect_uris: vec!["http://127.0.0.1:43210/callback".into()],
@@ -540,6 +541,7 @@ async fn postgres_http_consent_and_oauth_envelopes() -> TestResult {
         account: Some(account),
         csrf: "a".repeat(64),
         language: "en".into(),
+        login_enabled: true,
     };
     let app = browser_routes(db.pool.clone(), config())
         .layer(Extension(browser.clone()))
@@ -700,6 +702,7 @@ async fn disabled_oauth_denies_without_database_access() -> TestResult {
             account: None,
             csrf: String::new(),
             language: "pl".into(),
+            login_enabled: true,
         }))
         .oneshot(Request::get("/oauth/authorize").body(Body::empty())?)
         .await?;
@@ -792,6 +795,7 @@ async fn browser_app(
         account: Some(account),
         csrf: "a".repeat(64),
         language: language.into(),
+        login_enabled: true,
     }));
     let app = app.layer(Extension(browser_proof(db, account, mfa).await?));
     Ok(match mfa {
@@ -872,6 +876,10 @@ async fn postgres_mfa_session_authorizes_exchanges_refreshes_and_verifies() -> T
 }
 
 fn assert_return(r: &axum::response::Response, path: &str, target: &str) -> TestResult {
+    let pending = r
+        .extensions()
+        .get::<PendingLogin>()
+        .ok_or("pending login")?;
     let (actual, query) = r.headers()["location"]
         .to_str()?
         .split_once('?')
@@ -879,8 +887,19 @@ fn assert_return(r: &axum::response::Response, path: &str, target: &str) -> Test
     assert_eq!(actual, path);
     assert_eq!(
         url::form_urlencoded::parse(query.as_bytes()).collect::<Vec<_>>(),
-        [("oauth_return".into(), target.into())]
+        [("native_login".into(), pending.id.to_string().into())]
     );
+    let decoded = |uri: &str| {
+        uri.split_once('?').map(|(route, query)| {
+            (
+                route.to_owned(),
+                url::form_urlencoded::parse(query.as_bytes())
+                    .into_owned()
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
+        })
+    };
+    assert_eq!(decoded(&pending.target), decoded(target));
     Ok(())
 }
 
@@ -893,21 +912,41 @@ async fn postgres_mfa_account_without_mfa_session_steps_up_without_a_code() -> T
     let other = db.account().await?;
     let fields = authorize_query();
     for (language, mfa, expected) in [
-        ("en", None, "/en/mfa/oauth"),
-        ("pl", Some(other), "/pl/mfa/oauth"),
-        ("//evil.example/x", None, "/pl/mfa/oauth"),
+        ("en", None, "/en/login"),
+        ("pl", Some(other), "/pl/login"),
+        ("//evil.example/x", None, "/pl/login"),
     ] {
         let app = browser_app(&db, account, language, mfa).await?;
-        let r = app
+        let response = app
             .clone()
             .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
             .await?;
-        assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
-        assert_return(&r, expected, &format!("/oauth/authorize?{fields}"))?;
-        assert_eq!(r.headers()["cache-control"], "no-store");
-        let r = approve_post(&app, &fields).await?;
-        assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
-        assert_return(&r, expected, &format!("/oauth/authorize?{fields}"))?;
+        for r in [response, approve_post(&app, &fields).await?] {
+            assert_eq!(r.status(), StatusCode::SEE_OTHER, "{language}");
+            assert_eq!(r.headers()["cache-control"], "no-store");
+            let pending = r
+                .extensions()
+                .get::<PendingLogin>()
+                .ok_or("pending MFA login")?;
+            assert_eq!(
+                r.headers()["location"],
+                format!("{expected}?native_login={}", pending.id)
+            );
+            assert_eq!(pending.step_up, Some(account));
+            assert_return(&r, expected, &format!("/oauth/authorize?{fields}"))?;
+            let query = pending
+                .target
+                .strip_prefix("/oauth/authorize?")
+                .ok_or("authorize path")?;
+            assert_eq!(
+                url::form_urlencoded::parse(query.as_bytes())
+                    .into_owned()
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+                url::form_urlencoded::parse(fields.as_bytes())
+                    .into_owned()
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            );
+        }
     }
     // A client-supplied MFA or return claim is never accepted.
     let app = browser_app(&db, account, "en", None).await?;
@@ -1155,6 +1194,7 @@ async fn consent_response(
         account: Some(db.account().await?),
         csrf: "a".repeat(64),
         language: language.into(),
+        login_enabled: true,
     };
     let app = browser_routes(db.pool.clone(), config())
         .layer(Extension(browser))
@@ -1258,6 +1298,170 @@ async fn postgres_code_exchange_on_selected_loopback_port() -> TestResult {
     );
     input.redirect_uri = a.redirect_uri;
     exchange(&db.pool, &config(), &input).await?;
+    db.close().await
+}
+
+#[tokio::test]
+async fn r2_native_authorize_when_browser_login_is_unavailable() -> TestResult {
+    let Some(db) = Database::open().await? else {
+        return Err("PostgreSQL required".into());
+    };
+    let path = format!("/oauth/authorize?{}", authorize_query());
+    for (login_enabled, expected) in [
+        (false, StatusCode::SERVICE_UNAVAILABLE),
+        (true, StatusCode::SEE_OTHER),
+    ] {
+        let app = browser_routes(db.pool.clone(), config()).layer(Extension(Browser {
+            account: None,
+            csrf: String::new(),
+            language: "en".into(),
+            login_enabled,
+        }));
+        let result = app
+            .clone()
+            .oneshot(Request::get(&path).body(Body::empty())?)
+            .await?;
+        assert_eq!(result.status(), expected);
+        assert_eq!(result.headers().contains_key("location"), login_enabled);
+        assert_eq!(
+            result.extensions().get::<PendingLogin>().is_some(),
+            login_enabled
+        );
+        assert_eq!(result.headers()["cache-control"], "no-store");
+        let invalid = app
+            .oneshot(Request::get("/oauth/authorize?state=bad").body(Body::empty())?)
+            .await?;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert!(!invalid.headers().contains_key("location"));
+    }
+    db.close().await
+}
+
+#[test]
+fn game_ticket_scope_follows_native_deployment_settings() -> TestResult {
+    let enabled = |pairs: &[(&str, &str)]| {
+        game_ticket_enabled(|key| {
+            pairs
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).into())
+        })
+    };
+    assert!(!enabled(&[
+        ("OTERYN_ENV", "testing"),
+        ("APP_ENV", "testing")
+    ]));
+    assert!(enabled(&[
+        ("OTERYN_ENV", "testing"),
+        ("PORTAL_GAME_TICKETS_ENABLED", "true"),
+    ]));
+    assert!(enabled(&[
+        ("OTERYN_ENV", "preprod"),
+        ("APP_ENV", "preproduction"),
+        ("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true"),
+    ]));
+    assert!(!enabled(&[
+        ("OTERYN_ENV", "testing"),
+        ("APP_ENV", "testing"),
+        ("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true"),
+        ("OTERYN_NATIVE_REMEMBERED_DEVICES_IDLE_SECONDS", "0"),
+    ]));
+    assert!(!enabled(&[
+        ("OTERYN_ENV", "production"),
+        ("APP_ENV", "testing"),
+        ("PORTAL_GAME_TICKETS_ENABLED", "true"),
+        ("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true"),
+    ]));
+    assert!(
+        !serde_json::from_str::<Config>(r#"{"enabled":true,"clients":[]}"#)?.game_ticket_enabled
+    );
+    assert!(
+        serde_json::from_str::<Config>(
+            r#"{"enabled":true,"clients":[],"game_ticket_enabled":true}"#
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_disabled_game_ticket_scope_refuses_consent_and_minting() -> TestResult {
+    let db = Database::open().await?.ok_or("test PostgreSQL required")?;
+    let account = db.account().await?;
+    let csrf = "a".repeat(64);
+    let disabled = Config {
+        game_ticket_enabled: false,
+        ..config()
+    };
+    let app = browser_routes_with(db.pool.clone(), disabled.clone(), Default::default())
+        .layer(Extension(Browser {
+            account: Some(account),
+            csrf: csrf.clone(),
+            language: "en".into(),
+            login_enabled: true,
+        }))
+        .layer(Extension(browser_proof(&db, account, None).await?));
+    let read_fields = query_fields(Authorization {
+        scope: ACCOUNT_READ_SCOPE.into(),
+        ..authorization()
+    });
+    for (fields, show_status, approve_status) in [
+        (
+            authorize_query(),
+            StatusCode::BAD_REQUEST,
+            StatusCode::BAD_REQUEST,
+        ),
+        (read_fields, StatusCode::OK, StatusCode::FOUND),
+    ] {
+        let shown = app
+            .clone()
+            .oneshot(Request::get(format!("/oauth/authorize?{fields}")).body(Body::empty())?)
+            .await?;
+        assert_eq!(shown.status(), show_status);
+        let approved = app
+            .clone()
+            .oneshot(
+                Request::post("/oauth/authorize")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "{fields}&_csrf={csrf}&decision=approve"
+                    )))?,
+            )
+            .await?;
+        assert_eq!(approved.status(), approve_status);
+        if approve_status == StatusCode::FOUND {
+            let url = url::Url::parse(approved.headers()["location"].to_str()?)?;
+            let (_, value) = url
+                .query_pairs()
+                .find(|(key, _)| key == "code")
+                .ok_or("missing code")?;
+            let input = TokenRequest {
+                code: value.into_owned(),
+                ..code_request()
+            };
+            let tokens = exchange(&db.pool, &disabled, &input).await?;
+            assert_eq!(tokens.scope, ACCOUNT_READ_SCOPE);
+            let rotated =
+                exchange(&db.pool, &disabled, &refresh_input(&tokens.refresh_token)).await?;
+            assert_eq!(rotated.scope, ACCOUNT_READ_SCOPE);
+        }
+    }
+    assert_eq!(codes(&db, account).await?, 1);
+    let existing_ticket_tokens = exchange(&db.pool, &config(), &code(&db, account).await?).await?;
+    let pending_ticket_code = code(&db, account).await?;
+    for input in [
+        pending_ticket_code,
+        refresh_input(&existing_ticket_tokens.refresh_token),
+    ] {
+        assert!(matches!(
+            exchange(&db.pool, &disabled, &input).await,
+            Err(Error::InvalidGrant)
+        ));
+        assert_eq!(
+            exchange(&db.pool, &config(), &input).await?.scope,
+            TICKET_SCOPE
+        );
+    }
     db.close().await
 }
 

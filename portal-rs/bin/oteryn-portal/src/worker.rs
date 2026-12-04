@@ -229,6 +229,7 @@ impl Cleanup for EnforcementExpiry {
 #[derive(Debug)]
 pub struct Registry {
     disabled: Vec<String>,
+    coin_refunds: Option<Arc<oteryn_payments::refund_policy::Dispatch>>,
     handlers: BTreeMap<String, Arc<dyn Handler>>,
     schedules: BTreeMap<String, i32>,
     execution_budget: Duration,
@@ -241,6 +242,7 @@ impl Default for Registry {
             // Keep this producer's mail on rollback builds without an invite
             // consumer. Registering the consumer re-enables claims for the kind.
             disabled: vec!["email.staff-invite".into()],
+            coin_refunds: None,
             handlers: BTreeMap::new(),
             schedules: BTreeMap::new(),
             execution_budget: Duration::from_secs(30),
@@ -250,6 +252,11 @@ impl Default for Registry {
     }
 }
 impl Registry {
+    #[cfg(test)]
+    pub(crate) fn handles(&self, kind: &str) -> bool {
+        self.handlers.contains_key(kind)
+    }
+
     /// Duplicate registrations are refused instead of silently changing ownership.
     pub fn register(&mut self, kind: &str, handler: Arc<dyn Handler>) -> Result<(), String> {
         if kind.trim().is_empty() || kind.len() > 128 || self.handlers.contains_key(kind) {
@@ -300,12 +307,17 @@ impl Registry {
             .connect_with((*pool.connect_options()).clone())
             .await?;
         begin_claim();
-        let jobs = outbox::claim_excluding_with_deadline(
+        let jobs = outbox::claim_filtered_with_deadline(
             pool,
             16,
             60,
             self.execution_budget,
             &self.disabled,
+            |query| {
+                if let Some(refunds) = &self.coin_refunds {
+                    refunds.restrict_claim(query);
+                }
+            },
         )
         .await?;
         let count = jobs.len();
@@ -556,7 +568,22 @@ fn register_playerdata_jobs(
 
 impl Handler for weekly::WeeklyEmail {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
-        Box::pin(async move { self.deliver_queued(job).await.map_err(|e| e.to_string()) })
+        Box::pin(async move {
+            match Handler::deliver(self, job).await? {
+                DeliveryOutcome::Complete => Ok(()),
+                DeliveryOutcome::Deferred => Err("weekly report source unavailable".into()),
+            }
+        })
+    }
+
+    fn deliver<'a>(&'a self, job: &'a Job) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            match weekly::WeeklyEmail::deliver_queued(self, job).await {
+                Ok(weekly::Delivery::Complete) => Ok(DeliveryOutcome::Complete),
+                Ok(weekly::Delivery::SourceUnavailable) => Ok(DeliveryOutcome::Deferred),
+                Err(error) => Err(error.to_string()),
+            }
+        })
     }
 }
 
@@ -587,7 +614,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
     if let Some(refunds) =
         oteryn_payments::refund_policy::Dispatch::configured_delivery(pool.clone(), lookup)
     {
-        registry.register(oteryn_payments::refund_policy::JOB_KIND, Arc::new(refunds))?;
+        let refunds = Arc::new(refunds);
+        registry.register(oteryn_payments::refund_policy::JOB_KIND, refunds.clone())?;
+        registry.coin_refunds = Some(refunds);
     }
     if let Some(recovery) =
         oteryn_payments::refund_policy::Dispatch::configured_recovery(pool.clone(), lookup)
@@ -783,6 +812,12 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             crate::game_routes::Configuration::from_env()?.enforcement_expiry_profiles()?;
         let character_expiry = (profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail))
             .then(|| enforcement::Expiry::new(pool.clone(), profiles));
+        let overdue = Arc::new(EnforcementOverdue(
+            oteryn_support::enforcement_overdue::Scan::new(pool.clone()),
+        ));
+        registry.cleanup(ENFORCEMENT_OVERDUE_JOB, 10, overdue.clone())?;
+        // Drain already queued work through the same durable scan.
+        registry.register(ENFORCEMENT_ALARM_JOB, Arc::new(CleanupHandler(overdue)))?;
         registry.cleanup(
             ENFORCEMENT_EXPIRY_JOB,
             10,
@@ -792,12 +827,6 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
                 character_expiry,
             }),
         )?;
-        let alarm = Arc::new(EnforcementOverdue(
-            oteryn_support::enforcement_overdue::Scan::new(pool.clone()),
-        ));
-        registry.cleanup(ENFORCEMENT_ALARM_JOB, 10, alarm.clone())?;
-        // Finish queued jobs from deployments that used the old schedule.
-        registry.register(ENFORCEMENT_OVERDUE_JOB, Arc::new(CleanupHandler(alarm)))?;
     }
     if let Some(worker) = oteryn_identity::email_change::Worker::configured(pool.clone())? {
         registry.cleanup("identity.email-change", 60, Arc::new(worker))?;
@@ -843,8 +872,9 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "email.verify",
         "email.account_exists",
         oteryn_admin::rbac::staff::MAIL_JOB,
-        // Preserve mail queued by the integration-19 producer during rollback.
+        // Preserve newer producers' rows if this worker is the rollback version.
         "email.staff-invite",
+        "operations.refresh-statistics",
         oteryn_notify::EMAIL_JOB,
         "operations.refresh-statistics",
         money_events::SCAN_JOB,
@@ -922,6 +952,64 @@ impl Registry {
 mod tests {
     include!("worker_tests.rs");
     include!("flag_boundary_tests.rs");
+
+    #[test]
+    fn reset_key_configuration_does_not_block_verification_delivery() -> TestResult {
+        const CHILD: &str = "PORTAL_TEST_WORKER_RESET_KEY";
+        const RESET_JOB: &str = "email.password-reset";
+        if let Ok(phase) = std::env::var(CHILD) {
+            return tokio::runtime::Runtime::new()?.block_on(async {
+                let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+                let registry = configured(pool).await?;
+                assert!(registry.handlers.contains_key("email.verify"));
+                assert!(registry.handlers.contains_key("email.account_exists"));
+                assert_eq!(registry.handlers.contains_key(RESET_JOB), phase == "valid");
+                assert_eq!(
+                    registry.disabled.iter().any(|kind| kind == RESET_JOB),
+                    phase != "valid"
+                );
+                assert_eq!(
+                    oteryn_identity::reset::DeliveryKey::configured_for_browser().is_some(),
+                    phase == "valid"
+                );
+                Ok(())
+            });
+        }
+        let valid = "ab".repeat(32);
+        for (phase, key) in [
+            ("missing", None),
+            ("malformed", Some("invalid")),
+            ("valid", Some(valid.as_str())),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command
+                .args([
+                    "--exact",
+                    "worker::tests::reset_key_configuration_does_not_block_verification_delivery",
+                ])
+                .env_clear()
+                .env(CHILD, phase)
+                .env("OTERYN_ACCOUNT_PASSWORD_RESET", "true")
+                .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test/")
+                .env("OTERYN_SMTP_HOST", "smtp.example.test")
+                .env("OTERYN_SMTP_USERNAME", "test")
+                .env("OTERYN_SMTP_PASSWORD", "test")
+                .env("OTERYN_SMTP_FROM", "portal@example.test")
+                .env("OTERYN_MAIL_FROM", "portal@example.test");
+            if let Some(key) = key {
+                command.env("OTERYN_RESET_DELIVERY_KEY", key);
+            }
+            let result = command.output()?;
+            assert!(
+                result.status.success(),
+                "{phase}: {} {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn postgres_stats_watches_pending_slot_survives_disable_and_resume() -> TestResult {
@@ -1360,6 +1448,12 @@ mod tests {
                 ])
                 .env(CHILD, "1")
                 .env("PORTAL_ACCOUNT_CLOSURE_ENABLED", "true")
+                .env("PORTAL_ACCOUNT_TERMINATION_ENABLED", "true")
+                .env("PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION", "3")
+                .env("OTERYN_ENV", "testing")
+                .env("OTERYN_ACCOUNT_LOGIN", "true")
+                .env("OTERYN_LCFA_ENABLED", "true")
+                .env("OTERYN_LCFA_SOURCE_AUTHORITY", "oteryn:portfolio")
                 .status()?;
             assert!(status.success(), "deletion page subprocess: {status}");
             return Ok(());

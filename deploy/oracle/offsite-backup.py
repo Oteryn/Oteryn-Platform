@@ -57,6 +57,10 @@ class BackupError(Exception):
     pass
 
 
+class BackupInterrupted(Exception):
+    pass
+
+
 class Group(NamedTuple):
     cluster: str
     kind: str
@@ -249,21 +253,27 @@ def platform_spool(directory):
     return spool(volume)
 
 
+def cluster_spool(cluster):
+    if cluster == 'game':
+        return spool('oteryn-oracle-game_game_backup')
+    return platform_spool(CONFIG)
+
+
 def spools():
-    return {
-        'platform': platform_spool(CONFIG),
-        'game': spool('oteryn-oracle-game_game_backup'),
-    }
+    return {cluster: cluster_spool(cluster) for cluster in CLUSTERS}
 
 
-def wal_groups(cluster, root):
+def wal_groups(cluster, root, *, on_missing_checksum=None):
     for path in sorted((root / 'wal').iterdir()):
         if not re.fullmatch(WAL, path.name) or not path.is_file():
             continue
         checksum = path.with_name(path.name + '.sha256')
         # The archiver publishes the checksum first. A final gzip with no checksum is damaged.
         if not checksum.is_file():
-            raise BackupError(f'missing checksum for {cluster}/wal/{path.name}')
+            identity = f'{cluster}/wal/{path.name}'
+            if on_missing_checksum is None or path.is_symlink() or os.path.lexists(checksum):
+                raise BackupError(f'missing checksum for {identity}')
+            on_missing_checksum(identity)
         stamp = dt.datetime.fromtimestamp(path.stat().st_mtime, UTC).strftime(FORMAT)
         yield Group(cluster, 'wal', path.name, stamp, path.parent, (path.name, checksum.name))
 
@@ -407,12 +417,13 @@ class Receipts:
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO receipts VALUES (?, ?, ?, ?)', item)
 
-    def verify(self, identity, plain, inventory):
+    def verify(self, identity, plain, inventory, *, destination=None):
         item = inventory.get(identity)
         if item is None:
             raise BackupError(f'backup is missing at destination: {identity}')
         if item.plain != plain or item != self.get(identity):
-            raise BackupError(f'receipt or plaintext checksum mismatch for {identity}')
+            prefix = f'{destination} ' if destination else ''
+            raise BackupError(f'{prefix}receipt or plaintext checksum mismatch for {identity}')
         return item
 
 
@@ -443,10 +454,24 @@ def retention(inventory, now, *, days=35, keep_monthly=True):
                 yield item
 
 
+def local_groups(cluster, root, *, on_missing_checksum):
+    groups = {}
+    for kind, candidates in (
+        ('wal', wal_groups(cluster, root, on_missing_checksum=on_missing_checksum)),
+        ('base', backup_groups(cluster, root, 'base')),
+        ('dump', backup_groups(cluster, root, 'dump')),
+    ):
+        completed = {group.identity: group for group in candidates}
+        if not completed:
+            raise BackupError(f'no completed {cluster} {kind} backups found')
+        groups.update(completed)
+    return groups
+
+
 def sync(scratch, receipts, result):
     remote = Remote()
     validate_recipient(config_value('age-recipient'))
-    sync_spools(spools(), remote, CONFIG / 'age-recipient', scratch, receipts, result)
+    sync_spools(dict.fromkeys(CLUSTERS), remote, CONFIG / 'age-recipient', scratch, receipts, result)
 
 
 def sync_platform(scratch, receipts, result):
@@ -478,16 +503,23 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
                  if key.split('/', 1)[0] in roots}
     now = dt.datetime.now(UTC)
     groups = {}
+    missing_checksums = set()
+    inventory_errors = {}
     for cluster, root in roots.items():
-        for kind, candidates in (
-            ('wal', wal_groups(cluster, root)),
-            ('base', backup_groups(cluster, root, 'base')),
-            ('dump', backup_groups(cluster, root, 'dump')),
-        ):
-            completed = {group.identity: group for group in candidates}
-            if not completed:
-                raise BackupError(f'no completed {cluster} {kind} backups found')
-            groups.update(completed)
+        try:
+            if root is None:
+                root = cluster_spool(cluster)
+            groups.update(local_groups(cluster, root, on_missing_checksum=missing_checksums.add))
+        except BackupError as error:
+            inventory_errors[cluster] = str(error)
+        except (OSError, ValueError, OverflowError) as error:
+            inventory_errors[cluster] = f'{cluster} spool inventory failed ({type(error).__name__})'
+    if inventory_errors:
+        result['inventory_errors'] = inventory_errors
+    if missing_checksums:
+        result['missing_wal_checksums'] = sorted(missing_checksums)
+        for identity in result['missing_wal_checksums']:
+            print(f'offsite-backup: missing checksum for {identity}', file=sys.stderr)
     projected = {
         identity: RemoteObject(identity, group.stamp, '', '')
         for identity, group in groups.items()
@@ -500,6 +532,13 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
         if group.identity in expired:
             continue
         previous = receipts.get(group.identity)
+        if group.identity in missing_checksums:
+            if previous is None:
+                raise BackupError(f'missing checksum for {group.identity} and no R2 receipt')
+            # A receipt is recorded before upload, so also check the remote bytes.
+            item = receipts.verify(group.identity, previous.plain, inventory)
+            remote.verify(item, scratch)
+            continue
         # Published spool groups are immutable. Avoid re-reading every base
         # and dump on every minute's WAL copy. The drill checks recovered bytes.
         if not verify_local_existing and previous and group.identity in inventory:
@@ -513,6 +552,9 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
         else:
             inventory[group.identity] = publish(group, plain, receipts, remote, scratch, recipient)
             uploads[group.cluster] += 1
+    # Keep remote retention fail-closed when any local inventory is incomplete.
+    if inventory_errors:
+        raise BackupError('; '.join(inventory_errors.values()))
     deletions = list(retention(inventory, now, **retention_options))
     for item in deletions:
         receipts.verify(item.identity, item.plain, inventory)
@@ -525,7 +567,7 @@ def sync_spools(roots, remote, recipient, scratch, receipts, result,
 
 
 def interrupted(_signal, _frame):
-    raise BackupError('backup job interrupted')
+    raise BackupInterrupted('backup job interrupted')
 
 
 def run_job(name, operation, *, state=None, lock_name='lock'):
@@ -541,7 +583,7 @@ def run_job(name, operation, *, state=None, lock_name='lock'):
                 with contextlib.closing(sqlite3.connect(state / 'receipts.sqlite3')) as db:
                     operation(Path(directory), Receipts(db), result)
         result['ok'] = True
-    except BackupError as error:
+    except (BackupError, BackupInterrupted) as error:
         result['error'] = str(error)
     except (Exception, KeyboardInterrupt) as error:
         result['error'] = f'job failed ({type(error).__name__})'

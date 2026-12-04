@@ -1112,11 +1112,14 @@ async fn postgres_catalog_activation_requires_matching_request_and_distinct_appr
         );
     }
     let request: Uuid =
-        sqlx::query_scalar("SELECT request_id FROM store_catalog_activation_requests")
+        sqlx::query_scalar("SELECT request_id FROM store_catalog_browser_activation_requests")
             .fetch_one(&h.pool)
             .await
             .unwrap();
-    assert_eq!(h.count("store_catalog_activation_requests").await, 1);
+    assert_eq!(
+        h.count("store_catalog_browser_activation_requests").await,
+        1
+    );
 
     let approval_page = to_bytes(get(1).await.unwrap().into_body(), 200_000)
         .await
@@ -1294,7 +1297,7 @@ async fn postgres_catalog_rolls_back_an_older_revision_with_approval_and_generat
             StatusCode::SEE_OTHER
         );
         let id: Uuid = sqlx::query_scalar(
-            "SELECT request_id FROM store_catalog_activation_requests
+            "SELECT request_id FROM store_catalog_browser_activation_requests
              WHERE generation=$1 AND catalog_revision=$2",
         )
         .bind(generation.parse::<i64>().unwrap())

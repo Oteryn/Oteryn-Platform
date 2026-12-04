@@ -99,7 +99,36 @@ async fn item_scenario(gold: bool) {
         crate::State::Active,
         "custody return is still pending"
     );
-    let returning = newest_intent(&db, listing, Command::Return).await;
+    complete_item_return(&db, listing).await;
+    let a = db.runtime.authority();
+    for _ in 0..2 {
+        db.runtime.tick().await.unwrap();
+        let state: crate::State =
+            sqlx::query_scalar("SELECT state FROM bazaar_listings WHERE id=$1")
+                .bind(listing)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(state, crate::State::Cancelled);
+        assert_eq!(count(&db, listing, Command::Return).await, 1);
+        if gold {
+            assert_eq!(count(&db, listing, Command::Release).await, 1);
+            let mut tx = db.pool.begin().await.unwrap();
+            assert_eq!(
+                runtime::gold::current_hold(a, &mut tx, listing, uid("13"), None)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .amount,
+                0
+            );
+        }
+    }
+    db.end().await;
+}
+
+async fn complete_item_return(db: &BrowserFixture, listing: Uuid) {
+    let returning = newest_intent(db, listing, Command::Return).await;
     let op = text(&returning.value, "operation_id").unwrap();
     let mut tx = db.pool.begin().await.unwrap();
     let now = runtime::now(&mut tx).await.unwrap();
@@ -141,30 +170,105 @@ async fn item_scenario(gold: bool) {
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    for _ in 0..2 {
+}
+
+#[tokio::test]
+async fn r2_auction_close_returns_item_and_releases_ineligible_winner_once() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    for gold in [false, true] {
+        let db = if gold {
+            BrowserFixture::new().await
+        } else {
+            expired_item_with_bid(1).await
+        };
+        let listing = uid("20");
+        let buyer = uid("13");
+        let hold = Uuid::now_v7();
+        if gold {
+            let mut tx = db.pool.begin().await.unwrap();
+            gold_fact(&mut tx, Command::Hold, 10, listing, hold, (0, 1, 12000)).await;
+            sqlx::query("UPDATE bazaar_game_issuer SET source_revision=10")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE bazaar_listings SET currency='gold',leader=$2,leader_max=12000,
+                         reservation=id,ends_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+            )
+            .bind(listing)
+            .bind(buyer)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+            .bind(buyer)
+            .execute(&db.pool)
+            .await
+            .unwrap();
         db.runtime.tick().await.unwrap();
-        let state: crate::State =
-            sqlx::query_scalar("SELECT state FROM bazaar_listings WHERE id=$1")
+
+        if gold {
+            let release = newest_intent(&db, listing, Command::Release).await;
+            db.runtime.tick().await.unwrap();
+            assert_eq!(count(&db, listing, Command::Release).await, 1);
+            assert_eq!(count(&db, listing, Command::Return).await, 0);
+            assert_eq!(text(&release.value, "release_reason").unwrap(), "CANCELLED");
+            let mut tx = db.pool.begin().await.unwrap();
+            let now = runtime::now(&mut tx).await.unwrap();
+            let facts = format!(
+                r#"{{"hold_id":"{hold}","hold_revision":"2","released_amount":"12000","remaining_held":"0","hold_state":"RELEASED"}}"#
+            );
+            committed_fact(db.runtime.authority(), &mut tx, &release, &facts, now).await;
+            // Reinstatement cannot switch a persisted return back into a sale.
+            sqlx::query("UPDATE accounts SET status='active' WHERE id=$1")
+                .bind(buyer)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            db.runtime.tick().await.unwrap();
+        } else {
+            let reserved: i64 = sqlx::query_scalar(
+                "SELECT amount FROM bazaar_coin_holds WHERE id=$1 AND account_id=$2",
+            )
+            .bind(listing)
+            .bind(buyer)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            assert_eq!(reserved, 0);
+        }
+        for _ in 0..2 {
+            db.runtime.tick().await.unwrap();
+            assert_eq!(count(&db, listing, Command::Return).await, 1);
+            assert_eq!(count(&db, listing, Command::Deliver).await, 0);
+        }
+        complete_item_return(&db, listing).await;
+        for _ in 0..2 {
+            db.runtime.tick().await.unwrap();
+        }
+        let (state, leader): (crate::State, Option<Uuid>) =
+            sqlx::query_as("SELECT state,leader FROM bazaar_listings WHERE id=$1")
                 .bind(listing)
                 .fetch_one(&db.pool)
                 .await
                 .unwrap();
-        assert_eq!(state, crate::State::Cancelled);
+        assert_eq!((state, leader), (crate::State::Cancelled, None));
+        let sales: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM bazaar_settlements WHERE listing_id=$1)
+                  + (SELECT count(*) FROM bazaar_authority_gold_sales WHERE listing_id=$1)",
+        )
+        .bind(listing)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(sales, 0);
         assert_eq!(count(&db, listing, Command::Return).await, 1);
-        if gold {
-            assert_eq!(count(&db, listing, Command::Release).await, 1);
-            let mut tx = db.pool.begin().await.unwrap();
-            assert_eq!(
-                runtime::gold::current_hold(a, &mut tx, listing, uid("13"), None)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .amount,
-                0
-            );
-        }
+        assert_eq!(count(&db, listing, Command::Release).await, i64::from(gold));
+        db.end().await;
     }
-    db.end().await;
 }
 
 #[tokio::test]

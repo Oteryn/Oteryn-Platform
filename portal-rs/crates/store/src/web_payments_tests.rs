@@ -26,12 +26,38 @@ fn package_configuration_fails_closed() {
 }
 #[tokio::test]
 async fn postgres_payment_intent_replay_conflict_and_interrupted_claim() -> TestResult {
-    browser_payment_replay(false).await
+    browser_payment_replay_in_testing_env(false).await
 }
 
 #[tokio::test]
 async fn postgres_browser_checkout_retries_exhausted_wallet_credit() -> TestResult {
-    browser_payment_replay(true).await
+    browser_payment_replay_in_testing_env(true).await
+}
+
+async fn browser_payment_replay_in_testing_env(retry_dead: bool) -> TestResult {
+    const CHILD: &str = "PORTAL_TEST_BROWSER_PAYMENT_REPLAY";
+    if std::env::var_os(CHILD).is_some() {
+        return browser_payment_replay(retry_dead).await;
+    }
+    let test = if retry_dead {
+        "shop_web::tests::postgres_browser_checkout_retries_exhausted_wallet_credit"
+    } else {
+        "shop_web::tests::postgres_payment_intent_replay_conflict_and_interrupted_claim"
+    };
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test])
+        .env(CHILD, "1")
+        .env("OTERYN_ENV", "testing")
+        .env("OTERYN_SHOP_TEST_PAYMENTS_ENABLED", "true")
+        .env("OTERYN_WALLET_ENABLED", "true")
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
 }
 
 async fn browser_payment_replay(retry_dead: bool) -> TestResult {
@@ -410,7 +436,7 @@ async fn checkout_and_webhook_routes_absent_outside_testing_gate() -> TestResult
     use tower::ServiceExt;
     let pool = oteryn_db::lazy_pool("postgres://unused:unused@127.0.0.1:1/unused")?;
     for (testing, enabled) in [(false, false), (false, true), (true, false)] {
-        let app = router_for(pool.clone(), testing, enabled);
+        let app = router_for(pool.clone(), testing, enabled, Default::default());
         for method in [axum::http::Method::GET, axum::http::Method::POST] {
             let response = app
                 .clone()
@@ -1293,6 +1319,19 @@ async fn postgres_competing_checkout_decisions_conflict_and_winner_replays() -> 
             .await?;
     assert_eq!(decisions, 1);
 
+    let paid_intent = topups
+        .create(account, Uuid::now_v7(), "fixture".into())
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    for _ in 0..2 {
+        let checkout = topups
+            .checkout(account, paid_intent, Some("pay".into()))
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("missing paid checkout")?;
+        assert_eq!(checkout.status, "checkout-succeeded");
+    }
+
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
@@ -1368,7 +1407,7 @@ async fn postgres_signed_test_topup_requires_topups_and_wallet_to_settle() -> Te
             .body(Body::from(body.clone()))
     };
     let app = |disabled| {
-        router_for_lookup(pool.clone(), true, true, |name| {
+        router_for_lookup(pool.clone(), true, true, Default::default(), |name| {
             if disabled == Some(name) {
                 return None;
             }

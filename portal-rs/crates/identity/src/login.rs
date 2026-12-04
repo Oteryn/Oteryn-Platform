@@ -10,6 +10,58 @@ use sqlx::PgPool;
 // SOURCE: app/Http/Requests/Identity/LoginIdentityRequest.php; non-credential timing fixture.
 const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$M0Iyek83amFsS1J0cWNnLg$5wDTmQ1PJJorXDWlZfJnbjZkEATuPz4DMxaPpZ9azV0";
 
+pub fn enabled() -> bool {
+    std::env::var("OTERYN_ACCOUNT_LOGIN").as_deref() == Ok("true")
+}
+
+/// Availability of the public browser sign-in route.
+#[derive(Clone, Copy, Debug)]
+pub struct BrowserLogin(pub bool);
+
+impl BrowserLogin {
+    pub fn configured() -> Self {
+        Self(enabled())
+    }
+}
+
+#[derive(askama::Template)]
+#[template(
+    source = r#"<!doctype html><html lang="{{ lang }}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head><body class="op-theme"><main class="op-card op-stack"><h1>{{ title }}</h1><p role="status">{{ message }}</p></main></body></html>"#,
+    ext = "html"
+)]
+struct RecoveryCompletion<'a> {
+    lang: &'a str,
+    title: &'a str,
+    message: &'a str,
+}
+
+pub fn recovery_completion(
+    lang: &str,
+    title: &str,
+    message: &str,
+) -> Result<axum::response::Response, axum::http::StatusCode> {
+    use askama::Template;
+    use axum::{
+        http::{StatusCode, header},
+        response::{Html, IntoResponse},
+    };
+    let html = RecoveryCompletion {
+        lang,
+        title,
+        message,
+    }
+    .render()
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        Html(html),
+    )
+        .into_response())
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Credentials {
@@ -118,8 +170,10 @@ async fn verify_authorized(
     }))
 }
 
-/// Session key for checkout, weekly reports and OAuth returns from pre-upgrade sessions.
+/// Session key for checkout, character creation, weekly reports and pre-upgrade OAuth continuations.
 pub const RETURN_KEY: &str = "oauth_return";
+/// The most recent native attempt, used across signup and verification.
+pub const NATIVE_RETURN_KEY: &str = "native_oauth_return";
 /// The OAuth pages a login returns to: the authorize route and the native
 /// login challenge page (`OTERYN_NATIVE_LOGIN_CHALLENGE_V1`).
 const RETURNS: [&str; 2] = ["/oauth/authorize?", "/oauth/challenge?"];

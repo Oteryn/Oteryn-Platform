@@ -1,6 +1,6 @@
 use super::{
-    MAX_PAGE, Options, display_date, escape, excerpt, label, language, tag_valid, translation,
-    unavailable,
+    MAX_PAGE, Options, PublicOrigin, display_date, escape, excerpt, label, language, tag_valid,
+    translation, unavailable,
 };
 use askama::Template;
 use axum::{
@@ -9,15 +9,11 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
 };
-use oteryn_web::Language;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 const PAGE_SIZE: i64 = 10;
 const FEED_SIZE: i64 = 30;
-
-#[derive(Clone)]
-pub(super) struct FeedOrigin(pub(super) String);
 
 #[derive(Clone, Copy)]
 enum Section {
@@ -328,11 +324,10 @@ pub(super) async fn index(
     headers: HeaderMap,
     query: Result<Query<Options>, QueryRejection>,
 ) -> Response {
-    let lang = match query.as_ref().ok().and_then(|q| q.lang.as_deref()) {
-        Some("en") => "en",
-        Some("pl") => "pl",
-        _ => Language::negotiate(&headers).code(),
-    };
+    let lang = super::public_language(
+        query.as_ref().ok().and_then(|q| q.lang.as_deref()),
+        &headers,
+    );
     archive_response(lang, Section::News, query, &pool).await
 }
 
@@ -365,7 +360,7 @@ fn xml(value: &str) -> String {
 pub(super) async fn rss(
     State(pool): State<PgPool>,
     Path(lang): Path<String>,
-    Extension(origin): Extension<FeedOrigin>,
+    Extension(origin): Extension<PublicOrigin>,
 ) -> Result<Response, StatusCode> {
     use std::fmt::Write;
 

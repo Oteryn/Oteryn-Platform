@@ -123,3 +123,5 @@ deposit-waived = Zwolniono z kaucji
 deposit-refunded = Zwrócono kaucję
 deposit-retained = Zatrzymano kaucję
 deposit-charged = Pobrano kaucję
+auction-type = Rodzaj aukcji
+character-coins-unavailable = Aukcje postaci za monety są obecnie niedostępne.

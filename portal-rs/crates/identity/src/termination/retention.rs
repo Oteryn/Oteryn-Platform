@@ -54,6 +54,10 @@ impl Retention {
         .bind(limit)
         .execute(&self.0)
         .await?;
+        sqlx::query("SELECT platform_detach_tax_billing($1)")
+            .bind(limit)
+            .execute(&self.0)
+            .await?;
         sqlx::query("SELECT platform_expire_tax_billing($1)")
             .bind(limit)
             .execute(&self.0)

@@ -17,3 +17,4 @@ confirm = Aktywuj klucz
 generate = Wygeneruj nowy klucz
 revoke = Unieważnij klucz
 recovered = Konto zostało odzyskane. Zaloguj się nowym hasłem.
+recovery-completed = Konto zostało odzyskane. Twoje nowe hasło jest aktywne.

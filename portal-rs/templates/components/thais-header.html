@@ -151,7 +151,7 @@
             {% include "components/thais-account-links.html" %}
           </details>
           {% endif %}
-          {% else if chrome.login_mounted %}
+          {% else %}
           <form action="/{{ chrome.lang }}/logout" method="post"><input type="hidden" name="_csrf" value="{{ chrome.csrf() }}"><button class="om-login" type="submit">{{ chrome.text("shell-logout") }}</button></form>
           {% endif %}
         {% else %}

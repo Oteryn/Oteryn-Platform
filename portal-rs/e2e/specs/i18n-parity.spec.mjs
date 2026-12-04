@@ -1309,6 +1309,14 @@ for (const { actor, group } of crawls) {
           url.searchParams.set('lang', locale);
         }
         await waitForWikiBudget(target, 2);
+        if (url.pathname.endsWith('/verify-email')) {
+          await expect.poll(async () => {
+            const [budget] = await query(
+              "SELECT COALESCE(max(count),0) AS used FROM web_rate_limits WHERE limiter_name='identity-verification-source' AND window_start=date_trunc('minute',clock_timestamp())",
+            );
+            return Number(budget.used);
+          }, {timeout: 65_000, intervals: [1000]}).toBeLessThanOrEqual(7);
+        }
         const accountOverview = group === 'account' && url.pathname === '/account';
         if (accountOverview) await ensureFreshOwnership();
         if (group === 'account' && url.pathname === publicProfile) {
@@ -1316,6 +1324,17 @@ for (const { actor, group } of crawls) {
           await publishPublicProfileWatermark();
         }
         if (url.pathname === `/${locale}/characters/missing-e2e`) await publishPublicProfileWatermark();
+        if (url.pathname === `/${locale}/stats/characters/${missingSampleId}/experience` && status === 503) {
+          await expect.poll(async () => {
+            const [projection] = await query(`SELECT EXISTS (
+              SELECT 1 FROM public_snapshots w JOIN public_projection_state s ON s.id=1 AND w.epoch=s.highest_epoch
+              WHERE w.family='character_profile' AND w.is_watermark AND w.subject=''
+                AND w.watermark BETWEEN floor(extract(epoch FROM statement_timestamp()))::bigint-29
+                                    AND floor(extract(epoch FROM statement_timestamp()))::bigint+1
+            ) AS fresh`);
+            return projection.fresh;
+          }, {timeout: 35_000, intervals: [1000]}).toBe(false);
+        }
         const missingOwnedProfile = actor === 'player' && missingProfiles.includes(url.pathname);
         if (missingOwnedProfile) {
           if (!ownedProfileChecked) {

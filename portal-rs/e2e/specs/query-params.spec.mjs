@@ -191,7 +191,22 @@ async function inspectDocument(page, html, url, parameter, noticeSelector = 'mai
   }, {html, url, parameter, noticeSelector});
 }
 
+async function waitForPublicGameDataBudget(target) {
+  const {pathname} = new URL(target, 'https://localhost');
+  if (!/^\/(?:highscores|news|(?:en|pl)\/(?:news|events|rankings\/[^/]+))$/.test(pathname)) return;
+  await expect.poll(async () => {
+    const [{exhausted}] = await query(`SELECT EXISTS (
+      SELECT 1 FROM web_rate_limits
+      WHERE limiter_name = 'public-game-data'
+        AND window_start = date_trunc('minute', statement_timestamp())
+        AND count >= limit_threshold
+    ) AS exhausted`);
+    return exhausted;
+  }, {timeout: 65_000, intervals: [1000]}).toBe(false);
+}
+
 async function readResponse(page, target, locale, browserNavigation, accept) {
+  await waitForPublicGameDataBudget(target);
   if (browserNavigation) {
     const response = await page.goto(target, {waitUntil: 'domcontentloaded'});
     return {
@@ -367,7 +382,8 @@ test('wiki landing and entity aliases reject impossible pagination', async ({pag
   }
 });
 
-test.beforeAll(async ({request}) => {
+test.beforeAll(async ({request}, info) => {
+  info.setTimeout(90_000);
   // Prime the serving process and its database pool before measuring probes.
   await expect.poll(async () => {
     const response = await request.get('/readyz');
@@ -377,6 +393,7 @@ test.beforeAll(async ({request}) => {
       await response.dispose();
     }
   }).toBe(200);
+  await waitForPublicGameDataBudget('/en/news');
   const response = await request.get('/en/news');
   try {
     expect(response.status(), 'editorial path warmed').toBe(200);
@@ -441,6 +458,7 @@ async function seedPlayer(locale) {
 
 async function result(page, target, locale, database) {
   await waitForWikiBudget(target, 1, database);
+  await waitForPublicGameDataBudget(target);
   const response = await page.goto(target, {waitUntil: 'domcontentloaded'});
   expect(response.status(), new URL(response.url()).pathname).toBe(200);
   await expect(page.locator('html')).toHaveAttribute('lang', locale);

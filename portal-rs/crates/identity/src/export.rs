@@ -30,14 +30,14 @@ impl ExportConfig {
 
 const MAX_JOURNAL_EXPORT_BYTES: usize = 16 * 1024 * 1024;
 
+pub type JournalSnapshotFuture<'a> =
+    futures_util::future::BoxFuture<'a, Result<JournalSnapshot, JournalSourceError>>;
+
 /// The owner projection source must enforce the current privacy, ownership,
 /// retention and restore fences for each family. Return only the closed
 /// owner-facing projections and their unavailable, stale and gap labels.
 pub trait JournalSource: Send + Sync + 'static {
-    fn snapshot(
-        &self,
-        owner: Uuid,
-    ) -> futures_util::future::BoxFuture<'_, Result<JournalSnapshot, JournalSourceError>>;
+    fn snapshot(&self, owner: Uuid) -> JournalSnapshotFuture<'_>;
 }
 
 #[derive(Debug, thiserror::Error)]

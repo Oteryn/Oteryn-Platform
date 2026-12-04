@@ -58,9 +58,9 @@ async fn postgres_configured_character_issuance_and_typed_appeals() -> TestResul
 }
 
 #[tokio::test]
-async fn postgres_closing_report_preserves_private_notes() -> TestResult {
+async fn postgres_report_close_workflow_preserves_private_notes() -> TestResult {
     configured_staff_fixture(
-        "postgres_closing_report_preserves_private_notes",
+        "postgres_report_close_workflow_preserves_private_notes",
         Some("report_close"),
     )
     .await
@@ -84,10 +84,28 @@ async fn postgres_permanent_sanction_expiry_conflict() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_closing_report_preserves_private_notes() -> TestResult {
+    configured_staff_fixture(
+        "postgres_closing_report_preserves_private_notes",
+        Some("notes"),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn postgres_staff_game_issuance_uses_configured_profiles() -> TestResult {
     configured_staff_fixture(
         "postgres_staff_game_issuance_uses_configured_profiles",
         Some("issue"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_configured_character_issuance_and_scoped_typed_appeals() -> TestResult {
+    configured_staff_fixture(
+        "postgres_configured_character_issuance_and_scoped_typed_appeals",
+        Some("typed"),
     )
     .await
 }
@@ -103,10 +121,28 @@ async fn postgres_staff_character_detail_uses_current_game_outcome_and_typed_wri
 }
 
 #[tokio::test]
+async fn postgres_report_review_preserves_category_and_atlas_publication() -> TestResult {
+    configured_staff_fixture(
+        "postgres_report_review_preserves_category_and_atlas_publication",
+        Some("report-review"),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn postgres_typed_character_revocation_uses_typed_writer() -> TestResult {
     configured_staff_fixture(
         "postgres_typed_character_revocation_uses_typed_writer",
         Some("typed_revoke"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn postgres_localized_staff_mutates_suspended_owner_ticket() -> TestResult {
+    configured_staff_fixture(
+        "postgres_localized_staff_mutates_suspended_owner_ticket",
+        Some("suspended-ticket"),
     )
     .await
 }
@@ -158,6 +194,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             .env("OTERYN_LK_STAFF_SUPPORT_FIXTURE", "1")
             .env("OTERYN_ADMIN_PANEL", "true")
             .env("OTERYN_ADMIN_HOST", "staff.test")
+            .env("OTERYN_PUBLIC_ORIGIN", "https://portal.test")
             .env("OTERYN_SUPPORT_TICKETS", "true")
             .env("OTERYN_REPORTS_ENABLED", "true")
             .env("OTERYN_MFA_KEY", "07".repeat(32))
@@ -252,6 +289,11 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
         "PORTAL_STAFF_ENFORCEMENT_POLICY_REVISION" if scenario == Some("issue") => Some("7".into()),
         // Synthetic test keys; grant checks never decrypt the fixture secret.
         "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
+        "PORTAL_GAME_ENFORCEMENT_ENABLED" if scenario == Some("typed") => Some("true".into()),
+        "PORTAL_GAME_ENFORCEMENT_PROFILES" if scenario == Some("typed") => {
+            Some(r#"["MUTE"]"#.into())
+        }
+        "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION" if scenario == Some("typed") => Some("9".into()),
         "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" => Some("k".repeat(32)),
         "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => Some("https://portal.test/unsubscribe".to_owned()),
         _ => None,
@@ -262,7 +304,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             "OTERYN_NOTIFY_UNSUBSCRIBE_KEY" | "OTERYN_NOTIFY_UNSUBSCRIBE_URL" => None,
             _ => lookup(key),
         };
-        let app = configured_staff_router_from(pool.clone(), &without_mail)
+        let app = configured_staff_router_from(pool.clone(), &without_mail, false)
             .map_err(|error| error.to_string())?;
         for (path, expected) in [
             (
@@ -400,15 +442,64 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             .await?;
         return result;
     }
-    let app =
-        configured_staff_router_from(pool.clone(), &lookup).map_err(|error| error.to_string())?;
+    let app = configured_staff_router_from(
+        pool.clone(),
+        &lookup,
+        matches!(scenario, Some("typed" | "issue" | "character")),
+    )
+    .map_err(|error| error.to_string())?;
+    if matches!(
+        scenario,
+        Some("notes" | "typed" | "report-review" | "suspended-ticket")
+    ) {
+        match scenario {
+            Some("notes") => {
+                report_closure_notes(&pool, app, &host, &cookie, &csrf, owner, report).await?
+            }
+            Some("typed") => {
+                let unavailable = configured_staff_router_from(pool.clone(), &lookup, false)
+                    .map_err(|error| error.to_string())?;
+                typed_issuance_and_appeals(
+                    &pool,
+                    (app, unavailable),
+                    &host,
+                    &cookie,
+                    &csrf,
+                    staff,
+                    owner,
+                )
+                .await?
+            }
+            Some("report-review") => {
+                let disabled = configured_staff_router_from(
+                    pool.clone(),
+                    &|key| {
+                        if key == "OTERYN_REPORTS_ENABLED" {
+                            None
+                        } else {
+                            lookup(key)
+                        }
+                    },
+                    false,
+                )
+                .map_err(|error| error.to_string())?;
+                report_review(&pool, app, disabled, (&host, &cookie, &csrf), owner, report).await?;
+            }
+            _ => localized_suspended_ticket(&pool, (&host, &cookie, &csrf), owner, ticket).await?,
+        }
+        pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        return Ok(());
+    }
     if matches!(scenario, Some("issue" | "character")) {
         let fixture = CharacterStaff {
-            app,
+            app: app.clone(),
             pool: pool.clone(),
-            host,
-            cookie,
-            csrf,
+            host: host.clone(),
+            cookie: cookie.clone(),
+            csrf: csrf.clone(),
             owner,
         };
         if scenario == Some("issue") {
@@ -477,7 +568,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
             "PORTAL_GAME_ENFORCEMENT_PROFILES" => Some(r#"["MUTE"]"#.into()),
             _ => lookup(key),
         };
-        let enabled_app = configured_staff_router_from(pool.clone(), &enforcement_lookup)
+        let enabled_app = configured_staff_router_from(pool.clone(), &enforcement_lookup, true)
             .map_err(|error| error.to_string())?;
         check_report_sanction_links(
             &pool,
@@ -572,7 +663,7 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
                 Ok(())
             })
         }).connect(&url).await?;
-        let concurrent_app = configured_staff_router_from(concurrent_pool.clone(), &lookup)
+        let concurrent_app = configured_staff_router_from(concurrent_pool.clone(), &lookup, false)
             .map_err(|e| e.to_string())?;
         for enforcement in [false, true] {
             let mut fence = concurrent_pool.begin().await?;
@@ -1345,6 +1436,533 @@ async fn configured_staff_fixture(test_name: &str, scenario: Option<&str>) -> Te
     eprintln!("{test_name} duration: {:?}", started.elapsed());
     Ok(())
 }
+async fn report_review(
+    pool: &PgPool,
+    enabled: Router,
+    disabled: Router,
+    (host, cookie, csrf): (&str, &str, &str),
+    owner: Uuid,
+    report: Uuid,
+) -> TestResult {
+    let publication = Uuid::now_v7();
+    sqlx::query("INSERT INTO world_versions(id,source_commit,status) VALUES ($1,$2,'ready')")
+        .bind(publication)
+        .bind("a".repeat(40))
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE player_reports SET category='cheating' WHERE id=$1")
+        .bind(report)
+        .execute(pool)
+        .await?;
+    let atlas: Uuid = sqlx::query_scalar(
+        "INSERT INTO atlas_map_reports(account_id,x,y,floor,description,world_version_id)
+         VALUES($1,12,34,7,'Incorrect trail marker',$2) RETURNING id",
+    )
+    .bind(owner)
+    .bind(publication)
+    .fetch_one(pool)
+    .await?;
+    let get = |app: &Router, path: String| {
+        Ok::<_, axum::http::Error>(
+            app.clone().oneshot(
+                Request::get(path)
+                    .header("host", host)
+                    .header("cookie", cookie)
+                    .body(Body::empty())?,
+            ),
+        )
+    };
+    let queue = "/admin/moderation/reports";
+    let listing = get(&disabled, queue.to_owned())?.await?;
+    assert_eq!(listing.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(listing.into_body(), 100000).await?.to_vec())?;
+    assert!(html.contains(&format!("{queue}/{atlas}")));
+    assert!(!html.contains(&format!("{queue}/{report}")));
+    let atlas_detail = get(&disabled, format!("{queue}/{atlas}"))?.await?;
+    assert_eq!(atlas_detail.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(atlas_detail.into_body(), 100000).await?.to_vec())?;
+    assert!(html.contains(&format!("<code>{publication}</code>")));
+    assert_eq!(
+        get(&disabled, format!("{queue}/{report}"))?.await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    let player_detail = get(&enabled, format!("{queue}/{report}"))?.await?;
+    assert_eq!(player_detail.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(player_detail.into_body(), 100000).await?.to_vec())?;
+    assert!(html.contains("<dd>cheating</dd>"));
+
+    let form =
+        "lock_version=1&action=moderate&status=actioned&public_outcome=Fixed&moderator_notes=";
+    for (token, id, expected) in [
+        ("invalid", atlas, StatusCode::FORBIDDEN),
+        (csrf, report, StatusCode::NOT_FOUND),
+        (csrf, atlas, StatusCode::SEE_OTHER),
+        (csrf, atlas, StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            staff_post(
+                disabled.clone(),
+                host,
+                cookie,
+                token,
+                "moderation/reports",
+                id,
+                form
+            )
+            .await?,
+            expected,
+        );
+    }
+    let (status, outcome): (String, String) =
+        sqlx::query_as("SELECT status,public_outcome FROM atlas_map_reports WHERE id=$1")
+            .bind(atlas)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!((status.as_str(), outcome.as_str()), ("resolved", "Fixed"));
+    Ok(())
+}
+
+async fn localized_suspended_ticket(
+    pool: &PgPool,
+    (host, cookie, csrf): (&str, &str, &str),
+    owner: Uuid,
+    ticket: Uuid,
+) -> TestResult {
+    let app = web::configured_router(pool.clone()).map_err(|error| error.to_string())?;
+    sqlx::query("UPDATE accounts SET status='suspended',locale='pl' WHERE id=$1")
+        .bind(owner)
+        .execute(pool)
+        .await?;
+    let post = |path, token, form| {
+        Ok::<_, axum::http::Error>(
+            app.clone().oneshot(
+                Request::post(format!("/pl/admin/support/tickets/{ticket}/{path}"))
+                    .header("host", host)
+                    .header("origin", format!("https://{host}"))
+                    .header("cookie", cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [127, 0, 0, 1],
+                        10001,
+                    ))))
+                    .body(Body::from(format!("_csrf={token}&{form}")))?,
+            ),
+        )
+    };
+    let reply = "lock_version=1&body=Follow+up";
+    for (path, token, form, expected) in [
+        ("reply", "invalid", reply, StatusCode::FORBIDDEN),
+        ("reply", csrf, reply, StatusCode::FOUND),
+        (
+            "status",
+            csrf,
+            "lock_version=1&status=closed",
+            StatusCode::CONFLICT,
+        ),
+        (
+            "status",
+            csrf,
+            "lock_version=2&status=closed",
+            StatusCode::FOUND,
+        ),
+    ] {
+        let response = post(path, token, form)?.await?;
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::FOUND {
+            assert_eq!(
+                response.headers()["location"],
+                format!("/pl/admin/support/tickets/{ticket}")
+            );
+        }
+    }
+    let (status, version): (String, i64) =
+        sqlx::query_as("SELECT status,lock_version FROM tickets WHERE id=$1")
+            .bind(ticket)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!((status.as_str(), version), ("closed", 3));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_log WHERE target=$1 AND action IN ('support.ticket_replied','support.ticket_status_changed')")
+            .bind(ticket.to_string()).fetch_one(pool).await?, 2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM notifications WHERE account_id=$1 AND position($2 in body) > 0"
+        )
+        .bind(owner)
+        .bind(format!("/pl/support/tickets/{ticket}"))
+        .fetch_one(pool)
+        .await?,
+        2
+    );
+    Ok(())
+}
+
+async fn report_closure_notes(
+    pool: &PgPool,
+    app: Router,
+    host: &str,
+    cookie: &str,
+    csrf: &str,
+    owner: Uuid,
+    report: Uuid,
+) -> TestResult {
+    let atlas: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO atlas_map_reports(account_id,x,y,floor,description)
+         VALUES($1,1,2,7,'Trail marker'),($1,1,3,7,'Map marker') RETURNING id",
+    )
+    .bind(owner)
+    .fetch_all(pool)
+    .await?;
+    for (id, clear) in [(report, false), (atlas[0], false), (atlas[1], true)] {
+        let post = |token, form| {
+            staff_post(
+                app.clone(),
+                host,
+                cookie,
+                token,
+                "moderation/reports",
+                id,
+                form,
+            )
+        };
+        assert_eq!(
+            post(csrf, "lock_version=1&action=moderate&status=actioned&public_outcome=Reviewed&moderator_notes=Private").await?,
+            StatusCode::SEE_OTHER
+        );
+        let close =
+            "lock_version=2&action=moderate&status=closed&public_outcome=Closed&moderator_notes=";
+        if clear {
+            assert_eq!(
+                post("invalid", "lock_version=2&action=moderate&status=closed&public_outcome=Closed&moderator_notes=&clear_moderator_notes=true").await?,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                post(csrf, "lock_version=2&action=moderate&status=closed&public_outcome=Closed&moderator_notes=New&clear_moderator_notes=true").await?,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+            let page = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/admin/moderation/reports/{id}"))
+                        .header("host", host)
+                        .header("cookie", cookie)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = String::from_utf8(to_bytes(page.into_body(), 100000).await?.to_vec())?;
+            assert!(html.contains("name=\"clear_moderator_notes\""));
+        }
+        let close = if clear {
+            format!("{close}&clear_moderator_notes=true")
+        } else {
+            close.to_owned()
+        };
+        assert_eq!(post(csrf, &close).await?, StatusCode::SEE_OTHER);
+        let saved: (String, Option<String>) =
+            sqlx::query_as("SELECT status,moderator_notes FROM support_report_queue WHERE id=$1")
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(saved.0, "closed");
+        assert_eq!(saved.1.as_deref(), (!clear).then_some("Private"));
+    }
+    Ok(())
+}
+
+async fn typed_issuance_and_appeals(
+    pool: &PgPool,
+    (app, unavailable): (Router, Router),
+    host: &str,
+    cookie: &str,
+    csrf: &str,
+    staff: Uuid,
+    owner: Uuid,
+) -> TestResult {
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(staff).execute(pool).await?;
+    let get_staff = |path: &str| {
+        Ok::<_, axum::http::Error>(
+            app.clone().oneshot(
+                Request::get(path)
+                    .header("host", host)
+                    .header("cookie", cookie)
+                    .body(Body::empty())?,
+            ),
+        )
+    };
+    let page = get_staff("/admin/moderation/enforcement/create")?.await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = String::from_utf8(to_bytes(page.into_body(), 100000).await?.to_vec())?;
+    let (before_game_action, _) = page
+        .split_once("value=\"issue_game_sanction\"")
+        .ok_or("missing Game issuance form")?;
+    let (_, action) = before_game_action
+        .rsplit_once("action=\"/admin/moderation/enforcement/")
+        .ok_or("missing Game issuance target")?;
+    let request: Uuid = action
+        .split('"')
+        .next()
+        .ok_or("missing request key")?
+        .parse()?;
+    assert!(page.contains("value=\"MUTE\""));
+    assert!(!page.contains("value=\"JAIL\""));
+    assert!(!page.contains("value=\"character_sanction\""));
+
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority='game',complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1").execute(pool).await?;
+    let character = Uuid::now_v7();
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES ($1,'game','1','1',0,decode(repeat('00',32),'hex'))")
+        .bind(owner).execute(pool).await?;
+    sqlx::query("INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES($1,$2,$3,'Fixture Character','AVAILABLE')")
+        .bind(owner).bind(character).bind(Uuid::now_v7()).execute(pool).await?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let form = |profile, character| {
+        format!(
+            "lock_version=1&action=issue_game_sanction&profile={profile}&target={owner}&character={character}&reason_code=42&public_reason=Public+decision&moderator_notes=Private+evidence&effective_at={now}&expires_at={}",
+            now + 3600
+        )
+    };
+    let post = async |token: &str, input: &str| {
+        staff_post(
+            app.clone(),
+            host,
+            cookie,
+            token,
+            "moderation/enforcement",
+            request,
+            input,
+        )
+        .await
+    };
+    assert_eq!(
+        post(csrf, &form("JAIL", character)).await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post("invalid", &form("MUTE", character)).await?,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post(csrf, &form("MUTE", Uuid::now_v7())).await?,
+        StatusCode::FORBIDDEN
+    );
+    let valid = form("MUTE", character);
+    let page = unavailable
+        .clone()
+        .oneshot(
+            Request::get("/admin/moderation/enforcement/create")
+                .header("host", host)
+                .header("cookie", cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = String::from_utf8(to_bytes(page.into_body(), 100000).await?.to_vec())?;
+    assert!(!page.contains("value=\"issue_game_sanction\""));
+    assert_eq!(
+        staff_post(
+            unavailable,
+            host,
+            cookie,
+            csrf,
+            "moderation/enforcement",
+            request,
+            &valid,
+        )
+        .await?,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM support_enforcement_commands")
+            .fetch_one(pool)
+            .await?,
+        0
+    );
+    let legacy = format!(
+        "lock_version=1&action=character_sanction&create=true&profile=MUTE&target={owner}&character_id={character}&status=active&public_reason=Legacy&moderator_notes=&effective_at={now}&expires_at={}",
+        now + 3600
+    );
+    assert_eq!(post(csrf, &legacy).await?, StatusCode::NOT_FOUND);
+    assert_eq!(post(csrf, &valid).await?, StatusCode::SEE_OTHER);
+    assert_eq!(post(csrf, &valid).await?, StatusCode::SEE_OTHER);
+    assert_eq!(post("invalid", &valid).await?, StatusCode::FORBIDDEN);
+    assert_eq!(
+        post(csrf, &valid.replace("Private+evidence", "Changed+evidence")).await?,
+        StatusCode::CONFLICT
+    );
+    let effects: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT count(*) FROM audit_log WHERE request_id=$1),
+            (SELECT count(*) FROM notifications WHERE account_id=$2 AND body LIKE '%Public decision%'),
+            (SELECT count(*) FROM support_appeal_workflows WHERE owner_id=$2 AND typed_enforcement)",
+    )
+    .bind(request).bind(owner).fetch_one(pool).await?;
+    assert_eq!(effects, (1, 1, 1));
+    let (id, note, game): (Uuid, String, serde_json::Value) = sqlx::query_as(
+        "SELECT d.id,d.moderator_notes,convert_from(c.command,'UTF8')::jsonb
+         FROM support_enforcement_decisions d JOIN support_enforcement_commands c ON c.sanction_stream_id=d.id",
+    )
+    .fetch_one(pool).await?;
+    assert_eq!(note, "Private evidence");
+    assert_eq!(game["policy_revision"], 9);
+    assert_eq!(game["account_id"], owner.to_string());
+    assert!(!game.to_string().contains("Private evidence"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM support_enforcement_commands")
+            .fetch_one(pool)
+            .await?,
+        1
+    );
+
+    let staff_detail = get_staff(&format!("/admin/moderation/enforcement/{id}"))?.await?;
+    assert_eq!(staff_detail.status(), StatusCode::OK);
+    let staff_detail =
+        String::from_utf8(to_bytes(staff_detail.into_body(), 100000).await?.to_vec())?;
+    assert!(staff_detail.contains("Private evidence"));
+
+    let bearer = oteryn_identity::mfa::random_token()?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,data,authorization_generation) VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3,'{}',(SELECT native_security_generation FROM accounts WHERE id=$2))")
+        .bind(oteryn_identity::mfa::digest(&bearer)).bind(owner).bind(csrf).execute(pool).await?;
+    let owner_cookie = format!("__Host-oteryn_session={bearer}");
+    let portal = "https://portal.test";
+    let player = crate::appeals::router(pool.clone(), portal);
+    let disabled = crate::appeals::router_with_appeals(pool.clone(), portal, false);
+    let detail = format!("/en/account/sanctions/{id}");
+    for path in ["/en/account/sanctions", &detail] {
+        let response = player
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header("cookie", &owner_cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+        assert!(html.contains("Public decision"));
+        assert!(html.contains("Chat mute"));
+        assert!(html.contains("Awaiting a Game receipt"));
+        if path == detail {
+            assert!(html.contains(&format!("<code>{character}</code>")));
+        }
+        assert!(!html.contains("Private evidence"));
+    }
+    assert_eq!(
+        player
+            .clone()
+            .oneshot(
+                Request::get(&detail)
+                    .header("cookie", cookie)
+                    .body(Body::empty())?
+            )
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let (operation, digest): (Uuid, String) = sqlx::query_as(
+        "SELECT operation_id,command_digest FROM support_enforcement_commands WHERE sanction_stream_id=$1",
+    ).bind(id).fetch_one(pool).await?;
+    let body = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+            r#""command_digest":"{}","receipt_revision":1,"state":"REJECTED","result_code":"TARGET_NOT_APPLICABLE","#,
+            r#""accepted_decision_revision":0,"stream_state":"NONE","effective_until_ms":null,"runtime_effect":"NONE","#,
+            r#""capability_revision":"fixture-1","recovery_generation":1,"decided_at_ms":{}}}"#
+        ),
+        operation,
+        id,
+        digest,
+        now * 1000
+    );
+    let receipt = oteryn_internal_api::canonical::decode(body.as_bytes(), 1024, 4)?;
+    crate::sanctions::enforcement::ingest(
+        pool,
+        &crate::sanctions::enforcement::Receipt::decode(&receipt)?,
+        body.as_bytes(),
+    )
+    .await?;
+    for (app, allow_appeal) in [(&player, true), (&disabled, false)] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&detail)
+                    .header("cookie", &owner_cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
+        assert!(html.contains("Platform decision status"));
+        assert!(html.contains("Rejected by Game"));
+        assert!(!html.contains("Awaiting a Game receipt"));
+        assert_eq!(html.contains("value=\"submit\""), allow_appeal);
+        assert!(html.contains("value=\"acknowledge\""));
+    }
+    let submit_disabled = "version=1&message=Review+this";
+    for (path, fields) in [
+        (detail.clone(), format!("action=submit&{submit_disabled}")),
+        (format!("{detail}/appeal"), submit_disabled.to_owned()),
+    ] {
+        let response = disabled
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("cookie", &owner_cookie)
+                    .header("origin", portal)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                        [127, 0, 0, 2],
+                        10000,
+                    ))))
+                    .body(Body::from(format!("_csrf={csrf}&{fields}")))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    let workflow: (String, i64) =
+        sqlx::query_as("SELECT status,version FROM support_appeal_workflows WHERE sanction_id=$1")
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(workflow, ("none".into(), 1));
+    let player_post =
+        |path: String, actor_cookie: &str, version: i64| {
+            let mut request = Request::post(path)
+                .header("cookie", actor_cookie)
+                .header("origin", portal)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&action=submit&version={version}&message=Review+this"
+                )))?;
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 10000)),
+            ));
+            Ok::<_, axum::http::Error>(player.clone().oneshot(request))
+        };
+    assert_eq!(
+        player_post(detail.clone(), cookie, 1)?.await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        player_post(detail.clone(), &owner_cookie, 2)?
+            .await?
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        player_post(detail.clone(), &owner_cookie, 1)?
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let inbox = get_staff("/admin/moderation/enforcement/appeals")?.await?;
+    assert_eq!(inbox.status(), StatusCode::OK);
+    let inbox = String::from_utf8(to_bytes(inbox.into_body(), 100000).await?.to_vec())?;
+    assert!(inbox.contains(&format!("/admin/moderation/enforcement/{id}")));
+    Ok(())
+}
+
 struct CharacterFixture<'a> {
     pool: &'a PgPool,
     actor: Uuid,
@@ -1457,12 +2075,16 @@ impl CharacterFixture<'_> {
 
     async fn verify(&self, scenario: &str, lookup: &dyn Fn(&str) -> Option<String>) -> TestResult {
         let router = |reader: bool, profile: bool| {
-            configured_staff_router_from(self.pool.clone(), &|key| match key {
-                "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED" => Some("true".into()),
-                "PORTAL_GAME_ENFORCEMENT_ENABLED" if reader => Some("true".into()),
-                "PORTAL_GAME_ENFORCEMENT_PROFILES" if profile => Some(r#"["MUTE"]"#.into()),
-                _ => lookup(key),
-            })
+            configured_staff_router_from(
+                self.pool.clone(),
+                &|key| match key {
+                    "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED" => Some("true".into()),
+                    "PORTAL_GAME_ENFORCEMENT_ENABLED" if reader => Some("true".into()),
+                    "PORTAL_GAME_ENFORCEMENT_PROFILES" if profile => Some(r#"["MUTE"]"#.into()),
+                    _ => lookup(key),
+                },
+                reader && profile,
+            )
             .map_err(|e| e.to_string())
         };
         let enabled = router(true, true)?;
