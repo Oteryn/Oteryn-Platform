@@ -5156,6 +5156,49 @@ async fn postgres_dispute_win_defaults_off_and_acknowledges_without_reinstatemen
 }
 
 #[tokio::test]
+async fn postgres_late_win_restores_coins_withheld_at_delivery_once() -> TestResult {
+    let (mut h, mut provider) = Harness::qualified(Arc::new(QualifiedRemote::default())).await?;
+    h.enable_dispute_reinstatement(&mut provider)?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    let now = webhook::now()?;
+    let loss = partial_reversal(&order, "withheld_loss", true, now - 4, true);
+    h.deliver(&loss, StatusCode::ACCEPTED).await?;
+    h.deliver(
+        &charge_capture(&order, "withheld_capture", now - 10, authenticated_card()),
+        StatusCode::OK,
+    )
+    .await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Processing, 0).await?;
+    assert_eq!(
+        h.coins.reconcile(h.payer, order.request_id).await?.state,
+        OrderState::Paid
+    );
+    h.assert_state(&order, OrderState::Paid, 75).await?;
+
+    let mut win = qualified_dispute(&order, "withheld_win", "won", now - 1);
+    win["data"]["object"]["amount"] = json!(125);
+    h.deliver(&win, StatusCode::ACCEPTED).await?;
+    h.run_recovery(&provider).await?;
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    assert_eq!(h.deliver(&win, StatusCode::OK).await?["replay"], true);
+    h.assert_state(&order, OrderState::Paid, 100).await?;
+    let evidence: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT credited, restored_withheld,
+                (SELECT coins FROM coin_capture_reversals WHERE order_id=$1 AND phase='lost'),
+                (SELECT coins FROM stripe_dispute_credit_compensations WHERE order_id=$1)
+         FROM wallet_purchase_lots WHERE purchase_id=$1",
+    )
+    .bind(order.order_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(evidence, (75, 25, 0, 25));
+    h.close().await
+}
+
+#[tokio::test]
 async fn postgres_late_win_restores_wallet_debit_and_waives_only_its_debt() -> TestResult {
     for (spent, refunded) in [(0_i64, 0), (70, 0), (0, 25)] {
         let (mut h, mut provider) =
