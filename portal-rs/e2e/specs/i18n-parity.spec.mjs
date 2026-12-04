@@ -554,6 +554,7 @@ const resources = new Map([
   ['/api/v1/worlds', 'application/json'],
   ['/atlas/delivery.css', 'text/css'],
   ['/favicon.ico', 'image/svg+xml'],
+  ['/news/rss.xml', 'application/rss+xml'],
   ['/events/calendar.css', 'text/css'],
   ['/events/upcoming.ics', 'text/calendar'],
   ['/healthz', 'text/plain'],
