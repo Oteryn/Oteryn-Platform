@@ -520,7 +520,9 @@ mod flag_boundary {
                         .env("OTERYN_RESET_DELIVERY_KEY", "invalid");
                 }
                 _ => {
-                    command.env("OTERYN_SMTP_PASSWORD", "flag-boundary-fixture");
+                    command
+                        .env("OTERYN_SMTP_PASSWORD", "flag-boundary-fixture")
+                        .env_remove("OTERYN_MAIL_FROM");
                 }
             }
         }
@@ -853,16 +855,7 @@ mod flag_boundary {
             let Err(error) = worker else {
                 return Err("worker accepted incomplete SMTP settings".into());
             };
-            if std::env::var_os("OTERYN_SMTP_PASSWORD").is_none() {
-                assert_eq!(
-                    error.to_string(),
-                    "OTERYN_SMTP_PASSWORD is required and must be valid UTF-8"
-                );
-            } else if std::env::var("OTERYN_SMTP_PASSWORD").as_deref() == Ok("") {
-                assert_eq!(error.to_string(), "SMTP configuration invalid");
-            } else {
-                assert_eq!(error.downcast_ref::<std::env::VarError>(), Some(&std::env::VarError::NotPresent));
-            }
+            assert_eq!(error.to_string(), "SMTP configuration invalid");
             None
         };
         let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")

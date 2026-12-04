@@ -42,7 +42,6 @@ pub fn public_router(pool: PgPool) -> Router {
     let mut sessions = SessionLayer::new(pool.clone());
     sessions.csrf.trusted_origins = std::env::var("OTERYN_PUBLIC_ORIGIN").into_iter().collect();
     let reads = Router::new()
-        .route("/events/{slug}", get(redirect_event))
         .route(
             "/{locale}/events/calendar/month",
             get(calendar::show).post(calendar::set_zone),
