@@ -3,7 +3,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { test, expect } from '../fixtures.mjs';
 import { pool, register, submit, waitForLoginBudget } from '../helpers.mjs';
 import { action, audit, expectLoginRedirect, loginWithRecoveryCode, membership, query, role } from '../staff-rbac-helpers.mjs';
-import { actorContext, denied, open, portalCommand, publishEditorial, responseForForm, signInWithMfa, staffActor } from '../journey-staff-helpers.mjs';
+import { actorContext, denied, open, portalCommand, publishEditorial, responseForForm, seedPartyCharacter, signInWithMfa, staffActor } from '../journey-staff-helpers.mjs';
 import { post as gamePost } from '../game-sim-helpers.mjs';
 import { paidTopup, uuid7 } from '../staff-commerce-helpers.mjs';
 import { fixtureDatabase, withSoleRoleHolder } from '../staff-fixture-database.mjs';
@@ -239,9 +239,12 @@ test('staff publish content and handle a player’s support, safety and account 
       await moderator.locator('main a[href="/admin/moderation/enforcement/create"]').click();
       const sanctionForm = 'main form:has(input[value=sanction])';
       const partyPath = `/${lang}/party`;
-      const partyForm = `main form[action="${partyPath}"]`;
+      const partyForm = `main form[method=post][action="${partyPath}"]`;
+      const partyCharacter = await seedPartyCharacter(playerId);
+      await partyCharacter.refresh();
       await followPartyLink(page, partyPath);
       await expect(page.locator(partyForm)).toBeVisible();
+      await expect(page.locator(`${partyForm} [name=character]`)).toHaveValue(partyCharacter.character);
       const partyToken = await page.locator(`${partyForm} [name=_csrf]`).inputValue();
       const now = Math.floor(Date.now() / 1000);
       const reason = `Restriction following report ${report}`;
@@ -256,12 +259,14 @@ test('staff publish content and handle a player’s support, safety and account 
       const sanctionPath = new URL(moderator.url()).pathname;
       const sanction = sanctionPath.split('/').at(-1);
       await expect(moderator.locator('main')).toContainText(reason);
+      await partyCharacter.refresh();
       expect((await page.reload()).status()).toBe(200);
       await expect(page.locator(partyForm)).toHaveCount(0);
+      const deniedAt = Math.floor(Date.now() / 1000);
       const deniedParty = await page.request.post(partyPath, {
         form: {
-          _csrf: partyToken, character: uuid7(), purpose: 'hunt', min_level: '1', max_level: '100',
-          profession: 'any', starts_at: String(now + 120), expires_at: String(now + 3600), note: 'Party request',
+          _csrf: partyToken, character: partyCharacter.character, purpose: 'hunt', min_level: '1', max_level: '100',
+          profession: 'any', starts_at: String(deniedAt + 120), expires_at: String(deniedAt + 3600), note: 'Party request',
         },
         headers: { origin: new URL(page.url()).origin }, maxRedirects: 0,
       });
@@ -277,6 +282,7 @@ test('staff publish content and handle a player’s support, safety and account 
       await open(moderator, sanctionPath);
       await action(moderator, sanctionForm, { ...fields, status: 'revoked' });
       await expect(moderator.locator('main > p').first()).toHaveText(pl ? 'Cofnięta' : 'Revoked');
+      await partyCharacter.refresh();
       await followPartyLink(page, partyPath);
       await expect(page.locator(partyForm)).toBeVisible();
       evidenceLog.push(['support.report_status_changed', report],
