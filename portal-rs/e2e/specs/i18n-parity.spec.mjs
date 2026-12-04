@@ -524,6 +524,7 @@ function sample(route, locale) {
     .replaceAll('{tab}', 'experience')
     .replaceAll('{title}', 'players')
     .replace('/static/status/{asset}', '/static/status/status.css')
+    .replace('/news/{slug}/discussion', '/news/browser-lantern-festival/discussion')
     .replaceAll('{slug}', route.startsWith('/admin/pages/') ? 'rules' : 'missing-e2e')
     .replace(/\{(?:floor|zoom|x|y)\}/gu, '0')
     .replace(/\{(?:name|key|family|channel|filename|\*target|\*rest)\}/gu, 'missing-e2e')
