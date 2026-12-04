@@ -126,13 +126,16 @@ def support_forms(row, source, domain):
         source,
         r"let mut actions: Vec<\(&str, &\[&str\]\)> = match area \{(.*?)\n    \};(.*?)for \(action, fields\) in &actions",
     )
-    tickets, reports, enforcement = section(
+    replyable_tickets, tickets, reports, enforcement = section(
         arms,
+        r"Area::Tickets\s+if matches!\(\s*record\.status\.as_str\(\),\s*"
+        r'"[a-z_]+"(?:\s*\|\s*"[a-z_]+")*\s*\)\s*=>\s*\{\s*vec!\[(.*?)\]\s*\}\s*,?\s*'
         r"Area::Tickets => vec!\[(.*?)\],\s*"
         r"Area::Reports if report_status_choices\(&record.status\).is_empty\(\) => vec!\[\],\s*"
         r"Area::Reports => vec!\[(.*?)\],\s*Area::Enforcement => \{(.*)\}\s*$",
     )
-    areas = {"Tickets": tickets, "Reports": reports, "Enforcement": enforcement}
+    areas = [("Tickets", replyable_tickets), ("Tickets", tickets),
+             ("Reports", reports), ("Enforcement", enforcement)]
     guarded = {}
     for condition, action, fields in re.findall(r"if (.*?)\{\s*actions\.push\(" + ACTION + r"\);\s*}", tail, re.S):
         if condition.lstrip().startswith("area == Area::Tickets"):
@@ -159,7 +162,8 @@ def support_forms(row, source, domain):
     selections["status", "Enforcement"].extend(
         re.findall(r'"([a-z_]+)"', " ".join(re.findall(r"=> &(\[[^\]]*\])", status_match)))
     )
-    for area, actions in areas.items():
+    actions_by_area = {}
+    for area, actions in areas:
         entries = re.findall(ACTION, actions)
         if area == "Enforcement":
             resolved = len(entries) == actions.count("actions.push(")
@@ -167,6 +171,9 @@ def support_forms(row, source, domain):
             resolved = re.fullmatch(rf"{ACTION}(?:\s*,\s*{ACTION})*\s*,?", actions.strip())
         if not entries or not resolved:
             raise ValueError(f"unresolved support action list for {area}")
+        actions_by_area.setdefault(area, []).extend(entries)
+
+    for area, entries in actions_by_area.items():
         for action, fields in dict.fromkeys(entries + guarded.get(area, [])):
             if fields == "&[][..]":
                 fields = ""
