@@ -86,7 +86,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
   await test.step('Fix the registration validation error and accept the legal terms', async () => {
     account = await newPlayer(page, lang, { showErrors: true });
     await expect(main.getByRole('status')).toHaveText(t(
-      'Sprawdź skrzynkę odbiorczą — wysłaliśmy wiadomość z dalszymi krokami.',
+      'Sprawdź skrzynkę odbiorczą. Jeśli możemy wysłać wiadomość, znajdziesz w niej dalsze kroki.',
       'Check your inbox for an e-mail with the next steps.'));
   });
 
