@@ -241,11 +241,16 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
       expect(seeded.status()).toBe(201);
       opponentCharacter = `Fixture ${destination.slice(-12)}`;
       await follow(buyer, '/account');
-      const nameLink = buyer.locator('main').getByRole('link', { name: opponentCharacter, exact: true });
-      await expect(nameLink).toBeVisible();
-      const publicProfile = await nameLink.getAttribute('href');
-      expect(publicProfile).toBe(path(`characters/${encodeURIComponent(opponentCharacter)}`));
-      await follow(buyer, publicProfile, 503, opponentCharacter);
+      const buyerMain = buyer.locator('main');
+      await expect(buyerMain.getByText(opponentCharacter, { exact: true })).toBeVisible();
+      const publicProfile = path(`characters/${encodeURIComponent(opponentCharacter)}`);
+      // The overview needs a fresh public Directory decision before it can link a character.
+      await expect(buyerMain.locator(`a[href="${publicProfile}"]`)).toHaveCount(0);
+      const profile = await buyer.goto(publicProfile);
+      expect(profile.status()).toBe(503);
+      expect(new URL(buyer.url()).pathname).toBe(publicProfile);
+      expect(profile.headers()['cache-control']).toContain('no-store');
+      await expect(buyer.locator('html')).toHaveAttribute('lang', lang);
 
       await page.bringToFront();
       await follow(page, path('account/sudo'));
