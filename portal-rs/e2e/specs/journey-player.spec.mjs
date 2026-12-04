@@ -417,7 +417,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     await follow(page, path('account/privacy/export'));
     const [file] = await Promise.all([
       page.waitForEvent('download'),
-      main.getByRole('button', { name: t('Pobierz dane konta', 'Download account data') }).click(),
+      main.getByRole('button', { name: t('Pobierz dane konta', 'Download account data'), exact: true }).click(),
     ]);
     expect(file.suggestedFilename()).toBe('account-data.json');
     const data = JSON.parse(await readFile(await file.path(), 'utf8'));
