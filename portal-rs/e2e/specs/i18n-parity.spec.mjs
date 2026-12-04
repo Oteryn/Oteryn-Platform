@@ -1010,6 +1010,15 @@ async function publishOwnership(email, ownedCharacterName) {
     }],
   });
   expect(reply, 'owned character snapshot').toEqual({ contract_version: 1, result: 'accepted' });
+  const baseline = await query(`INSERT INTO pd_ownership_baselines(
+    character_id, account_id, world_id, character_revision, from_projection_revision,
+    to_projection_revision, projection_epoch, recovery_generation
+  ) SELECT c.character_id, c.account_id, c.world_id, 1, s.projection_revision::numeric,
+      s.projection_revision::numeric, s.projection_epoch::numeric, 3
+    FROM account_characters c JOIN account_character_snapshots s USING (account_id)
+    WHERE c.character_id=$1 AND c.account_id=$2 AND c.world_id=$3 AND NOT s.invalid
+    RETURNING character_id`, [character.character_id, character.account_id, character.world_id]);
+  expect(baseline).toEqual([{ character_id: character.character_id }]);
   const profile = await publishGameFixture('/internal/v1/game-public/character-profile', {
     ...await publicProfileWitness(), operation: 'PublishCharacterProfileV1', character_id: character.character_id,
     projection_revision: '1', source_observed_at: unixSeconds(),
