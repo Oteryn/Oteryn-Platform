@@ -21,6 +21,16 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
   const worldId = '0192a000-0000-7000-8000-000000000012';
   let lastTotpWindow;
 
+  async function confirmPassword() {
+    const sudo = path('account/sudo');
+    const response = await page.goto(sudo);
+    expect(response.status()).toBe(200);
+    expect(new URL(page.url()).pathname).toBe(sudo);
+    await expect(page.locator('html')).toHaveAttribute('lang', lang);
+    await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Potwierdź hasło', 'Confirm your password'));
+    await submit(page, 'main form', { current_password: account.password });
+  }
+
   async function challenge({ invalidFirst = false, recoveryCode } = {}) {
     await expect(page).toHaveURL(/\/mfa\/challenge/);
     const form = 'main form[action$="/mfa/challenge"]';
@@ -253,8 +263,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
       await expect(buyer.locator('html')).toHaveAttribute('lang', lang);
 
       await page.bringToFront();
-      await follow(page, path('account/sudo'));
-      await submit(page, 'main form', { current_password: account.password });
+      await confirmPassword();
       await follow(page, path('account/bazaar'));
       await follow(page, path('account/bazaar/sell'));
       await main.locator('[name=kind]').selectOption('item');
@@ -394,8 +403,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
   });
 
   await test.step('Confirm the password and inspect the downloaded personal data', async () => {
-    await follow(page, path('account/sudo'), 200, t('Potwierdź hasło', 'Confirm your password'));
-    await submit(page, 'main form', { current_password: account.password });
+    await confirmPassword();
     const exportLink = await visibleLink(page, path('account/privacy/export'));
     await expect(exportLink).toHaveText(t('Pobierz dane konta', 'Download account data'));
     await follow(page, path('account/privacy/export'));
@@ -424,8 +432,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     await expect(page).toHaveURL(/\/login$/);
     await signIn(page, account);
     await challenge({ recoveryCode: recoveryCodes[2] });
-    await follow(page, path('account/sudo'));
-    await submit(page, 'main form', { current_password: account.password });
+    await confirmPassword();
     await follow(page, path('account/privacy/delete'));
     await expect(main.getByRole('status')).toHaveText(t(
       'Usunięcie konta jest zaplanowane. Możesz je anulować przed zakończeniem.',
