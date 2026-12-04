@@ -799,8 +799,12 @@ async fn save_page(
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
     }
     let id:Uuid=sqlx::query_scalar("INSERT INTO pages(id,slug) VALUES($1,$2) ON CONFLICT(slug) DO UPDATE SET updated_at=now() RETURNING id").bind(Uuid::now_v7()).bind(slug).fetch_one(&mut *tx).await?;
-    let before: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(e) FROM editorial_pages e WHERE page_id=$1 AND locale=$2",
+    let before: Option<(serde_json::Value, bool)> = sqlx::query_as(
+        "SELECT to_jsonb(e), EXISTS (
+             SELECT FROM _sqlx_migrations m
+             WHERE m.version=20261124120002 AND m.success AND m.installed_on=e.created_at
+               AND e.updated_at=e.created_at AND e.published_at=e.created_at
+         ) FROM editorial_pages e WHERE page_id=$1 AND locale=$2",
     )
     .bind(id)
     .bind(locale)
@@ -878,15 +882,17 @@ async fn save_page(
             .append(&mut tx, context.account, restored_from)
             .await?;
     }
-    let mut before = before.unwrap_or(serde_json::Value::Null);
+    let (mut before, seed_image) = before.unwrap_or((serde_json::Value::Null, false));
     let mut after = if form.action == "delete" {
         serde_json::Value::Null
     } else {
         json!({"locale":locale,"title":form.title,"body":form.body,"action":form.action,"published_at":form.published_at,"legal_version":form.legal_version,"legal_effective_date":form.legal_effective_date,"final_approved":final_approved})
     };
-    for record in [&mut before, &mut after] {
-        editorial::normalize_audit_timestamps(record, &["published_at", "expires_at"]);
+    // Seed recovery needs the original row, including its timestamp representation.
+    if !seed_image {
+        editorial::normalize_audit_timestamps(&mut before, &["published_at", "expires_at"]);
     }
+    editorial::normalize_audit_timestamps(&mut after, &["published_at", "expires_at"]);
     if let Some(source) = restored_from {
         after["restored_from"] = json!(source);
     }

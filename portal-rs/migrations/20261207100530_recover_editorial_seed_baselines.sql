@@ -1,5 +1,8 @@
 -- The onboarding editions were installed after the first history backfill.
 -- SQLx records installed_on in the same transaction that seeded these pages.
+DROP TRIGGER editorial_revisions_defer_onboarding_seed ON editorial_revisions;
+DROP FUNCTION defer_onboarding_seed_baseline();
+
 WITH seeded_editions AS (
     SELECT p.id, p.slug, language.locale, p.created_at AS seeded_at
     FROM pages p
@@ -8,28 +11,30 @@ WITH seeded_editions AS (
     CROSS JOIN (VALUES ('en'), ('pl')) AS language(locale)
     WHERE p.slug IN ('getting-started', 'rules', 'server-information', 'support',
                      'report-a-bug', 'faq-account-access', 'faq-client-download', 'faq-ticket-replies')
-), images AS (
-    -- A schedule has both editions. Older save/delete events store one row in
-    -- before, and a delete has no locale in its null after-image.
-    SELECT s.*, a.id AS audit_id, false AS recorded,
-           CASE WHEN a.action = 'cms.page.scheduled' THEN a.before -> s.locale
-                ELSE a.before END AS snapshot
+), candidates AS (
+    SELECT s.*, CASE WHEN first_edit.id IS NULL THEN to_jsonb(e)
+                     ELSE first_edit.snapshot END AS snapshot
     FROM seeded_editions s
-    JOIN audit_log a ON a.target = s.slug
-    WHERE a.action IN ('cms.page.scheduled', 'cms.page.saved', 'cms.page.deleted', 'cms.page.restored')
-    UNION ALL
-    SELECT s.*, NULL, false, to_jsonb(e)
-    FROM seeded_editions s
-    JOIN editorial_pages e ON e.page_id = s.id AND e.locale = s.locale
-    UNION ALL
-    SELECT s.*, NULL, true, r.snapshot
-    FROM seeded_editions s
-    JOIN editorial_revisions r ON r.kind = 'page' AND r.object_key = s.slug AND r.locale = s.locale
-                              AND r.baseline AND r.saved_at = s.seeded_at
-), originals AS (
-    SELECT DISTINCT ON (slug, locale) slug, locale, seeded_at, recorded, snapshot
-    FROM images
-    WHERE snapshot ->> 'page_id' = id::text
+    LEFT JOIN LATERAL (
+        -- Only the first mutation can establish the seed. A schedule contains
+        -- both editions, while a delete may identify its locale only in before.
+        SELECT a.id, CASE WHEN a.action = 'cms.page.scheduled' THEN a.before -> s.locale
+                          ELSE a.before END AS snapshot
+        FROM audit_log a
+        WHERE a.target = s.slug AND a.created_at >= s.seeded_at
+          AND (a.action = 'cms.page.scheduled'
+               OR (a.action IN ('cms.page.saved', 'cms.page.deleted', 'cms.page.restored')
+                   AND COALESCE(a.before->>'locale', a.after->>'locale') = s.locale))
+        ORDER BY a.id
+        LIMIT 1
+    ) first_edit ON true
+    LEFT JOIN editorial_pages e ON e.page_id = s.id AND e.locale = s.locale
+                               AND first_edit.id IS NULL
+)
+INSERT INTO editorial_revisions (kind, object_key, locale, saved_at, baseline, snapshot)
+SELECT 'page', slug, locale, seeded_at, true, snapshot
+FROM candidates c
+WHERE snapshot ->> 'page_id' = id::text
       AND snapshot ->> 'locale' = locale
       AND jsonb_typeof(snapshot -> 'title') = 'string'
       AND jsonb_typeof(snapshot -> 'body') = 'string'
@@ -44,9 +49,8 @@ WITH seeded_editions AS (
           WHERE CASE WHEN pg_input_is_valid(value, 'timestamptz') THEN value::timestamptz END
                 IS DISTINCT FROM seeded_at
       )
-    ORDER BY slug, locale, recorded DESC, audit_id NULLS LAST
-)
-INSERT INTO editorial_revisions (kind, object_key, locale, saved_at, baseline, snapshot)
-SELECT 'page', slug, locale, seeded_at, true, snapshot
-FROM originals
-WHERE NOT recorded;
+    AND NOT EXISTS (
+        SELECT FROM editorial_revisions r
+        WHERE r.kind = 'page' AND r.object_key = c.slug AND r.locale = c.locale
+          AND r.baseline AND r.saved_at = c.seeded_at AND r.snapshot ->> 'page_id' = c.id::text
+    );

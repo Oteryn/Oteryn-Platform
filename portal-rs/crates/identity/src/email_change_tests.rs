@@ -749,14 +749,8 @@ async fn email_change_mail_quarantines_invalid_links_and_retries_other_origins()
 #[tokio::test]
 async fn rollback_email_change_worker_preserves_pending_staff_notice() -> TestResult {
     let (db, service, account) = setup().await?.ok_or("PostgreSQL is required")?;
-    // The staff proposal columns exist when integration-19 has been deployed.
-    sqlx::query(
-        "ALTER TABLE account_email_changes
-             ADD COLUMN initiated_by_staff boolean NOT NULL DEFAULT false,
-             ADD COLUMN owner_approved_at timestamptz",
-    )
-    .execute(&db.pool)
-    .await?;
+    // Database::open already applies the panels migration. A rolled-back worker
+    // runs against that same schema and must still deliver the pending notices.
     assert_eq!(
         service.request(account, input(false, false)).await?,
         Outcome::Requested
@@ -2000,14 +1994,8 @@ async fn rollback_worker_delivers_localized_pending_staff_email_notices() -> Tes
     let Some(db) = database::Database::open().await? else {
         return Ok(());
     };
-    // A rolled-back worker may run against the schema left by the panels release.
-    sqlx::query(
-        "ALTER TABLE account_email_changes
-         ADD COLUMN initiated_by_staff boolean NOT NULL DEFAULT false,
-         ADD COLUMN owner_approved_at timestamptz CHECK (owner_approved_at IS NULL OR initiated_by_staff)",
-    )
-    .execute(&db.pool)
-    .await?;
+    // Database::open already applies the panels migration. A rolled-back worker
+    // runs against that same schema and must still deliver the pending notices.
     let origin = "https://portal.example.invalid";
     sqlx::query(
         "WITH accounts_added AS (

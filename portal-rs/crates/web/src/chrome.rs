@@ -497,11 +497,20 @@ pub(crate) fn inject(page: &str, header: &str, footer: &str) -> Option<String> {
         return None;
     }
     let html_end = html_open + lower[html_open..].find('>')?;
-    let html_tag = without_attribute(&page[html_open..html_end], "data-theme");
+    let html_tag = &page[html_open..html_end];
     let body_tag = &page[body_open..body_end];
     if has_shell_classes(body_tag) {
         return None;
     }
+    // An explicit dark body already scopes the palette to the whole shell.
+    let theme = if attribute(&body_tag[5..], "data-theme") == Some("dark")
+        && attribute(&html_tag[5..], "data-theme").is_none()
+    {
+        ""
+    } else {
+        " data-theme=\"dark\""
+    };
+    let html_tag = without_attribute(html_tag, "data-theme");
     let body_tag = match body_tag.to_ascii_lowercase().find("class=\"") {
         Some(at) => format!(
             "{}class=\"{} {}",
@@ -530,7 +539,7 @@ pub(crate) fn inject(page: &str, header: &str, footer: &str) -> Option<String> {
         " id=\"main\" tabindex=\"-1\""
     };
     Some(format!(
-        "{}{html_tag} data-theme=\"dark\">{head}{body_tag}>{header}<div class=\"op-shell__page\"{target}>{}</div>{footer}{}",
+        "{}{html_tag}{theme}>{head}{body_tag}>{header}<div class=\"op-shell__page\"{target}>{}</div>{footer}{}",
         &page[..html_open],
         content,
         &page[body_close..]

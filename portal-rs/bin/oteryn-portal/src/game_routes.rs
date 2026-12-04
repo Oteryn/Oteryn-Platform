@@ -113,7 +113,12 @@ fn restore_settings(values: &Values, enabled: bool, qualified: bool) -> restore:
             .unwrap_or_default(),
         // Reopened intents are answerable only where the command routes may run.
         exchange_available: qualified,
-        ..restore::Settings::default()
+        requests_per_minute: values
+            .get("PORTAL_GAME_RESTORE_NOTICE_REQUESTS_PER_MINUTE")
+            .map_or_else(
+                || restore::Settings::default().requests_per_minute,
+                |value| value.parse().unwrap_or(0),
+            ),
     }
 }
 

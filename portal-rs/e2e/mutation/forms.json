@@ -5250,7 +5250,7 @@
       "route": "/admin/events",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:401",
+          "source": "crates/content/src/events/web.rs:400",
           "handler": "save_new::"
         }
       ]
@@ -5260,7 +5260,7 @@
       "route": "/admin/events/{id}",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:408",
+          "source": "crates/content/src/events/web.rs:407",
           "handler": "save_existing::"
         }
       ]
@@ -5270,7 +5270,7 @@
       "route": "/admin/events/{id}/status",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:412",
+          "source": "crates/content/src/events/web.rs:411",
           "handler": "status::"
         }
       ]
@@ -6840,7 +6840,7 @@
       "route": "/{lang}/events/calendar/month",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:46",
+          "source": "crates/content/src/events/web.rs:45",
           "handler": "calendar::set_zone"
         }
       ]
@@ -7442,7 +7442,7 @@
       "route": "/admin/events/{id}",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:408",
+          "source": "crates/content/src/events/web.rs:407",
           "handler": "save_existing::"
         }
       ]
@@ -7452,7 +7452,7 @@
       "route": "/admin/events/{id}/status",
       "sources": [
         {
-          "source": "crates/content/src/events/web.rs:412",
+          "source": "crates/content/src/events/web.rs:411",
           "handler": "status::"
         }
       ]

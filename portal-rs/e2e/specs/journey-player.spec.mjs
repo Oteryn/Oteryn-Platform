@@ -432,7 +432,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     await follow(page, path('account/privacy/delete'), 200, t('Zamknij konto', 'Close account'));
     const explanation = t('Poproś o usunięcie konta po okresie karencji.',
       'Request account deletion after the grace period.');
-    await expect(main.getByRole('status')).toContainText(explanation);
+    await expect(main.getByText(explanation)).toBeVisible();
     const confirmation = main.locator('[name=confirmation]');
     await confirmation.fill('WRONG');
     expect(await confirmation.evaluate(input => input.validity.patternMismatch)).toBe(true);
@@ -442,11 +442,17 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     await challenge({ recoveryCode: recoveryCodes[2] });
     await confirmPassword();
     await follow(page, path('account/privacy/delete'));
-    await expect(main.getByRole('status')).toHaveText(t(
-      'Usunięcie konta jest zaplanowane. Możesz je anulować przed zakończeniem.',
-      'Deletion is scheduled. You can cancel before finalization.'));
+    const closureStatus = main.getByRole('status');
+    await expect(closureStatus).toHaveAttribute('data-closure-status', 'closure-scheduled');
+    const scheduledMessage = t(
+      'Usunięcie konta zostało zaplanowane. Konto pozostaje otwarte w okresie karencji.',
+      'Account deletion is scheduled. The account remains open during the grace period.');
+    await expect(closureStatus.getByText(scheduledMessage, { exact: true })).toBeVisible();
     await submit(page, 'main form[action$="/cancel"]', { current_password: account.password });
-    await expect(main.getByRole('status')).toContainText(explanation);
+    await expect(closureStatus).toHaveAttribute('data-closure-status', 'closure-cancelled');
+    const cancelledMessage = t('Usunięcie konta zostało anulowane.', 'Account deletion was cancelled.');
+    await expect(closureStatus.getByText(cancelledMessage, { exact: true })).toBeVisible();
+    await expect(main.getByText(explanation)).toBeVisible();
   });
 
   await test.step('Close the account again and verify login fails after Game finalization', async () => {

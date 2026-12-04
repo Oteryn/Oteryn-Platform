@@ -394,15 +394,20 @@ async fn page<A: Authority>(
         .league
         .overview_before(session.as_ref().map(|s| s.account_id), deadline)
         .await;
+    // A stale fence reports Unavailable. In staging, independently stored
+    // samples can still be shown while authoritative results stay gated.
     if state.sample
-        && matches!(&overview, Ok(_) | Err(Error::MissingGameData))
+        && matches!(
+            &overview,
+            Ok(_) | Err(Error::MissingGameData | Error::Unavailable)
+        )
         && let Ok(now) = u64::try_from((state.clock)())
         && let Ok(Ok(samples)) =
             tokio::time::timeout_at(deadline, read_samples(&state.league.pool, now)).await
     {
         match &mut overview {
             Ok(overview) => overview.decisions.extend(samples),
-            Err(Error::MissingGameData) if !samples.is_empty() => {
+            Err(Error::MissingGameData | Error::Unavailable) if !samples.is_empty() => {
                 overview = Ok(Overview {
                     decisions: samples,
                     active: Vec::new(),
