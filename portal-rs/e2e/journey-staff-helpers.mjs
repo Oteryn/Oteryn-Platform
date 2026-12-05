@@ -155,6 +155,16 @@ export async function publishEditorial(editor, visitor, player, lang, evidence) 
   try {
     await publishEditorialFixtures(editor, visitor, player, lang, evidence, key);
   } finally {
+    // A published guide makes the otherwise cold Wiki index available to every
+    // later spec sharing this project database. Retain its revision and audit
+    // history, but remove the publication state owned by this journey fixture.
+    await query(`
+      UPDATE wiki_guides g
+         SET status='archived', published_at=NULL
+       WHERE g.id IN (
+         SELECT guide_id FROM wiki_revisions WHERE slug=$1
+       ) AND g.status<>'archived'
+    `, [key], database);
     // Restore the editions ordinary registration requires. Keep audit and version history.
     await query(`
       UPDATE editorial_pages e
