@@ -205,8 +205,11 @@ test('verification expires, resends and activates while repeated registration re
   await expect(page).toHaveURL(/\/account(?:\/|$)/);
   await waitForIdentityBudget(['identity-registration'], 4);
   await page.goto(`/${locale}/verify-email/resend`);
-  await expect(page.locator('main [name=email]')).toHaveCount(0);
-  await submit(page, 'main form[action$="/verify-email/resend"]');
+  // A signed-in browser may request a link for any address, so the form
+  // always asks for one and never reveals the session's own address.
+  await expect(page.locator('main [name=email]')).toHaveCount(1);
+  await expect(page.locator('main [name=email]')).toHaveValue('');
+  await submit(page, 'main form[action$="/verify-email/resend"]', { email: account.email });
   await expect(page.locator('main [role=status]')).toHaveText(inbox);
 
   await logout(page, locale);

@@ -55,7 +55,7 @@ impl Backend for BackendFixture {
         match permission {
             "audit.view" => self.platform,
             "game.audit.read" => self.game,
-            "game.ops.read" => self.binding_alarms,
+            "ops.playerdata_binding_conflict.read" => self.binding_alarms,
             _ => false,
         }
     }

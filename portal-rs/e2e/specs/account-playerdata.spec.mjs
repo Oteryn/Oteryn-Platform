@@ -44,7 +44,9 @@ test('hunt owner filters, clears, opens, and compares sessions while sharing sta
 
   await signIn(page, lang, foreign);
   await privatePage(page, target);
-  await strings(main, catalog, ['empty']);
+  // hunts_web.rs reports an empty owner list with the `unavailable` status.
+  await strings(main.getByRole('status'), catalog, ['unavailable']);
+  await expect(main.locator('article')).toHaveCount(0);
   await privatePage(page, `${target}/${ids.first}`, 404);
   await privatePage(page, `${target}/compare?ids=${ids.first},${ids.second}`, 404);
 
@@ -175,7 +177,9 @@ test('journal report and notes enforce Game access and email preferences persist
     const response = await privatePage(page, path, 503);
     expect(await response.text()).not.toContain(player.email);
   }
-  await privatePage(page, target, 503);
+  // No admitted G-9 stream for this account: SessionSource::authorize (reports/source.rs)
+  // denies the target and reports/http.rs status() maps Denied to 404.
+  await privatePage(page, target, 404);
   const world = '0192a000-0000-7000-8000-000000000012';
   const character = '019a541b-a000-7000-8000-000000000001';
   for (const path of [
@@ -196,17 +200,21 @@ test('journal report and notes enforce Game access and email preferences persist
 
   await privatePage(page, `${account}/notifications`);
   await csrfRejected(page, target, {body: 'Local journal note'});
-  expect((await post(page, target, {body: 'x'.repeat(4001)})).status()).toBe(422);
-  expect((await post(page, target, {body: 'Local journal note'})).status()).toBe(503);
+  // save_note requires the editor revision; with it the oversized body is refused by
+  // validate_note_body and the valid body by the same Game-access denial as the page.
+  expect((await post(page, target, {revision: '0', body: 'x'.repeat(4001)})).status()).toBe(422);
+  expect((await post(page, target, {revision: '0', body: 'Local journal note'})).status()).toBe(404);
   const preference = `${reports}/email`;
   await csrfRejected(page, preference, {enabled: 'true'});
   expect((await post(page, preference, {enabled: 'invalid'})).status()).toBe(422);
   const db = pool();
   try {
     const saved = () => db.query('SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1', [player.id]);
-    expect((await post(page, preference, {enabled: 'true'})).status()).toBe(503);
+    // reports/http.rs preference requires the email revision (a fresh account starts at 0);
+    // opting in is refused while delivery is disabled, so the revision is not consumed.
+    expect((await post(page, preference, {revision: '0', enabled: 'true'})).status()).toBe(503);
     expect((await saved()).rows).toEqual([]);
-    expect((await post(page, preference, {})).status()).toBe(204);
+    expect((await post(page, preference, {revision: '0'})).status()).toBe(204);
     expect((await saved()).rows).toEqual([{email_enabled: false}]);
   } finally {
     await db.end();

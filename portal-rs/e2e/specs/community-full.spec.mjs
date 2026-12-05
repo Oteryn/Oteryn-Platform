@@ -40,7 +40,8 @@ test('editorial events order, detail links, pagination and empty page', async ({
     await follow(page, articles.first().getByRole('link'), first);
     await expect(page.locator('main h1')).toHaveText(`${title} 1`);
     await expect(articles).toContainText(body);
-    await expect(articles.getByRole('link')).toHaveAttribute('href', first);
+    // templates/events/public.html: a detail card links only to its calendar export.
+    await expect(articles.getByRole('link')).toHaveAttribute('href', `${first}/event.ics`);
 
     await open(page, path);
     const next = page.locator('main a[rel=next]');
@@ -123,8 +124,10 @@ test('portal search editorial filters, pagination, cold sources and invalid inpu
         await expect(articles).toHaveCount(0);
       }
     }
+    // web/src/search.rs Filters::validate(): one character is valid only for Character search.
     await q.fill('x');
-    await follow(page, main.getByRole('button', {name: t.search, exact: true}), path, 400, {q: 'x'});
+    await kind.selectOption('');
+    await follow(page, main.getByRole('button', {name: t.search, exact: true}), path, 400, {q: 'x', kind: ''});
     await expect(main.getByText(t.invalid, {exact: true})).toBeVisible();
   });
 });

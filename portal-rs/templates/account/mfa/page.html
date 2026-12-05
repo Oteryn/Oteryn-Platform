@@ -10,10 +10,10 @@
 <div class="op-field"><label for="email">{{ self.text("register-email") }}</label><input class="op-input" id="email" name="email" type="email" autocomplete="username" maxlength="254" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
 <div class="op-field"><label for="password">{{ self.text("mfa-password") }}</label><input class="op-input" id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required{% if failed %} aria-describedby="mfa-error" aria-invalid="true"{% endif %}></div>
 {% include "account/turnstile.html" %}<button class="op-button op-button--primary" type="submit">{{ self.text("shell-login") }}</button></form>
-{% if passkeys_enabled %}<p><a class="op-button" href="/{{ lang }}/account/passkeys{{ oauth_query }}">{{ self.text("mfa-passkey") }}</a></p>{% endif %}
+{% if passkeys_enabled %}<p><a class="op-button" href="/{{ lang }}/account/passkeys{{ native_query }}">{{ self.text("mfa-passkey") }}</a></p>{% endif %}
 {% if !step_up %}{% include "account/login/recovery_links.html" %}{% endif %}
 {% if recovery_links.key && !step_up %}<p><a href="/{{ lang }}/mfa/disable">{{ self.text("mfa-disable-title") }}</a></p>{% endif %}
-{% if !staff && !step_up && registration_available %}<p>{{ self.text("mfa-no-account") }} <a class="op-button" href="/{{ lang }}/register{{ oauth_query }}">{{ self.text("register-title") }}</a></p>{% endif %}
+{% if !staff && !step_up && registration_available %}<p>{{ self.text("mfa-no-account") }} <a class="op-button" href="/{{ lang }}/register{{ native_query }}">{{ self.text("register-title") }}</a></p>{% endif %}
 {% else if mode == "disable" %}
 <p>{{ self.text("mfa-disable-help") }}</p>
 <form class="op-stack" method="post" action="/{{ lang }}/mfa/disable">

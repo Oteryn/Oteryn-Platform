@@ -206,6 +206,8 @@ for (const key of [...platformRoles, ...gameRoles]) {
     const permissions = builtInPermissions[key].split(/\s+/);
     const has = permission => permissions.includes(permission);
     const managesRoles = roleManagers.includes(key);
+    // Game analytics needs both the aggregate and the per-player read grant.
+    const viewsAnalytics = has('admin.analytics.view') || (has('game.analytics.read') && has('game.analytics.player'));
     expect((await page.goto('/admin')).status()).toBe(200);
     await expect(page.getByRole('heading', { name: panelHeading[lang], exact: true })).toBeVisible();
     const adminNav = [
@@ -220,7 +222,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
       ['/admin/operations/rate-limits', has('admin.rate_limits.view')],
       ['/admin/operations/flags', has('admin.flags.view')],
       ['/admin/operations/health', has('admin.health.view')],
-      ['/admin/analytics', has('admin.analytics.view') || has('game.analytics.read')],
+      ['/admin/analytics', viewsAnalytics],
       ['/console', Object.values(consolePermissions).some(has)],
     ].filter(([, visible]) => visible).map(([href]) => href).sort();
     expect(await page.locator('main nav[data-panel=admin] a').evaluateAll(nodes =>
@@ -232,12 +234,14 @@ for (const key of [...platformRoles, ...gameRoles]) {
       access: managesRoles,
       approvals: managesRoles,
     };
+    // A step-up page names the control request it confirms; the bare path is 422 for everyone.
+    const stepUpRequest = (await query('SELECT uuidv7() AS id'))[0].id;
     const routes = [
       ['/admin/roles', managesRoles],
-      ['/admin/control/step-up', true],
+      [`/admin/control/step-up?request_id=${stepUpRequest}`, true],
       ['/admin/players', ['platform_admin', 'support'].includes(key)],
       ['/admin/support/tickets', has('support.tickets.manage')],
-      ['/admin/moderation/reports', has('support.reports.manage')],
+      ['/admin/moderation/reports', has('support.reports.manage') || has('support.reports.review')],
       ['/admin/moderation/enforcement', has('support.enforcement.manage')],
       ['/admin/moderation/enforcement/create', has('support.enforcement.manage')],
       [`/admin/${lang}/bazaar`, ['platform_admin', 'moderator'].includes(key)],
@@ -245,7 +249,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
       ...consolePages.map(name => [`/console/${name}`, has(consolePermissions[name])]),
       ...readConsole.map(name => [`/admin/console/${name}?lang=${lang}`, canOpenReadConsole[name]]),
       ...analyticsPages.flatMap(suffix => ['', '/data'].map(data =>
-        [`/admin/analytics${suffix}${data}`, key === 'platform_admin' || has('game.analytics.read')])),
+        [`/admin/analytics${suffix}${data}`, suffix === '/economy' ? has('admin.analytics.view') : viewsAnalytics])),
     ];
     for (const [path, allowed] of routes) {
       const screen = allowed && ['/admin/commerce', '/console/dashboard'].includes(path);
@@ -523,9 +527,9 @@ test('analytics navigation, range filters and data endpoints fail closed', async
   const polish = lang === 'pl';
   const staff = manager.page;
   const labels = polish ? [
-    'Przegląd', 'Stworzenia i bossowie', 'Aktywność godzinowa', 'Rozkład poziomów', 'Stan źródła analitycznego', 'Gospodarka',
+    'Przegląd', 'Stworzenia / bossowie', 'Aktywność godzinowa', 'Rozkład poziomów', 'Stan źródła', 'Gospodarka',
   ] : [
-    'Overview', 'Creatures and bosses', 'Hourly activity', 'Level distribution', 'Analytics feed health', 'Economy',
+    'Overview', 'Creatures / bosses', 'Hourly activity', 'Level distribution', 'Feed health', 'Economy',
   ];
   const world = '019b0760-0000-7000-8000-000000000001';
   await staff.goto('/admin/analytics');

@@ -186,7 +186,7 @@ test('moderator can review reports and is refused Platform admin areas', async (
   const queue = '/admin/moderation/reports';
   expect((await page.request.get(staffUrl(queue), {maxRedirects: 0})).status()).toBe(200);
   const queueLink = page.getByRole('navigation').getByRole('link', {
-    name: lang === 'pl' ? 'Zgłoszenia graczy' : 'Player reports',
+    name: lang === 'pl' ? 'Moderacja zgłoszeń' : 'Report moderation',
   });
   await expect(queueLink).toHaveAttribute('href', queue);
   const queueResponse = page.waitForResponse(response => response.url() === staffUrl(queue));

@@ -146,7 +146,8 @@ test('account overview opens owner-only profile preferences and persists every c
   await strings(main, `templates/profiles/${lang}.ftl`, ['unavailable']);
 
   for (const [link, destination] of [
-    ['/account/security', `/${lang}/password/change`],
+    // Overview shortcut: SudoReturn::Security.path(lang) (identity navigation.rs).
+    [`/${lang}/account/security`, `/${lang}/password/change`],
     [`/${lang}/panel/premium`, `/${lang}/panel/premium`],
     [`/${lang}/shop/history`, `/${lang}/shop/history`],
   ]) {

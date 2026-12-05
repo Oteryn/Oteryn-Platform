@@ -77,7 +77,12 @@ test('cold community lists and details disclose no rows to anonymous or player',
       await login(page, lang, account);
       await expect(page).toHaveURL(new URL(`/${lang}/`, page.url()).href);
       await open(page, bestiary, 503);
-      await open(page, places, 503);
+      // playerdata/src/places/http.rs page(): an unresolved contribution source keeps the
+      // privacy controls usable (200) and discloses no rows.
+      await open(page, places);
+      await expect(page.locator('main > [role=status]')).toHaveText(
+        strings('crates/playerdata/src/places', lang).unavailable);
+      await expect(page.locator('main ul.places li')).toHaveCount(0);
       await open(page, `${bestiary}?stars=6`, 400);
     }
     for (const [path, directory, key] of cold) {
@@ -167,7 +172,8 @@ test('wiki, atlas and Today refuse unsupported Game reads', async ({page}, info)
   const labels = strings('templates/today', lang);
   await open(page, `/today?lang=${lang}`);
   await open(page, `${base}/today`);
-  await expect(page.locator('main h1')).toHaveText(lang === 'pl' ? 'Dziś' : 'Today');
+  // content/src/today.rs: the page title is the shared thais-home-today label.
+  await expect(page.locator('main h1')).toHaveText(lang === 'pl' ? 'Dzisiaj w Oterynie' : 'Today in Oteryn');
   await expect(page.locator('main > [role=status]')).toHaveText(
     lang === 'pl' ? 'Część źródeł jest niedostępna.' : 'Some sources are unavailable.'
   );

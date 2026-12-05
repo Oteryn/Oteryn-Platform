@@ -1308,10 +1308,11 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         Err(Error::Denied) => false,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
+    // Link the player-report queue for every grant the queue route accepts.
     let moderate_reports = if navigation.as_ref().is_some_and(|nav| nav.reports_enabled) {
         match s
             .auth
-            .check(context, Permission::ManageSupportReports)
+            .check_any(context, crate::support::Area::Reports.permissions())
             .await
         {
             Ok(()) => true,

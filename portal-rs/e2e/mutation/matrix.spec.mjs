@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { TOTP } from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
-import { login, logout, mailLink, password, pool, seedPasswordRange, submit, waitForLoginBudget } from '../helpers.mjs';
+import { login, logout, mailLink, password, pool, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from '../helpers.mjs';
 import { action, enrollMfa, query, rolePage, seededStaff } from '../staff-rbac-helpers.mjs';
 import { escapeRegex } from '../regex.mjs';
 import { uuid7 } from '../game-sim-helpers.mjs';
@@ -326,11 +326,12 @@ test('unavailable Game-backed browser actions refuse writes without durable effe
           ? 'Kolekcja jest niedostępna. Wymagana jest weryfikacja aktualnego prywatnego postępu i właściciela postaci.'
           : 'Collection is unavailable. Current private progress and ownership must be verified.',
         snapshot: collectionState,
+        // Writes naming that character read the same ownership cut, so they share the view's refusal.
         writes: [
-          { route: `collection/${character}/decks`, form: { name: 'Rejected deck', first: card }, malformed: { first: 'invalid' }, owner: 503, other: 503 },
-          { route: `collection/decks/${deck}/battle`, malformed: { account_id: owner.id }, owner: 503, other: 403 },
+          { route: `collection/${character}/decks`, form: { name: 'Rejected deck', first: card }, malformed: { first: 'invalid' }, owner: 403, other: 403 },
+          { route: `collection/decks/${deck}/battle`, malformed: { account_id: owner.id }, owner: 403, other: 403 },
           { route: `collection/decks/${deck}/delete`, malformed: { account_id: owner.id }, other: 403 },
-          { route: `collection/battles/${battle}`, form: { expected: '0', action: 'strike' }, malformed: { expected: 'invalid' }, owner: 503, other: 403 },
+          { route: `collection/battles/${battle}`, form: { expected: '0', action: 'strike' }, malformed: { expected: 'invalid' }, owner: 403, other: 403 },
           { route: `collection/battles/${battle}/forfeit`, malformed: { account_id: owner.id }, other: 403 },
         ],
       },
@@ -872,13 +873,15 @@ test('support ticket reply and resolution require the support permission', async
     expect(await snapshot()).toEqual(open);
 
     const internal = 'Staff-only follow-up for this ticket';
-    const note = await verifyRefusals(replySelector, { body: internal, internal: '1' }, [
+    // Staff replies, internal notes included, also carry the audit reason (13817839).
+    const noteReason = 'Record the internal follow-up';
+    const note = await verifyRefusals(replySelector, { body: internal, internal: '1', reason: noteReason }, [
       { name: 'empty note', patch: { body: '' } },
       { name: 'overlong note', patch: { body: 'x'.repeat(8001) } },
       { name: 'invalid internal flag', patch: { internal: 'bad' } },
       { name: 'version below one', patch: { lock_version: '0' } },
     ]);
-    await submit(support, replySelector, { body: internal, internal: true });
+    await submit(support, replySelector, { body: internal, internal: true, reason: noteReason });
     await expect(support.getByText(internal, { exact: true })).toBeVisible();
     const noted = [
       ...open.map(row => ({ ...row, lock_version: '5' })),
@@ -899,9 +902,10 @@ test('support ticket reply and resolution require the support permission', async
       ['waiting_staff', 'PUT', lang === 'pl' ? 'Oczekuje na pomoc' : 'Waiting for support'],
       ['closed', 'POST', lang === 'pl' ? 'Zamknięte' : 'Closed'],
     ]) {
-      const update = await verifyRefusals(statusSelector, { status }, statusSamples, method);
+      const reason = `Move the support request to ${status}`;
+      const update = await verifyRefusals(statusSelector, { status, reason }, statusSamples, method);
       await support.locator(`${statusSelector} select[name=status]`).selectOption(status);
-      await useFormMethod(support, update.url, method, () => submit(support, statusSelector));
+      await useFormMethod(support, update.url, method, () => submit(support, statusSelector, { reason }));
       await page.goto(ownerPath);
       await expect(page.locator('main')).toContainText(label);
       actual = actual.map(row => ({ ...row, status, lock_version: String(Number(row.lock_version) + 1) }));
@@ -1244,7 +1248,9 @@ test('journal write boundary refuses notes without source authority and isolates
     const unavailable = await page.goto(report);
     expect(unavailable.status()).toBe(503);
     expect(unavailable.headers()['cache-control']).toContain('no-store');
-    await expect(page.locator(formSelector)).toHaveCount(0);
+    // Only the email preference form survives an unavailable source; no note form is offered.
+    await expect(page.locator(formSelector)).toHaveCount(1);
+    await expect(page.locator(formSelector)).toHaveAttribute('action', 'reports/email');
     await page.goto(`/${lang}/account/privacy`);
     const ready = await prepare(page, formSelector);
     const fields = { _csrf: ready.fields._csrf };
@@ -1409,6 +1415,11 @@ test('notification preferences and signed browser unsubscribe keep one owner pre
       .update(raw).digest('hex');
     const target = new URL(`/${lang}/unsubscribe`, url);
     const form = { 'List-Unsubscribe': 'One-Click' };
+    // RFC 8058 one-click POSTs come from mail clients, which send no Origin; the
+    // endpoint refuses browser-originated requests (identity account_lifecycle_http.rs one_click_unsubscribe).
+    const oneClick = () => reader.request.post(target.href, {
+      form, headers: { 'accept-language': lang }, maxRedirects: 0,
+    });
     const attempts = [
       ['', 'missing signed capability'],
       ['x'.repeat(513), 'length above the token bound'],
@@ -1426,7 +1437,7 @@ test('notification preferences and signed browser unsubscribe keep one owner pre
       await test.step(name, async () => {
         if (token) target.searchParams.set('token', token);
         else target.searchParams.delete('token');
-        const response = await sendForm(reader, target.href, form);
+        const response = await oneClick();
         expect(response.status()).toBe(422);
         expect(await response.text()).toContain(invalidMessage);
         expect(await state()).toEqual(subscribed);
@@ -1439,7 +1450,7 @@ test('notification preferences and signed browser unsubscribe keep one owner pre
     const unsubscribed = subscribed.map(row => row.category === 'news'
       ? { ...row, email_enabled: false } : row);
     expect(await state()).toEqual(unsubscribed);
-    expect((await sendForm(reader, target.href, form)).status()).toBe(200);
+    expect((await oneClick()).status()).toBe(200);
     expect(await state()).toEqual(unsubscribed);
     await page.goto(preferences);
     await expect(page.locator('[name=news_email]')).not.toBeChecked();
@@ -2727,6 +2738,9 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     await reserve(2);
     await passwordField.fill(owner.password);
     const registration = await browserFinish('register', () => register.click());
+    // Registration ends every session and sends the browser to sign in again.
+    await expect(page).toHaveURL(new RegExp(`/${lang}/login$`));
+    expect((await page.goto(path)).status()).toBe(200);
     await expect(authenticate).toBeVisible();
     expect(await state()).toEqual([]);
     expect(await sessions()).toEqual([]);
@@ -3561,7 +3575,8 @@ for (const prefix of ['locale', 'unprefixed']) {
       await expect(page.getByRole('status')).toHaveText(pendingStatus);
       const pending = { id: expect.any(String), email, kind: 'primary', immediate: true,
         confirmed: false, applied: false, reverted: false, cancelled: false };
-      expect(await state()).toEqual([{ ...before[0], changes: [pending] }]);
+      // A recovery-key proof ends every session and advances the native security generation.
+      expect(await state()).toEqual([{ ...before[0], generation: before[0].generation + 1, changes: [pending] }]);
       const delivered = {};
       for (const [operation, mailbox] of [['confirm', email], ['revert', owner.email]]) {
         const pattern = new RegExp(`https://localhost:\\d+/email-change/${operation}/[a-f0-9]{64}`);
@@ -3714,12 +3729,15 @@ for (const prefix of ['locale', 'unprefixed']) {
           await route.continue();
         }
       };
+      let createsCharacter = false;
       if (renderedChallenge !== challenge) await page.route(renderedChallenge, rewriteChallenge);
       await page.route(form.url, registration);
       try {
         const issuance = page.waitForResponse(response =>
           new URL(response.url()).pathname.endsWith('/register/abuse/challenge') && response.request().method() === 'POST'
         );
+        // The signup form also creates the first character when Game admission is ready.
+        createsCharacter = await selectSignupCharacter(page, formSelector);
         await submit(page, formSelector, { ...values, terms: true, privacy: true });
         expect((await issuance).status()).toBe(200);
         await expect(page).toHaveURL(new RegExp(`/${lang}/register/check-inbox$`), { timeout: 270_000 });
@@ -3807,6 +3825,16 @@ for (const prefix of ['locale', 'unprefixed']) {
       expect((await sendForm(page, target.href, verification.fields)).status()).toBe(403);
       expect(await state()).toEqual(verified);
       expect(await used()).toEqual([{ count: 1 }]);
+      if (createsCharacter) {
+        // Local Game leaves the signup command pending; release its queue slot as register() does.
+        const released = await query(
+          `DELETE FROM character_commands c USING accounts a
+           WHERE a.id=$1 AND a.status='active' AND c.account_id=a.id
+             AND c.request_key='signup-create:' || a.id::text
+             AND c.command='CreateCharacter' AND c.state='PENDING' RETURNING c.account_id`, [pending.id],
+        );
+        expect(released.length, 'verified account has one pending signup command').toBe(1);
+      }
       await login(page, lang, values);
       await expect(page).toHaveURL(new RegExp(`/${lang}/$`));
     } finally {
@@ -3838,7 +3866,13 @@ test('world catalogue actions require a supported imported version and catalogue
     const path = '/admin/world';
     expect((await page.goto(path)).status()).toBe(200);
     await expect(page.locator('main h1')).toHaveText(lang === 'pl' ? 'Świat gry' : 'Game world');
-    await expect(page.locator('main p code').first()).toBeEmpty();
+    // No imported version is active, so the page states that instead of naming one.
+    const activeLine = page.locator('main p').filter({ hasText: lang === 'pl' ? 'Aktywna wersja' : 'Active version' });
+    await expect(activeLine).toHaveText(
+      lang === 'pl' ? 'Aktywna wersja: Dane świata są niedostępne lub nie zostały zatwierdzone.'
+        : 'Active version: World data is unavailable or has not been approved.',
+    );
+    await expect(activeLine.locator('code')).toHaveCount(0);
     await expect(page.locator('main form[method=post]')).toHaveCount(0);
     const snapshot = async () => ({
       active: await query('SELECT version_id,previous_version_id FROM world_active_version WHERE singleton'),
@@ -4207,7 +4241,9 @@ test('editorial page forms save, refresh and delete a bilingual publication with
     expect(await change('en', 'delete', {})).toEqual([]);
     await visible('en');
     expect(await query(
-      "SELECT action,after->>'locale' AS locale FROM audit_log WHERE actor=$1 AND target=$2 ORDER BY created_at,id",
+      // A deletion audits the removed row as `before` and records no `after` image.
+      `SELECT action,CASE WHEN action='cms.page.deleted' THEN before->>'locale' ELSE after->>'locale' END AS locale
+       FROM audit_log WHERE actor=$1 AND target=$2 ORDER BY created_at,id`,
       [editor.id, slug],
     )).toEqual([
       { action: 'cms.page.saved', locale: 'en' }, { action: 'cms.page.saved', locale: 'pl' },
@@ -4380,9 +4416,14 @@ for (const prefix of ['locale', 'unprefixed']) {
         await rejected({ page, url, fields: data.fields, snapshot: state, baseline });
         for (const { other, role, token } of outsiders) {
           const response = await sendForm(other, url, { ...data.fields, _csrf: token });
-          const status = name === 'devices' ? (role ? 200 : 403) : 302;
+          const status = name === 'devices' && !role ? 403 : 302;
           expect(response.status()).toBe(status);
-          if (name === 'devices' && role) expect(await response.text()).toContain(error);
+          if (name === 'devices' && role) {
+            // A refused removal redirects back to the device list and shows the refusal there.
+            expect(response.headers().location).toBe(`${settings}#remembered-devices`);
+            await other.goto(settings);
+            await expect(other.getByRole('alert')).toHaveText(error);
+          }
           expect(await state()).toEqual(baseline);
         }
         return { ...data, target: url, baseline };
@@ -4457,15 +4498,18 @@ for (const prefix of ['locale', 'unprefixed']) {
       const remove = await refuse(device, 'devices');
       for (const value of ['', '0'.repeat(65), '1', '0'.repeat(63)]) {
         const response = await sendForm(page, remove.target, { ...remove.fields, device: value });
-        expect(response.status()).toBe(200);
-        expect(await response.text()).toContain(error);
+        expect(response.status()).toBe(302);
+        expect(response.headers().location).toBe(`${settings}#remembered-devices`);
+        await page.goto(settings);
+        await expect(page.getByRole('alert')).toHaveText(error);
         expect(await state()).toEqual(signedIn);
       }
       await useFormMethod(page, remove.url, 'POST', () => submit(page, device), remove.target);
       await expect(page.locator(device)).toHaveCount(0);
       const cleared = { ...signedIn, tokens: [{ purpose: 'grant', count: 1 }] };
       expect(await state()).toEqual(cleared);
-      expect((await sendForm(page, remove.target, remove.fields)).status()).toBe(200);
+      // Removal rotates the session, so the pre-removal CSRF proof is refused.
+      expect((await sendForm(page, remove.target, remove.fields)).status()).toBe(403);
       expect(await state()).toEqual(cleared);
     } finally {
       await Promise.all(contexts.map(context => context.close()));
@@ -4872,9 +4916,10 @@ test('staff commerce separates submission, approval, cancellation and wallet eff
         await submit(proposer, selector, values);
       }
       if (!success) {
-        await expect(proposer.locator('main h1')).toHaveText(lang === 'pl' ? 'Konflikt zmian' : 'Update conflict');
+        await expect(proposer.locator('main h1')).toHaveText(lang === 'pl' ? 'Konflikt zmian' : 'Change conflict');
         await expect(proposer.locator('main')).toContainText(lang === 'pl'
-          ? 'Ta akcja jest sprzeczna z bieżącym stanem.' : 'This action conflicts with the current state.');
+          ? 'Rekord został zmieniony lub działanie jest sprzeczne z jego bieżącym stanem.'
+          : 'The record changed or the action conflicts with its current state.');
         expect(await snapshot()).toEqual([]);
         return;
       }
@@ -5026,10 +5071,11 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
          s.lock_version::int AS version,a.status AS appeal,a.version::int AS appeal_version,a.outcome
        FROM sanctions s JOIN support_appeal_workflows a ON a.sanction_id=s.id WHERE s.id=$1`, [id],
     );
-    // Well-formed submissions that fail validation use the support panel's localized message.
+    // Malformed and well-formed invalid submissions share the localized 422 message
+    // (support_web.rs invalid_mutation, 2300d357).
     const verification = lang === 'pl'
-      ? 'Sprawdź przesłane dane i podaj powód.'
-      : 'Check the submitted values and provide a reason.';
+      ? 'Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.'
+      : 'Some information could not be accepted. Check your input and try again.';
     const check = async (input, snapshot, baseline, samples, message = verification) => {
       await rejected({ page, ...input, snapshot, baseline });
       for (const { screen, token } of wrong) {

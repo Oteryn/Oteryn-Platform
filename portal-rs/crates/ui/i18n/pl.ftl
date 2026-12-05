@@ -212,6 +212,7 @@ shell-items = Przedmioty
 shell-logins = Historia logowań
 shell-places = Miejsca
 shell-tickets = Zgłoszenia pomocy
+shell-appeals = Odwołania od sankcji
 shell-sanctions = Historia kar
 
 shell-guilds = Gildie

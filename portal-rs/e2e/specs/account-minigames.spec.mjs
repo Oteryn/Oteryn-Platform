@@ -184,7 +184,8 @@ test('collection keeps the Game-dependent selector unavailable and validates dec
   const fields = {name: 'Browser deck', first: absent};
   await csrfRejected(page, decks, fields);
   expect((await post(page, decks, {...fields, name: ''})).status()).toBe(400);
-  expect((await post(page, decks, fields)).status()).toBe(503);
+  // A well-formed deck naming an unknown character gets the same ownership refusal as its page.
+  expect((await post(page, decks, fields)).status()).toBe(403);
   for (const [path, fields] of [
     [`decks/${absent}/battle`, {}],
     [`battles/${absent}`, {expected: '0', action: 'strike'}],

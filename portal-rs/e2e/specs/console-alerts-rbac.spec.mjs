@@ -44,7 +44,8 @@ test('an ordinary player login ignores an abandoned dashboard form and links pas
   await expect(page).toHaveURL(`/${lang}/`);
   const menu = await accountMenu(page);
   await expect(menu.locator('a[href="/admin"]')).toHaveCount(0);
-  const passkeys = menu.locator(`a[href="/${lang}/account/passkeys"]`);
+  // A signed-in, eligible player links to passkey management.
+  const passkeys = menu.locator(`a[href="/${lang}/account/passkeys/manage"]`);
   await expect(passkeys).toBeVisible();
   const navigation = page.waitForNavigation();
   await passkeys.click();
@@ -76,7 +77,7 @@ test('a moderator reaches the dashboard and reports with MFA, and passkeys stay 
   const lang = project.metadata.locale;
   const moderator = await signIn(page, lang, 'moderator');
   const menu = await accountMenu(page);
-  await expect(menu.locator(`a[href="/${lang}/account/passkeys"]`)).toHaveCount(0);
+  await expect(menu.locator(`a[href^="/${lang}/account/passkeys"]`)).toHaveCount(0);
   const dashboard = menu.getByRole('link', {
     name: lang === 'pl' ? 'Panel administracyjny' : 'Staff dashboard',
     exact: true,

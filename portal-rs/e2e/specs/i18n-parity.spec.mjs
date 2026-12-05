@@ -65,6 +65,17 @@ const systemFlagProse = new Set([
 const searchRoute = /^\/(?:(?:pl|en)\/)?search$/u;
 const searchCopy = { pl: 'Szukaj', en: 'Search' };
 const nativeSignInHelp = catalogText('templates/account/overview.en.ftl', 'native-login-help');
+// English catalog prose that uses "sign-in" as a word, approved on its own route.
+const signInCatalogProse = new Map([
+  ['/en/start', [catalogText('crates/ui/i18n/en.ftl', 'onboarding-first-login')]],
+  ['/admin/native-login', ['native-login-blocked', 'native-login-u7']
+    .map((key) => catalogText('templates/admin/en.ftl', key))],
+]);
+// The setup step is followed by its register/sign-in or account links, whose
+// labels are separate text nodes checked on their own.
+const approvedSignInProse = (text, pathname) => (signInCatalogProse.get(pathname) ?? [])
+  .some((prose) => text === prose || (pathname === '/en/start' && text.startsWith(`${prose} `)
+    && !/(?<![\w/-])sign-in(?![\w/-])/u.test(text.slice(prose.length))));
 
 function rawKeysIn(text, pathname) {
   const legalSlug = pathname === '/admin/console/audit'
@@ -76,7 +87,8 @@ function rawKeysIn(text, pathname) {
   return tokens.filter((token) =>
     catalogKeys.has(token) && token !== legalSlug
       && !(token === 'sign-in' && (text === signInProse.get(pathname)
-        || (pathname === '/admin/system' && systemFlagProse.has(text)) || (nativeSignInPage && text === nativeSignInHelp))));
+        || (pathname === '/admin/system' && systemFlagProse.has(text)) || (nativeSignInPage && text === nativeSignInHelp)
+        || approvedSignInProse(text, pathname))));
 }
 
 // Exact labels and longer diagnostic phrases are deliberately chosen to avoid
@@ -591,7 +603,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
   if (['/denied', '/invalid', `/worlds/${missingSampleId}/uptime`, `/admin/charts/${missingSampleId}`,
     `/admin/errors/${missingSampleId}`, `/admin/incidents/${missingSampleId}`, `/admin/newsletter/${missingSampleId}`,
-    `/admin/support/tickets/${missingSampleId}`,
+    `/admin/support/tickets/${missingSampleId}`, `/admin/world-operations/${missingSampleId}`,
     `/announcements/${missingSampleId}`, `/news/media/${missingSampleId}`].includes(route)) status = 404;
   if (route === '/characters/missing-e2e' || route === '/faq/missing-e2e') status = 404;
   if (route === '/admin/commerce/wallet') status = 422;
@@ -603,6 +615,10 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (target === '/events') pathname = '/pl/events';
   const consoleRoute = /^\/console(?:\/|$)/u.test(route);
   if (actor === 'staff' && (consoleRoute || /^\/admin\/operational-mail(?:\/|$)/u.test(route))) status = 403;
+  // World operation planning needs a per-world grant the crawl actor does not hold.
+  if (actor === 'staff' && route === '/admin/world-operations') status = 403;
+  // The sampled channel, platform and architecture are not valid package selectors.
+  if (route === `/download/missing-e2e/${missingSampleId}/${missingSampleId}/${missingSampleId}`) status = 400;
   if (actor === 'anonymous') {
     if (consoleRoute) return { status: 200, pathname: '/login', document: true };
     if (signInRequired.test(route) || route === '/password/change') {

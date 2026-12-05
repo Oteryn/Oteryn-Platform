@@ -623,7 +623,10 @@ pub(crate) async fn page<B: Backend>(
     }
     if platform {
         let binding_alerts = state
-            .check(actor, crate::audit::BINDING_ALARM_PERMISSION.as_str())
+            .check(
+                actor,
+                crate::rbac::Permission::ReadPlayerdataBindingAlerts.as_str(),
+            )
             .await
             .is_ok();
         page.audit_rows = Some(platform_rows(&state.pool, &filter, lang, binding_alerts).await?);

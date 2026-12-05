@@ -159,13 +159,20 @@ test('sudo unlocks the owner JSON download with an explicit public field set', a
   expect(download.suggestedFilename()).toBe('account-data.json');
   expect(await download.failure()).toBeNull();
   const data = JSON.parse(await readFile(await download.path(), 'utf8'));
+  // The ordinary download also streams every explicit owner projection in export_records.rs.
+  const records = await readFile(new URL(`../../${identity}/export_records.rs`, import.meta.url), 'utf8');
+  const projections = [...records.slice(records.indexOf('pub(super) const RECORDS'))
+    .matchAll(/(?:rows!\(|\n\s*\()\s*"([a-z0-9_]+)",/g)].map(match => match[1]);
+  expect(projections.length).toBeGreaterThan(0);
   expect(Object.keys(data).sort()).toEqual([
     'account', 'consents', 'notification_preferences', 'notifications', 'schema_version', 'sessions',
-  ]);
+    ...projections,
+  ].sort());
   expect(data.schema_version).toBe(1);
   expect(data.account).toMatchObject({id: owner.id, email: owner.email, locale: lang, status: 'active'});
   expect(Object.keys(data.account).sort()).toEqual([
-    'created_at', 'display_name', 'email', 'email_verified_at', 'id', 'locale', 'public_account_association',
+    'character_profiles_hidden', 'created_at', 'display_name', 'email', 'email_verified_at', 'id',
+    'journal_opted_out', 'locale', 'login_mfa_required', 'mail_locale', 'public_account_association',
     'public_status_visible', 'status', 'updated_at',
   ]);
   expect(data.notification_preferences).toContainEqual({category: 'news', email_enabled: true, portal_enabled: false});
@@ -242,7 +249,15 @@ test('signed unsubscribe confirmation changes only the addressed optional email 
     await privatePage(anonymous, link);
     const main = anonymous.locator('main');
     await strings(main, lifecycle(lang), ['unsubscribe', 'unsubscribe-info']);
-    await csrfRejected(anonymous, link);
+    // The page form posts to the session-protected confirmation route; the signed
+    // one-click endpoint itself refuses any browser-originated request.
+    const confirmation = await main.locator('form[method=post]').getAttribute('action');
+    expect(confirmation).toBe(`${target}/confirm`);
+    await csrfRejected(anonymous, confirmation, {token: `${payload}:${signature}`});
+    const browserOneClick = await anonymous.request.post(link, {
+      form: {'List-Unsubscribe': 'One-Click'}, headers: {origin: new URL(anonymous.url()).origin}, maxRedirects: 0,
+    });
+    expect(browserOneClick.status()).toBe(403);
     await main.getByRole('button').click();
     await strings(main, lifecycle(lang), ['unsubscribed']);
     const replay = await anonymous.request.post(link, {form: {'List-Unsubscribe': 'One-Click'}});

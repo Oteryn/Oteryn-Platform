@@ -63,6 +63,8 @@ async function sweep(page,info,lang,part){
    stepUp, `/console/dashboard?lang=${lang}`, `/admin/console/access?lang=${lang}`,
    `/admin/console/players?lang=${lang}`, `/admin/console/approvals?lang=${lang}`,
  ])];
+ // The Game dashboard refuses platform-only staff with a localized shell.
+ const refused=new Set([`/console/dashboard?lang=${lang}`]);
  const failures=[];
  const staffContext=page.context();
  const attempted=[];
@@ -78,13 +80,12 @@ async function sweep(page,info,lang,part){
          await test.step(path,async()=>{
            const response=await screen.goto(path);
            const status=response.status();
-           if(status===200) {
-             // The announcements editor displays both translations together.
+           if(status===(refused.has(path)?403:200)) {
+             // The announcements editor follows the staff language.
              const announcements = path === '/admin/announcements';
-             const documentLang = announcements ? 'en' : lang;
-             if(await screen.locator('html').getAttribute('lang')!==documentLang) failures.push(`${path}: wrong page language`);
+             if(await screen.locator('html').getAttribute('lang')!==lang) failures.push(`${path}: wrong page language`);
              if (announcements) {
-               await expect(screen.getByRole('heading', {level: 1})).toHaveText('Announcements / Ogłoszenia');
+               await expect(screen.getByRole('heading', {level: 1})).toHaveText(lang === 'pl' ? 'Ogłoszenia' : 'Announcements');
              }
              // assertShell also checks CSRF on every POST form.
              await assertShell(screen,{status,isolateLanguageProbes:true});

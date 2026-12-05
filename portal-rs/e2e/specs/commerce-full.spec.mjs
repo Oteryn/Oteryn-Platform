@@ -64,13 +64,13 @@ test('shop links, unavailable catalogue, and empty or malformed wallet history',
   await expect(page.getByRole('status')).toHaveText(l.unavailable);
   // store/src/web.rs offers(): an unavailable catalogue renders only the status, no offers.
   await expect(page.locator('main article')).toHaveCount(0);
-  for (const selector of ['a.skip[href="#main"]', 'header.op-card a[href="#main"]']) {
-    const skip = page.locator(selector);
-    await expect(skip).toHaveText(l.skip);
-    await skip.focus();
-    await page.keyboard.press('Enter');
-    await expect(page.locator('main')).toBeFocused();
-  }
+  // web/src/chrome.rs without_module_skip(): the composed shell keeps exactly one skip link.
+  await expect(page.locator('a[href="#main"]')).toHaveCount(1);
+  const skip = page.locator('a.skip[href="#main"]');
+  await expect(skip).toHaveText(l.skip);
+  await skip.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('main')).toBeFocused();
   const nav = page.getByRole('navigation', { name: l.shop });
   for (const [name, suffix] of [[l.coins, '/coins'], [l.transfer, '/transfer'], [l.history, '/history'], [l.shop, '']]) {
     await nav.getByRole('link', { name, exact: true }).click();
@@ -350,7 +350,8 @@ test('unpublished download channel refuses metadata, policy, and target requests
     // publication renders the page with the no-verified-release notice, not a 404.
     const playerView = await page.goto(`/${lang}/download`);
     expect(playerView.status()).toBe(200);
-    expect(playerView.headers()['cache-control']).toBe('no-store');
+    // content/src/announcements.rs ticker layer: every decorated HTML page is no-store, max-age=0.
+    expect(playerView.headers()['cache-control']).toBe('no-store, max-age=0');
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(lang === 'pl' ? 'Pobierz klienta' : 'Client downloads');
     await expect(page.getByRole('main')).toContainText(lang === 'pl'
       ? 'W tym kanale nie ma zweryfikowanego wydania.' : 'No verified release is available for this channel.');

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { request as playwrightRequest } from '@playwright/test';
 import { test, expect } from '../fixtures.mjs';
-import { login, logout, register, seedPasswordRange, submit } from '../helpers.mjs';
+import { login, logout, register, seedPasswordRange, selectSignupCharacter, submit } from '../helpers.mjs';
 import { action, enrollMfa, loginWithRecoveryCode, player, query, unique } from '../staff-rbac-helpers.mjs';
 
 const copy = {
@@ -10,8 +10,8 @@ const copy = {
     ['Verify your email address', 'Verify your email address:'],
   ],
   reset: [
-    ['Zresetuj hasło do Oteryn', 'Otwórz ten link w ciągu 60 minut, aby zresetować hasło. Jeśli nie prosisz o zmianę, zignoruj tę wiadomość.'],
-    ['Reset your Oteryn password', 'Open this link within 60 minutes to reset your password. If you did not request this, ignore this message.'],
+    ['Zresetuj hasło do Oteryn', 'Użyj tego linku, aby zresetować hasło. Link wygasa 60 minut po pierwszej prośbie o reset. Jeśli nie prosisz o zmianę, zignoruj tę wiadomość.'],
+    ['Reset your Oteryn password', 'Use this link to reset your password. It expires 60 minutes after it was first requested. If you did not request a reset, ignore this message.'],
   ],
   device: [
     ['Nowe urządzenie', 'Logowanie z urządzenia:'],
@@ -22,8 +22,8 @@ const copy = {
     ['Password changed', 'Your account password has been changed.'],
   ],
   mfa: [
-    ['Twój kod weryfikacyjny Oteryn', 'Wpisz ten kod wyłącznie na stronie logowania Oteryn. Kod wygasa za pięć minut. Zignoruj wiadomość, jeśli nie proszono o kod.'],
-    ['Your Oteryn verification code', 'Enter this code only on the Oteryn sign-in page. It expires in five minutes. Ignore this email if you did not request it.'],
+    ['Twój kod weryfikacyjny Oteryn', 'Wpisz ten kod wyłącznie na stronie logowania Oteryn. Próba logowania i kod wygasną o podanej poniżej godzinie. Zignoruj wiadomość, jeśli nie proszono o kod.'],
+    ['Your Oteryn verification code', 'Enter this code only on the Oteryn sign-in page. The sign-in challenge and this code expire at the time below. Ignore this email if you did not request it.'],
   ],
   confirm: [
     ['Bezpieczeństwo adresu e-mail', 'Potwierdź nowy adres e-mail. Bez klucza odzyskiwania zmiana nastąpi po siedmiu dniach.'],
@@ -214,7 +214,10 @@ test('security notices use the account language and the existing MFA fallback re
   await submit(page, 'form[action$="/mfa/email"]');
   const fallback = await securityMail(page, account.email, other, 'mfa');
   const [intro, code, ...extra] = fallback.text.split('\n\n');
-  expect(intro === copy.mfa[other === 'pl' ? 0 : 1][1] && extra.length === 0).toBe(true);
+  // The copy is followed by the single UTC deadline shared by the challenge and the code.
+  const [mfaCopy, deadline, ...introExtra] = intro.split('\n');
+  expect(mfaCopy === copy.mfa[other === 'pl' ? 0 : 1][1] && introExtra.length === 0 && extra.length === 0).toBe(true);
+  expect(deadline).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC$/);
   expect(/^[a-f0-9]{64}$/.test(code), 'the existing MFA challenge supplies exactly one code').toBe(true);
   expect(fallback.headers.has('list-unsubscribe')).toBe(false);
   await submit(page, 'form[action$="/mfa/challenge"]', { code });
@@ -320,11 +323,11 @@ const supportTest = test.extend({
       const replyCopy = lang === 'pl' ? 'Pomoc odpowiedziała na Twoje zgłoszenie.' : 'Support replied to your ticket.';
       const statusCopy = lang === 'pl' ? 'Zmienił się status Twojego zgłoszenia.' : 'Your support ticket status changed.';
       const [heading, description, openForm] = lang === 'pl'
-        ? ['Konflikt zmian', 'Ten formularz jest nieaktualny.', 'Otwórz aktualny formularz']
-        : ['Update conflict', 'This form is out of date.', 'Open the latest form'];
+        ? ['Konflikt zmian', 'Formularz jest nieaktualny. Otwórz bieżącą stronę i spróbuj ponownie.', 'Otwórz aktualny formularz']
+        : ['Change conflict', 'The form is out of date. Open the current page and try again.', 'Open current form'];
       const stateCopy = lang === 'pl'
-        ? 'Ta akcja jest niedostępna w bieżącym stanie zgłoszenia.'
-        : 'This action is unavailable in the ticket’s current state.';
+        ? 'Ta czynność jest niedostępna w obecnym stanie zgłoszenia.'
+        : 'This action is unavailable in the current ticket state.';
       await use({ account, staff, staffPage, context, lang, other, subject, replyCopy, statusCopy,
         heading, description, openForm, stateCopy });
     } finally {
@@ -541,8 +544,8 @@ supportTest.describe('support email and ticket errors', () => {
     expect(neutralConflict.status()).toBe(409);
     const neutralHtml = await neutralConflict.text();
     const neutralCopy = lang === 'pl'
-      ? 'Ta akcja jest sprzeczna z bieżącym stanem.'
-      : 'This action conflicts with the current state.';
+      ? 'Rekord został zmieniony lub działanie jest sprzeczne z jego bieżącym stanem.'
+      : 'The record changed or the action conflicts with its current state.';
     expect(neutralHtml).toContain(`<h1>${heading}</h1>`);
     expect(neutralHtml).toContain(`<p>${neutralCopy}</p>`);
     expect(neutralHtml).not.toContain(description);
@@ -640,6 +643,7 @@ test('duplicate registration and referral invitations deliver localized, absolut
   const attempt = await seedPasswordRange();
   await page.goto(`/${other}/register`);
   await page.locator('[name=work_token]').waitFor({ state: 'attached' });
+  await selectSignupCharacter(page);
   await submit(page, 'main form', {
     email: account.email, password: attempt, password_confirmation: attempt, terms: true, privacy: true,
   });
