@@ -545,7 +545,9 @@ test('native coin catalogue, balance, order replay and both sandbox checkout act
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(labels.title);
     await expect(page.locator('main > p').first()).toHaveText(labels.note);
     await expect(page.locator('main dt')).toHaveText(labels.labels);
-    await expect(page.locator('main dd')).toHaveText([order.order_id, '500', '4.99 PLN', labels.awaiting]);
+    await expect(page.locator('main dd')).toHaveText([
+      order.order_id, '500', lang === 'pl' ? '4,99 PLN' : '4.99 PLN', labels.awaiting,
+    ]);
     for (const decision of ['pay', 'fail']) {
       await expect(page.getByRole('button', { name: labels[decision], exact: true })).toBeVisible();
       await csrfRejected(page, checkout, { action: decision });

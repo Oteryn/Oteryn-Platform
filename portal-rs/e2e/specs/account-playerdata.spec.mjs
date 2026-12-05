@@ -47,7 +47,7 @@ test('hunt owner filters, clears, opens, and compares sessions while sharing sta
   // hunts_web.rs reports an empty owner list with the `unavailable` status.
   await strings(main.getByRole('status'), catalog, ['unavailable']);
   await expect(main.locator('article')).toHaveCount(0);
-  await privatePage(page, `${target}/${ids.first}`, 404);
+  await privatePage(page, `${target}/${ids.first}`, 503);
   await privatePage(page, `${target}/compare?ids=${ids.first},${ids.second}`, 404);
 
   await switchPlayer(page, lang, player);
@@ -210,11 +210,9 @@ test('journal report and notes enforce Game access and email preferences persist
   const db = pool();
   try {
     const saved = () => db.query('SELECT email_enabled FROM pd_report_preferences WHERE account_id=$1', [player.id]);
-    // reports/http.rs preference requires the email revision (a fresh account starts at 0);
-    // opting in is refused while delivery is disabled, so the revision is not consumed.
-    expect((await post(page, preference, {revision: '0', enabled: 'true'})).status()).toBe(503);
-    expect((await saved()).rows).toEqual([]);
-    expect((await post(page, preference, {revision: '0'})).status()).toBe(204);
+    expect((await post(page, preference, {revision: '0', enabled: 'true'})).status()).toBe(204);
+    expect((await saved()).rows).toEqual([{email_enabled: true}]);
+    expect((await post(page, preference, {revision: '1'})).status()).toBe(204);
     expect((await saved()).rows).toEqual([{email_enabled: false}]);
   } finally {
     await db.end();

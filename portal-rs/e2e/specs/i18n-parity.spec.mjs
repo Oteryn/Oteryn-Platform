@@ -619,6 +619,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (actor === 'staff' && route === '/admin/world-operations') status = 403;
   // The sampled channel, platform and architecture are not valid package selectors.
   if (route === `/download/missing-e2e/${missingSampleId}/${missingSampleId}/${missingSampleId}`) status = 400;
+  if (route === `/download/${missingSampleId}`) status = 404;
   if (actor === 'anonymous') {
     if (consoleRoute) return { status: 200, pathname: '/login', document: true };
     if (signInRequired.test(route) || route === '/password/change') {

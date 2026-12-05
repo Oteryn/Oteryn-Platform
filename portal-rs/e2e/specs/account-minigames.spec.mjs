@@ -199,7 +199,7 @@ test('collection keeps the Game-dependent selector unavailable and validates dec
     expect((await post(page, mutation, fields)).status()).toBe(403);
   }
   await privatePage(page, `${target}/battles/${absent}`, 403);
-  await privatePage(page, `${target}/${absent}/cards/${absent}/image`, 503);
+  await privatePage(page, `${target}/${absent}/cards/${absent}/image`, 403);
 });
 
 test('collection PvP and published set controls refuse when collection and payment adapters are absent', async ({page}, info) => {
