@@ -167,7 +167,8 @@ test('private Game operations refuse the public HTTP and native TLS listeners', 
   for (const route of unconfigured) {
     for (const base of ['', nativeTls]) {
       const response = await request.post(base + '/internal/v1/game-auth/' + route, { headers, data: {} });
-      if (route === 'native-recovery-locators') {
+      // Native wire routes keep their empty protocol refusals outside the JSON error shell.
+      if (route !== 'native-evidence') {
         await empty(response, 503, 'no-store, private');
       } else {
         await json(response, 503, publicRefusal(locale, 503));
@@ -201,7 +202,9 @@ test('account summary, feed and watches preserve their authority refusals', asyn
   for (const path of ['/api/v1/account/summary', '/api/v1/account/summary?extra=1', '/api/v1/feed', '/api/v1/feed?limit=0']) {
     for (const headers of [{}, bearer('unverified')]) {
       const response = await request.get(path, { headers });
-      await empty(response, 503, privateCache);
+      // A registered OAuth client enables the reads; a missing or unknown bearer is refused.
+      await empty(response, 401, privateCache);
+      expect(response.headers()['www-authenticate']).toBe('Bearer');
       expect(response.headers().vary).toBe('Authorization');
       expect(response.headers().pragma).toBe('no-cache');
     }

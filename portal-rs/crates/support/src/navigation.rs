@@ -14,6 +14,14 @@ pub fn register(registry: &mut Registry) {
     );
     registry.section(
         true,
+        "appeals",
+        "shell-appeals",
+        "support/appeals",
+        Group::Account,
+        false,
+    );
+    registry.section(
+        true,
         "sanctions",
         "shell-sanctions",
         "account/sanctions",

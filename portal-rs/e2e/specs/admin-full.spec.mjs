@@ -523,9 +523,9 @@ test('analytics navigation, range filters and data endpoints fail closed', async
   const polish = lang === 'pl';
   const staff = manager.page;
   const labels = polish ? [
-    'Przegląd', 'Stworzenia i bossowie', 'Aktywność godzinowa', 'Rozkład poziomów', 'Stan źródła analitycznego', 'Gospodarka',
+    'Przegląd', 'Stworzenia / bossowie', 'Aktywność godzinowa', 'Rozkład poziomów', 'Stan źródła', 'Gospodarka',
   ] : [
-    'Overview', 'Creatures and bosses', 'Hourly activity', 'Level distribution', 'Analytics feed health', 'Economy',
+    'Overview', 'Creatures / bosses', 'Hourly activity', 'Level distribution', 'Feed health', 'Economy',
   ];
   const world = '019b0760-0000-7000-8000-000000000001';
   await staff.goto('/admin/analytics');

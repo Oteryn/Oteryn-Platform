@@ -14,13 +14,14 @@ const titles = {
   503: ['Usługa chwilowo niedostępna', 'Temporarily unavailable'],
 };
 
-async function assertError(page, lang, status, response) {
+async function assertError(page, lang, status, response, title = titles[status][lang === 'pl' ? 0 : 1]) {
   expect(response.status()).toBe(status);
   const headers = response.headers();
   expect(headers['content-language']).toBe(lang);
   expect(headers['content-type']).toMatch(/^text\/html\b/);
   const cache = headers['cache-control'].split(',').map(value => value.trim());
-  expect(cache.sort()).toEqual(status === 403 || status === 429 ? ['no-store', 'private'] : ['no-store']);
+  // Account-scoped refusals (sign-in, access, throttling) are also private.
+  expect(cache.sort()).toEqual([401, 403, 429].includes(status) ? ['no-store', 'private'] : ['no-store']);
   const body = await response.text();
   await page.setContent(body);
   await expect(page.locator('html')).toHaveAttribute('lang', lang);
@@ -28,7 +29,7 @@ async function assertError(page, lang, status, response) {
     await expect(page.locator(landmark).first()).toBeVisible();
   }
   await expect(page.locator('header #portal-navigation')).toHaveCount(1);
-  await expect(page.locator('main h1')).toHaveText(titles[status][lang === 'pl' ? 0 : 1]);
+  await expect(page.locator('main h1')).toHaveText(title);
   expect(/stack backtrace|panicked at|sqlstate|database error|\/rustc\/|traceback/i.test(body),
     'error page excludes internal diagnostics').toBe(false);
 }
@@ -97,7 +98,10 @@ test('login throttling and a cold account dependency use localized error pages',
   const account = await register(page, lang);
   await login(page, lang, account);
   const unavailable = await page.goto(`/${lang}/account/dashboard`);
-  await assertError(page, lang, 503, unavailable);
+  // The dashboard keeps its own heading and states which dependency is unavailable.
+  await assertError(page, lang, 503, unavailable, lang === 'pl' ? 'Pulpit konta' : 'Account dashboard');
+  await expect(page.locator('main [role=status]')).toHaveText(
+    lang === 'pl' ? 'Dane dziennika są niedostępne.' : 'Journal data is unavailable.');
 
   await page.context().clearCookies();
   await page.goto(`/${lang}/login`);

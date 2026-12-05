@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { TOTP } from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
-import { login, logout, mailLink, password, pool, seedPasswordRange, submit, waitForLoginBudget } from '../helpers.mjs';
+import { login, logout, mailLink, password, pool, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from '../helpers.mjs';
 import { action, enrollMfa, query, rolePage, seededStaff } from '../staff-rbac-helpers.mjs';
 import { escapeRegex } from '../regex.mjs';
 import { uuid7 } from '../game-sim-helpers.mjs';
@@ -1244,7 +1244,9 @@ test('journal write boundary refuses notes without source authority and isolates
     const unavailable = await page.goto(report);
     expect(unavailable.status()).toBe(503);
     expect(unavailable.headers()['cache-control']).toContain('no-store');
-    await expect(page.locator(formSelector)).toHaveCount(0);
+    // Only the email preference form survives an unavailable source; no note form is offered.
+    await expect(page.locator(formSelector)).toHaveCount(1);
+    await expect(page.locator(formSelector)).toHaveAttribute('action', 'reports/email');
     await page.goto(`/${lang}/account/privacy`);
     const ready = await prepare(page, formSelector);
     const fields = { _csrf: ready.fields._csrf };
@@ -2727,6 +2729,9 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     await reserve(2);
     await passwordField.fill(owner.password);
     const registration = await browserFinish('register', () => register.click());
+    // Registration ends every session and sends the browser to sign in again.
+    await expect(page).toHaveURL(new RegExp(`/${lang}/login$`));
+    expect((await page.goto(path)).status()).toBe(200);
     await expect(authenticate).toBeVisible();
     expect(await state()).toEqual([]);
     expect(await sessions()).toEqual([]);
@@ -3714,12 +3719,15 @@ for (const prefix of ['locale', 'unprefixed']) {
           await route.continue();
         }
       };
+      let createsCharacter = false;
       if (renderedChallenge !== challenge) await page.route(renderedChallenge, rewriteChallenge);
       await page.route(form.url, registration);
       try {
         const issuance = page.waitForResponse(response =>
           new URL(response.url()).pathname.endsWith('/register/abuse/challenge') && response.request().method() === 'POST'
         );
+        // The signup form also creates the first character when Game admission is ready.
+        createsCharacter = await selectSignupCharacter(page, formSelector);
         await submit(page, formSelector, { ...values, terms: true, privacy: true });
         expect((await issuance).status()).toBe(200);
         await expect(page).toHaveURL(new RegExp(`/${lang}/register/check-inbox$`), { timeout: 270_000 });
@@ -3807,6 +3815,16 @@ for (const prefix of ['locale', 'unprefixed']) {
       expect((await sendForm(page, target.href, verification.fields)).status()).toBe(403);
       expect(await state()).toEqual(verified);
       expect(await used()).toEqual([{ count: 1 }]);
+      if (createsCharacter) {
+        // Local Game leaves the signup command pending; release its queue slot as register() does.
+        const released = await query(
+          `DELETE FROM character_commands c USING accounts a
+           WHERE a.id=$1 AND a.status='active' AND c.account_id=a.id
+             AND c.request_key='signup-create:' || a.id::text
+             AND c.command='CreateCharacter' AND c.state='PENDING' RETURNING c.account_id`, [pending.id],
+        );
+        expect(released.length, 'verified account has one pending signup command').toBe(1);
+      }
       await login(page, lang, values);
       await expect(page).toHaveURL(new RegExp(`/${lang}/$`));
     } finally {

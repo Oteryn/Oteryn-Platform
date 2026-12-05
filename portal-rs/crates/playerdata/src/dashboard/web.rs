@@ -108,6 +108,7 @@ async fn page(
             return Html(format!("<!doctype html><html lang=\"{language}\"><head><meta charset=\"utf-8\"><title>Oteryn</title><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"stylesheet\" href=\"/static/css/surface.css\"></head><body><main>{html}</main></body></html>")).into_response();
         }
     }
+    let content_language = if language == "pl" { "pl" } else { "en" };
     let chrome = chrome.map_or_else(
         || Chrome {
             lang: language,
@@ -116,7 +117,13 @@ async fn page(
         |Extension(chrome)| chrome,
     );
     match (UnavailablePage { chrome }).render() {
-        Ok(html) => (StatusCode::SERVICE_UNAVAILABLE, Html(html)).into_response(),
+        // Like the shared error pages, the localized refusal names its language.
+        Ok(html) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_LANGUAGE, content_language)],
+            Html(html),
+        )
+            .into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }

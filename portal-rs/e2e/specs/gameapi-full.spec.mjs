@@ -403,19 +403,19 @@ test('remembered device requires direct TLS and rotates and revokes a seeded nat
 const checkoutCopy = {
   en: {
     title: 'Sandbox coin checkout',
-    note: 'Test payment only. No real money is charged. Coins are credited only after the payment is verified.',
-    labels: ['Order', 'Coins', 'Price', 'Status'],
-    awaiting: 'Awaiting payment', paid: 'Paid', failed: 'Failed', refunded: 'Refunded', chargeback: 'Charged back', processing: 'Processing',
-    pay: 'Complete test payment', fail: 'Fail test payment',
-    done: 'You can return to the game. It reads the order status and your coin balance from Oteryn.',
+    note: 'Test payments use sandbox coins. No real money is charged.',
+    labels: ['Order reference', 'Coins', 'Amount', 'Status'],
+    awaiting: 'Awaiting payment', paid: 'Paid', failed: 'Failed', refunded: 'Refunded', chargeback: 'Chargeback', processing: 'Processing',
+    pay: 'Complete test payment', fail: 'Decline test payment',
+    back: 'Back to sandbox orders',
   },
   pl: {
-    title: 'Testowy zakup monet',
-    note: 'To płatność testowa. Nie pobieramy prawdziwych pieniędzy. Monety zostaną dodane dopiero po weryfikacji płatności.',
-    labels: ['Zamówienie', 'Monety', 'Cena', 'Status'],
-    awaiting: 'Oczekuje na płatność', paid: 'Opłacone', failed: 'Nieudane', refunded: 'Zwrócone', chargeback: 'Płatność cofnięta', processing: 'Przetwarzane',
-    pay: 'Zakończ płatność testową', fail: 'Odrzuć płatność testową',
-    done: 'Możesz wrócić do gry. Gra odczyta stan zamówienia i saldo monet z Oteryn.',
+    title: 'Testowy zakup coinów',
+    note: 'Płatności testowe używają testowych coinów. Nie pobieramy prawdziwych pieniędzy.',
+    labels: ['Numer zamówienia', 'Coiny', 'Kwota', 'Status'],
+    awaiting: 'Oczekuje na płatność', paid: 'Opłacona', failed: 'Nieudana', refunded: 'Zwrócona', chargeback: 'Obciążenie zwrotne', processing: 'W trakcie przetwarzania',
+    pay: 'Dokończ płatność testową', fail: 'Odrzuć płatność testową',
+    back: 'Wróć do zamówień testowych',
   },
 };
 
@@ -550,7 +550,8 @@ test('native coin catalogue, balance, order replay and both sandbox checkout act
     }), 400, 'no-store');
     await submit(page, `main form:has([name=action][value=${action}])`);
     await expect(page.locator('main dd').last()).toHaveText(labels[expectedState]);
-    await expect(page.locator('main > p').last()).toHaveText(labels.done);
+    // A character order returns to the game; a browser-only order links back to the sandbox orders.
+    await expect(page.locator('main > p')).toHaveText(character_id ? [labels.note] : [labels.note, labels.back]);
     await expect(page.locator('main form')).toHaveCount(0);
     const status = await orderStatus(data.request_id);
     expect(status.status()).toBe(200);
