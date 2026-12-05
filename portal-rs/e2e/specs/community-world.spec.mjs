@@ -2,7 +2,9 @@ import { test, expect } from '../fixtures.mjs';
 import { login } from '../helpers.mjs';
 import { follow, open, seedPlayer, strings } from '../community-helpers.mjs';
 
-const world = '019b0760-0000-7000-8000-000000000001';
+// The harness registers this world as 'Local Bazaar World' (e2e/support/bazaar-game.mjs).
+// A house detail for an unregistered world is a 404, so the cold reads use a registered one.
+const world = '0192a000-0000-7000-8000-000000000012';
 const character = '019a0000-0000-7000-8000-000000000001';
 const wikiKinds = ['items', 'creatures', 'npcs', 'spells', 'quests', 'achievements', 'loot', 'areas'];
 
@@ -116,16 +118,17 @@ test('wiki, atlas and Today refuse unsupported Game reads', async ({page}, info)
   test.setTimeout(180_000);
   const lang = info.project.metadata.locale;
   const base = `/${lang}`;
-  const ui = strings('crates/ui/i18n', lang);
   const entities = strings('crates/wiki/src/entities', lang);
+  const atlas = strings('templates/atlas', lang);
   for (const [path, message] of [
     ['wiki', entities.unavailable],
     ['wiki/search?q=reader', entities.unavailable],
     ...wikiKinds.flatMap(kind => [
       [`wiki/${kind}`, entities.unavailable], [`wiki/${kind}/missing`, entities.unavailable],
     ]),
-    ['atlas', ui['error-503-title']],
-    ['atlas?x=100&y=100&z=7', ui['error-503-title']],
+    // The Atlas renders its own cold page rather than the generic error page.
+    ['atlas', atlas.unavailable],
+    ['atlas?x=100&y=100&z=7', atlas.unavailable],
     ['atlas/delivery', strings('crates/atlas/src/delivery', lang).unavailable],
   ]) {
     await open(page, `${base}/${path}`, 503);

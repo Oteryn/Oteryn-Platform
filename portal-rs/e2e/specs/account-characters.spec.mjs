@@ -110,9 +110,10 @@ test('account overview opens owner-only profile preferences and persists every c
     'unavailable', 'linked', 'security', 'premium', 'balance', 'loyalty', 'title', 'limit',
     'web-login', 'game-login', 'termination', 'availability', 'available', 'profile-preferences',
   ]);
-  await expect(main.getByRole('link', {name, exact: true})).toHaveAttribute(
-    'href', `/${lang}/characters/${encodeURIComponent(name)}`,
-  );
+  const publicProfile = `/${lang}/characters/${encodeURIComponent(name)}`;
+  // The overview links a character only after a fresh public Directory decision.
+  await expect(main.getByText(name, {exact: true})).toBeVisible();
+  await expect(main.locator(`a[href="${publicProfile}"]`)).toHaveCount(0);
   await main.locator(`a[href="${target}"]`).click();
   await expect(page).toHaveURL(target);
   const catalog = `templates/profile/${lang}.ftl`;
@@ -137,11 +138,11 @@ test('account overview opens owner-only profile preferences and persists every c
   await expect(main.locator('[name=hidden]')).not.toBeChecked();
   await privatePage(page, '/account');
   await strings(main.locator('[data-main-character]'), `templates/account/overview.${lang}.ftl`, ['main-character']);
-  const unavailableProfile = page.waitForResponse(response =>
-    response.request().isNavigationRequest()
-    && new URL(response.url()).pathname === `/${lang}/characters/${encodeURIComponent(name)}`);
-  await main.getByRole('link', {name, exact: true}).click();
-  expect((await unavailableProfile).status()).toBe(503);
+  await expect(main.locator(`a[href="${publicProfile}"]`)).toHaveCount(0);
+  const unavailableProfile = await page.goto(publicProfile);
+  expect(unavailableProfile.status()).toBe(503);
+  expect(new URL(page.url()).pathname).toBe(publicProfile);
+  expect(unavailableProfile.headers()['cache-control']).toContain('no-store');
   await strings(main, `templates/profiles/${lang}.ftl`, ['unavailable']);
 
   for (const [link, destination] of [

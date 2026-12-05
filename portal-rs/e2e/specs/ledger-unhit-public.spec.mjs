@@ -63,7 +63,11 @@ test('world and ranking statistics submit their filters without disclosing unava
   expect(new URL(selected.url()).searchParams.get('world')).toBe(world);
 
   const rankings = `/${lang}/stats/rankings/week`;
+  // A cold ranking renders no filter form (main behaviour); an invalid query
+  // still renders the filters, so submit them from that page.
   expect((await page.goto(rankings)).status()).toBe(503);
+  await expect(page.locator('main form')).toHaveCount(0);
+  expect((await page.goto(`${rankings}?page=0`)).status()).toBe(400);
   await page.locator('main select[name=pvp]').selectOption('open');
   const filtered = await applyFilter(page, rankings, null, null, 503);
   expect(new URL(filtered.url()).searchParams.get('pvp')).toBe('open');

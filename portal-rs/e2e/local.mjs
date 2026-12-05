@@ -261,8 +261,8 @@ async function start() {
   await browserSeed.query("INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES($1,'bazaar-escrow@local.test',now(),'non-loginable-fixture','active','en') ON CONFLICT(id) DO NOTHING",[bazaarConfig.escrow]);
   await browserSeed.query(`
     INSERT INTO news(slug,title,body,published_at,title_pl,body_pl,translation_published_at,translation_source_updated_at)
-    VALUES('browser-lantern-festival','Lantern festival','The gates open at dusk.',now(),
-      'Festiwal latarni','Bramy otworzą się o zmierzchu.',now(),now())
+    VALUES('browser-lantern-festival','Browser discussion bulletin','Seeded for the discussion crawl.',now(),
+      'Biuletyn dyskusji przeglądarki','Wpis dla przeglądu dyskusji.',now(),now())
     ON CONFLICT(slug) DO NOTHING
   `);
   // Campaign activation has no product UI; enable its explicit database switch

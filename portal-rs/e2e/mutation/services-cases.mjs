@@ -191,7 +191,11 @@ test('Game publication drives character deletion scheduling and cancellation exa
     await expect(page.locator('main form:has([name=action][value=cancel])')).toHaveCount(0);
     for (const operation of [scheduled.id, cancelled.id]) {
       const row = page.locator('main li').filter({ hasText: operation });
-      await expect(row).toHaveText(`${operation}: ${lang === 'pl' ? 'Potwierdzone przez grę' : 'Confirmed by the game'}`);
+      const confirmed = lang === 'pl' ? 'Potwierdzone przez grę' : 'Confirmed by the game';
+      // The row now shows action, state and timestamp; its accessible name keeps the exact summary.
+      await expect(row).toHaveCount(1);
+      await expect(row).toHaveAttribute('aria-label', `${operation}: ${confirmed}`);
+      await expect(row).toContainText(confirmed);
     }
   } finally {
     await Promise.all(contexts.map(context => context.close()));

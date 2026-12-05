@@ -22,7 +22,8 @@ test('character statistics submits the target level and bounded dates', async ({
   await expect(main.locator('article, figure')).toHaveCount(0);
 
   await open(page, `${path}?start=${start}&end=${end}&target=0`, 400);
-  await expect(main.getByRole('status')).toHaveText(t.invalid);
+  // Invalid input is announced as an alert and keeps the form for correction.
+  await expect(main.getByRole('alert')).toHaveText(t.invalid);
 });
 
 test('Today digest and ticker link to localized public events', async ({page}, info) => {

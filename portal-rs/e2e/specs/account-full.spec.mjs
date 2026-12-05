@@ -153,7 +153,8 @@ test('sudo unlocks the owner JSON download with an explicit public field set', a
   expect(confirmation.headers()['content-disposition']).toBeUndefined();
   const [download] = await Promise.all([
     page.waitForEvent('download'),
-    page.locator('main form[method=post] button[type=submit]').click(),
+    // The account-only export is the default submit; the journal export uses its own formaction.
+    page.locator('main form[method=post] button[type=submit]:not([formaction])').click(),
   ]);
   expect(download.suggestedFilename()).toBe('account-data.json');
   expect(await download.failure()).toBeNull();
@@ -205,7 +206,7 @@ test('account closure requires TERMINATE, revokes the session, and can be cancel
     await signIn(page, lang, player);
     await sudo(page, lang, player);
     await privatePage(page, target);
-    await strings(main, lifecycle(lang), ['pending', 'password', 'cancel']);
+    await strings(main, lifecycle(lang), ['closure-scheduled', 'password', 'cancel']);
     await submit(page, 'main form', {current_password: player.password});
     await expect(page).toHaveURL(target);
     await strings(main, lifecycle(lang), ['explanation', 'confirmation']);
@@ -237,7 +238,7 @@ test('signed unsubscribe confirmation changes only the addressed optional email 
   try {
     const anonymous = await visitor.newPage();
     expect((await anonymous.request.get(`${target}?token=${'a'.repeat(513)}`)).status()).toBe(422);
-    expect((await anonymous.request.post(`${target}?token=invalid`)).status()).toBe(422);
+    expect((await anonymous.request.post(`${target}?token=invalid`, {form: {'List-Unsubscribe': 'One-Click'}})).status()).toBe(422);
     await privatePage(anonymous, link);
     const main = anonymous.locator('main');
     await strings(main, lifecycle(lang), ['unsubscribe', 'unsubscribe-info']);

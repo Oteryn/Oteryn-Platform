@@ -155,15 +155,19 @@ test('OAuth consent links, both decisions, CSRF, PKCE, code replay and refresh r
   const grant = authorization('game:ticket');
   const guest = await request.get(grant.url, { headers, maxRedirects: 0 });
   expect(guest.status()).toBe(303);
-  expect(guest.headers().location).toBe(`/${lang}/login`);
+  // A guest is sent to sign in with a single-use native login attempt that returns to the grant.
+  const nativeLogin = new RegExp(`^/${lang}/login\\?native_login=[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`);
+  expect(guest.headers().location).toMatch(nativeLogin);
   await json(await request.get(authorizePath, { headers }), 400, invalidRequest);
   await page.goto(grant.url);
-  await expect(page).toHaveURL(`${origin}/${lang}/login`);
+  await expect(page).toHaveURL(new RegExp(`^${origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}${nativeLogin.source.slice(1)}`));
   const guestCsrf = await page.locator('main form input[name=_csrf]').inputValue();
   await json(await page.request.post(authorizePath, {
     form: { ...grant.query, _csrf: guestCsrf, decision: 'approve' }, headers: { ...headers, origin },
   }), 400, invalidGrant);
-  await signIn(page, lang, seedPlayer(lang), grant.url);
+  const player = seedPlayer(lang);
+  await submit(page, 'main form', { email: player.email, password: player.password });
+  await expect(page).toHaveURL(origin + grant.url);
 
   expect((await page.goto(grant.url)).status()).toBe(200);
   await verifyConsent(page, lang, copy[lang].ticket);

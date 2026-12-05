@@ -8,6 +8,7 @@ import { postAs, readForm, seedMfa, seedPlayer, signInPlayer } from '../commerce
 
 const commerce = '/admin/commerce';
 const formFor = action => `form[action="${commerce}/${action}"]`;
+const reconcileReview = `main a[href^="${commerce}/reconcile?lang="]`;
 
 async function staffActor(context, lang, db, permissions) {
   const account = await seedPlayer(lang);
@@ -37,9 +38,12 @@ async function openCommerce(actor, lang, allowed) {
   expect((await actor.goto(commerce)).status()).toBe(200);
   await expect(actor.locator('html')).toHaveAttribute('lang', lang);
   await expect(actor.getByRole('heading', { level: 1 })).toHaveText(lang === 'pl' ? 'Handel' : 'Commerce');
-  for (const action of ['grant', 'revoke', 'adjust', 'reconcile', 'refund']) {
+  for (const action of ['grant', 'revoke', 'adjust', 'refund']) {
     await expect(actor.locator(formFor(action))).toHaveCount(Number(allowed.includes(action)));
   }
+  // Reconciliation is reached through payment review, not a target-ID form on this page.
+  await expect(actor.locator(formFor('reconcile'))).toHaveCount(0);
+  await expect(actor.locator(reconcileReview)).toHaveCount(Number(allowed.includes('reconcile')));
 }
 
 test('commerce permissions refuse a player and staff with access only', async ({ page, browser }, info) => {
@@ -208,7 +212,7 @@ test('code issuer submits the translated form and player redemption is idempoten
     expect((await issuer.goto(issue)).status()).toBe(200);
     const heading = lang === 'pl' ? 'Generowanie kodów' : 'Issue gift codes';
     const button = lang === 'pl' ? 'Wygeneruj kody' : 'Issue codes';
-    await expect(issuer).toHaveTitle(heading);
+    await expect(issuer).toHaveTitle(`${heading} · Oteryn`);
     await expect(issuer.getByRole('heading', { level: 1 })).toHaveText(heading);
     await expect(issuer.getByRole('button', { name: button })).toBeVisible();
     const labels = lang === 'pl'
@@ -280,10 +284,17 @@ test('payment staff reconciles without changing state and approves one full refu
     // Fixture for a settled payment which has not delivered wallet value.
     const intent = await settledPayment(db, player.id);
     await requester.goto(commerce);
-    const reconcile = await readForm(requester.locator(formFor('reconcile')));
-    await submit(requester, formFor('reconcile'), { target: intent, reason: 'Review disposable test payment' });
-    const resolution = (await db.query('SELECT result FROM commerce_operations WHERE id=$1', [reconcile.fields.request_id])).rows[0].result;
+    await requester.locator(reconcileReview).click();
+    const lookup = requester.locator('form[method=get][action="/admin/commerce/reconcile"]');
+    await lookup.locator('[name=id]').fill(intent);
+    await lookup.getByRole('button').click();
+    const reconcile = 'form[action^="/admin/commerce/reconcile?"]';
+    const reconcileRequest = await requester.locator(`${reconcile} [name=request_id]`).inputValue();
+    await requester.locator(`${reconcile} [name=reason]`).selectOption('evidence_reviewed');
+    await submit(requester, reconcile);
+    const resolution = (await db.query('SELECT result FROM commerce_operations WHERE id=$1', [reconcileRequest])).rows[0].result;
     expect(resolution).toMatchObject({ resolution_code: 'reviewed_no_payment_state_change', state: 'succeeded' });
+    await requester.goto(commerce);
 
     const refund = await readForm(requester.locator(formFor('refund')));
     const reason = 'refund_requested';

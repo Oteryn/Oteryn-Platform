@@ -94,16 +94,20 @@ test('Bazaar seller lists and safely cancels an item after an unfunded bidder is
 
     const control = card.locator('form[action$="/control"]');
     const resume = await readForm(control);
-    const resumeButton = control.getByRole('button', { name: l.resume });
+    // 7a14466c (#2087) offers resume only for Draft listings (bazaar runtime/mod.rs
+    // ListingControls::read): an active listing hides it and refuses a direct resume.
+    await expect(control.getByRole('button', { name: l.resume })).toHaveCount(0);
     await csrfRejected(page, resume.url, { ...resume.fields, action: 'resume' });
-    await resumeButton.click();
+    expect((await postAs(page, resume.url, { ...resume.fields, action: 'resume' })).status()).toBe(403);
+    await page.reload();
     await expect(card).toHaveAttribute('data-state', 'active');
-    expect((await postAs(page, resume.url, { ...resume.fields, action: 'resume' })).status()).toBe(303);
-    expect((await postAs(page, resume.url, { ...resume.fields, action: 'cancel' })).status()).toBe(409);
     const cancel = await readForm(control);
     await csrfRejected(page, cancel.url, { ...cancel.fields, action: 'cancel' });
     await control.getByRole('button', { name: l.cancel }).click();
     await waitState('cancelled');
+    // The cancel request id is bound to its action; replaying it as another action conflicts.
+    expect((await postAs(page, cancel.url, { ...cancel.fields, action: 'cancel' })).status()).toBe(303);
+    expect((await postAs(page, cancel.url, { ...cancel.fields, action: 'resume' })).status()).toBe(409);
     await expect(card.getByText(l.cancelled, { exact: true })).toBeVisible();
     const game = await (await page.request.get(`/__bazaar_game/state?asset=${asset}`)).json();
     expect(game.asset.owner).toBe(seller.id);

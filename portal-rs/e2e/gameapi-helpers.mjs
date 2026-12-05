@@ -47,7 +47,7 @@ export async function publishDownloads() {
     const published = await db.query('SELECT name FROM client_channels WHERE active_publication_id IS NOT NULL');
     const active = new Set(published.rows.map(row => row.name));
     const missing = ['stable', 'beta'].filter(channel => !active.has(channel));
-    if (missing.length === 0) return;
+    if (missing.length === 0) return [];
 
     const publisher = seedPlayer('en');
     const grants = await db.query(
@@ -56,11 +56,34 @@ export async function publishDownloads() {
     );
     expect(grants.rowCount).toBe(1);
     for (const channel of missing) {
+      // A channel closed by unpublishDownloads keeps its immutable release; the CLI
+      // refuses to replay it, so reopen the pointer to the stored fixture release.
+      const reopened = await db.query(
+        `UPDATE client_channels c SET active_publication_id=(
+           SELECT r.id FROM client_releases r WHERE r.channel_id=c.id AND r.release_id='rel-a'
+           ORDER BY r.policy_revision DESC LIMIT 1)
+         WHERE c.name=$1 AND EXISTS (SELECT 1 FROM client_releases r WHERE r.channel_id=c.id AND r.release_id='rel-a')
+         RETURNING c.id`, [channel]);
+      if (reopened.rowCount > 0) continue;
       const dir = path.join(portal, 'crates/downloads/tests/fixtures/origin-v1', channel);
       binary(['downloads-publish', '--channel', channel, '--actor', publisher.accountId, '--dir', dir], {
         [`OTERYN_DOWNLOADS_ROOT_${channel.toUpperCase()}`]: path.join(dir, 'metadata/1.root.json'),
       });
     }
+    return missing;
+  } finally {
+    await db.end();
+  }
+}
+
+// Closes channels a test opened so later specs sharing the fixture database see
+// their own state (gap-03 asserts that beta has no verified release). Releases
+// are immutable; only the channel pointer is cleared.
+export async function unpublishDownloads(channels) {
+  if (channels.length === 0) return;
+  const db = pool();
+  try {
+    await db.query('UPDATE client_channels SET active_publication_id=NULL WHERE name = ANY($1::text[])', [channels]);
   } finally {
     await db.end();
   }

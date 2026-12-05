@@ -14,7 +14,8 @@ test('world registry picker and date range preserve the privacy gate', async ({p
   await open(page, path);
   const main = page.locator('main');
   await expect(main.getByRole('heading', {level: 1})).toHaveText(t['world-title']);
-  await expect(main.getByText(t['world-note'])).toBeVisible();
+  // The coverage note describes a selected world's statistics, so it waits for a selection.
+  await expect(main.getByText(t['world-note'])).toHaveCount(0);
   await expect(main.getByText(t['world-select'])).toBeVisible();
   await expect(main.getByRole('heading', {name: t['world-kills']})).toBeVisible();
   const picker = main.getByLabel(t['world-picker'], {exact: true});
@@ -24,6 +25,8 @@ test('world registry picker and date range preserve the privacy gate', async ({p
   await main.getByLabel(t['world-end']).fill(end);
   await follow(page, main.getByRole('button', {name: t['world-show']}), path, 503, {world, start, end});
   await expect(main.getByText(t['world-unavailable'], {exact: true}).first()).toBeVisible();
+  await expect(main.getByText(t['world-note'])).toBeVisible();
+  await expect(main.getByText(t['world-select'])).toHaveCount(0);
   await expect(main.getByRole('heading', {name: t['world-census']})).toHaveCount(0);
   await open(page, `${path}?world=${world}&start=${end}&end=${start}`, 400);
 });
@@ -35,27 +38,42 @@ test('growth ranking links and filter controls retain the unavailable state', as
   await open(page, `${path}/yesterday`, 503);
   const main = page.locator('main');
   await expect(main.getByRole('heading', {level: 1})).toHaveText(t.title);
-  await expect(main.getByText(t.hint, {exact: true})).toBeVisible();
-  const kinds = ['yesterday', 'week', 'month', 'record', 'oldest', 'anniversaries', 'name-changes', 'transfers', 'sold'];
-  for (const kind of kinds) {
+  // A cold ranking omits live filtering and the filter hint.
+  await expect(main.locator('form')).toHaveCount(0);
+  await expect(main.getByText(t.hint, {exact: true})).toHaveCount(0);
+  // Growth rankings stay linked while their projection is cold; the current one is not a link.
+  for (const kind of ['week', 'month', 'record', 'yesterday']) {
     const link = main.getByRole('link', {name: t[kind], exact: true});
     await expect(link).toHaveAttribute('href', `${path}/${kind}`);
     await follow(page, link, `${path}/${kind}`, 503);
     await expect(main.getByRole('status')).toHaveText(t.unavailable);
+    await expect(main.locator('[aria-current="page"]')).toHaveText(t[kind]);
+    await expect(main.getByRole('link', {name: t[kind], exact: true})).toHaveCount(0);
     await expect(main.locator('article')).toHaveCount(0);
+    await expect(main.locator('form')).toHaveCount(0);
+  }
+  // Rankings without a configured source are never offered as links.
+  for (const kind of ['oldest', 'anniversaries', 'sold']) {
+    await expect(main.locator('nav [aria-disabled=true]').getByText(t[kind], {exact: true})).toBeVisible();
+    await expect(main.getByRole('link', {name: t[kind], exact: true})).toHaveCount(0);
   }
 
+  // An invalid request keeps the filters so the visitor can correct it.
   const vocation = main.getByLabel(t.vocation, {exact: true});
   const pvp = main.getByLabel(t.pvp, {exact: true});
-  await expect(main.getByLabel(t.world, {exact: true}).locator('option')).toHaveText([t.all]);
-  await expect(vocation.locator('option')).toHaveText([t.all, ...Array.from({length: 6}, (_, i) => t[`vocation-${i}`])]);
-  await expect(pvp.locator('option')).toHaveText([t.all, t.open, t.optional, t.hardcore]);
   for (const rule of ['open', 'optional', 'hardcore']) {
+    await open(page, `${path}/week?page=0`, 400);
+    await expect(main.getByRole('status')).toHaveText(t.invalid);
+    await expect(main.getByText(t.hint, {exact: true})).toBeVisible();
+    await expect(main.getByLabel(t.world, {exact: true}).locator('option')).toHaveText([t.all]);
+    await expect(vocation.locator('option')).toHaveText([t.all, ...Array.from({length: 6}, (_, i) => t[`vocation-${i}`])]);
+    await expect(pvp.locator('option')).toHaveText([t.all, t.open, t.optional, t.hardcore]);
     await vocation.selectOption('2');
     await pvp.selectOption(rule);
-    await follow(page, main.getByRole('button', {name: t.apply}), `${path}/sold`, 503,
+    await follow(page, main.getByRole('button', {name: t.apply}), `${path}/week`, 503,
       {world: '', vocation: '2', pvp: rule});
     await expect(main.getByRole('status')).toHaveText(t.unavailable);
+    await expect(main.locator('form')).toHaveCount(0);
   }
   for (const query of ['world=invalid', 'vocation=9', 'pvp=invalid', 'page=0']) {
     await open(page, `${path}/sold?${query}`, 400);
@@ -91,15 +109,23 @@ test('guild and character comparison submit filters and enforce date and identit
   const compare = `/${lang}/stats/compare`;
   const t = strings('templates/stats/character', lang);
   await open(page, compare);
-  await expect(main.getByRole('heading', {level: 1})).toHaveText(t.title);
-  await expect(main.getByRole('status')).toHaveText(t.empty);
-  await expect(main.getByText(t.hint, {exact: true})).toBeVisible();
+  await expect(main.getByRole('heading', {level: 1})).toHaveText(t['compare-title']);
+  // The empty picker asks for two names and reports nothing yet.
+  await expect(main.locator('[role=status], [role=alert]')).toHaveCount(0);
+  await expect(main.getByText(t['compare-hint'], {exact: true})).toBeVisible();
+  await expect(main.getByLabel(t['first-character'], {exact: true})).toBeVisible();
+  await expect(main.getByLabel(t['second-character'], {exact: true})).toBeVisible();
+  const ids = `${character},${second}`;
+  // Character IDs arrive in a shared comparison URL; the page then keeps them editable.
+  await open(page, `${compare}?${new URLSearchParams({ids, metric: 'level', start, end})}`, 503);
+  await expect(main.getByRole('heading', {level: 1})).toHaveText(t['compare-title']);
+  await expect(main.getByRole('status')).toHaveText(t.unavailable);
   const idsInput = main.getByLabel(t.ids, {exact: true});
+  await expect(idsInput).toHaveValue(ids);
   const metric = main.getByLabel(t.metric, {exact: true});
   const metrics = ['level', 'experience', 'magic_level', 'fist_level', 'club_level', 'sword_level',
     'axe_level', 'distance_level', 'shielding_level', 'fishing_level'];
   await expect(metric.locator('option')).toHaveText(metrics.map(key => t[key]));
-  const ids = `${character},${second}`;
   for (const key of metrics) {
     await idsInput.fill(ids);
     await metric.selectOption(key);
@@ -114,7 +140,7 @@ test('guild and character comparison submit filters and enforce date and identit
   await main.getByLabel(t.start, {exact: true}).fill(start);
   await main.getByLabel(t.end, {exact: true}).fill(end);
   await follow(page, main.getByRole('button', {name: t.apply, exact: true}), compare, 400, {ids: 'invalid'});
-  await expect(main.getByRole('status')).toHaveText(t.invalid);
+  await expect(main.getByRole('alert')).toHaveText(t.invalid);
 
   for (const tab of ['history', 'experience', 'rankings', 'deaths', 'progress', 'online']) {
     await open(page, `/${lang}/stats/characters/${character}/${tab}`, 503);

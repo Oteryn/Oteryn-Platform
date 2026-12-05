@@ -156,7 +156,10 @@ test('Game-backed recruitment permits owner, reporter and staff actions under se
       }
       const draft = page.locator(create);
       for (const [field, value] of Object.entries({ ...values, note })) {
-        await draft.locator(`[name="${field}"]`).fill(value);
+        const input = draft.locator(`[name="${field}"]`);
+        // The character is a select of qualified characters (community party form).
+        if (await input.evaluate(element => element.tagName === 'SELECT')) await input.selectOption(value);
+        else await input.fill(value);
       }
       await refresh();
       const [posted] = await Promise.all([

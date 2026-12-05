@@ -157,7 +157,8 @@ test('the Game confirms exactly one paid browser rename and captures one test-pr
       expect(await snapshot()).toEqual(pending);
       expect((await sendForm(page, prepared.url, prepared.fields)).status()).toBe(202);
       expect(await snapshot()).toEqual(pending);
-      expect(await available()).toEqual([{ available: '1233', reserved: '1' }]);
+      // e2e/harness.mjs prices the rename service at OTERYN_CHARACTER_RENAME_PRICE=70 coins.
+      expect(await available()).toEqual([{ available: '1164', reserved: '70' }]);
       const [{ id }] = await snapshot();
       const intent = await game.post('character-commands', `${commandRoute}/read`, {
         contract_version: 2, operation: 'ReadCharacterCommandIntentV2', source_authority: commandAuthority,
@@ -186,11 +187,11 @@ test('the Game confirms exactly one paid browser rename and captures one test-pr
     ]);
     expect(request.intent.requested_name).toBe(requestedName);
     await acknowledge(request, 2, { previous_name: name, name: requestedName });
-    expect(await available()).toEqual([{ available: '1233', reserved: '0' }]);
+    expect(await available()).toEqual([{ available: '1164', reserved: '0' }]);
     const [{ settlements }] = await query(
       `SELECT count(*)::int AS settlements FROM character_service_orders o
        JOIN wallet_entries w ON w.operation_id=o.settlement_id AND w.account_id=o.account_id
-       WHERE o.operation_id=$1 AND w.available_delta=0 AND w.reserved_delta=-1`, [request.id],
+       WHERE o.operation_id=$1 AND w.available_delta=0 AND w.reserved_delta=-70`, [request.id],
     );
     expect(settlements).toBe(1);
     const at = String(Math.floor(Date.now() / 1000));
@@ -209,7 +210,11 @@ test('the Game confirms exactly one paid browser rename and captures one test-pr
     expect((await page.goto(pathname)).status()).toBe(200);
     await expect(page.locator('main h2').first()).toHaveText(requestedName);
     const confirmation = page.locator('main li').filter({ hasText: request.id });
-    await expect(confirmation).toHaveText(`${request.id}: ${lang === 'pl' ? 'Potwierdzone przez grę' : 'Confirmed by the game'}`);
+    const confirmed = lang === 'pl' ? 'Potwierdzone przez grę' : 'Confirmed by the game';
+    // The row shows action, state and timestamp; its accessible name keeps the exact summary.
+    await expect(confirmation).toHaveCount(1);
+    await expect(confirmation).toHaveAttribute('aria-label', `${request.id}: ${confirmed}`);
+    await expect(confirmation).toContainText(confirmed);
   } finally {
     await Promise.all(contexts.map(context => context.close()));
   }

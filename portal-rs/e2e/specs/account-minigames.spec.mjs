@@ -173,7 +173,8 @@ test('collection keeps the Game-dependent selector unavailable and validates dec
   await privatePage(page, target);
   await strings(main, catalog, ['title', 'unavailable']);
   await expect(main.locator('form')).toHaveCount(0);
-  await privatePage(page, `${target}/${absent}`, 503);
+  // Unknown and foreign character IDs share one refusal; its page still states the collection is unavailable.
+  await privatePage(page, `${target}/${absent}`, 403);
   await strings(main, catalog, ['unavailable']);
   await main.getByRole('link').click();
   await expect(page).toHaveURL(target);
@@ -212,17 +213,19 @@ test('collection PvP and published set controls refuse when collection and payme
   await expect(main.locator('form')).toHaveCount(0);
 
   await page.goto(`/${lang}/account/notifications`);
-  for (const fields of [
-    {op: 'challenge', opponent: absent, deck: absent},
-    {op: 'accept', id: absent, deck: absent},
-    {op: 'decline', id: absent},
-    {op: 'play', id: absent, revision: '0', action: '{}'},
-    {op: 'create', capacity: '4'},
-    {op: 'join', id: absent, deck: absent},
-    {op: 'start', id: absent},
+  // With World reads enabled the Platform collection adapter is present: actions naming an
+  // unknown opponent, battle or tournament are refused, and creation waits for published cards.
+  for (const [fields, status] of [
+    [{op: 'challenge', opponent: absent, deck: absent}, 403],
+    [{op: 'accept', id: absent, deck: absent}, 403],
+    [{op: 'decline', id: absent}, 403],
+    [{op: 'play', id: absent, revision: '0', action: '{}'}, 403],
+    [{op: 'create', capacity: '4'}, 503],
+    [{op: 'join', id: absent, deck: absent}, 403],
+    [{op: 'start', id: absent}, 403],
   ]) {
     await csrfRejected(page, target, fields);
-    expect((await post(page, target, fields)).status()).toBe(503);
+    expect((await post(page, target, fields)).status(), fields.op).toBe(status);
   }
   expect((await post(page, target, {op: 'invalid'})).status()).toBe(422);
   expect((await post(page, target, {op: 'play', id: absent, revision: '0', action: 'invalid'})).status()).toBe(422);

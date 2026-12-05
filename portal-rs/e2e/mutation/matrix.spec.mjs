@@ -53,6 +53,19 @@ async function seededPlayer(page, lang, role) {
 
 const formSelector = 'main form[method=post]';
 
+// Restored from 0350d795: bb8316a5 dropped these helpers, but the merge kept
+// tests (and other cases) that still call them.
+function post(page, url, form) {
+  return sendForm(page, url, form);
+}
+
+async function foreignPost(page, lang, url, fields, status, snapshot, baseline) {
+  expect((await page.goto(`/${lang}/account/privacy`)).status()).toBe(200);
+  const { fields: { _csrf } } = await prepare(page, formSelector, {});
+  expect((await post(page, url, { ...fields, _csrf })).status()).toBe(status);
+  expect(await snapshot()).toEqual(baseline);
+}
+
 async function foreignActors(browser, project, lang, contexts, role) {
   const actors = [];
   for (const staffRole of [undefined, role]) {
@@ -306,7 +319,9 @@ test('unavailable Game-backed browser actions refuse writes without durable effe
     );
     const surfaces = [
       {
-        target: `collection/${character}`, status: 503, anonymousStatus: 303,
+        // The live ownership feed lists no such character, so the unknown ID is refused
+        // like a foreign one and the error page still states the collection is unavailable.
+        target: `collection/${character}`, status: 403, anonymousStatus: 303,
         message: lang === 'pl'
           ? 'Kolekcja jest niedostępna. Wymagana jest weryfikacja aktualnego prywatnego postępu i właściciela postaci.'
           : 'Collection is unavailable. Current private progress and ownership must be verified.',
@@ -842,9 +857,12 @@ test('support ticket reply and resolution require the support permission', async
     expect(await snapshot()).toEqual(acknowledged);
 
     expect((await support.goto(staffPath)).status()).toBe(200);
-    const reopened = await verifyRefusals(statusSelector, { status: 'open' }, statusSamples, 'PUT');
+    // Staff status changes require an audit reason (13817839), reopen included.
+    const reopenFields = { status: 'open', reason: 'Reopen the support request' };
+    const reopened = await verifyRefusals(statusSelector, reopenFields, statusSamples, 'PUT');
     await support.locator(`${statusSelector} select[name=status]`).selectOption('open');
-    await useFormMethod(support, reopened.url, 'PUT', () => submit(support, statusSelector));
+    await useFormMethod(support, reopened.url, 'PUT',
+      () => submit(support, statusSelector, { reason: reopenFields.reason }));
     await expect(support).toHaveURL(new RegExp(`/${lang}/admin/support/tickets/${ticket}$`));
     await page.goto(ownerPath);
     await expect(page.locator('main')).toContainText(lang === 'pl' ? 'Otwarte' : 'Open');
@@ -1381,7 +1399,9 @@ test('notification preferences and signed browser unsubscribe keep one owner pre
       { category: 'support', email_enabled: true, portal_enabled: false },
     ];
     expect(await state()).toEqual(subscribed);
-    expect((await sendForm(page, url, fields)).status()).toBe(303);
+    // The prepared form carries the pre-submit preferences baseline; replaying it
+    // is a stale edit and is refused with 409 (identity account_lifecycle_http.rs preferences_response).
+    expect((await sendForm(page, url, fields)).status()).toBe(409);
     expect(await state()).toEqual(subscribed);
 
     const raw = `unsubscribe:${owner.id}:news:${Math.floor(Date.now() / 1000) + 3600}`;
@@ -1469,7 +1489,12 @@ test('unpublished Game content leaves legacy item trade, atlas and recruitment c
     character: uuid7(), purpose: 'hunt', min_level: '1', max_level: '100',
     profession: 'any', starts_at: String(now + 60), expires_at: String(now + 3600), note: 'Local hunt',
   };
-  const formation = await prepare(page, partyForm, values);
+  // Without a qualified Game character the board renders a status in place of the
+  // create form (community party view; same gate as lane commit 8d1f684f), so the
+  // refused publication is posted directly with this session's CSRF token.
+  await expect(page.locator('main #party-create ~ [role=status]')).toBeVisible();
+  await expect(page.locator(partyForm)).toHaveCount(0);
+  const formation = { url: new URL(board, url).href, fields: { ...values, _csrf: fields._csrf } };
   await rejected({ page, ...formation, snapshot, baseline });
   expect((await sendForm(page, formation.url, formation.fields)).status()).toBe(403);
   expect(await snapshot()).toEqual(baseline);
@@ -1504,11 +1529,13 @@ test('atlas participation API persists owner choice while the Game aggregates ar
     await page.goto(`/${lang}/account/privacy`);
     const privacy = await prepare(page, formSelector);
     const url = new URL(`${path}/participation`, privacy.url).href;
-    const fields = { _csrf: privacy.fields._csrf, participating: 'true' };
+    // playerdata/src/places/http.rs: updates carry the optimistic edit revision
+    // (0 before the first row; migration 20261202160005 starts rows at 1).
+    const fields = { _csrf: privacy.fields._csrf, participating: 'true', revision: '0' };
     const snapshot = () => query('SELECT participating FROM pd_places_preferences WHERE account_id=$1', [owner.id]);
     const baseline = await snapshot();
     expect(baseline).toEqual([]);
-    expect(await (await page.request.get(url)).json()).toEqual({ participating: false });
+    expect(await (await page.request.get(url)).json()).toEqual({ participating: false, revision: 0 });
     await rejected({ page, url, fields, snapshot, baseline });
     await wrongActor({ page: anonymous, lang, url, fields, status: 403, snapshot, baseline });
     for (const participating of ['', 'true'.repeat(512), '1', 'true ']) {
@@ -1517,11 +1544,11 @@ test('atlas participation API persists owner choice while the Game aggregates ar
     }
     expect((await sendForm(page, url, { ...fields, account_id: uuid7() })).status()).toBe(422);
     expect(await snapshot()).toEqual(baseline);
-    for (const participating of [true, false]) {
-      const changed = await sendForm(page, url, { ...fields, participating: String(participating) });
+    for (const [revision, participating] of [[0, true], [1, false]]) {
+      const changed = await sendForm(page, url, { ...fields, participating: String(participating), revision: String(revision) });
       expect(changed.status()).toBe(303);
       expect(changed.headers().location).toBe(path);
-      expect(await (await page.request.get(url)).json()).toEqual({ participating });
+      expect(await (await page.request.get(url)).json()).toEqual({ participating, revision: revision + 1 });
       expect(await snapshot()).toEqual([{ participating }]);
     }
   } finally {
@@ -1533,6 +1560,7 @@ test('atlas annotation API requires a map publication and isolates owner data', 
   test.setTimeout(240_000);
   const lang = info.project.metadata.locale;
   const contexts = [];
+  let published;
   try {
     const owner = await seededPlayer(page, lang);
     const outsiders = await foreignActors(browser, info.project, lang, contexts, 'content_editor');
@@ -1556,6 +1584,7 @@ test('atlas annotation API requires a map publication and isolates owner data', 
       headers: { origin, ...(token === undefined ? {} : { 'x-csrf-token': token }) },
     });
     await withAtlasPublication(async version => {
+      published = version;
       const snapshot = async () => ({
         markers: await query('SELECT id,x,y,floor,label,world_version_id AS version FROM atlas_private_markers WHERE account_id=$1', [owner.id]),
         reports: await query(
@@ -1618,6 +1647,12 @@ test('atlas annotation API requires a map publication and isolates owner data', 
     });
   } finally {
     await Promise.all(contexts.map(context => context.close()));
+    // Remove this case's map version so later world catalogue cases start without imports.
+    if (published) {
+      await query('DELETE FROM atlas_map_reports WHERE world_version_id=$1', [published]);
+      await query('DELETE FROM atlas_private_markers WHERE world_version_id=$1', [published]);
+      await query('DELETE FROM world_versions WHERE id=$1', [published]);
+    }
   }
 });
 
@@ -2430,7 +2465,8 @@ test('staff roles create, edit, grant and revoke only under admin.roles.manage',
     await verify(create, { action: 'create', key, permissions: first, ...roleReason }, [
       [{ key: '' }, 400], [{ key: 'x'.repeat(129) }, 400], ...invalidPermissions,
     ]);
-    await submit(page, create, { key, permissions: first, ...roleReason });
+    // The coded reason is a <select>; the select-aware action helper submits it.
+    await action(page, create, { key, permissions: first, ...roleReason }, 'create');
     await expect(page).toHaveURL(url);
     const created = await state();
     expect(created).toEqual({ id: expect.any(String), permissions: [first], members: [] });
@@ -3010,7 +3046,7 @@ for (const kind of ['coins', 'premium_days']) {
                p.duration_days AS premium_days,p.effective_until
          FROM code_redemptions r JOIN gift_codes c ON c.id=r.code_id
          LEFT JOIN wallet_entries w ON w.operation_id=r.id
-         LEFT JOIN premium_ledger p ON p.request_id=r.idempotency_key AND p.account_id=r.account_id
+         LEFT JOIN premium_ledger p ON p.request_id=r.id AND p.account_id=r.account_id
          WHERE c.batch_id=$1 ORDER BY r.id`,
         [fields.request_id],
       );
@@ -3337,7 +3373,8 @@ test('editorial media forms persist verified bytes and remove one asset through 
     const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAZAAAAAUCAYAAACj6Wu2AAAAaUlEQVR4nO3VMQ0AIQDAQMxh5LXhEzR8F0Jyw+3dOua3NgD8NW4HAPAmAwEgMRAAEgMBIDEQABIDASAxEAASAwEgMRAAEgMBIDEQABIDASAxEAASAwEgMRAAEgMBIDEQABIDASAxEACSAymFjKpAKJtZAAAAAElFTkSuQmCC', 'base64');
     const image = { name: 'local.png', mimeType: 'image/png', buffer: png };
     const path = `/admin/media?lang=${lang}`;
-    const upload = 'main form[action="/admin/media"]';
+    // The library forms keep the editor language in their action (ceb752ad).
+    const upload = `main form[action="/admin/media?lang=${lang}"]`;
     const origin = new URL(info.project.use.baseURL).origin;
     const target = new URL('/admin/media', origin).href;
     const invalidImage = lang === 'pl'
@@ -3405,7 +3442,7 @@ test('editorial media forms persist verified bytes and remove one asset through 
       expect(fetched.headers()['content-type']).toBe('image/png');
       expect((await fetched.body()).length).toBeGreaterThan(0);
 
-      const selector = `main form[action="/admin/media/${stored.id}/delete"]`;
+      const selector = `main form[action="/admin/media/${stored.id}/delete?lang=${lang}"]`;
       const deletion = await prepare(page, selector);
       const revoke = method === 'DELETE' ? new URL(`/admin/media/${stored.id}`, origin).href : deletion.url;
       await rejected({ page, url: revoke, fields: deletion.fields, snapshot, baseline: [stored], method });
@@ -3423,7 +3460,7 @@ test('editorial media forms persist verified bytes and remove one asset through 
         expect(await snapshot()).toEqual([stored]);
       }
       await useFormMethod(page, deletion.url, method, () => submit(page, selector), revoke);
-      await expect(page).toHaveURL(new URL('/admin/media', origin).href);
+      await expect(page).toHaveURL(new URL(`/admin/media?lang=${lang}`, origin).href);
       await expect(visible).toHaveCount(0);
       expect(await snapshot()).toEqual([]);
       expect((await sendForm(page, revoke, deletion.fields, method)).status()).toBe(404);
@@ -3460,8 +3497,8 @@ for (const prefix of ['locale', 'unprefixed']) {
     };
     const status = lang === 'pl' ? 'Odmowa lub nieprawidłowe dane.' : 'Request refused or invalid input.';
     const pendingStatus = lang === 'pl'
-      ? 'Sprawdź oba adresy e-mail, aby potwierdzić lub anulować zmianę.'
-      : 'Check both email addresses for confirmation and cancellation links.';
+      ? 'Sprawdź nowy adres e-mail, aby potwierdzić zmianę. Link do anulowania wyślemy na obecny adres.'
+      : 'Check your new email address for the confirmation link. We will send a cancellation link to the current address.';
     const requestPath = '/account/security/email';
     try {
       const owner = await seededPlayer(page, lang);
@@ -3913,22 +3950,21 @@ test('admin control step-up consumes one TOTP and approval requires an accepted 
     const durable = () => query('SELECT id FROM admin_control_approvals WHERE preview_id=$1', [missing]);
     expect((await page.goto(stepUp)).status()).toBe(200);
     const csrf = (await prepare(page, formSelector)).fields._csrf;
+    // Approvals are mounted only with a target-specific operation authority;
+    // the session-only control router answers them as absent for every actor.
     const unavailable = await page.goto(approval);
-    expect(unavailable.status()).toBe(403);
-    await expect(page.locator('main h1')).toHaveText(lang === 'pl' ? 'Odmowa wykonania operacji' : 'This action is refused');
+    expect(unavailable.status()).toBe(404);
     await expect(page.locator(formSelector)).toHaveCount(0);
-    await rejected({ page, url: approval, fields: { _csrf: csrf }, snapshot: durable, baseline: [] });
     for (const { screen, csrf } of wrong) {
-      expect((await sendForm(screen, approval, { _csrf: csrf })).status()).toBe(403);
+      expect((await sendForm(screen, approval, { _csrf: csrf })).status()).toBe(404);
       expect(await durable()).toEqual([]);
     }
     for (const id of ['-', 'x'.repeat(64), '1', missing.slice(0, -1)]) {
       const response = await sendForm(page, approval.replace(missing, id), { _csrf: csrf });
-      expect(response.status()).toBe(422);
-      expect(await response.text()).toContain(message);
+      expect(response.status()).toBe(404);
       expect(await durable()).toEqual([]);
     }
-    expect((await sendForm(page, approval, { _csrf: csrf })).status()).toBe(403);
+    expect((await sendForm(page, approval, { _csrf: csrf })).status()).toBe(404);
     expect(await durable()).toEqual([]);
     expect(await state()).toEqual(proved);
   } finally {
@@ -4103,11 +4139,14 @@ test('editorial page forms save, refresh and delete a bilingual publication with
        FROM editorial_pages e JOIN pages p ON p.id=e.page_id WHERE p.slug=$1 ORDER BY e.locale`,
       [slug],
     );
+    // A published English source also renders the separate publication-queue
+    // form (can_schedule), so address the editorial form by its save button.
+    const editorial = `${formSelector}:has(button[value=save])`;
     const change = async (locale, operation, values) => {
       const path = `/admin/pages/${slug}/${locale}`;
       expect((await page.goto(path)).status()).toBe(200);
       const baseline = await snapshot();
-      const form = await prepare(page, formSelector, { ...values, action: operation });
+      const form = await prepare(page, editorial, { ...values, action: operation });
       await rejected({ page, ...form, snapshot, baseline });
       for (const { screen, csrf } of wrong) {
         expect((await sendForm(screen, form.url, { ...form.fields, _csrf: csrf })).status()).toBe(403);
@@ -4121,8 +4160,8 @@ test('editorial page forms save, refresh and delete a bilingual publication with
         expect(await denied.text()).toContain(error);
         expect(await snapshot()).toEqual(baseline);
       }
-      if (operation === 'save') await submit(page, formSelector, values);
-      else await page.locator(`${formSelector} button[value=delete]`).click();
+      if (operation === 'save') await submit(page, editorial, values);
+      else await page.locator(`${editorial} button[value=delete]`).click();
       await expect(page).toHaveURL(new URL('/admin/pages', form.url).href);
       const after = await snapshot();
       expect((await sendForm(page, form.url, form.fields)).status()).toBe(409);
@@ -4331,6 +4370,9 @@ for (const prefix of ['locale', 'unprefixed']) {
       const error = lang === 'pl'
         ? 'Nie udało się zweryfikować żądania. Sprawdź dane i spróbuj ponownie.'
         : 'The request could not be verified. Check your details and try again.';
+      const codeError = lang === 'pl'
+        ? 'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji, nieużytego kodu odzyskiwania albo poproś o kod e-mailem.'
+        : 'The code could not be verified. Try a current authenticator code, an unused recovery code, or request a code by email.';
       const refuse = async (form, name, values) => {
         const data = await prepare(page, form, values);
         const url = new URL(`${base}/${name}`, data.url).href;
@@ -4399,7 +4441,7 @@ for (const prefix of ['locale', 'unprefixed']) {
         expect(response.status()).toBe(302);
         expect(response.headers().location).toBe(challengePath);
         await page.goto(challengePath);
-        await expect(page.getByRole('alert')).toHaveText(error);
+        await expect(page.getByRole('alert')).toHaveText(codeError);
         expect(await state()).toEqual(proof.baseline);
       }
       await useFormMethod(page, proof.url, 'POST', () => submit(page, challenge, { code, remember: true }), proof.target);
@@ -4933,11 +4975,15 @@ test('staff commerce separates submission, approval, cancellation and wallet eff
     await submit(proposer, paymentForm);
     const reviewUrl = new URL(`${payments}?lang=${lang}&id=${paymentId}`, info.project.use.baseURL);
     await expect(proposer).toHaveURL(reviewUrl.href);
+    // The review binds the intent revision it observed; reconciliation leaves the intent unchanged.
+    const [{ updated }] = await query(
+      'SELECT extract(epoch FROM updated_at)::text AS updated FROM payment_intents WHERE id=$1', [paymentId],
+    );
     const reviewed = [{
       target_id: paymentId, command: { kind: 'reconcile' }, requires_approval: false, approved_by: null,
       result: {
         resolution_code: 'reviewed_no_payment_state_change', state: 'succeeded',
-        intent: paymentId, review_version: offer.fields.version,
+        intent: paymentId, review_version: offer.fields.version, intent_updated_at: updated,
       },
       ledger_adjustments: 0, premium_changes: 0, refunds: 0,
     }];
@@ -4980,9 +5026,10 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
          s.lock_version::int AS version,a.status AS appeal,a.version::int AS appeal_version,a.outcome
        FROM sanctions s JOIN support_appeal_workflows a ON a.sanction_id=s.id WHERE s.id=$1`, [id],
     );
+    // Well-formed submissions that fail validation use the support panel's localized message.
     const verification = lang === 'pl'
-      ? 'Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.'
-      : 'Some information could not be accepted. Check your input and try again.';
+      ? 'Sprawdź przesłane dane i podaj powód.'
+      : 'Check the submitted values and provide a reason.';
     const check = async (input, snapshot, baseline, samples, message = verification) => {
       await rejected({ page, ...input, snapshot, baseline });
       for (const { screen, token } of wrong) {
@@ -5505,7 +5552,9 @@ test('referral link and invitation forms bind eligible players and preserve one 
     const nilLink = new URL(`/${lang}/referrals/00000000-0000-0000-0000-000000000000`, link);
     const refusal = await sendForm(invitee.screen, nilLink.href, accept.fields);
     expect(refusal.status()).toBe(400);
-    expect(await refusal.text()).toContain(validation);
+    // A nil code is refused with the code-format message (referrals en/pl.ftl invalid-code).
+    expect(await refusal.text()).toContain(lang === 'pl'
+      ? 'Format kodu zaproszenia jest nieprawidłowy.' : 'This invitation code has an invalid format.');
     expect(await state()).toEqual(accepted);
     await submit(invitee.screen, formSelector);
     await expect(invitee.screen).toHaveURL(new URL(path, accept.url).href);
@@ -5676,19 +5725,25 @@ test('Bazaar coin bid and seller controls apply one hold, one resume and one Gam
           { name: 'unrecognized action beyond the accepted values', patch: { action: 'resume ' } },
         ],
       });
+      if (decision === 'resume') {
+        // 7a14466c (#2087) offers resume only for Draft listings (bazaar runtime/mod.rs
+        // ListingControls::read); an active listing hides it and refuses a direct resume.
+        await expect(page.locator(`${control} button[value=resume]`)).toHaveCount(0);
+        expect((await sendForm(page, form.url, form.fields)).status()).toBe(403);
+        expect(await controlState()).toEqual(before);
+        expect(await bidState()).toEqual(held);
+        continue;
+      }
       await page.locator(`${control} button[value=${decision}]`).click();
       await expect(page).toHaveURL(new URL(`/${lang}/bazaar/${second.id}`, form.url).href);
       const expected = [...before.operations, { action: decision, actor: seller.id }];
-      if (decision === 'resume') {
-        await expect(page.locator(`[data-listing="${second.id}"]`)).toHaveAttribute('data-state', 'active');
-        before = { listing: [{ state: 'active', cancel_requested: false, original_session: false }], operations: expected, returns: [] };
-      } else {
+      {
         await expect.poll(async () => {
           await page.reload();
           return page.locator(`[data-listing="${second.id}"]`).getAttribute('data-state');
         }, { timeout: 60_000, intervals: [1000] }).toBe('cancelled');
         before = {
-          listing: [{ state: 'cancelled', cancel_requested: true, original_session: false }], operations: expected,
+          listing: [{ state: 'cancelled', cancel_requested: true, original_session: true }], operations: expected,
           returns: [{ operation_id: expect.any(String), outcome: 'COMMITTED' }],
         };
       }

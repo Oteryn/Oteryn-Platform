@@ -26,7 +26,7 @@ async function enrollAndReadCodes(page, lang, account) {
 }
 
 async function finishStaffLogin(page, account, code) {
-  await expect(page).toHaveURL(staffUrl('/login?return_to=/admin'));
+  await expect(page).toHaveURL(staffUrl('/login?next=%2Fadmin'));
   await waitForLoginBudget();
   await submit(page, 'main form', {email: account.email, password: account.password});
   await expect(page).toHaveURL(url =>
@@ -98,7 +98,7 @@ test('account menu shows a localized staff link only with admin.access', async (
   await expect(accountMenu(page)).toHaveCount(0);
   const signedOut = await page.request.get(destination, {maxRedirects: 0});
   expect(signedOut.status()).toBe(303);
-  expect(signedOut.headers().location).toBe('/login?return_to=/admin');
+  expect(signedOut.headers().location).toBe('/login?next=%2Fadmin');
 });
 
 test('cold atlas sends no-store for document and direct GET requests', async ({request}, info) => {

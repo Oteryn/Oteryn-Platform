@@ -251,8 +251,14 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
           await filter.locator('[name="world"]').fill('019b0760-0000-7000-8000-000000000001');
           await filter.getByRole('button').click();
           await expect(analyticsPage).toHaveURL(/[?&]world=019b0760-0000-7000-8000-000000000001/);
-          await expect(analyticsPage.locator('main [data-state="unavailable"]')).toHaveCount(section === '/economy' ? 5 : 1);
-          if (section !== '/economy') {
+          if (section === '/health') {
+            // With a world selected, feed health lists one row per analytics family (health.rs FAMILIES).
+            await expect(analyticsPage.locator('main [data-state="unavailable"]')).toHaveCount(0);
+            await expect(analyticsPage.locator('main tbody tr[data-state]')).toHaveCount(11);
+          } else {
+            await expect(analyticsPage.locator('main [data-state="unavailable"]')).toHaveCount(section === '/economy' ? 5 : 1);
+          }
+          if (section !== '/economy' && section !== '/health') {
             await expect(analyticsPage.locator('main [data-state="unavailable"]')).toContainText(unavailable);
           }
         }

@@ -1324,6 +1324,8 @@ async fn change<A: AccountStateReader, B: Backend>(
     .await
     {
         Ok(()) => Redirect::to(&destination).into_response(),
+        // 2300d357: invalid submissions answer with the localized form message.
+        Err(Error::Invalid) => invalid_mutation(&headers),
         Err(e) => status(e, lang),
     }
 }

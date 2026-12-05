@@ -12,8 +12,30 @@ export function strings(directory, lang) {
   );
 }
 
+// Event pages share the per-source public-game-data budget (120 per minute).
+// Wait until the current window can absorb the next requests instead of
+// letting a long listing walk turn into 429 responses.
+export async function waitForEventBudget(target, needed = 1) {
+  const path = new URL(target, 'https://localhost').pathname;
+  if (!/^\/(?:(?:pl|en)\/)?events(?:\/|$)/.test(path)) return;
+  const db = pool();
+  try {
+    await expect.poll(async () => (await db.query(
+      `SELECT NOT EXISTS (
+         SELECT 1 FROM web_rate_limits
+         WHERE limiter_name='public-game-data'
+           AND window_start=date_trunc('minute',clock_timestamp())
+           AND count > COALESCE(limit_threshold,120)-$1
+       ) AS ready`, [needed],
+    )).rows[0].ready, {timeout: 65_000, intervals: [1000]}).toBe(true);
+  } finally {
+    await db.end();
+  }
+}
+
 export async function open(page, path, status = 200) {
   await waitForWikiBudget(path);
+  await waitForEventBudget(path);
   const response = await page.goto(path);
   expect(response.status(), path).toBe(status);
   if (status === 503) expect(response.headers()['cache-control'], path).toContain('no-store');
@@ -22,6 +44,7 @@ export async function open(page, path, status = 200) {
 
 export async function follow(page, control, path, status = 200, query = {}) {
   await waitForWikiBudget(path);
+  await waitForEventBudget(path);
   const navigation = page.waitForResponse(response => {
     const url = new URL(response.url());
     return response.request().isNavigationRequest() && url.pathname === path &&

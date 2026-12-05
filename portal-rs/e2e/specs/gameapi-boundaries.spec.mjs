@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { uuid7 } from '../game-sim-helpers.mjs';
-import { bearer, empty, fixture, gateway, json, nativeTls, providerEvent, publishDownloads, requestSource, sha256, waitForPortal } from '../gameapi-helpers.mjs';
+import { bearer, empty, fixture, gateway, json, nativeTls, providerEvent, publishDownloads, requestSource, unpublishDownloads, sha256, waitForPortal } from '../gameapi-helpers.mjs';
 
 const versioned = 'public, max-age=31536000, immutable, no-transform';
 const current = 'no-store, no-transform';
@@ -238,7 +238,10 @@ test('world registry JSON and conditional reads preserve fixture identity and ET
 });
 
 test('signed stable and beta updates preserve exact bytes, cache classes and read-only methods', async ({ request }) => {
-  await publishDownloads();
+  // Stable rel-a is the shared baseline later specs accept (gap-03, authz/downloads);
+  // an opened beta channel is closed again because gap-03 asserts beta is unpublished.
+  const opened = (await publishDownloads()).filter(channel => channel === 'beta');
+  try {
   for (const channel of ['stable', 'beta']) {
     const base = `/updates/${channel}`;
     const bundle = `downloads/tests/fixtures/origin-v1/${channel}`;
@@ -273,6 +276,9 @@ test('signed stable and beta updates preserve exact bytes, cache classes and rea
   }
   for (const path of ['/policy-v1.json', '/metadata/root.json', '/targets/policy-v1.json']) {
     await empty(await request.get('/updates/preview' + path), 400, 'no-store');
+  }
+  } finally {
+    await unpublishDownloads(opened);
   }
 });
 

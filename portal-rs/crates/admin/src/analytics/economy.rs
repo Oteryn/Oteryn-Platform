@@ -16,6 +16,7 @@ struct EconomyCell {
 enum UnavailableReason {
     GameEvidence,
     GameReleaseDelay,
+    PlatformReleaseDelay,
 }
 
 #[derive(serde::Serialize)]
@@ -71,6 +72,7 @@ impl EconomyPage {
         let key = match group.unavailable_reason {
             Some(UnavailableReason::GameEvidence) => "economy-unavailable",
             Some(UnavailableReason::GameReleaseDelay) => "economy-game-delay",
+            Some(UnavailableReason::PlatformReleaseDelay) => "economy-purchased-delay",
             None => return String::new(),
         };
         self.text(key)
@@ -194,7 +196,8 @@ pub(super) async fn read<I: StaffSession, A: AccountStateReader>(
         .is_some_and(|scope| scope.0)
     {
         let mut purchased = Group {
-            unavailable_reason: None,
+            unavailable_reason: (!expired && !released)
+                .then_some(UnavailableReason::PlatformReleaseDelay),
             family: "purchased — Platform wallet ledger (all worlds)".into(),
             source: "Platform",
             columns: "credited top-ups / coins; paid amounts in minor units by payment currency",

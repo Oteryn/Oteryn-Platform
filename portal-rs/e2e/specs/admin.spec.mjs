@@ -87,7 +87,7 @@ async function sweep(page,info,lang,part){
                await expect(screen.getByRole('heading', {level: 1})).toHaveText('Announcements / Ogłoszenia');
              }
              // assertShell also checks CSRF on every POST form.
-             await assertShell(screen,{status:expected,isolateLanguageProbes:true});
+             await assertShell(screen,{status,isolateLanguageProbes:true});
            } else {
              failures.push(`${path}: HTTP ${status}`);
              const forms=await screen.locator('form[method=post i]').evaluateAll(forms=>forms.map(f=>({action:f.getAttribute('action')||location.pathname,fields:Object.fromEntries(new FormData(f))})));

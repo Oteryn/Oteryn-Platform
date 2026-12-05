@@ -88,37 +88,31 @@ test('party creation validates form input and refuses an unproven Game character
   const player = seedPlayer(lang);
   await signIn(page, lang, player);
   await privatePage(page, target);
-  const formSelector = `main form[action="${target}"]`;
-  const form = page.locator(formSelector);
+  const main = page.locator('main');
+  // community party view: without a qualified Game character the create form is
+  // replaced by a status (same gate as journey-player, lane commit 8d1f684f).
+  await expect(main.locator('#party-create ~ [role=status]')).toBeVisible();
+  await expect(main.locator(`form[method=post][action="${target}"]`)).toHaveCount(0);
   const now = Math.floor(Date.now() / 1000);
   const draft = {
     character: '019a541b-a000-7000-8000-000000000001',
     purpose: 'hunt', profession: 'any', min_level: '1', max_level: '100',
     starts_at: String(now + 300), expires_at: String(now + 3600), note: 'Unproven Game character',
   };
-  expect((await post(page, target, {...draft, max_level: '0'}, form)).status()).toBe(422);
-  for (const name of ['purpose', 'profession']) {
-    await form.locator(`[name=${name}]`).selectOption(draft[name]);
-  }
-  for (const name of ['character', 'min_level', 'max_level', 'starts_at', 'expires_at', 'note']) {
-    await form.locator(`[name=${name}]`).fill(draft[name]);
-  }
-  const payload = await form.evaluate(element => Object.fromEntries(new FormData(element)));
-  expect(payload).toMatchObject(draft);
-  await csrfRejected(page, target, payload);
-  const refused = await post(page, target, payload, form);
+  const csrf = await page.locator('input[name=_csrf]').first().inputValue();
+  const send = fields => page.request.post(target, {
+    form: {...fields, _csrf: csrf},
+    headers: {accept: 'text/html', origin: new URL(page.url()).origin},
+    maxRedirects: 0,
+  });
+  expect((await send({...draft, max_level: '0'})).status()).toBe(422);
+  await csrfRejected(page, target, draft);
+  const refused = await send(draft);
   expect(refused.status()).toBe(403);
   expect(refused.headers()['cache-control']).toContain('no-store');
-
-  const [navigation] = await Promise.all([
-    page.waitForResponse(response => response.request().isNavigationRequest()
-      && response.request().method() === 'POST' && new URL(response.url()).pathname === target),
-    form.getByRole('button').click(),
-  ]);
-  expect(navigation.status()).toBe(403);
-  await expect(page).toHaveURL(url => url.pathname === target);
-  await expect(page.locator('html')).toHaveAttribute('lang', lang);
-  await expect(page.getByRole('heading', {level: 1})).toHaveText(lang === 'pl' ? 'Brak dostępu' : 'Access denied');
+  const refusedPage = await refused.text();
+  expect(refusedPage).toMatch(new RegExp(`<html\\b[^>]*\\slang="${lang}"`));
+  expect(refusedPage).toContain(`<h1>${lang === 'pl' ? 'Brak dostępu' : 'Access denied'}</h1>`);
 
   const db = pool();
   try {

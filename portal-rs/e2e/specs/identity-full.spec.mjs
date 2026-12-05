@@ -135,7 +135,7 @@ test('verification expires, resends and activates while repeated registration re
   await expect(page).toHaveURL(`/${locale}/register/check-inbox`, { timeout: 90_000 });
   const inbox = t(
     'Check your inbox for an e-mail with the next steps.',
-    'Sprawdź skrzynkę odbiorczą — wysłaliśmy wiadomość z dalszymi krokami.',
+    'Sprawdź skrzynkę odbiorczą. Jeśli możemy wysłać wiadomość, znajdziesz w niej dalsze kroki.',
   );
   await expect(page.locator('main [role=status]')).toHaveText(inbox);
   const { rows: consents } = await identityQuery(
@@ -188,7 +188,10 @@ test('verification expires, resends and activates while repeated registration re
   ));
   expect((await page.goto(replacement)).status()).toBe(422);
   await expect(page.locator('main [role=status]')).toHaveText(invalid);
-  await page.locator('main').getByRole('link', { name: t('Sign in', 'Zaloguj się'), exact: true }).click();
+  // A spent link offers only a fresh verification e-mail, never a sign-in shortcut.
+  await expect(page.locator('main').getByRole('link', { name: t('Sign in', 'Zaloguj się'), exact: true })).toHaveCount(0);
+  await expect(page.locator('main').getByRole('link', { name: resend, exact: true })).toBeVisible();
+  await page.goto(`/${locale}/login`);
   await expect(page).toHaveURL(`/${locale}/login`);
   const replay = await page.request.post(replacement, {
     headers: { origin: new URL(page.url()).origin },

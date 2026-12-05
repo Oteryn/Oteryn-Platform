@@ -27,6 +27,8 @@ export default defineConfig({
     'security/auth*.spec.mjs',
     'mutation/matrix.spec.mjs',
   ],
+  // Tagged cases need their own binaries/environment (mutation/refund.config.mjs, publisher.config.mjs).
+  grepInvert: /@uncredited-payment|@game-publisher/,
   timeout: 120_000, expect: { timeout: 10_000 },
   fullyParallel: false, workers: 1, retries: 0,
   reporter: [['list'], ['json', { outputFile: process.env.PLAYWRIGHT_JSON_OUTPUT_FILE || 'test-results/results.json' }]],

@@ -18,7 +18,7 @@ const messages = {
     "empty": "No entries yet.",
     "new": "New player",
     "waiting": "Waiting for a paid purchase",
-    "pending": "Pending game delivery",
+    "gameUnavailable": "Game reward delivery is unavailable.",
     "starter": "Starter cosmetic: first 3 characters, 7 days",
     "loyalty": "Referral loyalty points",
     "notice": "If the address is eligible, the invitation is queued. No account details are disclosed.",
@@ -41,7 +41,7 @@ const messages = {
     "empty": "Brak wpisów.",
     "new": "Nowy gracz",
     "waiting": "Oczekiwanie na płatny zakup",
-    "pending": "Oczekuje na dostawę w grze",
+    "gameUnavailable": "Dostawa nagród w grze jest niedostępna.",
     "starter": "Początkowy wygląd: pierwsze 3 postacie, 7 dni",
     "loyalty": "Punkty lojalności za polecenia",
     "notice": "Jeśli adres spełnia warunki, zaproszenie trafi do kolejki. Dane kont nie są ujawniane.",
@@ -117,7 +117,8 @@ test('player creates a referral link, queues an invitation and accepts the link 
       await submit(invitee);
       await expect(invitee).toHaveURL(new RegExp(`${escapeRegex(path)}$`));
     }
-    await expect(invitee.getByText(`${l.starter}: 3 — ${l.pending}`)).toBeVisible();
+    // community/src/referrals/web.rs reward_status: an undelivered starter reward reads game-unavailable.
+    await expect(invitee.getByText(`${l.starter}: 3 — ${l.gameUnavailable}`)).toBeVisible();
     await page.goto(path);
     await expect(page.getByText(`${l.new} — ${l.waiting}`)).toBeVisible();
     expect((await db.query(

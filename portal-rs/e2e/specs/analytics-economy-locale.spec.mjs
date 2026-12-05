@@ -53,7 +53,7 @@ test('economy analytics localizes the unavailable view', async ({ page }, info) 
   expect((await page.goto(`/admin/analytics/economy?${day}`)).status()).toBe(200);
   const purchased = page.locator('main section').filter({
     has: page.getByRole('heading', {
-      name: lang === 'pl' ? /rejestr portfela Platformy/ : /Platform wallet ledger/,
+      name: lang === 'pl' ? /księga portfela Platformy/ : /Platform wallet ledger/,
     }),
   });
   const releaseStatus = purchased.locator('[data-state="unavailable"]');

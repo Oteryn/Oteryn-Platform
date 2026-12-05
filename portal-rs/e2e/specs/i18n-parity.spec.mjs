@@ -584,15 +584,16 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const route = prefix ? target.slice(prefix.length + 1) : target;
   // The overview links the owned character, but the local stack has no G-10 source evidence.
   const coldOwnerPanel = actor === 'player' && /^\/panel\/(?:items\/[^/]+\/[^/]+|history\/[^/]+\/(?:bank|(?:market|trades)\/[^/]+))$/u.test(route);
-  const coldProjection = coldOwnerPanel || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
+  // Character skills and deaths read Game projections the local stack leaves cold.
+  const coldProjection = coldOwnerPanel || route === '/wiki/creatures' || /^\/characters\/[^/]+\/(?:skills|deaths)$/u.test(route);
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
   const missingInvite = route === '/staff-invite' || /^\/referrals\/[^/]+$/u.test(route);
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
   if (['/denied', '/invalid', `/worlds/${missingSampleId}/uptime`, `/admin/charts/${missingSampleId}`,
-    `/admin/errors/${missingSampleId}`, `/admin/newsletter/${missingSampleId}`,
+    `/admin/errors/${missingSampleId}`, `/admin/incidents/${missingSampleId}`, `/admin/newsletter/${missingSampleId}`,
     `/admin/support/tickets/${missingSampleId}`,
     `/announcements/${missingSampleId}`, `/news/media/${missingSampleId}`].includes(route)) status = 404;
-  if (route === '/characters/missing-e2e') status = 404;
+  if (route === '/characters/missing-e2e' || route === '/faq/missing-e2e') status = 404;
   if (route === '/admin/commerce/wallet') status = 422;
   if (/^\/(?:rankings\/loyalty\/[^/]+|account\/sanctions\/[^/]+|(?:admin\/)?support\/tickets\/[^/]+\/attachments\/[^/]+)$/u.test(route)) status = 404;
   if (route === '/pass/operator' && actor !== 'staff') status = 403;

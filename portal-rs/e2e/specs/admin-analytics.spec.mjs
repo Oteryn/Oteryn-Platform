@@ -82,8 +82,8 @@ test('admin analytics pages fail closed without an accepted resync baseline',asy
  } finally {await seed.end();}
  const response=await page.goto(`/admin/analytics/economy?world=${fixture.world_id}&start=${fixture.bucket_start}&end=${fixture.bucket_end}`);
  expect(response.status()).toBe(200);
- for(const text of ['48210377','4500',lang==='pl'?'mała liczebność (poniżej pięciu)':'low-n (below five)',lang==='pl'?'depot — Gra nie dostarczyła jeszcze danych z tego źródła':'depot source coverage not yet delivered by Game' ,'spent_in_game/coin',lang==='pl'?'rejestr portfela Platformy':'Platform wallet ledger'])await expect(page.locator('main')).toContainText(text);
- const sample = lang === 'pl' ? 'mała liczebność (poniżej pięciu)' : 'low-n (below five)';
+ for(const text of ['48210377','4500',lang==='pl'?'Mała próba (poniżej pięciu)':'low-n (below five)',lang==='pl'?'Gra nie dostarczyła jeszcze danych dla klucza depot':'depot source coverage not yet delivered by Game' ,'spent_in_game/coin',lang==='pl'?'księga portfela Platformy':'Platform wallet ledger'])await expect(page.locator('main')).toContainText(text);
+ const sample = lang === 'pl' ? 'Mała próba (poniżej pięciu)' : 'low-n (below five)';
  const lowSample = page.locator('tr[data-state="low_n"]');
  await expect(lowSample).toHaveCount(3);
  await expect(lowSample.getByRole('cell', { name: sample, exact: true })).toHaveCount(3);

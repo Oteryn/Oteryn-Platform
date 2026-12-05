@@ -100,7 +100,10 @@ test('player can save and clear an earned badge while unknown selections are ref
     'unavailable', 'account-age', 'loyalty', 'total-levels', 'all-professions',
   ]);
   const badge = main.locator('[name=badge][value=account-age]');
-  for (const key of ['loyalty', 'total-levels', 'all-professions']) {
+  // LocalEvidence always reports loyalty days (0 without Premium ledger rows),
+  // so only the Game-backed badges are disabled (badges/evidence.rs, http.rs).
+  await expect(main.locator('[name=badge][value=loyalty]')).toBeEnabled();
+  for (const key of ['total-levels', 'all-professions']) {
     await expect(main.locator(`[name=badge][value=${key}]`)).toBeDisabled();
   }
   const invalid = await post(page, target, {profile: 'invalid', ranking: ''});
@@ -141,13 +144,18 @@ test('hirelings display only the owner’s localized roster and expedition histo
   const main = page.locator('main');
   await signIn(page, lang, visitor);
   await privatePage(page, target);
-  await strings(main, catalog, ['title', 'limit', 'waiting', 'helpers', 'history', 'rewards', 'empty']);
-  await expect(main.locator('ul')).toHaveCount(2);
-  for (const list of await main.locator('ul').all()) await expect(list.locator('li')).toHaveCount(1);
+  // hirelings/src/web.rs renders a qualification-only page: every section is
+  // unavailable until trusted Game adapters exist, so local rows never render.
+  const sections = ['title', 'limit', 'waiting', 'helpers', 'history', 'rewards', 'roster', 'results'];
+  await strings(main, catalog, sections);
+  await expect(main.locator('section')).toHaveCount(4);
+  await expect(main.locator('form')).toHaveCount(0);
+  const visitorView = await main.innerText();
   await switchPlayer(page, lang, owner);
   await privatePage(page, target);
-  await strings(main, catalog, ['miner', 'pending', 'refused', 'claimed']);
+  await strings(main, catalog, sections);
   await expect(main.locator('form')).toHaveCount(0);
+  expect(await main.innerText()).toBe(visitorView);
 });
 
 test('journal report and notes enforce Game access and email preferences persist', async ({page}, info) => {
@@ -156,7 +164,8 @@ test('journal report and notes enforce Game access and email preferences persist
   const reports = `${account}/journal/reports`;
   const notes = `${reports}/notes`;
   const target = `${notes}?kind=session&id=019a541b-a000-7000-8000-000000000001`;
-  await refusesAnonymous(page, reports, 303, `/${lang}/login`);
+  // chrome.rs keeps the weekly-report target as ?report= (login::weekly_report_return).
+  await refusesAnonymous(page, reports, 303, `/${lang}/login?report=${encodeURIComponent(reports)}`);
   await refusesAnonymous(page, `${notes}/export`, 303, `/${lang}/login`);
 
   const player = seedPlayer(lang);

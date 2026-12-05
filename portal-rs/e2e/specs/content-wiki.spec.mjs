@@ -6,6 +6,17 @@ import {
  mainForm, refuse, send, submitForm, title, visit,
 } from '../content-helpers.mjs';
 
+// The public Wiki index is cold only while no guide is published, which later
+// specs (world-read) rely on. Archive this guide even when an assertion fails.
+let guideId;
+test.afterEach(async () => {
+ if (!guideId) return;
+ await query(
+  "UPDATE wiki_guides SET status='archived', published_at=NULL WHERE id=$1 AND status<>'archived'",
+  [guideId]);
+ guideId = undefined;
+});
+
 test('wiki draft, preview, review, search, publish, revision restore and archive', async ({content}, {project}) => {
  const { anonymous, editor } = content;
  const page = editor.page;
@@ -46,6 +57,7 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
  await visit(page, root);
  await link(page, edit);
  const id = row.split('/').at(-1);
+ guideId = id;
  // Give history a full first page while keeping the original revision created
  // above available to restore from the continuation page.
  await query(`
@@ -123,7 +135,14 @@ test('wiki draft, preview, review, search, publish, revision restore and archive
   await title(anonymous.page, values[`${locale}_title`], locale);
   await expect(anonymous.page.locator('main')).toContainText(values[`${locale}_summary`]);
   await expect(anonymous.page.locator('main')).toContainText(t(locale, 'Zmieniony poradnik', 'Edited guide'));
-  await anonymous.page.locator(`a[hreflang="${locale}"][href="${home}"]`).click();
+  // The article header links the other edition through hreflang and returns
+  // to this locale's Wiki home through the plain "Oteryn Wiki" link.
+  const other = locale === 'pl' ? 'en' : 'pl';
+  await expect(anonymous.page.locator(`header a[hreflang="${other}"]`))
+   .toHaveAttribute('href', `/${other}/wiki/articles/${slug}`);
+  const wikiHome = anonymous.page.getByRole('link', { name: 'Oteryn Wiki', exact: true });
+  await expect(wikiHome).toHaveAttribute('href', home);
+  await wikiHome.click();
   await expect(anonymous.page).toHaveURL(new RegExp(`${escapeRegex(home)}$`));
   await title(anonymous.page, catalogEnabled
    ? t(locale, 'Wiki świata', 'World wiki')

@@ -89,12 +89,12 @@ test('roles page labels, validation, self-grant and last administrator protectio
   await expect(staff.getByText(lang === 'pl' ? 'Rola' : 'Role', { exact: true })).toHaveCount(2);
   const labels = lang === 'pl' ? [
     'UUID konta członka zespołu', 'Przypisz rolę', 'Odbierz rolę', 'Dostępne uprawnienia',
-    'Zmiany ról uprzywilejowanych wymagają odrębnego zatwierdzenia.', 'Klucz nowej roli',
+    'Nadanie roli uprzywilejowanej wymaga zatwierdzenia przez drugiego administratora.', 'Klucz nowej roli',
     'Utwórz rolę', 'Nowy zestaw uprawnień (oddzielone spacjami)',
     'Zapisz uprawnienia',
   ] : [
     'Staff account UUID', 'Assign role', 'Revoke role', 'Available permissions',
-    'Privileged role changes require separate approval.', 'New role key',
+    'A second administrator must approve a privileged grant.', 'New role key',
     'Create role', 'Replacement permissions (separated by spaces)',
     'Save permissions',
   ];
@@ -160,7 +160,10 @@ for (const key of [...platformRoles, ...gameRoles]) {
     matrixActorIds.push(account.id);
     const [code] = seedAdminMfa(account);
     const role = roles[key];
-    const protectedGrant = roleManagers.includes(key);
+    // Bound delegation: the platform_admin manager cannot grant a role holding a permission it lacks.
+    const managerPermissions = builtInPermissions.platform_admin.split(/\s+/);
+    const protectedGrant = roleManagers.includes(key)
+      || !builtInPermissions[key].split(/\s+/).every(permission => managerPermissions.includes(permission));
     expect(await accountRoles(account.id)).toEqual([]);
 
     await rolePage(staff, role);
@@ -173,7 +176,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
         action: 'admin.access.denied', actor: manager.id, target: '/admin/roles',
         before: null, after: { allowed: false },
       });
-      // Protected grants have no direct success path in the browser panel.
+      // Protected and unbound grants have no direct success path in the browser panel.
       await query('INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)', [account.id, role]);
     } else {
       await roleAction(staff, 'grant', { account: account.id, role }, 303);
@@ -207,7 +210,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
     await expect(page.getByRole('heading', { name: panelHeading[lang], exact: true })).toBeVisible();
     const adminNav = [
       ['/admin', true],
-      ['/admin/roles', managesRoles],
+      [`/admin/roles?lang=${lang}`, managesRoles],
       ['/admin/players', has('support.tickets.manage')],
       [`/admin/${lang}/bazaar`, has('marketplace.manage')],
       [`/admin/store-catalog?lang=${lang}`, has('store.catalog.import')],
@@ -222,7 +225,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
     ].filter(([, visible]) => visible).map(([href]) => href).sort();
     expect(await page.locator('main nav[data-panel=admin] a').evaluateAll(nodes =>
       nodes.map(node => node.getAttribute('href')).sort())).toEqual(adminNav);
-    await expect(page.locator('main form button')).toHaveCount(managesRoles ? 5 : 0);
+    await expect(page.locator('main form:not([action$="/logout"]) button')).toHaveCount(managesRoles ? 5 : 0);
     const canOpenReadConsole = {
       players: has('game.player.read') || has('support.tickets.manage'),
       audit: has('audit.view') || has('game.audit.read'),
@@ -272,7 +275,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
 
     if (managesRoles) {
       await page.goto('/admin/roles');
-      await expect(page.locator('main form button')).toHaveCount(5);
+      await expect(page.locator('main form:not([action$="/logout"]) button')).toHaveCount(5);
     } else {
       await page.goto(`/${lang}/`);
     }
@@ -344,13 +347,13 @@ test('read console navigation and filters preserve unavailable Game states', asy
   const unavailable = polish ? 'Niedostępne' : 'Unavailable';
   const sectionTitles = polish ? {
     players: ['Postacie i dossier', 'Ekwipunek', 'Kary'],
-    audit: ['Platforma · audyt, ostatnie 100 dopasowań', 'Agent gry · czas obserwacji'],
+    audit: ['Platforma · dziennik audytu', 'Agent gry · czas obserwacji'],
     access: ['Role i uprawnienia platformy', 'Identyfikatory kluczy podpisujących i okresy ważności (UTC)',
       'Połączeni agenci, czasy obserwacji i ogłaszane operacje', 'Polityka gry'],
     approvals: ['Oczekujące żądania R4 i podglądy próbne', 'Zatwierdzanie'],
   } : {
     players: ['Characters and dossier', 'Inventory', 'Sanctions'],
-    audit: ['Platform · audit log, latest 100 matches', 'Game agent · observed at'],
+    audit: ['Platform · audit log', 'Game agent · observed at'],
     access: ['Platform roles and permissions', 'Signer key IDs and validity windows (UTC)',
       'Connected agents, observation times and advertised operations', 'Game policy'],
     approvals: ['Pending R4 requests and dry-run previews', 'Approval controls'],
@@ -436,7 +439,10 @@ test('Game console selection, refresh and query refusal on all four pages', asyn
   const [{ id }] = await query('SELECT id FROM roles WHERE key=$1', [key]);
   const actor = seedAdminAccount(lang);
   await rolePage(staff, id);
-  await roleAction(staff, 'grant', { account: actor.id, role: id }, 303);
+  // Bound delegation: the manager holds no game.* permission, so the panel grant is refused.
+  await roleAction(staff, 'grant', { account: actor.id, role: id }, 403);
+  expect(await accountRoles(actor.id)).toEqual([]);
+  await query('INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)', [actor.id, id]);
   await login(page, lang, actor);
   await enrollAndSignIn(page, lang, actor);
   await page.goto(`/${lang}/`);
@@ -592,7 +598,9 @@ test('control step-up validates request binding and consumes a fresh TOTP', asyn
   const path = '/admin/control/step-up';
   const request = (await query('SELECT uuidv7() AS id'))[0].id;
   const scoped = `${path}?request_id=${request}`;
-  await staff.goto(path);
+  // A step-up page must name the control request it confirms.
+  expect((await staff.goto(path)).status()).toBe(422);
+  await staff.goto(scoped);
   await expect(staff.getByRole('heading', { level: 1 })).toHaveText(polish
     ? 'Potwierdź nowym kodem TOTP' : 'Confirm with a new TOTP code');
   const codeLabel = polish ? 'Sześciocyfrowy kod z aplikacji uwierzytelniającej' : 'Six-digit authenticator code';

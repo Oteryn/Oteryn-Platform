@@ -62,7 +62,8 @@ test('shop links, unavailable catalogue, and empty or malformed wallet history',
   await expect(page.locator('html')).toHaveAttribute('lang', lang);
   await expect(page.getByRole('heading', { level: 1 })).toHaveText(l.shop);
   await expect(page.getByRole('status')).toHaveText(l.unavailable);
-  await expect(page.getByText(l.empty, { exact: true })).toBeVisible();
+  // store/src/web.rs offers(): an unavailable catalogue renders only the status, no offers.
+  await expect(page.locator('main article')).toHaveCount(0);
   for (const selector of ['a.skip[href="#main"]', 'header.op-card a[href="#main"]']) {
     const skip = page.locator(selector);
     await expect(skip).toHaveText(l.skip);
@@ -197,7 +198,9 @@ test('transfer validates inputs, refuses insufficient funds and restricts replay
     await expect(page).toHaveURL(new RegExp(`/${escapeRegex(lang)}/shop/history$`));
     await expect(page.locator('main dl dd')).toHaveText(['1229', '0']);
     const row = page.locator('main article').filter({ hasText: completed.operation });
-    await expect(row.getByRole('heading')).toHaveText(l.operation);
+    // templates/store/history.html: the heading is the entry kind; the reference is a paragraph.
+    await expect(row.getByRole('heading')).toHaveText(lang === 'pl' ? 'Przelew coinów' : 'Coin transfer');
+    await expect(row.getByText(`${l.operation} ${completed.operation}`)).toBeVisible();
     await expect(row.getByText(`${l.delta}: -5 / 0`)).toBeVisible();
     await expect(row.getByText(`${l.date}:`, { exact: false })).toBeVisible();
     expect((await postAs(page, url, completed)).status()).toBe(303);
@@ -254,7 +257,9 @@ test('payment history links to an account-owned printable receipt and the premiu
     await expect(item.getByText(labels.amount, { exact: true })).toBeVisible();
     await item.getByRole('link', { name: labels.receipt, exact: true }).click();
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(labels.receipt);
-    await expect(page.locator('main article').getByRole('heading', { level: 2 })).toHaveText(`${labels.receipt} 1`);
+    // payments/templates/account/page.html: the printable receipt is one row without a per-row heading.
+    await expect(page.locator('main article')).toHaveCount(1);
+    await expect(page.locator('main article').getByRole('heading')).toHaveCount(0);
     await expect(page.getByText(labels.print)).toBeVisible();
     await expect(page.getByText(labels.amount)).toBeVisible();
 
@@ -341,9 +346,15 @@ test('unpublished download channel refuses metadata, policy, and target requests
   const lang = info.project.metadata.locale;
   test.setTimeout(240_000);
   await withUnpublishedDownloads(browser, lang, async page => {
+    // downloads/src/browser.rs download(): an enabled channel without an active
+    // publication renders the page with the no-verified-release notice, not a 404.
     const playerView = await page.goto(`/${lang}/download`);
-    expect(playerView.status()).toBe(404);
-    await expect(page.getByRole('heading', { level: 1 })).toHaveText(lang === 'pl' ? 'Nie znaleziono strony' : 'Page not found');
+    expect(playerView.status()).toBe(200);
+    expect(playerView.headers()['cache-control']).toBe('no-store');
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText(lang === 'pl' ? 'Pobierz klienta' : 'Client downloads');
+    await expect(page.getByRole('main')).toContainText(lang === 'pl'
+      ? 'W tym kanale nie ma zweryfikowanego wydania.' : 'No verified release is available for this channel.');
+    await expect(page.locator('main a[href*="/download/stable/"], main a[href*="/download/beta/"]')).toHaveCount(0);
     for (const channel of ['stable', 'beta']) {
       for (const suffix of ['metadata/timestamp.json', 'policy-v1.json', 'targets/client.zip']) {
         const path = `/updates/${channel}/${suffix}`;

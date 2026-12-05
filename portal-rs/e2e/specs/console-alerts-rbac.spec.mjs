@@ -34,8 +34,8 @@ test('an ordinary player login ignores an abandoned dashboard form and links pas
   const lang = project.metadata.locale;
   const { credentials } = await seedAccount(lang);
   await visit(page, '/admin', 200);
-  await expect(page).toHaveURL('/login?return_to=/admin');
-  await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login?return_to=/admin`);
+  await expect(page).toHaveURL('/login?next=%2Fadmin');
+  await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login`);
 
   await visit(page, `/${lang}/login`, 200);
   await expect(page.locator('main form')).toHaveAttribute('action', `/${lang}/login`);
@@ -57,7 +57,7 @@ test('a new ordinary MFA challenge ignores an abandoned dashboard challenge', as
   const { credentials, recoveryCodes } = await seedAccount(lang, 'moderator');
 
   await visit(page, '/admin', 200);
-  await expect(page).toHaveURL('/login?return_to=/admin');
+  await expect(page).toHaveURL('/login?next=%2Fadmin');
   await waitForLoginBudget();
   await submit(page, 'main form', credentials);
   await expect(page).toHaveURL(`/${lang}/mfa/challenge`);
@@ -112,12 +112,13 @@ test('a moderator reaches the dashboard and reports with MFA, and passkeys stay 
   expect(await readReport()).toEqual(submitted);
   expect(await readAudit()).toEqual(auditBefore);
 
-  const blankReason = await page.request.post(reportPath, {
+  // Private notes are optional; a decision that closes the report still needs a public outcome.
+  const blankOutcome = await page.request.post(reportPath, {
     headers: { origin: new URL(page.url()).origin },
-    form: { ...fields, status: 'reviewing', public_outcome: '', moderator_notes: '' },
+    form: { ...fields, status: 'actioned', public_outcome: '', moderator_notes: '' },
     maxRedirects: 0,
   });
-  expect(blankReason.status()).toBe(422);
+  expect(blankOutcome.status()).toBe(422);
   expect(await readReport()).toEqual(submitted);
   expect(await readAudit()).toEqual(auditBefore);
 
@@ -157,14 +158,20 @@ test('a senior GM can open the Game views while binding alarms require a separat
   await visit(page, `/admin/console/players?lang=${lang}&q=%25`, 400);
   await visit(page, `/admin/console/audit?lang=${lang}`, 200);
   await visit(page, `/admin/console/audit?lang=${lang}&request_id=bad`, 400);
-  const analytics = await visit(page, '/admin/analytics', 200);
-  expect(analytics.headers()['cache-control']).toBe('no-store, private');
-  await expect(page.locator('[data-state="unavailable"]')).toBeVisible();
-  await visit(page, '/admin/analytics?world=bad', 400);
+  // Game analytics needs both the aggregate and the player analytics grant; a senior GM has only the first.
+  await visit(page, '/admin/analytics', 403);
+  await visit(page, '/admin/analytics?world=bad', 403);
   await visit(page, `/console/dashboard?lang=${lang}`, 200);
   await expect(page.locator('main')).not.toContainText('IMMUTABLE_BINDING');
   await expect(page.locator('main')).not.toContainText(binding);
   await expect(page.locator('main')).not.toContainText(id);
+
+  // A separate Game analyst grant opens the cold analytics view.
+  await query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_analyst' AND built_in", [gm]);
+  const analytics = await visit(page, '/admin/analytics', 200);
+  expect(analytics.headers()['cache-control']).toBe('no-store, private');
+  await expect(page.locator('[data-state="unavailable"]')).toBeVisible();
+  await visit(page, '/admin/analytics?world=bad', 400);
 
   // A general auditor can read other Platform audit entries but cannot read the conflict.
   await query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='security_admin' AND built_in", [gm]);
