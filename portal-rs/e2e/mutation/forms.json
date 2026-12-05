@@ -7173,7 +7173,7 @@
       "route": "/{lang}/reset-password",
       "sources": [
         {
-          "source": "crates/identity/src/reset_http.rs:66",
+          "source": "crates/identity/src/reset_http.rs:69",
           "handler": "submit_reset"
         }
       ]
@@ -7183,7 +7183,7 @@
       "route": "/{lang}/reset-password/reissue/confirm",
       "sources": [
         {
-          "source": "crates/identity/src/reset_http.rs:80",
+          "source": "crates/identity/src/reset_http.rs:83",
           "handler": "confirm_reissue"
         }
       ]
@@ -7193,7 +7193,7 @@
       "route": "/{lang}/reset-password/reissue/start",
       "sources": [
         {
-          "source": "crates/identity/src/reset_http.rs:76",
+          "source": "crates/identity/src/reset_http.rs:79",
           "handler": "start_reissue"
         }
       ]
