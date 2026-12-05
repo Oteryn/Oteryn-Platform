@@ -303,7 +303,10 @@ async fn dashboard_http_success_disabled_anonymous_staff_and_bad_language() -> R
     .oneshot(Request::get("/en/account/dashboard").body(Body::empty())?)
     .await?;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(response.headers()[axum::http::header::CONTENT_LANGUAGE], "en");
+    assert_eq!(
+        response.headers()[axum::http::header::CONTENT_LANGUAGE],
+        "en"
+    );
     let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
     assert!(html.contains("Journal data is unavailable"));
     assert!(!html.contains(&owner.to_string()));

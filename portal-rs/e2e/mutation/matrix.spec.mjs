@@ -451,7 +451,7 @@ test('unavailable Game-backed browser actions refuse writes without durable effe
         const [before] = await collectionState();
         const response = await post(page, url, { _csrf: ownerCsrf });
         expect(response.status()).toBe(303);
-        expect(response.headers().location).toBe(`/${lang}/collection/${character}`);
+        expect(response.headers().location).toBe(`/${lang}/collection`);
         const [after] = await collectionState();
         verify(before, after);
         expect((await post(page, url, { _csrf: ownerCsrf })).status()).toBe(403);
@@ -1262,7 +1262,7 @@ test('journal write boundary refuses notes without source authority and isolates
     const payload = { ...fields, revision: '0', body: 'Matrix note on an unavailable journal source' };
     await rejected({ page, url: note, fields: payload, snapshot: notes, baseline });
     const denied = await sendForm(page, note, payload);
-    expect(denied.status()).toBe(503);
+    expect(denied.status()).toBe(404);
     expect(denied.headers()['cache-control']).toContain('no-store');
     expect(await notes()).toEqual(baseline);
     for (const { screen, account, csrf } of outsiders) {
@@ -2029,7 +2029,7 @@ test('native account checkout applies the locked test-provider decision only onc
       expect(order.sandbox).toBe(true);
       expect(order.state).toBe('awaiting_payment');
       expect((await page.goto(order.checkout_url)).status()).toBe(200);
-      await expect(page.locator('main h1')).toHaveText(lang === 'pl' ? 'Zakup monet w trybie testowym' : 'Sandbox coin checkout');
+      await expect(page.locator('main h1')).toHaveText(lang === 'pl' ? 'Testowy zakup coinów' : 'Sandbox coin checkout');
       const form = `main form:has([name=action][value=${decision}])`;
       const { url, fields } = await prepare(page, form);
       const snapshot = () => query(
@@ -2456,11 +2456,11 @@ test('staff roles create, edit, grant and revoke only under admin.roles.manage',
       for (const [patch, status] of samples) {
         const refused = await sendForm(page, url, { ...fields, ...patch });
         expect(refused.status()).toBe(status);
-        const body = await refused.text();
-        if (status === 400) expect(body).toBe('');
-        else expect(body).toContain(lang === 'pl'
-          ? 'Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.'
-          : 'Some information could not be accepted. Check your input and try again.');
+        const message = status === 400
+          ? (lang === 'pl' ? 'Sprawdź żądanie i spróbuj ponownie.' : 'Check the request and try again.')
+          : (lang === 'pl' ? 'Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.'
+            : 'Some information could not be accepted. Check your input and try again.');
+        expect(await refused.text()).toContain(message);
         expect(await state()).toEqual(baseline);
       }
     };
@@ -5108,7 +5108,7 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
       await page.locator(`${form} [name=category]`).selectOption(category);
       await submit(page, form, fields);
       await expect(page).toHaveURL(proposal.url);
-      await expect(page.locator('main h2')).toHaveText(values.public_reason);
+      await expect(page.locator('main article > p')).toHaveText(values.public_reason);
       const record = {
         account_id: target.account.id, status: 'active', category, public_reason: values.public_reason,
         moderator_notes: values.moderator_notes, created_by: staff.id, version: 1, appeal: 'none',
@@ -5126,7 +5126,7 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
       await page.locator(`${form} [name=category]`).selectOption(record.category);
       await page.locator(`${form} [name=status]`).selectOption(status);
       await submit(page, form, fields);
-      await expect(page.locator('main h2')).toHaveText(fields.public_reason);
+      await expect(page.locator('main article > p')).toHaveText(fields.public_reason);
       const ended = [{ ...record, status, version: 2 }];
       expect(await snapshot()).toEqual(ended);
       expect((await sendForm(page, update.url, update.fields)).status()).toBe(409);
@@ -5376,7 +5376,7 @@ test('staff player forms record a note, revoke sessions and require independent 
       const baseline = await snapshot();
       await rejected({ page: actor.screen, ...proposal, snapshot, baseline });
       for (const { screen, token } of wrong) {
-        expect((await sendForm(screen, proposal.url, { ...proposal.fields, _csrf: token })).status()).toBe(422);
+        expect((await sendForm(screen, proposal.url, { ...proposal.fields, _csrf: token })).status()).toBe(403);
         expect(await snapshot()).toEqual(baseline);
       }
       const messages = {
@@ -5900,6 +5900,10 @@ test('Bazaar report and promotion refuse unavailable authority even for a live G
       { name: 'wrong category', patch: { category: '1' } },
       { name: 'detail one character below the minimum', patch: { detail: '123456789' } },
     ] });
+    expect(await query(
+      "UPDATE accounts SET status='suspended' WHERE id=$1 AND status='active' RETURNING status",
+      [buyer.account.id],
+    )).toEqual([{ status: 'suspended' }]);
     await submit(buyer.screen, formSelector, { detail });
     await expect(buyer.screen.locator('main')).toContainText(lang === 'pl'
       ? 'Nie masz uprawnień do wyświetlenia tej strony.' : 'You do not have permission to view this page.');

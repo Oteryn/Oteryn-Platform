@@ -10,7 +10,7 @@ test.beforeAll(async({browser},info)=>{
  const page=await context.newPage();account=await register(page,info.project.metadata.locale);await login(page,info.project.metadata.locale,account);cookies=await context.cookies();await context.close();
 });
 test.beforeEach(async({context})=>context.addCookies(cookies));
-const unavailable=new Set(['online','rankings','guilds','houses','deaths','wiki','creatures','atlas','delivery','guild-stats','growth-rankings','reports','logins','pass','atlas-bestiary','wiki-places','account-dashboard']);
+const unavailable=new Set(['online','rankings','guilds','houses','deaths','creatures','atlas','delivery','guild-stats','growth-rankings','reports','logins','pass','atlas-bestiary','wiki-places','account-dashboard']);
 for(const section of inventory.sections) test(navigationCase(section),async({page},info)=>{
  const lang=info.project.metadata.locale;
  const path=section.path.startsWith('/')?section.path:`/${lang}/${section.path}`;

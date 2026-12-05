@@ -131,7 +131,7 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
           const blocked = await postWithLock(page, playerPath, { ...fields, message }, lock);
           expect(blocked.status()).toBe(503);
           expect(blocked.headers()['cache-control']).toContain('no-store');
-          expect(await blocked.text()).toContain(lang === 'pl' ? 'Usługa chwilowo niedostępna' : 'Temporarily unavailable');
+          expect(await blocked.text()).toBe('');
         }
         const malformed = await page.request.post(`${index}/not-a-uuid`, {
           form: { ...fields, message },

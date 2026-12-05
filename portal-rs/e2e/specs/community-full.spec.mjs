@@ -47,8 +47,8 @@ test('editorial events order, detail links, pagination and empty page', async ({
     const next = page.locator('main a[rel=next]');
     await expect(next).toHaveText(t.next);
     await follow(page, next, path, 200, {page: '1'});
-    await expect(articles.locator('h2')).toHaveText([`${title} 201`]);
-    await follow(page, articles.getByRole('link'), `${path}/community-e2e-201`);
+    await expect(articles.locator('h2')).toHaveText([`${title} 201`, `${title} 202`]);
+    await follow(page, articles.getByRole('link').first(), `${path}/community-e2e-201`);
     await expect(articles).toContainText(body);
 
     await open(page, `/${lang}/today`);
@@ -61,6 +61,7 @@ test('editorial events order, detail links, pagination and empty page', async ({
     await expect(articles).toContainText(body);
 
     await remove(201);
+    await remove(202);
     await open(page, path);
     await expect(articles).toHaveCount(200);
     await expect(next).toHaveCount(0);
