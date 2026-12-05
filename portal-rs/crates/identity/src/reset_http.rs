@@ -53,10 +53,7 @@ pub(crate) fn router(
     let limiter = RateLimiter::new(pool.clone());
     let mut routes = Router::new()
         .route("/forgot-password", axum::routing::post(submit_forgot))
-        .route(
-            "/reset-password",
-            oteryn_web::html::get(show_reset).post(submit_reset),
-        );
+        .route("/reset-password", get(show_reset).post(submit_reset));
     let forgot_methods = axum::routing::post(submit_forgot);
     let forgot_methods = if requests_enabled {
         forgot_methods.get(forgot)
@@ -68,11 +65,11 @@ pub(crate) fn router(
             .route(&format!("{prefix}/forgot-password"), forgot_methods.clone())
             .route(
                 &format!("{prefix}/reset-password"),
-                oteryn_web::html::get(show_reset).post(submit_reset),
+                get(show_reset).post(submit_reset),
             )
             .route(
                 &format!("{prefix}/reset-password/{{token}}"),
-                oteryn_web::html::get(show_link),
+                get(show_link),
             );
         if reissue.0 {
             routes = routes

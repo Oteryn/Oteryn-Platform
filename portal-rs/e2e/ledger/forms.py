@@ -16,6 +16,9 @@ EDITORIAL_HISTORY = (
     "/admin/pages/{slug}/{lang}/revisions",
 )
 BAZAAR_HISTORY = ("/{lang}/bazaar/history", "/{lang}/account/bazaar/history")
+RUNTIME_ACTIONS = {
+    "{{ self.journal_action() }}": "/{lang}/account/privacy/export?include_journal=true",
+}
 
 # Shared templates and implicit actions derive their destinations from Rust
 # renderers. Keep the concrete alternatives for each form here.
@@ -56,6 +59,7 @@ ACTIONS = {
         tuple("/admin/analytics" + suffix for suffix in ("", "/activity", "/creatures", "/levels", "/health")),
     ],
     "templates/admin/analytics_economy.html": [("/admin/analytics/economy",)],
+    "templates/admin/analytics_health.html": [("/admin/analytics/health",)],
     "templates/admin/events/form.html": [("/admin/events", "/admin/events/{id}"), ()],
     "templates/admin/pages/edit.html": [("/admin/pages/{slug}/{lang}",)] * 2,
     "templates/admin/pages/index.html": [("/admin/pages",)],
@@ -285,6 +289,7 @@ def generate():
             destinations = {}
             for override, method, button in form["buttons"] or [(None, None, None)]:
                 verb = (method or form["method"]).upper()
+                override = RUNTIME_ACTIONS.get(override, override)
                 for action in tuple(expand(override)) if override else actions or tuple(expand(form["action"])):
                     action = action.split("?", 1)[0].split("#", 1)[0]
                     if not action.startswith("/") or "{%" in action:

@@ -19,7 +19,7 @@
   </dl>
   {% if review %}<p>{{ locale.text("sandbox-review") }}</p>{% endif %}
   {% if retry_credit %}
-  <form method="post">
+  <form method="post" action="/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="action" value="retry_credit">
     <button class="op-button" type="submit">{{ locale.text("sandbox-retry-credit") }}</button>
