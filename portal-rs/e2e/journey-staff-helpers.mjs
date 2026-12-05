@@ -185,7 +185,8 @@ async function publishEditorialFixtures(editor, visitor, player, lang, evidence,
   await denied(editor, 'main form', news, player, visitor);
   expect((await responseForForm(editor, 'main form', { ...news, slug: 'not a slug' })).status()).toBe(422);
   await submit(editor, 'main form', news);
-  await expect(editor).toHaveURL(/\/admin\/news\/[a-f0-9-]+\/edit$/);
+  // The news form posts with the staff language, which the redirect keeps.
+  await expect(editor).toHaveURL(new RegExp(`/admin/news/[a-f0-9-]+/edit\\?lang=${lang}$`));
   evidence.push(['cms.news_created', new URL(editor.url()).pathname.split('/')[3]]);
 
   await open(editor, '/admin/events');
