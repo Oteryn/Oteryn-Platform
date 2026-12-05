@@ -2630,6 +2630,7 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
   const lang = info.project.metadata.locale;
   const origin = new URL(info.project.use.baseURL).origin;
   const path = `/${lang}/account/passkeys`;
+  const managePath = `${path}/manage`;
   const cdp = await context.newCDPSession(page);
   const others = [];
   await cdp.send('WebAuthn.enable');
@@ -2664,13 +2665,18 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     const authenticate = page.locator('[data-passkey=authenticate]');
     const localStatus = page.locator('#passkey-status');
     const reserve = async (needed = 1) => {
-      await waitForLoginBudget(needed);
       await expect.poll(async () => {
-        const [row] = await query(
-          "SELECT COALESCE(max(count),0)::int AS count FROM web_rate_limits WHERE limiter_name='identity-security-mutation' AND window_start=date_trunc('minute',clock_timestamp())",
-        );
-        return row.count;
-      }, { timeout: 65_000, intervals: [1000] }).toBeLessThanOrEqual(10 - needed);
+        const [row] = await query(`
+          SELECT
+            COALESCE(max(count) FILTER (WHERE limiter_name='identity-login-source'),0)::int <= 20-$1
+            AND COALESCE(max(count) FILTER (WHERE limiter_name='identity-security-mutation'),0)::int <= 10-$1
+              AS ready
+          FROM web_rate_limits
+          WHERE limiter_name IN ('identity-login-source','identity-security-mutation')
+            AND window_start=date_trunc('minute',clock_timestamp())
+        `, [needed]);
+        return row.ready;
+      }, { timeout: 65_000, intervals: [1000] }).toBe(true);
     };
     const noCsrf = async (url, data, state, baseline) => {
       for (const token of [undefined, 'invalid']) {
@@ -2716,7 +2722,7 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
       }
       return proof;
     };
-    expect((await page.goto(path)).status()).toBe(200);
+    expect((await page.goto(managePath)).status()).toBe(200);
     const initial = await sessions();
     expect(initial).toHaveLength(1);
     expect(await keys()).toEqual([]);
@@ -2770,6 +2776,7 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     await reserve(1);
     expect((await json(page, `${path}/authenticate/finish`, assertion, await keyPage.getAttribute('data-csrf'))).status()).toBe(403);
     expect(await sessions()).toEqual(signedIn);
+    expect((await page.goto(managePath)).status()).toBe(200);
 
     const id = credential[0].id;
     const remove = `${path}/${id}/remove`;
