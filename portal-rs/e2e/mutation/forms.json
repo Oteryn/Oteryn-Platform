@@ -4064,14 +4064,10 @@
       ]
     },
     {
-      "source": "crates/content/src/news.rs:771",
+      "source": "crates/content/src/news.rs:766",
       "ordinal": 1,
-      "action": "{form_action}",
-      "actionVariants": [
-        "/admin/news",
-        "/admin/news?lang={lang}",
-        "/admin/news/{id}?lang={lang}"
-      ],
+      "action": "{action}?lang={lang}",
+      "actionVariants": [],
       "fields": [
         "_csrf",
         "expected_revision",
@@ -4104,7 +4100,7 @@
       ]
     },
     {
-      "source": "crates/content/src/news.rs:870",
+      "source": "crates/content/src/news.rs:865",
       "ordinal": 1,
       "action": "/admin/news/{id}/delete",
       "actionVariants": [],

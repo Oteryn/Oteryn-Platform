@@ -56,7 +56,7 @@ ACTIONS = {
         ("/{lang}/account/security/native-devices", "/account/security/native-devices"),
     ],
     "templates/admin/analytics.html": [
-        tuple("/admin/analytics" + suffix for suffix in ("", "/activity", "/creatures", "/levels", "/health")),
+        tuple("/admin/analytics" + suffix for suffix in ("", "/activity", "/creatures", "/levels")),
     ],
     "templates/admin/analytics_economy.html": [("/admin/analytics/economy",)],
     "templates/admin/analytics_health.html": [("/admin/analytics/health",)],

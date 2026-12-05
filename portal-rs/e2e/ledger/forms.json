@@ -1859,23 +1859,6 @@
   {
     "template": "templates/admin/analytics.html",
     "line": 5,
-    "action": "/admin/analytics/health",
-    "method": "GET",
-    "route_pattern": "/admin/analytics/health",
-    "crate": "admin",
-    "fields": [
-      "family",
-      "from",
-      "to",
-      "world"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "templates/admin/analytics.html",
-    "line": 5,
     "action": "/admin/analytics/levels",
     "method": "GET",
     "route_pattern": "/admin/analytics/levels",

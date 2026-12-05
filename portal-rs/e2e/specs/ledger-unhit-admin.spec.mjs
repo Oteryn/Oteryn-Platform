@@ -21,8 +21,11 @@ test('staff submits filters on each analytics page', async ({browser}, info) => 
         const start = new Date(end);
         start.setUTCDate(start.getUTCDate() - 1);
         await form.locator('[name=world]').fill(world);
-        await form.locator('[name=from]').fill(start.toISOString().slice(0, 16));
-        await form.locator('[name=to]').fill(end.toISOString().slice(0, 16));
+        // Feed health selects a world only; the other pages take a UTC range.
+        if (section !== '/health') {
+          await form.locator('[name=from]').fill(start.toISOString().slice(0, 16));
+          await form.locator('[name=to]').fill(end.toISOString().slice(0, 16));
+        }
         const [response] = await Promise.all([
           page.waitForResponse(r => r.request().isNavigationRequest() && new URL(r.url()).pathname === path),
           form.getByRole('button').click(),
@@ -30,7 +33,8 @@ test('staff submits filters on each analytics page', async ({browser}, info) => 
         expect(response.status()).toBe(200);
         expect(response.headers()['cache-control']).toBe('no-store, private');
         expect(new URL(response.url()).searchParams.get('world')).toBe(world);
-        await expect(page.locator('main [data-state=unavailable]')).toBeVisible();
+        if (section === '/health') await expect(page.locator('main [data-state]').first()).toBeVisible();
+        else await expect(page.locator('main [data-state=unavailable]')).toBeVisible();
       });
     }
   } finally {
@@ -73,7 +77,8 @@ test('staff approval requires an existing control preview', async ({browser}, in
       form: {_csrf: csrf},
       headers: {origin: new URL(page.url()).origin}, maxRedirects: 0,
     });
-    expect(denied.status()).toBe(403);
+    // Approvals are mounted only with a target-specific authority.
+    expect(denied.status()).toBe(404);
     expect(await query('SELECT id FROM admin_control_approvals WHERE preview_id=$1', [id])).toEqual([]);
   } finally {
     await context.close();

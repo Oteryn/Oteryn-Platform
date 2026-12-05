@@ -55,6 +55,13 @@ const signInProse = new Map([
   ['/oauth/authorize', 'Authorize game sign-in'],
 ]);
 
+// Feature flag descriptions on the system page are English prose.
+const systemFlagProse = new Set([
+  'Enables account sign-in.',
+  'Enables passkey management and sign-in.',
+  'Enables remembered devices for native sign-in.',
+]);
+
 const searchRoute = /^\/(?:(?:pl|en)\/)?search$/u;
 const searchCopy = { pl: 'Szukaj', en: 'Search' };
 const nativeSignInHelp = catalogText('templates/account/overview.en.ftl', 'native-login-help');
@@ -68,7 +75,8 @@ function rawKeysIn(text, pathname) {
   const tokens = text.match(/(?<![\w/-])[a-z][\w]*(?:-[\w]+)+(?![\w/-])/gu) ?? [];
   return tokens.filter((token) =>
     catalogKeys.has(token) && token !== legalSlug
-      && !(token === 'sign-in' && (text === signInProse.get(pathname) || (nativeSignInPage && text === nativeSignInHelp))));
+      && !(token === 'sign-in' && (text === signInProse.get(pathname)
+        || (pathname === '/admin/system' && systemFlagProse.has(text)) || (nativeSignInPage && text === nativeSignInHelp))));
 }
 
 // Exact labels and longer diagnostic phrases are deliberately chosen to avoid
@@ -539,6 +547,7 @@ const fragments = new Set(['/announcements/ticker', '/today/widget']);
 // document contract. This list covers resources served outside the HTML shell.
 const resources = new Map([
   ['/admin/analytics/data', 'application/json'],
+  ['/admin/system/data', 'application/json'],
   ['/admin/charts/charts.css', 'text/css'],
   ['/admin/charts/tickets-opened.csv', 'text/csv'],
   ['/admin/operations/rate-limits.csv', 'text/csv'],
@@ -574,7 +583,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const lang = prefix ?? locale;
   const route = prefix ? target.slice(prefix.length + 1) : target;
   // The overview links the owned character, but the local stack has no G-10 source evidence.
-  const coldOwnerPanel = actor === 'player' && /^\/panel\/(?:items\/[^/]+\/[^/]+|history\/[^/]+\/(?:market|trades)\/[^/]+)$/u.test(route);
+  const coldOwnerPanel = actor === 'player' && /^\/panel\/(?:items\/[^/]+\/[^/]+|history\/[^/]+\/(?:bank|(?:market|trades)\/[^/]+))$/u.test(route);
   const coldProjection = coldOwnerPanel || route === '/wiki/creatures' || /^\/characters\/[^/]+\/skills$/u.test(route);
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
   const missingInvite = route === '/staff-invite' || /^\/referrals\/[^/]+$/u.test(route);
