@@ -5883,6 +5883,12 @@ test('Bazaar report and promotion refuse unavailable authority even for a live G
     const detail = 'Synthetic evidence about the Game-backed listing.';
     const complaint = await prepare(buyer.screen, formSelector, { detail });
     await rejected({ page: buyer.screen, ...complaint, snapshot: effects, baseline });
+    // A healthy foreign player is allowed to report a listing. Make the second
+    // refusal actor genuinely unavailable so this remains an authorization case.
+    expect(await query(
+      "UPDATE accounts SET status='suspended' WHERE id=$1 AND status='active' RETURNING status",
+      [unrelated.actor.id],
+    )).toEqual([{ status: 'suspended' }]);
     for (const { screen, csrf } of [{ screen: page, csrf: sellerToken }, unrelated]) {
       expect((await sendForm(screen, complaint.url, { ...complaint.fields, _csrf: csrf })).status()).toBe(403);
       expect(await effects()).toEqual(baseline);

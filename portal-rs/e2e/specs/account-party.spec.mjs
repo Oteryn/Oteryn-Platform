@@ -1,8 +1,9 @@
 import {test, expect} from '../fixtures.mjs';
 import {csrfRejected, pool, submit} from '../helpers.mjs';
 import {post, privatePage, seedPlayer, signIn, strings, switchPlayer} from '../account-helpers.mjs';
+import {publisherTest} from '../mutation/matrix-helpers.mjs';
 
-test('party filters, reports, and owner removal honor post ownership', async ({page}, info) => {
+publisherTest('party filters, reports, and owner removal honor post ownership', {tag: '@game-publisher'}, async ({page, game}, info) => {
   test.setTimeout(240_000);
   const {locale: lang} = info.project.metadata;
   const target = `/${lang}/party`;
@@ -15,10 +16,10 @@ test('party filters, reports, and owner removal honor post ownership', async ({p
     const {rows: [fixture]} = await db.query(
       'SELECT uuidv7() AS id, uuidv7() AS character, uuidv7() AS world',
     );
-    await db.query(
-      "INSERT INTO account_characters(account_id,character_id,world_id,name,availability) VALUES ($1,$2,$3,$4,'AVAILABLE')",
-      [owner.id, fixture.character, fixture.world, name],
-    );
+    game.seed('world', {worldId: fixture.world, name: `Party World ${owner.id.slice(-8)}`});
+    await game.portfolio({
+      accountId: owner.id, characterId: fixture.character, worldId: fixture.world, name,
+    });
     await db.query(
       `INSERT INTO pd_party_posts (id,account_id,character_id,character_name,world_id,purpose,
        min_level,max_level,profession,note,starts_at,expires_at)
