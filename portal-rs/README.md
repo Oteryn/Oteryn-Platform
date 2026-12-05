@@ -38,6 +38,32 @@ the configured public origin.
 Staff sign in with a password and MFA on the dedicated host. The sign-in flow
 returns to `/admin` by default and preserves a requested same-host path under
 `/admin` through MFA. The public host continues to serve the player portal.
+Daily puzzle operators use the [publication CLI and JSON format](crates/minigames/src/puzzles/README.md#publish-a-utc-day).
+
+## Display-name cutover on an existing database
+
+Use the portal's `migrate` command for the upgrade. Drain the legacy profile
+and staff name writers before starting and resume name edits with the upgraded
+binary after migration succeeds. The migrator locks the accounts table to
+capture the legacy values and freezes both name fields until the cutover
+commits. Account closure can still erase names during this period.
+
+If migration reports `display-name reconciliation required`, review the
+pending rows using the migration database role:
+
+```sql
+SELECT account_id, account_name, profile_name
+FROM account_display_name_reconciliation
+WHERE choice IS NULL;
+```
+
+Set `choice` to `account` or `profile` for each reviewed account using verified
+edit order or a confirmed name. An empty value can be an explicit clear. The
+legacy audit timestamps record transaction start and cannot resolve competing
+edits. Rerun `migrate` after resolving the pending rows. It discards the
+temporary reconciliation table when the cutover commits. For databases that
+already ran `20261202102900`, recovery of overwritten values depends on a
+pre-upgrade backup or other independent evidence.
 
 ## Native login protocol 3 and recovery (contract §19, testing only)
 
@@ -65,12 +91,12 @@ Gateway login contract §19 (N4P-4) runs only behind these default-off flags. Pr
 - Features that touch the game or money are off by default behind a flag.
 - Never commit secrets. Configuration comes from `OTERYN_*` environment variables.
 
-For staff to issue MUTE/JAIL from the support enforcement creation page, enable
-`OTERYN_ADMIN_PANEL` and `PORTAL_GAME_ENFORCEMENT_ENABLED`, configure the accepted profiles
-as a JSON list in `PORTAL_GAME_ENFORCEMENT_PROFILES`, and set `PORTAL_GAME_ENFORCEMENT_POLICY_REVISION`
-to the positive revision of the current Platform moderation policy. The form offers
-only the accepted profiles. Issuance verifies the character against the current
-LCFA snapshot and commits the decision, audit, and Game command together.
+Support issuance of MUTE and JAIL requires `OTERYN_ADMIN_PANEL`,
+`PORTAL_GAME_ENFORCEMENT_ENABLED` and a current LCFA character projection. Configure
+the allowed profiles as a JSON list in `PORTAL_GAME_ENFORCEMENT_PROFILES` and set
+`PORTAL_GAME_ENFORCEMENT_POLICY_REVISION` to the positive revision of the current
+Platform moderation policy. Staff confirm their password on the staff host before
+submitting. Issuance commits the decision, audit, Game command and player notice together.
 
 ## Game journal flags (T72)
 
@@ -157,6 +183,16 @@ trusted. In this mode a request uses `CF-Connecting-IP` only if its TCP peer
 matches and exactly one header contains a single IP address. All other
 requests use the socket peer's IP. The portal ignores `X-Forwarded-For` in
 tunnel mode.
+## Staff invitations
+
+Role managers can open Staff invitations from the Roles page or the Access
+console. The inviter must currently hold each selected role. The public link
+uses `OTERYN_PUBLIC_ORIGIN`. Sending uses the existing registration SMTP settings
+and `OTERYN_RESET_DELIVERY_KEY` to encrypt the queued token. The recipient uses
+the matching verified email account and reopens the link after signing in and
+completing MFA. Each issuer sees and revokes their own pending invitations. Privileged invitations
+wait for a second role manager who currently holds the selected roles. To request
+approval, share the approval link from the pending invitations page.
 
 ## Staff character enforcement
 

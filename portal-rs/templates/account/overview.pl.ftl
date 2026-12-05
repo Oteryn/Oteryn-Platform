@@ -31,6 +31,7 @@ termination-none = Brak zaplanowanego zamknięcia
 termination-pending = Zamknięcie w toku
 character-services = Usługi postaci
 character-items = Ekwipunek postaci
+character-outfit = Strój postaci
 market-history = Historia rynku
 trade-history = Historia wymian
 create-character = Utwórz postać
@@ -62,5 +63,4 @@ vocation-5 = Czarodziej
 
 native-login = Logowanie do gry
 native-login-help = Logowanie do gry na produkcji czeka na zatwierdzenie. Po jego uruchomieniu otwórz oficjalnego klienta, zaloguj się w przeglądarce i wybierz postać w kliencie.
-character-outfit = Strój postaci
 display-conflict = Te ustawienia zmieniły się od otwarcia formularza. Sprawdź bieżące wartości i spróbuj ponownie.

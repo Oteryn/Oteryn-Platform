@@ -23,7 +23,7 @@
       <a href="{{ page.path }}?lang=en" lang="en" hreflang="en">English</a>
     </nav>
   </header>
-  <main class="op-panel op-stack" id="main" tabindex="-1">
+  <main class="op-panel op-stack op-audit" id="main" tabindex="-1">
     <h1>{{ page.title }}</h1>
     <p>{{ page.source }}</p>
     {% if let Some(filter) = page.audit_filter %}
@@ -47,9 +47,14 @@
       <ul class="op-prose">
         {% for row in rows.entries %}
         <li>
-          {{ row.details }} · <time datetime="{{ row.datetime }}">{{ row.timestamp }}</time>
+          <p><code>{{ row.details }}</code> <span>·</span> <time datetime="{{ row.datetime }}">{{ row.timestamp }}</time></p>
           {% if !row.changes.is_empty() %}
-          <ul>{% for change in row.changes %}<li>{{ change }}</li>{% endfor %}</ul>
+          {% if let Some(labels) = page.audit_diff %}
+          <div class="op-table-wrap" tabindex="0" role="region" aria-label="{{ labels.field }} · {{ labels.before }} · {{ labels.after }}"><table class="op-table">
+          <thead><tr><th scope="col">{{ labels.field }}</th><th scope="col">{{ labels.before }}</th><th scope="col">{{ labels.after }}</th></tr></thead>
+          <tbody>{% for change in row.changes %}<tr><th scope="row">{{ change.field }}</th><td>{{ change.before }}</td><td>{{ change.after }}</td></tr>{% endfor %}</tbody>
+          </table></div>
+          {% endif %}
           {% endif %}
         </li>
         {% endfor %}
@@ -63,7 +68,7 @@
     <section class="op-stack">
       <h2>{{ section.title }}</h2>
       {% if let Some(scope) = ledger_scope %}<p>{{ scope }}</p>{% endif %}
-      <ul>{% for line in section.lines %}<li><p>{{ line }}</p></li>{% endfor %}</ul>
+      <ul>{% for line in section.lines %}<li><p>{{ line.text }}</p></li>{% endfor %}</ul>
     </section>
     {% endfor %}
   </main>

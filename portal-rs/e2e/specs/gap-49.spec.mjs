@@ -10,7 +10,7 @@ test('staff reviews character remediation qualification from Players', async ({p
  const db = pool();
  try {
   await db.query(
-   "INSERT INTO account_roles(account_id,role_id) SELECT a.id,r.id FROM accounts a CROSS JOIN roles r WHERE a.email=$1 AND r.key='platform_admin'",
+   "INSERT INTO account_roles(account_id,role_id) SELECT a.id,r.id FROM accounts a CROSS JOIN roles r WHERE a.email=$1 AND r.key='game_master_senior'",
    [staff.email],
   );
  } finally {
@@ -25,6 +25,7 @@ test('staff reviews character remediation qualification from Players', async ({p
  expect((await page.goto(`${players}?lang=${lang}`)).status()).toBe(200);
  await page.locator(`nav a[href="${overview}"]`).click();
  await expect(page).toHaveURL(overview);
+ expect((await page.request.get(overview)).status()).toBe(200);
  await expect(page.locator('main [data-state="unavailable"]')).toHaveCount(5);
  await page.locator('main a[href$="remediation=confiscate"]').click();
  await expect(page.locator('main')).toContainText('character.item.confiscate');

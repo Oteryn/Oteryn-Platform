@@ -68,6 +68,102 @@ async fn audit02_resend_locales_share_source_budget_and_cooldown()
 }
 
 #[tokio::test]
+async fn postgres_signup_verification_carries_only_valid_anonymous_returns()
+-> Result<(), Box<dyn std::error::Error>> {
+    use serde_json::json;
+
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let app = crate::router(
+        AppState {
+            db: db.pool.clone(),
+        },
+        "static",
+    )
+    .layer(Extension(ConnectInfo(
+        "192.0.2.83:1234".parse::<std::net::SocketAddr>()?,
+    )));
+    let authorize = "/oauth/authorize?response_type=code&client_id=native&state=signup";
+    let checkout = "/native-account/coin-checkout/01890a5d-ac96-774b-8757-7ab4d9ebc134";
+    let csrf = "d".repeat(64);
+    for (attempt, target, same_browser, carry) in [
+        (1, json!(authorize), true, true),
+        (2, json!(checkout), true, true),
+        (3, json!("//external.example/oauth/authorize"), true, false),
+        (4, json!([authorize]), true, false),
+        (5, json!(format!("{checkout}?lang=en")), true, false),
+        (6, json!(authorize), false, false),
+    ] {
+        let account: AccountId = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,locale) VALUES($1,'unused','en') RETURNING id",
+        )
+        .bind(format!("signup-return-{attempt}@example.test"))
+        .fetch_one(&db.pool)
+        .await?;
+        let token = format!("{attempt:064x}");
+        sqlx::query("INSERT INTO account_email_tokens(account_id,token_hash,purpose,expires_at) VALUES($1,$2,'verify_email',now()+interval '1 hour')")
+            .bind(account).bind(verify::token_hash(&token)).execute(&db.pool).await?;
+
+        let raw = format!("{:064x}", 100 + attempt);
+        let old_hash = Sha256::digest(raw.as_bytes()).to_vec();
+        sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data) VALUES($1,$2,'regression',now()+interval '1 hour',now()+interval '1 day',$3)")
+            .bind(&old_hash).bind(&csrf)
+            .bind(json!({"oauth_return": target, "mfa_grant": "discard-on-rotation"}))
+            .execute(&db.pool).await?;
+        let current = if same_browser {
+            raw.clone()
+        } else {
+            let other = "e".repeat(64);
+            sqlx::query("INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,'regression',now()+interval '1 hour',now()+interval '1 day')")
+                .bind(Sha256::digest(other.as_bytes()).to_vec()).bind(&csrf)
+                .execute(&db.pool).await?;
+            other
+        };
+        let request = |proof: &str| {
+            Request::post(format!("/en/verify-email?token={token}"))
+                .header("x-csrf-token", proof)
+                .header(
+                    "cookie",
+                    format!("{}={current}", crate::session::COOKIE_NAME),
+                )
+                .body(Body::empty())
+        };
+        if attempt == 1 {
+            let refused = app.clone().oneshot(request("invalid")?).await?;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        }
+        let response = app.clone().oneshot(request(&csrf)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let new_raw = response.headers()["set-cookie"]
+            .to_str()?
+            .split(';')
+            .next()
+            .and_then(|cookie| cookie.split_once('='))
+            .filter(|(name, _)| *name == crate::session::COOKIE_NAME)
+            .map(|(_, value)| value)
+            .ok_or("missing rotated session cookie")?;
+        assert_ne!(new_raw, current);
+        let (actor, new_csrf, data): (Option<AccountId>, String, serde_json::Value) =
+            sqlx::query_as("SELECT account_id,csrf_token,data FROM web_sessions WHERE id_hash=$1")
+                .bind(Sha256::digest(new_raw.as_bytes()).to_vec())
+                .fetch_one(&db.pool)
+                .await?;
+        assert!(actor.is_none());
+        assert_ne!(new_csrf, csrf);
+        assert_eq!(data.get("oauth_return"), carry.then_some(&target));
+        assert!(data.get("mfa_grant").is_none());
+        let original: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT data->'oauth_return' FROM web_sessions WHERE id_hash=$1")
+                .bind(&old_hash)
+                .fetch_optional(&db.pool)
+                .await?;
+        assert_eq!(original, (!same_browser).then_some(target));
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn verification_preserves_legacy_oauth_return() -> Result<(), Box<dyn std::error::Error>> {
     let target = "/oauth/authorize?response_type=code&client_id=oteryn-client&state=s%20t";
     verify_legacy_oauth_return(serde_json::json!(target), Some(target)).await
@@ -290,6 +386,12 @@ async fn verify_session_ownership(case: SessionCase) -> Result<(), Box<dyn std::
         } else {
             assert!(!survives, "own verification must revoke the old session");
             assert!(!response.headers().contains_key("set-cookie"));
+            let carried: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE account_id IS NULL AND data ? 'oauth_return')",
+            )
+            .fetch_one(&db.pool)
+            .await?;
+            assert!(!carried, "signed-in data must not cross into a new session");
         }
     }
     db.close().await

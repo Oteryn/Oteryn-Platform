@@ -3,7 +3,7 @@
 use askama::Template;
 use axum::{
     Router,
-    extract::{OriginalUri, Path, Query, Request, State, rejection::PathRejection},
+    extract::{MatchedPath, OriginalUri, Path, Query, Request, State, rejection::PathRejection},
     http::{HeaderMap, StatusCode, header},
     middleware::{Next, from_fn_with_state},
     response::{Html, IntoResponse, Response},
@@ -73,6 +73,7 @@ impl EntityState {
 
     async fn active_version_id(&self) -> Result<Option<uuid::Uuid>, StatusCode> {
         match &self.catalog {
+            Some(c) if c.unconfigured() => Ok(None),
             Some(c) => c
                 .active_version_id()
                 .await
@@ -254,16 +255,16 @@ impl Filters {
 
     fn validate(&mut self) -> Result<(), StatusCode> {
         if self.q.len() > 1024 || self.q.chars().any(char::is_control) {
-            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            return Err(StatusCode::BAD_REQUEST);
         }
-        self.q = domain::search(&self.q, self.page.unwrap_or(1))
-            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        self.q =
+            domain::search(&self.q, self.page.unwrap_or(1)).map_err(|_| StatusCode::BAD_REQUEST)?;
         if [&self.category, &self.classification]
             .iter()
             .any(|v| v.len() > 80 || v.chars().any(char::is_control))
             || (!self.kind.is_empty() && !KINDS.contains(&self.kind.as_str()))
         {
-            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            return Err(StatusCode::BAD_REQUEST);
         }
         Ok(())
     }
@@ -297,7 +298,7 @@ fn t(lang: &str, key: &str) -> String {
 fn error(status: StatusCode, lang: &str) -> Response {
     let key = match status {
         StatusCode::NOT_FOUND => "missing",
-        StatusCode::UNPROCESSABLE_ENTITY => "invalid",
+        StatusCode::BAD_REQUEST => "invalid",
         _ => "unavailable",
     };
     crate::web::notice(status, lang, t(lang, key))
@@ -633,10 +634,10 @@ async fn list(
     }
     let mut filters = match query {
         Ok(Query(v)) => v,
-        Err(_) => return error(StatusCode::UNPROCESSABLE_ENTITY, lang),
+        Err(_) => return error(StatusCode::BAD_REQUEST, lang),
     };
     if !filters.kind.is_empty() && filters.kind != kind {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, lang);
+        return error(StatusCode::BAD_REQUEST, lang);
     }
     filters.kind = kind;
     listing(&state, lang, filters, false).await
@@ -654,12 +655,22 @@ async fn dispatch(
         KINDS.contains(&suffix)
             || params.is_ok_and(|Path(params)| KINDS.contains(&params.kind.as_str()))
     });
-    if !matches!(
+    let read = matches!(
         *request.method(),
         axum::http::Method::GET | axum::http::Method::HEAD
-    ) || !state.enabled
-        || (!home && !search && !entity)
+    );
+    if read
+        && request.extensions().get::<MatchedPath>().is_none()
+        && !search
+        && !entity
+        && path
+            .strip_prefix("/wiki/")
+            .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'))
     {
+        let (parts, _) = request.into_parts();
+        return oteryn_web::redirects::redirect(OriginalUri(parts.uri), parts.headers).await;
+    }
+    if !read || !state.enabled || (!home && !search && !entity) {
         return next.run(request).await;
     }
     let lang = match language(request.uri(), request.headers()) {
@@ -687,13 +698,15 @@ async fn dispatch(
     }
 }
 async fn policy(request: Request, next: Next) -> Response {
-    let wiki = request.uri().path().split('/').any(|part| part == "wiki");
+    let path = request.uri().path();
+    let wiki = path.split('/').any(|part| part == "wiki");
+    let vary = crate::web::language_vary(path);
     let head = request.method() == axum::http::Method::HEAD;
     let mut response = next.run(request).await;
     if wiki {
         for (name, value) in [
             ("cache-control", "no-store"),
-            ("vary", "Cookie, Accept-Language"),
+            ("vary", vary),
             (
                 "content-security-policy",
                 "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
@@ -727,7 +740,7 @@ async fn dispatch_listing(
 ) -> Response {
     let filters = match Query::<Filters>::try_from_uri(request.uri()) {
         Ok(Query(v)) => v,
-        Err(_) => return error(StatusCode::UNPROCESSABLE_ENTITY, lang),
+        Err(_) => return error(StatusCode::BAD_REQUEST, lang),
     };
     let mut response = listing(&state, lang, filters, search).await;
     response.headers_mut().insert(
@@ -736,7 +749,7 @@ async fn dispatch_listing(
     );
     response.headers_mut().insert(
         header::VARY,
-        header::HeaderValue::from_static("Cookie, Accept-Language"),
+        header::HeaderValue::from_static(crate::web::language_vary(request.uri().path())),
     );
     response
 }

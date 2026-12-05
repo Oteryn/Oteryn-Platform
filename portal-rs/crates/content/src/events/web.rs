@@ -84,7 +84,7 @@ async fn redirect_event(
     if !valid_slug(&slug) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let preferred = Language::negotiate(&headers).code();
+    let preferred = oteryn_ui::preferred_language(&headers);
     match events.public_destination(&slug, preferred).await {
         Ok(Some((locale, slug))) if valid_slug(&slug) => {
             Redirect::to(&format!("/{locale}/events/{slug}")).into_response()
@@ -413,6 +413,7 @@ fn staff_routes<A: AccountStateReader + 'static>(pool: PgPool, accounts: A) -> R
             axum::routing::put(status::<A>).post(status::<A>),
         )
         .with_state(state)
+        .layer(middleware::from_fn(crate::editorial::localized_validation))
         .layer(middleware::from_fn(headers))
 }
 fn lang(h: &axum::http::HeaderMap) -> &'static str {
@@ -429,6 +430,7 @@ fn lang(h: &axum::http::HeaderMap) -> &'static str {
 #[template(path = "admin/events/index.html", config = "src/events/askama.toml")]
 struct AdminList {
     next: u64,
+    next_label: String,
     more: bool,
     lang: &'static str,
     title: String,
@@ -448,6 +450,7 @@ async fn admin_index<A: AccountStateReader>(
             }
             oteryn_web::render(&AdminList {
                 next: q.next(),
+                next_label: text(lang, "next"),
                 more: rows.len() == 200,
                 lang,
                 title: text(lang, "events"),

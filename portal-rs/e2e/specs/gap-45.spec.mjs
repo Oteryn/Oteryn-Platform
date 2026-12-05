@@ -67,12 +67,14 @@ test('owner reviews completed party hunts and reopens the private link', async (
       'SELECT projection_epoch,projection_revision FROM account_character_snapshots WHERE account_id=$1',
       [owner.id],
     )).rows[0];
-    await db.query(
-      `INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,
-        from_projection_revision,to_projection_revision,projection_epoch,recovery_generation,accepted_at)
-       VALUES($1,$2,$3,9,$4,$4,$5,3,now()-interval '10 minutes')`,
+    const baseline = await db.query(
+      `UPDATE pd_ownership_baselines SET world_id=$3, character_revision=9,
+        from_projection_revision=$4,to_projection_revision=$4,projection_epoch=$5,
+        recovery_generation=3,accepted_at=now()-interval '10 minutes'
+       WHERE character_id=$1 AND account_id=$2`,
       [character, owner.id, world, cut, epoch],
     );
+    expect(baseline.rowCount).toBe(1);
     const generation = uuid7();
     await db.query(
       `INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,recovery_generation,

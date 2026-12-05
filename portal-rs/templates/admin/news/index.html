@@ -10,7 +10,7 @@
 <body class="op-theme">
 <main class="op-panel op-stack">
   <h1>{{ title }}</h1>
-  <a href="/admin/news/create?lang={{ lang }}">{{ create }}</a>
+  <a href="/admin/news/create{% if explicit_lang || media_id.is_some() %}?lang={{ lang }}{% endif %}">{{ create }}</a>
   <a href="/admin/news/discussions?lang={{ lang }}">{{ discussion_queue }}</a>
   {% if let Some(library) = media_library %}<a href="/admin/media?lang={{ lang }}">{{ library }}</a>{% endif %}
   <ul class="op-stack">

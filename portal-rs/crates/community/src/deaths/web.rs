@@ -197,19 +197,33 @@ async fn world(
     State(s): State<StateData>,
     OriginalUri(uri): OriginalUri,
     RawQuery(raw): RawQuery,
+    headers: axum::http::HeaderMap,
 ) -> Response {
-    page(s, uri.path(), raw, None).await
+    page(
+        s,
+        oteryn_ui::browser_language(uri.path(), &headers),
+        raw,
+        None,
+    )
+    .await
 }
 async fn character(
     State(s): State<StateData>,
     OriginalUri(uri): OriginalUri,
     RawQuery(raw): RawQuery,
     Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     if !wire::name(&name) {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    page(s, uri.path(), raw, Some(name)).await
+    page(
+        s,
+        oteryn_ui::browser_language(uri.path(), &headers),
+        raw,
+        Some(name),
+    )
+    .await
 }
 fn fresh(through: i64, now: u64) -> bool {
     u64::try_from(through)
@@ -414,7 +428,7 @@ async fn registered_world(db: &PgPool, name: &str) -> Result<Option<String>, Una
 }
 async fn page(
     s: StateData,
-    path: &str,
+    lang: &str,
     raw: Option<String>,
     character: Option<String>,
 ) -> Response {
@@ -422,7 +436,7 @@ async fn page(
         return StatusCode::NOT_FOUND.into_response();
     }
     let today = OffsetDateTime::now_utc().date();
-    let en = path.starts_with("/en/");
+    let en = lang == "en";
     let query = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or_default());
     let mut page = Page {
         lang: if en { "en" } else { "pl" },

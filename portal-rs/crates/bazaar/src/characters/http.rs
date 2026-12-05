@@ -121,7 +121,7 @@ pub fn configured_router() -> Router {
     unavailable_routes(true)
 }
 fn authority_refusal(lang: &str) -> Response {
-    (StatusCode::SERVICE_UNAVAILABLE, Html(format!("<!doctype html><html lang=\"{lang}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{0}</title></head><body><main><h1>{0}</h1><p>{1}</p><nav><a href=\"/{lang}/bazaar/history\">{2}</a> <a href=\"/{lang}/account/bazaar/history\">{3}</a></nav></main></body></html>",text(lang,"authority-title"),text(lang,"authority-unavailable"),crate::history::text(lang,"history-title"),crate::history::text(lang,"own-title")))).into_response()
+    (StatusCode::SERVICE_UNAVAILABLE, [("x-oteryn-game-data", "unavailable")], Html(format!("<!doctype html><html lang=\"{lang}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{0}</title></head><body><main><h1>{0}</h1><p>{1}</p><nav><a href=\"/{lang}/bazaar/history\">{2}</a> <a href=\"/{lang}/account/bazaar/history\">{3}</a></nav></main></body></html>",text(lang,"authority-title"),text(lang,"authority-unavailable"),crate::history::text(lang,"history-title"),crate::history::text(lang,"own-title")))).into_response()
 }
 fn unavailable_routes(enabled: bool) -> Router {
     if !enabled {
@@ -519,6 +519,7 @@ mod startup_tests {
                     .oneshot(axum::http::Request::get(path).body(Body::empty())?)
                     .await?;
                 assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(response.headers()["x-oteryn-game-data"], "unavailable");
                 assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
                 let html =
                     String::from_utf8(to_bytes(response.into_body(), 10000).await?.to_vec())?;

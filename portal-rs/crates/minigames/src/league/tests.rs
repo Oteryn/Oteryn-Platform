@@ -26,6 +26,7 @@ fn flags() -> Flags {
         enabled: true,
         ingest: true,
         public: true,
+        invalid_policy: false,
         accepted_sources: true,
         accepted_season_rules: true,
         accepted_final_freeze: true,
@@ -463,6 +464,167 @@ async fn database_replay_correction_freeze_and_retention() -> TestResult {
     assert_eq!(receipts, 4);
     db.close().await
 }
+fn current_settlement() -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let now = runtime::now()?;
+    let end = now
+        .checked_sub(5)
+        .ok_or("settlement requires a valid clock")?;
+    let mut snapshot: schema::EventSnapshot = serde_json::from_slice(&wire("settlement")?)?;
+    snapshot.source_observed_at = end.to_string();
+    let event = snapshot
+        .event
+        .first_mut()
+        .ok_or("settlement event missing")?;
+    event.scheduled_start = (end - 100).to_string();
+    event.scheduled_end = end.to_string();
+    event.lock_at = (end - 110).to_string();
+    event.decided_at = vec![end.to_string()];
+    Ok(serde_json::to_vec(&snapshot)?)
+}
+
+#[tokio::test]
+async fn concurrent_league_requests_wait_for_read_slots() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Db::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let dir = tempfile::tempdir()?;
+    let config = real_config(dir.path());
+    write_recovery(&config, "1")?;
+    enqueue_publication(
+        &db,
+        &config,
+        &publication(&config, admission::EVENT, current_settlement()?)?,
+    )
+    .await?;
+    advance_watermarks(&db, &config, "3").await?;
+    let app = web::router(League::new(
+        db.pool.clone(),
+        flags(),
+        runtime::GameAuthority::new(config),
+    ));
+    let mut publisher = db.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock('league_subjects'::regclass::oid::int, 94000003)")
+        .execute(&mut *publisher)
+        .await?;
+    // Schedule more simultaneous reads than the four admitted PostgreSQL reads.
+    let mut requests = tokio::task::JoinSet::new();
+    for lang in ["pl", "en"].into_iter().cycle().take(12) {
+        let request = Request::get(format!("/{lang}/league")).body(Body::empty())?;
+        requests.spawn(app.clone().oneshot(request));
+    }
+    // Observe an actual reader waiting past the previous 100 ms lock limit.
+    // Use the admin pool because readers may occupy the entire serving pool.
+    let relation = format!("{}.league_subjects", db.schema);
+    let waited = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_locks
+                 WHERE locktype='advisory' AND NOT granted AND mode='ShareLock'
+                 AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+                 AND classid=to_regclass($1)::oid AND objid=94000003
+                 AND clock_timestamp()-waitstart > interval '100 milliseconds')",
+            )
+            .bind(&relation)
+            .fetch_one(&db.admin)
+            .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+        }
+    })
+    .await;
+    publisher.commit().await?;
+    waited??;
+
+    let mut statuses = Vec::new();
+    while let Some(response) = requests.join_next().await {
+        statuses.push(response??.status());
+    }
+    db.close().await?;
+    assert_eq!(statuses, vec![StatusCode::OK; 12]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn league_samples_clock_after_pool_admission_and_still_rejects_skew() -> TestResult {
+    use std::{cell::Cell, future::Future, task::Poll};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Db::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let dir = tempfile::tempdir()?;
+    let config = real_config(dir.path());
+    write_recovery(&config, "1")?;
+    enqueue_publication(
+        &db,
+        &config,
+        &publication(&config, admission::EVENT, current_settlement()?)?,
+    )
+    .await?;
+    advance_watermarks(&db, &config, "3").await?;
+    let league = League::new(
+        db.pool.clone(),
+        flags(),
+        runtime::GameAuthority::new(config),
+    );
+
+    let expired = tokio::time::Instant::now();
+    let sampled = Cell::new(false);
+    assert!(
+        league
+            .read_with_clock(expired, || {
+                sampled.set(true);
+                runtime::now()
+            })
+            .await
+            .is_err()
+    );
+    assert!(!sampled.get());
+
+    let mut held = Vec::new();
+    for _ in 0..db.pool.options().get_max_connections() {
+        held.push(db.pool.acquire().await?);
+    }
+    let sampled = Cell::new(false);
+    let mut read = std::pin::pin!(league.read_with_clock(
+        crate::browser::landing_deadline(),
+        || {
+            sampled.set(true);
+            runtime::now()
+        }
+    ));
+    std::future::poll_fn(|cx| {
+        assert!(matches!(read.as_mut().poll(cx), Poll::Pending));
+        Poll::Ready(())
+    })
+    .await;
+    assert!(
+        !sampled.get(),
+        "the clock must not run while the pool is occupied"
+    );
+
+    drop(held);
+    assert_eq!(read.await?.len(), 1);
+    assert!(sampled.get());
+    assert!(matches!(
+        league
+            .read_with_clock(crate::browser::landing_deadline(), || Ok(
+                runtime::now()?.saturating_sub(5)
+            ))
+            .await,
+        Err(Error::Invalid)
+    ));
+    db.close().await
+}
+
 #[tokio::test]
 async fn league_quota_isolated_by_trusted_client_source() -> TestResult {
     use axum::{
@@ -498,6 +660,19 @@ async fn league_quota_isolated_by_trusted_client_source() -> TestResult {
             .body(Body::empty())
     };
 
+    let mut expired = request("pl", "198.51.100.1")?;
+    expired
+        .extensions_mut()
+        .insert(oteryn_web::BoundedBrowserRead(tokio::time::Instant::now()));
+    let refused = app.clone().oneshot(expired).await?;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let charged: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM web_rate_limits WHERE limiter_name='public-game-data'",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(charged, 0);
+
     for _ in 0..120 {
         let response = app.clone().oneshot(request("pl", "198.51.100.1")?).await?;
         assert_eq!(response.status(), StatusCode::OK);
@@ -515,7 +690,9 @@ async fn unavailable_defaults_and_http() -> TestResult {
     use axum::{
         body::{Body, to_bytes},
         http::{Request, StatusCode},
+        middleware::from_fn_with_state,
     };
+    use oteryn_web::{chrome, session::SessionLayer};
     use tower::ServiceExt;
     let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
     let disabled = web::router(League::new(pool.clone(), Flags::default(), Unavailable));
@@ -527,13 +704,20 @@ async fn unavailable_defaults_and_http() -> TestResult {
         StatusCode::NOT_FOUND
     );
     let app = web::router(League::new(
-        pool,
+        pool.clone(),
         Flags {
             enabled: true,
             public: true,
             ..Flags::default()
         },
         Unavailable,
+    ))
+    .layer(from_fn_with_state(
+        chrome::Shell {
+            registry: oteryn_ui::Registry::default(),
+            sessions: SessionLayer::new(pool),
+        },
+        chrome::middleware,
     ));
     for (lang, heading, message) in [
         (
@@ -552,6 +736,7 @@ async fn unavailable_defaults_and_http() -> TestResult {
             .oneshot(
                 Request::builder()
                     .uri(format!("/{lang}/league"))
+                    .header("accept", "text/html")
                     .body(Body::empty())?,
             )
             .await?;
@@ -565,11 +750,12 @@ async fn unavailable_defaults_and_http() -> TestResult {
             response.headers()["content-type"],
             "text/html; charset=utf-8"
         );
+        assert_eq!(response.headers()["content-language"], lang);
         let body = to_bytes(response.into_body(), 100000).await?;
         let html = std::str::from_utf8(&body)?;
         assert!(html.contains(&format!("<html lang=\"{lang}\">")));
         let (_, main) = html
-            .split_once("<main id=\"main\">")
+            .split_once("<main id=\"main\" class=\"league-page\" tabindex=\"-1\">")
             .ok_or("missing main landmark")?;
         let (main, _) = main.split_once("</main>").ok_or("unclosed main landmark")?;
         assert!(main.contains(&format!("<h1>{heading}</h1>")));
@@ -579,7 +765,7 @@ async fn unavailable_defaults_and_http() -> TestResult {
 }
 
 #[tokio::test]
-async fn invalid_owner_policy_is_not_marked_as_missing_game_data() -> TestResult {
+async fn invalid_parsed_owner_policy_is_not_marked_as_missing_game_data() -> TestResult {
     use axum::{
         body::Body,
         http::{Request, StatusCode},
@@ -643,6 +829,69 @@ async fn postgres_league_missing_feed_response_requires_working_database() -> Te
     let failed_read = app.oneshot(request()?).await?;
     assert_eq!(failed_read.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(!failed_read.headers().contains_key("x-oteryn-game-data"));
+    db.close().await
+}
+
+#[tokio::test]
+async fn invalid_owner_policy_is_not_marked_as_missing_game_data() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let flags = config::owner_flags_from(true, Ok("{".into()));
+    let league = League::new(pool, flags, Unavailable);
+    assert!(matches!(league.read(NOW).await, Err(Error::InvalidPolicy)));
+    let response = web::router(league)
+        .oneshot(Request::get("/en/league").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key("x-oteryn-game-data"));
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    Ok(())
+}
+
+#[tokio::test]
+async fn database_league_missing_feed_marks_only_expected_unavailability() -> TestResult {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Db::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+    let dir = tempfile::tempdir()?;
+    let c = real_config(dir.path());
+    write_recovery(&c, "1")?;
+    let app = web::router(League::new(
+        db.pool.clone(),
+        flags(),
+        runtime::GameAuthority::new(c.clone()),
+    ));
+    let request = || Request::get("/en/league").body(Body::empty());
+
+    let missing = app.clone().oneshot(request()?).await?;
+    assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(missing.headers()["x-oteryn-game-data"], "unavailable");
+    assert_eq!(missing.headers()["cache-control"], "no-store");
+
+    std::fs::write(&c.recovery_file, b"{")?;
+    let malformed = app.clone().oneshot(request()?).await?;
+    assert_eq!(malformed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!malformed.headers().contains_key("x-oteryn-game-data"));
+
+    write_recovery(&c, "1")?;
+    sqlx::query("ALTER TABLE league_feed_state RENAME TO unavailable_feed_state")
+        .execute(&db.pool)
+        .await?;
+    let failed = app.oneshot(request()?).await?;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!failed.headers().contains_key("x-oteryn-game-data"));
     db.close().await
 }
 

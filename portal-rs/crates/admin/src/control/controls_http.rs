@@ -359,6 +359,8 @@ impl Authority for SessionAuthority {
     }
 }
 
+#[path = "../console/enforcement/step_up.rs"]
+pub(crate) mod enforcement_step_up;
 #[cfg(test)]
 mod tests {
     use super::*;

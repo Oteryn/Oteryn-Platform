@@ -524,6 +524,21 @@ fn download_chunks(
     )
 }
 
+/// Whether this browser session can reach the owner’s export confirmation.
+pub async fn browser_link_available(
+    pool: &PgPool,
+    session: &str,
+    account: Uuid,
+    password_confirmation: bool,
+) -> bool {
+    if validate_request(&ExportConfig { enabled: true }, session).is_err() {
+        return false;
+    }
+    session_access(pool, session)
+        .await
+        .is_ok_and(|(owner, confirmed)| owner == account && (confirmed || password_confirmation))
+}
+
 fn validate_request(config: &ExportConfig, session: &str) -> Result<(), StatusCode> {
     if !config.enabled {
         return Err(StatusCode::NOT_FOUND);
@@ -592,6 +607,25 @@ pub async fn export_account(
 ) -> Result<Uuid, StatusCode> {
     validate_request(config, session)?;
     authorized_account(pool, session).await
+}
+
+/// An active account with a live session can be sent to password confirmation.
+pub async fn needs_password_confirmation(
+    pool: &PgPool,
+    config: &ExportConfig,
+    session: &str,
+) -> Result<bool, StatusCode> {
+    validate_request(config, session)?;
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM web_sessions s JOIN accounts a ON a.id=s.account_id
+         WHERE s.id_hash=$1 AND s.idle_expires_at>now() AND s.absolute_expires_at>now()
+           AND a.status='active' AND a.email_verified_at IS NOT NULL
+           AND (s.sudo_until IS NULL OR s.sudo_until<=now()))",
+    )
+    .bind(Sha256::digest(session.as_bytes()).to_vec())
+    .fetch_one(pool)
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 #[cfg(test)]

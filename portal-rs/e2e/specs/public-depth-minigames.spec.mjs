@@ -1,5 +1,6 @@
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login } from '../helpers.mjs';
+import { publishFixturePortfolio } from '../game-sim-helpers.mjs';
 import { messages, missingId, probe, redirect, seedPlayer, visit } from '../public-depth-helpers.mjs';
 
 const collectionRoutes = [
@@ -48,7 +49,8 @@ test('puzzles and collection protect every player route and show localized empty
     }
   }
 
-  await login(page, lang, await seedPlayer(lang));
+  const account = await seedPlayer(lang);
+  await login(page, lang, account);
   await expect(page).not.toHaveURL(new RegExp(`/${lang}/login$`));
   const puzzle = messages('crates/minigames/src/puzzles', lang);
   const collection = messages('crates/minigames/src/collection', lang);
@@ -77,6 +79,8 @@ test('puzzles and collection protect every player route and show localized empty
   await visit(page, `${prefix}/collection`, 200, { lang, message: collection.unavailable });
   await expect(page.locator('main h1')).toHaveText(collection.title);
   await expect(page.locator('main form')).toHaveCount(0);
+  // A fresh ownership cut can authoritatively refuse an unrelated character.
+  await publishFixturePortfolio(account.id);
   await visit(page, `${prefix}/collection/${missingId}`, 403, { lang });
   await probe(page, `${prefix}/collection/${missingId}/cards/${missingId}/image`, 403, { lang });
   await visit(page, `${prefix}/collection-pvp`, 200, { lang, message: pvp.unavailable });

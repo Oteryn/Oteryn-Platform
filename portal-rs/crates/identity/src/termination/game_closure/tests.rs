@@ -360,8 +360,8 @@ fn publications(intent: &Intent, now: i64, authority: &str) -> (Vec<u8>, Project
     (raw, projection, wm)
 }
 async fn publish_empty_portfolio(db: &Database, b: &GameBoundary, intent: &Intent, now: i64) {
-    sqlx::query("UPDATE account_character_feed SET highest_epoch='3',watermark_epoch='3',source_authority=$1,complete_through=$2,observed_at=$2 WHERE id=1").bind(&b.authority).bind(now).execute(&db.pool).await.unwrap();
-    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'3','12',$3,$4)").bind(wire::id(&intent.account_id).unwrap()).bind(&b.authority).bind(now).bind(digest(b"empty test portfolio")).execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE account_character_feed SET highest_epoch='3',watermark_epoch='3',source_authority=$1,complete_through=$2,observed_at=$2 WHERE id=1").bind(&b.portfolio_authority).bind(now).execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,projection_revision,source_observed_at,content_digest) VALUES($1,$2,'3','12',$3,$4)").bind(wire::id(&intent.account_id).unwrap()).bind(&b.portfolio_authority).bind(now).bind(digest(b"empty test portfolio")).execute(&db.pool).await.unwrap();
 }
 async fn publish(
     db: &Database,
@@ -488,6 +488,10 @@ async fn postgres_due_termination_drains_after_intake_disabled() -> TestResult {
     let b = boundary(settings(), Arc::new(Recovery(AtomicU64::new(3))));
     let enabled = service(&db, b.clone());
     let account = db.account().await?;
+    sqlx::query("UPDATE accounts SET display_name='Żółty Lis',profile_display_name='legacy name' WHERE id=$1")
+        .bind(account)
+        .execute(&db.pool)
+        .await?;
     let accepted = request(&enabled, account).await;
     let disabled = Terminations::new(db.pool.clone(), Config::default(), b.clone())?;
     assert_eq!(disabled.run_worker(100).await?, WorkerResult::default());
@@ -507,7 +511,7 @@ async fn postgres_due_termination_drains_after_intake_disabled() -> TestResult {
     assert_eq!(disabled.run_worker(100).await?, WorkerResult::default());
     let closed: bool = sqlx::query_scalar(
         "SELECT a.status='closed' AND a.password_hash='!closed' AND a.email_verified_at IS NULL
-                AND a.email='terminated+'||a.id::text AND t.finalized_at IS NOT NULL
+                AND a.display_name='' AND a.profile_display_name='' AND a.email='terminated+'||a.id::text AND t.finalized_at IS NOT NULL
          FROM accounts a JOIN account_terminations t ON t.account_id=a.id WHERE t.id=$1",
     )
     .bind(accepted.id)
@@ -701,9 +705,18 @@ async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio(
         .bind(now).execute(&db.pool).await?;
     sqlx::query("UPDATE account_character_snapshots SET projection_epoch='4',projection_revision='1',source_observed_at=$2 WHERE account_id=$1")
         .bind(account).bind(now).execute(&db.pool).await?;
-    assert_eq!(s.run_worker(100).await?.blocked, 1, "wrong LCFA authority");
-    sqlx::query("UPDATE account_character_feed SET source_authority=$1")
-        .bind(portfolio_authority)
+    sqlx::query("UPDATE account_character_feed SET source_authority=$1 WHERE id=1")
+        .bind(&b.authority)
+        .execute(&db.pool)
+        .await?;
+    assert_eq!(s.run_worker(100).await?.blocked, 1, "wrong feed authority");
+    sqlx::query("UPDATE account_character_feed SET source_authority=$1 WHERE id=1")
+        .bind(&b.portfolio_authority)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE account_character_snapshots SET source_authority=$2 WHERE account_id=$1")
+        .bind(account)
+        .bind(&b.authority)
         .execute(&db.pool)
         .await?;
     assert_eq!(
@@ -711,9 +724,9 @@ async fn r2_first_historical_close_receipt_requires_fresh_independent_portfolio(
         1,
         "wrong snapshot authority"
     );
-    sqlx::query("UPDATE account_character_snapshots SET source_authority=$1 WHERE account_id=$2")
-        .bind(portfolio_authority)
+    sqlx::query("UPDATE account_character_snapshots SET source_authority=$2 WHERE account_id=$1")
         .bind(account)
+        .bind(&b.portfolio_authority)
         .execute(&db.pool)
         .await?;
     assert_eq!(s.run_worker(100).await?.finalized, 1);
@@ -1210,7 +1223,7 @@ fn runtime_config(enabled: bool) -> runtime::Config {
     runtime::Config::load(|key| match key {
         "PORTAL_ACCOUNT_CLOSURE_ENABLED" => Some(enabled.to_string()),
         "PORTAL_ACCOUNT_CLOSURE_RECOVERY_GENERATION" => Some("3".into()),
-        "OTERYN_LCFA_SOURCE_AUTHORITY" => Some("oteryn:character-authority:primary".into()),
+        "OTERYN_LCFA_SOURCE_AUTHORITY" => Some("oteryn:portfolio-authority".into()),
         _ => None,
     })
     .unwrap()
@@ -1253,7 +1266,8 @@ fn production_owner_defaults_use_one_feature_switch_and_require_real_trust() {
     assert_eq!(config.limits.max_pending, 40);
     assert_eq!(config.limits.stale_seconds, 30);
     assert!(config.boundary(Arc::new(Local), false).unwrap().is_none());
-    assert!(config.boundary(Arc::new(Local), true).unwrap().is_some());
+    let b = config.boundary(Arc::new(Local), true).unwrap().unwrap();
+    assert_eq!(b.portfolio_authority, "oteryn:portfolio-authority");
     for limits in [
         Limits {
             ttl_seconds: 301,

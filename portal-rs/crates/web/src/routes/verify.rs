@@ -10,42 +10,75 @@ use axum::{
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::post,
 };
 use oteryn_identity::{
     AccountId,
     accounts::{address_available, claim_lock, normalize_email},
     consents::FeatureFlags,
-    password, reset, verify,
+    login, password, reset, verify,
 };
 use serde::Deserialize;
+use sqlx::types::uuid::{Uuid, Variant};
 /// Pending referral code set by the community referral link (anonymous browsers).
 const REFERRAL: SessionKey<serde_json::Value> = SessionKey::new("referral.code");
+const RETURN: SessionKey<serde_json::Value> = SessionKey::new(login::RETURN_KEY);
 const CORRECTION_FEATURE: &str = "pending-signup-email-correction";
+
+fn valid_return(target: &str) -> bool {
+    if login::authorize_return(target) {
+        return true;
+    }
+    // Match the checkout producer's path and canonical UUIDv7 requirement.
+    let Some(order) = target.strip_prefix("/native-account/coin-checkout/") else {
+        return false;
+    };
+    Uuid::parse_str(order).is_ok_and(|id| {
+        id.get_version_num() == 7
+            && id.get_variant() == Variant::RFC4122
+            && id.hyphenated().to_string() == order
+    })
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/verify-email", get(verification).post(verification))
-        .route("/pl/verify-email", get(verification).post(verification))
-        .route("/en/verify-email", get(verification).post(verification))
-        .route("/verify-email/resend", get(resend_form).merge(post(resend)))
+        .route(
+            "/verify-email",
+            crate::html::get(verification).post(verification),
+        )
+        .route(
+            "/pl/verify-email",
+            crate::html::get(verification).post(verification),
+        )
+        .route(
+            "/en/verify-email",
+            crate::html::get(verification).post(verification),
+        )
+        .route(
+            "/verify-email/resend",
+            crate::html::get(resend_form).merge(post(resend)),
+        )
         .route(
             "/pl/verify-email/resend",
-            get(resend_form).merge(post(resend)),
+            crate::html::get(resend_form).merge(post(resend)),
         )
         .route(
             "/en/verify-email/resend",
-            get(resend_form).merge(post(resend)),
+            crate::html::get(resend_form).merge(post(resend)),
         )
         .merge(
             Router::new()
-                .route("/verify-email/correct", get(correction_form).post(correct))
+                .route(
+                    "/verify-email/correct",
+                    crate::html::get(correction_form).post(correct),
+                )
                 .route(
                     "/pl/verify-email/correct",
-                    get(correction_form).post(correct),
+                    crate::html::get(correction_form).post(correct),
                 )
                 .route(
                     "/en/verify-email/correct",
-                    get(correction_form).post(correct),
+                    crate::html::get(correction_form).post(correct),
                 )
                 .route_layer(axum::middleware::from_fn(gate_correction)),
         )
@@ -289,9 +322,13 @@ async fn refresh_verified_session(
             if let Some(value) = data
                 .get(key)
                 .and_then(|value| value.as_str())
-                .filter(|target| oteryn_identity::login::authorize_return(target))
+                .filter(|target| valid_return(target))
             {
-                session.set(SessionKey::new(key), &value).await?;
+                if key == login::RETURN_KEY {
+                    session.set(RETURN, &serde_json::json!(value)).await?;
+                } else {
+                    session.set(SessionKey::new(key), &value).await?;
+                }
                 break;
             }
         }

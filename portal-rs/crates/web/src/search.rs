@@ -55,7 +55,7 @@ struct Filters {
 impl Filters {
     fn validate(&mut self) -> Result<(), StatusCode> {
         if self.q.len() > 1024 || self.q.chars().any(char::is_control) {
-            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            return Err(StatusCode::BAD_REQUEST);
         }
         let minimum = if self.kind == "characters" {
             self.q = self.q.trim().to_owned();
@@ -69,7 +69,7 @@ impl Filters {
             || !["", "news", "pages", "events", "wiki", "world", "characters"]
                 .contains(&self.kind.as_str())
         {
-            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+            return Err(StatusCode::BAD_REQUEST);
         }
         Ok(())
     }
@@ -198,6 +198,17 @@ pub fn segment(value: &str) -> String {
         })
         .collect()
 }
+#[derive(Clone, Copy)]
+pub(crate) struct SourceUnavailable;
+
+fn invalid(lang: &str) -> Response {
+    let mut response = StatusCode::BAD_REQUEST.into_response();
+    response
+        .extensions_mut()
+        .insert(oteryn_ui::RefusalMessage(text(lang, "invalid")));
+    response
+}
+
 async fn show(
     State(state): State<SearchState>,
     Extension(language): Extension<crate::Language>,
@@ -207,14 +218,9 @@ async fn show(
 ) -> Response {
     let lang = language.code();
     let Ok(Query(mut filters)) = query else {
-        return (StatusCode::UNPROCESSABLE_ENTITY, text(lang, "invalid")).into_response();
+        return invalid(lang);
     };
     let character_search = filters.kind == "characters";
-    let invalid = if character_search {
-        "invalid-character"
-    } else {
-        "invalid"
-    };
     let malformed = character_search
         && raw.as_deref().is_some_and(|query| {
             let bytes = query.as_bytes();
@@ -229,7 +235,15 @@ async fn show(
                 })
         });
     if malformed || filters.validate().is_err() {
-        return (StatusCode::UNPROCESSABLE_ENTITY, text(lang, invalid)).into_response();
+        return if character_search {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                text(lang, "invalid-character"),
+            )
+                .into_response()
+        } else {
+            invalid(lang)
+        };
     }
     let mut hits = vec![];
     let mut unavailable = false;
@@ -255,7 +269,11 @@ async fn show(
         match result {
             Ok(rows) => hits = rows,
             Err(StatusCode::UNPROCESSABLE_ENTITY) if character_search => {
-                return (StatusCode::UNPROCESSABLE_ENTITY, text(lang, invalid)).into_response();
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    text(lang, "invalid-character"),
+                )
+                    .into_response();
             }
             Err(_) => unavailable = true,
         }
@@ -275,8 +293,9 @@ async fn show(
         more: more && next <= 1000,
         unavailable,
     });
-    if unavailable {
+    if unavailable && response.status() == StatusCode::OK {
         *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response.extensions_mut().insert(SourceUnavailable);
     }
     response.headers_mut().insert(
         header::CACHE_CONTROL,

@@ -67,10 +67,50 @@ pub struct ConfiguredPayments {
     native_receiver: bool,
 }
 
-enum RefundRoute {
+pub(super) enum RefundRoute {
     Legacy,
     SandboxPreCredit,
     ExactLot(Option<i64>),
+}
+
+pub(super) async fn refund_route_in(
+    db: &mut PgConnection,
+    target: Uuid,
+    command: &Command,
+) -> Result<RefundRoute, Error> {
+    match command {
+        Command::RefundCoins { coins } => return Ok(RefundRoute::ExactLot(Some(*coins))),
+        Command::Refund => {}
+        _ => return Ok(RefundRoute::Legacy),
+    }
+
+    // Commerce has already fenced the account. Serialize with verified
+    // settlement before reading the order and Wallet credit in a new snapshot.
+    sqlx::query_scalar::<_, Uuid>("SELECT id FROM payment_intents WHERE id=$1 FOR UPDATE")
+        .bind(target)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or(Error::Invalid)?;
+    let pre_credit: Option<bool> = sqlx::query_scalar(
+        "SELECT i.provider='test' AND i.state='succeeded'
+           AND o.environment IN ('testing','preprod') AND o.state='processing'
+           AND o.payer_account_id=i.account_id AND o.minor_units=i.amount AND o.currency=i.currency
+           AND o.review_required AND o.receipt_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM coin_purchase_reversals r WHERE r.order_id=o.id)
+           AND EXISTS (SELECT 1 FROM payment_events e WHERE e.intent_id=i.id
+                        AND e.provider=i.provider AND e.state='succeeded')
+           AND NOT EXISTS (SELECT 1 FROM wallet_operations w WHERE w.id=i.id AND w.kind='top_up')
+         FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
+         WHERE i.id=$1",
+    )
+    .bind(target)
+    .fetch_optional(db)
+    .await?;
+    Ok(match pre_credit {
+        Some(true) => RefundRoute::SandboxPreCredit,
+        Some(false) => RefundRoute::ExactLot(None),
+        None => RefundRoute::Legacy,
+    })
 }
 
 impl ConfiguredPayments {
@@ -104,56 +144,37 @@ impl ConfiguredPayments {
         db: &mut PgConnection,
         request: &Request,
     ) -> Result<RefundRoute, Error> {
-        match request.command {
-            Command::RefundCoins { coins } => return Ok(RefundRoute::ExactLot(Some(coins))),
-            Command::Refund => {}
-            _ => return Err(Error::Invalid),
+        if !matches!(
+            request.command,
+            Command::Refund | Command::RefundCoins { .. }
+        ) {
+            return Err(Error::Invalid);
         }
-
-        // Commerce has already fenced the account. Serialize with verified
-        // settlement before reading the order and Wallet credit in a new snapshot.
-        sqlx::query_scalar::<_, Uuid>("SELECT id FROM payment_intents WHERE id=$1 FOR UPDATE")
-            .bind(request.target)
-            .fetch_optional(&mut *db)
-            .await?
-            .ok_or(Error::Invalid)?;
-        let pre_credit: Option<bool> = sqlx::query_scalar(
-            "SELECT i.provider='test' AND i.state='succeeded'
-           AND o.environment IN ('testing','preprod') AND o.state='processing'
-           AND o.payer_account_id=i.account_id AND o.minor_units=i.amount AND o.currency=i.currency
-           AND o.review_required AND o.receipt_id IS NULL
-           AND NOT EXISTS (SELECT 1 FROM coin_purchase_reversals r WHERE r.order_id=o.id)
-           AND EXISTS (SELECT 1 FROM payment_events e WHERE e.intent_id=i.id
-                        AND e.provider=i.provider AND e.state='succeeded')
-           AND NOT EXISTS (SELECT 1 FROM wallet_operations w WHERE w.id=i.id AND w.kind='top_up')
-         FROM coin_purchase_orders o JOIN payment_intents i ON i.id=o.payment_intent_id
-         WHERE i.id=$1",
-        )
-        .bind(request.target)
-        .fetch_optional(&mut *db)
-        .await?;
-        Ok(match pre_credit {
-            Some(true) if self.native_receiver => RefundRoute::SandboxPreCredit,
-            Some(true) => return Err(Error::Unavailable),
-            Some(false) => RefundRoute::ExactLot(None),
-            None => {
-                let browser_bound: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (
+        Ok(
+            match refund_route_in(db, request.target, &request.command).await? {
+                RefundRoute::SandboxPreCredit if !self.native_receiver => {
+                    return Err(Error::Unavailable);
+                }
+                RefundRoute::Legacy => {
+                    let browser_bound: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (
                     SELECT FROM store_web_topups t JOIN payment_intents i
                       ON COALESCE(t.payment_intent_id,t.intended_payment_intent_id)=i.id
                     WHERE i.id=$1 AND i.provider='test' AND t.account_id=i.account_id
                       AND t.minor_units=i.amount AND t.currency=i.currency
                 )",
-                )
-                .bind(request.target)
-                .fetch_one(db)
-                .await?;
-                if !browser_bound {
-                    return Err(Error::Conflict);
+                    )
+                    .bind(request.target)
+                    .fetch_one(db)
+                    .await?;
+                    if !browser_bound {
+                        return Err(Error::Conflict);
+                    }
+                    self.browser_refund_route()?
                 }
-                self.browser_refund_route()?
-            }
-        })
+                route => route,
+            },
+        )
     }
 }
 

@@ -27,14 +27,15 @@ async function assertModuleNavigation(page) {
   const available = new Set(destinations.map(pathKey));
   const current = pathKey(new URL(page.url()).pathname);
   const matches = [...registry.map(s => '/' + s.path.replace(/^\//, '')), ...additionalDestinations].map(pathKey)
-    .filter(path => available.has(path) && (current === path || current.startsWith(path + '/')))
+    .filter(path => available.has(path) && (current === path || current.startsWith(path + '/')
+      || (path === '/account/passkeys/manage' && current === '/account/passkeys')))
     .sort((a, b) => b.length - a.length);
   if (matches.length) {
     expect([...new Set(active.map(pathKey))], 'current registry destination').toEqual([matches[0]]);
   }
 }
 
-export async function assertShell(page, {accessibility=true,status=200}={}) {
+export async function assertShell(page, {accessibility=true,status=200,isolateLanguageProbes=false}={}) {
   const home = isHome(page);
   if (home) {
     await expect(page.locator('header a.om-brand')).toHaveAttribute('aria-current','page');

@@ -104,8 +104,7 @@ test('verified account lifecycle from signup to personal data download', async (
       const link = await requestReset(recoveryPage, lang, account);
       const before = await resetState(account);
       expect(before).toMatchObject({ live: true, used_at: null });
-      const next = password();
-      await seedPasswordRange(next);
+      const next = await seedPasswordRange('changed');
       const values = { email: account.email, ...passwordFields(next) };
       await recoveryPage.goto(link);
       const token = await recoveryPage.locator('main [name=token]').inputValue();
@@ -131,8 +130,7 @@ test('verified account lifecycle from signup to personal data download', async (
         await expect(screen.locator('main form input[name=password]')).toBeVisible();
       }
 
-      const replay = password();
-      await seedPasswordRange(replay);
+      const replay = await seedPasswordRange('replay');
       await submitReset(recoveryPage, link, { email: account.email, ...passwordFields(replay) });
       await expectResetRefused(recoveryPage, lang, link);
       expect(await resetState(account)).toEqual(completed);
@@ -189,8 +187,7 @@ test('verified account lifecycle from signup to personal data download', async (
     await finishChallenge(page, lang, updated, recoveryCodes[2]);
     await enableSudo(page, lang, updated);
     await page.goto(`/${lang}/password/change`);
-    const next = password();
-    await seedPasswordRange(next);
+    const next = await seedPasswordRange('replay');
     const before = await query('SELECT password_hash FROM accounts WHERE id=$1', [account.id]);
     await submit(page, 'main form', { current_password: updated.password, ...passwordFields(next) });
     await expect(page).toHaveURL(/\/(?:pl\/|en\/)?login$/);

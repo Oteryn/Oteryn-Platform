@@ -238,7 +238,9 @@ async fn page(
     State(state): State<World>,
     OriginalUri(uri): OriginalUri,
     RawQuery(raw): RawQuery,
+    headers: axum::http::HeaderMap,
 ) -> Response {
+    let en = oteryn_ui::browser_language(uri.path(), &headers) == "en";
     let response = async {
         if !state.config.enabled {
             return StatusCode::NOT_FOUND.into_response();
@@ -272,7 +274,6 @@ async fn page(
                 if !worlds.iter().any(|(registered, _)| registered == world));
         let selection = requested.ok().flatten().filter(|_| !invalid_filter);
 
-        let en = uri.path().starts_with("/en/");
         let mut page = Page {
             lang: if en { "en" } else { "pl" },
             labels: labels(en),

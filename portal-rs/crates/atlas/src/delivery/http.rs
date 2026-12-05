@@ -358,10 +358,13 @@ async fn page(
         body += "</ul>";
     }
     if let Some(item) = filters.item.as_deref() {
+        if snapshot.get("Item", item).is_none() {
+            body += &t.text("invalid");
+            return finish(StatusCode::BAD_REQUEST, body);
+        }
         let sprite = if let Some(mapping) = snapshot
             .get(sprite::KIND, item)
             .and_then(|data| sprite::Mapping::deserialize(data).ok())
-            && snapshot.get("Item", item).is_some()
             && let Ok(Some(report)) = service.store.import_report(snapshot.version).await
         {
             sprite::url(&service.static_dir, &report.source_commit, &mapping).await

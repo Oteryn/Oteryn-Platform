@@ -20,10 +20,12 @@
       <div class="foot-group">
         <h2>{{ chrome.text("thais-nav-world") }}</h2>
         <ul>
-          {% if let Some(link) = chrome.link("start") %}
+          {% if !interior %}
+          <li><a href="#jak-zaczac">{{ chrome.text("thais-nav-start") }}</a></li>
+          {% else if let Some(link) = chrome.link("start") %}
           <li><a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a></li>
           {% else %}
-          <li><a href="{% if interior %}{{ chrome.home_url() }}{% endif %}#jak-zaczac">{{ chrome.text("thais-nav-start") }}</a></li>
+          <li><a href="{{ chrome.home_url() }}#jak-zaczac">{{ chrome.text("thais-nav-start") }}</a></li>
           {% endif %}
           <li><a href="{% if interior %}{{ chrome.home_url() }}{% endif %}#profesje">{{ chrome.text("thais-nav-professions") }}</a></li>
           {% for key in ["wiki", "worlds", "downloads"] %}

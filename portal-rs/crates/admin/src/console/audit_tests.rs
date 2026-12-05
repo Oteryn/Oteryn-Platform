@@ -270,6 +270,36 @@ async fn postgres_platform_audit_pages_ties_with_filters() -> TestResult {
             assert!(next.is_none());
         }
     }
+    let private_request = Uuid::now_v7();
+    let denial_request = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO audit_log(actor, action, target, before, after, request_id)
+         VALUES ($1, 'cms.page.saved', 'unpublished-page', '{}', '{}', $2),
+                ($1, 'admin.access.denied', '/admin/pages/unpublished-page/pl', '{}', '{}', $3)",
+    )
+    .bind(actor)
+    .bind(private_request)
+    .bind(denial_request)
+    .execute(&pool)
+    .await?;
+    let (_, filtered) = get(&app, "/admin/console/audit?lang=en&target=unpublished-page").await?;
+    assert!(!filtered.contains(&private_request.to_string()));
+    let (status, visible) = get(
+        &app,
+        &format!("/admin/console/audit?lang=en&request_id={private_request}"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(visible.contains("Page target hidden"));
+    assert!(!visible.contains("unpublished-page"));
+    let (status, denial) = get(
+        &app,
+        &format!("/admin/console/audit?lang=en&request_id={denial_request}"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(denial.contains("/admin/pages/{slug}/{locale}"));
+    assert!(!denial.contains("unpublished-page"));
     cleanup(pool, root, schema).await
 }
 
@@ -329,7 +359,8 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
             }
         );
         assert_eq!(
-            html.matches("assigned: false → true").count(),
+            html.matches(r#"<th scope="row">Assigned</th><td>No</td><td>Yes</td>"#)
+                .count(),
             usize::from(platform)
         );
         assert_eq!(html.contains("verified-ledger-row"), game);

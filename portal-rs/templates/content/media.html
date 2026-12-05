@@ -11,8 +11,9 @@
 <body class="op-theme">
 <main class="op-stack">
   <h1>{{ self.text("media-title") }}</h1>
-  <form class="op-stack" method="post" action="/admin/media" enctype="multipart/form-data">
+  <form class="op-stack" method="post" action="/admin/media?lang={{ lang }}" enctype="multipart/form-data">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="upload_key" value="{{ upload_key }}">
     <input type="hidden" name="lang" value="{{ lang }}">
     <label for="image">{{ self.text("media-image") }}</label>
     <input class="op-input" id="image" name="image" type="file" accept="image/jpeg,image/png,image/webp" required>
@@ -64,7 +65,7 @@
     </ul>
     {% endif %}
     {% if item.other_references == 0 && (item.news_references == 0 || can_manage_news) %}
-    <form class="op-stack" method="post" action="/admin/media/{{ item.id }}/delete">
+    <form class="op-stack" method="post" action="/admin/media/{{ item.id }}/delete?lang={{ lang }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <input type="hidden" name="lang" value="{{ lang }}">
       {% if item.news_references == 0 %}
@@ -81,10 +82,10 @@
     <p>{{ self.text("media-empty") }}</p>
   {% endfor %}
   {% if let Some(previous) = previous %}
-    <a href="?page={{ previous }}&amp;lang={{ lang }}&amp;q={{ query|urlencode_strict }}">{{ self.text("media-previous") }}</a>
+    <a href="?page={{ previous }}&amp;lang={{ lang }}{% if !query.is_empty() %}&amp;q={{ query|urlencode_strict }}{% endif %}">{{ self.text("media-previous") }}</a>
   {% endif %}
   {% if more %}
-    <a href="?page={{ next }}&amp;lang={{ lang }}&amp;q={{ query|urlencode_strict }}">{{ self.text("media-next") }}</a>
+    <a href="?page={{ next }}&amp;lang={{ lang }}{% if !query.is_empty() %}&amp;q={{ query|urlencode_strict }}{% endif %}">{{ self.text("media-next") }}</a>
   {% endif %}
 </main>
 </body>

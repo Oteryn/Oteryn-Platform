@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
-    routing::{get, post},
+    routing::post,
 };
 use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_identity::{
@@ -66,7 +66,7 @@ fn router_with_login(pool: PgPool, layer: SessionLayer, login: bool) -> Router {
         routes = routes
             .route(
                 &format!("{prefix}/account/sessions"),
-                get(show).delete(revoke_others),
+                oteryn_web::html::get(show).delete(revoke_others),
             )
             .route(
                 &format!("{prefix}/account/sessions/others"),
@@ -287,6 +287,13 @@ async fn show(
         .collect();
     Ok(oteryn_web::render(&page))
 }
+fn revocation_redirect(method: Method, mut response: Response) -> Response {
+    // A browser must read the destination after DELETE, never repeat DELETE there.
+    if method == Method::DELETE && response.status() == StatusCode::FOUND {
+        *response.status_mut() = StatusCode::SEE_OTHER;
+    }
+    response
+}
 async fn mutate(
     pool: PgPool,
     language: Language,
@@ -373,7 +380,8 @@ async fn revoke_one(
     request: Request,
 ) -> Result<Response, StatusCode> {
     let id = uuid::Uuid::parse_str(&id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    mutate(
+    let method = request.method().clone();
+    let response = mutate(
         pool,
         language,
         session,
@@ -382,7 +390,8 @@ async fn revoke_one(
         request,
         Revocation::One(id),
     )
-    .await
+    .await?;
+    Ok(revocation_redirect(method, response))
 }
 #[derive(Clone, Copy)]
 pub(crate) struct LoginRecorded;

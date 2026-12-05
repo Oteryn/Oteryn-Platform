@@ -23,6 +23,8 @@ bid = Place bid
 unavailable = Bazaar authority is unavailable. The request remains pending.
 denied = This request was refused. Check your account and the asset details.
 
+coins = Coins
+gold = Gold
 currency = Currency
 
 resume = Resume with current authorization
@@ -95,6 +97,8 @@ payment-deadline = Payment deadline (UTC)
 payment-confirm = Pay from Wallet
 payment-awaiting = Awaiting payment
 payment-annulled = Annulled for nonpayment
+funding-failed = Auction funding failed
+funding-reversal = Auction funding reversal recorded
 
 coins-pending-maturity = This auction requires mature coins. Wait for your coins to become transferable or use coins that are already transferable.
 payment-reserve-applied = Bid reserve applied
@@ -121,5 +125,3 @@ deposit-retained = Listing deposit retained
 deposit-charged = Listing deposit charged
 auction-type = Auction type
 character-coins-unavailable = Character auctions in Coins are currently unavailable.
-coins = Coins
-gold = Gold

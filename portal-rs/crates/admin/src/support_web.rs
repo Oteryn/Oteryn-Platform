@@ -1,15 +1,17 @@
 //! Guarded SSR support routes composed with an authoritative support domain adapter.
 use super::*;
+use crate::console::enforcement::{Language as GameLanguage, StateLabel};
 use crate::web::{self, PanelConfig, StaffSession};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
-    extract::{Path, Query, State},
+    extract::{FromRequest, Path, Query, Request, State, rejection::QueryRejection},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
-use oteryn_web::session::BrowserSession;
+use oteryn_identity::navigation::SudoReturn;
+use oteryn_web::session::{BrowserSession, SessionMutationDeadline, with_post_deadline};
 use std::sync::Arc;
 
 struct Panel<A, B> {
@@ -28,7 +30,9 @@ impl<A, B: Backend> Panel<A, B> {
         &[]
     }
 }
+pub(crate) const REPORTS_PATH: &str = "/admin/moderation/reports";
 const MAX_PAGE: u32 = 10000;
+const CREATE_PATH: &str = "/admin/moderation/enforcement/create";
 const APPEALS_PATH: &str = "/admin/moderation/enforcement/appeals";
 const CHARACTER_ENFORCEMENT_FLAG: &str = "PORTAL_STAFF_CHARACTER_ENFORCEMENT_ENABLED";
 
@@ -43,6 +47,8 @@ struct RecordView {
     create: bool,
     character_cases: bool,
     character_enabled: bool,
+    can_verify: bool,
+    can_link: bool,
     character: Option<CharacterEnforcement>,
     retained_character_revocation: bool,
 }
@@ -58,10 +64,23 @@ struct MessagePaging {
 #[derive(Deserialize)]
 struct Input {
     lock_version: i64,
+    reason: Option<String>,
     #[serde(rename = "_csrf", default)]
     _csrf: Option<String>,
     #[serde(flatten)]
     command: Command,
+}
+
+impl Input {
+    fn reason(&self) -> Result<Option<&str>, Error> {
+        match self.reason.as_deref().map(str::trim) {
+            None | Some("") => Ok(None),
+            Some(reason) if reason.chars().count() >= 8 && super::text(reason, 500, false) => {
+                Ok(Some(reason))
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
 }
 
 pub fn configured_router<B: Backend>(
@@ -96,10 +115,10 @@ pub fn configured_router_from<B: Backend>(
             backend: backend.clone(),
             game_enforcement: lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true"),
         });
-        routes = routes.merge(web::configured_guard_from(
+        routes = routes.merge(web::configured_guard_any_from(
             area_routes(area, state, character_enabled),
             pool.clone(),
-            area.permission(),
+            area.permissions(),
             lookup,
         )?);
     }
@@ -122,13 +141,13 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
             // The injected issuer supplies the configured profiles for this constructor.
             game_enforcement: true,
         });
-        routes = routes.merge(web::guarded(
+        routes = routes.merge(web::guarded_any(
             area_routes(area, state, false),
             pool.clone(),
             config.clone(),
             identity.clone(),
             accounts.clone(),
-            area.permission(),
+            area.permissions(),
         ));
     }
     routes
@@ -136,10 +155,20 @@ pub fn router<I: StaffSession, A: AccountStateReader + Clone + 'static, B: Backe
 fn base(area: Area) -> &'static str {
     match area {
         Area::Tickets => "/admin/support/tickets",
-        Area::Reports => "/admin/moderation/reports",
+        Area::Reports => REPORTS_PATH,
         Area::Enforcement => "/admin/moderation/enforcement",
     }
 }
+
+/// Apply outside shared chrome to cover enforcement submissions from their first session read.
+pub fn with_browser_deadline(app: Router) -> Router {
+    with_post_deadline(app, |path| {
+        path.strip_prefix(base(Area::Enforcement))
+            .and_then(|tail| tail.strip_prefix('/'))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    })
+}
+
 fn area_routes<A: AccountStateReader + 'static, B: Backend>(
     area: Area,
     state: Arc<Panel<A, B>>,
@@ -148,16 +177,17 @@ fn area_routes<A: AccountStateReader + 'static, B: Backend>(
     let routes = Router::new();
     let routes = if area == Area::Enforcement {
         routes
-            .route(
-                "/admin/moderation/enforcement/create",
-                get(create_page::<A, B>),
-            )
+            .route(CREATE_PATH, get(create_page::<A, B>))
             .route(APPEALS_PATH, get(appeal_queue::<A, B>))
     } else {
         routes
     };
+    let routes = if area == Area::Tickets {
+        routes.route(base(area), get(ticket_queue::<A, B>))
+    } else {
+        routes.route(base(area), get(list::<A, B>))
+    };
     routes
-        .route(base(area), get(list::<A, B>))
         .route(
             &format!("{}/{{id}}", base(area)),
             get(show::<A, B>).post(change::<A, B>),
@@ -188,16 +218,40 @@ fn valid_record(area: Area, record: &Record) -> bool {
             ),
         }
 }
-fn status(error: Error) -> Response {
-    match error {
+fn status(error: Error, lang: &str) -> Response {
+    let code = match error {
         Error::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         Error::Denied => StatusCode::FORBIDDEN,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
-        Error::Conflict => StatusCode::CONFLICT,
-    }
-    .into_response()
+        Error::Conflict | Error::StaleTicketVersion | Error::TicketStateConflict => {
+            StatusCode::CONFLICT
+        }
+    };
+    let key = match error {
+        Error::Unavailable => "error-unavailable",
+        Error::Denied => "error-denied",
+        Error::NotFound => "error-not-found",
+        Error::Invalid => "error-invalid",
+        Error::Conflict | Error::StaleTicketVersion | Error::TicketStateConflict => {
+            "error-conflict"
+        }
+    };
+    (code, text(lang, key)).into_response()
 }
+fn invalid_mutation(headers: &HeaderMap) -> Response {
+    let language = if language(headers) == "en" {
+        oteryn_web::Language::En
+    } else {
+        oteryn_web::Language::Pl
+    };
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        language.text("error-422-description"),
+    )
+        .into_response()
+}
+
 fn language(headers: &HeaderMap) -> &'static str {
     if headers
         .get("accept-language")
@@ -231,42 +285,21 @@ pub(crate) fn text(lang: &str, key: &str) -> String {
         .map(|p| bundle.format_pattern(p, None, &mut vec![]).into_owned())
         .unwrap_or_default()
 }
-fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-fn shell(lang: &str, body: String) -> Response {
-    axum::response::Html(format!("<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><title>{}</title><body class=\"op-theme\"><main class=\"op-stack\"><h1>{}</h1>{body}</main></body></html>",text(lang,"title"),text(lang,"title"))).into_response()
-}
 async fn list<A: AccountStateReader, B: Backend>(
     State(s): State<Arc<Panel<A, B>>>,
     Extension(area): Extension<Area>,
     Query(paging): Query<Paging>,
     headers: HeaderMap,
 ) -> Response {
-    let page = paging.page.unwrap_or(1);
-    if page == 0 || page > MAX_PAGE {
-        return status(Error::Invalid);
-    }
-    let records = match s.backend.list(area, page).await {
-        Ok(v) => v,
-        Err(e) => return status(e),
-    };
-    if records.len() > 30 || records.iter().any(|record| !valid_record(area, record)) {
-        return status(Error::Unavailable);
-    }
+    let game_issuance = !s.game_profiles().is_empty();
     let lang = language(&headers);
-    let has_next = if records.len() == 30 && page < MAX_PAGE {
-        match s.backend.list(area, page + 1).await {
-            Ok(rows) => !rows.is_empty(),
-            Err(e) => return status(e),
-        }
-    } else {
-        false
+    let QueueRecords {
+        page,
+        records,
+        has_next,
+    } = match load_queue(&s.backend, area, paging, &TicketFilter::default()).await {
+        Ok(queue) => queue,
+        Err(error) => return status(error, lang),
     };
     let mut body = format!(
         "<p><a href=\"/admin\">{}</a></p><h2>{}</h2><ul>",
@@ -275,8 +308,17 @@ async fn list<A: AccountStateReader, B: Backend>(
     );
     if area == Area::Enforcement {
         body.push_str(&format!(
-            "<li><a href=\"/admin/moderation/enforcement/create\">{}</a></li><li><a href=\"{APPEALS_PATH}\">{}</a></li>",
+            "<li><a href=\"{CREATE_PATH}\">{}</a></li>",
             text(lang, "create"),
+        ));
+        if game_issuance {
+            body.push_str(&format!(
+                "<li><a href=\"{CREATE_PATH}#game-sanction\">{}</a></li>",
+                text(lang, "issue_game_sanction"),
+            ));
+        }
+        body.push_str(&format!(
+            "<li><a href=\"{APPEALS_PATH}\">{}</a></li>",
             text(lang, "appeal_queue"),
         ));
     }
@@ -305,6 +347,188 @@ async fn list<A: AccountStateReader, B: Backend>(
         ));
     }
     shell(lang, body)
+}
+async fn ticket_queue<A: AccountStateReader, B: Backend>(
+    State(s): State<Arc<Panel<A, B>>>,
+    paging: Result<Query<Paging>, QueryRejection>,
+    filter: Result<Query<TicketFilter>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    let lang = language(&headers);
+    let (Ok(Query(paging)), Ok(Query(filter))) = (paging, filter) else {
+        return QueuePage {
+            lang,
+            title: text(lang, "title"),
+            error: Some(text(lang, "error-queue-query")),
+            queue: None,
+        }
+        .response(StatusCode::BAD_REQUEST);
+    };
+    match load_queue(&s.backend, Area::Tickets, paging, &filter).await {
+        Ok(queue) => render_ticket_queue(lang, &filter, queue),
+        Err(error) => status(error, lang),
+    }
+}
+
+#[derive(Template)]
+#[template(path = "support_queue.html")]
+struct QueuePage<'a> {
+    lang: &'a str,
+    title: String,
+    error: Option<String>,
+    queue: Option<Queue>,
+}
+
+impl QueuePage<'_> {
+    fn response(&self, status: StatusCode) -> Response {
+        match self.render() {
+            Ok(html) => (status, axum::response::Html(html)).into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }
+}
+
+struct Queue {
+    heading: String,
+    base: &'static str,
+    administration: String,
+    filters: QueueFilters,
+    all: String,
+    filter: String,
+    previous: Option<String>,
+    previous_label: String,
+    next: Option<String>,
+    next_label: String,
+    rows: Vec<QueueRow>,
+}
+
+struct QueueRow {
+    id: Uuid,
+    title: String,
+}
+
+struct QueueFilter {
+    label: String,
+    choices: Vec<QueueChoice>,
+}
+
+struct QueueFilters {
+    status: QueueFilter,
+    category: QueueFilter,
+}
+
+struct QueueChoice {
+    value: &'static str,
+    label: String,
+    selected: bool,
+}
+
+struct QueueRecords {
+    page: u32,
+    records: Vec<Record>,
+    has_next: bool,
+}
+
+async fn load_queue<B: Backend>(
+    backend: &B,
+    area: Area,
+    paging: Paging,
+    filter: &TicketFilter,
+) -> Result<QueueRecords, Error> {
+    let page = paging.page.unwrap_or(1);
+    if page == 0 || page > MAX_PAGE || !filter.valid() {
+        return Err(Error::Invalid);
+    }
+    let records = backend.list_filtered(area, page, filter).await?;
+    if records.len() > 30 || records.iter().any(|record| !valid_record(area, record)) {
+        return Err(Error::Unavailable);
+    }
+    let has_next = if records.len() == 30 && page < MAX_PAGE {
+        !backend
+            .list_filtered(area, page + 1, filter)
+            .await?
+            .is_empty()
+    } else {
+        false
+    };
+    Ok(QueueRecords {
+        page,
+        records,
+        has_next,
+    })
+}
+
+fn render_ticket_queue(
+    lang: &str,
+    filter: &TicketFilter,
+    QueueRecords {
+        page,
+        records,
+        has_next,
+    }: QueueRecords,
+) -> Response {
+    let path = base(Area::Tickets);
+    let page_url = |number| {
+        let mut url = format!("{path}?page={number}");
+        // Both values have already passed the ticket filter allowlist.
+        for (name, value) in [("status", &filter.status), ("category", &filter.category)] {
+            if !value.is_empty() {
+                url.push_str(&format!("&{name}={value}"));
+            }
+        }
+        url
+    };
+    let choices = |values: &[&'static str], selected: &str| {
+        values
+            .iter()
+            .map(|&value| QueueChoice {
+                value,
+                label: text(
+                    lang,
+                    if value == "character" {
+                        "ticket-category-character"
+                    } else {
+                        value
+                    },
+                ),
+                selected: value == selected,
+            })
+            .collect()
+    };
+    QueuePage {
+        lang,
+        title: text(lang, "title"),
+        error: None,
+        queue: Some(Queue {
+            heading: text(lang, "tickets-title"),
+            base: path,
+            administration: text(lang, "administration"),
+            filters: QueueFilters {
+                status: QueueFilter {
+                    label: text(lang, "status"),
+                    choices: choices(TICKET_STATUSES, &filter.status),
+                },
+                category: QueueFilter {
+                    label: text(lang, "category"),
+                    choices: choices(TICKET_CATEGORIES, &filter.category),
+                },
+            },
+            all: text(lang, "all"),
+            filter: text(lang, "filter"),
+            previous: (page > 1).then(|| page_url(page - 1)),
+            previous_label: text(lang, "previous"),
+            next: has_next.then(|| page_url(page + 1)),
+            next_label: text(lang, "next"),
+            rows: records
+                .into_iter()
+                .map(|record| QueueRow {
+                    id: record.id,
+                    title: record.title,
+                })
+                .collect(),
+        }),
+    }
+    .response(StatusCode::OK)
 }
 
 #[derive(sqlx::FromRow)]
@@ -357,10 +581,11 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
     Query(paging): Query<Paging>,
     headers: HeaderMap,
 ) -> Response {
+    let lang = language(&headers);
     const PAGE_SIZE: usize = 30;
     let page = paging.page.unwrap_or(1);
     if !(1..=MAX_PAGE).contains(&page) {
-        return status(Error::Invalid);
+        return status(Error::Invalid, lang);
     }
     let rows = sqlx::query_as::<_, QueueAppeal>(
         "SELECT a.sanction_id AS id, s.public_reason AS title, a.status
@@ -375,9 +600,8 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
     .fetch_all(&s.pool)
     .await;
     let Ok(rows) = rows else {
-        return status(Error::Unavailable);
+        return status(Error::Unavailable, lang);
     };
-    let lang = language(&headers);
     let page = AppealsPage {
         lang,
         path: APPEALS_PATH,
@@ -387,7 +611,7 @@ async fn appeal_queue<A: AccountStateReader, B: Backend>(
     };
     match page.render() {
         Ok(body) => shell(lang, body),
-        Err(_) => status(Error::Unavailable),
+        Err(_) => status(Error::Unavailable, lang),
     }
 }
 
@@ -403,8 +627,9 @@ async fn show<A: AccountStateReader, B: Backend>(
     Query(paging): Query<MessagePaging>,
     headers: HeaderMap,
 ) -> Response {
+    let lang = language(&headers);
     if id.is_nil() {
-        return status(Error::Invalid);
+        return status(Error::Invalid, lang);
     }
     let loaded = if area == Area::Enforcement {
         s.backend.load_enforcement(id, paging.after).await
@@ -416,7 +641,7 @@ async fn show<A: AccountStateReader, B: Backend>(
     };
     let (mut record, character) = match loaded {
         Ok(v) => v,
-        Err(e) => return status(e),
+        Err(e) => return status(e, lang),
     };
     if record.id != id
         || !valid_record(area, &record)
@@ -424,7 +649,7 @@ async fn show<A: AccountStateReader, B: Backend>(
             .as_ref()
             .is_some_and(|details| !uuid_v7(details.character_id) || record.enforcement.is_none())
     {
-        return status(Error::Unavailable);
+        return status(Error::Unavailable, lang);
     }
     if record.forum_post.is_some()
         && s.auth
@@ -444,14 +669,34 @@ async fn show<A: AccountStateReader, B: Backend>(
             .await,
             Ok(true)
         );
+    let details = match s.backend.details(area, &record).await {
+        Ok(details) => details,
+        Err(error) => return status(error, lang),
+    };
+    let can_manage_report = area == Area::Reports
+        && matches!(record.status.as_str(), "submitted" | "reviewing")
+        && s.auth
+            .check(context, Permission::ManageSupportReports)
+            .await
+            .is_ok();
+    let can_verify = can_manage_report && details.player_report;
+    let can_link = can_manage_report
+        && details.verified_target.is_some()
+        && s.auth
+            .check(context, Permission::ManageSupportEnforcement)
+            .await
+            .is_ok();
     render_record(
         area,
         record,
+        details,
         session,
         headers,
         RecordView {
             character_cases,
             character_enabled,
+            can_verify,
+            can_link,
             character,
             retained_character_revocation: s.backend.retained_character_revocation(),
             ..Default::default()
@@ -466,10 +711,11 @@ async fn create_page<A: AccountStateReader, B: Backend>(
     Extension(config): Extension<AreaConfig>,
     headers: HeaderMap,
 ) -> Response {
+    let lang = language(&headers);
     let record = Record {
         id: Uuid::now_v7(),
         version: 1,
-        title: text(language(&headers), "create"),
+        title: text(lang, "create"),
         status: "active".into(),
         appeal_status: None,
         messages: vec![],
@@ -481,6 +727,7 @@ async fn create_page<A: AccountStateReader, B: Backend>(
     render_record(
         Area::Enforcement,
         record,
+        Details::default(),
         session,
         headers,
         RecordView {
@@ -493,9 +740,11 @@ async fn create_page<A: AccountStateReader, B: Backend>(
     )
     .await
 }
+
 async fn render_record(
     area: Area,
     record: Record,
+    details: Details,
     session: BrowserSession,
     headers: HeaderMap,
     view: RecordView,
@@ -505,9 +754,12 @@ async fn render_record(
         create,
         character_cases,
         character_enabled,
+        can_verify,
+        can_link,
         character,
         retained_character_revocation,
     } = view;
+    let lang = language(&headers);
     let retained_character = retained_character_revocation
         && record
             .enforcement
@@ -515,9 +767,8 @@ async fn render_record(
             .is_some_and(|details| matches!(details.category.as_str(), "MUTE" | "JAIL"));
     let csrf = match session.csrf_token().await {
         Ok(v) => v,
-        Err(_) => return status(Error::Unavailable),
+        Err(_) => return status(Error::Unavailable, lang),
     };
-    let lang = language(&headers);
     let mut body = format!("<h2>{}</h2>", escape(&record.title));
     body.push_str(&format!(
         "<nav class=\"op-row\" aria-label=\"{}\"><a href=\"/admin\">{}</a><a href=\"{}\">{}</a></nav>",
@@ -525,22 +776,40 @@ async fn render_record(
     ));
     if let Some(character) = &character {
         body.push_str(&format!(
-            "<p>{} · <code>{}</code></p><p>{}</p>",
+            "<p>{} · <code>{}</code></p>",
             text(lang, "character_id"),
             character.character_id,
+        ));
+        let game_language = if lang == "en" {
+            GameLanguage::En
+        } else {
+            GameLanguage::Pl
+        };
+        let requested = match &character.outcome {
+            EnforcementOutcome::PlatformLocal => text(lang, "platform-local"),
+            EnforcementOutcome::Pending => game_language.state(&StateLabel::Pending).to_owned(),
+            EnforcementOutcome::StoredResult(receipt) => game_language
+                .state(&match receipt.state {
+                    EnforcementResultState::AcceptedPending => StateLabel::Pending,
+                    EnforcementResultState::Applied | EnforcementResultState::Replaced => {
+                        StateLabel::Applied
+                    }
+                    EnforcementResultState::Revoked => StateLabel::Revoked,
+                    EnforcementResultState::Expired => StateLabel::Expired,
+                    EnforcementResultState::Rejected => StateLabel::Refused,
+                })
+                .to_owned(),
+        };
+        body.push_str(&format!(
+            "<dl><dt>{}</dt><dd data-enforcement-profile>{}</dd><dt>{}</dt><dd data-platform-decision>{}</dd><dt>{}</dt><dd data-game-request>{}</dd><dt>{}</dt><dd data-game-confirmed>{}</dd></dl><p>{}</p>",
+            text(lang, "category"), character.profile.as_str(),
+            text(lang, "platform-decision"), escape(&text(lang, &record.status)),
+            text(lang, "game-request"), requested,
+            text(lang, "game-confirmed-state"), game_language.state(&character.confirmed),
             text(lang, enforcement_outcome_key(&character.outcome)),
         ));
-    }
-    if !create {
-        let platform_status = escape(&text(lang, &record.status));
-        if character.is_some() {
-            body.push_str(&format!(
-                "<p>{} · {platform_status}</p>",
-                text(lang, "platform-decision")
-            ));
-        } else {
-            body.push_str(&format!("<p>{platform_status}</p>"));
-        }
+    } else if !create {
+        body.push_str(&format!("<p>{}</p>", escape(&text(lang, &record.status))));
     }
     if let Some(details) = &record.enforcement {
         let category = character
@@ -569,6 +838,24 @@ async fn render_record(
             "<p><a href=\"/admin/character-cases?ticket={}\">{}</a></p>",
             record.id,
             escape(&web::text(lang, "character-case-title")),
+        ));
+    }
+    if let Some(assignee) = details.assigned_to {
+        body.push_str(&format!(
+            "<p>{} <code>{assignee}</code></p>",
+            text(lang, "assigned-to")
+        ));
+    }
+    if let Some(target) = details.verified_target {
+        body.push_str(&format!(
+            "<p>{} <code>{target}</code></p>",
+            text(lang, "verified-target")
+        ));
+    }
+    if let Some(sanction) = details.linked_sanction {
+        body.push_str(&format!(
+            "<p>{} <code>{sanction}</code></p>",
+            text(lang, "linked-sanction")
         ));
     }
     if let Some(status) = &record.appeal_status {
@@ -608,11 +895,11 @@ async fn render_record(
                 .map_or_else(String::new, |id| format!(" id=\"message-{id}\"")),
             text(
                 lang,
-                if message.internal {
-                    "internal"
-                } else {
-                    "public"
-                }
+                match (area, message.internal) {
+                    (_, true) => "internal",
+                    (Area::Reports, false) => "report-evidence",
+                    _ => "public",
+                },
             ),
             escape(&message.body)
         ));
@@ -626,24 +913,43 @@ async fn render_record(
             text(lang, "next")
         ));
     }
-    let actions: Vec<(&str, &[&str])> = match area {
-        Area::Tickets => vec![("reply", &["body"]), ("ticket_status", &["status"])],
+    let mut actions: Vec<(&str, &[&str])> = match area {
+        Area::Tickets
+            if matches!(
+                record.status.as_str(),
+                "open" | "waiting_user" | "waiting_staff"
+            ) =>
+        {
+            vec![
+                ("reply", &["body", "reason"]),
+                ("ticket_status", &["status", "reason"]),
+            ]
+        }
+        Area::Tickets => vec![("ticket_status", &["status", "reason"])],
         Area::Reports if report_status_choices(&record.status).is_empty() => vec![],
         Area::Reports => vec![("moderate", &["status", "public_outcome", "moderator_notes"])],
         Area::Enforcement => {
             let mut actions = Vec::new();
             if character.is_none() && !retained_character {
-                if record.status == "pending" {
+                if create {
+                    actions.push(("apply_sanction", APPLY_SANCTION_FIELDS));
+                    actions.push(("sanction", SANCTION_FIELDS));
+                } else if record.status == "pending" {
                     actions.push(("approve_sanction", &[][..]));
                     actions.push(("withdraw_sanction", &[][..]));
                 } else if record.status != "withdrawn" {
                     actions.push(("sanction", SANCTION_FIELDS));
+                    if record.status == "active" {
+                        actions.push(("revoke_sanction", &["public_reason"][..]));
+                    }
                 }
             }
             if character_enabled
                 && (create
                     || (record.status != "revoked"
-                        && character.as_ref().is_some_and(|details| details.typed)))
+                        && character
+                            .as_ref()
+                            .is_some_and(|state| state.typed && !state.managed_by_console)))
             {
                 actions.push(("character_sanction", CHARACTER_SANCTION_FIELDS));
             }
@@ -664,6 +970,20 @@ async fn render_record(
             actions
         }
     };
+    if area == Area::Tickets
+        && matches!(
+            record.status.as_str(),
+            "open" | "waiting_staff" | "waiting_user"
+        )
+    {
+        actions.push(("assign_ticket", &["assignee", "reason"]));
+    }
+    if can_verify {
+        actions.push(("verify_report_target", &["target", "reason"]));
+    }
+    if can_link {
+        actions.push(("link_sanction", &["sanction", "public_outcome", "reason"]));
+    }
     for (action, fields) in &actions {
         if *action == "character_sanction" && create {
             body.push_str(&format!(
@@ -721,7 +1041,7 @@ async fn render_record(
                     .expires_at
                     .map(|time| time.to_string())
                     .unwrap_or_default(),
-                ("public_reason", Some(_)) => record.title.clone(),
+                ("public_reason", Some(_)) if *action != "revoke_sanction" => record.title.clone(),
                 ("moderator_notes", Some(_)) => record
                     .messages
                     .iter()
@@ -744,11 +1064,26 @@ async fn render_record(
                     "<p><label>{}<br><input class=\"op-input\" type=\"number\" name=\"{field}\" value=\"{}\" min=\"1\" required></label></p>",
                     text(lang, field), escape(&value)
                 ));
+            } else if *field == "duration_hours" {
+                body.push_str(&format!(
+                    "<p><label>{}<br><input class=\"op-input\" type=\"number\" name=\"duration_hours\" min=\"1\" max=\"{}\" required></label></p>",
+                    text(lang, field), super::MAX_SANCTION_DURATION_HOURS
+                ));
+            } else if *field == "reason" {
+                body.push_str(&format!(
+                    "<p><label>{}<br><textarea class=\"op-input\" name=\"reason\" rows=\"3\" cols=\"24\" minlength=\"8\" maxlength=\"500\"></textarea></label></p>",
+                    text(lang, field)
+                ));
             } else if choices.is_empty() {
                 body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\">{}</textarea></label></p>",text(lang,field),escape(&value)));
             } else {
+                let required = if *field == "appeal_status" {
+                    " required"
+                } else {
+                    ""
+                };
                 body.push_str(&format!(
-                    "<p><label>{}<select class=\"op-input\" name=\"{field}\">",
+                    "<p><label>{}<select class=\"op-input\" name=\"{field}\"{required}>",
                     text(
                         lang,
                         if *field == "profile" {
@@ -758,6 +1093,12 @@ async fn render_record(
                         }
                     )
                 ));
+                if *field == "appeal_status" {
+                    body.push_str(&format!(
+                        "<option value=\"\" selected disabled>{}</option>",
+                        text(lang, "choose_decision")
+                    ));
+                }
                 for choice in choices {
                     if *field == "profile" && !create && *choice != value {
                         continue;
@@ -773,6 +1114,12 @@ async fn render_record(
         }
         if *action == "reply" {
             body.push_str(&format!("<p><label><input type=\"checkbox\" name=\"internal\" value=\"true\">{}</label></p>",text(lang,"internal")));
+        } else if *action == "moderate" && report_status_choices(&record.status) == ["closed"] {
+            body.push_str(&format!(
+                "<p>{}</p><p><label><input type=\"checkbox\" name=\"clear_moderator_notes\" value=\"true\">{}</label></p>",
+                text(lang, "close-report-notes-hint"),
+                text(lang, "clear-report-notes"),
+            ));
         }
         if *action == "moderate" && record.messages.iter().any(|message| message.internal) {
             body.push_str(&format!(
@@ -782,7 +1129,14 @@ async fn render_record(
         }
         body.push_str(&format!(
             "<button class=\"op-button\" type=\"submit\">{}</button></form>",
-            text(lang, action)
+            text(
+                lang,
+                if create && *action != "apply_sanction" {
+                    "create"
+                } else {
+                    action
+                }
+            )
         ));
     }
     if !game_profiles.is_empty() {
@@ -790,12 +1144,12 @@ async fn render_record(
             lang,
             path: base(Area::Enforcement),
             request_key: Uuid::now_v7(),
-            version: record.version,
+            version: 1,
             profiles: game_profiles,
             csrf: &csrf,
         };
         let Ok(form) = form.render() else {
-            return status(Error::Unavailable);
+            return status(Error::Unavailable, lang);
         };
         body.push_str(&form);
     }
@@ -806,7 +1160,8 @@ async fn render_record(
 #[template(
     ext = "html",
     source = r#"
-<h3>{{ self.t("issue_game_sanction") }}</h3>
+<h3 id="game-sanction">{{ self.t("issue_game_sanction") }}</h3>
+<p><a href="{{ self.confirmation_path() }}">{{ self.t("password-confirmation") }}</a></p>
 <form method="post" action="{{ path }}/{{ request_key }}" class="op-stack">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="lock_version" value="{{ version }}">
@@ -839,11 +1194,22 @@ struct GameSanctionForm<'a> {
 }
 
 impl GameSanctionForm<'_> {
+    fn confirmation_path(&self) -> String {
+        SudoReturn::StaffEnforcement.sudo_path(self.lang)
+    }
+
     fn t(&self, key: &str) -> String {
         text(self.lang, key)
     }
 }
 
+const APPLY_SANCTION_FIELDS: &[&str] = &[
+    "target",
+    "category",
+    "public_reason",
+    "moderator_notes",
+    "duration_hours",
+];
 const SANCTION_FIELDS: &[&str] = &[
     "target",
     "category",
@@ -895,25 +1261,47 @@ async fn change<A: AccountStateReader, B: Backend>(
         area,
         character_enabled,
     }): Extension<AreaConfig>,
-    Path(id): Path<Uuid>,
-    Form(input): Form<Input>,
+    id: Result<Path<Uuid>, axum::extract::rejection::PathRejection>,
+    headers: HeaderMap,
+    deadline: Option<Extension<SessionMutationDeadline>>,
+    request: Request,
 ) -> Response {
+    let lang = language(&headers);
+    let Ok(Path(id)) = id else {
+        return (StatusCode::BAD_REQUEST, text(lang, "error-invalid")).into_response();
+    };
+    let deadline = deadline.as_deref();
+    let input = match web::read_request(deadline, Form::<Input>::from_request(request, &())).await {
+        Ok(input) => input,
+        Err(status) => return status.into_response(),
+    };
+    let input = match input {
+        Ok(Form(input)) => input,
+        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            return invalid_mutation(&headers);
+        }
+        Err(error) => return (error.status(), text(lang, "error-invalid")).into_response(),
+    };
     if input.command.area() != area {
-        return status(Error::Invalid);
+        return status(Error::Invalid, lang);
     }
     let retained = s.backend.retained_character_revocation();
-    if match input.command {
+    if match &input.command {
         Command::CharacterSanction { create, .. } => {
-            !character_enabled || (create && !s.backend.character_sanction_creation())
+            !character_enabled || (*create && !s.backend.character_sanction_creation())
         }
         Command::RevokeCharacterSanction => !character_enabled || !retained,
         _ => false,
     } {
-        return status(Error::NotFound);
+        return status(Error::NotFound, lang);
     }
+    let reason = match input.reason() {
+        Ok(reason) => reason,
+        Err(error) => return status(error, lang),
+    };
     let destination = if let Command::IssueGameSanction(sanction) = &input.command {
         if !s.game_profiles().contains(&sanction.profile) {
-            return status(Error::NotFound);
+            return status(Error::NotFound, lang);
         }
         base(area).to_owned()
     } else if matches!(
@@ -924,19 +1312,19 @@ async fn change<A: AccountStateReader, B: Backend>(
     } else {
         format!("{}/{id}", base(area))
     };
-    match execute(
+    match execute_with_deadline(
         &s.pool,
         &s.auth,
         &s.backend,
         context,
-        id,
-        input.lock_version,
+        (id, input.lock_version),
         &input.command,
+        (deadline, reason),
     )
     .await
     {
         Ok(()) => Redirect::to(&destination).into_response(),
-        Err(e) => status(e),
+        Err(e) => status(e, lang),
     }
 }
 
@@ -944,6 +1332,25 @@ async fn change<A: AccountStateReader, B: Backend>(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn game_sanction_form_links_to_localized_staff_confirmation() -> askama::Result<()> {
+        for lang in ["en", "pl"] {
+            let rendered = GameSanctionForm {
+                lang,
+                path: base(Area::Enforcement),
+                request_key: Uuid::now_v7(),
+                version: 1,
+                profiles: &[GameSanctionProfile::Mute],
+                csrf: "test-csrf",
+            }
+            .render()?;
+            assert!(rendered.contains(&format!(
+                "href=\"/{lang}/admin/moderation/enforcement/confirm\""
+            )));
+        }
+        Ok(())
+    }
     #[test]
     fn browser_form_decodes_and_rejects_unknown_fields() {
         let input: Input = serde_urlencoded::from_str(
@@ -962,6 +1369,53 @@ mod tests {
                 "lock_version=1&action=reply&body=hello&unexpected=yes"
             )
             .is_err()
+        );
+    }
+    #[test]
+    fn assignment_form_distinguishes_invalid_assignee_from_unassignment() {
+        let form = "lock_version=1&action=assign_ticket";
+        let assignee = Uuid::now_v7();
+        let assigned: Input =
+            serde_urlencoded::from_str(&format!("{form}&assignee={assignee}")).unwrap();
+        assert!(matches!(
+            assigned.command,
+            Command::AssignTicket { assignee: Some(id) } if id == assignee
+        ));
+        for field in ["", "&assignee="] {
+            let input: Input = serde_urlencoded::from_str(&format!("{form}{field}")).unwrap();
+            assert!(matches!(
+                input.command,
+                Command::AssignTicket { assignee: None }
+            ));
+        }
+        assert!(serde_urlencoded::from_str::<Input>(&format!("{form}&assignee=bad-id")).is_err());
+    }
+
+    #[test]
+    fn closing_report_form_validates_private_note_edits() {
+        let close = "lock_version=2&action=moderate&status=closed&public_outcome=Reviewed";
+        for (fields, expected) in [
+            ("", Ok(())),
+            ("&moderator_notes=+%09%C2%A0", Ok(())),
+            ("&clear_moderator_notes=true", Ok(())),
+            ("&moderator_notes=Replacement", Ok(())),
+            (
+                "&clear_moderator_notes=true&moderator_notes=Replacement",
+                Err(Error::Invalid),
+            ),
+            ("&moderator_notes=%00", Err(Error::Invalid)),
+        ] {
+            let input: Input = serde_urlencoded::from_str(&format!("{close}{fields}")).unwrap();
+            assert_eq!(input.command.transition("rejected"), expected, "{fields}");
+        }
+        let input: Input = serde_urlencoded::from_str(
+            "lock_version=2&action=moderate&status=closed&public_outcome=&moderator_notes=",
+        )
+        .unwrap();
+        assert_eq!(input.command.validate(), Err(Error::Invalid));
+        assert!(
+            serde_urlencoded::from_str::<Input>(&format!("{close}&clear_moderator_notes=invalid"))
+                .is_err()
         );
     }
     #[test]
@@ -1002,10 +1456,55 @@ mod tests {
     fn localized_labels_and_escaping() {
         assert_eq!(text("en", "internal"), "Internal staff note");
         assert_eq!(text("pl", "internal"), "Wewnętrzna notatka zespołu");
-        assert!(!escape("<script>\"&").contains('<'));
+        let html = QueuePage {
+            lang: "en",
+            title: "Support".into(),
+            error: Some("<script>\"&".into()),
+            queue: None,
+        }
+        .render()
+        .unwrap();
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&#60;script&#62;&#34;&#38;"));
+    }
+
+    #[tokio::test]
+    async fn invalid_submissions_use_the_panel_language() {
+        for (lang, message) in [
+            (
+                "en",
+                "Some information could not be accepted. Check your input and try again.",
+            ),
+            (
+                "pl",
+                "Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("accept-language", lang.parse().unwrap());
+            let response = invalid_mutation(&headers);
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = axum::body::to_bytes(response.into_body(), 256)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), message.as_bytes());
+        }
     }
 }
 
 #[cfg(test)]
 #[path = "support_pagination_tests.rs"]
 mod pagination_tests;
+
+fn shell(lang: &str, body: String) -> Response {
+    axum::response::Html(format!("<!doctype html><html lang=\"{lang}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"><title>{}</title><body class=\"op-theme\"><main class=\"op-stack\"><h1>{}</h1>{body}</main></body></html>",text(lang,"title"),text(lang,"title"))).into_response()
+}
+
+fn escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}

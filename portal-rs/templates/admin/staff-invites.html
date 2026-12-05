@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.tr("staff-invite-title") }}</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <h1>{{ self.tr("staff-invite-title") }}</h1>
+  <nav class="op-tabs" aria-label="{{ self.tr("title") }}"><a href="/admin/roles?lang={{ lang }}">{{ self.tr("roles") }}</a></nav>
+  {% if let Some(invite) = approval %}
+  <section class="op-stack">
+    <h2>{{ self.tr("staff-invite-approve") }}</h2>
+    <p>{{ invite.email }}</p>
+    <ul>{% for key in invite.roles %}<li>{{ key }}</li>{% endfor %}</ul>
+    <form method="post" action="/admin/staff-invites?lang={{ lang }}">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <a href="/{{ lang }}/admin/roles/confirm">{{ self.tr("staff-invite-password") }}</a>
+      <input type="hidden" name="approve" value="{{ invite.id }}">
+      <label for="approve-reason">{{ self.tr("staff-invite-reason") }}</label>
+      <input class="op-input" id="approve-reason" name="reason" maxlength="500" required>
+      <button class="op-button">{{ self.tr("staff-invite-approve") }}</button>
+    </form>
+  </section>
+  {% elif mail_configured && can_issue %}
+  <form class="op-stack" method="post" action="/admin/staff-invites?lang={{ lang }}">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <a href="/{{ lang }}/admin/roles/confirm">{{ self.tr("staff-invite-password") }}</a>
+    <input type="hidden" name="request_key" value="{{ request_key }}">
+    <label for="staff-invite-email">{{ self.tr("staff-invite-email") }}</label>
+    <input class="op-input" id="staff-invite-email" name="email" type="email" maxlength="254" required>
+    <fieldset>
+      <legend>{{ self.tr("staff-invite-roles") }}</legend>
+      {% for (id, key) in roles %}
+      <div><label><input type="checkbox" name="role" value="{{ id }}"> {{ key }}</label></div>
+      {% endfor %}
+    </fieldset>
+    <label for="staff-invite-reason">{{ self.tr("staff-invite-reason") }}</label>
+    <input class="op-input" id="staff-invite-reason" name="reason" maxlength="500" required>
+    <p>{{ self.tr("staff-invite-expiry") }}</p>
+    <div><button class="op-button">{{ self.tr("staff-invite-send") }}</button></div>
+  </form>
+  {% elif !mail_configured %}
+  <p>{{ self.tr("staff-invite-mail-unavailable") }}</p>
+  {% endif %}
+  <section class="op-stack">
+    <h2>{{ self.tr("staff-invite-pending") }}</h2>
+    {% for invite in pending %}
+    <article class="op-stack">
+      <strong>{{ invite.email }}</strong>
+      <ul>{% for key in invite.roles %}<li>{{ key }}</li>{% endfor %}</ul>
+      {% if invite.awaiting_approval %}
+      <p>{{ self.tr("staff-invite-approval-required") }}</p>
+      <p><a href="/admin/staff-invites?approval={{ invite.id }}&amp;lang={{ lang }}">{{ self.tr("staff-invite-approval-link") }}</a></p>
+      {% endif %}
+      {% if invite.delivery_exhausted %}
+      <p>{{ self.tr("staff-invite-delivery-exhausted") }}</p>
+      {% if mail_configured && can_issue && !invite.awaiting_approval %}
+      {% if let Some(attempts) = invite.retry_attempt %}
+      <form method="post" action="/admin/staff-invites/{{ invite.id }}/retry?lang={{ lang }}">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="attempts" value="{{ attempts }}">
+        <a href="/{{ lang }}/admin/roles/confirm">{{ self.tr("staff-invite-password") }}</a>
+        <label for="retry-reason-{{ invite.id }}">{{ self.tr("staff-invite-reason") }}</label>
+        <input class="op-input" id="retry-reason-{{ invite.id }}" name="reason" maxlength="500" required>
+        <button class="op-button">{{ self.tr("staff-invite-retry-delivery") }}</button>
+      </form>
+      {% endif %}
+      {% endif %}
+      {% endif %}
+      <form method="post" action="/admin/staff-invites/{{ invite.id }}/revoke?lang={{ lang }}">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <label for="revoke-reason-{{ invite.id }}">{{ self.tr("staff-invite-reason") }}</label>
+        <input class="op-input" id="revoke-reason-{{ invite.id }}" name="reason" maxlength="500" required>
+        <button class="op-button op-button--secondary">{{ self.tr("staff-invite-revoke") }}</button>
+      </form>
+    </article>
+    {% else %}
+    <p>{{ self.tr("staff-invite-none") }}</p>
+    {% endfor %}
+    {% if let Some(before) = next %}<a href="/admin/staff-invites?before={{ before }}&amp;lang={{ lang }}">{{ self.tr("staff-invite-next") }}</a>{% endif %}
+  </section>
+</main>
+</body>
+</html>

@@ -2,14 +2,16 @@
 //! deliberately no public publishing endpoint. A UTC day is complete only when
 //! all three puzzles are answered correctly. Each puzzle permits one attempt.
 mod assets;
+mod cli_publication;
 mod http;
 mod publication;
+pub use cli_publication::{PreparedPublication, Publication as CliPublication};
 mod store;
 
 pub use assets::Media;
 #[cfg(test)]
 pub(crate) use http::configured_router_from;
-pub use http::{configured_flags_from, configured_router, router};
+pub use http::{configured_flags, configured_flags_from, configured_router, router};
 pub use publication::{
     Publication, PublicationAuthority, PublicationDirectories, configured_publication_router,
     publication_router,

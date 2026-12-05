@@ -5,7 +5,7 @@ use axum::{
     extract::{Request, State},
     http::header,
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use oteryn_ui::Registry;
 
@@ -15,16 +15,73 @@ pub struct Shell {
     pub registry: Registry,
     pub sessions: SessionLayer,
 }
+pub type StaffAccess = std::sync::Arc<
+    dyn Fn(sqlx::types::Uuid) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
 
-/// A localized destination resolved by the page handler from validated data.
-#[derive(Clone, Debug)]
-pub struct AlternateUrl(pub String);
+#[derive(Clone)]
+pub struct StaffDashboard {
+    pub url: String,
+    pub allows: StaffAccess,
+}
+
+impl std::fmt::Debug for StaffDashboard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StaffDashboard").finish_non_exhaustive()
+    }
+}
+
+impl StaffDashboard {
+    fn link(&self, headers: &axum::http::HeaderMap) -> String {
+        let same_host = self
+            .url
+            .strip_prefix("https://")
+            .and_then(|url| url.strip_suffix("/admin"))
+            .and_then(crate::staff_host::canonical_authority)
+            .is_some_and(|host| crate::staff_host::matches(headers, &host));
+        if same_host {
+            "/admin".to_owned()
+        } else {
+            self.url.clone()
+        }
+    }
+}
+
+pub type OwnerAccess = std::sync::Arc<
+    dyn for<'a> Fn(
+            sqlx::types::Uuid,
+            &'a axum::http::HeaderMap,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
+pub struct OwnerLink {
+    pub route: &'static str,
+    pub allows: OwnerAccess,
+}
+
+impl std::fmt::Debug for OwnerLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnerLink")
+            .field("route", &self.route)
+            .finish_non_exhaustive()
+    }
+}
+
 /// CSP for portal HTML that only loads same-origin scripts and styles.
 pub const PORTAL_CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 /// Marks a rendered form that includes the Turnstile widget.
 #[derive(Clone, Debug)]
 pub struct TurnstileCsp(String);
+
+#[derive(Clone, Debug)]
+pub struct AlternateUrl(pub String);
 
 impl TurnstileCsp {
     pub fn mark(response: &mut Response, widget: &oteryn_identity::abuse::turnstile::Widget) {
@@ -76,23 +133,60 @@ pub async fn with_chrome(
     language: Option<crate::surface::Language>,
     customize: impl Fn(&mut oteryn_ui::Chrome),
 ) -> Response {
-    let path_language = crate::surface::path_language(request.uri().path());
+    let path = request.uri().path();
+    let shop = crate::surface::shop_path_language(path).is_some();
     // ServeDir keeps file bytes intact. Localized shop fallback pages are
     // rendered dynamically under /static and still need the browser shell.
-    if request.uri().path().starts_with("/static/") && path_language.is_none() {
+    if path.starts_with("/static/") && !shop {
         return next.run(request).await;
     }
-    let lang = language
-        .or(path_language)
-        .unwrap_or_else(|| crate::surface::negotiate(request.headers()))
-        .code();
-    let account = crate::session::chrome_account(&shell.sessions, &mut request).await;
-    let path = request.uri().path();
+    let lang = if shop {
+        crate::surface::request_language(&request)
+    } else {
+        language
+            .or_else(|| crate::surface::path_language(path))
+            .unwrap_or_else(|| crate::surface::negotiate(request.headers()))
+    }
+    .code();
+    let (account, account_id) = if request.method() == axum::http::Method::POST
+        && request.uri().path() == "/admin/media"
+    {
+        // The upload preflight bounds its session lookup after origin verification.
+        (oteryn_ui::Account::Anonymous, None)
+    } else if let Some(deadline) = request
+        .extensions()
+        .get::<crate::BoundedBrowserRead>()
+        .copied()
+    {
+        match crate::session::bounded_chrome_account(&shell.sessions, &mut request, deadline).await
+        {
+            Ok(account) => account,
+            Err(_) => {
+                let status = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+                let mut response = if explicitly_accepts_browser_html(&request) {
+                    let mut chrome = shell.registry.chrome(
+                        lang,
+                        request.uri().path(),
+                        oteryn_ui::Account::Anonymous,
+                    );
+                    customize(&mut chrome);
+                    oteryn_ui::error(&chrome, status)
+                } else {
+                    status.into_response()
+                };
+                ensure_no_store(response.headers_mut());
+                return response;
+            }
+        }
+    } else {
+        crate::session::chrome_account(&shell.sessions, &mut request).await
+    };
+    let path = request.uri().path().to_owned();
     let local = path
         .strip_prefix("/pl/")
         .or_else(|| path.strip_prefix("/en/"))
         .unwrap_or(path.trim_start_matches('/'));
-    if request.method() == axum::http::Method::GET
+    if matches!(*request.method(), axum::http::Method::GET | axum::http::Method::HEAD)
         && matches!(account, oteryn_ui::Account::Anonymous)
         // The passkey page doubles as the anonymous passkey sign-in ceremony.
         && local != "account/passkeys"
@@ -103,7 +197,11 @@ pub async fn with_chrome(
             || local.starts_with("support/reports")
             || matches!(local, "pass" | "atlas/places"))
     {
-        use axum::response::IntoResponse;
+        if local == "account/privacy/export"
+            && crate::session::cookie_id(request.headers()).is_err()
+        {
+            return axum::http::StatusCode::BAD_REQUEST.into_response();
+        }
         // The Atlas viewer can omit this optional layer when there is no session.
         if local == "atlas/places"
             && request
@@ -130,12 +228,45 @@ pub async fn with_chrome(
     let location = request
         .uri()
         .path_and_query()
-        .map_or(path, |value| value.as_str());
-    let mut chrome = shell.registry.chrome(lang, location, account);
-    let location = location.to_owned();
+        .map_or(path.as_str(), |value| value.as_str())
+        .to_owned();
+    let mut chrome = shell.registry.chrome(lang, &location, account);
+    if let Some(account_id) = account_id
+        && let Some(dashboard) = request.extensions().get::<StaffDashboard>()
+        && (dashboard.allows)(account_id).await
+    {
+        chrome.staff_dashboard = Some(dashboard.link(request.headers()));
+    }
+    let deadline = request
+        .extensions()
+        .get::<crate::BoundedBrowserRead>()
+        .copied();
+    if let (Some(id), Some(links)) = (account_id, request.extensions().get::<Vec<OwnerLink>>()) {
+        for rule in links {
+            let url = format!("/{lang}/{}", rule.route);
+            let Some(index) = chrome
+                .player_navigation
+                .iter()
+                .position(|link| link.url.split('?').next() == Some(url.as_str()))
+            else {
+                continue;
+            };
+            let allowed = (rule.allows)(id, request.headers());
+            let allowed = match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline.0, allowed)
+                    .await
+                    .unwrap_or(false),
+                None => allowed.await,
+            };
+            if !allowed {
+                chrome.player_navigation.remove(index);
+            }
+        }
+    }
     customize(&mut chrome);
     request.extensions_mut().insert(chrome.clone());
-    let browser = accepts_html(&request);
+    let browser = explicitly_accepts_browser_html(&request);
+    let oauth_protocol = crate::surface::oauth_protocol_path(request.uri().path());
     let mut response = next.run(request).await;
     // Range offsets describe the original representation.
     if response.status() == axum::http::StatusCode::PARTIAL_CONTENT
@@ -143,17 +274,37 @@ pub async fn with_chrome(
     {
         return response;
     }
-    if browser && (response.status().is_client_error() || response.status().is_server_error()) {
+    let refusal = response.status().is_client_error() || response.status().is_server_error();
+    if refusal {
+        ensure_no_store(response.headers_mut());
+    }
+    let ticket_conflict = response.extensions().get::<TicketConflict>();
+    if refusal && !oauth_protocol && (browser || ticket_conflict.is_some()) {
         let html = response
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("text/html"));
         if !html {
-            let mut replacement = oteryn_ui::error(&chrome, response.status());
+            let status = response.status();
+            let mut replacement = match (status, ticket_conflict) {
+                (
+                    axum::http::StatusCode::CONFLICT,
+                    Some(TicketConflict::StaleVersion { recovery_path }),
+                ) => oteryn_ui::stale_form(&chrome, recovery_path),
+                (axum::http::StatusCode::CONFLICT, Some(TicketConflict::State)) => {
+                    oteryn_ui::error_with_message(
+                        &chrome,
+                        status,
+                        &chrome.text("error-409-ticket-state-description"),
+                    )
+                }
+                _ => oteryn_ui::error(&chrome, status),
+            };
             for name in [
                 header::ALLOW,
                 header::RETRY_AFTER,
+                header::WWW_AUTHENTICATE,
                 header::CONTENT_SECURITY_POLICY,
                 header::STRICT_TRANSPORT_SECURITY,
                 header::X_CONTENT_TYPE_OPTIONS,
@@ -161,15 +312,18 @@ pub async fn with_chrome(
                 header::CONTENT_LANGUAGE,
                 header::VARY,
                 axum::http::HeaderName::from_static("permissions-policy"),
+                axum::http::HeaderName::from_static("x-robots-tag"),
             ] {
-                if let Some(value) = response.headers().get(&name) {
-                    replacement.headers_mut().insert(name, value.clone());
+                for value in response.headers().get_all(&name) {
+                    replacement
+                        .headers_mut()
+                        .append(name.clone(), value.clone());
                 }
             }
-            for value in response.headers().get_all(header::SET_COOKIE) {
-                replacement
-                    .headers_mut()
-                    .append(header::SET_COOKIE, value.clone());
+            for name in [header::SET_COOKIE, header::CACHE_CONTROL, header::PRAGMA] {
+                for value in response.headers().get_all(&name) {
+                    replacement.headers_mut().append(&name, value.clone());
+                }
             }
             for (name, value) in [
                 ("content-security-policy", PORTAL_CONTENT_SECURITY_POLICY),
@@ -189,10 +343,10 @@ pub async fn with_chrome(
                     .entry(axum::http::HeaderName::from_static(name))
                     .or_insert(axum::http::HeaderValue::from_static(value));
             }
-            replacement.headers_mut().insert(
-                header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-store"),
-            );
+            replacement
+                .headers_mut()
+                .entry(header::CONTENT_LANGUAGE)
+                .or_insert(axum::http::HeaderValue::from_static(lang));
             response = replacement;
         }
     }
@@ -218,14 +372,13 @@ pub async fn with_chrome(
 
 /// Whether this request expects the shared browser document.
 pub fn accepts_html(request: &Request) -> bool {
-    request.method() == axum::http::Method::GET
-        && !request.uri().path().starts_with("/api/")
-        && !request.uri().path().starts_with("/internal/")
-        && request
-            .headers()
-            .get(header::ACCEPT)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.contains("text/html"))
+    request.method() == axum::http::Method::GET && explicitly_accepts_browser_html(request)
+}
+
+fn explicitly_accepts_browser_html(request: &Request) -> bool {
+    crate::surface::browser_path(request.uri().path())
+        && crate::surface::error_representation(request.headers())
+            == crate::surface::ErrorRepresentation::Html
 }
 
 // The shell requires only local fonts and images. Preserve every existing explicit
@@ -272,6 +425,9 @@ async fn wrap_document(
         let lang = document_locale(page);
         let mut localized = lang.filter(|lang| *lang != chrome.lang).map(|lang| {
             let mut localized = registry.chrome(lang, path, chrome.account.clone());
+            localized
+                .staff_dashboard
+                .clone_from(&chrome.staff_dashboard);
             customize(&mut localized);
             localized
         });
@@ -301,17 +457,18 @@ async fn wrap_document(
 
 // Standalone portal templates declare their effective locale on the opening HTML tag.
 fn document_locale(page: &str) -> Option<&'static str> {
-    let (before, rest) = page.split_once("<html")?;
-    if before.contains("<body") {
+    let lower = page.to_ascii_lowercase();
+    let (before, _) = lower.split_once("<html")?;
+    let rest = &page[before.len() + "<html".len()..];
+    if before.contains("<body") || !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
     let (tag, _) = rest.split_once('>')?;
-    tag.split_ascii_whitespace()
-        .find_map(|attribute| match attribute {
-            "lang=\"pl\"" | "lang='pl'" => Some("pl"),
-            "lang=\"en\"" | "lang='en'" => Some("en"),
-            _ => None,
-        })
+    match attribute(tag, "lang")? {
+        lang if lang.eq_ignore_ascii_case("pl") => Some("pl"),
+        lang if lang.eq_ignore_ascii_case("en") => Some("en"),
+        _ => None,
+    }
 }
 
 /// Insert the shell into a complete HTML document. Returns None when the page already has
@@ -340,11 +497,20 @@ pub(crate) fn inject(page: &str, header: &str, footer: &str) -> Option<String> {
         return None;
     }
     let html_end = html_open + lower[html_open..].find('>')?;
-    let html_tag = without_attribute(&page[html_open..html_end], "data-theme");
+    let html_tag = &page[html_open..html_end];
     let body_tag = &page[body_open..body_end];
     if has_shell_classes(body_tag) {
         return None;
     }
+    // An explicit dark body already scopes the palette to the whole shell.
+    let theme = if attribute(&body_tag[5..], "data-theme") == Some("dark")
+        && attribute(&html_tag[5..], "data-theme").is_none()
+    {
+        ""
+    } else {
+        " data-theme=\"dark\""
+    };
+    let html_tag = without_attribute(html_tag, "data-theme");
     let body_tag = match body_tag.to_ascii_lowercase().find("class=\"") {
         Some(at) => format!(
             "{}class=\"{} {}",
@@ -373,7 +539,7 @@ pub(crate) fn inject(page: &str, header: &str, footer: &str) -> Option<String> {
         " id=\"main\" tabindex=\"-1\""
     };
     Some(format!(
-        "{}{html_tag} data-theme=\"dark\">{head}{body_tag}>{header}<div class=\"op-shell__page\"{target}>{}</div>{footer}{}",
+        "{}{html_tag}{theme}>{head}{body_tag}>{header}<div class=\"op-shell__page\"{target}>{}</div>{footer}{}",
         &page[..html_open],
         content,
         &page[body_close..]
@@ -399,7 +565,15 @@ fn brand_title(head: &str) -> std::borrow::Cow<'_, str> {
 
 // Inspect only actual attributes of the opening body element.
 fn has_shell_classes(tag: &str) -> bool {
-    let mut rest = &tag[5..];
+    attribute(&tag[5..], "class").is_some_and(|value| {
+        ["op-theme", "op-shell"]
+            .iter()
+            .all(|class| value.split_ascii_whitespace().any(|token| token == *class))
+    })
+}
+
+// Inspect opening-tag attributes without matching names embedded in another value.
+fn attribute<'a>(mut rest: &'a str, wanted: &str) -> Option<&'a str> {
     while !rest.trim_start().is_empty() {
         rest = rest.trim_start();
         let end = rest
@@ -420,14 +594,12 @@ fn has_shell_classes(tag: &str) -> bool {
             let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             (&rest[..end], &rest[end..])
         };
-        if name.eq_ignore_ascii_case("class") {
-            return ["op-theme", "op-shell"]
-                .iter()
-                .all(|class| value.split_ascii_whitespace().any(|token| token == *class));
+        if name.eq_ignore_ascii_case(wanted) {
+            return Some(value);
         }
         rest = tail;
     }
-    false
+    None
 }
 
 // Older standalone documents have a main landmark but no skip-link target.
@@ -485,7 +657,7 @@ fn without_attribute(tag: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{content_landmark, inject, shell_asset_policy};
+    use super::{WRAP_LIMIT, content_landmark, inject, shell_asset_policy, wrap_document};
 
     #[test]
     fn article_shell_phrase_does_not_suppress_composition() -> Result<(), &'static str> {
@@ -556,6 +728,28 @@ mod tests {
         assert!(out.contains("<body class=\"op-theme op-shell page\"><header>H</header><div class=\"op-shell__page\"><main id=\"main\" tabindex=\"-1\">tresc</main></div><footer>F</footer></body></html>"));
         assert!(out.contains("<title>x · Oteryn</title>"));
         assert!(inject(&out, "<header>H</header>", "<footer>F</footer>").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shell_uses_the_document_language_for_a_fixed_locale_alias()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::response::IntoResponse;
+
+        let registry = oteryn_ui::Registry::default();
+        for (document, request) in [("pl", "en"), ("en", "pl")] {
+            let path = "/legacy";
+            let chrome = registry.chrome(request, path, oteryn_ui::Account::Anonymous);
+            let response = axum::response::Html(format!(
+                "<!doctype html><html data-language='ignored' LANG = '{document}'><head><title>Legacy</title></head><body><main>Text</main></body></html>"
+            )).into_response();
+            let html = wrap_document(response, &registry, path, &chrome, |_| {}).await;
+            let bytes = axum::body::to_bytes(html.into_body(), WRAP_LIMIT).await?;
+            let body = std::str::from_utf8(&bytes)?;
+            assert!(body.contains(&format!("LANG = '{document}'")));
+            assert!(body.contains(&oteryn_ui::text(document, "skip")));
+            assert!(!body.contains(&oteryn_ui::text(request, "skip")));
+        }
         Ok(())
     }
 
@@ -796,6 +990,107 @@ mod response_tests {
         Ok(())
     }
 
+    #[test]
+    fn no_store_must_be_a_directive_not_quoted_text() {
+        for value in [
+            r#"private, ext="v,no-store,v""#,
+            r#"private, ext="escaped\",no-store,text""#,
+        ] {
+            assert!(!has_no_store(&header::HeaderValue::from_static(value)));
+        }
+        assert!(has_no_store(&header::HeaderValue::from_static(
+            r#"private, ext="v,no-store,v", NO-STORE"#
+        )));
+    }
+
+    #[tokio::test]
+    async fn unavailable_responses_preserve_cache_directives()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().connect_lazy("postgresql://localhost/unused")?;
+        let app = Router::new()
+            .route(
+                "/en/analytics/data",
+                get(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [
+                            (header::CACHE_CONTROL, "no-store, private"),
+                            (header::PRAGMA, "no-cache"),
+                        ],
+                    )
+                }),
+            )
+            .route(
+                "/en/private",
+                get(|| async {
+                    let mut headers = axum::http::HeaderMap::new();
+                    for value in ["private", "max-age=0"] {
+                        headers.append(
+                            header::CACHE_CONTROL,
+                            header::HeaderValue::from_static(value),
+                        );
+                    }
+                    (StatusCode::SERVICE_UNAVAILABLE, headers)
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Shell {
+                    registry: Registry::default(),
+                    sessions: SessionLayer::new(pool),
+                },
+                middleware,
+            ));
+        for accept in ["text/html", "application/json"] {
+            for (path, expected) in [
+                ("/en/analytics/data", &["no-store, private"][..]),
+                ("/en/private", &["private", "max-age=0", "no-store"][..]),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::get(path)
+                            .header(header::ACCEPT, accept)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let actual = response
+                    .headers()
+                    .get_all(header::CACHE_CONTROL)
+                    .iter()
+                    .map(|value| value.to_str())
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(actual, expected);
+                if path == "/en/analytics/data" {
+                    assert_eq!(response.headers()[header::PRAGMA], "no-cache");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn existing_no_store_is_not_duplicated() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("private"),
+        );
+        headers.append(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-cache, No-Store"),
+        );
+        super::ensure_no_store(&mut headers);
+        assert_eq!(
+            headers
+                .get_all(header::CACHE_CONTROL)
+                .iter()
+                .collect::<Vec<_>>(),
+            ["private", "no-cache, No-Store"],
+        );
+    }
+
     #[tokio::test]
     async fn public_refusals_are_documents_and_api_statuses_stay_intact()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -805,19 +1100,44 @@ mod response_tests {
             .route(
                 "/{lang}/cold",
                 get(|| async {
+                    let mut headers = axum::http::HeaderMap::new();
+                    for (name, value) in [
+                        (header::RETRY_AFTER, "17"),
+                        (header::CACHE_CONTROL, "private, no-cache"),
+                        (
+                            header::CACHE_CONTROL,
+                            r#"extension="a,no-store,b", max-age=0"#,
+                        ),
+                        (header::STRICT_TRANSPORT_SECURITY, "max-age=7"),
+                        (header::REFERRER_POLICY, "no-referrer"),
+                        (header::SET_COOKIE, "probe=value; Secure; HttpOnly"),
+                    ] {
+                        headers.append(name, axum::http::HeaderValue::from_static(value));
+                    }
+                    (StatusCode::SERVICE_UNAVAILABLE, headers, "")
+                }),
+            )
+            .route(
+                "/{lang}/refused",
+                get(|| async {
                     (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        [
-                            (header::RETRY_AFTER, "17"),
-                            (header::STRICT_TRANSPORT_SECURITY, "max-age=7"),
-                            (header::REFERRER_POLICY, "no-referrer"),
-                            (header::SET_COOKIE, "probe=value; Secure; HttpOnly"),
-                        ],
-                        "",
+                        StatusCode::UNAUTHORIZED,
+                        [(header::WWW_AUTHENTICATE, "Bearer")],
+                        "private unauthorized detail",
+                    )
+                })
+                .post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "private database detail") }),
+            )
+            .route("/api/refused", get(|| async { StatusCode::FORBIDDEN }))
+            .route(
+                "/oauth/authorize",
+                get(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({"error": "invalid_request"})),
                     )
                 }),
             )
-            .route("/api/refused", get(|| async { StatusCode::FORBIDDEN }))
             .route(
                 "/{lang}/account/privacy",
                 get(|| async { StatusCode::FORBIDDEN }).post(|| async { StatusCode::FORBIDDEN }),
@@ -830,6 +1150,48 @@ mod response_tests {
                 },
                 middleware,
             ));
+        let oauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/oauth/authorize")
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(oauth.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(oauth.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(oauth.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            axum::body::to_bytes(oauth.into_body(), WRAP_LIMIT).await?,
+            r#"{"error":"invalid_request"}"#,
+        );
+        for method in ["GET", "HEAD"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/en/cold")
+                        .header(header::ACCEPT, "application/json")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all(header::CACHE_CONTROL)
+                    .iter()
+                    .collect::<Vec<_>>(),
+                [
+                    "private, no-cache",
+                    r#"extension="a,no-store,b", max-age=0"#,
+                    "no-store"
+                ],
+            );
+            assert_eq!(response.headers()[header::RETRY_AFTER], "17");
+        }
         for lang in ["pl", "en"] {
             let response = app
                 .clone()
@@ -845,7 +1207,18 @@ mod response_tests {
                     .to_str()?
                     .starts_with("text/html")
             );
-            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all(header::CACHE_CONTROL)
+                    .iter()
+                    .collect::<Vec<_>>(),
+                [
+                    "private, no-cache",
+                    r#"extension="a,no-store,b", max-age=0"#,
+                    "no-store"
+                ],
+            );
             assert_eq!(
                 response.headers()[header::X_CONTENT_TYPE_OPTIONS],
                 "nosniff"
@@ -874,6 +1247,49 @@ mod response_tests {
             assert!(html.contains("id=\"portal-header\""));
             assert!(html.contains("class=\"foot foot-interior\""));
             assert!(html.contains("/static/thais/interior.css"));
+            for (method, status, title) in [
+                (
+                    axum::http::Method::GET,
+                    StatusCode::UNAUTHORIZED,
+                    if lang == "pl" {
+                        "Wymagane logowanie"
+                    } else {
+                        "Sign-in required"
+                    },
+                ),
+                (
+                    axum::http::Method::POST,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    if lang == "pl" {
+                        "Wystąpił błąd"
+                    } else {
+                        "Something went wrong"
+                    },
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(format!("/{lang}/refused"))
+                            .header(header::ACCEPT, "text/html")
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), status);
+                assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                if status == StatusCode::UNAUTHORIZED {
+                    assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+                }
+                let body = axum::body::to_bytes(response.into_body(), 100000).await?;
+                let body = std::str::from_utf8(&body)?;
+                assert!(body.contains("id=\"portal-header\""));
+                assert!(body.contains(&format!("<h1>{title}</h1>")));
+                assert!(!body.contains("private unauthorized detail"));
+                assert!(!body.contains("private database detail"));
+            }
             let response = app
                 .clone()
                 .oneshot(Request::get(format!("/{lang}/account/privacy")).body(Body::empty())?)
@@ -905,4 +1321,48 @@ mod response_tests {
         assert!(!response.headers().contains_key(header::CONTENT_TYPE));
         Ok(())
     }
+}
+
+pub(crate) fn ensure_no_store(headers: &mut axum::http::HeaderMap) {
+    let no_store = headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .any(has_no_store);
+    if !no_store {
+        headers.append(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+    }
+}
+
+fn has_no_store(value: &header::HeaderValue) -> bool {
+    let mut quoted = false;
+    let mut escaped = false;
+    value
+        .as_bytes()
+        .split(|byte| {
+            if escaped {
+                escaped = false;
+                return false;
+            }
+            match byte {
+                b'"' => quoted = !quoted,
+                b'\\' if quoted => escaped = true,
+                b',' if !quoted => return true,
+                _ => {}
+            }
+            false
+        })
+        .any(|directive| directive.trim_ascii().eq_ignore_ascii_case(b"no-store"))
+}
+
+/// A ticket mutation's conflict reason from the authorized, locked domain check.
+#[derive(Clone, Debug)]
+pub enum TicketConflict {
+    StaleVersion {
+        /// Server-built same-origin GET path of the current ticket form.
+        recovery_path: String,
+    },
+    State,
 }

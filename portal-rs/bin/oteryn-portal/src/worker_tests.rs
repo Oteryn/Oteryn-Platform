@@ -174,6 +174,156 @@ fn legacy_invitation_mail_pauses_and_defers_live_key_mismatch() -> TestResult {
 }
 
 #[tokio::test]
+async fn postgres_confirmed_character_expiry_runs_with_qualified_restore() -> TestResult {
+    const TEST: &str =
+        "worker::tests::postgres_confirmed_character_expiry_runs_with_qualified_restore";
+    const SCHEMA: &str = "PORTAL_TEST_ENFORCEMENT_EXPIRY_SCHEMA";
+    const RESTORE_IDENTITY: &str = "PORTAL_GAME_RESTORE_NOTICE_IDENTITY";
+    const APPLY: &[u8] = include_bytes!(
+        "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/command-apply.json"
+    );
+    const APPLIED: &[u8] = include_bytes!(
+        "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/result-applied.json"
+    );
+
+    if let Ok(schema) = std::env::var(SCHEMA) {
+        let options: sqlx::postgres::PgConnectOptions =
+            std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+        let pool = outbox::PgPoolOptions::new()
+            .connect_with(options.options([("search_path", schema)]))
+            .await?;
+        let mut registry = configured(pool.clone()).await?;
+        registry
+            .schedules
+            .retain(|kind, _| kind == ENFORCEMENT_EXPIRY_JOB);
+        registry.schedule(&pool).await?;
+        assert_eq!(registry.batch(&pool).await?, 1);
+        let done: bool = query_scalar("SELECT state='done' FROM outbox WHERE kind=$1")
+            .bind(ENFORCEMENT_EXPIRY_JOB)
+            .fetch_one(&pool)
+            .await?;
+        assert!(done, "expiry job must complete");
+        return Ok(());
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PostgreSQL required for confirmed expiry")?;
+    let receipt =
+        enforcement::Receipt::decode(&oteryn_internal_api::canonical::decode(APPLIED, 4096, 4)?)?;
+    let command: serde_json::Value = serde_json::from_slice(APPLY)?;
+    let account: Uuid = serde_json::from_value(command["account_id"].clone())?;
+    let character: Uuid = serde_json::from_value(command["character_id"].clone())?;
+    let decided: i64 = serde_json::from_value(command["decided_at_ms"].clone())?;
+    let expires: i64 = serde_json::from_value(command["expires_at_ms"].clone())?;
+    query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale)
+           VALUES ($1,'expiry@example.invalid','test-only','active','en')",
+    )
+    .bind(account)
+    .execute(&db.pool)
+    .await?;
+    query(
+        "INSERT INTO sanctions(id, account_id, category, status, public_reason,
+                effective_at, expires_at, created_by, enforcement_profile, enforcement_character_id)
+           VALUES ($1,$2,'restriction','active','Test restriction',to_timestamp($3::bigint/1000.0),
+                to_timestamp($4::bigint/1000.0),$2,'MUTE',$5)",
+    )
+    .bind(receipt.sanction_stream_id)
+    .bind(account)
+    .bind(decided)
+    .bind(expires)
+    .bind(character)
+    .execute(&db.pool)
+    .await?;
+    query(
+        "INSERT INTO support_enforcement_commands(position,operation_id,sanction_stream_id,
+                decision_revision,intent,profile,account_id,character_id,command,command_digest)
+           VALUES (1,$1,$2,1,'APPLY','MUTE',$3,$4,$5,$6)",
+    )
+    .bind(receipt.operation_id)
+    .bind(receipt.sanction_stream_id)
+    .bind(account)
+    .bind(character)
+    .bind(APPLY)
+    .bind(enforcement::digest(APPLY))
+    .execute(&db.pool)
+    .await?;
+    query("UPDATE support_enforcement_counter SET position=1 WHERE singleton")
+        .execute(&db.pool)
+        .await?;
+    query(
+        "INSERT INTO support_character_enforcement_decisions(sanction_id,decision_revision,
+                operation_id,profile,character_id,intent,reason_code,decided_at_ms,expires_at_ms)
+           VALUES ($1,1,$2,'MUTE',$3,'APPLY',7,$4,$5)",
+    )
+    .bind(receipt.sanction_stream_id)
+    .bind(receipt.operation_id)
+    .bind(character)
+    .bind(decided)
+    .bind(expires)
+    .execute(&db.pool)
+    .await?;
+    enforcement::ingest(&db.pool, &receipt, APPLIED).await?;
+    let armed: Option<i64> =
+        query_scalar("SELECT reconcile_at_ms FROM support_character_enforcement_decisions")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(armed, Some(expires));
+
+    for qualified in [false, true] {
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
+            .args(["--exact", TEST, "--nocapture"])
+            .env_clear()
+            .envs([
+                (SCHEMA, db.schema.as_str()),
+                ("OTERYN_ENV", "testing"),
+                ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
+                ("OTERYN_INTERNAL_TLS_CERT_FILE", "test-cert.pem"),
+                ("OTERYN_INTERNAL_TLS_KEY_FILE", "test-key.pem"),
+                ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "test-ca.pem"),
+                ("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true"),
+                ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn-game"),
+                ("PORTAL_GAME_ENFORCEMENT_ENABLED", "true"),
+                ("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#),
+                (enforcement::READER_IDENTITY, "reader.example.invalid"),
+                (enforcement::RESULTS_IDENTITY, "results.example.invalid"),
+            ])
+            .env(
+                "PORTAL_TEST_DATABASE_URL",
+                std::env::var("PORTAL_TEST_DATABASE_URL")?,
+            );
+        if qualified {
+            child.env(RESTORE_IDENTITY, "restore.example.invalid");
+        }
+        let output = child.output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let effects: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM support_enforcement_commands WHERE intent='EXPIRE'),
+                    (SELECT count(*) FROM audit_log WHERE action='game.enforcement.expiry_requested')",
+        ).fetch_one(&db.pool).await?;
+        let expected = i64::from(qualified);
+        assert_eq!(
+            effects,
+            (expected, expected),
+            "restore identity qualified: {qualified}"
+        );
+        query("DELETE FROM outbox WHERE kind=$1")
+            .bind(ENFORCEMENT_EXPIRY_JOB)
+            .execute(&db.pool)
+            .await?;
+    }
+    db.close().await
+}
+
+#[tokio::test]
 async fn enqueue_rolls_back_with_caller() -> TestResult {
     let Some(db) = Database::new().await? else {
         return Ok(());
@@ -289,32 +439,33 @@ async fn retry_then_dead_and_unknown_kind() -> TestResult {
 
 #[tokio::test]
 async fn rollback_worker_preserves_staff_invite_lease_and_refuses_unknown_kind() -> TestResult {
-    let Some(db) = Database::new().await? else {
-        return Ok(());
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let state = |id| {
+        outbox::query_as::<_, (String, i32, Option<String>, bool)>(
+            "SELECT state,attempts,last_error,leased_until IS NULL FROM outbox WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
     };
-    let invite = db.enqueue("email.staff-invite", "invite", 5).await?;
-    let unknown = db.enqueue("unknown.rollback", "unknown", 5).await?;
-
-    let registry = configured(db.pool.clone()).await?;
-    registry.batch(&db.pool).await?;
-
-    let invite_state: (String, i32, bool) =
-        outbox::query_as("SELECT state, attempts, leased_until IS NULL FROM outbox WHERE id=$1")
-            .bind(invite)
-            .fetch_one(&db.pool)
-            .await?;
-    let unknown_state: (String, i32, String) =
-        outbox::query_as("SELECT state, attempts, last_error FROM outbox WHERE id=$1")
-            .bind(unknown)
-            .fetch_one(&db.pool)
-            .await?;
-    db.close().await?;
-    assert_eq!(invite_state, ("pending".into(), 0, true));
-    assert_eq!(
-        unknown_state,
-        ("dead".into(), 1, "unknown job kind: unknown.rollback".into())
-    );
-    Ok(())
+    for (key, registry) in [
+        ("default", Registry::default()),
+        ("configured", configured(db.pool.clone()).await?),
+    ] {
+        let invite = db.enqueue("email.staff-invite", key, 5).await?;
+        let unknown = db.enqueue("unknown.rollback-test", key, 5).await?;
+        assert_eq!(registry.batch(&db.pool).await?, 1);
+        assert_eq!(state(invite).await?, ("pending".into(), 0, None, true));
+        assert_eq!(
+            state(unknown).await?,
+            (
+                "dead".into(),
+                1,
+                Some("unknown job kind: unknown.rollback-test".into()),
+                true
+            )
+        );
+    }
+    db.close().await
 }
 
 #[tokio::test]
@@ -1166,7 +1317,8 @@ async fn sixteen_locked_topups_finish_after_heartbeat_with_exhausted_handler_poo
         .options()
         .clone()
         .max_connections(16)
-        .min_connections(0)
+        // Open the handler connections before the lock-wait budgets begin.
+        .min_connections(16)
         .acquire_timeout(Duration::from_secs(5))
         .connect_with((*db.pool.connect_options()).clone())
         .await?;
@@ -1783,6 +1935,7 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         } else {
             let registry = configured(pool.clone()).await?;
             assert!(registry.handlers.contains_key("commerce.refund"));
+            assert!(registry.handlers.contains_key("operations.refresh-statistics"));
             registry.batch(&pool).await?;
             registry.batch(&pool).await?;
         }
@@ -1833,6 +1986,8 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         "wallet.top_up",
         "email.password-reset",
         "email.verify",
+        oteryn_admin::staff_invites::MAIL_KIND,
+        "operations.refresh-statistics",
         "email.account_exists",
         "notify.email",
         "bazaar.authority",
@@ -1870,6 +2025,15 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
             .fetch_one(&db.pool)
             .await?;
     assert_eq!(refund, ("pending".into(), 0));
+    let invite: (String, i32) = outbox::query_as("SELECT state,attempts FROM outbox WHERE kind=$1")
+        .bind(oteryn_admin::staff_invites::MAIL_KIND)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(invite, ("pending".into(), 0));
+    let statistics: (String, i32) = outbox::query_as(
+        "SELECT state,attempts FROM outbox WHERE kind='operations.refresh-statistics'",
+    ).fetch_one(&db.pool).await?;
+    assert_eq!(statistics, ("pending".into(), 0));
     let dead: i64 =
         query_scalar("SELECT count(*) FROM outbox WHERE state='dead' AND kind<>'unknown.audit3'")
             .fetch_one(&db.pool)
@@ -1882,6 +2046,7 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         .args(["--exact", test, "--nocapture"])
         .env("OTERYN_AUDIT3_REFUND_SCHEMA", &db.schema)
         .env("OTERYN_ADMIN_COMMERCE", "true")
+        .env("OTERYN_ADMIN_PANEL", "true")
         .env("OTERYN_REFUNDS_ENABLED", "true")
         .env("OTERYN_PAYMENTS_ENABLED", "true")
         .env("OTERYN_ENV", "testing")
@@ -1901,6 +2066,10 @@ async fn disabled_consumers_preserve_approved_refund_and_resume_once() -> TestRe
         .fetch_one(&db.pool)
         .await?;
     assert_eq!(state, "done");
+    let statistics: (String, i32) = outbox::query_as(
+        "SELECT state,attempts FROM outbox WHERE kind='operations.refresh-statistics'",
+    ).fetch_one(&db.pool).await?;
+    assert_eq!(statistics, ("done".into(), 1));
     assert!(matches!(
         crate::account_lifecycle_http::request_test_termination(&db.pool, buyer).await?,
         Err(oteryn_identity::termination::Error::UnknownState)
@@ -2277,6 +2446,7 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     use tracing_subscriber::{Layer, layer::SubscriberExt};
 
     const KIND: &str = "support.enforcement-result-overdue";
+    const LEGACY_KIND: &str = "support.enforcement.result-overdue";
     const ALARM: &str = "support.enforcement_result_overdue";
     const FLAG: &str = "PORTAL_GAME_ENFORCEMENT_ENABLED";
     const CHILD: &str = "PORTAL_TEST_ENFORCEMENT_ALARM_CHILD";
@@ -2329,15 +2499,19 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     let db = Database::new().await?.ok_or("PostgreSQL is required")?;
     let mut registry = configured(db.pool.clone()).await?;
     if mode.as_deref() == Some("off") {
-        assert!(!registry.schedules.contains_key(KIND));
-        assert!(!registry.handlers.contains_key(KIND));
-        assert!(registry.disabled.iter().any(|kind| kind == KIND));
+        for kind in [KIND, LEGACY_KIND] {
+            assert!(!registry.schedules.contains_key(kind));
+            assert!(!registry.handlers.contains_key(kind));
+            assert!(registry.disabled.iter().any(|disabled| disabled == kind));
+        }
         return db.close().await;
     }
     assert!(
         registry.schedules.contains_key(KIND),
         "enforcement alarm must be scheduled"
     );
+    assert!(!registry.schedules.contains_key(LEGACY_KIND));
+    assert!(registry.handlers.contains_key(LEGACY_KIND));
     registry.schedules.retain(|kind, _| kind == KIND);
     let alarms = Alarms::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(alarms.clone()))?;
@@ -2353,7 +2527,7 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
         (1027, late, 360, Some(("APPLIED", "OK"))),
         (1029, Uuid::now_v7(), 240, Some(("APPLIED", "OK"))),
         (
-            1028,
+            2116,
             Uuid::now_v7(),
             240,
             Some(("ACCEPTED_PENDING", "PENDING_RUNTIME")),
@@ -2435,7 +2609,7 @@ async fn configured_enforcement_alarm_reads_publication_and_current_results() ->
     // A fresh worker and an already queued legacy kind share the durable result.
     let restored_registry = configured(db.pool.clone()).await?;
     for registry in [&registry, &restored_registry] {
-        for kind in [KIND, "support.enforcement.result-overdue"] {
+        for kind in [KIND, LEGACY_KIND] {
             registry.handlers.get(kind).ok_or("missing overdue handler")?
                 .run(&Job { id: Uuid::now_v7(), kind: kind.into(), payload: "{}".into(), attempts: 1 })
                 .await?;
@@ -3047,6 +3221,20 @@ async fn token_retention_prunes_only_eligible_rows() -> TestResult {
     db.close().await
 }
 
+fn enforcement_test_exchange() -> [(&'static str, &'static str); 9] {
+    [
+        ("OTERYN_ENV", "testing"),
+        ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "oteryn:game:primary"),
+        ("PORTAL_GAME_RESTORE_NOTICE_IDENTITY", "restore.fixture.test"),
+        (enforcement::READER_IDENTITY, "reader.fixture.test"),
+        (enforcement::RESULTS_IDENTITY, "results.fixture.test"),
+        ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
+        ("OTERYN_INTERNAL_TLS_CERT_FILE", "fixture-cert.pem"),
+        ("OTERYN_INTERNAL_TLS_KEY_FILE", "fixture-key.pem"),
+        ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "fixture-ca.pem"),
+    ]
+}
+
 #[tokio::test]
 async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
     use oteryn_support::sanctions::enforcement::{
@@ -3062,6 +3250,7 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
             .env("PORTAL_TEST_ENFORCEMENT_MAINTENANCE_CHILD", "1")
             .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
             .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
+            .envs(enforcement_test_exchange())
             .output()?;
         assert!(
             output.status.success(),
@@ -3136,6 +3325,21 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
             .await?
             .is_some()
     );
+    let typed = Command {
+        operation_id: Uuid::now_v7(),
+        sanction_stream_id: Uuid::now_v7(),
+        account_id: Uuid::now_v7(),
+        ..commands[0].clone()
+    };
+    query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,$2,'fixture','active','en')")
+        .bind(typed.account_id).bind(format!("{}@fixture.test",typed.account_id))
+        .execute(&mut *tx).await?;
+    query("INSERT INTO support_enforcement_decisions
+           (id,account_id,character_id,profile,revision,command_revision,local_only,revoked,effective_at_ms,expires_at_ms,policy_revision,reason_code,public_reason)
+           VALUES($1,$2,$3,'MUTE',2,2,false,false,$4,$5,1,1,'Rule violation')")
+        .bind(typed.sanction_stream_id).bind(typed.account_id).bind(typed.character_id)
+        .bind(typed.effective_at_ms).bind(typed.expires_at_ms).execute(&mut *tx).await?;
+    assert!(record(&mut tx, &fixture_profiles, &typed).await?.is_some());
     tx.commit().await?;
 
     let accepted = &commands[1];
@@ -3226,6 +3430,396 @@ async fn configured_enforcement_maintenance_runs_due_work() -> TestResult {
             .await?,
         1
     );
+    let confirmed = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","#,
+            r#""sanction_stream_id":"{}","command_digest":"{}","receipt_revision":1,"#,
+            r#""state":"APPLIED","result_code":"OK","accepted_decision_revision":2,"#,
+            r#""stream_state":"ACTIVE","effective_until_ms":{},"runtime_effect":"ONLINE_APPLIED","#,
+            r#""capability_revision":"enforcement.1","recovery_generation":1,"decided_at_ms":{}}}"#,
+        ),
+        typed.operation_id, typed.sanction_stream_id, digest(&typed.encode()?), due_at, due_at - 30_000,
+    );
+    let receipt = Receipt::decode(&oteryn_internal_api::canonical::decode(confirmed.as_bytes(),1024,4)?)?;
+    ingest(&db.pool, &receipt, confirmed.as_bytes()).await?;
+    db.enqueue("support.enforcement.expire", "typed-expiry", 1).await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    assert!(query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM support_enforcement_commands
+                          WHERE sanction_stream_id=$1 AND intent='EXPIRE' AND decision_revision=2)")
+        .bind(typed.sanction_stream_id).fetch_one(&db.pool).await?);
+    db.close().await
+}
+
+#[tokio::test]
+async fn configured_typed_expiry_waits_for_restore_without_a_staff_listener() -> TestResult {
+    use oteryn_support::sanctions::enforcement::{Receipt, digest, ingest, record, reopen_in_tx};
+
+    const TEST: &str =
+        "worker::tests::configured_typed_expiry_waits_for_restore_without_a_staff_listener";
+    const CHILD: &str = "PORTAL_TEST_TYPED_EXPIRY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let database = std::env::var_os("PORTAL_TEST_DATABASE_URL").ok_or("PostgreSQL required")?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env_clear()
+            .env("PORTAL_TEST_DATABASE_URL", database)
+            .env(CHILD, "1")
+            .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
+            .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
+            .envs(enforcement_test_exchange())
+            .env("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let profiles = Profiles::parse(Some(r#"["MUTE"]"#))?;
+    let due_at: i64 =
+        query_scalar("SELECT floor(extract(epoch FROM now()-interval '5 minutes')*1000)::bigint")
+            .fetch_one(&db.pool)
+            .await?;
+    let due = Command {
+        operation_id: Uuid::now_v7(),
+        sanction_stream_id: Uuid::now_v7(),
+        intent: Intent::Apply,
+        profile: Profile::Mute,
+        decision_revision: 1,
+        prior_decision_revision: None,
+        policy_revision: 1,
+        account_id: Uuid::now_v7(),
+        character_id: Uuid::now_v7(),
+        effective_at_ms: Some(due_at - 120_000),
+        expires_at_ms: Some(due_at),
+        reason_code: Some(1),
+        decided_at_ms: due_at - 120_000,
+        audit_ref: Uuid::now_v7(),
+        correlation_id: Uuid::now_v7(),
+    };
+    // The due receipt survives the restore. A second stream needs a replacement.
+    let affected = Command {
+        operation_id: Uuid::now_v7(),
+        sanction_stream_id: Uuid::now_v7(),
+        expires_at_ms: Some(due_at + 900_000),
+        ..due.clone()
+    };
+    let mut tx = db.pool.begin().await?;
+    query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale)
+           VALUES($1,'typed-expiry@example.invalid','fixture','active','en')",
+    )
+    .bind(due.account_id)
+    .execute(&mut *tx)
+    .await?;
+    query(
+        "INSERT INTO sanctions(id,account_id,category,status,public_reason,effective_at,expires_at,
+                                created_by,enforcement_profile,enforcement_character_id)
+           VALUES($1,$2,'restriction','active','Rule violation',to_timestamp($3::float8/1000),
+                  to_timestamp($4::float8/1000),$2,'MUTE',$5)",
+    )
+    .bind(due.sanction_stream_id)
+    .bind(due.account_id)
+    .bind(due.decided_at_ms as f64)
+    .bind(due_at as f64)
+    .bind(due.character_id)
+    .execute(&mut *tx)
+    .await?;
+    query("INSERT INTO support_character_enforcement_decisions
+           (sanction_id,decision_revision,operation_id,profile,character_id,intent,reason_code,decided_at_ms,expires_at_ms)
+           VALUES($1,1,$2,'MUTE',$3,'APPLY',1,$4,$5)")
+        .bind(due.sanction_stream_id).bind(due.operation_id).bind(due.character_id)
+        .bind(due.decided_at_ms).bind(due_at).execute(&mut *tx).await?;
+    for command in [&due, &affected] {
+        assert!(record(&mut tx, &profiles, command).await?.is_some());
+    }
+    tx.commit().await?;
+
+    let receipt_bytes = |command: &Command, generation| -> Result<String, enforcement::Error> {
+        Ok(format!(
+            concat!(
+                r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","#,
+                r#""sanction_stream_id":"{}","command_digest":"{}","receipt_revision":1,"#,
+                r#""state":"APPLIED","result_code":"OK","accepted_decision_revision":1,"#,
+                r#""stream_state":"ACTIVE","effective_until_ms":{},"runtime_effect":"ONLINE_APPLIED","#,
+                r#""capability_revision":"enforcement.1","recovery_generation":{},"decided_at_ms":{}}}"#,
+            ),
+            command.operation_id,
+            command.sanction_stream_id,
+            digest(&command.encode()?),
+            command.expires_at_ms.ok_or(enforcement::Error::Invalid)?,
+            generation,
+            command.decided_at_ms,
+        ))
+    };
+    for (command, generation) in [(&due, 1), (&affected, 2)] {
+        let bytes = receipt_bytes(command, generation)?;
+        let receipt = Receipt::decode(&oteryn_internal_api::canonical::decode(
+            bytes.as_bytes(),
+            1024,
+            4,
+        )?)?;
+        ingest(&db.pool, &receipt, bytes.as_bytes()).await?;
+    }
+
+    let mut tx = db.pool.begin().await?;
+    let event: Uuid = query_scalar(
+        "INSERT INTO character_restore_notices(restore_event_id,notice_json,new_recovery_generation)
+         VALUES(uuidv7(),'{}','00000000000000000003') RETURNING restore_event_id",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(reopen_in_tx(&mut tx, event, 2, 3).await?, 1);
+    tx.commit().await?;
+
+    let registry = configured(db.pool.clone()).await?;
+    let expiry = registry
+        .handlers
+        .get(ENFORCEMENT_EXPIRY_JOB)
+        .ok_or("missing expiry handler")?;
+    let job = Job {
+        id: Uuid::now_v7(),
+        kind: ENFORCEMENT_EXPIRY_JOB.into(),
+        payload: "{}".into(),
+        attempts: 1,
+    };
+    let published = || {
+        query_scalar::<_, i64>(
+            "SELECT count(*) FROM support_enforcement_commands WHERE intent='EXPIRE'",
+        )
+    };
+    let timer = || {
+        query_scalar::<_, Option<i64>>(
+        "SELECT reconcile_at_ms FROM support_character_enforcement_decisions WHERE sanction_id=$1",
+    ).bind(due.sanction_stream_id)
+    };
+    expiry.run(&job).await?;
+    assert_eq!(published().fetch_one(&db.pool).await?, 0, "open notice");
+    assert_eq!(timer().fetch_one(&db.pool).await?, Some(due_at));
+
+    // The character-only receipt trigger can acknowledge a notice even though
+    // the enforcement participant has not received its terminal replacement.
+    query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp() WHERE restore_event_id=$1")
+        .bind(event).execute(&db.pool).await?;
+    expiry.run(&job).await?;
+    assert_eq!(
+        published().fetch_one(&db.pool).await?,
+        0,
+        "enforcement still open"
+    );
+    assert_eq!(timer().fetch_one(&db.pool).await?, Some(due_at));
+
+    let bytes = receipt_bytes(&affected, 3)?;
+    let receipt = Receipt::decode(&oteryn_internal_api::canonical::decode(
+        bytes.as_bytes(),
+        1024,
+        4,
+    )?)?;
+    ingest(&db.pool, &receipt, bytes.as_bytes()).await?;
+    expiry.run(&job).await?;
+    expiry.run(&job).await?;
+    assert_eq!(
+        published().fetch_one(&db.pool).await?,
+        1,
+        "reconciled notice"
+    );
+    assert_eq!(timer().fetch_one(&db.pool).await?, None);
+    assert_eq!(
+        query_scalar::<_, i64>(
+            "SELECT count(*) FROM audit_log
+            WHERE action='game.enforcement.expiry_requested' AND target=$1"
+        )
+        .bind(due.sanction_stream_id.to_string())
+        .fetch_one(&db.pool)
+        .await?,
+        1
+    );
+    db.close().await
+}
+
+#[tokio::test]
+async fn worker_expires_confirmed_sanctions_after_restore() -> TestResult {
+    use oteryn_support::sanctions::enforcement::{Receipt, digest, ingest, record, reopen_in_tx};
+
+    const TEST: &str =
+        "worker::tests::worker_expires_confirmed_sanctions_after_restore";
+    const CHILD: &str = "PORTAL_TEST_CHARACTER_EXPIRY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
+            .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
+            .envs(enforcement_test_exchange())
+            .env("PORTAL_GAME_RESTORE_NOTICE_ENABLED", "true")
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let fixture_profiles = Profiles::parse(Some(r#"["MUTE","JAIL"]"#))?;
+    let due_at: i64 =
+        query_scalar("SELECT floor(extract(epoch FROM now()-interval '5 minutes')*1000)::bigint")
+            .fetch_one(&db.pool)
+            .await?;
+    let account = Uuid::now_v7();
+    let mut tx = db.pool.begin().await?;
+    query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES($1,$2,'fixture','active','en')")
+        .bind(account)
+        .bind(format!("{account}@fixture.test"))
+        .execute(&mut *tx)
+        .await?;
+    let mut commands = Vec::new();
+    for profile in [Profile::Mute, Profile::Jail] {
+        let command = Command {
+            operation_id: Uuid::now_v7(),
+            sanction_stream_id: Uuid::now_v7(),
+            intent: Intent::Apply,
+            profile,
+            decision_revision: 1,
+            prior_decision_revision: None,
+            policy_revision: 1,
+            account_id: account,
+            character_id: Uuid::now_v7(),
+            effective_at_ms: Some(due_at - 120_000),
+            expires_at_ms: Some(due_at),
+            reason_code: Some(1),
+            decided_at_ms: due_at - 120_000,
+            audit_ref: Uuid::now_v7(),
+            correlation_id: Uuid::now_v7(),
+        };
+        query(
+            "WITH sanction AS (
+                INSERT INTO sanctions(id,account_id,category,status,public_reason,effective_at,
+                                      expires_at,created_by,enforcement_profile,enforcement_character_id)
+                VALUES ($1,$2,'restriction','active','Rule violation',to_timestamp($3::bigint::float8/1000),
+                        to_timestamp($4::bigint::float8/1000),$2,$5,$6)
+                RETURNING id
+             )
+             INSERT INTO support_character_enforcement_decisions
+                (sanction_id,decision_revision,operation_id,profile,character_id,intent,
+                 reason_code,decided_at_ms,expires_at_ms)
+             SELECT id,1,$7,$5,$6,'APPLY',1,$3,$4 FROM sanction",
+        )
+        .bind(command.sanction_stream_id)
+        .bind(command.account_id)
+        .bind(command.decided_at_ms)
+        .bind(due_at)
+        .bind(profile.as_str())
+        .bind(command.character_id)
+        .bind(command.operation_id)
+        .execute(&mut *tx)
+        .await?;
+        assert!(
+            record(&mut tx, &fixture_profiles, &command)
+                .await?
+                .is_some()
+        );
+        commands.push(command);
+    }
+    tx.commit().await?;
+
+    let confirm = async |command: &Command, generation| -> TestResult {
+        let bytes = format!(
+            concat!(
+                r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+                r#""command_digest":"{}","receipt_revision":1,"state":"APPLIED","result_code":"OK","#,
+                r#""accepted_decision_revision":1,"stream_state":"ACTIVE","effective_until_ms":{},"#,
+                r#""runtime_effect":"ONLINE_APPLIED","capability_revision":"enforcement.1","#,
+                r#""recovery_generation":{},"decided_at_ms":{}}}"#,
+            ),
+            command.operation_id,
+            command.sanction_stream_id,
+            digest(&command.encode()?),
+            due_at,
+            generation,
+            due_at - 30_000,
+        );
+        let receipt = Receipt::decode(&oteryn_internal_api::canonical::decode(
+            bytes.as_bytes(),
+            1024,
+            4,
+        )?)?;
+        ingest(&db.pool, &receipt, bytes.as_bytes()).await?;
+        Ok(())
+    };
+    for command in &commands {
+        confirm(command, 1).await?;
+    }
+
+    let event = Uuid::now_v7();
+    let mut tx = db.pool.begin().await?;
+    query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+        .fetch_one(&mut *tx)
+        .await?;
+    query("INSERT INTO character_restore_notices
+           (restore_event_id,notice_json,new_recovery_generation) VALUES($1,$2,'00000000000000000002')")
+        .bind(event)
+        .bind(format!(
+            r#"{{"contract_version":1,"operation":"PublishGameRestoreNoticeV1","source_authority":"oteryn-game/restore","restore_event_id":"{event}","restored_generation":"1","new_recovery_generation":"2","restore_point":"1792757050","backup_label":"worker-test"}}"#
+        ))
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(reopen_in_tx(&mut tx, event, 1, 2).await?, 2);
+    tx.commit().await?;
+
+    let registry = configured(db.pool.clone()).await?;
+    let run_expiry = async |key| -> TestResult {
+        db.enqueue(ENFORCEMENT_EXPIRY_JOB, key, 1).await?;
+        assert_eq!(registry.batch(&db.pool).await?, 1);
+        Ok(())
+    };
+    let expired = || {
+        outbox::query_as::<_, (Uuid, i64)>(
+            "SELECT sanction_stream_id,decision_revision FROM support_enforcement_commands
+             WHERE intent='EXPIRE'",
+        )
+        .fetch_all(&db.pool)
+    };
+
+    run_expiry("awaiting-restored-receipts").await?;
+    assert!(expired().await?.is_empty());
+    for command in &commands {
+        confirm(command, 2).await?;
+    }
+    // The restore endpoint acknowledges a reconciled notice on the next poll.
+    let mut tx = db.pool.begin().await?;
+    assert_eq!(
+        oteryn_support::sanctions::enforcement::outstanding_count_in_tx(&mut tx, event).await?,
+        0
+    );
+    query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp() WHERE restore_event_id=$1")
+        .bind(event)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    run_expiry("confirmed-after-restore").await?;
+    run_expiry("retry-after-expiry").await?;
+    assert_eq!(outbox::counts(&db.pool).await?.done, 3);
+    assert_eq!(expired().await?, [(commands[0].sanction_stream_id, 1)]);
+    assert!(
+        query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM support_enforcement_commands c
+             JOIN audit_log a ON a.id=(convert_from(c.command,'UTF8')::jsonb->>'audit_ref')::uuid
+             WHERE c.sanction_stream_id=$1 AND c.intent='EXPIRE' AND a.actor IS NULL
+               AND a.action='game.enforcement.expiry_requested' AND a.target=$1::uuid::text)",
+        )
+        .bind(commands[0].sanction_stream_id)
+        .fetch_one(&db.pool)
+        .await?
+    );
     db.close().await
 }
 
@@ -3268,6 +3862,229 @@ async fn configured_worker_schedules_and_cancels_unpaid_coin_orders() -> TestRes
          FROM coin_purchase_orders WHERE id=$1",
     ).bind(older).fetch_one(&db.pool).await?;
     assert_eq!((code.as_str(), checkout_url, audits), ("COIN_ORDER_CANCELLED", None, 1));
+    db.close().await
+}
+
+
+#[tokio::test]
+async fn configured_enforcement_alarm_scans_history_and_recovers_after_restart() -> TestResult {
+    use oteryn_internal_api::canonical;
+    use oteryn_support::sanctions::enforcement::{
+        Command, Intent, Profile, Receipt, digest, ingest,
+    };
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    const KIND: &str = "support.enforcement-result-overdue";
+    const LEGACY_KIND: &str = "support.enforcement.result-overdue";
+    const ALARM: &str = "support.enforcement_result_overdue";
+    const FLAG: &str = "PORTAL_GAME_ENFORCEMENT_ENABLED";
+    const CHILD: &str = "PORTAL_TEST_ENFORCEMENT_ALARM_CHILD";
+    const TEST: &str =
+        "worker::tests::configured_enforcement_alarm_scans_history_and_recovers_after_restart";
+    let mode = std::env::var(CHILD).ok();
+    if mode.is_none() {
+        if std::env::var_os("PORTAL_TEST_DATABASE_URL").is_none() {
+            eprintln!("SKIPPED PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
+            return Ok(());
+        }
+        for mode in ["true", "off"] {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, mode)
+                .env_remove(FLAG)
+                .envs((mode == "true").then_some((FLAG, mode)))
+                .output()?;
+            assert!(
+                output.status.success(),
+                "flag {mode}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
+        }
+        return Ok(());
+    }
+
+    #[derive(Clone, Default)]
+    struct Alarms(Arc<std::sync::Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> Layer<S> for Alarms {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().name() == ALARM
+                && let Ok(mut alarms) = self.0.lock()
+            {
+                event.record(
+                    &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                        if field.name() == "operation_ref" {
+                            alarms.push(format!("{value:?}"));
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let mut registry = configured(db.pool.clone()).await?;
+    if mode.as_deref() == Some("off") {
+        for kind in [KIND, LEGACY_KIND] {
+            assert!(!registry.schedules.contains_key(kind));
+            assert!(!registry.handlers.contains_key(kind));
+            assert!(registry.disabled.iter().any(|disabled| disabled == kind));
+        }
+        return db.close().await;
+    }
+    assert!(
+        registry.schedules.contains_key(KIND),
+        "enforcement alarm must be scheduled"
+    );
+    assert!(!registry.schedules.contains_key(LEGACY_KIND));
+    assert!(registry.handlers.contains_key(LEGACY_KIND));
+    registry.schedules.retain(|kind, _| kind == KIND);
+    let alarms = Alarms::default();
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(alarms.clone()))?;
+
+    let overdue = Uuid::now_v7();
+    let late_applied = Uuid::now_v7();
+    let late_pending = Uuid::now_v7();
+    let older_due: Vec<_> = (1..=64).map(|_| Uuid::now_v7()).collect();
+    let mut expected_scan: Vec<_> = older_due
+        .iter()
+        .chain([&overdue])
+        .map(Uuid::to_string)
+        .collect();
+    expected_scan.sort();
+    // Late receipts record their alarms during ingestion, before the worker scans.
+    let mut expected = expected_scan.clone();
+    expected.extend([late_applied.to_string(), late_pending.to_string()]);
+    expected.sort();
+    // Neither a page of settled history nor the former 64-row cursor limit
+    // should delay an alarm when all due candidates fit in one batch.
+    const SETTLED_HISTORY_AGE: i32 = 900;
+    let settled_history = (1i64..=1024).map(|position| {
+        (position, Uuid::now_v7(), SETTLED_HISTORY_AGE, Some(("APPLIED", "OK")))
+    });
+    let recent = (1025..=2048).map(|position| (position, Uuid::now_v7(), 0, None));
+    let older_due = (2049..=2112).zip(older_due).map(|(position, id)| (position, id, 600, None));
+    for (position, operation_id, age, result) in settled_history.chain(recent).chain(older_due).chain([
+        (2113, overdue, 300, None),
+        (2114, Uuid::now_v7(), 240, None),
+        (2115, late_applied, 300, Some(("APPLIED", "OK"))),
+        (2116, late_pending, 300, Some(("ACCEPTED_PENDING", "PENDING_RUNTIME"))),
+    ]) {
+        let command = Command {
+            operation_id,
+            sanction_stream_id: Uuid::now_v7(),
+            intent: Intent::Apply,
+            profile: Profile::Mute,
+            decision_revision: 1,
+            prior_decision_revision: None,
+            policy_revision: 1,
+            account_id: Uuid::now_v7(),
+            character_id: Uuid::now_v7(),
+            effective_at_ms: Some(1_700_000_000_000),
+            expires_at_ms: Some(1_700_003_600_000),
+            reason_code: Some(1),
+            decided_at_ms: 1_700_000_000_000,
+            audit_ref: Uuid::now_v7(),
+            correlation_id: Uuid::now_v7(),
+        };
+        let bytes = command.encode()?;
+        let command_digest = digest(&bytes);
+        query("INSERT INTO support_enforcement_commands
+            (position,operation_id,sanction_stream_id,decision_revision,intent,profile,account_id,
+             character_id,command,command_digest,created_at)
+            VALUES ($1,$2,$3,1,'APPLY','MUTE',$4,$5,$6,$7,statement_timestamp()-make_interval(secs=>$8))")
+            .bind(position).bind(operation_id).bind(command.sanction_stream_id)
+            .bind(command.account_id).bind(command.character_id).bind(bytes).bind(&command_digest)
+            .bind(f64::from(age)).execute(&db.pool).await?;
+        if let Some((state, code)) = result {
+            let receipt = include_str!(
+                "../../../../docs/contracts/fixtures/game-enforcement-wire-v1/result-applied.json"
+            )
+            .trim_end()
+            .replace(
+                "019a0000-0000-7000-8000-000000000101",
+                &operation_id.to_string(),
+            )
+            .replace(
+                "019a0000-0000-7000-8000-000000000201",
+                &command.sanction_stream_id.to_string(),
+            )
+            .replace(
+                "54184dd57a532cf775eb9096898f9ca22c2f258e33f5693afc3af40a3511035f",
+                &command_digest,
+            )
+            .replace("\"APPLIED\"", &format!("\"{state}\""))
+            .replace("\"OK\"", &format!("\"{code}\""));
+            let value = canonical::decode(receipt.as_bytes(), 1024, 4)?;
+            let decoded = Receipt::decode(&value)?;
+            if age == SETTLED_HISTORY_AGE {
+                query("INSERT INTO support_enforcement_results
+                    (operation_id, receipt_revision, state, terminal, result, result_digest, received_at)
+                    SELECT operation_id, $2, $3, $4, $5, $6, created_at + interval '1 minute'
+                    FROM support_enforcement_commands WHERE operation_id = $1")
+                    .bind(operation_id)
+                    .bind(decoded.receipt_revision)
+                    .bind(&decoded.state)
+                    .bind(decoded.terminal())
+                    .bind(receipt.as_bytes())
+                    .bind(digest(receipt.as_bytes()))
+                    .execute(&db.pool)
+                    .await?;
+            } else {
+                ingest(&db.pool, &decoded, receipt.as_bytes()).await?;
+            }
+        }
+    }
+    let journal = async || -> Result<_, sqlx::Error> {
+        let commands: Vec<serde_json::Value> = query_scalar(
+            "SELECT to_jsonb(c) FROM support_enforcement_commands c ORDER BY position",
+        )
+        .fetch_all(&db.pool)
+        .await?;
+        let results: Vec<serde_json::Value> = query_scalar(
+            "SELECT to_jsonb(r) FROM support_enforcement_results r ORDER BY operation_id,receipt_revision",
+        ).fetch_all(&db.pool).await?;
+        Ok((commands, results))
+    };
+    let before = journal().await?;
+    registry.schedule(&db.pool).await?;
+    assert_eq!(registry.batch(&db.pool).await?, 1);
+    let state: String =
+        query_scalar("SELECT state FROM outbox WHERE kind=$1 AND schedule_slot IS NOT NULL")
+            .bind(KIND)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(state, "done");
+    let logged = || -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut operations = alarms.0.lock().map_err(|_| "alarm capture lock poisoned")?.clone();
+        operations.sort();
+        Ok(operations)
+    };
+    assert_eq!(logged()?, expected_scan);
+    assert_eq!(journal().await?, before);
+
+    // A queued legacy invocation after a worker restart shares the same
+    // durable claim and cannot raise the alarm again.
+    let restarted = configured(db.pool.clone()).await?;
+    let legacy = db.enqueue(LEGACY_KIND, "queued-legacy-alarm", 1).await?;
+    assert_eq!(restarted.batch(&db.pool).await?, 1);
+    let state: String = query_scalar("SELECT state FROM outbox WHERE id = $1")
+        .bind(legacy)
+        .fetch_one(&db.pool)
+        .await?;
+    assert_eq!(state, "done");
+    let mut targets: Vec<String> = query_scalar("SELECT target FROM audit_log WHERE action = $1")
+        .bind(ALARM)
+        .fetch_all(&db.pool)
+        .await?;
+    targets.sort();
+    assert_eq!(targets, expected);
+    assert_eq!(logged()?, expected_scan);
+    assert_eq!(journal().await?, before);
     db.close().await
 }
 

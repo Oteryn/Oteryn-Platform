@@ -1,4 +1,5 @@
 title = Support and moderation
+password-confirmation = Confirm your password
 next = Next page
 internal = Internal staff note
 public = Public message
@@ -6,8 +7,11 @@ body = Message
 status = Status
 public_outcome = Public outcome
 moderator_notes = Private moderator notes
+close-report-notes-hint = Leave the notes field blank to keep the saved notes. To clear them, select the checkbox and leave the notes field blank.
+clear-report-notes = Clear private moderator notes
 clear_moderator_notes = Clear existing private notes
 appeal_status = Appeal status
+choose_decision = Choose a decision
 appeal_outcome = Public appeal outcome
 reply = Add reply or note
 ticket_status = Change ticket status
@@ -70,6 +74,7 @@ revoke_character_sanction = Revoke character sanction
 character-sanction-title = Character enforcement
 character_id = Target character UUID
 platform-decision = Platform decision
+game-confirmed-state = Confirmed Game state
 platform-local = Platform only · Not enforced in Game
 game-pending = Awaiting Game confirmation
 game-applied = Game applied the sanction
@@ -77,6 +82,50 @@ game-replaced = Game replaced the sanction
 game-revoked = Game revoked the sanction
 game-expired = Game confirmed the sanction expired
 game-rejected = Game rejected the command
+tickets-title = Ticket queue
+reports-title = Player reports
+sanctions-title = Platform sanctions
+previous = Previous page
+filter = Filter tickets
+all = All
+account = Account
+ticket-category-character = Character
+technical = Technical
+payment = Payment
+other = Other
+assigned-to = Assigned to
+unassigned = Unassigned
+assign_ticket = Assign ticket
+assignee = Staff account UUID (leave blank to assign to yourself)
+reason = Staff reason (up to 500 characters)
+private-reason = Private moderation reason
+link_sanction = Link Platform sanction
+verify_report_target = Verify reported account
+verified-target = Verified reported account
+report-target-account = Verified Platform account UUID
+linked-sanction = Linked Platform sanction
+sanction-id = Platform sanction UUID
+apply_sanction = Apply Platform sanction
+revoke_sanction = Revoke Platform sanction
+revocation-reason = Public reason for revocation
+duration_hours = Duration in hours (1–8760)
+error-conflict = The record changed or this action is no longer available. Reload the record and try again.
+error-queue-query = Check the page number and ticket filters.
+error-invalid = Check the submitted values and provide a reason.
+error-not-found = Support record not found.
+error-denied = You do not have permission for this action.
+error-unavailable = Support is temporarily unavailable.
+report-evidence = Report evidence
+escalate-report = Escalate for review
+dismiss-report = Dismiss report
+
+
+moderator_reason = Private reason
+
+
+enforcement-profile = Character restriction
+game-request = Latest Game request
+
 
 map-publication = Map publication
 game-confirmed = Decision confirmed by Game

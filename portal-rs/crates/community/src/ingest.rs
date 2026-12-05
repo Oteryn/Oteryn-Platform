@@ -244,9 +244,15 @@ async fn apply(db: &PgPool, p: &Publication) -> Result<&'static str, ApplyError>
         let epoch: String = row.try_get("epoch")?;
         let version: String = row.try_get("version")?;
         let payload: serde_json::Value = row.try_get("payload")?;
+        let legacy_profile =
+            family == "character_profile" && payload.get("source_authority").is_none();
+        let watermark: i64 = row.try_get("watermark")?;
         if p.watermark {
-            let watermark: i64 = row.try_get("watermark")?;
             if epoch == p.epoch && p.observed <= watermark {
+                if legacy_profile && p.observed == watermark {
+                    restore_profile_provenance(&mut tx, p).await?;
+                    tx.commit().await?;
+                }
                 return Ok("superseded");
             }
         } else {
@@ -256,6 +262,16 @@ async fn apply(db: &PgPool, p: &Publication) -> Result<&'static str, ApplyError>
             }
             if order.is_eq() {
                 return if payload == p.payload {
+                    Ok("accepted")
+                } else if legacy_profile && p.observed == watermark && {
+                    let mut authenticated_payload = p.payload.clone();
+                    authenticated_payload.as_object_mut().is_some_and(|object| {
+                        object.remove("source_authority");
+                        serde_json::Value::Object(object.clone()) == payload
+                    })
+                } {
+                    restore_profile_provenance(&mut tx, p).await?;
+                    tx.commit().await?;
                     Ok("accepted")
                 } else {
                     conflict(&mut tx, family, &p.subject, &p.epoch, &p.revision).await?;
@@ -277,6 +293,18 @@ async fn apply(db: &PgPool, p: &Publication) -> Result<&'static str, ApplyError>
  .bind(family).bind(&p.subject).bind(p.watermark).bind(&p.epoch).bind(&p.revision).bind(p.observed).bind(&p.payload).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok("accepted")
+}
+async fn restore_profile_provenance(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    publication: &Publication,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public_snapshots SET payload=$3 WHERE family='character_profile' AND subject=$1 AND is_watermark=$2")
+        .bind(&publication.subject)
+        .bind(publication.watermark)
+        .bind(&publication.payload)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 fn compare(a: &str, b: &str) -> std::cmp::Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))

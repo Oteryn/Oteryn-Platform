@@ -1,4 +1,4 @@
-use super::Error;
+use super::{EXPORT_MINUTE_QUOTA, Error, ExportScope};
 use crate::{
     audit::{self, AuditContext, Entry},
     rbac::{self, CheckContext, MutationCheck, Permission},
@@ -11,7 +11,6 @@ use uuid::Uuid;
 const VERSION: &str = "oteryn-audit-evidence-v1";
 const RETENTION_DAYS: i32 = 90;
 const MAX_ENTRIES: i32 = 25_000;
-const EXPORTS_PER_MINUTE: i64 = 5;
 
 #[derive(Deserialize, Serialize)]
 struct Record {
@@ -57,11 +56,11 @@ impl Record {
 }
 
 #[derive(Serialize)]
-struct Link {
+struct Link<'a> {
     sequence: usize,
     previous_hash: String,
     hash: String,
-    record: Record,
+    record: &'a Record,
 }
 
 #[derive(Serialize)]
@@ -69,7 +68,7 @@ struct Evidence<'a> {
     version: &'static str,
     day: &'a str,
     head: String,
-    entries: Vec<Link>,
+    entries: Vec<Link<'a>>,
 }
 
 pub(super) async fn window(pool: &PgPool) -> Result<(String, String), sqlx::Error> {
@@ -83,19 +82,21 @@ pub(super) async fn window(pool: &PgPool) -> Result<(String, String), sqlx::Erro
 }
 
 pub(super) async fn charge_export(pool: &PgPool, account: Uuid) -> Result<(), Error> {
+    let (name, limit) = EXPORT_MINUTE_QUOTA;
     let (count, retry_after): (i64, i64) = sqlx::query_as(
         "INSERT INTO web_rate_limits (limiter_name, key_hash, window_start, count)
-         VALUES ('audit-evidence-export', sha256(uuid_send($1)), date_trunc('minute', statement_timestamp()), 1)
+         VALUES ($3, sha256(uuid_send($1)), date_trunc('minute', statement_timestamp()), 1)
          ON CONFLICT (limiter_name, key_hash, window_start) DO UPDATE
          SET count = least(web_rate_limits.count + 1, $2 + 1)
          RETURNING count, greatest(1, ceil(extract(epoch FROM
              window_start + interval '1 minute' - statement_timestamp())))::bigint",
     )
     .bind(account)
-    .bind(EXPORTS_PER_MINUTE)
+    .bind(limit)
+    .bind(name)
     .fetch_one(pool)
     .await?;
-    if count > EXPORTS_PER_MINUTE {
+    if count > limit {
         return Err(Error::Limited(retry_after));
     }
     Ok(())
@@ -185,15 +186,18 @@ async fn load(connection: &mut PgConnection, day: &str) -> Result<Vec<Record>, E
         .collect()
 }
 
-fn chain(day: &str, records: Vec<Record>) -> Result<(Evidence<'_>, [u8; 32]), Error> {
+fn chain<'a>(
+    day: &'a str,
+    records: impl IntoIterator<Item = &'a Record>,
+) -> Result<(Evidence<'a>, [u8; 32]), Error> {
     let mut digest: [u8; 32] = Sha256::digest(format!("{VERSION}\n{day}")).into();
-    let mut entries = Vec::with_capacity(records.len());
+    let mut entries = Vec::new();
     for record in records {
         let previous_hash = format!("{:x}", sha2::digest::Output::<Sha256>::from(digest));
         let mut hash = Sha256::new();
         hash.update(previous_hash.as_bytes());
         hash.update(b"\n");
-        hash.update(serde_json_canonicalizer::to_vec(&record)?);
+        hash.update(serde_json_canonicalizer::to_vec(record)?);
         let next = hash.finalize();
         digest = next.into();
         entries.push(Link {
@@ -219,6 +223,7 @@ pub(super) async fn export(
     authority: &dyn MutationCheck,
     actor: CheckContext,
     day: &str,
+    scope: Option<ExportScope>,
 ) -> Result<Vec<u8>, Error> {
     let read_committed = sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
     let mut tx = pool.begin().await?;
@@ -239,12 +244,19 @@ pub(super) async fn export(
     let restricted = records
         .iter()
         .any(|record| record.action == audit::BINDING_ALARM_ACTION);
-    if restricted {
-        authority
+    let redact = if restricted {
+        match authority
             .check(&mut tx, actor, audit::BINDING_ALARM_PERMISSION)
-            .await?;
-    }
-    let (evidence, digest) = chain(day, records)?;
+            .await
+        {
+            Ok(()) => false,
+            Err(rbac::Error::Denied) if matches!(scope, Some(ExportScope::Visible)) => true,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        false
+    };
+    let (evidence, digest) = chain(day, &records)?;
     let count = i32::try_from(evidence.entries.len()).map_err(|_| Error::Limit)?;
     let stored: Option<(Vec<u8>, i32)> = sqlx::query_as(
         "SELECT head, entry_count FROM audit_evidence_seals WHERE day = $1::text::date",
@@ -269,6 +281,20 @@ pub(super) async fn export(
             .await?;
         }
     }
+    let visible = if redact {
+        Some(
+            chain(
+                day,
+                records
+                    .iter()
+                    .filter(|record| record.action != audit::BINDING_ALARM_ACTION),
+            )?
+            .0,
+        )
+    } else {
+        None
+    };
+    let download = visible.as_ref().unwrap_or(&evidence);
     let request_id = Uuid::now_v7();
     audit::append(
         &mut tx,
@@ -280,18 +306,18 @@ pub(super) async fn export(
             action: "audit.evidence.exported",
             target: day,
             before: serde_json::Value::Null,
-            after: serde_json::json!({"head": evidence.head, "entry_count": count}),
+            after: serde_json::json!({"head": download.head, "entry_count": download.entries.len()}),
         },
     )
     .await?;
-    let body = serde_json::to_vec(&evidence)?;
     for permission in PERMISSIONS
         .iter()
         .copied()
-        .chain(restricted.then_some(audit::BINDING_ALARM_PERMISSION))
+        .chain((restricted && !redact).then_some(audit::BINDING_ALARM_PERMISSION))
     {
         authority.check(&mut tx, actor, permission).await?;
     }
+    let body = serde_json::to_vec(download)?;
     tx.commit().await?;
     tracing::info!(
         target: "oteryn_admin::audit_anchor",

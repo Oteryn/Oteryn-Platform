@@ -1,4 +1,5 @@
 //! Staff surface. Authentication adapters are trusted server configuration, never request data.
+use crate::staff_actions;
 use crate::{
     audit::{self, AuditContext, Entry},
     hireling_status,
@@ -17,7 +18,8 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use oteryn_web::session::{BrowserSession, SessionLayer};
+use oteryn_ui::panels::{self, Panel as PanelKind};
+use oteryn_web::session::{BrowserSession, SessionLayer, SessionMutationDeadline};
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::PgPool;
@@ -157,6 +159,11 @@ impl PanelConfig {
             && hosts.next().is_none()
     }
 
+    fn landing_url(&self) -> Option<String> {
+        self.admin_panel
+            .then(|| format!("{}/admin", self.csrf_origin()))
+    }
+
     pub fn matches_authority(&self, authority: &str) -> bool {
         https_authority(&self.host)
             .zip(https_authority(authority))
@@ -192,7 +199,9 @@ pub(crate) struct Panel<I, A> {
     config: PanelConfig,
     /// Set for feature routes wrapped by [`guarded`]; the panel itself picks per path.
     required: Vec<Permission>,
+    use_any_permission: bool,
     players_enabled: bool,
+    grant_confirmation: bool,
     identity: I,
     pub(crate) auth: Arc<Authorizer<A>>,
     pub(crate) pool: PgPool,
@@ -206,10 +215,12 @@ pub(crate) fn config_from(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<PanelConfig, Box<dyn std::error::Error>> {
     let enabled = lookup("OTERYN_ADMIN_PANEL").is_some_and(|v| v == "true");
-    let host = lookup("OTERYN_ADMIN_HOST").unwrap_or_default();
-    if enabled && https_authority(&host).is_none() {
-        return Err("invalid admin host".into());
-    }
+    let host = if enabled {
+        let host = lookup("OTERYN_ADMIN_HOST").unwrap_or_default();
+        oteryn_web::staff_host::canonical_authority(&host).ok_or("invalid admin host")?
+    } else {
+        String::new()
+    };
     Ok(PanelConfig {
         admin_panel: enabled,
         host,
@@ -311,6 +322,126 @@ pub fn configured_guard_from(
     configured_guard_with_permissions(routes, pool, &[permission], lookup)
 }
 
+/// Protect game sanction confirmation with the permissions required for Support issuance.
+pub fn configured_enforcement_confirmation_guard(
+    routes: Router,
+    pool: PgPool,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    configured_guard_all(routes, pool, GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS)
+}
+
+const GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS: &[Permission] = &[
+    Permission::ManageSupportEnforcement,
+    Permission::GameSanctionRead,
+    Permission::GameSanctionEnforce,
+];
+
+/// Bound the preliminary session check for a native media form. The normal
+/// staff guard still validates the full CSRF token and audits rejected writes.
+#[derive(Clone)]
+pub struct MediaUploadPreflight {
+    sessions: SessionLayer,
+    pool: PgPool,
+    mfa_configured: bool,
+}
+
+impl std::fmt::Debug for MediaUploadPreflight {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MediaUploadPreflight")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadBodyAccess {
+    Short,
+    Authorized,
+    Denied,
+    MfaRequired,
+}
+
+impl MediaUploadPreflight {
+    pub fn configured_from(
+        pool: PgPool,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut sessions = SessionLayer::new(pool.clone());
+        sessions.csrf.trusted_origins = vec![config_from(lookup)?.csrf_origin()];
+        let mfa_configured = PortalIdentity::configured_from(pool.clone(), lookup)
+            .mfa
+            .is_some();
+        Ok(Self {
+            sessions,
+            pool,
+            mfa_configured,
+        })
+    }
+
+    pub async fn access(
+        &self,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<UploadBodyAccess, StatusCode> {
+        oteryn_web::csrf::verify_origin(headers, &self.sessions.csrf.trusted_origins)?;
+        if !headers.contains_key(header::ORIGIN) || !headers.contains_key(header::COOKIE) {
+            return Ok(UploadBodyAccess::Short);
+        }
+        let mut tx = self.pool.begin().await.map_err(upload_preflight_error)?;
+        sqlx::raw_sql("SET TRANSACTION READ ONLY; SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='2s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(upload_preflight_error)?;
+        let Some(session) =
+            oteryn_web::session::signed_in_session(&self.sessions, &mut tx, headers)
+                .await
+                .map_err(upload_preflight_error)?
+        else {
+            return Ok(UploadBodyAccess::Short);
+        };
+        let Some(account) = session.account_id().await else {
+            return Ok(UploadBodyAccess::Short);
+        };
+        let grant = session
+            .get_in(&mut tx, mfa_grant_key())
+            .await
+            .map_err(upload_preflight_error)?;
+        let Some(proof) = session_proof(&session, grant).await else {
+            return Ok(UploadBodyAccess::MfaRequired);
+        };
+        if !self.mfa_configured
+            || !crate::rbac::valid_durable_session_in(&mut tx, account, proof, None)
+                .await
+                .map_err(upload_preflight_error)?
+        {
+            return Ok(UploadBodyAccess::MfaRequired);
+        }
+        for permission in [Permission::Access, Permission::ManageMedia] {
+            match Authorizer::<PortalIdentity>::check_permission(&mut tx, account, permission).await
+            {
+                Ok(()) => {}
+                Err(Error::Storage(error)) => return Err(upload_preflight_error(error)),
+                Err(_) => return Ok(UploadBodyAccess::Denied),
+            }
+        }
+        tx.commit().await.map_err(upload_preflight_error)?;
+        Ok(UploadBodyAccess::Authorized)
+    }
+}
+
+fn upload_preflight_error(error: sqlx::Error) -> StatusCode {
+    match error {
+        sqlx::Error::Protocol(message) if message == "invalid session cookie" => {
+            StatusCode::BAD_REQUEST
+        }
+        sqlx::Error::Database(error)
+            if matches!(error.code().as_deref(), Some("55P03" | "57014")) =>
+        {
+            StatusCode::REQUEST_TIMEOUT
+        }
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
 fn configured_guard_with_permissions(
     routes: Router,
     pool: PgPool,
@@ -320,8 +451,10 @@ fn configured_guard_with_permissions(
     let identity = PortalIdentity::configured_from(pool.clone(), lookup);
     let auth = Authorizer::new(pool.clone(), identity.clone()).with_game_flags(
         crate::rbac::GamePermissionFlags {
-            enabled: permissions == [Permission::GameWorldRead]
-                && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"),
+            enabled: (permissions == [Permission::GameWorldRead]
+                && lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true"))
+                || (permissions == GAME_ENFORCEMENT_CONFIRMATION_PERMISSIONS
+                    && lookup("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() == Some("true")),
             deploy: false,
         },
     );
@@ -379,17 +512,70 @@ fn guarded_with_authorizer<I: StaffSession, A: AccountStateReader + 'static>(
     auth: Authorizer<A>,
     permissions: &[Permission],
 ) -> Router {
+    guarded_with_permission_mode(routes, pool, config, identity, auth, (permissions, false))
+}
+
+pub(crate) fn configured_guard_any_from(
+    routes: Router,
+    pool: PgPool,
+    permissions: &[Permission],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let identity = PortalIdentity::configured_from(pool.clone(), lookup);
+    Ok(guarded_any(
+        routes,
+        pool,
+        config_from(lookup)?,
+        identity.clone(),
+        identity,
+        permissions,
+    ))
+}
+
+pub(crate) fn guarded_any<I: StaffSession, A: AccountStateReader + 'static>(
+    routes: Router,
+    pool: PgPool,
+    config: PanelConfig,
+    identity: I,
+    accounts: A,
+    permissions: &[Permission],
+) -> Router {
+    let auth = Authorizer::new(pool.clone(), accounts);
+    guarded_with_permission_mode(routes, pool, config, identity, auth, (permissions, true))
+}
+
+fn guarded_with_permission_mode<I: StaffSession, A: AccountStateReader + 'static>(
+    routes: Router,
+    pool: PgPool,
+    config: PanelConfig,
+    identity: I,
+    auth: Authorizer<A>,
+    (permissions, use_any_permission): (&[Permission], bool),
+) -> Router {
     let mut session = SessionLayer::new(pool.clone());
+    if permissions.contains(&Permission::ManageSupportEnforcement) {
+        session = session.with_bounded_refresh();
+    }
     session.csrf.trusted_origins = vec![config.csrf_origin()];
-    let admin_csrf = session.csrf.clone();
     let state = Arc::new(Panel {
         config,
         required: permissions.to_vec(),
+        use_any_permission,
         players_enabled: false,
+        grant_confirmation: false,
         identity,
         auth: Arc::new(auth),
         pool,
     });
+    guard_routes(routes, session, state)
+}
+
+fn guard_routes<I: StaffSession, A: AccountStateReader + 'static>(
+    routes: Router,
+    session: SessionLayer,
+    state: Arc<Panel<I, A>>,
+) -> Router {
+    let admin_csrf = session.csrf.clone();
     routes
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -420,13 +606,35 @@ pub(crate) fn panel_router<I: StaffSession, A: AccountStateReader + 'static>(
     players_enabled: bool,
     console_enabled: bool,
 ) -> Router {
+    panel_router_with_confirmation(
+        pool,
+        config,
+        identity,
+        accounts,
+        players_enabled,
+        console_enabled,
+        oteryn_identity::navigation::sudo_enabled(),
+    )
+}
+
+pub(crate) fn panel_router_with_confirmation<I: StaffSession, A: AccountStateReader + 'static>(
+    pool: PgPool,
+    config: PanelConfig,
+    identity: I,
+    accounts: A,
+    players_enabled: bool,
+    console_enabled: bool,
+    grant_confirmation: bool,
+) -> Router {
     let mut session = SessionLayer::new(pool.clone());
     session.csrf.trusted_origins = vec![config.csrf_origin()];
     let admin_csrf = session.csrf.clone();
     let state = Arc::new(Panel {
         config,
         required: Vec::new(),
+        use_any_permission: false,
         players_enabled,
+        grant_confirmation,
         identity,
         auth: Arc::new(Authorizer::new(pool.clone(), accounts).with_game_flags(
             crate::rbac::GamePermissionFlags {
@@ -501,6 +709,7 @@ pub(crate) fn panel_router<I: StaffSession, A: AccountStateReader + 'static>(
             session,
             oteryn_web::session::middleware,
         ))
+        .route_layer(Extension(oteryn_web::csrf::LocalizedRefusal))
         .route_layer(axum::Extension(admin_csrf))
         .route_layer(middleware::from_fn_with_state(state.clone(), host::<I, A>))
         .with_state(state)
@@ -550,7 +759,6 @@ pub(crate) async fn host_guard(
             "max-age=63072000; includeSubDomains",
         ),
         ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "strict-origin-when-cross-origin"),
         (
             "permissions-policy",
             "camera=(), microphone=(), geolocation=()",
@@ -568,6 +776,16 @@ pub(crate) async fn host_guard(
             .headers_mut()
             .insert(name, axum::http::HeaderValue::from_static(value));
     }
+    let headers = response.headers_mut();
+    if headers
+        .get(header::REFERRER_POLICY)
+        .is_none_or(|policy| policy != "no-referrer" && policy != "same-origin")
+    {
+        headers.insert(
+            header::REFERRER_POLICY,
+            axum::http::HeaderValue::from_static("strict-origin-when-cross-origin"),
+        );
+    }
     if private {
         response.headers_mut().insert(
             header::PRAGMA,
@@ -576,7 +794,7 @@ pub(crate) async fn host_guard(
     }
     response
 }
-/// Accept only origin-relative admin paths that stay under /admin after URL normalization.
+/// Accept origin-relative paths under `/admin` and localized staff role confirmation routes.
 pub fn admin_return_path(target: &str) -> Option<&str> {
     // Keep the session value within its storage budget even after JSON escaping.
     if target.len() > 4096
@@ -589,7 +807,11 @@ pub fn admin_return_path(target: &str) -> Option<&str> {
     let path = uri.path();
     if uri.scheme().is_some()
         || uri.authority().is_some()
-        || !(path == "/admin" || path.starts_with("/admin/"))
+        || !(path.starts_with("/admin/")
+            || matches!(
+                path,
+                "/admin" | "/en/admin/roles/confirm" | "/pl/admin/roles/confirm"
+            ))
     {
         return None;
     }
@@ -599,6 +821,39 @@ pub fn admin_return_path(target: &str) -> Option<&str> {
     }
     let path = path.replace("%2e", ".");
     (!path.split('/').any(|segment| matches!(segment, "." | ".."))).then_some(target)
+}
+
+#[derive(Deserialize)]
+struct StaffRefusalLocale {
+    lang: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "admin/mfa_refusal.html", config = "src/web_askama.toml")]
+struct StaffMfaRefusal {
+    lang: &'static str,
+    title: String,
+}
+
+pub fn staff_mfa_refusal(request: &Request) -> Response {
+    let locale = Query::<StaffRefusalLocale>::try_from_uri(request.uri()).ok();
+    let lang = match locale
+        .as_ref()
+        .and_then(|Query(locale)| locale.lang.as_deref())
+    {
+        Some("pl") => "pl",
+        Some("en") => "en",
+        _ => page_language(request.headers(), request.extensions().get()),
+    };
+    let page = StaffMfaRefusal {
+        lang,
+        title: text(lang, "mfa"),
+    };
+    (
+        [(header::CONTENT_LANGUAGE, lang)],
+        oteryn_web::render_form_refusal(StatusCode::FORBIDDEN, &page),
+    )
+        .into_response()
 }
 
 async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
@@ -617,20 +872,27 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         {
             return Redirect::to(&format!("/login?{query}")).into_response();
         }
-        return Redirect::to("/login?next=%2Fadmin").into_response();
+        return Redirect::to(oteryn_web::staff_host::DASHBOARD_LOGIN_PATH).into_response();
     };
     if !identity.mfa_satisfied {
-        let lang = language(request.headers());
-        return (StatusCode::FORBIDDEN, axum::response::Html(format!("<html lang=\"{lang}\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><main><h1>{}</h1></main></html>", text(lang, "mfa")))).into_response();
+        return staff_mfa_refusal(&request);
     }
-    let proof = match (
-        session.identity_hash().await,
-        session
-            .get(oteryn_web::session::SessionKey::<String>::new(
-                oteryn_identity::mfa::SESSION_GRANT_KEY,
-            ))
-            .await,
-    ) {
+    let deadline = request
+        .extensions()
+        .get::<oteryn_web::session::SessionMutationDeadline>()
+        .cloned();
+    let grant = match read_request(
+        deadline.as_ref(),
+        session.get(oteryn_web::session::SessionKey::<String>::new(
+            oteryn_identity::mfa::SESSION_GRANT_KEY,
+        )),
+    )
+    .await
+    {
+        Ok(grant) => grant,
+        Err(status) => return status.into_response(),
+    };
+    let proof = match (session.identity_hash().await, grant) {
         (Some(hash), Ok(Some(grant))) => {
             use sha2::{Digest, Sha256};
             hash.try_into()
@@ -686,16 +948,33 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
     } else {
         configured_permissions
     };
-    for required in std::iter::once(Permission::Access).chain(permissions.iter().copied()) {
-        if let Err(error) = s.auth.check(context, required).await {
-            if matches!(error, Error::Storage(_)) {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let authorization = async {
+        s.auth.check(context, Permission::Access).await?;
+        if s.use_any_permission {
+            s.auth.check_any(context, permissions).await?;
+        } else {
+            for &permission in permissions {
+                s.auth.check(context, permission).await?;
             }
-            return match refusal(&s.pool, context.account, request.uri().path()).await {
-                Ok(()) => StatusCode::FORBIDDEN.into_response(),
-                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            };
         }
+        Ok::<_, Error>(())
+    }
+    .await;
+    if let Err(error) = authorization {
+        if matches!(error, Error::Storage(_)) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        return match refusal(
+            &s.pool,
+            context.account,
+            request.uri().path(),
+            deadline.as_ref(),
+        )
+        .await
+        {
+            Ok(()) => StatusCode::FORBIDDEN.into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
     }
     if configured_permissions.is_empty() && request.uri().path() == crate::charts::PAGE {
         let export = s
@@ -713,8 +992,90 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         .insert(crate::rbac::MutationAuthorization::new(s.auth.clone()));
     next.run(request).await
 }
-async fn refusal(pool: &PgPool, actor: Uuid, target: &str) -> Result<(), Error> {
-    let mut tx = pool.begin().await?;
+pub(crate) async fn staff_context(
+    session: &BrowserSession,
+    identity: StaffIdentity,
+) -> CheckContext {
+    let grant = session.get(mfa_grant_key()).await.ok().flatten();
+    CheckContext {
+        account: identity.account,
+        require_staff_mfa: true,
+        mfa_verified: identity.mfa_satisfied,
+        session_proof: session_proof(session, grant).await,
+    }
+}
+
+fn mfa_grant_key() -> oteryn_web::session::SessionKey<String> {
+    oteryn_web::session::SessionKey::new(oteryn_identity::mfa::SESSION_GRANT_KEY)
+}
+
+async fn session_proof(
+    session: &BrowserSession,
+    grant: Option<String>,
+) -> Option<crate::rbac::SessionProof> {
+    use sha2::{Digest, Sha256};
+    let grant = grant?;
+    Some(crate::rbac::SessionProof {
+        session_hash: session.identity_hash().await?.try_into().ok()?,
+        grant_hash: Sha256::digest(grant.as_bytes()).into(),
+    })
+}
+
+/// Presentation check for the shared account menu.
+pub fn configured_dashboard_link(
+    pool: PgPool,
+) -> Result<Option<oteryn_web::chrome::StaffDashboard>, Box<dyn std::error::Error>> {
+    let Some(url) = config_from_env()?.landing_url() else {
+        return Ok(None);
+    };
+    let auth = Arc::new(Authorizer::new(
+        pool.clone(),
+        PortalIdentity::configured(pool),
+    ));
+    Ok(Some(oteryn_web::chrome::StaffDashboard {
+        url,
+        allows: Arc::new(move |account| {
+            let auth = auth.clone();
+            Box::pin(async move {
+                auth.check(
+                    CheckContext {
+                        require_staff_mfa: false,
+                        ..CheckContext::new(account)
+                    },
+                    Permission::Access,
+                )
+                .await
+                .is_ok()
+            })
+        }),
+    }))
+}
+
+pub(crate) async fn read_request<T>(
+    deadline: Option<&SessionMutationDeadline>,
+    read: impl Future<Output = T>,
+) -> Result<T, StatusCode> {
+    match deadline {
+        Some(deadline) => deadline.read_request(read).await,
+        None => Ok(read.await),
+    }
+}
+
+async fn refusal(
+    pool: &PgPool,
+    actor: Uuid,
+    target: &str,
+    deadline: Option<&SessionMutationDeadline>,
+) -> Result<(), Error> {
+    let target = if target.starts_with(audit::EDITORIAL_PAGE_PATH_PREFIX) {
+        audit::EDITORIAL_PAGE_ROUTE
+    } else {
+        target
+    };
+    let mut tx = match deadline {
+        Some(deadline) => deadline.begin(pool).await?,
+        None => pool.begin().await?,
+    };
     audit::append(
         &mut tx,
         Entry {
@@ -729,6 +1090,9 @@ async fn refusal(pool: &PgPool, actor: Uuid, target: &str) -> Result<(), Error> 
         },
     )
     .await?;
+    if deadline.is_some() && !oteryn_db::transaction::arm_commit(&mut tx, None).await? {
+        return Err(sqlx::Error::PoolTimedOut.into());
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -794,6 +1158,7 @@ pub(crate) fn message(
         .map(|p| bundle.format_pattern(p, None, &mut vec![]).into_owned())
         .unwrap_or_default()
 }
+
 pub(crate) fn locale_source(lang: &str) -> &'static str {
     if lang == "en" {
         include_str!("../../../templates/admin/en.ftl")
@@ -854,6 +1219,11 @@ struct Page {
     account_label: String,
     role_label: String,
     grant: String,
+    can_grant: bool,
+    reason_label: String,
+    reason_assignment: String,
+    step_up_label: String,
+    navigation: Vec<panels::Link>,
     revoke: String,
     csrf: String,
     roles: Vec<(Uuid, String)>,
@@ -864,6 +1234,15 @@ struct Page {
     translations: fluent_bundle::FluentBundle<fluent_bundle::FluentResource>,
 }
 impl Page {
+    fn has_panel_link(&self, href: &str) -> bool {
+        self.navigation.iter().any(|link| {
+            link.url
+                .split_once('?')
+                .map_or(link.url.as_str(), |(path, _)| path)
+                == href
+        })
+    }
+
     fn text(&self, key: &str) -> String {
         message(&self.translations, key)
     }
@@ -1176,6 +1555,63 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         },
         None => Vec::new(),
     };
+    let mut registry = panels::Registry::default();
+    for &(route, label, permission, flag) in crate::rbac::ADMIN_PANEL_SECTIONS {
+        registry.register(
+            flag.is_none_or(|key| std::env::var(key).as_deref() == Ok("true"))
+                && s.auth.check(context, permission).await.is_ok(),
+            panels::Entry {
+                panel: PanelKind::Admin,
+                route,
+                label,
+                permission: panels::Permission::Staff(permission.as_str()),
+            },
+        );
+    }
+    if std::env::var("OTERYN_ADMIN_ANALYTICS_PRESENT").as_deref() == Ok("true") {
+        let analytics_auth = crate::analytics::web::view_authorizer(
+            s.pool.clone(),
+            PortalIdentity::configured(s.pool.clone()),
+            true,
+        );
+        if let Some(permission) =
+            crate::analytics::web::view_permission(&analytics_auth, context).await
+        {
+            registry.register(
+                true,
+                panels::Entry {
+                    panel: PanelKind::Admin,
+                    route: crate::analytics::web::OVERVIEW_ROUTE,
+                    label: "ops-analytics",
+                    permission: panels::Permission::Staff(permission.as_str()),
+                },
+            );
+        }
+    }
+    if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true") {
+        let game_auth = Authorizer::new(s.pool.clone(), PortalIdentity::configured(s.pool.clone()))
+            .with_game_flags(crate::rbac::GamePermissionFlags {
+                enabled: true,
+                deploy: false,
+            });
+        for &(_, _, permission, _) in crate::rbac::GM_PANEL_SECTIONS {
+            if game_auth.check(context, permission).await.is_ok() {
+                registry.register(
+                    true,
+                    panels::Entry {
+                        panel: PanelKind::Admin,
+                        route: PanelKind::Gm.root(),
+                        label: PanelKind::Gm.label(),
+                        permission: panels::Permission::Staff(permission.as_str()),
+                    },
+                );
+                break;
+            }
+        }
+    }
+    let can_grant = s.grant_confirmation
+        && manage
+        && s.auth.check(context, Permission::GrantRoles).await.is_ok();
     let Some(translations) = messages(lang) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
@@ -1200,6 +1636,20 @@ async fn page<I: StaffSession, A: AccountStateReader>(
         operational_mail_link,
         players_label: tr("players"),
         players: s.players_enabled && support,
+        can_grant,
+        reason_assignment: tr("role-reason-assignment"),
+        reason_label: tr("role-reason"),
+        step_up_label: tr("role-step-up"),
+        navigation: registry
+            .links(PanelKind::Admin, lang, |_| true)
+            .into_iter()
+            .map(|mut link| {
+                if link.url == "/admin/roles" {
+                    link.url = format!("/admin/roles?lang={lang}");
+                }
+                link
+            })
+            .collect(),
         errors_label,
         client_build_link,
         world_daily_link,
@@ -1311,31 +1761,95 @@ struct RoleForm {
     #[serde(default)]
     permissions: String,
     #[serde(default)]
+    reason: String,
+    #[serde(default)]
     grant_request: Uuid,
     #[serde(default)]
     version: i32,
 }
-async fn change<I: StaffSession, A: AccountStateReader>(
+async fn change<I: StaffSession, A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<I, A>>>,
     Extension(context): Extension<CheckContext>,
-    grant_flag: Option<Extension<PrivilegedGrantsEnabled>>,
-    Form(form): Form<RoleForm>,
+    (grant_flag, Extension(authority), csrf): (
+        Option<Extension<PrivilegedGrantsEnabled>>,
+        Extension<crate::rbac::MutationAuthorization>,
+        Option<Extension<oteryn_web::csrf::Verified>>,
+    ),
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
+    headers: axum::http::HeaderMap,
+    form: Result<Form<RoleForm>, axum::extract::rejection::FormRejection>,
 ) -> Response {
+    let localized = |status: StatusCode| {
+        (
+            status,
+            oteryn_web::negotiate(&headers).text(&format!("error-{}-description", status.as_u16())),
+        )
+            .into_response()
+    };
+    let invalid = || localized(StatusCode::BAD_REQUEST);
+    let standalone = chrome.is_none();
+    let fallback = oteryn_ui::Registry::default().chrome(
+        language(&headers),
+        "/admin/roles",
+        oteryn_ui::Account::Anonymous,
+    );
+    let chrome = chrome
+        .as_ref()
+        .map_or(&fallback, |Extension(chrome)| chrome);
+    let Form(form) = match form {
+        Ok(form) => form,
+        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            if standalone {
+                return localized(StatusCode::UNPROCESSABLE_ENTITY);
+            }
+            return staff_actions::Error::Invalid.response(chrome);
+        }
+        Err(error) => return error.into_response(),
+    };
+    let csrf = csrf.map(|Extension(proof)| proof);
+    if let Err(error) = staff_actions::verify_session(context, csrf) {
+        return error.response(chrome);
+    }
+    let guard = staff_actions::Guard {
+        actor: context,
+        authority: &authority,
+        csrf,
+    };
     let result = match form.action.as_str() {
         "request-grant" | "approve-grant" if grant_flag.is_none() => {
             return StatusCode::NOT_FOUND.into_response();
         }
-        "request-grant" => {
-            s.auth
-                .request_privileged_grant(context, form.account, form.role, form.request_key)
-                .await
+        "request-grant" | "approve-grant" => {
+            let reason =
+                match staff_actions::validated_code(&form.reason, &[staff_actions::ROLE_REASON]) {
+                    Ok(reason) => reason,
+                    Err(error) => return error.response(chrome),
+                };
+            if form.action == "request-grant" {
+                s.auth
+                    .request_privileged_grant(
+                        context,
+                        form.account,
+                        form.role,
+                        reason,
+                        form.request_key,
+                    )
+                    .await
+            } else {
+                s.auth
+                    .approve_privileged_grant(context, form.grant_request, form.version, reason)
+                    .await
+            }
         }
-        "approve-grant" => {
-            s.auth
-                .approve_privileged_grant(context, form.grant_request, form.version)
-                .await
-        }
-        "create" | "set-permissions" => {
+        "create" | "create-grant-role" | "set-permissions" => {
+            let reason = if form.reason.trim().is_empty() {
+                None
+            } else {
+                match staff_actions::validated_code(&form.reason, &[staff_actions::ROLE_REASON]) {
+                    Ok(reason) => Some(reason),
+                    Err(error) => return error.response(chrome),
+                }
+            };
             let permissions: Result<Vec<Permission>, _> = form
                 .permissions
                 .split(|c: char| c.is_whitespace() || c == ',')
@@ -1343,50 +1857,120 @@ async fn change<I: StaffSession, A: AccountStateReader>(
                 .map(str::parse)
                 .collect();
             let Ok(permissions) = permissions else {
-                return StatusCode::BAD_REQUEST.into_response();
+                return invalid();
             };
-            let change = if form.action == "create" {
-                Change::CreateRole {
-                    key: &form.key,
-                    permissions: &permissions,
+            if form.action != "set-permissions"
+                && (form.action == "create-grant-role")
+                    != permissions.contains(&Permission::GrantRoles)
+            {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            let change = if form.action == "set-permissions" {
+                if form.role.is_nil() {
+                    return invalid();
                 }
-            } else {
                 Change::SetPermissions {
                     role: form.role,
                     permissions: &permissions,
                 }
+            } else {
+                Change::CreateRole {
+                    key: &form.key,
+                    permissions: &permissions,
+                }
             };
             s.auth
-                .change_from_panel(context, Uuid::now_v7(), change)
+                .change_from_panel_with_reason(
+                    context,
+                    Uuid::now_v7(),
+                    change,
+                    reason,
+                    s.grant_confirmation,
+                )
                 .await
                 .map(|_| ())
         }
-        "grant" if !form.account.is_nil() && !form.role.is_nil() => s
-            .auth
-            .change_from_panel(
-                context,
-                Uuid::now_v7(),
-                Change::Grant {
-                    account: form.account,
-                    role: form.role,
+        "grant" => {
+            if !s.grant_confirmation {
+                return staff_actions::Error::Forbidden.response(chrome);
+            }
+            if form.account.is_nil() || form.role.is_nil() {
+                return invalid();
+            }
+            let grant_action = staff_actions::Action {
+                permission: Permission::GrantRoles,
+                reason: &form.reason,
+                reason_codes: &[staff_actions::ROLE_REASON],
+                step_up: staff_actions::StepUp::RecentPassword,
+            };
+            use staff_actions::AuditChange;
+            let auth = s.auth.clone();
+            let result = staff_actions::run(
+                &s.pool,
+                guard,
+                grant_action,
+                || Ok((vec![form.account], (form.account, form.role))),
+                move |connection, (account, role)| {
+                    Box::pin(async move {
+                        let granted = auth
+                            .grant_from_staff_action(connection, context, account, role)
+                            .await?;
+                        Ok(granted.then_some(AuditChange::RoleGrant { account, role }))
+                    })
                 },
             )
-            .await
-            .map(|_| ()),
-        "revoke" => revoke(&s, context, form.account, form.role).await,
+            .await;
+            return match result {
+                Ok(()) => Redirect::to("/admin/roles").into_response(),
+                Err(staff_actions::Error::Forbidden) => {
+                    match refusal(&s.pool, context.account, "/admin/roles", None).await {
+                        Ok(()) => staff_actions::Error::Forbidden.response(chrome),
+                        Err(_) => staff_actions::Error::Unavailable.response(chrome),
+                    }
+                }
+                result => staff_action_response(&s.pool, context.account, result, chrome).await,
+            };
+        }
+        "revoke" => {
+            let reason =
+                match staff_actions::validated_code(&form.reason, &[staff_actions::ROLE_REASON]) {
+                    Ok(reason) => reason,
+                    Err(error) => return error.response(chrome),
+                };
+            revoke(&s, context, form.account, form.role, reason).await
+        }
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
     match result {
         Ok(()) => Redirect::to("/admin/roles").into_response(),
-        Err(Error::Denied) => match refusal(&s.pool, context.account, "/admin/roles").await {
+        Err(Error::Denied) => match refusal(&s.pool, context.account, "/admin/roles", None).await {
             Ok(()) => StatusCode::FORBIDDEN.into_response(),
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
-        Err(Error::InvalidInput | Error::RoleNotFound) => StatusCode::BAD_REQUEST.into_response(),
+        Err(Error::InvalidInput | Error::RoleNotFound) => invalid(),
         Err(Error::Conflict) => StatusCode::CONFLICT.into_response(),
+        Err(Error::ReasonRequired) => staff_actions::Error::Reason.response(chrome),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
+async fn staff_action_response(
+    pool: &PgPool,
+    actor: Uuid,
+    result: Result<(), staff_actions::Error>,
+    chrome: &oteryn_ui::Chrome,
+) -> Response {
+    match result {
+        Ok(()) => Redirect::to("/admin/roles").into_response(),
+        Err(error @ (staff_actions::Error::Forbidden | staff_actions::Error::StepUp)) => {
+            match refusal(pool, actor, "/admin/roles", None).await {
+                Ok(()) => error.response(chrome),
+                Err(_) => staff_actions::Error::Unavailable.response(chrome),
+            }
+        }
+        Err(error) => error.response(chrome),
+    }
+}
+
 /// Serialize with every T10 role writer and recheck authorization under that lock.
 /// T10 has no owner key: its full-access platform administrator is also protected.
 async fn revoke<I: StaffSession, A: AccountStateReader>(
@@ -1394,6 +1978,7 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
     context: CheckContext,
     account: Uuid,
     role: Uuid,
+    reason: &'static str,
 ) -> Result<(), Error> {
     if account.is_nil() || role.is_nil() {
         return Err(Error::InvalidInput);
@@ -1456,7 +2041,7 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
             .bind(role)
             .execute(&mut *tx)
             .await?;
-        audit::append(
+        audit::append_with_reason(
             &mut tx,
             Entry {
                 context: AuditContext {
@@ -1468,6 +2053,7 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
                 before: json!({"role":role,"assigned":true}),
                 after: json!({"role":role,"assigned":false}),
             },
+            Some(reason),
         )
         .await?;
     }
@@ -1490,8 +2076,90 @@ async fn revoke<I: StaffSession, A: AccountStateReader>(
 }
 
 #[cfg(test)]
+mod landing_tests {
+    use super::*;
+
+    #[test]
+    fn staff_landing_uses_configured_admin_origin_only_when_enabled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for enabled in [false, true] {
+            let config = config_from(&|name| match name {
+                "OTERYN_ADMIN_PANEL" => Some(enabled.to_string()),
+                "OTERYN_ADMIN_HOST" => Some("Staff.Example.test:8443".into()),
+                _ => None,
+            })?;
+            assert_eq!(
+                config.landing_url().as_deref(),
+                enabled.then_some("https://staff.example.test:8443/admin")
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 #[path = "staff_review_tests.rs"]
 mod staff_review_tests;
 #[cfg(test)]
 #[path = "web_tests.rs"]
 mod web_tests;
+
+pub(crate) fn selected_language(
+    headers: &axum::http::HeaderMap,
+    lang: Option<&str>,
+) -> &'static str {
+    match lang {
+        Some("pl") => "pl",
+        Some("en") => "en",
+        _ => language(headers),
+    }
+}
+
+pub(crate) fn text_with_args(
+    lang: &str,
+    key: &str,
+    args: Option<&fluent_bundle::FluentArgs<'_>>,
+) -> String {
+    translated_with_args(translations(lang).as_ref(), key, args)
+}
+
+pub(crate) fn page_language(
+    headers: &axum::http::HeaderMap,
+    chrome: Option<&oteryn_ui::Chrome>,
+) -> &'static str {
+    match chrome.map(|chrome| chrome.lang.as_str()) {
+        Some("en") => "en",
+        Some(_) => "pl",
+        None => language(headers),
+    }
+}
+
+pub(crate) fn translations(
+    lang: &str,
+) -> Option<fluent_bundle::FluentBundle<fluent_bundle::FluentResource>> {
+    messages(lang)
+}
+
+pub(crate) fn translated(
+    bundle: Option<&fluent_bundle::FluentBundle<fluent_bundle::FluentResource>>,
+    key: &str,
+) -> String {
+    bundle.map_or_else(String::new, |bundle| message(bundle, key))
+}
+
+pub(crate) fn translated_with_args(
+    bundle: Option<&fluent_bundle::FluentBundle<fluent_bundle::FluentResource>>,
+    key: &str,
+    args: Option<&fluent_bundle::FluentArgs<'_>>,
+) -> String {
+    bundle
+        .and_then(|bundle| {
+            let pattern = bundle.get_message(key)?.value()?;
+            Some(
+                bundle
+                    .format_pattern(pattern, args, &mut vec![])
+                    .into_owned(),
+            )
+        })
+        .unwrap_or_default()
+}

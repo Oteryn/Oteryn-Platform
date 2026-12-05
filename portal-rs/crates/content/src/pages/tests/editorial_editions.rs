@@ -228,6 +228,141 @@ async fn editorial_drafts_publish_as_audited_bilingual_pairs()
     Ok(())
 }
 
+#[tokio::test]
+async fn seed_baselines_recover_first_schedules_and_legacy_audits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = unmigrated_pages_database()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL is required for the seed history test")?;
+    oteryn_db::MIGRATOR.run_to(20261202103000, &pool).await?;
+    let editor = legal_operator(&pool, "content_editor").await?;
+    let mut context = CheckContext::new(editor);
+    context.session_proof = Some(crate::test_staff::proof(&pool, editor).await?);
+    context.require_staff_mfa = true;
+    context.mfa_verified = true;
+    let auth = MutationAuthorization::new(Arc::new(Authorizer::new(
+        pool.clone(),
+        oteryn_admin::web::PortalIdentity::configured(pool.clone()),
+    )));
+    let original: Vec<(String, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT p.slug, e.locale, to_jsonb(e)
+         FROM editorial_pages e JOIN pages p ON p.id=e.page_id
+         ORDER BY p.slug, e.locale",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(original.len(), 16);
+    for start in ["2030-05-10T12:00:00Z", "2030-05-11T12:00:00Z"] {
+        let (schedule_revision, translation_revision) = sqlx::query_as(
+            "SELECT en.updated_at::text, pl.updated_at::text
+             FROM pages p
+             JOIN editorial_pages en ON en.page_id=p.id AND en.locale='en'
+             JOIN editorial_pages pl ON pl.page_id=p.id AND pl.locale='pl'
+             WHERE p.slug='getting-started'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let form = PageForm {
+            action: "schedule".into(),
+            schedule_revision,
+            translation_revision,
+            schedule_at: start.into(),
+            ..PageForm::default()
+        };
+        persist(&pool, &auth, context, "getting-started", "en", &form).await?;
+    }
+
+    let mut tx = pool.begin().await?;
+    // Exercise both PostgreSQL's legacy timestamp representation and a null delete after-image.
+    sqlx::raw_sql(
+        "SET LOCAL TIME ZONE 'Europe/Warsaw';
+         INSERT INTO audit_log (action, target, before, after, request_id)
+         SELECT CASE e.locale WHEN 'en' THEN 'cms.page.saved' ELSE 'cms.page.deleted' END,
+                p.slug, to_jsonb(e) || jsonb_build_object('published_at', e.published_at::text),
+                CASE e.locale WHEN 'en' THEN jsonb_build_object('locale', e.locale, 'title', 'Edited')
+                    ELSE 'null'::jsonb END, uuidv7()
+         FROM editorial_pages e JOIN pages p ON p.id=e.page_id WHERE p.slug='server-information';
+         UPDATE editorial_pages SET title='Edited', updated_at=clock_timestamp()
+         WHERE page_id=(SELECT id FROM pages WHERE slug='server-information') AND locale='en';
+         DELETE FROM editorial_pages
+         WHERE page_id=(SELECT id FROM pages WHERE slug='server-information') AND locale='pl';
+
+         INSERT INTO audit_log (action, target, before, after, request_id)
+         SELECT 'cms.page.saved', p.slug, to_jsonb(e) || '{\"published_at\":\"2026-02-31T00:00:00Z\"}',
+                jsonb_build_object('locale',e.locale), uuidv7()
+         FROM editorial_pages e JOIN pages p ON p.id=e.page_id WHERE p.slug='rules' AND e.locale='en';
+         UPDATE editorial_pages SET title='Unverified edit', updated_at=clock_timestamp()
+         WHERE page_id=(SELECT id FROM pages WHERE slug='rules') AND locale='en';",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    // Model an existing rescheduled baseline, an original baseline and a regular staff revision.
+    let previous: Vec<serde_json::Value> = sqlx::query_scalar(
+        "WITH inserted AS (
+             INSERT INTO editorial_revisions (kind, object_key, locale, saved_at, baseline, snapshot)
+             SELECT 'page', p.slug, e.locale, e.updated_at, p.slug <> 'server-information', to_jsonb(e)
+             FROM editorial_pages e JOIN pages p ON p.id=e.page_id
+             WHERE (p.slug, e.locale) IN (('getting-started','en'), ('support','pl'), ('server-information','en'))
+             RETURNING *
+         )
+         SELECT to_jsonb(inserted) FROM inserted ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await?;
+
+    oteryn_db::migrate(&pool).await?;
+    let preserved: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(r) FROM editorial_revisions r WHERE id <= $1 ORDER BY id",
+    )
+    .bind(
+        previous
+            .last()
+            .and_then(|row| row["id"].as_i64())
+            .ok_or("missing prior history")?,
+    )
+    .fetch_all(&pool)
+    .await?;
+    let recovered: Vec<(String, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT object_key, locale, snapshot || jsonb_build_object(
+                    'created_at', (snapshot->>'created_at')::timestamptz,
+                    'updated_at', (snapshot->>'updated_at')::timestamptz,
+                    'published_at', (snapshot->>'published_at')::timestamptz)
+         FROM editorial_revisions
+         WHERE kind='page' AND baseline AND saved_at=(snapshot->>'created_at')::timestamptz
+         ORDER BY object_key, locale",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let history_count: i64 = sqlx::query_scalar("SELECT count(*) FROM editorial_revisions")
+        .fetch_one(&pool)
+        .await?;
+    drop_pages_schema(root, pool, &schema).await?;
+    assert_eq!(preserved, previous);
+    let expected: Vec<_> = original
+        .into_iter()
+        .filter(|(slug, locale, _)| (slug.as_str(), locale.as_str()) != ("rules", "en"))
+        .collect();
+    assert_eq!(
+        recovered
+            .iter()
+            .map(|(slug, locale, _)| (slug, locale))
+            .collect::<Vec<_>>(),
+        expected
+            .iter()
+            .map(|(slug, locale, _)| (slug, locale))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(recovered, expected);
+    assert_eq!(
+        usize::try_from(history_count)?,
+        previous.len() + expected.len() - 1
+    );
+    Ok(())
+}
+
 async fn read_public(
     app: &Router,
     locale: &str,

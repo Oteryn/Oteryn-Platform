@@ -66,7 +66,8 @@ impl JournalLoginAuthority {
         character: Option<Uuid>,
         feed: Option<&LiveFeed>,
     ) -> Result<Option<Cut>, Error> {
-        // Account (hierarchy level 3) precedes the shared issuance fence.
+        // Watermark promotion already holds these fences through admission.
+        // Standalone history reads acquire them before loading the feed.
         shared_restore_fence(tx).await?;
         account(tx, account_id).await?;
         shared_issuance_fence(tx).await?;

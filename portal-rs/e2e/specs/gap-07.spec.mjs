@@ -1,5 +1,5 @@
 import { test, expect } from '../fixtures.mjs';
-import { password, seedPasswordRange, submit } from '../helpers.mjs';
+import { seedPasswordRange, submit } from '../helpers.mjs';
 import { action, seededAccount, seededLogin, seededStaff, seededSudo } from '../staff-rbac-helpers.mjs';
 
 test('credential change and staff sign-out appear in Platform revocation history', async ({ page, browser }, info) => {
@@ -22,8 +22,7 @@ test('credential change and staff sign-out appear in Platform revocation history
   await seededLogin(page, lang, account);
   await seededSudo(page, lang, account);
   await page.goto(`/${lang}/password/change`);
-  const nextPassword = password();
-  await seedPasswordRange(nextPassword);
+  const nextPassword = await seedPasswordRange('changed');
   await submit(page, 'main form', {
     current_password: account.password,
     password: nextPassword,

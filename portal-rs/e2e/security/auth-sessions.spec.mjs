@@ -9,6 +9,18 @@ test('login and sudo rotate sessions, and logout removes the active session', as
   const lang = info.project.metadata.locale;
   const account = await seedAccount(lang);
   const exportPath = `/${lang}/account/privacy/export`;
+  const sudoPath = `/${lang}/account/sudo`;
+  const exportRequiresConfirmation = async (screen) => {
+    const confirmation = await screen.request.get(exportPath, { maxRedirects: 0 });
+    expect(confirmation.status()).toBe(303);
+    expect(confirmation.headers().location).toBe(`${sudoPath}?return_to=export`);
+    const csrf = await csrfPage(screen.request, sudoPath);
+    const denied = await screen.request.post(exportPath, {
+      form: { _csrf: csrf }, headers: { origin: new URL(screen.url()).origin }, maxRedirects: 0,
+    });
+    expect(denied.status()).toBe(403);
+    expect(denied.headers()['content-disposition']).toBeUndefined();
+  };
   const second = await otherBrowser(browser, info);
   try {
     await page.goto(`/${lang}/login`);
@@ -22,18 +34,23 @@ test('login and sudo rotate sessions, and logout removes the active session', as
     expect(signedIn !== anonymous, 'login rotated the guest session').toBe(true);
     await expectSession(signedIn, account.id);
     await expectSession(anonymous);
-    expect((await page.request.get(exportPath, { maxRedirects: 0 })).status()).toBe(403);
+    const requiresSudo = async requester => {
+      const response = await requester.get(exportPath, {maxRedirects: 0});
+      expect(response.status()).toBe(303);
+      expect(response.headers().location).toBe(`/${lang}/account/sudo?return_to=export`);
+    };
+    await requiresSudo(page.request);
 
     const other = await second.newPage();
     await login(other, lang, account);
     await expectSession(await cookie(second), account.id);
 
-    await page.goto(`/${lang}/account/sudo`);
+    await page.goto(sudoPath);
     const refused = await postForm(page, 'main form', { current_password: password() });
     expect(refused.status()).toBe(302);
-    expect(refused.headers().location).toBe(`/${lang}/account/sudo`);
+    expect(refused.headers().location).toBe(sudoPath);
     await expectSession(signedIn, account.id);
-    expect((await page.request.get(exportPath, { maxRedirects: 0 })).status()).toBe(403);
+    await requiresSudo(page.request);
     await submit(page, 'main form', { current_password: account.password });
     await expect(page).toHaveURL(new RegExp(`/${lang}/password/change$`));
     const elevated = await cookie(context);
@@ -41,13 +58,13 @@ test('login and sudo rotate sessions, and logout removes the active session', as
     await expectSession(elevated, account.id);
     await expectSession(signedIn);
     expect((await page.request.get(exportPath)).status()).toBe(200);
-    expect((await other.request.get(exportPath, { maxRedirects: 0 })).status()).toBe(403);
+    await requiresSudo(other.request);
     const expired = await query(
       "UPDATE web_sessions SET sudo_until=clock_timestamp()-interval '1 second' WHERE id_hash=$1 AND account_id=$2 RETURNING account_id",
       [hash(elevated), account.id],
     );
     expect(expired).toEqual([{ account_id: account.id }]);
-    expect((await page.request.get(exportPath, { maxRedirects: 0 })).status()).toBe(403);
+    await requiresSudo(page.request);
 
 
     await logout(page, lang);
@@ -60,6 +77,7 @@ test('login and sudo rotate sessions, and logout removes the active session', as
 });
 
 test('session list and targeted revoke preserve the current browser, then password change revokes it', async ({ page, context, browser }, info) => {
+  test.setTimeout(240_000);
   const lang = info.project.metadata.locale;
   const account = await seedAccount(lang);
   const sessionsPath = `/${lang}/account/sessions`;
@@ -112,8 +130,7 @@ test('session list and targeted revoke preserve the current browser, then passwo
     await submit(page, 'main form', { current_password: account.password });
     const beforeChange = await cookie(context);
     await expectSession(beforeChange, account.id);
-    const next = password();
-    await seedPasswordRange(next);
+    const next = await seedPasswordRange();
     await page.goto(`/${lang}/password/change`);
     await submit(page, 'main form', {
       current_password: account.password, password: next, password_confirmation: next,

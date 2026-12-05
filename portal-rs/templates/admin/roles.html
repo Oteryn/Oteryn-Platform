@@ -1,12 +1,13 @@
+{% macro role_reason(id) %}<div class="op-field"><label for="{{ id }}">{{ reason_label }}</label><select class="op-input" id="{{ id }}" name="reason"><option value=""></option><option value="role_assignment">{{ reason_assignment }}</option></select></div>{% endmacro %}
 <!doctype html>
 <html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
-<body class="op-theme"><main class="op-panel op-stack"><h1>{{ title }}</h1><nav class="op-tabs" aria-label="{{ title }}">
-{% if players %}<a href="/admin/players">{{ players_label }}</a>{% endif %}
-{% if manage %}<a href="/admin/roles">{{ roles_label }}</a>{% endif %}
+<body class="op-theme"><main class="op-panel op-stack"><h1>{{ title }}</h1>{% let panel_links = navigation %}{% let panel_label = title %}{% let panel_name = "admin" %}{% include "components/panel-navigation.html" %}<nav class="op-tabs" aria-label="{{ title }}">
+{% if players && !self.has_panel_link("/admin/players") %}<a href="/admin/players">{{ players_label }}</a>{% endif %}
+{% if manage && !self.has_panel_link("/admin/roles") %}<a href="/admin/roles?lang={{ lang }}">{{ roles_label }}</a>{% endif %}
 {% for (href, label) in section_links %}<a href="{{ href }}">{{ label }}</a>{% endfor %}
 {% if moderate_reports %}<a href="/admin/moderation/reports">{{ reports_label }}</a>{% endif %}
 {% if let Some(label) = mail_link %}<a href="/admin/mail-outbox">{{ label }}</a>{% endif %}
-{% if let Some(label) = invitations_label %}<a href="/admin/roles/invitations">{{ label }}</a>{% endif %}
+{% if let Some(label) = invitations_label %}<a href="{% if manage %}/admin/staff-invites{% else %}/admin/roles/invitations{% endif %}?lang={{ lang }}">{{ label }}</a>{% endif %}
 {% if let Some(label) = registration_policy_label %}<a href="/admin/registration-policy?lang={{ lang }}">{{ label }}</a>{% endif %}
 {% if let Some(label) = errors_label %}<a href="/admin/errors">{{ label }}</a>{% endif %}
 {% if let Some(label) = system_label %}<a href="/admin/system">{{ label }}</a>{% endif %}
@@ -52,7 +53,17 @@
 </section>
 {% endif %}
 {% if manage %}<section class="op-stack"><h2>{{ roles_label }}</h2><ul>{% for (_, key) in roles %}<li>{{ key }}</li>{% endfor %}</ul>
-<form method="post" action="/admin/roles" class="op-stack"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="request_key" value="{{ request_key }}"><div class="op-field"><label for="account">{{ account_label }}</label><input class="op-input" id="account" name="account" required></div><div class="op-field"><label for="role">{{ role_label }}</label><select class="op-input" id="role" name="role" required>{% for (id,key) in roles %}<option value="{{ id }}">{{ key }}</option>{% endfor %}</select></div><div class="op-row"><button class="op-button" name="action" value="grant">{{ grant }}</button>{% if privileged_grants.is_some() %}<button class="op-button op-button--secondary" name="action" value="request-grant">{% if lang == "pl" %}Poproś o nadanie roli uprzywilejowanej{% else %}Request privileged grant{% endif %}</button>{% endif %}<button class="op-button op-button--secondary" name="action" value="revoke">{{ revoke }}</button></div></form>
+<form method="post" action="/admin/roles" class="op-stack">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<input type="hidden" name="request_key" value="{{ request_key }}">
+<div class="op-field"><label for="account">{{ account_label }}</label><input class="op-input" id="account" name="account" required></div>
+<div class="op-field"><label for="role">{{ role_label }}</label><select class="op-input" id="role" name="role" required>{% for (id,key) in roles %}<option value="{{ id }}">{{ key }}</option>{% endfor %}</select></div>
+{% call role_reason("membership-reason") %}{% endcall %}
+<div class="op-row">
+{% if can_grant %}<button class="op-button" name="action" value="grant">{{ grant }}</button>{% endif %}
+{% if privileged_grants.is_some() %}<button class="op-button op-button--secondary" name="action" value="request-grant">{% if lang == "pl" %}Poproś o nadanie roli uprzywilejowanej{% else %}Request privileged grant{% endif %}</button>{% endif %}
+<button class="op-button op-button--secondary" name="action" value="revoke">{{ revoke }}</button>
+</div></form>
 <details><summary>{% if lang == "pl" %}Dostępne uprawnienia{% else %}Available permissions{% endif %}</summary><ul>{% for permission in self.permission_catalog() %}<li><code>{{ permission.as_str() }}</code></li>{% endfor %}</ul></details>
 <p>{% if lang == "pl" %}Nadanie roli uprzywilejowanej wymaga zatwierdzenia przez drugiego administratora.{% else %}A second administrator must approve a privileged grant.{% endif %}</p>
 {% if let Some(grants) = privileged_grants %}
@@ -71,6 +82,7 @@
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="grant_request" value="{{ grant.id }}">
 <input type="hidden" name="version" value="{{ grant.version }}">
+<label>{{ reason_label }} <select class="op-input" name="reason" required><option value=""></option><option value="role_assignment">{{ reason_assignment }}</option></select></label>
 <button class="op-button" name="action" value="approve-grant">{% if lang == "pl" %}Zatwierdź i nadaj rolę{% else %}Approve and grant role{% endif %}</button>
 </form>
 {% endif %}
@@ -85,14 +97,28 @@
 <input class="op-input" id="role-key" name="key" required maxlength="64">
 <label for="create-permissions">{% if lang == "pl" %}Uprawnienia (oddzielone spacjami){% else %}Permissions (separated by spaces){% endif %}</label>
 <textarea class="op-input" id="create-permissions" name="permissions"></textarea>
+{% call role_reason("create-reason") %}{% endcall %}
 <button class="op-button" name="action" value="create">{% if lang == "pl" %}Utwórz rolę{% else %}Create role{% endif %}</button>
 </form>
+{% if can_grant %}
+<p><a href="/{{ lang }}/admin/roles/confirm">{{ step_up_label }}</a></p>
+<form method="post" action="/admin/roles" class="op-stack">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<label for="grant-role-key">{% if lang == "pl" %}Klucz nowej roli z prawem nadawania ról{% else %}New role key with role-grant authority{% endif %}</label>
+<input class="op-input" id="grant-role-key" name="key" required maxlength="64">
+<label for="grant-role-permissions">{% if lang == "pl" %}Uprawnienia (oddzielone spacjami){% else %}Permissions (separated by spaces){% endif %}</label>
+<textarea class="op-input" id="grant-role-permissions" name="permissions" required>admin.roles.grant</textarea>
+{% call role_reason("create-grant-reason") %}{% endcall %}
+<button class="op-button" name="action" value="create-grant-role">{% if lang == "pl" %}Utwórz rolę z prawem nadawania ról{% else %}Create role with role-grant authority{% endif %}</button>
+</form>
+{% endif %}
 <form method="post" action="/admin/roles" class="op-stack">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <label for="edit-role">{{ role_label }}</label>
 <select class="op-input" id="edit-role" name="role" required>{% for (id,key) in roles %}<option value="{{ id }}">{{ key }}</option>{% endfor %}</select>
 <label for="edit-permissions">{% if lang == "pl" %}Nowy zestaw uprawnień (oddzielone spacjami){% else %}Replacement permissions (separated by spaces){% endif %}</label>
 <textarea class="op-input" id="edit-permissions" name="permissions"></textarea>
+{% call role_reason("edit-reason") %}{% endcall %}
 <button class="op-button" name="action" value="set-permissions">{% if lang == "pl" %}Zapisz uprawnienia{% else %}Save permissions{% endif %}</button>
 </form>
 </section>{% endif %}

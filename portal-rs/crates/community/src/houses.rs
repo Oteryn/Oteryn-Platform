@@ -361,6 +361,7 @@ async fn page(
     State(state): State<Houses>,
     OriginalUri(uri): OriginalUri,
     RawQuery(raw): RawQuery,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     if !state.config.serving_enabled {
         return StatusCode::NOT_FOUND.into_response();
@@ -376,7 +377,11 @@ async fn page(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let en = uri.path().starts_with("/en/");
+    let en = match uri.path().split('/').nth(1) {
+        Some("en") => true,
+        Some("pl") => false,
+        _ => oteryn_ui::preferred_language(&headers) == "en",
+    };
     let (picker, result) = match WorldPicker::load(&state.db, world.as_deref()).await {
         Ok(picker) => {
             let result = load(&state, &picker, key, en).await;

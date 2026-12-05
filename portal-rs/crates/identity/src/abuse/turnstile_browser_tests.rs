@@ -208,8 +208,10 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
     let verifier = oteryn_identity::abuse::turnstile::Verifier::from_env()?;
     assert!(!format!("{verifier:?}").contains(SECRET));
     assert_eq!(verifier.is_some(), !mode.starts_with("off"));
-    let address: SocketAddr = std::env::var("OTERYN_BIND")?.parse()?;
-    let verify_listener = tokio::net::TcpListener::bind(std::env::var(RETIRED_BINDS[0])?).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let verify_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let verify_address = verify_listener.local_addr()?;
     let calls = VerificationCalls::default();
     let server_calls = calls.clone();
     let stub = tokio::spawn(async move {
@@ -228,7 +230,9 @@ pub(super) async fn exercise(pool: &PgPool) -> TestResult {
         .await
     });
     let account = seed(pool).await?;
-    let serve = tokio::task::spawn_local(async { crate::run(crate::Role::Serve).await });
+    let serve = tokio::task::spawn_local(async move {
+        crate::run_configured(crate::Role::Serve, Some((listener, verify_address))).await
+    });
     let result = async {
         wait_for_serve(&serve, address).await?;
         let reset = http(address, "GET", "/en/reset-password", "", "", "").await?;
@@ -533,19 +537,19 @@ fn disabled_page_baseline(path: &str, mode: &str) -> TestResult<(&'static str, &
     const MFA: &str = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; font-src 'self'; img-src 'self'";
     match path {
         "/en/login" if mode == "off-mfa" => Ok((
-            "d34c31ca491ea7d29732b4e717b1c84f4c70426cf9728c921d5ab34d37047472",
+            "12f15fa1adf454d9063e0db585bd6d4a6ba661138dd8dc27bcaa7a0206d77b4d",
             MFA,
         )),
         "/en/login" => Ok((
-            "bfce1f176804d56c09d06f9dbb6b1eb6e830b0f9efc25f61663ba69b7a6832bd",
+            "6f92c001fbe87e0b96dfdb9cf5808531bc30bb64f79207d065ad7d08e6a414fe",
             STANDARD,
         )),
         "/pl/forgot-password" => Ok((
-            "42e1f3285494533551d391c24e6b33733341be930a5cef3a4af0dd79f3e411fb",
+            "1119e450b75e266665fb7419afac1a677ef6a2e9ff138a6d8b07702e65643aee",
             STANDARD,
         )),
         "/en/register" => Ok((
-            "b45ed00733b65129e4ef7ea2042d12a2d813b7aa12fb54adb80af25f8a425c77",
+            "d2c1e49c150f2a2767b4339f9ef6ba7a7ccf02d7320650cdc19bc7afb8c036c9",
             STANDARD,
         )),
         _ => Err("no disabled form baseline".into()),

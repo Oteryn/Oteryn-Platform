@@ -190,15 +190,23 @@ fn configured_identities() -> IdentityMap {
         })
         .unwrap_or_default()
 }
-fn language(path: &str, selected: Option<&str>) -> Result<&'static str, Error> {
+fn language(
+    path: &str,
+    selected: Option<&str>,
+    fallback: &'static str,
+) -> Result<&'static str, Error> {
     match path.split('/').nth(1) {
         Some("en") => Ok("en"),
         Some("pl") => Ok("pl"),
-        Some("today") => Ok(if selected == Some("en") { "en" } else { "pl" }),
+        Some("today") => Ok(match selected {
+            Some("en") => "en",
+            Some(_) => "pl",
+            None => fallback,
+        }),
         _ => Err(Error::BadInput),
     }
 }
-fn request_language(path: &str, raw: Option<&str>) -> &'static str {
+fn request_language(path: &str, raw: Option<&str>, fallback: &'static str) -> &'static str {
     let selected = serde_urlencoded::from_str::<Vec<(String, String)>>(raw.unwrap_or_default())
         .ok()
         .and_then(|pairs| {
@@ -209,7 +217,7 @@ fn request_language(path: &str, raw: Option<&str>) -> &'static str {
             let first = values.next()?.clone();
             values.next().is_none().then_some(first)
         });
-    language(path, selected.as_deref()).unwrap_or("pl")
+    language(path, selected.as_deref(), fallback).unwrap_or(fallback)
 }
 async fn load(state: &Surface, options: &Options, lang: &str) -> Result<super::DailyView, Error> {
     let world = options.world(&state.config)?;
@@ -226,7 +234,7 @@ async fn requested_view(
     raw: Option<&str>,
 ) -> Result<super::DailyView, Error> {
     let options = Options::parse(raw)?;
-    let lang = language(path, options.lang.as_deref())?;
+    let lang = language(path, options.lang.as_deref(), "pl")?;
     load(state, &options, lang).await
 }
 
@@ -260,8 +268,13 @@ async fn widget(
     State(state): State<Surface>,
     OriginalUri(uri): OriginalUri,
     RawQuery(raw): RawQuery,
+    headers: HeaderMap,
 ) -> Response {
-    let lang = request_language(uri.path(), raw.as_deref());
+    let lang = request_language(
+        uri.path(),
+        raw.as_deref(),
+        oteryn_ui::preferred_language(&headers),
+    );
     let result = requested_view(&state, uri.path(), raw.as_deref()).await;
     let code = result
         .as_ref()
@@ -291,6 +304,7 @@ async fn extend(State(state): State<Surface>, request: Request, next: Next) -> R
     {
         return next.run(request).await;
     }
+    let fallback = oteryn_ui::preferred_language(request.headers());
     let response = next.run(request).await;
     if !response.status().is_success()
         || response.headers().contains_key(header::CONTENT_ENCODING)
@@ -302,7 +316,7 @@ async fn extend(State(state): State<Surface>, request: Request, next: Next) -> R
         return response;
     }
     let options = Options::parse(if today { uri.query() } else { None });
-    let lang = request_language(uri.path(), uri.query());
+    let lang = request_language(uri.path(), uri.query(), fallback);
     let (mut parts, body) = response.into_parts();
     let bytes = match oteryn_web::decoration::buffer(
         body,

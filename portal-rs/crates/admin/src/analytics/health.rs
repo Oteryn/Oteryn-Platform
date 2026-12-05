@@ -1,5 +1,6 @@
 //! Feed coverage and provenance for one world, without reading aggregate cells.
 use super::*;
+use axum::http::header;
 
 const FAMILIES: [wire::Family; 11] = [
     wire::Family::CreatureKillsDaily,
@@ -43,6 +44,7 @@ struct Page {
     world: String,
     policy: String,
     feeds: Vec<Feed>,
+    can_view_economy: bool,
 }
 
 impl Page {
@@ -148,6 +150,10 @@ pub(super) async fn read<I: StaffSession, A: AccountStateReader>(
         world: world.map(|id| id.to_string()).unwrap_or_default(),
         policy: s.config.privacy.clone(),
         feeds,
+        can_view_economy: request
+            .extensions()
+            .get::<PlatformAnalytics>()
+            .is_some_and(|scope| scope.0),
     };
     match page.render() {
         Ok(html) => Html(html).into_response(),

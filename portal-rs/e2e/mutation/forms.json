@@ -1,0 +1,7538 @@
+{
+  "forms": [
+    {
+      "source": "templates/account/character_create.html:11",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/characters/new",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "submission",
+        "name",
+        "world",
+        "sex",
+        "vocation"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/correct-email.html:6",
+      "ordinal": 1,
+      "action": "/{{ lang }}/verify-email/correct",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "email",
+        "new_email",
+        "password"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/display.html:17",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/display",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "baseline",
+        "display_name",
+        "locale"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/export.html:14",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {},
+        {
+          "formaction": "{{ self.journal_action() }}"
+        }
+      ]
+    },
+    {
+      "source": "templates/account/lifecycle.html:16",
+      "ordinal": 1,
+      "action": "{{ action }}",
+      "actionVariants": [
+        "/{lang}/account/notifications",
+        "/{lang}/account/privacy/delete/cancel",
+        "/{lang}/account/privacy/delete"
+      ],
+      "fields": [
+        "_csrf",
+        "current_password",
+        "confirmation",
+        "token",
+        "baseline",
+        "mail_locale",
+        "news_email",
+        "news_portal",
+        "support_email",
+        "support_portal",
+        "events_email",
+        "forum_digest_email",
+        "operational_present",
+        "operational_email"
+      ],
+      "submits": [
+        {},
+        {},
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/login/page.html:8",
+      "ordinal": 1,
+      "action": "/{{ lang }}/login{{ native_query }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "email",
+        "password"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/mfa/page.html:8",
+      "ordinal": 1,
+      "action": "/{{ lang }}/login{{ native_query }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "email",
+        "password"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/mfa/page.html:19",
+      "ordinal": 1,
+      "action": "/{{ lang }}/mfa/disable",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "email",
+        "recovery_key"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/mfa/page.html:26",
+      "ordinal": 1,
+      "action": "/{{ lang }}/mfa/{% if mode == \"oauth\" %}oauth{{ oauth_query }}{% else %}challenge{% endif %}",
+      "actionVariants": [
+        "/{{ lang }}/mfa/oauth{{ oauth_query }}",
+        "/{{ lang }}/mfa/challenge"
+      ],
+      "fields": [
+        "_csrf",
+        "code",
+        "remember"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/mfa/page.html:31",
+      "ordinal": 1,
+      "action": "/{{ lang }}/mfa/email{{ oauth_query }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/mfa/page.html:37",
+      "ordinal": 1,
+      "action": "/{{ lang }}/mfa/{% if mode == \"replacement\" %}replace/{% endif %}confirm",
+      "actionVariants": [
+        "/{{ lang }}/mfa/replace/confirm",
+        "/{{ lang }}/mfa/confirm"
+      ],
+      "fields": [
+        "_csrf",
+        "password",
+        "code"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/mfa/page.html:48",
+      "ordinal": 1,
+      "action": "/{{ lang }}/mfa/enroll",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "password"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/mfa/page.html:54",
+      "ordinal": 1,
+      "action": "/{{ lang }}/mfa/manage",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "password",
+        "code"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "rotate_codes"
+        },
+        {
+          "name": "action",
+          "value": "replace"
+        },
+        {
+          "name": "action",
+          "value": "remove"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/mfa/page.html:70",
+      "ordinal": 1,
+      "action": "/{{ lang }}/mfa/devices",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "device"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/mfa/page.html:79",
+      "ordinal": 1,
+      "action": "/{{ lang }}/mfa/native-devices",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "family"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/native_devices.html:33",
+      "ordinal": 1,
+      "action": "{{ action }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "family"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/passkeys/page.html:18",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/passkeys/{{ first }}/remove",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {
+          "formaction": "/{{ lang }}/account/passkeys/{{ id }}/remove"
+        }
+      ]
+    },
+    {
+      "source": "templates/account/profile.html:19",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/profile",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "display_name"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/register.html:5",
+      "ordinal": 1,
+      "action": "/{{ lang }}/register{{ native_query }}",
+      "actionVariants": [],
+      "fields": [
+        "work_token",
+        "work_nonce",
+        "_csrf",
+        "email",
+        "password",
+        "password_confirmation",
+        "terms",
+        "privacy",
+        "character_name",
+        "world",
+        "sex",
+        "vocation"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/account/reset/page.html:7",
+      "ordinal": 1,
+      "action": "/{{ lang }}/{% if reset %}reset-password{% else %}forgot-password{% endif %}",
+      "actionVariants": [
+        "/{{ lang }}/reset-password",
+        "/{{ lang }}/forgot-password"
+      ],
+      "fields": [
+        "_csrf",
+        "token",
+        "email",
+        "password",
+        "password_confirmation"
+      ],
+      "submits": [
+        {},
+        {
+          "formaction": "/{{ lang }}/reset-password/reissue/start"
+        }
+      ]
+    },
+    {
+      "source": "templates/account/reset/reissue.html:15",
+      "ordinal": 1,
+      "action": "/{{ lang }}/reset-password/reissue/confirm",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "grant",
+        "recovery_key"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/audit_evidence.html:15",
+      "ordinal": 1,
+      "action": "/admin/audit-evidence",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "day",
+        "scope"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/character_cases.html:59",
+      "ordinal": 1,
+      "action": "/admin/character-cases",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "id",
+        "operation",
+        "ticket",
+        "reviewer",
+        "world",
+        "character",
+        "expected_revision",
+        "name",
+        "sex",
+        "vocation",
+        "schedule",
+        "destination",
+        "evidence"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ operation.key() }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/character_cases.html:161",
+      "ordinal": 1,
+      "action": "/admin/character-cases/review?id={{ case.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "revision",
+        "note",
+        "decision"
+      ],
+      "submits": [
+        {
+          "name": "decision",
+          "value": "accept"
+        },
+        {
+          "name": "decision",
+          "value": "return"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/downloads.html:21",
+      "ordinal": 1,
+      "action": "/admin/downloads",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "channel",
+        "policy",
+        "metadata"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/errors/detail.html:34",
+      "ordinal": 1,
+      "action": "/admin/errors/{{ group.id }}/resolve",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "count"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/errors/detail.html:41",
+      "ordinal": 1,
+      "action": "/admin/errors/{{ group.id }}/ignore",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "count"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/events/form.html:1",
+      "ordinal": 1,
+      "action": "{{ action }}",
+      "actionVariants": [
+        "/admin/events",
+        "/admin/events/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "request_key",
+        "lock_version",
+        "starts_at",
+        "ends_at",
+        "featured",
+        "en_title",
+        "en_slug",
+        "en_summary",
+        "en_body",
+        "pl_title",
+        "pl_slug",
+        "pl_summary",
+        "pl_body",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/events/form.html:5",
+      "ordinal": 1,
+      "action": "/admin/events/{{ id }}/status",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/incidents.html:102",
+      "ordinal": 1,
+      "action": "/admin/incidents",
+      "actionVariants": [],
+      "fields": [
+        "request_key",
+        "_csrf",
+        "investigator",
+        "world_id",
+        "node_id",
+        "character_id",
+        "account_ref",
+        "alarm_id"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/incidents.html:123",
+      "ordinal": 1,
+      "action": "/admin/incidents/assign",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "case_id",
+        "revision",
+        "investigator"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/mail_outbox.html:80",
+      "ordinal": 1,
+      "action": "/admin/mail-outbox/retry-kind",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "filters",
+        "kind"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": ""
+        },
+        {
+          "name": "kind",
+          "value": "{{ kind }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/mail_outbox.html:116",
+      "ordinal": 1,
+      "action": "/admin/mail-outbox/{% if job.state == \"failed\" %}retry{% else %}cancel{% endif %}",
+      "actionVariants": [
+        "/admin/mail-outbox/retry",
+        "/admin/mail-outbox/cancel"
+      ],
+      "fields": [
+        "_csrf",
+        "filters",
+        "id",
+        "attempts"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/newsletter/index.html:17",
+      "ordinal": 1,
+      "action": "/admin/newsletter",
+      "actionVariants": [],
+      "fields": [
+        "request_key",
+        "_csrf",
+        "audience",
+        "subject_pl",
+        "body_pl",
+        "subject_en",
+        "body_en"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/newsletter/preview.html:38",
+      "ordinal": 1,
+      "action": "/admin/newsletter/{{ campaign.id }}/test",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "locale"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/newsletter/preview.html:52",
+      "ordinal": 1,
+      "action": "/admin/newsletter/{{ campaign.id }}/send",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "current_password"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/operational_mail.html:47",
+      "ordinal": 1,
+      "action": "/admin/operational-mail/{{ campaign.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "decision"
+      ],
+      "submits": [
+        {
+          "name": "decision",
+          "value": "approve"
+        },
+        {
+          "name": "decision",
+          "value": "reject"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/operational_mail.html:59",
+      "ordinal": 1,
+      "action": "/admin/operational-mail",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "audience",
+        "subject_pl",
+        "body_pl",
+        "subject_en",
+        "body_en"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/pages/edit.html:18",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "expected_revision",
+        "reviewed_source_revision",
+        "title",
+        "body",
+        "published_at",
+        "legal_version",
+        "legal_effective_date",
+        "final_approved",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "save"
+        },
+        {
+          "name": "action",
+          "value": "delete"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/pages/edit.html:37",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "schedule_revision",
+        "translation_revision",
+        "schedule_at",
+        "schedule_until",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "schedule"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/panel.html:5",
+      "ordinal": 1,
+      "action": "/admin/roles",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "account",
+        "role",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "grant"
+        },
+        {
+          "name": "action",
+          "value": "revoke"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/registration_policy.html:19",
+      "ordinal": 1,
+      "action": "/admin/registration-policy?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "revision",
+        "enabled",
+        "reason_pl",
+        "reason_en",
+        "work_bits",
+        "work_ttl_seconds",
+        "challenge_limit",
+        "attempt_limit",
+        "rate_window_seconds"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/registration_policy.html:71",
+      "ordinal": 1,
+      "action": "/admin/registration-policy/confirm?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "current_password"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/roles.html:37",
+      "ordinal": 1,
+      "action": "/{{ lang }}/logout",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/roles.html:56",
+      "ordinal": 1,
+      "action": "/admin/roles",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_key",
+        "account",
+        "role",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "grant"
+        },
+        {
+          "name": "action",
+          "value": "request-grant"
+        },
+        {
+          "name": "action",
+          "value": "revoke"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/roles.html:81",
+      "ordinal": 1,
+      "action": "/admin/roles",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "grant_request",
+        "version",
+        "reason",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "approve-grant"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/roles.html:94",
+      "ordinal": 1,
+      "action": "/admin/roles",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "key",
+        "permissions",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "create"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/roles.html:105",
+      "ordinal": 1,
+      "action": "/admin/roles",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "key",
+        "permissions",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "create-grant-role"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/roles.html:115",
+      "ordinal": 1,
+      "action": "/admin/roles",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "role",
+        "permissions",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "set-permissions"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/staff-invite.html:22",
+      "ordinal": 1,
+      "action": "/{{ lang }}/logout",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/staff-invite.html:28",
+      "ordinal": 1,
+      "action": "/{{ lang }}/staff-invite",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "token"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/staff-invites.html:19",
+      "ordinal": 1,
+      "action": "/admin/staff-invites?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "approve",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/staff-invites.html:29",
+      "ordinal": 1,
+      "action": "/admin/staff-invites?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_key",
+        "email",
+        "role",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/staff-invites.html:63",
+      "ordinal": 1,
+      "action": "/admin/staff-invites/{{ invite.id }}/retry?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "attempts",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/staff-invites.html:74",
+      "ordinal": 1,
+      "action": "/admin/staff-invites/{{ invite.id }}/revoke?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/staff_invitation.html:28",
+      "ordinal": 1,
+      "action": "/{{ lang }}/staff-invitation",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "token"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/staff_invitations.html:23",
+      "ordinal": 1,
+      "action": "/admin/roles/invitations",
+      "actionVariants": [],
+      "fields": [
+        "request_key",
+        "_csrf",
+        "email",
+        "role",
+        "days"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/staff_invitations.html:56",
+      "ordinal": 1,
+      "action": "/admin/roles/invitations/{{ id }}/revoke",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/wallet_console.html:55",
+      "ordinal": 1,
+      "action": "/admin/commerce/{{ action.key }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "wallet_account",
+        "target",
+        "reason_code",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/wiki/action.html:1",
+      "ordinal": 1,
+      "action": "/admin/wiki/articles/{{ id }}/{{ action }}",
+      "actionVariants": [
+        "/admin/wiki/articles/{{ id }}/submit-review",
+        "/admin/wiki/articles/{{ id }}/return-draft",
+        "/admin/wiki/articles/{{ id }}/publish",
+        "/admin/wiki/articles/{{ id }}/unpublish",
+        "/admin/wiki/articles/{{ id }}/archive"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/wiki/edit.html:3",
+      "ordinal": 1,
+      "action": "/admin/wiki/articles{% if existing %}/{{ id }}{% endif %}",
+      "actionVariants": [
+        "/admin/wiki/articles/{{ id }}",
+        "/admin/wiki/articles"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "entity_key",
+        "{{ value.locale }}_title",
+        "{{ value.locale }}_slug",
+        "{{ value.locale }}_summary",
+        "{{ value.locale }}_markdown",
+        "note"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/wiki/history.html:2",
+      "ordinal": 1,
+      "action": "/admin/wiki/articles/{{ id }}/revisions/{{ row.version }}/restore",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "historical_entity_key",
+        "confirm_binding"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/world/index.html:31",
+      "ordinal": 1,
+      "action": "/admin/world",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "version"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "publish"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/world/index.html:32",
+      "ordinal": 1,
+      "action": "/admin/world",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "version"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "rollback"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/world/index.html:35",
+      "ordinal": 1,
+      "action": "/admin/world",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "version",
+        "kind",
+        "key",
+        "allowed"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "visibility"
+        },
+        {
+          "name": "kind",
+          "value": "{{ row.kind }}"
+        },
+        {
+          "name": "allowed",
+          "value": "false"
+        },
+        {
+          "name": "allowed",
+          "value": "true"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/world/index.html:38",
+      "ordinal": 1,
+      "action": "/admin/world",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "version",
+        "kind",
+        "key",
+        "pl",
+        "en"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "names"
+        },
+        {
+          "name": "kind",
+          "value": "{{ row.kind }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/world/review.html:39",
+      "ordinal": 1,
+      "action": "/admin/world/catalog/authorize",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "snapshot_id",
+        "artifact_sha256",
+        "source_revision",
+        "authority_epoch",
+        "ruleset_id",
+        "content_profile_id",
+        "active",
+        "configured",
+        "rollback_token",
+        "rollback_selected"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/world_operations/detail.html:27",
+      "ordinal": 1,
+      "action": "/admin/world-operations/{{ plan.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "decision"
+      ],
+      "submits": [
+        {
+          "name": "decision",
+          "value": "approve"
+        },
+        {
+          "name": "decision",
+          "value": "decline"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/world_operations/index.html:25",
+      "ordinal": 1,
+      "action": "/admin/world-operations",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "id",
+        "world",
+        "action",
+        "starts",
+        "ends",
+        "ticket",
+        "target",
+        "event",
+        "locale",
+        "message"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "{{ draft.action.key() }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/badges/selection.html:6",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "badge",
+        "profile",
+        "achievement",
+        "ranking"
+      ],
+      "submits": [
+        {
+          "name": "profile",
+          "value": ""
+        },
+        {
+          "name": "profile",
+          "value": "{{ c.0 }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/bazaar/auction_payment.html:30",
+      "ordinal": 1,
+      "action": "{% if payment.scoped %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/control{% endif %}",
+      "actionVariants": [
+        "/{{ lang }}/shop/authorize-auction/{{ card.id }}",
+        "/{{ lang }}/account/bazaar/{{ card.id }}/control"
+      ],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "pay"
+        }
+      ]
+    },
+    {
+      "source": "templates/bazaar/characters.html:11",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "character_id",
+        "currency",
+        "starting_bid",
+        "duration_days",
+        "publish_snapshot"
+      ],
+      "submits": [
+        {
+          "name": "currency",
+          "value": "coins"
+        },
+        {
+          "name": "currency",
+          "value": "gold"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/bazaar/characters.html:44",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/bazaar/{{ card.id }}/bids",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "amount"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/bazaar/discovery.html:61",
+      "ordinal": 1,
+      "action": "{{ current_url }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "name",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "save"
+        }
+      ]
+    },
+    {
+      "source": "templates/bazaar/discovery.html:71",
+      "ordinal": 1,
+      "action": "{{ current_url }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "name",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "delete"
+        }
+      ]
+    },
+    {
+      "source": "templates/bazaar/discovery.html:96",
+      "ordinal": 1,
+      "action": "{{ current_url }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "listing",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "unwatch"
+        },
+        {
+          "name": "action",
+          "value": "watch"
+        }
+      ]
+    },
+    {
+      "source": "templates/bazaar/history.html:43",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/bazaar/history",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "min_price",
+        "max_price",
+        "from",
+        "to",
+        "currency",
+        "form",
+        "name"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "save"
+        },
+        {
+          "name": "currency",
+          "value": "{{ search.filters.currency }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/bazaar/history.html:126",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/bazaar/history",
+      "actionVariants": [],
+      "fields": [
+        "name",
+        "action",
+        "_csrf"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "delete"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/bazaar/history.html:168",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/bazaar/history",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "sale"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "{{ action }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/bazaar/history.html:177",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/bazaar/history",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "{{ pref }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/bazaar/item.html:5",
+      "ordinal": 1,
+      "action": "/{{ lang }}/bazaar/items/{{ item.id }}/{{ action }}",
+      "actionVariants": [
+        "/{{ lang }}/bazaar/items/{{ item.id }}/accept",
+        "/{{ lang }}/bazaar/items/{{ item.id }}/reject"
+      ],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "offer_id"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/bazaar/item.html:6",
+      "ordinal": 1,
+      "action": "/{{ lang }}/bazaar/items/{{ item.id }}/{{ action }}",
+      "actionVariants": [
+        "/{{ lang }}/bazaar/items/{{ item.id }}/publish",
+        "/{{ lang }}/bazaar/items/{{ item.id }}/renew",
+        "/{{ lang }}/bazaar/items/{{ item.id }}/cancel"
+      ],
+      "fields": [
+        "_csrf",
+        "request_id"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/bazaar/item.html:7",
+      "ordinal": 1,
+      "action": "/{{ lang }}/bazaar/items/{{ item.id }}/{% if item.form == crate::Form::Auction %}bid{% else %}offer{% endif %}",
+      "actionVariants": [
+        "/{{ lang }}/bazaar/items/{{ item.id }}/bid",
+        "/{{ lang }}/bazaar/items/{{ item.id }}/offer"
+      ],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "amount"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/bazaar/item.html:7",
+      "ordinal": 2,
+      "action": "/{{ lang }}/bazaar/items/{{ item.id }}/buy-now",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/bazaar/new.html:1",
+      "ordinal": 1,
+      "action": "/{{ lang }}/bazaar/items",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "mode",
+        "{{ name }}",
+        "message"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/battle.html:4",
+      "ordinal": 1,
+      "action": "/{{ lang }}/collection/battles/{{ id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "expected",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "strike"
+        },
+        {
+          "name": "action",
+          "value": "guard"
+        }
+      ]
+    },
+    {
+      "source": "templates/collection/evidence.html:26",
+      "ordinal": 1,
+      "action": "/{{ lang }}/collection/battles/{{ id }}/forfeit",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/index.html:5",
+      "ordinal": 1,
+      "action": "/{{ lang }}/collection/battles/{{ id }}/forfeit",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/index.html:9",
+      "ordinal": 1,
+      "action": "/{{ lang }}/collection/decks/{{ deck.id }}/battle",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/index.html:9",
+      "ordinal": 2,
+      "action": "/{{ lang }}/collection/decks/{{ deck.id }}/delete",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/index.html:10",
+      "ordinal": 1,
+      "action": "/{{ lang }}/collection/{{ character }}/decks",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "id",
+        "name",
+        "first",
+        "second",
+        "third"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/pvp.html:37",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/collection-pvp"
+      ],
+      "fields": [
+        "_csrf",
+        "op",
+        "id"
+      ],
+      "submits": [
+        {
+          "name": "op",
+          "value": "delete-deck"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/pvp.html:46",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/collection-pvp"
+      ],
+      "fields": [
+        "_csrf",
+        "op",
+        "name",
+        "card1",
+        "card2",
+        "card3"
+      ],
+      "submits": [
+        {
+          "name": "op",
+          "value": "save-deck"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/pvp.html:62",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/collection-pvp"
+      ],
+      "fields": [
+        "_csrf",
+        "op",
+        "opponent",
+        "deck"
+      ],
+      "submits": [
+        {
+          "name": "op",
+          "value": "challenge"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/pvp.html:83",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/collection-pvp"
+      ],
+      "fields": [
+        "_csrf",
+        "op",
+        "id",
+        "deck"
+      ],
+      "submits": [
+        {
+          "name": "op",
+          "value": "accept"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/pvp.html:90",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/collection-pvp"
+      ],
+      "fields": [
+        "_csrf",
+        "op",
+        "id"
+      ],
+      "submits": [
+        {
+          "name": "op",
+          "value": "decline"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/pvp.html:102",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/collection-pvp"
+      ],
+      "fields": [
+        "_csrf",
+        "op",
+        "id",
+        "revision",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "op",
+          "value": "play"
+        },
+        {
+          "name": "action",
+          "value": "\"strike\""
+        },
+        {
+          "name": "action",
+          "value": "\"guard\""
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/pvp.html:131",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/collection-pvp"
+      ],
+      "fields": [
+        "_csrf",
+        "op",
+        "capacity"
+      ],
+      "submits": [
+        {
+          "name": "op",
+          "value": "create"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/pvp.html:146",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/collection-pvp"
+      ],
+      "fields": [
+        "_csrf",
+        "op",
+        "id",
+        "deck"
+      ],
+      "submits": [
+        {
+          "name": "op",
+          "value": "join"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/pvp.html:154",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/collection-pvp"
+      ],
+      "fields": [
+        "_csrf",
+        "op",
+        "id"
+      ],
+      "submits": [
+        {
+          "name": "op",
+          "value": "start"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/pvp.html:161",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/collection-pvp"
+      ],
+      "fields": [
+        "_csrf",
+        "op",
+        "id"
+      ],
+      "submits": [
+        {
+          "name": "op",
+          "value": "cancel-tournament"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/collection/pvp.html:205",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/collection-pvp"
+      ],
+      "fields": [
+        "_csrf",
+        "op",
+        "id",
+        "version",
+        "price",
+        "request"
+      ],
+      "submits": [
+        {
+          "name": "op",
+          "value": "buy"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/community/party.html:74",
+      "ordinal": 1,
+      "action": "/{{ lang }}/party/{{ row.id }}/report",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/community/party.html:98",
+      "ordinal": 1,
+      "action": "/{{ lang }}/party",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "character",
+        "purpose",
+        "min_level",
+        "max_level",
+        "profession",
+        "starts_at",
+        "expires_at",
+        "note"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/community/party.html:133",
+      "ordinal": 1,
+      "action": "/{{ lang }}/party/{{ row.id }}/remove",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/community/party.html:161",
+      "ordinal": 1,
+      "action": "/admin/{{ lang }}/party/{{ row.id }}/moderate",
+      "actionVariants": [],
+      "fields": [
+        "report_ids",
+        "_csrf",
+        "reason",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "remove"
+        },
+        {
+          "name": "action",
+          "value": "dismiss"
+        }
+      ]
+    },
+    {
+      "source": "templates/community/referrals.html:18",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/community/referrals.html:27",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "kind"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "link"
+        }
+      ]
+    },
+    {
+      "source": "templates/community/referrals.html:37",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "kind",
+        "email"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "new"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/community/referrals.html:44",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "kind",
+        "email"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "returning"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/community/world_uptime.html:56",
+      "ordinal": 1,
+      "action": "{{ self.path(lang) }}/{{ incident.id }}/resolve",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/community/world_uptime.html:69",
+      "ordinal": 1,
+      "action": "{{ self.path(lang) }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "summary_pl",
+        "summary_en"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/components/thais-account-links.html:30",
+      "ordinal": 1,
+      "action": "/{{ chrome.lang }}/logout",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/components/thais-header.html:155",
+      "ordinal": 1,
+      "action": "/{{ chrome.lang }}/logout",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/content/announcements.html:23",
+      "ordinal": 1,
+      "action": "{{ action }}",
+      "actionVariants": [
+        "/admin/announcements",
+        "/admin/announcements/{id}/edit"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "request_key",
+        "publication_state",
+        "severity",
+        "{{ field.0 }}"
+      ],
+      "submits": [
+        {
+          "name": "publication_state",
+          "value": "draft"
+        },
+        {
+          "name": "publication_state",
+          "value": "published"
+        },
+        {
+          "name": "severity",
+          "value": "info"
+        },
+        {
+          "name": "severity",
+          "value": "maintenance"
+        },
+        {
+          "name": "severity",
+          "value": "warning"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/content/discovery-editor.html:15",
+      "ordinal": 1,
+      "action": "{{ action }}",
+      "actionVariants": [
+        "/admin/discovery/pages/{id}?lang={{ lang }}",
+        "/admin/discovery/news/{id}?lang={{ lang }}",
+        "/admin/discovery/events/{id}?lang={{ lang }}",
+        "/admin/discovery/announcements/{id}?lang={{ lang }}"
+      ],
+      "fields": [
+        "_csrf",
+        "revision",
+        "placement",
+        "menu_key",
+        "menu_position",
+        "menu_label_pl",
+        "menu_label_en",
+        "indexing",
+        "title_pl",
+        "description_pl",
+        "title_en",
+        "description_en"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/content/discussion.html:7",
+      "ordinal": 1,
+      "action": "/{{ lang }}/news/{{ slug }}/discussion",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "body"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/content/discussion.html:30",
+      "ordinal": 1,
+      "action": "/{{ lang }}/news/{{ slug }}/discussion/{{ reply.id }}/edit?page={{ page }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "revision",
+        "body"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/content/discussion_review.html:19",
+      "ordinal": 1,
+      "action": "/admin/news/discussions/{{ id }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "revision",
+        "decision",
+        "reason"
+      ],
+      "submits": [
+        {
+          "name": "decision",
+          "value": ""
+        },
+        {
+          "name": "decision",
+          "value": "{{ value }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/content/media.html:14",
+      "ordinal": 1,
+      "action": "/admin/media?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "upload_key",
+        "lang",
+        "image",
+        "alt_text"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/content/media.html:37",
+      "ordinal": 1,
+      "action": "/admin/media/{{ item.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "revision",
+        "alt_text"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/content/media.html:68",
+      "ordinal": 1,
+      "action": "/admin/media/{{ item.id }}/delete?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "replacement_id"
+      ],
+      "submits": [
+        {},
+        {}
+      ]
+    },
+    {
+      "source": "templates/content/revisions.html:64",
+      "ordinal": 1,
+      "action": "{{ history_path }}/{{ row.id }}/restore",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "expected_revision",
+        "reviewed_source_revision"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/events/calendar.html:26",
+      "ordinal": 1,
+      "action": "/{{ lang }}/events/calendar/month?month={{ month }}{% if page > 0 %}&amp;page={{ page }}{% endif %}",
+      "actionVariants": [
+        "/{{ lang }}/events/calendar/month?month={{ month }}&amp;page={{ page }}",
+        "/{{ lang }}/events/calendar/month?month={{ month }}"
+      ],
+      "fields": [
+        "_csrf",
+        "zone"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/forum/board.html:24",
+      "ordinal": 1,
+      "action": "{{ base }}/actions/new-thread{{ self.query() }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "id",
+        "title",
+        "body"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/forum/board.html:39",
+      "ordinal": 1,
+      "action": "{{ base }}/actions/edit-board{{ self.query() }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "id",
+        "version",
+        "name_pl",
+        "name_en",
+        "position",
+        "visibility"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/forum/index.html:15",
+      "ordinal": 1,
+      "action": "{{ base }}/actions/create-board{{ self.query() }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "name_pl",
+        "name_en",
+        "position",
+        "visibility"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/forum/moderate_post.html:9",
+      "ordinal": 1,
+      "action": "{{ base }}/actions/{{ command }}{{ self.query() }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "id",
+        "post_id",
+        "version",
+        "body",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/forum/moderate_thread.html:14",
+      "ordinal": 1,
+      "action": "{{ base }}/actions/{{ command }}{{ self.query() }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "id",
+        "version",
+        "destination",
+        "title",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/forum/post.html:27",
+      "ordinal": 1,
+      "action": "{{ base }}/actions/edit",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "id",
+        "post_id",
+        "version",
+        "body"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/forum/post.html:39",
+      "ordinal": 1,
+      "action": "{{ base }}/actions/report",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "id",
+        "post_id",
+        "category",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/forum/preferences.html:5",
+      "ordinal": 1,
+      "action": "{{ base }}/actions/name{{ self.query() }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "handle"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/forum/preferences.html:19",
+      "ordinal": 1,
+      "action": "{{ base }}/actions/email{{ self.query() }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "enabled"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/forum/thread.html:7",
+      "ordinal": 1,
+      "action": "{{ base }}/actions/subscribe{{ self.query() }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "id",
+        "page",
+        "enabled"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/forum/thread.html:24",
+      "ordinal": 1,
+      "action": "{{ base }}/actions/read",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "id",
+        "post_id",
+        "page"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/forum/thread.html:41",
+      "ordinal": 1,
+      "action": "{{ base }}/actions/reply{{ self.query() }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "id",
+        "quote",
+        "body"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/minigames/league.html:38",
+      "ordinal": 1,
+      "action": "/{{ lang }}/league/prediction",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "world",
+        "event",
+        "epoch",
+        "generation",
+        "revision",
+        "choice"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/oauth/challenge.html:10",
+      "ordinal": 1,
+      "action": "/oauth/challenge",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "client_id",
+        "challenge_id",
+        "redirect_uri",
+        "state",
+        "answer"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/oauth/consent.html:7",
+      "ordinal": 1,
+      "action": "/oauth/authorize",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "response_type",
+        "client_id",
+        "redirect_uri",
+        "scope",
+        "state",
+        "code_challenge",
+        "code_challenge_method",
+        "decision"
+      ],
+      "submits": [
+        {
+          "name": "decision",
+          "value": "approve"
+        },
+        {
+          "name": "decision",
+          "value": "deny"
+        }
+      ]
+    },
+    {
+      "source": "templates/pass/operator.html:43",
+      "ordinal": 1,
+      "action": "/{{ lang }}/pass/operator",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "definition"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/pass/page.html:25",
+      "ordinal": 1,
+      "action": "/{{ lang }}/pass/{{ view.season }}/buy",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "operation"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ operation }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/pass/page.html:44",
+      "ordinal": 1,
+      "action": "/{{ lang }}/pass/{{ view.season }}/progress",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "challenge"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/pass/page.html:74",
+      "ordinal": 1,
+      "action": "/{{ lang }}/pass/{{ view.season }}/claim",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "operation",
+        "reward"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ reward.operation }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/playerdata/journal.html:16",
+      "ordinal": 1,
+      "action": "{{ locale.url() }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "title",
+        "kind",
+        "remind_on"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "{{ kind }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/playerdata/journal.html:45",
+      "ordinal": 1,
+      "action": "{{ locale.url() }}/goals/{{ goal.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "complete"
+        },
+        {
+          "name": "action",
+          "value": "delete"
+        }
+      ]
+    },
+    {
+      "source": "templates/playerdata/places.html:16",
+      "ordinal": 1,
+      "action": "/{{ lang }}/atlas/places/participation",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "revision",
+        "participating"
+      ],
+      "submits": [
+        {
+          "name": "participating",
+          "value": "true"
+        },
+        {
+          "name": "participating",
+          "value": "false"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/playerdata/reports/email_settings.html:4",
+      "ordinal": 1,
+      "action": "reports/email",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "week",
+        "revision",
+        "enabled"
+      ],
+      "submits": [
+        {},
+        {}
+      ]
+    },
+    {
+      "source": "templates/playerdata/reports/weekly-note.html:19",
+      "ordinal": 1,
+      "action": "?week={{ week }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "revision",
+        "body"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/profile/settings.html:15",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "baseline",
+        "show_guild",
+        "is_main_character",
+        "hidden",
+        "rendered_hide_all_characters",
+        "hide_all_characters",
+        "show_account",
+        "show_status",
+        "show_house",
+        "show_skills",
+        "show_deaths",
+        "show_kills",
+        "show_online_time",
+        "comment"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/services/manage.html:28",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/characters/{{ character }}/services",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "action",
+        "confirm"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "schedule"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/services/manage.html:40",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/characters/{{ character }}/services",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "action",
+        "deletion_operation_id",
+        "confirm"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "cancel"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/services/manage.html:55",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/characters/{{ character }}/services",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "action",
+        "accepted_price",
+        "requested_name",
+        "confirm"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "rename"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/stats/readiness/watches.html:23",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/stats-watches",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "issue"
+        },
+        {
+          "name": "action",
+          "value": "revoke"
+        }
+      ]
+    },
+    {
+      "source": "templates/stats/readiness/watches.html:33",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/stats-watches",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "remove_all"
+        }
+      ]
+    },
+    {
+      "source": "templates/status/staff.html:19",
+      "ordinal": 1,
+      "action": "/admin/status/incidents?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "publication_key",
+        "severity",
+        "title_pl",
+        "title_en"
+      ],
+      "submits": [
+        {
+          "name": "severity",
+          "value": "minor"
+        },
+        {
+          "name": "severity",
+          "value": "major"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/status/staff.html:37",
+      "ordinal": 1,
+      "action": "/admin/status/maintenance?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "publication_key",
+        "starts_at",
+        "ends_at"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/status/staff.html:62",
+      "ordinal": 1,
+      "action": "/admin/status/incidents/{{ incident.id }}/update?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "publication_key"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/status/staff.html:70",
+      "ordinal": 1,
+      "action": "/admin/status/incidents/{{ incident.id }}/resolve?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "publication_key"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/store/codes.html:16",
+      "ordinal": 1,
+      "action": "/{{ lang }}/shop/codes",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "operation",
+        "code"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ operation }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/store/op_confirmation.html:15",
+      "ordinal": 1,
+      "action": "{{ action }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "{{ name }}",
+        "proof"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/support/sanctions.html:60",
+      "ordinal": 1,
+      "action": "{{ url }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "version"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "acknowledge"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/support/sanctions.html:74",
+      "ordinal": 1,
+      "action": "{{ url }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "version",
+        "message"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "submit"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/bazaar.rs:297",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/admin/{lang}/bazaar"
+      ],
+      "fields": [
+        "_csrf",
+        "action",
+        "id",
+        "accepted",
+        "reason"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "review"
+        },
+        {
+          "name": "accepted",
+          "value": "true"
+        },
+        {
+          "name": "accepted",
+          "value": "false"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/bazaar.rs:304",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/admin/{lang}/bazaar"
+      ],
+      "fields": [
+        "_csrf",
+        "action",
+        "id",
+        "{{ field.name }}"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "suspend"
+        },
+        {
+          "name": "action",
+          "value": "request"
+        },
+        {
+          "name": "action",
+          "value": "approve"
+        },
+        {
+          "name": "action",
+          "value": "fees"
+        },
+        {
+          "name": "action",
+          "value": "restrict"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/commerce/page.html:38",
+      "ordinal": 1,
+      "action": "/admin/commerce/{{action.key}}",
+      "actionVariants": [
+        "/admin/commerce/grant",
+        "/admin/commerce/revoke",
+        "/admin/commerce/adjust",
+        "/admin/commerce/freeze-outgoing",
+        "/admin/commerce/unfreeze-outgoing",
+        "/admin/commerce/reverse-transfer",
+        "/admin/commerce/refund",
+        "/admin/commerce/refund-coins"
+      ],
+      "fields": [
+        "_csrf",
+        "target",
+        "request_id",
+        "days",
+        "amount",
+        "reason_code",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/commerce/page.html:64",
+      "ordinal": 1,
+      "action": "/admin/commerce/approvals/{{item.id}}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "reason"
+      ],
+      "submits": [
+        {},
+        {
+          "formaction": "/admin/commerce/cancellations/{{item.id}}"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/commerce/panels/catalog.html:14",
+      "ordinal": 1,
+      "action": "?lang={{ chrome.lang }}",
+      "actionVariants": [
+        "/admin/store-activation?lang={{ chrome.lang }}"
+      ],
+      "fields": [
+        "_csrf",
+        "current",
+        "generation",
+        "revision",
+        "request",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/commerce/panels/catalog.html:42",
+      "ordinal": 1,
+      "action": "?lang={{ chrome.lang }}",
+      "actionVariants": [
+        "/admin/store-catalog?lang={{ chrome.lang }}"
+      ],
+      "fields": [
+        "_csrf",
+        "current",
+        "offer",
+        "price",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/commerce/panels/payments.html:2",
+      "ordinal": 1,
+      "action": "{{ path }}?lang={{ chrome.lang }}",
+      "actionVariants": [
+        "/admin/commerce/reconcile?lang={{ chrome.lang }}",
+        "/admin/payment-review?lang={{ chrome.lang }}"
+      ],
+      "fields": [
+        "_csrf",
+        "{{ field }}",
+        "request_id",
+        "version",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/commerce/payment_reconciliation.html:25",
+      "ordinal": 1,
+      "action": "/admin/commerce/reconciliation/{{ row.intent }}/retry-top-up",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "checkout",
+        "job",
+        "attempts",
+        "note"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/commerce/payment_reconciliation.html:74",
+      "ordinal": 1,
+      "action": "/admin/commerce/reconciliation/{{ row.id }}/resolve",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "note"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/console/enforcement/templates/index.html:24",
+      "ordinal": 1,
+      "action": "{{ STEP_PATH }}?lang={{ lang.code() }}&amp;character={{ id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "code"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/console/enforcement/templates/index.html:64",
+      "ordinal": 1,
+      "action": "{{ PATH }}?lang={{ lang.code() }}&amp;character={{ id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "profile",
+        "intent",
+        "operation",
+        "proof",
+        "version",
+        "minutes",
+        "reason"
+      ],
+      "submits": [
+        {
+          "name": "profile",
+          "value": "{{ row.profile.name() }}"
+        },
+        {
+          "name": "operation",
+          "value": "{{ form.operation }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/console/templates/page.html:12",
+      "ordinal": 1,
+      "action": "{{ path }}?lang={{ lang }}",
+      "actionVariants": [
+        "/console/dashboard?lang={{ lang }}",
+        "/console/worlds?lang={{ lang }}",
+        "/console/nodes?lang={{ lang }}",
+        "/console/database?lang={{ lang }}"
+      ],
+      "fields": [
+        "_csrf",
+        "operation",
+        "agent",
+        "target",
+        "lang"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "ops.overview.get"
+        },
+        {
+          "name": "operation",
+          "value": "world.list"
+        },
+        {
+          "name": "operation",
+          "value": "world.get"
+        },
+        {
+          "name": "operation",
+          "value": "node.list"
+        },
+        {
+          "name": "operation",
+          "value": "node.get"
+        },
+        {
+          "name": "operation",
+          "value": "db.status"
+        },
+        {
+          "name": "operation",
+          "value": "db.migrations.list"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/console/templates/read.html:6",
+      "ordinal": 1,
+      "action": "{{ path }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "q"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/console/templates/read.html:33",
+      "ordinal": 1,
+      "action": "/admin/console/players/retry",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request",
+        "character",
+        "world",
+        "operation",
+        "lang"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ retry.operation }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/console/templates/sanction_review.html:33",
+      "ordinal": 1,
+      "action": "/admin/console/sanctions",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "target",
+        "report",
+        "kind",
+        "reason",
+        "expires"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "ban"
+        },
+        {
+          "name": "kind",
+          "value": "mute"
+        },
+        {
+          "name": "kind",
+          "value": "jail"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/console/templates/sanction_review.html:106",
+      "ordinal": 1,
+      "action": "/admin/console/sanctions/{{ review.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "revision",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "approve"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/console/templates/sanction_review.html:115",
+      "ordinal": 1,
+      "action": "/admin/console/sanctions/{{ review.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "revision",
+        "action",
+        "reason"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "lift"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/control/controls_http.rs:121",
+      "ordinal": 1,
+      "action": "/admin/control/step-up?request_id={{ request_id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "code"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/control/controls_http.rs:121",
+      "ordinal": 2,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/players/page.html:11",
+      "ordinal": 1,
+      "action": "/admin/players/{{ id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request",
+        "reason",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "kick"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/players/page.html:55",
+      "ordinal": 1,
+      "action": "/admin/players/{{ row.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "value",
+        "reason",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "edit-{{ field.key }}"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/players/page.html:87",
+      "ordinal": 1,
+      "action": "/admin/players/{{ row.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "body",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "account-status"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/players/page.html:101",
+      "ordinal": 1,
+      "action": "/admin/players/{{ row.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "body",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "account-email"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/players/page.html:111",
+      "ordinal": 1,
+      "action": "/admin/players/{{ row.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "body",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "review-flag"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/players/page.html:124",
+      "ordinal": 1,
+      "action": "/admin/players/{{ row.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "body",
+        "submission",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "note"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/players/page.html:125",
+      "ordinal": 1,
+      "action": "/admin/players/{{ row.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "reason",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "logout"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/players/page.html:135",
+      "ordinal": 1,
+      "action": "/admin/players/{{ row.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request",
+        "reason",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "kick"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/players/page.html:138",
+      "ordinal": 1,
+      "action": "/admin/players/{{ row.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "ticket",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "verify-identity"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/players/page.html:139",
+      "ordinal": 1,
+      "action": "/admin/players/{{ row.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "evidence",
+        "reason",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "request-reset"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/players/page.html:140",
+      "ordinal": 1,
+      "action": "/admin/players/{{ row.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "hold",
+        "reason",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "release-coin-hold"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/players/page.html:142",
+      "ordinal": 1,
+      "action": "/admin/players/{{ row.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "approve-reset"
+        }
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 1,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/support/tickets/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "internal",
+        "body",
+        "reason"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "reply"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 2,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/support/tickets/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "status",
+        "reason"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "ticket_status"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 3,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/support/tickets/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "assignee",
+        "reason"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "assign_ticket"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 4,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/reports/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "status",
+        "public_outcome",
+        "moderator_notes"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "moderate"
+        },
+        {
+          "name": "status",
+          "value": "submitted"
+        },
+        {
+          "name": "status",
+          "value": "reviewing"
+        },
+        {
+          "name": "status",
+          "value": "actioned"
+        },
+        {
+          "name": "status",
+          "value": "rejected"
+        },
+        {
+          "name": "status",
+          "value": "closed"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 5,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/reports/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "target",
+        "reason"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "verify_report_target"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 6,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/reports/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "sanction",
+        "public_outcome",
+        "reason"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "link_sanction"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 7,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/enforcement/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "target",
+        "category",
+        "public_reason",
+        "moderator_notes",
+        "duration_hours"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "apply_sanction"
+        },
+        {
+          "name": "category",
+          "value": "warning"
+        },
+        {
+          "name": "category",
+          "value": "restriction"
+        },
+        {
+          "name": "category",
+          "value": "suspension"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 8,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/enforcement/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "create",
+        "target",
+        "category",
+        "status",
+        "public_reason",
+        "moderator_notes",
+        "effective_at",
+        "expires_at"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "sanction"
+        },
+        {
+          "name": "category",
+          "value": "warning"
+        },
+        {
+          "name": "category",
+          "value": "restriction"
+        },
+        {
+          "name": "category",
+          "value": "suspension"
+        },
+        {
+          "name": "status",
+          "value": "active"
+        },
+        {
+          "name": "status",
+          "value": "expired"
+        },
+        {
+          "name": "status",
+          "value": "revoked"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 9,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/enforcement/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "approve_sanction"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 10,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/enforcement/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "withdraw_sanction"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 11,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/enforcement/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "public_reason"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "revoke_sanction"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 12,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/enforcement/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "create",
+        "target",
+        "character_id",
+        "profile",
+        "status",
+        "public_reason",
+        "moderator_notes",
+        "effective_at",
+        "expires_at"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "character_sanction"
+        },
+        {
+          "name": "status",
+          "value": "active"
+        },
+        {
+          "name": "status",
+          "value": "expired"
+        },
+        {
+          "name": "status",
+          "value": "revoked"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 13,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/enforcement/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "revoke_character_sanction"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:994",
+      "ordinal": 14,
+      "action": "{}/{}",
+      "actionVariants": [
+        "/admin/moderation/enforcement/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "appeal_status",
+        "appeal_outcome"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "appeal"
+        },
+        {
+          "name": "appeal_status",
+          "value": "reviewing"
+        },
+        {
+          "name": "appeal_status",
+          "value": "accepted"
+        },
+        {
+          "name": "appeal_status",
+          "value": "rejected"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/admin/src/support_web.rs:1165",
+      "ordinal": 1,
+      "action": "{{ path }}/{{ request_key }}",
+      "actionVariants": [
+        "/admin/moderation/enforcement/{id}"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "action",
+        "profile",
+        "target",
+        "character",
+        "effective_at",
+        "expires_at",
+        "reason_code",
+        "public_reason",
+        "moderator_notes"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "issue_game_sanction"
+        },
+        {
+          "name": "profile",
+          "value": "MUTE"
+        },
+        {
+          "name": "profile",
+          "value": "JAIL"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/bazaar/src/game/runtime/browser.rs:67",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/bazaar/sell",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "currency",
+        "kind",
+        "world_id",
+        "seller_character_id",
+        "asset_id",
+        "expected_revision",
+        "quantity",
+        "definition_key",
+        "definition_revision",
+        "starting_bid",
+        "duration_days",
+        "publish_snapshot"
+      ],
+      "submits": [
+        {
+          "name": "currency",
+          "value": "PAIR"
+        },
+        {
+          "name": "kind",
+          "value": "character-gold"
+        },
+        {
+          "name": "kind",
+          "value": "item-coins"
+        },
+        {
+          "name": "kind",
+          "value": "item-gold"
+        },
+        {
+          "name": "kind",
+          "value": "character"
+        },
+        {
+          "name": "kind",
+          "value": "item"
+        },
+        {
+          "name": "currency",
+          "value": "COINS"
+        },
+        {
+          "name": "currency",
+          "value": "GOLD"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/bazaar/src/game/runtime/browser.rs:67",
+      "ordinal": 2,
+      "action": "/{{ lang }}/account/bazaar/{{ card.id }}/control",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "resume"
+        },
+        {
+          "name": "action",
+          "value": "cancel"
+        }
+      ]
+    },
+    {
+      "source": "crates/bazaar/src/game/runtime/browser.rs:67",
+      "ordinal": 3,
+      "action": "{% if card.currency_key == \"coins\" && oteryn_wallet::op_auth::enabled() %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/bids{% endif %}",
+      "actionVariants": [
+        "/{{ lang }}/shop/authorize-auction/{{ card.id }}",
+        "/{{ lang }}/account/bazaar/{{ card.id }}/bids"
+      ],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "buyer_character_id",
+        "maximum",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "bid"
+        }
+      ]
+    },
+    {
+      "source": "crates/bazaar/src/moderation_web.rs:264",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [
+        "/{lang}/account/bazaar/{listing}/report",
+        "/{lang}/account/bazaar/{listing}/promote"
+      ],
+      "fields": [
+        "_csrf",
+        "id",
+        "category",
+        "detail",
+        "fee_revision",
+        "amount"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/content/src/news.rs:771",
+      "ordinal": 1,
+      "action": "{form_action}",
+      "actionVariants": [
+        "/admin/news",
+        "/admin/news?lang={lang}",
+        "/admin/news/{id}?lang={lang}"
+      ],
+      "fields": [
+        "_csrf",
+        "expected_revision",
+        "request_key",
+        "kind",
+        "tags",
+        "{name}",
+        "media_id",
+        "action",
+        "schedule_at",
+        "schedule_until"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "news"
+        },
+        {
+          "name": "kind",
+          "value": "changelog"
+        },
+        {
+          "name": "action",
+          "value": "save"
+        },
+        {
+          "name": "action",
+          "value": "schedule"
+        }
+      ]
+    },
+    {
+      "source": "crates/content/src/news.rs:870",
+      "ordinal": 1,
+      "action": "/admin/news/{id}/delete",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "expected_revision"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/identity/src/consents_http.rs:18",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/consents",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "kind",
+        "version",
+        "granted"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "play_session"
+        },
+        {
+          "name": "kind",
+          "value": "personalised_ads"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/identity/src/credentials_http.rs:234",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "current_password",
+        "password",
+        "password_confirmation"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/identity/src/email_change_http.rs:93",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "current_email",
+        "email",
+        "email_confirmation",
+        "current_password",
+        "proof",
+        "recovery",
+        "backup"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/identity/src/privacy_web.rs:78",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "baseline",
+        "public_account_association",
+        "public_status_visible",
+        "locale"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/identity/src/recovery_key_http.rs:84",
+      "ordinal": 1,
+      "action": "/{{ context.language }}/{% if mode != \"recover\" %}account/{% endif %}recovery-key{% if mode == \"confirm\" %}/confirm{% endif %}",
+      "actionVariants": [
+        "/{{ context.language }}/account/recovery-key",
+        "/{{ context.language }}/recovery-key",
+        "/{{ context.language }}/account/recovery-key/confirm"
+      ],
+      "fields": [
+        "_csrf",
+        "email",
+        "recovery_key",
+        "password",
+        "password_confirmation",
+        "current_password"
+      ],
+      "submits": [
+        {},
+        {
+          "formaction": "/{{ context.language }}/account/recovery-key/revoke"
+        }
+      ]
+    },
+    {
+      "source": "crates/identity/src/sessions_http.rs:130",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/sessions/{{ entry.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/identity/src/sessions_http.rs:131",
+      "ordinal": 1,
+      "action": "/{{ lang }}/account/sessions/others",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/identity/src/sessions_http.rs:131",
+      "ordinal": 2,
+      "action": "/{{ lang }}/account/sessions/all",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/minigames/src/puzzles/http.rs:213",
+      "ordinal": 1,
+      "action": "/{{ lang }}/puzzles/{{ card.id }}/answer",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "choice"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/payments/templates/coin/browser.html:27",
+      "ordinal": 1,
+      "action": "/{{ locale.0 }}/panel/payments/coin-checkout",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "package",
+        "quote",
+        "request"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "order"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/payments/templates/coin/browser.html:40",
+      "ordinal": 1,
+      "action": "/{{ locale.0 }}/panel/payments/coin-checkout",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "package"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "quote"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/payments/templates/coin/checkout.html:22",
+      "ordinal": 1,
+      "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
+      "actionVariants": [
+        "/native-account/coin-checkout/{{ order_id }}?lang={{ locale.0 }}",
+        "/native-account/coin-checkout/{{ order_id }}"
+      ],
+      "fields": [
+        "_csrf",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "retry_credit"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/payments/templates/coin/checkout.html:30",
+      "ordinal": 1,
+      "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
+      "actionVariants": [
+        "/native-account/coin-checkout/{{ order_id }}?lang={{ locale.0 }}",
+        "/native-account/coin-checkout/{{ order_id }}"
+      ],
+      "fields": [
+        "_csrf",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "pay"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/payments/templates/coin/checkout.html:35",
+      "ordinal": 1,
+      "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
+      "actionVariants": [
+        "/native-account/coin-checkout/{{ order_id }}?lang={{ locale.0 }}",
+        "/native-account/coin-checkout/{{ order_id }}"
+      ],
+      "fields": [
+        "_csrf",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "fail"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/payments/templates/coin/checkout.html:43",
+      "ordinal": 1,
+      "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
+      "actionVariants": [
+        "/native-account/coin-checkout/{{ order_id }}?lang={{ locale.0 }}",
+        "/native-account/coin-checkout/{{ order_id }}"
+      ],
+      "fields": [
+        "_csrf",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "stripe"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/payments/templates/coin/checkout.html:50",
+      "ordinal": 1,
+      "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
+      "actionVariants": [
+        "/native-account/coin-checkout/{{ order_id }}?lang={{ locale.0 }}",
+        "/native-account/coin-checkout/{{ order_id }}"
+      ],
+      "fields": [
+        "_csrf",
+        "action",
+        "refund_request",
+        "coins"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "refund"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/playerdata/src/opt_out.rs:81",
+      "ordinal": 1,
+      "action": "?action=journal-opt-out",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/playerdata/src/reports/render.rs:153",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "revision",
+        "body"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/store/src/web.rs:566",
+      "ordinal": 1,
+      "action": "/{{ lang }}/shop/test-checkout/{{ operation }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "pay"
+        },
+        {
+          "name": "action",
+          "value": "reject"
+        },
+        {
+          "name": "action",
+          "value": "cancel"
+        }
+      ]
+    },
+    {
+      "source": "crates/store/src/web.rs:567",
+      "ordinal": 1,
+      "action": "/{{ lang }}/shop/test-checkout/{{ id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "pay"
+        }
+      ]
+    },
+    {
+      "source": "crates/store/src/web.rs:582",
+      "ordinal": 1,
+      "action": "/{{ lang }}/shop",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "operation",
+        "revision",
+        "offer",
+        "price",
+        "quantity",
+        "character",
+        "world",
+        "authorize"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ offer.operation }}"
+        },
+        {
+          "name": "authorize",
+          "value": "yes"
+        }
+      ]
+    },
+    {
+      "source": "crates/store/src/web.rs:585",
+      "ordinal": 1,
+      "action": "/{{ lang }}/shop/transfer",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "operation",
+        "recipient",
+        "amount",
+        "authorize"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ operation }}"
+        },
+        {
+          "name": "authorize",
+          "value": "yes"
+        }
+      ]
+    },
+    {
+      "source": "crates/store/src/web.rs:587",
+      "ordinal": 1,
+      "action": "/{{ lang }}/shop/test-checkout/{{ id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "pay"
+        }
+      ]
+    },
+    {
+      "source": "crates/store/src/web.rs:588",
+      "ordinal": 1,
+      "action": "/{{ lang }}/shop/coins",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "operation",
+        "package"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ package.operation }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/support/src/reports/web.rs:144",
+      "ordinal": 1,
+      "action": "/{{ locale.0 }}/support/reports",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_key",
+        "report_type",
+        "category",
+        "target_reference",
+        "evidence_summary"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/support/src/tickets/page.html:8",
+      "ordinal": 1,
+      "action": "{{ base }}",
+      "actionVariants": [
+        "/{lang}/support/tickets"
+      ],
+      "fields": [
+        "_csrf",
+        "request_key",
+        "category",
+        "subject",
+        "body"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/support/src/tickets/page.html:11",
+      "ordinal": 1,
+      "action": "{{ base }}/{{ id }}/read",
+      "actionVariants": [
+        "/{lang}/support/tickets/{id}/read"
+      ],
+      "fields": [
+        "_csrf",
+        "reply",
+        "after"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/support/src/tickets/page.html:19",
+      "ordinal": 1,
+      "action": "{{ base }}/{{ id }}/attachments",
+      "actionVariants": [
+        "/{lang}/support/tickets/{id}/attachments",
+        "/{lang}/admin/support/tickets/{id}/attachments"
+      ],
+      "fields": [
+        "_csrf",
+        "request_key",
+        "image"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/support/src/tickets/page.html:29",
+      "ordinal": 1,
+      "action": "{{ base }}/{{ id }}/reply",
+      "actionVariants": [
+        "/{lang}/support/tickets/{id}/reply",
+        "/{lang}/admin/support/tickets/{id}/reply"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "body",
+        "internal",
+        "reason"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/support/src/tickets/page.html:30",
+      "ordinal": 1,
+      "action": "{{ base }}/{{ id }}/status",
+      "actionVariants": [
+        "/{lang}/support/tickets/{id}/status",
+        "/{lang}/admin/support/tickets/{id}/status"
+      ],
+      "fields": [
+        "_csrf",
+        "lock_version",
+        "status",
+        "reason"
+      ],
+      "submits": [
+        {
+          "name": "status",
+          "value": "open"
+        },
+        {
+          "name": "status",
+          "value": "waiting_user"
+        },
+        {
+          "name": "status",
+          "value": "waiting_staff"
+        },
+        {
+          "name": "status",
+          "value": "resolved"
+        },
+        {
+          "name": "status",
+          "value": "closed"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "crates/support/templates/appeals/page.html:27",
+      "ordinal": 1,
+      "action": "/{{ lang }}/support/appeals/{{ row.id }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "sanction_version",
+        "version",
+        "message"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/web/src/routes/verify.rs:148",
+      "ordinal": 1,
+      "action": "/{{ chrome.lang }}/verify-email?token={{ token }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "crates/web/src/routes/verify.rs:359",
+      "ordinal": 1,
+      "action": "/{{ lang }}/verify-email/resend",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "email"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "bin/oteryn-portal/templates/code_issuance.html:8",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "request_id",
+        "kind",
+        "amount",
+        "count",
+        "max_per_code",
+        "max_per_account",
+        "valid_from",
+        "valid_until",
+        "note"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "coins"
+        },
+        {
+          "name": "kind",
+          "value": "premium_days"
+        },
+        {}
+      ]
+    }
+  ],
+  "routes": [
+    {
+      "method": "DELETE",
+      "route": "/account/recovery-key",
+      "sources": [
+        {
+          "source": "crates/identity/src/recovery_key_http.rs:40",
+          "handler": "revoke"
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "route": "/account/sessions",
+      "sources": [
+        {
+          "source": "crates/identity/src/sessions_http.rs:67",
+          "handler": "revoke_others"
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "route": "/account/sessions/{id}",
+      "sources": [
+        {
+          "source": "crates/identity/src/sessions_http.rs:76",
+          "handler": "revoke_one"
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "route": "/admin/media/{id}",
+      "sources": [
+        {
+          "source": "crates/content/src/media.rs:397",
+          "handler": "delete"
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "route": "/admin/news/{id}",
+      "sources": [
+        {
+          "source": "crates/content/src/news.rs:274",
+          "handler": "delete"
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "route": "/api/v1/stats/watches",
+      "sources": [
+        {
+          "source": "crates/stats/src/watch/http.rs:31",
+          "handler": "remove"
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "route": "/atlas/private-markers/{id}",
+      "sources": [
+        {
+          "source": "crates/atlas/src/spawns.rs:74",
+          "handler": "remove_marker"
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "route": "/{lang}/account/journal/reminders",
+      "sources": [
+        {
+          "source": "crates/playerdata/src/reminders/push.rs:69",
+          "handler": "revoke"
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "route": "/{lang}/account/recovery-key",
+      "sources": [
+        {
+          "source": "crates/identity/src/recovery_key_http.rs:40",
+          "handler": "revoke"
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "route": "/{lang}/account/sessions",
+      "sources": [
+        {
+          "source": "crates/identity/src/sessions_http.rs:67",
+          "handler": "revoke_others"
+        }
+      ]
+    },
+    {
+      "method": "DELETE",
+      "route": "/{lang}/account/sessions/{id}",
+      "sources": [
+        {
+          "source": "crates/identity/src/sessions_http.rs:76",
+          "handler": "revoke_one"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/account/badges",
+      "sources": [
+        {
+          "source": "crates/web/src/lib.rs:543",
+          "handler": "inline closure"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/account/characters/{name}/profile",
+      "sources": [
+        {
+          "source": "crates/web/src/lib.rs:546",
+          "handler": "inline closure"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/account/recovery-key",
+      "sources": [
+        {
+          "source": "crates/identity/src/recovery_key_http.rs:40",
+          "handler": "generate"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/account/recovery-key/confirm",
+      "sources": [
+        {
+          "source": "crates/identity/src/recovery_key_http.rs:44",
+          "handler": "confirm"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/account/recovery-key/revoke",
+      "sources": [
+        {
+          "source": "crates/identity/src/recovery_key_http.rs:48",
+          "handler": "revoke"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/account/security/email",
+      "sources": [
+        {
+          "source": "crates/identity/src/email_change_http.rs:58",
+          "handler": "request"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/account/security/native-devices",
+      "sources": [
+        {
+          "source": "crates/identity/src/credentials_http.rs:170",
+          "handler": "revoke_native_device"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/account/sessions/all",
+      "sources": [
+        {
+          "source": "crates/identity/src/sessions_http.rs:75",
+          "handler": "revoke_all"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/account/sessions/others",
+      "sources": [
+        {
+          "source": "crates/identity/src/sessions_http.rs:71",
+          "handler": "revoke_others"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/account/sessions/{id}",
+      "sources": [
+        {
+          "source": "crates/identity/src/sessions_http.rs:76",
+          "handler": "revoke_one"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/account/sudo",
+      "sources": [
+        {
+          "source": "crates/identity/src/credentials_http.rs:158",
+          "handler": "sudo"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/announcements",
+      "sources": [
+        {
+          "source": "crates/content/src/announcements_staff.rs:44",
+          "handler": "create::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/announcements/{id}/edit",
+      "sources": [
+        {
+          "source": "crates/content/src/announcements_staff.rs:46",
+          "handler": "update::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/announcements/{id}/revisions/{source}/restore",
+      "sources": [
+        {
+          "source": "crates/content/src/announcements_staff.rs:51",
+          "handler": "restore::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/audit-evidence",
+      "sources": [
+        {
+          "source": "crates/admin/src/web.rs:693",
+          "handler": "crate::audit_evidence::export::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/character-cases",
+      "sources": [
+        {
+          "source": "crates/admin/src/character_cases/web.rs:31",
+          "handler": "create::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/character-cases/review",
+      "sources": [
+        {
+          "source": "crates/admin/src/character_cases/web.rs:32",
+          "handler": "review::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/collection/fixed-sets",
+      "sources": [
+        {
+          "source": "crates/minigames/src/collection_pvp/fixed_sets.rs:174",
+          "handler": "publish"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/commerce/approvals/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/commerce/http.rs:109",
+          "handler": "approve::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/commerce/cancellations/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/commerce/http.rs:110",
+          "handler": "cancel::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/commerce/reconcile",
+      "sources": [
+        {
+          "source": "crates/admin/src/commerce/http.rs:71",
+          "handler": "panels::payments::record_review"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/commerce/reconciliation/{id}/resolve",
+      "sources": [
+        {
+          "source": "crates/admin/src/commerce/http.rs:90",
+          "handler": "payment_reconciliation::resolve::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/commerce/reconciliation/{id}/retry-top-up",
+      "sources": [
+        {
+          "source": "crates/admin/src/commerce/http.rs:96",
+          "handler": "topup_recovery::requeue::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/commerce/{action}",
+      "sources": [
+        {
+          "source": "crates/admin/src/commerce/http.rs:103",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/console/enforcement",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/enforcement/mod.rs:229",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/console/enforcement/step-up",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/enforcement/mod.rs:230",
+          "handler": "step_up::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/console/players",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/access.rs:562",
+          "handler": "super::players::search::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/console/players/retry",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/access.rs:566",
+          "handler": "super::players::retry::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/console/sanctions",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/sanctions.rs:296",
+          "handler": "apply::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/console/sanctions/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/sanctions.rs:297",
+          "handler": "advance::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/control/approvals/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/control/controls_http.rs:33",
+          "handler": "approval_submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/control/step-up",
+      "sources": [
+        {
+          "source": "crates/admin/src/control/controls_http.rs:46",
+          "handler": "step_submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/discovery/announcements/{id}",
+      "sources": [
+        {
+          "source": "crates/content/src/discovery/staff.rs:83",
+          "handler": "update"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/discovery/events/{id}",
+      "sources": [
+        {
+          "source": "crates/content/src/discovery/staff.rs:83",
+          "handler": "update"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/discovery/news/{id}",
+      "sources": [
+        {
+          "source": "crates/content/src/discovery/staff.rs:83",
+          "handler": "update"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/discovery/pages/{id}",
+      "sources": [
+        {
+          "source": "crates/content/src/discovery/staff.rs:83",
+          "handler": "update"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/downloads",
+      "sources": [
+        {
+          "source": "crates/admin/src/downloads.rs:76",
+          "handler": "publish"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/errors/{id}/ignore",
+      "sources": [
+        {
+          "source": "crates/admin/src/errors/mod.rs:42",
+          "handler": "ignore"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/errors/{id}/resolve",
+      "sources": [
+        {
+          "source": "crates/admin/src/errors/mod.rs:32",
+          "handler": "resolve"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/events",
+      "sources": [
+        {
+          "source": "crates/content/src/events/web.rs:400",
+          "handler": "save_new::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/events/{id}",
+      "sources": [
+        {
+          "source": "crates/content/src/events/web.rs:407",
+          "handler": "save_existing::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/events/{id}/status",
+      "sources": [
+        {
+          "source": "crates/content/src/events/web.rs:411",
+          "handler": "status::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/forum/actions/{action}",
+      "sources": [
+        {
+          "source": "crates/forum/src/staff.rs:25",
+          "handler": "action"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/incidents",
+      "sources": [
+        {
+          "source": "crates/admin/src/web.rs:697",
+          "handler": "incidents::create::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/incidents/assign",
+      "sources": [
+        {
+          "source": "crates/admin/src/web.rs:702",
+          "handler": "incidents::assign::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/mail-outbox/cancel",
+      "sources": [
+        {
+          "source": "crates/admin/src/web.rs:666",
+          "handler": "crate::mail_ops::cancel::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/mail-outbox/retry",
+      "sources": [
+        {
+          "source": "crates/admin/src/web.rs:658",
+          "handler": "crate::mail_ops::retry::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/mail-outbox/retry-kind",
+      "sources": [
+        {
+          "source": "crates/admin/src/web.rs:662",
+          "handler": "crate::mail_ops::retry_kind::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/media",
+      "sources": [
+        {
+          "source": "crates/content/src/media.rs:388",
+          "handler": "upload"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/media/{id}",
+      "sources": [
+        {
+          "source": "crates/content/src/media.rs:397",
+          "handler": "update_alt"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/media/{id}/delete",
+      "sources": [
+        {
+          "source": "crates/content/src/media.rs:401",
+          "handler": "delete"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/moderation/enforcement/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/support_web.rs:191",
+          "handler": "change::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/moderation/reports/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/support_web.rs:191",
+          "handler": "change::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/news",
+      "sources": [
+        {
+          "source": "crates/content/src/news.rs:265",
+          "handler": "create"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/news/discussions/{id}",
+      "sources": [
+        {
+          "source": "crates/content/src/news/discussion/web.rs:61",
+          "handler": "review"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/news/{id}",
+      "sources": [
+        {
+          "source": "crates/content/src/news.rs:274",
+          "handler": "update"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/news/{id}/delete",
+      "sources": [
+        {
+          "source": "crates/content/src/news.rs:281",
+          "handler": "delete"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/news/{id}/revisions/{source}/restore",
+      "sources": [
+        {
+          "source": "crates/content/src/news.rs:272",
+          "handler": "restore"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/newsletter",
+      "sources": [
+        {
+          "source": "crates/admin/src/newsletter/http.rs:46",
+          "handler": "create"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/newsletter/{id}/send",
+      "sources": [
+        {
+          "source": "crates/admin/src/newsletter/http.rs:54",
+          "handler": "send"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/newsletter/{id}/test",
+      "sources": [
+        {
+          "source": "crates/admin/src/newsletter/http.rs:50",
+          "handler": "test"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/operational-mail",
+      "sources": [
+        {
+          "source": "crates/admin/src/operational_mail/http.rs:25",
+          "handler": "compose::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/operational-mail/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/operational_mail/http.rs:29",
+          "handler": "decide::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/pages/{slug}/{locale}",
+      "sources": [
+        {
+          "source": "crates/content/src/pages/staff.rs:49",
+          "handler": "save"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/pages/{slug}/{locale}/revisions/{source}/restore",
+      "sources": [
+        {
+          "source": "crates/content/src/pages/staff.rs:51",
+          "handler": "restore"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/payment-review",
+      "sources": [
+        {
+          "source": "crates/admin/src/commerce/panels/payments.rs:38",
+          "handler": "record_review"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/players/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/players/http.rs:104",
+          "handler": "change::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/puzzles/publish",
+      "sources": [
+        {
+          "source": "crates/minigames/src/puzzles/publication.rs:127",
+          "handler": "publish::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/registration-policy",
+      "sources": [
+        {
+          "source": "crates/admin/src/web.rs:678",
+          "handler": "registration_policy::save::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/registration-policy/confirm",
+      "sources": [
+        {
+          "source": "crates/admin/src/web.rs:682",
+          "handler": "registration_policy::confirm::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/roles",
+      "sources": [
+        {
+          "source": "crates/admin/src/web.rs:653",
+          "handler": "change::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/roles/invitations",
+      "sources": [
+        {
+          "source": "crates/admin/src/web.rs:670",
+          "handler": "invitations::create::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/roles/invitations/{id}/revoke",
+      "sources": [
+        {
+          "source": "crates/admin/src/web.rs:674",
+          "handler": "invitations::revoke::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/staff-invites",
+      "sources": [
+        {
+          "source": "crates/admin/src/staff_invites/web.rs:68",
+          "handler": "create"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/staff-invites/{id}/retry",
+      "sources": [
+        {
+          "source": "crates/admin/src/staff_invites/web.rs:70",
+          "handler": "retry_delivery"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/staff-invites/{id}/revoke",
+      "sources": [
+        {
+          "source": "crates/admin/src/staff_invites/web.rs:69",
+          "handler": "revoke"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/status/incidents",
+      "sources": [
+        {
+          "source": "crates/admin/src/status/staff.rs:35",
+          "handler": "create"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/status/incidents/{id}/resolve",
+      "sources": [
+        {
+          "source": "crates/admin/src/status/staff.rs:47",
+          "handler": "transition"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/status/incidents/{id}/update",
+      "sources": [
+        {
+          "source": "crates/admin/src/status/staff.rs:41",
+          "handler": "transition"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/status/maintenance",
+      "sources": [
+        {
+          "source": "crates/admin/src/status/staff.rs:53",
+          "handler": "schedule"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/store-activation",
+      "sources": [
+        {
+          "source": "crates/admin/src/commerce/panels/catalog.rs:35",
+          "handler": "activate"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/store-catalog",
+      "sources": [
+        {
+          "source": "crates/admin/src/commerce/panels/catalog.rs:28",
+          "handler": "stage"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/support/tickets/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/support_web.rs:191",
+          "handler": "change::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/today/reconcile",
+      "sources": [
+        {
+          "source": "crates/community/src/today/reconcile.rs:30",
+          "handler": "handle"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/wiki/articles",
+      "sources": [
+        {
+          "source": "crates/wiki/src/web.rs:98",
+          "handler": "create::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/wiki/articles/{id}",
+      "sources": [
+        {
+          "source": "crates/wiki/src/web.rs:104",
+          "handler": "edit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/wiki/articles/{id}/revisions/{source}/restore",
+      "sources": [
+        {
+          "source": "crates/wiki/src/web.rs:113",
+          "handler": "restore::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/wiki/articles/{id}/{action}",
+      "sources": [
+        {
+          "source": "crates/wiki/src/web.rs:117",
+          "handler": "transition::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/world",
+      "sources": [
+        {
+          "source": "crates/world/src/admin.rs:118",
+          "handler": "change::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/world-operations",
+      "sources": [
+        {
+          "source": "crates/admin/src/world_operations/http.rs:30",
+          "handler": "create::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/world-operations/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/world_operations/http.rs:34",
+          "handler": "review::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/world-status/{lang}/{world}",
+      "sources": [
+        {
+          "source": "crates/community/src/worlds/uptime.rs:29",
+          "handler": "publish"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/world-status/{lang}/{world}/{incident}/resolve",
+      "sources": [
+        {
+          "source": "crates/community/src/worlds/uptime.rs:33",
+          "handler": "resolve"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/world/catalog/authorize",
+      "sources": [
+        {
+          "source": "crates/world/src/admin.rs:120",
+          "handler": "authorize_candidate::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/{lang}/bazaar",
+      "sources": [
+        {
+          "source": "crates/admin/src/bazaar.rs:189",
+          "handler": "store::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/{lang}/party/{id}/moderate",
+      "sources": [
+        {
+          "source": "crates/community/src/party.rs:253",
+          "handler": "moderate"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/api/v1/native-account/coin-purchases/requests/{request_id}/reconcile",
+      "sources": [
+        {
+          "source": "crates/payments/src/coin_http.rs:55",
+          "handler": "reconcile"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/api/v1/stats/watches",
+      "sources": [
+        {
+          "source": "crates/stats/src/watch/http.rs:31",
+          "handler": "add"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/atlas/map-reports",
+      "sources": [
+        {
+          "source": "crates/atlas/src/spawns.rs:78",
+          "handler": "report"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/atlas/private-markers",
+      "sources": [
+        {
+          "source": "crates/atlas/src/spawns.rs:73",
+          "handler": "add_marker"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/dashboard",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/mod.rs:478",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/database",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/mod.rs:490",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/nodes",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/mod.rs:486",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/worlds",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/mod.rs:482",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/email-change/confirm/{token}",
+      "sources": [
+        {
+          "source": "crates/identity/src/email_change_http.rs:66",
+          "handler": "confirm"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/email-change/recover",
+      "sources": [
+        {
+          "source": "crates/identity/src/email_change_http.rs:62",
+          "handler": "recover"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/email-change/revert/{token}",
+      "sources": [
+        {
+          "source": "crates/identity/src/email_change_http.rs:70",
+          "handler": "revert"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/forgot-password",
+      "sources": [
+        {
+          "source": "crates/identity/src/reset_http.rs:55",
+          "handler": "submit_forgot"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/login",
+      "sources": [
+        {
+          "source": "crates/identity/src/login_http.rs:54",
+          "handler": "submit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/logout",
+      "sources": [
+        {
+          "source": "crates/identity/src/login_http.rs:49",
+          "handler": "logout"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/mfa/challenge",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:138",
+          "handler": "challenge"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/mfa/confirm",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:149",
+          "handler": "confirm"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/mfa/devices",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:150",
+          "handler": "remove_device"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/mfa/disable",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:143",
+          "handler": "disable"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/mfa/email",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:142",
+          "handler": "email"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/mfa/enroll",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:148",
+          "handler": "enroll"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/mfa/login",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:134",
+          "handler": "login"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/mfa/manage",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:151",
+          "handler": "manage"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/mfa/native-devices",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:157",
+          "handler": "revoke_native"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/mfa/oauth",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:160",
+          "handler": "oauth_step_up"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/mfa/replace/confirm",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:152",
+          "handler": "confirm_replacement"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/native-account/coin-checkout/{order_id}",
+      "sources": [
+        {
+          "source": "crates/payments/src/coin_http.rs:63",
+          "handler": "act"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/oauth/authorize",
+      "sources": [
+        {
+          "source": "crates/gameauth/src/oauth/oauth_http.rs:46",
+          "handler": "consent"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/oauth/challenge",
+      "sources": [
+        {
+          "source": "crates/gameauth/src/oauth/oauth_http.rs:49",
+          "handler": "complete_challenge"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/password/change",
+      "sources": [
+        {
+          "source": "crates/identity/src/credentials_http.rs:163",
+          "handler": "change"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/recovery-key",
+      "sources": [
+        {
+          "source": "crates/identity/src/recovery_key_http.rs:39",
+          "handler": "recover"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/register/abuse/challenge",
+      "sources": [
+        {
+          "source": "crates/identity/src/abuse/http.rs:18",
+          "handler": "challenge"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/reset-password",
+      "sources": [
+        {
+          "source": "crates/identity/src/reset_http.rs:56",
+          "handler": "submit_reset"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/verify-email",
+      "sources": [
+        {
+          "source": "crates/web/src/routes/verify.rs:45",
+          "handler": "verification"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/verify-email/correct",
+      "sources": [
+        {
+          "source": "crates/web/src/routes/verify.rs:71",
+          "handler": "correct"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/verify-email/resend",
+      "sources": [
+        {
+          "source": "crates/web/src/routes/verify.rs:57",
+          "handler": "resend"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/badges",
+      "sources": [
+        {
+          "source": "crates/web/src/lib.rs:544",
+          "handler": "inline closure"
+        },
+        {
+          "source": "crates/web/src/lib.rs:545",
+          "handler": "inline closure"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/bazaar/history",
+      "sources": [
+        {
+          "source": "crates/bazaar/src/history/mod.rs:29",
+          "handler": "mutate"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/bazaar/sell",
+      "sources": [
+        {
+          "source": "crates/bazaar/src/characters/http.rs:101",
+          "handler": "create::"
+        },
+        {
+          "source": "crates/bazaar/src/game/runtime/browser.rs:298",
+          "handler": "create"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/bazaar/{listing}/bids",
+      "sources": [
+        {
+          "source": "crates/bazaar/src/characters/http.rs:105",
+          "handler": "bid::"
+        },
+        {
+          "source": "crates/bazaar/src/game/runtime/browser.rs:302",
+          "handler": "bid"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/bazaar/{listing}/control",
+      "sources": [
+        {
+          "source": "crates/bazaar/src/game/runtime/browser.rs:303",
+          "handler": "control"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/bazaar/{listing}/promote",
+      "sources": [
+        {
+          "source": "crates/bazaar/src/moderation_web.rs:217",
+          "handler": "promote::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/bazaar/{listing}/report",
+      "sources": [
+        {
+          "source": "crates/bazaar/src/moderation_web.rs:206",
+          "handler": "report::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/characters/new",
+      "sources": [
+        {
+          "source": "crates/characters/src/create_web/http.rs:97",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/characters/{character}/services",
+      "sources": [
+        {
+          "source": "crates/web/src/lib.rs:552",
+          "handler": "inline closure"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/characters/{name}/profile",
+      "sources": [
+        {
+          "source": "crates/web/src/lib.rs:547",
+          "handler": "inline closure"
+        },
+        {
+          "source": "crates/web/src/lib.rs:551",
+          "handler": "inline closure"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/consents",
+      "sources": [
+        {
+          "source": "crates/web/src/lib.rs:397",
+          "handler": "inline closure"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/display",
+      "sources": [
+        {
+          "source": "crates/characters/src/overview/display.rs:50",
+          "handler": "save::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/hunts/{id}/share",
+      "sources": [
+        {
+          "source": "crates/playerdata/src/hunts_web.rs:62",
+          "handler": "share"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/journal",
+      "sources": [
+        {
+          "source": "crates/playerdata/src/progress/web.rs:69",
+          "handler": "create"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/journal/goals/{goal}",
+      "sources": [
+        {
+          "source": "crates/playerdata/src/progress/web.rs:70",
+          "handler": "change"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/journal/reminders",
+      "sources": [
+        {
+          "source": "crates/playerdata/src/reminders/push.rs:69",
+          "handler": "subscribe"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/journal/reports/email",
+      "sources": [
+        {
+          "source": "crates/playerdata/src/reports/http.rs:473",
+          "handler": "preference"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/journal/reports/notes",
+      "sources": [
+        {
+          "source": "crates/playerdata/src/reports/http.rs:465",
+          "handler": "save_note"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/journal/reports/weekly-note",
+      "sources": [
+        {
+          "source": "crates/playerdata/src/reports/http.rs:474",
+          "handler": "save_weekly_note"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/notifications",
+      "sources": [
+        {
+          "source": "crates/identity/src/account_lifecycle_http.rs:164",
+          "handler": "save"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/passkeys/authenticate/finish",
+      "sources": [
+        {
+          "source": "crates/identity/src/passkeys_http.rs:81",
+          "handler": "authenticate_finish"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/passkeys/authenticate/start",
+      "sources": [
+        {
+          "source": "crates/identity/src/passkeys_http.rs:77",
+          "handler": "authenticate_start"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/passkeys/register/finish",
+      "sources": [
+        {
+          "source": "crates/identity/src/passkeys_http.rs:73",
+          "handler": "register_finish"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/passkeys/register/start",
+      "sources": [
+        {
+          "source": "crates/identity/src/passkeys_http.rs:69",
+          "handler": "register_start"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/passkeys/{id}/remove",
+      "sources": [
+        {
+          "source": "crates/identity/src/passkeys_http.rs:85",
+          "handler": "remove"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/privacy",
+      "sources": [
+        {
+          "source": "crates/identity/src/privacy_web.rs:36",
+          "handler": "update"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/privacy/delete",
+      "sources": [
+        {
+          "source": "crates/identity/src/account_lifecycle_http.rs:172",
+          "handler": "delete"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/privacy/delete/cancel",
+      "sources": [
+        {
+          "source": "crates/identity/src/account_lifecycle_http.rs:166",
+          "handler": "cancel"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/privacy/export",
+      "sources": [
+        {
+          "source": "crates/identity/src/export_http.rs:357",
+          "handler": "handler"
+        },
+        {
+          "source": "crates/identity/src/export_http.rs:363",
+          "handler": "handler"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/profile",
+      "sources": [
+        {
+          "source": "crates/identity/src/profile_http.rs:34",
+          "handler": "save"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/recovery-key",
+      "sources": [
+        {
+          "source": "crates/identity/src/recovery_key_http.rs:40",
+          "handler": "generate"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/recovery-key/confirm",
+      "sources": [
+        {
+          "source": "crates/identity/src/recovery_key_http.rs:44",
+          "handler": "confirm"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/recovery-key/revoke",
+      "sources": [
+        {
+          "source": "crates/identity/src/recovery_key_http.rs:48",
+          "handler": "revoke"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/referrals",
+      "sources": [
+        {
+          "source": "crates/community/src/referrals/web.rs:151",
+          "handler": "submit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/sanctions/{id}",
+      "sources": [
+        {
+          "source": "crates/support/src/appeals/web.rs:45",
+          "handler": "submit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/sanctions/{id}/acknowledge",
+      "sources": [
+        {
+          "source": "crates/support/src/appeals/web.rs:46",
+          "handler": "acknowledge"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/sanctions/{id}/appeal",
+      "sources": [
+        {
+          "source": "crates/support/src/appeals/web.rs:50",
+          "handler": "appeal"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/security/email",
+      "sources": [
+        {
+          "source": "crates/identity/src/email_change_http.rs:58",
+          "handler": "request"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/security/native-devices",
+      "sources": [
+        {
+          "source": "crates/identity/src/credentials_http.rs:170",
+          "handler": "revoke_native_device"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/sessions/all",
+      "sources": [
+        {
+          "source": "crates/identity/src/sessions_http.rs:75",
+          "handler": "revoke_all"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/sessions/others",
+      "sources": [
+        {
+          "source": "crates/identity/src/sessions_http.rs:71",
+          "handler": "revoke_others"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/sessions/{id}",
+      "sources": [
+        {
+          "source": "crates/identity/src/sessions_http.rs:76",
+          "handler": "revoke_one"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/stats-watches",
+      "sources": [
+        {
+          "source": "crates/stats/src/watch/web.rs:52",
+          "handler": "update"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/account/sudo",
+      "sources": [
+        {
+          "source": "crates/identity/src/credentials_http.rs:158",
+          "handler": "sudo"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/moderation/enforcement/confirm",
+      "sources": [
+        {
+          "source": "crates/identity/src/staff_confirmation_http.rs:22",
+          "handler": "sudo"
+        },
+        {
+          "source": "crates/identity/src/staff_confirmation_http.rs:26",
+          "handler": "sudo"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/roles/confirm",
+      "sources": [
+        {
+          "source": "crates/identity/src/staff_confirmation_http.rs:12",
+          "handler": "sudo"
+        },
+        {
+          "source": "crates/identity/src/staff_confirmation_http.rs:13",
+          "handler": "sudo"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/store/codes",
+      "sources": [
+        {
+          "source": "bin/oteryn-portal/src/code_routes.rs:127",
+          "handler": "generate"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/support/tickets/{id}/attachments",
+      "sources": [
+        {
+          "source": "crates/support/src/tickets/web.rs:162",
+          "handler": "attachments::upload"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/support/tickets/{id}/reply",
+      "sources": [
+        {
+          "source": "crates/support/src/tickets/web.rs:170",
+          "handler": "reply"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/support/tickets/{id}/status",
+      "sources": [
+        {
+          "source": "crates/support/src/tickets/web.rs:174",
+          "handler": "status"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/atlas/places/participation",
+      "sources": [
+        {
+          "source": "crates/playerdata/src/places/http.rs:45",
+          "handler": "inline closure"
+        },
+        {
+          "source": "crates/playerdata/src/places/http.rs:54",
+          "handler": "update"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/bazaar/discovery",
+      "sources": [
+        {
+          "source": "crates/bazaar/src/game/runtime/browser.rs:293",
+          "handler": "set_preference"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/bazaar/items",
+      "sources": [
+        {
+          "source": "crates/bazaar/src/items/web.rs:76",
+          "handler": "unavailable"
+        },
+        {
+          "source": "crates/bazaar/src/items/web.rs:99",
+          "handler": "create::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/bazaar/items/{id}/{action}",
+      "sources": [
+        {
+          "source": "crates/bazaar/src/items/web.rs:79",
+          "handler": "unavailable"
+        },
+        {
+          "source": "crates/bazaar/src/items/web.rs:105",
+          "handler": "action::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/collection-pvp",
+      "sources": [
+        {
+          "source": "crates/minigames/src/collection_pvp/http.rs:80",
+          "handler": "action::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/collection/battles/{id}",
+      "sources": [
+        {
+          "source": "crates/minigames/src/collection/http.rs:93",
+          "handler": "turn"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/collection/battles/{id}/forfeit",
+      "sources": [
+        {
+          "source": "crates/minigames/src/collection/http.rs:97",
+          "handler": "forfeit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/collection/decks/{id}/battle",
+      "sources": [
+        {
+          "source": "crates/minigames/src/collection/http.rs:92",
+          "handler": "start"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/collection/decks/{id}/delete",
+      "sources": [
+        {
+          "source": "crates/minigames/src/collection/http.rs:98",
+          "handler": "delete_deck"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/collection/{character}/decks",
+      "sources": [
+        {
+          "source": "crates/minigames/src/collection/http.rs:87",
+          "handler": "save"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/email-change/confirm/{token}",
+      "sources": [
+        {
+          "source": "crates/identity/src/email_change_http.rs:66",
+          "handler": "confirm"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/email-change/recover",
+      "sources": [
+        {
+          "source": "crates/identity/src/email_change_http.rs:62",
+          "handler": "recover"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/email-change/revert/{token}",
+      "sources": [
+        {
+          "source": "crates/identity/src/email_change_http.rs:70",
+          "handler": "revert"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/events/calendar/month",
+      "sources": [
+        {
+          "source": "crates/content/src/events/web.rs:45",
+          "handler": "calendar::set_zone"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/forum/actions/{action}",
+      "sources": [
+        {
+          "source": "crates/forum/src/player.rs:73",
+          "handler": "action"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/league/prediction",
+      "sources": [
+        {
+          "source": "crates/minigames/src/league/web.rs:297",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/login",
+      "sources": [
+        {
+          "source": "crates/identity/src/login_http.rs:55",
+          "handler": "submit"
+        },
+        {
+          "source": "crates/identity/src/login_http.rs:56",
+          "handler": "submit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/logout",
+      "sources": [
+        {
+          "source": "crates/identity/src/login_http.rs:50",
+          "handler": "logout"
+        },
+        {
+          "source": "crates/identity/src/login_http.rs:51",
+          "handler": "logout"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/mfa/challenge",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:138",
+          "handler": "challenge"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/mfa/confirm",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:149",
+          "handler": "confirm"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/mfa/devices",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:150",
+          "handler": "remove_device"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/mfa/disable",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:143",
+          "handler": "disable"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/mfa/email",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:142",
+          "handler": "email"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/mfa/enroll",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:148",
+          "handler": "enroll"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/mfa/login",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:134",
+          "handler": "login"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/mfa/manage",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:151",
+          "handler": "manage"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/mfa/native-devices",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:157",
+          "handler": "revoke_native"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/mfa/oauth",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:160",
+          "handler": "oauth_step_up"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/mfa/replace/confirm",
+      "sources": [
+        {
+          "source": "crates/identity/src/mfa_http.rs:152",
+          "handler": "confirm_replacement"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/news/{slug}/discussion",
+      "sources": [
+        {
+          "source": "crates/content/src/news/discussion/web.rs:47",
+          "handler": "submit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/news/{slug}/discussion/{id}/edit",
+      "sources": [
+        {
+          "source": "crates/content/src/news/discussion/web.rs:48",
+          "handler": "edit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/panel/payments/coin-checkout",
+      "sources": [
+        {
+          "source": "crates/payments/src/coin_http.rs:64",
+          "handler": "browser::submit"
+        },
+        {
+          "source": "crates/payments/src/coin_http.rs:64",
+          "handler": "unavailable"
+        },
+        {
+          "source": "crates/payments/src/coin_http.rs:80",
+          "handler": "unavailable"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/party",
+      "sources": [
+        {
+          "source": "crates/community/src/party.rs:267",
+          "handler": "create"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/party/{id}/remove",
+      "sources": [
+        {
+          "source": "crates/community/src/party.rs:269",
+          "handler": "remove"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/party/{id}/report",
+      "sources": [
+        {
+          "source": "crates/community/src/party.rs:268",
+          "handler": "report"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/pass/operator",
+      "sources": [
+        {
+          "source": "crates/minigames/src/pass/operator.rs:49",
+          "handler": "publish"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/pass/{season}/buy",
+      "sources": [
+        {
+          "source": "crates/minigames/src/pass/web.rs:142",
+          "handler": "buy::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/pass/{season}/claim",
+      "sources": [
+        {
+          "source": "crates/minigames/src/pass/web.rs:146",
+          "handler": "claim::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/pass/{season}/progress",
+      "sources": [
+        {
+          "source": "crates/minigames/src/pass/web.rs:150",
+          "handler": "sync_puzzles::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/password/change",
+      "sources": [
+        {
+          "source": "crates/identity/src/credentials_http.rs:163",
+          "handler": "change"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/puzzles/{id}/answer",
+      "sources": [
+        {
+          "source": "crates/minigames/src/puzzles/http.rs:45",
+          "handler": "answer"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/recovery-key",
+      "sources": [
+        {
+          "source": "crates/identity/src/recovery_key_http.rs:39",
+          "handler": "recover"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/referrals/{code}",
+      "sources": [
+        {
+          "source": "crates/community/src/referrals/web.rs:152",
+          "handler": "accept"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/register/abuse/challenge",
+      "sources": [
+        {
+          "source": "crates/identity/src/abuse/http.rs:19",
+          "handler": "challenge"
+        },
+        {
+          "source": "crates/identity/src/abuse/http.rs:20",
+          "handler": "challenge"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/reset-password",
+      "sources": [
+        {
+          "source": "crates/identity/src/reset_http.rs:69",
+          "handler": "submit_reset"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/reset-password/reissue/confirm",
+      "sources": [
+        {
+          "source": "crates/identity/src/reset_http.rs:83",
+          "handler": "confirm_reissue"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/reset-password/reissue/start",
+      "sources": [
+        {
+          "source": "crates/identity/src/reset_http.rs:79",
+          "handler": "start_reissue"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/shop",
+      "sources": [
+        {
+          "source": "crates/store/src/web.rs:228",
+          "handler": "buy"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/shop/authorize-auction/{listing}",
+      "sources": [
+        {
+          "source": "crates/store/src/web.rs:216",
+          "handler": "authorize_auction"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/shop/codes",
+      "sources": [
+        {
+          "source": "bin/oteryn-portal/src/code_routes.rs:139",
+          "handler": "submit_redemption_form"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/shop/codes/redeem",
+      "sources": [
+        {
+          "source": "bin/oteryn-portal/src/code_routes.rs:138",
+          "handler": "redeem"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/shop/coins",
+      "sources": [
+        {
+          "source": "crates/store/src/web.rs:229",
+          "handler": "top_up"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/shop/test-checkout/{intent}",
+      "sources": [
+        {
+          "source": "crates/store/src/web.rs:221",
+          "handler": "checkout_post"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/shop/transfer",
+      "sources": [
+        {
+          "source": "crates/store/src/web.rs:231",
+          "handler": "transfer"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/staff-invitation",
+      "sources": [
+        {
+          "source": "crates/admin/src/staff_web.rs:258",
+          "handler": "accept"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/staff-invite",
+      "sources": [
+        {
+          "source": "crates/admin/src/staff_invites/web.rs:73",
+          "handler": "accept"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/status/notices",
+      "sources": [
+        {
+          "source": "crates/admin/src/status/public.rs:56",
+          "handler": "dismiss"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/support/appeals/{id}",
+      "sources": [
+        {
+          "source": "crates/support/src/appeals/panel_web.rs:46",
+          "handler": "submit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/support/reports",
+      "sources": [
+        {
+          "source": "crates/support/src/reports/web.rs:31",
+          "handler": "store"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/support/tickets",
+      "sources": [
+        {
+          "source": "crates/support/src/tickets/web.rs:111",
+          "handler": "create"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/support/tickets/{id}/attachments",
+      "sources": [
+        {
+          "source": "crates/support/src/tickets/web.rs:114",
+          "handler": "attachments::upload"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/support/tickets/{id}/read",
+      "sources": [
+        {
+          "source": "crates/support/src/tickets/web.rs:122",
+          "handler": "mark_read"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/support/tickets/{id}/reply",
+      "sources": [
+        {
+          "source": "crates/support/src/tickets/web.rs:126",
+          "handler": "reply"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/support/tickets/{id}/status",
+      "sources": [
+        {
+          "source": "crates/support/src/tickets/web.rs:130",
+          "handler": "status"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/unsubscribe",
+      "sources": [
+        {
+          "source": "crates/identity/src/account_lifecycle_http.rs:190",
+          "handler": "one_click_unsubscribe"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/unsubscribe/confirm",
+      "sources": [
+        {
+          "source": "crates/identity/src/account_lifecycle_http.rs:180",
+          "handler": "confirm_unsubscribe"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/verify-email",
+      "sources": [
+        {
+          "source": "crates/web/src/routes/verify.rs:49",
+          "handler": "verification"
+        },
+        {
+          "source": "crates/web/src/routes/verify.rs:53",
+          "handler": "verification"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/verify-email/correct",
+      "sources": [
+        {
+          "source": "crates/web/src/routes/verify.rs:75",
+          "handler": "correct"
+        },
+        {
+          "source": "crates/web/src/routes/verify.rs:79",
+          "handler": "correct"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/verify-email/resend",
+      "sources": [
+        {
+          "source": "crates/web/src/routes/verify.rs:61",
+          "handler": "resend"
+        },
+        {
+          "source": "crates/web/src/routes/verify.rs:65",
+          "handler": "resend"
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "route": "/account/characters/{name}/profile",
+      "sources": [
+        {
+          "source": "crates/web/src/lib.rs:546",
+          "handler": "inline closure"
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "route": "/admin/events/{id}",
+      "sources": [
+        {
+          "source": "crates/content/src/events/web.rs:407",
+          "handler": "save_existing::"
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "route": "/admin/events/{id}/status",
+      "sources": [
+        {
+          "source": "crates/content/src/events/web.rs:411",
+          "handler": "status::"
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "route": "/admin/news/{id}",
+      "sources": [
+        {
+          "source": "crates/content/src/news.rs:274",
+          "handler": "update"
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "route": "/password/change",
+      "sources": [
+        {
+          "source": "crates/identity/src/credentials_http.rs:163",
+          "handler": "change"
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "route": "/{lang}/account/characters/{name}/profile",
+      "sources": [
+        {
+          "source": "crates/web/src/lib.rs:547",
+          "handler": "inline closure"
+        },
+        {
+          "source": "crates/web/src/lib.rs:551",
+          "handler": "inline closure"
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "route": "/{lang}/account/privacy",
+      "sources": [
+        {
+          "source": "crates/identity/src/privacy_web.rs:36",
+          "handler": "update"
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "route": "/{lang}/admin/support/tickets/{id}/status",
+      "sources": [
+        {
+          "source": "crates/support/src/tickets/web.rs:174",
+          "handler": "status"
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "route": "/{lang}/password/change",
+      "sources": [
+        {
+          "source": "crates/identity/src/credentials_http.rs:163",
+          "handler": "change"
+        }
+      ]
+    },
+    {
+      "method": "PUT",
+      "route": "/{lang}/support/tickets/{id}/status",
+      "sources": [
+        {
+          "source": "crates/support/src/tickets/web.rs:130",
+          "handler": "status"
+        }
+      ]
+    }
+  ]
+}

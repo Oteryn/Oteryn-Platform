@@ -77,7 +77,7 @@ fn action_sections(registry: &mut Registry, pending_closure: bool) {
             enabled("OTERYN_ACCOUNT_PASSKEYS"),
             "account-passkeys",
             "shell-account-passkeys",
-            "account/passkeys",
+            "account/passkeys/manage",
         ),
         (
             enabled("OTERYN_ACCOUNT_SESSIONS"),
@@ -200,6 +200,8 @@ pub fn overview_actions(
         .entries
 }
 
+pub const GAME_ENFORCEMENT_CONFIRMATION: &str = "admin/moderation/enforcement/confirm";
+
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SudoReturn {
@@ -207,8 +209,13 @@ pub enum SudoReturn {
     Security,
     Export,
     Closure,
+    Mfa,
     #[serde(rename = "native-devices")]
     NativeDevices,
+    #[serde(rename = "roles")]
+    StaffRoles,
+    #[serde(skip)]
+    StaffEnforcement,
     #[serde(rename = "sanction-reviews")]
     SanctionReviews,
 }
@@ -219,7 +226,10 @@ impl SudoReturn {
             Self::Security => "account/security",
             Self::Export => "account/privacy/export",
             Self::Closure => "account/privacy/delete",
+            Self::Mfa => "mfa",
             Self::NativeDevices => "account/security/native-devices",
+            Self::StaffRoles => return "/admin/roles".into(),
+            Self::StaffEnforcement => return "/admin/moderation/enforcement/create".into(),
             Self::SanctionReviews => return format!("/admin/console/sanctions?lang={lang}"),
         };
         format!("/{lang}/{path}")
@@ -230,13 +240,50 @@ impl SudoReturn {
             Self::Security => "",
             Self::Export => "?return_to=export",
             Self::Closure => "?return_to=closure",
+            Self::Mfa => "?return_to=mfa",
             Self::NativeDevices => "?return_to=native-devices",
+            Self::StaffRoles => "?return_to=roles",
+            Self::StaffEnforcement => "",
             Self::SanctionReviews => "?return_to=sanction-reviews",
         }
     }
 
     pub fn sudo_path(self, lang: &str) -> String {
-        format!("/{lang}/account/sudo{}", self.query())
+        match self {
+            Self::StaffRoles => format!("/{lang}/admin/roles/confirm"),
+            Self::StaffEnforcement => format!("/{lang}/{GAME_ENFORCEMENT_CONFIRMATION}"),
+            _ => format!("/{lang}/account/sudo{}", self.query()),
+        }
+    }
+}
+
+pub fn profile_enabled() -> bool {
+    std::env::var("OTERYN_ACCOUNT_LOGIN").as_deref() == Ok("true")
+}
+
+pub fn register_identity_panel(registry: &mut oteryn_ui::panels::Registry) {
+    use oteryn_ui::panels::{Entry, Panel, Permission};
+    for (enabled, route, label) in [
+        (
+            profile_enabled(),
+            "account/profile",
+            "panel-identity-profile",
+        ),
+        (
+            profile_enabled() && std::env::var("OTERYN_ACCOUNT_MFA").as_deref() == Ok("true"),
+            "mfa",
+            "panel-identity-mfa",
+        ),
+    ] {
+        registry.register(
+            enabled,
+            Entry {
+                panel: Panel::Player,
+                route,
+                label,
+                permission: Permission::AccountOwner,
+            },
+        );
     }
 }
 
@@ -283,20 +330,31 @@ mod tests {
     }
 
     #[test]
-    fn sudo_return_targets_accept_only_named_actions() {
+    fn sudo_return_targets_accept_only_named_actions() -> Result<(), serde::de::value::Error> {
         use serde::Deserialize;
         use serde::de::value::{Error, StrDeserializer};
         let parse = |value| SudoReturn::deserialize(StrDeserializer::<Error>::new(value));
         assert!(matches!(parse("export"), Ok(SudoReturn::Export)));
         assert!(matches!(parse("closure"), Ok(SudoReturn::Closure)));
+        let mfa = parse("mfa")?;
+        for lang in ["en", "pl"] {
+            assert_eq!(mfa.path(lang), format!("/{lang}/mfa"));
+            assert_eq!(
+                mfa.sudo_path(lang),
+                format!("/{lang}/account/sudo?return_to=mfa")
+            );
+        }
         for value in [
             "",
             "unknown",
+            "staffgameenforcement",
             "/account",
+            "/pl/mfa",
             "//example.invalid",
             "https://example.invalid",
         ] {
             assert!(parse(value).is_err());
         }
+        Ok(())
     }
 }

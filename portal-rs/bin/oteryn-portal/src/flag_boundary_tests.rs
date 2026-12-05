@@ -322,6 +322,7 @@ mod flag_boundary {
         "email.verify",
         "identity.email-change",
         "league.ingest",
+        "operations.refresh-statistics",
         "referrals.process",
         "stats.poll",
         "support.enforcement.expire",
@@ -342,6 +343,26 @@ mod flag_boundary {
     #[test]
     fn game_staff_browser_permissions() -> TestResult {
         run_case("game_staff_browser_permissions", false)
+    }
+
+    #[test]
+    fn staff_invite_returns_503_when_smtp_password_is_missing() -> TestResult {
+        run_case("staff_invite_returns_503_when_smtp_password_is_missing", false)
+    }
+
+    #[test]
+    fn staff_invite_returns_503_when_smtp_password_is_empty() -> TestResult {
+        run_case("staff_invite_returns_503_when_smtp_password_is_empty", false)
+    }
+
+    #[test]
+    fn staff_invite_returns_503_when_shared_smtp_sender_is_missing() -> TestResult {
+        run_case("staff_invite_returns_503_when_shared_smtp_sender_is_missing", false)
+    }
+
+    #[test]
+    fn staff_invite_returns_503_when_delivery_key_is_malformed() -> TestResult {
+        run_case("staff_invite_returns_503_when_delivery_key_is_malformed", false)
     }
 
     fn run_case(test: &str, referrals_enabled: bool) -> TestResult {
@@ -459,18 +480,51 @@ mod flag_boundary {
 
         if test.starts_with("turnstile::") {
             turnstile::configure_child(&mut command, route_profile);
-            let verify = LISTENER_SETTINGS
-                .iter()
-                .zip(&listeners)
-                .find(|(setting, _)| **setting == RETIRED_BINDS[0])
-                .ok_or("missing Siteverify listener reservation")?
-                .1
-                .local_addr()?;
-            command.env("OTERYN_TURNSTILE_VERIFY_URL", format!("http://{verify}/siteverify"));
+            // This profile only contacts the public and Siteverify listeners.
+            // Optional listeners must also bind their own ports in the child.
+            command.envs(LISTENER_SETTINGS.iter().map(|key| (*key, "127.0.0.1:0")));
         }
         if test == "game_staff_browser_permissions" {
             enable_route_profile(&mut command, tls.path())?;
             command.env(ROUTE_PROFILE, route_profile);
+        }
+        if matches!(
+            test,
+            "staff_invite_returns_503_when_smtp_password_is_missing"
+                | "staff_invite_returns_503_when_smtp_password_is_empty"
+                | "staff_invite_returns_503_when_shared_smtp_sender_is_missing"
+                | "staff_invite_returns_503_when_delivery_key_is_malformed"
+        ) {
+            command
+                .env("OTERYN_ADMIN_PANEL", "true")
+                .env("OTERYN_SMTP_HOST", "localhost")
+                .env("OTERYN_SMTP_USERNAME", "local")
+                .env("OTERYN_MAIL_FROM", "portal@example.test")
+                .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "flag-boundary-notification-key-00000000")
+                .env("OTERYN_NOTIFY_UNSUBSCRIBE_URL", "https://localhost/unsubscribe")
+                .env("OTERYN_RESET_DELIVERY_KEY", "02".repeat(32));
+            match test {
+                "staff_invite_returns_503_when_smtp_password_is_missing" => {
+                    command.env("OTERYN_SMTP_FROM", "portal@example.test");
+                }
+                "staff_invite_returns_503_when_smtp_password_is_empty" => {
+                    command
+                        .env("OTERYN_SMTP_FROM", "portal@example.test")
+                        .env("OTERYN_SMTP_PASSWORD", "");
+                }
+                "staff_invite_returns_503_when_delivery_key_is_malformed" => {
+                    command
+                        .env("OTERYN_ACCOUNT_PASSWORD_RESET", "false")
+                        .env("OTERYN_SMTP_FROM", "portal@example.test")
+                        .env("OTERYN_SMTP_PASSWORD", "flag-boundary-fixture")
+                        .env("OTERYN_RESET_DELIVERY_KEY", "invalid");
+                }
+                _ => {
+                    command
+                        .env("OTERYN_SMTP_PASSWORD", "flag-boundary-fixture")
+                        .env_remove("OTERYN_MAIL_FROM");
+                }
+            }
         }
         if test == "flags_off_keep_routes_jobs_and_tables_inert" {
             let route_dir = if route_profile.is_empty() {
@@ -733,6 +787,14 @@ mod flag_boundary {
                 return capture_enabled_routes(&pool, &profile).await;
             }
             match test {
+                "staff_invite_returns_503_when_smtp_password_is_missing"
+                | "staff_invite_returns_503_when_smtp_password_is_empty"
+                | "staff_invite_returns_503_when_shared_smtp_sender_is_missing" => {
+                    exercise_unavailable_staff_invite_delivery(&pool, false).await
+                }
+                "staff_invite_returns_503_when_delivery_key_is_malformed" => {
+                    exercise_unavailable_staff_invite_delivery(&pool, true).await
+                }
                 "paused_intake_keeps_authenticated_cancellation" => {
                     exercise_cancellation(&pool).await
                 }
@@ -782,6 +844,77 @@ mod flag_boundary {
         )
         .await?;
         Ok((account, staff))
+    }
+
+    async fn exercise_unavailable_staff_invite_delivery(pool: &PgPool, malformed_key: bool) -> TestResult {
+        seed_browser_accounts(pool).await?;
+        let worker = configured(pool.clone()).await;
+        let worker = if malformed_key {
+            Some(worker?)
+        } else {
+            let Err(error) = worker else {
+                return Err("worker accepted incomplete SMTP settings".into());
+            };
+            assert_eq!(error.to_string(), "SMTP configuration invalid");
+            None
+        };
+        let role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='platform_admin'")
+            .fetch_one(pool)
+            .await?;
+        let address = std::env::var("OTERYN_BIND")?.parse()?;
+        let serve = tokio::task::spawn_local(async { crate::run(crate::Role::Serve).await });
+        let result = async {
+            wait_for_serve(&serve, address).await?;
+            let available = exchange(address, None, "GET", "/admin/staff-invites").await?;
+            assert!(available.starts_with("HTTP/1.1 200 "));
+            let fields = format!(
+                "&email=invitee%40example.test&role={role}&request_key={}&reason=Verify+invite+delivery",
+                Uuid::now_v7()
+            );
+            let response = exchange_with_fields(address, None, "POST", "/admin/staff-invites", &fields).await?;
+            let status = response.split_whitespace().nth(1);
+            assert_eq!(status, Some("503"));
+            let counts: (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT count(*) FROM staff_invites),(SELECT count(*) FROM outbox WHERE kind='email.staff-invite')",
+            )
+            .fetch_one(pool)
+            .await?;
+            assert_eq!(counts, (0, 0));
+            if let Some(worker) = worker {
+                let resend = exchange(address, None, "POST", "/en/verify-email/resend").await?;
+                assert_eq!(resend.split_whitespace().nth(1), Some("303"));
+                assert!(worker.handlers.contains_key("email.verify"));
+                assert!(worker.handlers.contains_key("email.account_exists"));
+                let kind = oteryn_admin::staff_invites::MAIL_KIND;
+                assert!(worker.disabled.iter().any(|disabled| disabled == kind));
+                let mut tx = pool.begin().await?;
+                let job = oteryn_db::outbox::enqueue(
+                    &mut tx,
+                    kind,
+                    "{}",
+                    "invite-queued-before-key-change",
+                    time::OffsetDateTime::now_utc(),
+                    5,
+                )
+                .await?;
+                tx.commit().await?;
+                worker.batch(pool).await?;
+                let state: (String, i32) = sqlx::query_as("SELECT state,attempts FROM outbox WHERE id=$1")
+                    .bind(job)
+                    .fetch_one(pool)
+                    .await?;
+                assert_eq!(state, ("pending".into(), 0));
+            }
+            Ok(())
+        }
+        .await;
+        if serve.is_finished() {
+            serve.await??;
+        } else {
+            serve.abort();
+            let _ = serve.await;
+        }
+        result
     }
 
     async fn exercise_game_staff_routes(pool: &PgPool) -> TestResult {
@@ -1713,6 +1846,8 @@ mod flag_boundary {
         "OTERYN_ATLAS_DELIVERY_ENABLED",
         "OTERYN_ATLAS_ENABLED",
         "OTERYN_ATLAS_SPAWNS_ENABLED",
+        "OTERYN_BAZAAR_ACTIVITY_ENABLED",
+        "OTERYN_ADMIN_ACCOUNT_SECURITY_EDITS_ENABLED",
         "OTERYN_BAZAAR_ENABLED",
         "OTERYN_BAZAAR_MODERATION",
         "OTERYN_BAZAAR_PROFILES",
@@ -1741,6 +1876,10 @@ mod flag_boundary {
         "OTERYN_LEAGUE_ENABLED",
         "OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED",
         "OTERYN_NOTIFY_MONEY_EVENTS",
+        "OTERYN_PANEL_PAYMENTS_ENABLED",
+        "OTERYN_PANEL_NATIVE_DEVICES_ENABLED",
+        "OTERYN_PANEL_STORE_CATALOG_ENABLED",
+        "OTERYN_PANEL_STORE_ORDERS_ENABLED",
         "OTERYN_PAYMENTS_ENABLED",
         "OTERYN_PENDING_SIGNUP_EMAIL_CORRECTION_ENABLED",
         "OTERYN_PLAYERDATA_GAME_LOGIN_HISTORY_ENABLED",
@@ -2032,6 +2171,12 @@ mod flag_boundary {
     const WORLD_FLAGS: &[&str] = &["OTERYN_WORLD_ENABLED", "PORTAL_WORLD_ENABLED"];
     const ROUTE_PREREQUISITES: &[RoutePrerequisites] = &[
         RoutePrerequisites {
+            flags: &["OTERYN_BAZAAR_ACTIVITY_ENABLED"],
+            paths: &["/{lang}/account/bazaar/activity"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
             flags: &["OTERYN_SUPPORT_TICKETS"],
             paths: &["/admin/support/tickets", "/{lang}/admin/support/tickets"],
             registration_removed: true,
@@ -2045,9 +2190,15 @@ mod flag_boundary {
                 "/admin/moderation/reports",
                 "/admin/analytics",
                 "/admin/commerce",
+                "/admin/operations",
+                "/admin/payment-review",
+                "/admin/store-catalog",
+                "/admin/store-activation",
                 "/admin/world",
                 "/admin/players",
                 "/admin/system",
+                "/admin/staff-invites",
+                "/{lang}/staff-invite",
                 "/console",
                 "/admin/console",
                 "/admin/control",
@@ -2071,6 +2222,24 @@ mod flag_boundary {
         RoutePrerequisites {
             flags: &["OTERYN_ADMIN_COMMERCE"],
             paths: &["/admin/commerce"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["OTERYN_PANEL_PAYMENTS_ENABLED"],
+            paths: &["/admin/payment-review"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["OTERYN_PANEL_STORE_CATALOG_ENABLED"],
+            paths: &["/admin/store-catalog", "/admin/store-activation"],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
+            flags: &["OTERYN_PANEL_STORE_ORDERS_ENABLED"],
+            paths: &["/{lang}/account/store-orders"],
             registration_removed: true,
             disabled_status: None,
         },
@@ -2714,12 +2883,22 @@ mod flag_boundary {
         method: &str,
         path: &str,
     ) -> TestResult<String> {
+        exchange_with_fields(address, connector, method, path, "").await
+    }
+
+    async fn exchange_with_fields(
+        address: SocketAddr,
+        connector: Option<&tokio_rustls::TlsConnector>,
+        method: &str,
+        path: &str,
+        extra_fields: &str,
+    ) -> TestResult<String> {
         let csrf = if path.ends_with("/account/notifications") || path.ends_with("/logout") {
             ""
         } else {
             CSRF
         };
-        exchange_with_csrf(address, connector, method, path, csrf).await
+        exchange_form(address, connector, method, path, csrf, extra_fields).await
     }
 
     async fn exchange_with_csrf(
@@ -2728,6 +2907,17 @@ mod flag_boundary {
         method: &str,
         path: &str,
         csrf: &str,
+    ) -> TestResult<String> {
+        exchange_form(address, connector, method, path, csrf, "").await
+    }
+
+    async fn exchange_form(
+        address: SocketAddr,
+        connector: Option<&tokio_rustls::TlsConnector>,
+        method: &str,
+        path: &str,
+        csrf: &str,
+        extra_fields: &str,
     ) -> TestResult<String> {
         async fn send(
             mut stream: impl AsyncReadExt + AsyncWriteExt + Unpin,
@@ -2779,7 +2969,7 @@ mod flag_boundary {
         } else {
             ""
         };
-        let form = format!("_csrf={csrf}{fields}");
+        let form = format!("_csrf={csrf}{fields}{extra_fields}");
         let target = if path.ends_with("/journal/reports/notes") {
             format!("{path}?kind=session&id=019ad000-0000-7000-8000-000000000001")
         } else {
@@ -2901,7 +3091,7 @@ mod flag_boundary {
             let address = std::env::var(probe.listener.bind_key())?.parse()?;
             let connector =
                 matches!(probe.listener, Listener::Internal | Listener::Native).then_some(&tls);
-            let target = if method == "POST"
+            let (target, expected_status) = if method == "POST"
                 && path.ends_with("/account/sudo")
                 && matches!(probe.listener, Listener::Public | Listener::Native)
             {
@@ -2913,10 +3103,10 @@ mod flag_boundary {
                         probe.listener
                     ));
                 }
-                // The closure form remains registered and rejects a missing password.
-                format!("{path}?return_to=closure")
+                // Closure sudo checks for an open intake or pending closure before parsing.
+                (format!("{path}?return_to=closure"), 404)
             } else {
-                path.clone()
+                (path.clone(), probe.status)
             };
             let response = exchange(address, connector, method, &target).await?;
             let status = response
@@ -2931,14 +3121,14 @@ mod flag_boundary {
                 })
             });
             let protocol_matches =
-                probe.status != 401 || response.contains("game_login_unavailable");
-            if status.parse::<u16>().ok() != Some(probe.status)
+                expected_status != 401 || response.contains("game_login_unavailable");
+            if status.parse::<u16>().ok() != Some(expected_status)
                 || !location_matches
                 || !protocol_matches
             {
                 failures.push(format!(
-                    "{:?} {method} {target}: expected HTTP {}, received {status}",
-                    probe.listener, probe.status
+                    "{:?} {method} {target}: expected HTTP {expected_status}, received {status}",
+                    probe.listener
                 ));
             }
         }

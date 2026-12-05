@@ -247,6 +247,7 @@ pub(super) async fn submit_with(
             lang,
             character,
             operation: command.operation_id,
+            pending: command.receipt_json.is_none(),
         })
     }
     .await;
@@ -264,6 +265,7 @@ struct Submitted<'a> {
     lang: &'a str,
     character: &'a str,
     operation: Uuid,
+    pending: bool,
 }
 
 impl Submitted<'_> {

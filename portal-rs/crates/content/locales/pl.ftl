@@ -1,5 +1,5 @@
 media-title = Media
-media-image = Obraz (JPEG, PNG, WebP, do 8 MiB)
+media-image = Obraz (JPEG, PNG, WebP; maks. 8 MiB)
 media-alt = Tekst alternatywny
 media-upload = Prześlij
 media-search-label = Szukaj według nazwy pliku, tekstu alternatywnego lub identyfikatora
@@ -20,3 +20,9 @@ media-news-field = Identyfikator obrazu (opcjonalnie)
 media-news-library = Przeglądaj bibliotekę mediów
 media-edit-alt = Edytuj tekst alternatywny
 media-save-alt = Zapisz tekst alternatywny
+
+media-upload-timeout = Przesyłanie trwało zbyt długo
+media-upload-timeout-description = Plik nie został przesłany przed upływem limitu czasu.
+media-upload-conflict = Formularz został już użyty
+media-upload-conflict-description = Otwórz formularz ponownie, aby przesłać inny obraz.
+media-upload-back = Wróć do formularza multimediów

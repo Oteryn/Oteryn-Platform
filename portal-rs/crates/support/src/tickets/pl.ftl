@@ -35,3 +35,4 @@ screenshot-full = To zgłoszenie ma już 5 zrzutów ekranu.
 screenshot-invalid = Wybierz poprawny zrzut ekranu w formacie PNG, JPEG lub WebP.
 screenshot-size = Zrzut ekranu może mieć najwyżej 8 MiB.
 screenshot-busy = Przetwarzanie zrzutów ekranu jest chwilowo zajęte. Spróbuj ponownie za chwilę.
+reason = Powód decyzji (do 500 znaków)

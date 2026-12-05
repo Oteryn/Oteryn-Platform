@@ -41,6 +41,7 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    /// Whether the configured projection can accept and serve qualified Game data.
     pub fn available(&self) -> bool {
         self.enabled
             && matches!(

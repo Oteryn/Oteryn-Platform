@@ -57,7 +57,7 @@ pub fn configured_router(pool: PgPool) -> Router {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Locale(&'static str);
+pub(crate) struct Locale(pub(super) &'static str);
 impl From<oteryn_notify::Locale> for Locale {
     fn from(locale: oteryn_notify::Locale) -> Self {
         match locale {
@@ -96,6 +96,26 @@ impl Locale {
             .map(|p| bundle.format_pattern(p, None, &mut vec![]).into_owned())
             .unwrap_or_default()
     }
+}
+
+pub(super) fn moderation_notice(lang: &str, status: &str, outcome: &str) -> String {
+    let status = Locale::parse(lang).unwrap_or(Locale("en")).text(status);
+    let outcome = outcome.trim();
+    if outcome.is_empty() {
+        status
+    } else {
+        format!("{status}\n{outcome}")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn moderation_notices_use_the_report_owners_language() {
+    assert_eq!(
+        moderation_notice("pl", "rejected", "  Brak podstaw  "),
+        "Odrzucone\nBrak podstaw"
+    );
+    assert_eq!(moderation_notice("en", "reviewing", ""), "Under review");
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -278,6 +298,7 @@ async fn store(
     State(service): State<Reports>,
     Path(lang): Path<String>,
     Extension(session): Extension<BrowserSession>,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
     input: Result<Form<Input>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, Rejection> {
     let locale = Locale::parse(&lang).map_err(Rejection::new)?;
@@ -312,11 +333,28 @@ async fn store(
                 locale.0, report.id
             )))
         }
-        Err(Error::RateLimited) => Err(Rejection::new((
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, "60")],
-            locale.text("rate-limited"),
-        ))),
+        Err(Error::RateLimited) => {
+            let chrome = chrome.map_or_else(
+                || {
+                    oteryn_ui::Registry::default().chrome(
+                        locale.0,
+                        &format!("/{}/support/reports", locale.0),
+                        oteryn_ui::Account::Anonymous,
+                    )
+                },
+                |Extension(chrome)| chrome,
+            );
+            let message = locale.text("rate-limited");
+            let mut response =
+                oteryn_ui::error_with_message(&chrome, StatusCode::TOO_MANY_REQUESTS, &message);
+            response
+                .extensions_mut()
+                .insert(oteryn_ui::RefusalMessage(message));
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("60"));
+            Ok(response)
+        }
         Err(error @ (Error::Invalid | Error::PendingLimit | Error::UnjustifiedLimit)) => {
             let key = match error {
                 Error::PendingLimit => "pending-limit",

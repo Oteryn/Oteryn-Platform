@@ -1,5 +1,5 @@
 use super::{
-    http::{router, session_cookie},
+    http::{configured_router, link_available, session_cookie},
     *,
 };
 use axum::{
@@ -8,6 +8,10 @@ use axum::{
 };
 use std::net::SocketAddr;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+fn router(pool: PgPool, config: ExportConfig, password_confirmation: bool) -> axum::Router {
+    http::router_with_options(pool, config, password_confirmation, false)
+}
+
 #[test]
 fn ambiguous_cookies_deny() {
     let mut headers = HeaderMap::new();
@@ -34,6 +38,121 @@ async fn disabled_and_bad_input() -> TestResult {
     );
     Ok(())
 }
+#[tokio::test]
+async fn browser_export_mounting_is_independent_of_password_confirmation() -> TestResult {
+    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+    for (enabled, password_confirmation, mounted) in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        assert_eq!(
+            configured_router(
+                pool.clone(),
+                ExportConfig { enabled },
+                password_confirmation
+            )
+            .has_routes(),
+            mounted
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn disabled_browser_export_routes_return_not_found() -> TestResult {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+    for password_confirmation in [false, true] {
+        let app = configured_router(pool.clone(), ExportConfig::default(), password_confirmation);
+        for locale in ["en", "pl"] {
+            for method in ["GET", "POST"] {
+                let request = Request::builder()
+                    .method(method)
+                    .uri(format!("/{locale}/account/privacy/export"))
+                    .body(Body::empty())?;
+                assert_eq!(
+                    app.clone().oneshot(request).await?.status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_browser_export_without_password_confirmation() -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let (pool, admin, schema) = deadline_database::database(&url).await?;
+    let (owner, token) = journal_owner(&pool, "browser-export-owner", 'a').await?;
+    let app = configured_router(pool.clone(), ExportConfig { enabled: true }, false);
+    let cookie = format!("__Host-oteryn_session={token}");
+    let get = |locale: &str, query: &str| {
+        Request::get(format!("/{locale}/account/privacy/export{query}"))
+            .header(header::COOKIE, &cookie)
+            .header(header::ACCEPT, "text/html")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+    };
+    let peer = ConnectInfo("192.0.2.1:1000".parse::<SocketAddr>()?);
+    let post = |form: String| {
+        Request::post("/en/account/privacy/export")
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(peer)
+            .body(Body::from(form))
+    };
+    let csrf = "c".repeat(64);
+    for locale in ["en", "pl"] {
+        let response = app.clone().oneshot(get(locale, "")?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains(&format!("name=\"_csrf\" value=\"{csrf}\"")));
+    }
+
+    let refused = app.clone().oneshot(post(String::new())?).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!refused.headers().contains_key(header::CONTENT_DISPOSITION));
+
+    let form = format!("_csrf={csrf}");
+    let download = app.clone().oneshot(post(form.clone())?).await?;
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(
+        download.headers()[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"account-data.json\""
+    );
+    let document: Value =
+        serde_json::from_slice(&to_bytes(download.into_body(), 1024 * 1024).await?)?;
+    assert_eq!(document["account"]["id"], owner.to_string());
+
+    sqlx::query("UPDATE web_sessions SET sudo_until=now()-interval '1 minute' WHERE account_id=$1")
+        .bind(owner)
+        .execute(&pool)
+        .await?;
+    for locale in ["en", "pl"] {
+        for query in ["", "?start=true"] {
+            let refused = app.clone().oneshot(get(locale, query)?).await?;
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            assert!(!refused.headers().contains_key(header::LOCATION));
+        }
+    }
+    let refused = app.oneshot(post(form)?).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert!(!refused.headers().contains_key(header::CONTENT_DISPOSITION));
+    deadline_database::close(pool, admin, schema).await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn postgres_owner_export_and_refusals() -> TestResult {
     let started = std::time::Instant::now();
@@ -63,7 +182,7 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
         .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
-    let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES ('owner@example.invalid','private-password-hash','active','en',now()) RETURNING id").fetch_one(&pool).await?;
+    let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at,display_name) VALUES ('owner@example.invalid','private-password-hash','active','en',now(),'Żółty Lis') RETURNING id").fetch_one(&pool).await?;
     sqlx::query("INSERT INTO accounts(email,password_hash,status,locale) VALUES ('other@example.invalid','other-private-hash','active','pl')").execute(&pool).await?;
     let token = "a".repeat(64);
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until,data) VALUES ($1,$2,$3,'test browser',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes','{\"secret\":\"private-session-state\"}')")
@@ -119,6 +238,7 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
         .map_err(|s| s.to_string())?;
     let data: Value = serde_json::from_slice(&axum::body::to_bytes(body, usize::MAX).await?)?;
     assert_eq!(data["account"]["id"], id.to_string());
+    assert_eq!(data["account"]["display_name"], "Żółty Lis");
     assert_eq!(data["sessions"].as_array().map(Vec::len), Some(1));
     assert_eq!(
         data["account_backup_emails"][0]["email"],
@@ -134,8 +254,8 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
     assert_eq!(data["payment_intents"][0]["amount"], 123);
 
     use tower::ServiceExt;
-    let app = router(pool.clone(), config.clone());
-    for locale in ["pl", "en"] {
+    for (locale, password_confirmation) in [("pl", true), ("en", false)] {
+        let app = router(pool.clone(), config.clone(), password_confirmation);
         let target = format!("/{locale}/account/privacy/export");
         let request = |method| -> Result<_, Box<dyn std::error::Error>> {
             axum::http::Request::builder()
@@ -212,6 +332,11 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
     ] {
         assert!(!encoded.contains(forbidden));
     }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        format!("__Host-oteryn_session={token}").parse()?,
+    );
     for (query, expected) in [
         ("UPDATE web_sessions SET sudo_until=NULL", Ok(None)),
         (
@@ -235,6 +360,45 @@ async fn postgres_owner_export_and_refusals() -> TestResult {
             stream_download(&pool, &config, &token).await.err(),
             Some(StatusCode::FORBIDDEN)
         );
+        assert!(!link_available(&pool, &headers, id, false).await);
+        assert_eq!(
+            link_available(&pool, &headers, id, true).await,
+            query.ends_with("sudo_until=NULL")
+        );
+        for locale in ["en", "pl"] {
+            let response = router(pool.clone(), config.clone(), true)
+                .oneshot(
+                    axum::http::Request::get(format!(
+                        "/{locale}/account/privacy/export?start=true"
+                    ))
+                    .header(header::COOKIE, format!("__Host-oteryn_session={token}"))
+                    .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            if query.ends_with("sudo_until=NULL") {
+                assert_eq!(response.status(), StatusCode::SEE_OTHER);
+                assert_eq!(
+                    response.headers()[header::LOCATION],
+                    format!("/{locale}/account/sudo?return_to=export")
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+            let without_confirmation = router(pool.clone(), config.clone(), false)
+                .oneshot(
+                    axum::http::Request::get(format!("/{locale}/account/privacy/export"))
+                        .header(header::COOKIE, format!("__Host-oteryn_session={token}"))
+                        .body(axum::body::Body::empty())?,
+                )
+                .await?;
+            assert_eq!(without_confirmation.status(), StatusCode::FORBIDDEN);
+            assert!(
+                without_confirmation
+                    .headers()
+                    .get(header::LOCATION)
+                    .is_none()
+            );
+        }
     }
     eprintln!(
         "postgres_owner_export_and_refusals duration: {:?}",
@@ -281,7 +445,7 @@ async fn audit3_unread_export_delivers_terminal_error() -> TestResult {
 async fn ordinary_browser_export(pool: &PgPool, token: &str) -> TestResult<Value> {
     use tower::ServiceExt;
 
-    let response = router(pool.clone(), ExportConfig { enabled: true })
+    let response = router(pool.clone(), ExportConfig { enabled: true }, true)
         .oneshot(journal_post(token, None, true)?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -404,6 +568,23 @@ async fn postgres_export_requires_account_attribution_for_invitations() -> TestR
     .execute(&pool)
     .await?;
 
+    let mut panel_ids = Vec::new();
+    for (sender, acceptor) in [
+        (current, None),
+        (inviter, Some(current)),
+        (inviter, Some(previous)),
+    ] {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,
+                                       created_at,expires_at,accepted_by,accepted_at)
+             SELECT $1,'reused@example.invalid',ARRAY[id],$2,sha256($1::uuid::text::bytea),'en',
+                    now(),now()+interval '1 day',$3::uuid,CASE WHEN $3::uuid IS NOT NULL THEN now() END
+             FROM roles WHERE key='support'",
+        ).bind(id).bind(sender).bind(acceptor).execute(&pool).await?;
+        panel_ids.push(id.to_string());
+    }
+
     let document = ordinary_browser_export(&pool, &token).await?;
     let records = |key: &str| {
         document[key]
@@ -432,6 +613,16 @@ async fn postgres_export_requires_account_attribution_for_invitations() -> TestR
         ),
     );
     assert!(!document.to_string().contains("third-party@example.invalid"));
+    let panel = records("staff_invites");
+    assert_eq!(panel.len(), 2);
+    for expected in &panel_ids[..2] {
+        assert!(panel.iter().any(|row| row["id"] == *expected));
+    }
+    assert!(
+        panel
+            .iter()
+            .all(|row| row.get("email").is_none() && row.get("token_hash").is_none())
+    );
     deadline_database::close(pool, admin, schema).await?;
     Ok(())
 }
@@ -443,7 +634,7 @@ async fn journal_opt_in_is_off_by_default() -> TestResult {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let (pool, admin, schema) = deadline_database::database(&url).await?;
     let (id, token) = journal_owner(&pool, "off", 'a').await?;
-    let app = router(pool.clone(), ExportConfig { enabled: true });
+    let app = router(pool.clone(), ExportConfig { enabled: true }, true);
     let response = app
         .clone()
         .oneshot(journal_post(&token, Some("include_journal=true"), true)?)
@@ -539,7 +730,12 @@ async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> Te
         .execute(&pool)
         .await?;
     let source = Arc::new(TestJournalSource::default());
-    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let app = http::router_with_options(
+        pool.clone(),
+        ExportConfig { enabled: true },
+        crate::navigation::sudo_enabled(),
+        true,
+    );
     let query = Some("include_journal=true");
     let opted_in = |session, csrf| journal_post(session, query, csrf);
     let unavailable = app.clone().oneshot(opted_in(&token, true)?).await?;
@@ -641,11 +837,15 @@ async fn journal_export_is_owner_only_audited_and_serialized_per_account() -> Te
     );
     let (other_owner, other_token) = journal_owner(&pool, "revoked", 'd').await?;
     let revoked_source = Arc::new(TestJournalSource::default());
-    let revoked =
-        http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true)
-            .layer(Extension(JournalExportSource(revoked_source.clone())))
-            .oneshot(opted_in(&other_token, true)?)
-            .await?;
+    let revoked = http::router_with_options(
+        pool.clone(),
+        ExportConfig { enabled: true },
+        crate::navigation::sudo_enabled(),
+        true,
+    )
+    .layer(Extension(JournalExportSource(revoked_source.clone())))
+    .oneshot(opted_in(&other_token, true)?)
+    .await?;
     assert_eq!(revoked.status(), StatusCode::OK);
     sqlx::query("UPDATE web_sessions SET sudo_until=NULL WHERE account_id=$1")
         .bind(other_owner)
@@ -684,7 +884,12 @@ async fn journal_refusal_audit_has_source_admission() -> TestResult {
 
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let (pool, admin, schema) = deadline_database::database(&url).await?;
-    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let app = http::router_with_options(
+        pool.clone(),
+        ExportConfig { enabled: true },
+        crate::navigation::sudo_enabled(),
+        true,
+    );
     let query = Some("include_journal=true");
     for _ in 0..12 {
         assert_eq!(
@@ -747,7 +952,12 @@ async fn journal_preparation_failures_return_http_error_and_allow_retry() -> Tes
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let (pool, admin, schema) = deadline_database::database(&url).await?;
     let (owner, token) = journal_owner(&pool, "journal-retry", 'a').await?;
-    let app = http::router_with_journal_flag(pool.clone(), ExportConfig { enabled: true }, true);
+    let app = http::router_with_options(
+        pool.clone(),
+        ExportConfig { enabled: true },
+        crate::navigation::sudo_enabled(),
+        true,
+    );
     let post = || journal_post(&token, Some("include_journal=true"), true);
     for oversized in [false, true] {
         let failed = app

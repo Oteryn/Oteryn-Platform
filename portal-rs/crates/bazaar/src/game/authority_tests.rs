@@ -4262,6 +4262,68 @@ async fn postgres_older_generation_settlement_bind_refusal_never_returns_the_cha
     tx.rollback().await.unwrap();
     db.end().await;
 }
+
+async fn assert_character_settlement_activity(db: &BrowserFixture, refused: bool) {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    let app = crate::activity::router(db.pool.clone(), true);
+    for (role, account) in [("seller", uid("11")), ("buyer", uid("13"))] {
+        let token = format!("{}{}", Uuid::now_v7().simple(), Uuid::now_v7().simple());
+        sqlx::query(
+            "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
+             VALUES($1,$2,repeat('c',64),'test',now()+interval '1 hour',now()+interval '1 day')",
+        )
+        .bind(Sha256::digest(token.as_bytes()).to_vec())
+        .bind(account)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        for (lang, pending, rejected) in [
+            ("en", "Settlement pending", "Delivery refused"),
+            ("pl", "Oczekuje na rozliczenie", "Dostawa odrzucona"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!(
+                        "/{lang}/account/bazaar/activity?listing={}",
+                        uid("30")
+                    ))
+                    .header(
+                        header::COOKIE,
+                        format!("{}={token}", oteryn_web::session::COOKIE_NAME),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let html = String::from_utf8(
+                to_bytes(response.into_body(), 32768)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert_eq!(
+                html.contains(rejected),
+                refused,
+                "{role} ({lang}): {rejected}"
+            );
+            assert_eq!(
+                html.contains(pending),
+                !refused,
+                "{role} ({lang}): {pending}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn postgres_expired_character_settlement_bind_still_retries_both_currencies() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -4272,6 +4334,7 @@ async fn postgres_expired_character_settlement_bind_still_retries_both_currencie
         let first = newest_intent(&db, uid("30"), Command::Bind).await;
         assert_eq!(text(&first.value, "purpose").unwrap(), "BAZAAR_SETTLEMENT");
         reject_expired(&db, &first).await;
+        assert_character_settlement_activity(&db, false).await;
         db.runtime.tick().await.unwrap();
         let retry = newest_intent(&db, uid("30"), Command::Bind).await;
         assert_eq!(text(&retry.value, "purpose").unwrap(), "BAZAAR_SETTLEMENT");
@@ -4300,6 +4363,8 @@ async fn postgres_expired_character_settlement_bind_still_retries_both_currencie
         if currency == "coins" {
             assert_eq!(coin_refunds(&db).await, (0, 0));
         }
+        reject(&db, &retry, "CHAR_CMD_BAZAAR_DESTINATION_UNAVAILABLE").await;
+        assert_character_settlement_activity(&db, true).await;
         db.end().await;
     }
     eprintln!(

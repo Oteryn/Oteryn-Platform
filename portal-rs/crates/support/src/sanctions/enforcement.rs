@@ -13,6 +13,10 @@ use axum::{
     response::Response,
     routing::post,
 };
+use oteryn_admin::support::{
+    CharacterEnforcement, EnforcementOutcome, EnforcementProfile, EnforcementResultState,
+    Error as StaffError, StoredEnforcementResult,
+};
 use oteryn_internal_api::{
     canonical::{self, Shape, Value},
     guard::{self, IdentityMap, JsonRule, RoutePolicy, VerifiedClient},
@@ -29,7 +33,9 @@ use uuid::Uuid;
 #[path = "enforcement_restore.rs"]
 mod restore;
 pub(crate) use restore::lock_restore;
-pub use restore::{outstanding_count_in_tx, outstanding_in, reopen_in, reopen_in_tx};
+pub use restore::{
+    lock_expiry_publication, outstanding_count_in_tx, outstanding_in, reopen_in, reopen_in_tx,
+};
 
 pub const STREAM_PATH: &str = "/internal/v1/support/enforcement-commands/stream/read";
 pub const COMMAND_PATH: &str = "/internal/v1/support/enforcement-commands/commands/read";
@@ -86,6 +92,14 @@ pub enum Profile {
     Jail,
 }
 impl Profile {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "MUTE" => Some(Self::Mute),
+            "JAIL" => Some(Self::Jail),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Mute => "MUTE",
@@ -352,7 +366,12 @@ pub async fn record(
     if taken {
         return Err(Error::Conflict);
     }
-    let latest = sqlx::query("SELECT decision_revision,intent,profile,account_id,character_id FROM support_enforcement_commands WHERE sanction_stream_id=$1 ORDER BY decision_revision DESC,position DESC LIMIT 1")
+    let latest = sqlx::query("SELECT c.decision_revision,c.intent,c.profile,c.account_id,c.character_id,
+            (convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint AS refused_high_water
+        FROM support_enforcement_commands c
+        LEFT JOIN support_enforcement_current_results r
+          ON r.operation_id=c.operation_id AND r.terminal AND r.state='REJECTED'
+        WHERE c.sanction_stream_id=$1 ORDER BY c.decision_revision DESC,c.position DESC LIMIT 1")
         .bind(command.sanction_stream_id)
         .fetch_optional(&mut **tx)
         .await?;
@@ -373,7 +392,13 @@ pub async fn record(
             let fresh = match command.intent {
                 Intent::Apply => false,
                 Intent::Replace | Intent::Revoke => {
-                    command.prior_decision_revision == Some(current)
+                    // A rejected request may leave Game on the previous decision.
+                    // The next operation advances the journal but fences on Game's receipt.
+                    let high_water = row
+                        .try_get::<Option<i64>, _>("refused_high_water")?
+                        .unwrap_or(current);
+                    command.decision_revision > current
+                        && command.prior_decision_revision == Some(high_water)
                 }
                 Intent::Expire => {
                     command.decision_revision == current
@@ -609,6 +634,8 @@ pub struct Receipt {
     pub recovery_generation: i64,
     pub state: String,
     pub result_code: String,
+    accepted_decision_revision: i64,
+    stream_state: String,
 }
 impl Receipt {
     pub fn terminal(&self) -> bool {
@@ -695,8 +722,21 @@ impl Receipt {
             recovery_generation,
             state: state.into(),
             result_code: result_code.into(),
+            accepted_decision_revision: accepted_revision,
+            stream_state: stream_state.into(),
         })
     }
+
+    fn confirms_command(&self, decision_revision: i64) -> bool {
+        let expected = match self.state.as_str() {
+            "APPLIED" | "REPLACED" => "ACTIVE",
+            "REVOKED" => "REVOKED",
+            "EXPIRED" => "EXPIRED",
+            _ => return true,
+        };
+        self.stream_state == expected && self.accepted_decision_revision == decision_revision
+    }
+
     fn fits(&self, intent: Intent) -> bool {
         match self.state.as_str() {
             "ACCEPTED_PENDING" => self.result_code != "PENDING_EXPIRY" || intent == Intent::Expire,
@@ -718,8 +758,10 @@ impl Receipt {
 pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
     restore::lock_restore(&mut tx, false).await?;
+    // Keep receipt-driven timer updates ordered with publication and expiry.
+    lock_publication(&mut tx).await?;
     let command = sqlx::query(
-        "SELECT sanction_stream_id,intent,command_digest,
+        "SELECT sanction_stream_id,intent,command_digest,decision_revision,
             (SELECT max(new_generation) FROM support_enforcement_reopens
              WHERE operation_id=$1) AS result_epoch,
             EXISTS(SELECT 1 FROM character_restore_notices
@@ -756,6 +798,9 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
         } else {
             Err(Error::Conflict)
         };
+    }
+    if !receipt.confirms_command(command.try_get("decision_revision")?) {
+        return Err(Error::Invalid);
     }
     let terminal: Option<i32> = sqlx::query_scalar(
         "SELECT receipt_revision FROM support_enforcement_current_results WHERE operation_id=$1 AND terminal",
@@ -820,6 +865,14 @@ pub async fn ingest(pool: &PgPool, receipt: &Receipt, bytes: &[u8]) -> Result<()
     insert.execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) async fn ingest_test_receipt(pool: &PgPool, body: &[u8]) -> Result<(), Error> {
+    let value = canonical::decode_canonical(body, MAX_RESULT, 4, &RESULT_SHAPE)
+        .map_err(|_| Error::Invalid)?;
+    let receipt = Receipt::decode(&value)?;
+    ingest(pool, &receipt, body).await
 }
 
 struct Budget(Mutex<(Instant, u32)>);
@@ -1041,6 +1094,1229 @@ async fn result(State(shared): State<Arc<Shared>>, request: Request) -> Response
     answer(tokio::time::timeout(TIMEOUT, write).await)
 }
 
+/// Browser actions use the same profile switches as the internal command
+/// stream. The caller also verifies that both mTLS purposes are operational.
+pub fn configured_browser(
+    pool: PgPool,
+    profiles: Profiles,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    let authority = std::env::var("OTERYN_LCFA_SOURCE_AUTHORITY")
+        .ok()
+        .filter(|authority| {
+            !authority.is_empty() && std::env::var("OTERYN_LCFA_ENABLED").as_deref() == Ok("true")
+        });
+    oteryn_admin::console::enforcement::configured_router(
+        pool,
+        BrowserJournal {
+            profiles,
+            exchange_available: profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail),
+            authority,
+        },
+    )
+}
+
+use oteryn_admin::console::enforcement::{
+    Action, Backend, Decision, Error as BrowserError, Profile as BrowserProfile, Restriction,
+    StateLabel, Target,
+};
+
+struct BrowserJournal {
+    profiles: Profiles,
+    exchange_available: bool,
+    authority: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StaffIssuer {
+    pool: PgPool,
+    profiles: Profiles,
+    policy_revision: i64,
+    notifications: Arc<oteryn_notify::Notifications>,
+}
+
+impl StaffIssuer {
+    pub(crate) fn configured_from(
+        pool: PgPool,
+        profiles: Profiles,
+        notifications: Arc<oteryn_notify::Notifications>,
+        lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        let policy_revision = lookup("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION")?
+            .parse::<i64>()
+            .ok()
+            .filter(|revision| *revision > 0)?;
+        Some(Self {
+            pool,
+            profiles,
+            policy_revision,
+            notifications,
+        })
+    }
+}
+
+async fn staff_password_confirmation(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: oteryn_admin::rbac::CheckContext,
+) -> Result<(), StaffError> {
+    let proof = actor.session_proof.ok_or(StaffError::Denied)?;
+    let confirmed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1 AND account_id=$2
+             AND sudo_until>clock_timestamp())",
+    )
+    .bind(proof.session_hash.as_slice())
+    .bind(actor.account)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?;
+    if confirmed {
+        Ok(())
+    } else {
+        Err(StaffError::Denied)
+    }
+}
+
+impl oteryn_admin::support::GameSanctionIssuer for StaffIssuer {
+    fn profiles(&self) -> &[oteryn_admin::support::GameSanctionProfile] {
+        use oteryn_admin::support::GameSanctionProfile::{Jail, Mute};
+        match (
+            self.profiles.enabled(Profile::Mute),
+            self.profiles.enabled(Profile::Jail),
+        ) {
+            (true, true) => &[Mute, Jail],
+            (true, false) => &[Mute],
+            (false, true) => &[Jail],
+            (false, false) => &[],
+        }
+    }
+
+    fn issue<'a>(
+        &'a self,
+        tx: &'a mut Transaction<'_, Postgres>,
+        actor: oteryn_admin::rbac::CheckContext,
+        request_key: Uuid,
+        sanction: &'a oteryn_admin::support::GameSanction,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), StaffError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            use oteryn_admin::{
+                audit::{self, AuditContext, Entry},
+                rbac::{Authorizer, Error as RbacError, GamePermissionFlags, Permission},
+                support::GameSanctionProfile,
+                web::PortalIdentity,
+            };
+            use serde_json::json;
+
+            let profile = match sanction.profile {
+                GameSanctionProfile::Mute => BrowserProfile::Mute,
+                GameSanctionProfile::Jail => BrowserProfile::Jail,
+            };
+            if !self.profiles.enabled(profile.into()) {
+                return Err(StaffError::NotFound);
+            }
+            let auth = Authorizer::new(
+                self.pool.clone(),
+                PortalIdentity::configured(self.pool.clone()),
+            )
+            .with_game_flags(GamePermissionFlags {
+                enabled: true,
+                deploy: false,
+            });
+            for permission in [
+                Permission::GameSanctionRead,
+                Permission::GameSanctionEnforce,
+            ] {
+                auth.check_in(tx, actor, permission)
+                    .await
+                    .map_err(|error| match error {
+                        RbacError::Storage(_) => StaffError::Unavailable,
+                        _ => StaffError::Denied,
+                    })?;
+            }
+            staff_password_confirmation(tx, actor).await?;
+            prove_ownership(tx, sanction.target, sanction.character)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            sqlx::query(
+                "SELECT position FROM support_sanction_export_counter WHERE singleton FOR UPDATE",
+            )
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+            lock_publication(tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            let reason = sanction.public_reason.trim();
+            let notes = sanction.moderator_notes.trim();
+            let fingerprint = format!(
+                "{:x}",
+                Sha256::digest(
+                    json!([
+                        sanction.target,
+                        sanction.character,
+                        profile.name(),
+                        sanction.reason_code.get(),
+                        sanction.effective_at,
+                        sanction.expires_at,
+                        reason,
+                        notes,
+                    ])
+                    .to_string()
+                    .as_bytes()
+                )
+            );
+            let replay: Option<bool> = sqlx::query_scalar(
+                "SELECT COALESCE(a.actor=$2 AND a.after->>'staff_request_digest'=$3,false)
+                 FROM support_enforcement_commands c LEFT JOIN audit_log a
+                   ON a.request_id=c.operation_id AND a.action='game.enforcement.requested'
+                 WHERE c.operation_id=$1",
+            )
+            .bind(request_key)
+            .bind(actor.account)
+            .bind(&fingerprint)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+            if let Some(replay) = replay {
+                return if replay {
+                    staff_password_confirmation(tx, actor).await
+                } else {
+                    Err(StaffError::Conflict)
+                };
+            }
+            let previous = latest(tx, sanction.target, sanction.character, profile)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            if previous.is_some_and(|row| !row.actions().contains(&Action::Apply)) {
+                return Err(StaffError::Conflict);
+            }
+            let now = database_now(tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            if sanction.expires_at * 1000 <= now {
+                return Err(StaffError::Invalid);
+            }
+            let mut command = Command {
+                operation_id: request_key,
+                sanction_stream_id: Uuid::now_v7(),
+                intent: Intent::Apply,
+                profile: profile.into(),
+                decision_revision: 1,
+                prior_decision_revision: None,
+                policy_revision: self.policy_revision,
+                account_id: sanction.target,
+                character_id: sanction.character,
+                effective_at_ms: Some(sanction.effective_at * 1000),
+                expires_at_ms: Some(sanction.expires_at * 1000),
+                reason_code: Some(sanction.reason_code.get()),
+                decided_at_ms: now,
+                audit_ref: Uuid::nil(),
+                correlation_id: request_key,
+            };
+            command.decision_revision =
+                persist_platform_sanction(tx, &command, actor.account, Some((reason, notes)))
+                    .await
+                    .map_err(|_| StaffError::Unavailable)?;
+            command.audit_ref = audit::append(tx, Entry {
+                context: AuditContext { actor: Some(actor.account), request_id: request_key },
+                action: "game.enforcement.requested",
+                target: &command.sanction_stream_id.to_string(),
+                before: serde_json::Value::Null,
+                after: json!({"staff_request_digest":fingerprint,"operation_id":request_key,
+                    "character_id":sanction.character,"profile":profile.name(),"intent":"APPLY",
+                    "reason_code":sanction.reason_code.get(),"effective_until_ms":command.expires_at_ms,
+                    "decision_revision":command.decision_revision,"state":"pending"}),
+            }).await.map_err(|_| StaffError::Unavailable)?;
+            persist_typed_decision(tx, &command)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+            match record(tx, &self.profiles, &command).await {
+                Ok(Some(_)) => {
+                    crate::tickets::staff::notify(
+                        tx,
+                        Some(&self.notifications),
+                        sanction.target,
+                        |locale| {
+                            let label = crate::reports::web::Locale::from(locale).text("active");
+                            format!("{label}: {reason}")
+                        },
+                    )
+                    .await?;
+                    staff_password_confirmation(tx, actor).await
+                }
+                Err(Error::Conflict | Error::Stale) => Err(StaffError::Conflict),
+                _ => Err(StaffError::Unavailable),
+            }
+        })
+    }
+}
+
+impl From<BrowserProfile> for Profile {
+    fn from(profile: BrowserProfile) -> Self {
+        match profile {
+            BrowserProfile::Mute => Self::Mute,
+            BrowserProfile::Jail => Self::Jail,
+        }
+    }
+}
+
+impl From<Action> for Intent {
+    fn from(action: Action) -> Self {
+        match action {
+            Action::Apply => Self::Apply,
+            Action::Replace => Self::Replace,
+            Action::Revoke => Self::Revoke,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct Latest {
+    position: i64,
+    operation_id: Uuid,
+    sanction_stream_id: Uuid,
+    decision_revision: i64,
+    intent: String,
+    state: Option<String>,
+    receipt_revision: Option<i32>,
+    result_digest: Option<Vec<u8>>,
+    expiry_blocked: bool,
+    stream_state: Option<String>,
+    result_code: Option<String>,
+    accepted_revision: Option<i64>,
+    received_at: Option<String>,
+    effective_until_ms: Option<i64>,
+    platform_status: Option<String>,
+    typed_revision: Option<i64>,
+    confirmed_revision: Option<i64>,
+    confirmed: Option<String>,
+    confirmed_until_ms: Option<i64>,
+    confirmed_received_at: Option<String>,
+}
+
+// Both staff views use the same receipt projection. The dossier selects the
+// latest stream for a target, while an appeal remains tied to its own stream.
+// EXPIRE has its own operation ID and shares the timed decision's revision.
+// Use current receipts so a restore can supersede the refusal.
+macro_rules! latest_projection {
+    () => {
+        "SELECT c.position,c.operation_id,c.sanction_stream_id,c.decision_revision,c.intent,r.state,
+            r.receipt_revision,decode(r.result_digest,'hex') AS result_digest,
+            (d.expiry_blocked_by IS NOT NULL OR EXISTS (
+                SELECT 1 FROM support_enforcement_commands expiry
+                JOIN support_enforcement_current_results refused
+                  ON refused.operation_id=expiry.operation_id AND refused.terminal AND refused.state='REJECTED'
+                WHERE h.state IN ('APPLIED','REPLACED') AND d.expires_at_ms IS NOT NULL
+                  AND expiry.sanction_stream_id=d.sanction_id
+                  AND expiry.decision_revision=d.decision_revision AND expiry.intent='EXPIRE'
+                  AND convert_from(refused.result,'UTF8')::jsonb @> jsonb_build_object(
+                      'stream_state','ACTIVE','accepted_decision_revision',d.decision_revision
+                  )
+            )) AS expiry_blocked,
+            r.body->>'stream_state' AS stream_state,r.body->>'result_code' AS result_code,
+            (r.body->>'accepted_decision_revision')::bigint AS accepted_revision,
+            to_char(r.received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS received_at,
+            (r.body->>'effective_until_ms')::bigint AS effective_until_ms,
+            CASE WHEN t.id IS NULL THEN s.status
+                 WHEN t.command_revision=c.decision_revision
+                    AND (t.account_id,t.character_id,t.profile)=(c.account_id,c.character_id,c.profile)
+                 THEN CASE WHEN t.revoked THEN 'revoked' ELSE 'active' END
+            END AS platform_status,
+            t.revision AS typed_revision,
+            h.decision_revision AS confirmed_revision,h.state AS confirmed,
+            h.effective_until_ms AS confirmed_until_ms,
+            to_char(h.received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS confirmed_received_at
+         FROM stream_head c
+         LEFT JOIN sanctions s ON s.id=c.sanction_stream_id
+         LEFT JOIN support_enforcement_decisions t ON t.id=c.sanction_stream_id
+         LEFT JOIN LATERAL (
+            SELECT state,received_at,receipt_revision,result_digest,convert_from(result,'UTF8')::jsonb AS body
+            FROM support_enforcement_current_results WHERE operation_id=c.operation_id
+              AND convert_from(result,'UTF8')::jsonb->>'command_digest'=c.command_digest
+            ORDER BY receipt_revision DESC LIMIT 1
+         ) r ON true
+         LEFT JOIN LATERAL (
+            SELECT p.decision_revision,h.state,h.received_at,
+                (convert_from(h.result,'UTF8')::jsonb->>'effective_until_ms')::bigint AS effective_until_ms
+            FROM support_enforcement_commands p
+            JOIN support_enforcement_current_results h ON h.operation_id=p.operation_id
+            WHERE p.sanction_stream_id=c.sanction_stream_id
+              AND p.decision_revision IN (
+                CASE WHEN r.state IS DISTINCT FROM 'ACCEPTED_PENDING'
+                    THEN (r.body->>'accepted_decision_revision')::bigint END,
+                CASE WHEN c.intent='EXPIRE' THEN c.decision_revision
+                    ELSE (convert_from(c.command,'UTF8')::jsonb->>'prior_decision_revision')::bigint END
+              )
+              AND h.terminal AND h.state<>'REJECTED'
+            ORDER BY p.decision_revision DESC,p.position DESC LIMIT 1
+         ) h ON true
+         LEFT JOIN support_character_enforcement_decisions d
+           ON d.sanction_id=c.sanction_stream_id AND d.decision_revision=h.decision_revision"
+    };
+}
+
+async fn latest(
+    tx: &mut Transaction<'_, Postgres>,
+    account: Uuid,
+    character: Uuid,
+    profile: BrowserProfile,
+) -> Result<Option<Latest>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        "WITH stream_head AS (
+            SELECT * FROM support_enforcement_commands
+            WHERE account_id=$1 AND character_id=$2 AND profile=$3
+            ORDER BY position DESC LIMIT 1
+         ) ",
+        latest_projection!()
+    ))
+    .bind(account)
+    .bind(character)
+    .bind(profile.name())
+    .fetch_optional(&mut **tx)
+    .await
+}
+
+pub(crate) async fn staff_appeal_state(
+    pool: &PgPool,
+    id: Uuid,
+    version: i64,
+) -> Result<Option<CharacterEnforcement>, StaffError> {
+    let mut tx = pool.begin().await.map_err(|_| StaffError::Unavailable)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
+    let (current, account, character, profile, managed_by_console, typed, command_revision): (
+        i64,
+        Uuid,
+        Option<Uuid>,
+        Option<String>,
+        bool,
+        bool,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT q.lock_version,q.account_id,coalesce(s.enforcement_character_id,q.character_id),
+                coalesce(s.enforcement_profile,q.profile),s.enforcement_profile IS NOT NULL,
+                d.id IS NOT NULL,d.command_revision
+         FROM support_staff_sanction_queue q LEFT JOIN sanctions s ON s.id=q.id
+         LEFT JOIN support_enforcement_decisions d ON d.id=q.id
+         WHERE q.id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?
+    .ok_or(StaffError::NotFound)?;
+    if current != version {
+        return Err(StaffError::Conflict);
+    }
+    let Some(character_id) = character else {
+        return Ok(None);
+    };
+    let profile = match profile.as_deref() {
+        Some("MUTE") => EnforcementProfile::Mute,
+        Some("JAIL") => EnforcementProfile::Jail,
+        _ => return Err(StaffError::Unavailable),
+    };
+    let head: Option<Latest> = sqlx::query_as(concat!(
+        "WITH stream_head AS (
+            SELECT * FROM support_enforcement_commands
+            WHERE sanction_stream_id=$1 AND account_id=$2 AND character_id=$3 AND profile=$4
+              AND (NOT $5 OR decision_revision=$6)
+            ORDER BY decision_revision DESC,position DESC LIMIT 1
+         ) ",
+        latest_projection!()
+    ))
+    .bind(id)
+    .bind(account)
+    .bind(character_id)
+    .bind(profile.as_str())
+    .bind(typed)
+    .bind(command_revision)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| StaffError::Unavailable)?;
+    tx.commit().await.map_err(|_| StaffError::Unavailable)?;
+    let confirmed = head
+        .as_ref()
+        .map_or(StateLabel::Unconfirmed, Latest::confirmed_state);
+    let outcome = match head {
+        Some(head) => head.staff_outcome()?,
+        None if command_revision.is_none() => EnforcementOutcome::PlatformLocal,
+        None => return Err(StaffError::Unavailable),
+    };
+    Ok(Some(CharacterEnforcement {
+        character_id,
+        profile,
+        outcome,
+        confirmed,
+        managed_by_console,
+        typed,
+    }))
+}
+
+impl Latest {
+    fn staff_outcome(self) -> Result<EnforcementOutcome, StaffError> {
+        if self.receipt_revision.is_none() && self.state.is_none() && self.result_digest.is_none() {
+            return Ok(EnforcementOutcome::Pending);
+        }
+        let state = match self.state.as_deref().ok_or(StaffError::Unavailable)? {
+            "ACCEPTED_PENDING" => EnforcementResultState::AcceptedPending,
+            "APPLIED" => EnforcementResultState::Applied,
+            "REPLACED" => EnforcementResultState::Replaced,
+            "REVOKED" => EnforcementResultState::Revoked,
+            "EXPIRED" => EnforcementResultState::Expired,
+            "REJECTED" => EnforcementResultState::Rejected,
+            _ => return Err(StaffError::Unavailable),
+        };
+        let receipt_revision = self
+            .receipt_revision
+            .and_then(|revision| u16::try_from(revision).ok())
+            .and_then(std::num::NonZeroU16::new)
+            .ok_or(StaffError::Unavailable)?;
+        let result_digest = self
+            .result_digest
+            .and_then(|digest| digest.try_into().ok())
+            .ok_or(StaffError::Unavailable)?;
+        Ok(EnforcementOutcome::StoredResult(StoredEnforcementResult {
+            receipt_revision,
+            result_digest,
+            state,
+        }))
+    }
+
+    fn actions(&self) -> &'static [Action] {
+        if matches!(self.state.as_deref(), None | Some("ACCEPTED_PENDING")) {
+            return &[];
+        }
+        if self.accepted_revision == Some(0)
+            && self.stream_state.as_deref() == Some("NONE")
+            && self.confirmed.is_none()
+            && self.state.as_deref() == Some("REJECTED")
+        {
+            return &[Action::Apply];
+        }
+        if self.confirmed_revision.is_none() || self.confirmed_revision != self.accepted_revision {
+            return &[];
+        }
+        match (self.stream_state.as_deref(), self.confirmed.as_deref()) {
+            (Some("REVOKED"), Some("REVOKED")) | (Some("EXPIRED"), Some("EXPIRED")) => {
+                &[Action::Apply]
+            }
+            (Some("ACTIVE"), Some("APPLIED" | "REPLACED")) => match self.platform_status.as_deref()
+            {
+                Some("revoked") => &[Action::Revoke],
+                Some("active") if self.expiry_blocked => &[Action::Revoke],
+                Some("active") => &[Action::Replace, Action::Revoke],
+                _ => &[],
+            },
+            _ => &[],
+        }
+    }
+
+    fn request_state(&self) -> StateLabel {
+        self.state
+            .as_deref()
+            .map_or(StateLabel::Pending, operation_state)
+    }
+
+    fn confirmed_state(&self) -> StateLabel {
+        self.confirmed
+            .as_deref()
+            .map_or(StateLabel::Unconfirmed, operation_state)
+    }
+}
+
+fn operation_state(state: &str) -> StateLabel {
+    match state {
+        "APPLIED" | "REPLACED" => StateLabel::Applied,
+        "REVOKED" => StateLabel::Revoked,
+        "EXPIRED" => StateLabel::Expired,
+        "REJECTED" => StateLabel::Refused,
+        _ => StateLabel::Pending,
+    }
+}
+
+fn utc(ms: Option<i64>) -> Option<String> {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms?) * 1_000_000)
+        .ok()?
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()
+}
+
+// Match the character receipt order (restore, issuance, feed, command rows).
+// The caller already holds the account locks. Shed on either fence rather than
+// wait behind a restore or transfer that may need an account lock in turn.
+pub(crate) async fn lock_ownership(
+    connection: &mut sqlx::PgConnection,
+) -> Result<(), BrowserError> {
+    let restore = sqlx::query_scalar::<_, i16>(
+        "SELECT id FROM character_restore_locks WHERE id=1 FOR SHARE NOWAIT",
+    )
+    .fetch_optional(&mut *connection)
+    .await?;
+    if restore.is_none()
+        || !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock_shared(22005160000)")
+            .fetch_one(&mut *connection)
+            .await?
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM character_restore_notices WHERE acknowledged_at IS NULL)",
+        )
+        .fetch_one(&mut *connection)
+        .await?
+    {
+        return Err(BrowserError::Unavailable);
+    }
+    if sqlx::query("SELECT 1 FROM account_character_feed WHERE id=1 FOR SHARE NOWAIT")
+        .fetch_optional(&mut *connection)
+        .await?
+        .is_none()
+    {
+        return Err(BrowserError::Unavailable);
+    }
+    Ok(())
+}
+
+pub(super) async fn prove_ownership(
+    connection: &mut sqlx::PgConnection,
+    account: Uuid,
+    character: Uuid,
+) -> Result<(), BrowserError> {
+    match oteryn_playerdata::authority::ownership(connection, account, character).await {
+        Ok(oteryn_playerdata::authority::Ownership::Owner(_)) => Ok(()),
+        _ => Err(BrowserError::Unavailable),
+    }
+}
+
+impl Backend for BrowserJournal {
+    async fn candidate_account(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        character: Uuid,
+    ) -> Result<Uuid, BrowserError> {
+        let accounts = sqlx::query_scalar::<_, Uuid>(
+            "SELECT c.account_id FROM account_characters c
+             JOIN accounts a ON a.id=c.account_id AND a.status='active'
+             WHERE c.character_id=$1 ORDER BY c.account_id LIMIT 2",
+        )
+        .bind(character)
+        .fetch_all(&mut **tx)
+        .await?;
+        match accounts.as_slice() {
+            [account] => Ok(*account),
+            [] => Err(BrowserError::NotFound),
+            _ => Err(BrowserError::Unavailable),
+        }
+    }
+
+    async fn lock_resources(
+        &self,
+        connection: &mut sqlx::PgConnection,
+    ) -> Result<(), BrowserError> {
+        lock_ownership(connection).await
+    }
+
+    async fn target(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        character: Uuid,
+    ) -> Result<Target, BrowserError> {
+        let authority = self.authority.as_deref().ok_or(BrowserError::Unavailable)?;
+        // This is the LCFA character-to-account lookup. Hold the same feed lock
+        // as LCFA readers so a snapshot or epoch cannot change during submission.
+        let epoch: Option<String> = sqlx::query_scalar(
+            "SELECT CASE WHEN highest_epoch=watermark_epoch AND source_authority=$1
+                AND complete_through BETWEEN floor(extract(epoch FROM clock_timestamp()))::bigint-29
+                    AND floor(extract(epoch FROM clock_timestamp()))::bigint+1 THEN highest_epoch END
+             FROM account_character_feed WHERE id=1 FOR SHARE",
+        ).bind(authority).fetch_one(&mut **tx).await?;
+        let epoch = epoch.ok_or(BrowserError::Unavailable)?;
+        // Test uniqueness before using any snapshot. An invalid or missing
+        // snapshot is still an ownership claim and cannot grant authority.
+        let claims: Vec<(Uuid, String, bool)> = sqlx::query_as(
+            "SELECT c.account_id,c.name,
+                 COALESCE(c.availability='AVAILABLE' AND NOT s.invalid
+                     AND s.projection_epoch=$2 AND s.source_authority=$3,false)
+             FROM account_characters c
+             JOIN accounts a ON a.id=c.account_id AND a.status='active'
+             LEFT JOIN account_character_snapshots s ON s.account_id=c.account_id
+             WHERE c.character_id=$1 ORDER BY c.account_id LIMIT 2",
+        )
+        .bind(character)
+        .bind(epoch)
+        .bind(authority)
+        .fetch_all(&mut **tx)
+        .await?;
+        match claims.as_slice() {
+            [(account, name, true)] if super::valid_id(*account).is_ok() => Ok(Target {
+                account: *account,
+                character,
+                name: name.clone(),
+            }),
+            [] => Err(BrowserError::NotFound),
+            _ => Err(BrowserError::Unavailable),
+        }
+    }
+
+    async fn prove_owner(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        target: &Target,
+    ) -> Result<(), BrowserError> {
+        prove_ownership(connection, target.account, target.character).await
+    }
+
+    async fn restrictions(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        target: &Target,
+    ) -> Result<Vec<Restriction>, BrowserError> {
+        let mut restrictions = Vec::new();
+        for profile in BrowserProfile::ALL {
+            let mut actions: &'static [Action] = &[];
+            if self.exchange_available && self.profiles.enabled(profile.into()) {
+                actions = &[Action::Apply];
+            }
+            let mut row = Restriction {
+                profile,
+                version: 0,
+                operation: None,
+                state: StateLabel::None,
+                current: StateLabel::Unconfirmed,
+                expiry_pending: false,
+                expiry_blocked: false,
+                received_at: None,
+                current_received_at: None,
+                effective_until: None,
+                result_code: None,
+                actions,
+            };
+            if let Some(last) = latest(tx, target.account, target.character, profile).await? {
+                row.current = last.confirmed_state();
+                let pending = matches!(last.state.as_deref(), None | Some("ACCEPTED_PENDING"));
+                row.expiry_pending = pending && last.intent == "EXPIRE";
+                row.expiry_blocked = last.expiry_blocked && !pending;
+                row.actions = if actions.is_empty() {
+                    &[]
+                } else {
+                    last.actions()
+                };
+                row.state = last.request_state();
+                row.version = last.position;
+                row.operation = Some(last.operation_id);
+                row.current_received_at = last.confirmed_received_at;
+                row.effective_until = utc(last.confirmed_until_ms);
+                row.received_at = last.received_at;
+                if matches!(row.state, StateLabel::Refused) {
+                    row.result_code = last.result_code;
+                }
+            }
+            restrictions.push(row);
+        }
+        Ok(restrictions)
+    }
+
+    async fn submit(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        target: &Target,
+        input: Decision,
+    ) -> Result<(), BrowserError> {
+        use oteryn_admin::audit::{self, AuditContext, Entry};
+        use serde_json::json;
+
+        let profile = input.profile.into();
+        if !self.exchange_available || !self.profiles.enabled(profile) {
+            return Err(BrowserError::Unavailable);
+        }
+        // The shared issuance path takes N009 before the command counter.
+        sqlx::query(
+            "SELECT position FROM support_sanction_export_counter WHERE singleton FOR UPDATE",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        lock_publication(tx).await?;
+        let intent: Intent = input.action.into();
+        let details = json!({
+            "operation_id": input.operation,
+            "character_id": target.character,
+            "profile": input.profile.name(),
+            "intent": intent.as_str(),
+            "reason_code": input.reason.code(),
+            "duration_minutes": input.minutes,
+            "form_version": input.version,
+        });
+        // An identical retry reuses its committed decision. The audit Ref is
+        // the opaque link between the private staff decision and its wire item.
+        let replay: Option<bool> = sqlx::query_scalar(
+            "SELECT COALESCE(a.actor=$2 AND c.account_id=$3 AND
+                 a.after @> $4::jsonb,false)
+             FROM support_enforcement_commands c
+             LEFT JOIN audit_log a ON a.request_id=c.operation_id AND a.action='game.enforcement.requested'
+             WHERE c.operation_id=$1",
+        ).bind(input.operation).bind(input.actor).bind(target.account).bind(&details)
+            .fetch_optional(&mut **tx).await?;
+        if let Some(replay) = replay {
+            return if replay {
+                Ok(())
+            } else {
+                Err(BrowserError::Conflict)
+            };
+        }
+
+        let previous = latest(tx, target.account, target.character, input.profile).await?;
+        let actions = previous
+            .as_ref()
+            .map_or(&[Action::Apply][..], Latest::actions);
+        if previous.as_ref().map_or(0, |row| row.position) != input.version
+            || !actions.contains(&input.action)
+        {
+            return Err(BrowserError::Conflict);
+        }
+        let (stream, prior) = match (intent, &previous) {
+            (Intent::Apply, _) => (Uuid::now_v7(), None),
+            (_, Some(last)) => (last.sanction_stream_id, last.accepted_revision),
+            _ => return Err(BrowserError::Conflict),
+        };
+        let (revision, expires, legacy_command) = if let Some(typed_revision) = previous
+            .as_ref()
+            .and_then(|last| last.typed_revision)
+            .filter(|_| intent != Intent::Apply)
+        {
+            let (revision, expires) = super::Service::correct_from_console(
+                tx,
+                self.profiles,
+                target,
+                &input,
+                super::EnforcementVersion {
+                    sanction_stream_id: stream,
+                    revision: typed_revision,
+                },
+                prior.ok_or(BrowserError::Conflict)?,
+            )
+            .await
+            .map_err(|error| match error {
+                super::Error::Conflict | super::Error::NotFound => BrowserError::Conflict,
+                super::Error::InvalidInput => BrowserError::BadInput,
+                _ => BrowserError::Unavailable,
+            })?;
+            (revision, expires, None)
+        } else {
+            let policy_revision = match intent {
+                Intent::Apply => 1,
+                _ => {
+                    let head = previous.as_ref().ok_or(BrowserError::Conflict)?;
+                    sqlx::query_scalar(
+                        "SELECT (convert_from(command,'UTF8')::jsonb->>'policy_revision')::bigint
+                         FROM support_enforcement_commands WHERE operation_id=$1",
+                    )
+                    .bind(head.operation_id)
+                    .fetch_one(&mut **tx)
+                    .await?
+                }
+            };
+            let now_ms = database_now(tx).await?;
+            let expires = input
+                .minutes
+                .map(|minutes| now_ms + i64::from(minutes) * 60_000);
+            let mut command = Command {
+                operation_id: input.operation,
+                sanction_stream_id: stream,
+                intent,
+                profile,
+                decision_revision: 1,
+                prior_decision_revision: prior,
+                policy_revision,
+                account_id: target.account,
+                character_id: target.character,
+                effective_at_ms: expires.map(|_| now_ms),
+                expires_at_ms: expires,
+                reason_code: Some(input.reason.code()),
+                decided_at_ms: now_ms,
+                audit_ref: Uuid::nil(), // Set by the audit writer before publication.
+                correlation_id: input.operation,
+            };
+            command.decision_revision =
+                persist_platform_sanction(tx, &command, input.actor, None).await?;
+            (command.decision_revision, expires, Some(command))
+        };
+        let target_id = stream.to_string();
+        let mut after = details;
+        after["decision_revision"] = json!(revision);
+        after["sanction_stream_id"] = json!(stream);
+        after["state"] = json!("pending");
+        after["effective_until_ms"] = json!(expires);
+        let audit_ref = audit::append(
+            tx,
+            Entry {
+                context: AuditContext {
+                    actor: Some(input.actor),
+                    request_id: input.operation,
+                },
+                action: "game.enforcement.requested",
+                target: &target_id,
+                before: previous.as_ref().map_or(serde_json::Value::Null, |last| {
+                    json!({
+                        "sanction_stream_id": last.sanction_stream_id,
+                        "decision_revision": last.decision_revision,
+                        "receipt_state": last.state,
+                        "effective_until_ms": last.effective_until_ms,
+                    })
+                }),
+                after,
+            },
+        )
+        .await?;
+        let Some(mut command) = legacy_command else {
+            return Ok(());
+        };
+        command.audit_ref = audit_ref;
+        persist_typed_decision(tx, &command).await?;
+        match record(tx, &self.profiles, &command).await {
+            Ok(Some(_)) => Ok(()),
+            Err(Error::Conflict | Error::Stale) => Err(BrowserError::Conflict),
+            _ => Err(BrowserError::Unavailable),
+        }
+    }
+}
+
+pub(super) async fn lock_publication(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT 1 FROM support_enforcement_counter WHERE singleton FOR UPDATE")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn database_now(tx: &mut Transaction<'_, Postgres>) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp())*1000)::bigint")
+        .fetch_one(&mut **tx)
+        .await
+}
+
+pub(super) fn public_reason(code: u16, locale: &str) -> &'static str {
+    let english = locale != "pl";
+    match (code, english) {
+        (7, false) => "Zakłócanie gry",
+        (7, true) => "Disruptive behavior",
+        (_, false) => "Naruszenie zasad",
+        (_, true) => "Rule violation",
+    }
+}
+
+/// The legacy-facing sanction and appeal use the same stable identity as N009
+/// and the command. The typed history retains every moderator decision.
+async fn persist_platform_sanction(
+    tx: &mut Transaction<'_, Postgres>,
+    command: &Command,
+    actor: Uuid,
+    staff_text: Option<(&str, &str)>,
+) -> Result<i64, BrowserError> {
+    let code = command.reason_code.ok_or(BrowserError::BadInput)?;
+    let locale: String = sqlx::query_scalar("SELECT locale FROM accounts WHERE id=$1")
+        .bind(command.account_id)
+        .fetch_one(&mut **tx)
+        .await?;
+    let reason = staff_text.map_or_else(|| public_reason(code, &locale), |(reason, _)| reason);
+    let (starts, ends) = if command.intent == Intent::Apply {
+        sqlx::query("INSERT INTO sanctions(id,account_id,category,status,public_reason,
+                        effective_at,expires_at,created_by,enforcement_profile,enforcement_character_id,moderator_notes)
+                     VALUES($1,$2,'restriction','active',$3,to_timestamp($4::bigint::float8/1000),
+                        to_timestamp($5::bigint::float8/1000),$6,$7,$8,$9)")
+            .bind(command.sanction_stream_id).bind(command.account_id).bind(reason)
+            .bind(command.effective_at_ms).bind(command.expires_at_ms).bind(actor)
+            .bind(command.profile.as_str()).bind(command.character_id)
+            .bind(staff_text.map(|(_, notes)| notes).filter(|notes| !notes.is_empty()))
+            .execute(&mut **tx).await?;
+        crate::appeals::Appeals { enabled: true }
+            .register(tx, command.sanction_stream_id, command.account_id)
+            .await
+            .map_err(|_| BrowserError::Unavailable)?;
+        (command.effective_at_ms, command.expires_at_ms)
+    } else {
+        let revoke = command.intent == Intent::Revoke;
+        sqlx::query_as(
+            "UPDATE sanctions
+             SET status=CASE WHEN $7 THEN 'revoked' ELSE 'active' END,
+                 public_reason=$4, effective_at=COALESCE(to_timestamp($5::bigint::float8/1000),effective_at),
+                 expires_at=COALESCE(to_timestamp($6::bigint::float8/1000),expires_at),
+                 lock_version=lock_version+1,updated_at=clock_timestamp()
+             WHERE id=$1 AND account_id=$2 AND enforcement_profile=$3 AND enforcement_character_id=$8
+               AND ($7 OR status='active')
+             RETURNING (extract(epoch FROM effective_at)*1000)::bigint,
+                       (extract(epoch FROM expires_at)*1000)::bigint",
+        ).bind(command.sanction_stream_id).bind(command.account_id).bind(command.profile.as_str())
+            .bind(reason).bind(command.effective_at_ms).bind(command.expires_at_ms)
+            .bind(revoke).bind(command.character_id)
+            .fetch_optional(&mut **tx).await?.ok_or(BrowserError::Conflict)?
+    };
+
+    let kind: i16 = match command.profile {
+        Profile::Mute => 1,
+        Profile::Jail => 2,
+    };
+    sqlx::query("SELECT support_sanction_export_append($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+        .bind(command.sanction_stream_id)
+        .bind(command.account_id)
+        .bind(command.character_id)
+        .bind(kind)
+        .bind(i32::from(code))
+        .bind(reason)
+        .bind(starts)
+        .bind(ends)
+        .bind(command.intent == Intent::Revoke)
+        .execute(&mut **tx)
+        .await?;
+    export_revision(tx, command.sanction_stream_id)
+        .await
+        .map_err(Into::into)
+}
+
+async fn export_revision(
+    tx: &mut Transaction<'_, Postgres>,
+    stream: Uuid,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT decision_revision FROM support_sanction_export_revisions
+         WHERE sanction_stream_id=$1 ORDER BY decision_revision DESC LIMIT 1",
+    )
+    .bind(stream)
+    .fetch_one(&mut **tx)
+    .await
+}
+
+pub(super) async fn persist_typed_decision(
+    tx: &mut Transaction<'_, Postgres>,
+    command: &Command,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO support_character_enforcement_decisions(sanction_id,decision_revision,operation_id,
+            profile,character_id,intent,reason_code,decided_at_ms,expires_at_ms,reconcile_at_ms)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::bigint,CASE WHEN $6='APPLY' THEN $9::bigint END)",
+    )
+    .bind(command.sanction_stream_id)
+    .bind(command.decision_revision)
+    .bind(command.operation_id)
+    .bind(command.profile.as_str())
+    .bind(command.character_id)
+    .bind(command.intent.as_str())
+    .bind(command.reason_code.map(i32::from))
+    .bind(command.decided_at_ms)
+    .bind(command.expires_at_ms)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct DueExpiry {
+    sanction_id: Uuid,
+    decision_revision: i64,
+    policy_revision: i64,
+    profile: String,
+    account_id: Uuid,
+    character_id: Uuid,
+    operation_id: Uuid,
+    head_operation: Uuid,
+    head_revision: i64,
+    head_state: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Expiry {
+    pool: PgPool,
+    profiles: Profiles,
+    cursor: tokio::sync::Mutex<Option<(i64, Uuid)>>,
+}
+impl Expiry {
+    pub fn new(pool: PgPool, profiles: Profiles) -> Self {
+        Self {
+            pool,
+            profiles,
+            cursor: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    async fn reconcile(&self) -> Result<(), Error> {
+        let mut tx = self.pool.begin().await?;
+        oteryn_db::mutation_budget(&mut tx).await?;
+        if !lock_expiry_publication(&mut tx).await? {
+            return Ok(());
+        }
+        let now = database_now(&mut tx).await?;
+        // Walk a bounded page of raw timers before contending for publication.
+        // Pending successors cannot starve later timers: the next pass resumes
+        // after this page, wrapping at the end of the ordered due index.
+        const PAGE_SIZE: i64 = 8;
+        let page = {
+            let mut cursor = self.cursor.lock().await;
+            let (after_time, after_stream) = cursor.unwrap_or((0, Uuid::nil()));
+            let page = sqlx::query_as::<_, (Uuid, i64, i64)>(
+                "SELECT sanction_id,decision_revision,reconcile_at_ms
+                 FROM support_character_enforcement_decisions
+                 WHERE (reconcile_at_ms,sanction_id)>($1,$2) AND reconcile_at_ms<=$3
+                 ORDER BY reconcile_at_ms,sanction_id LIMIT $4",
+            )
+            .bind(after_time)
+            .bind(after_stream)
+            .bind(now)
+            .bind(PAGE_SIZE)
+            .fetch_all(&mut *tx)
+            .await?;
+            *cursor = page
+                .last()
+                .filter(|_| page.len() as i64 == PAGE_SIZE)
+                .map(|&(stream, _, time)| (time, stream));
+            page
+        };
+        if page.is_empty() {
+            return Ok(());
+        }
+
+        let locked: Option<bool> = sqlx::query_scalar(
+            "SELECT singleton FROM support_enforcement_counter WHERE singleton FOR UPDATE SKIP LOCKED",
+        ).fetch_optional(&mut *tx).await?;
+        if locked.is_none() {
+            return Ok(());
+        }
+        // Recheck the selected timer and its journal head after acquiring the
+        // fence. The join can only inspect the page's explicit decision keys.
+        // An initial APPLY can be reconciled without a terminal receipt while
+        // it is still the head. Successor decisions retain their receipt checks.
+        let (streams, revisions): (Vec<_>, Vec<_>) = page
+            .into_iter()
+            .map(|(stream, revision, _)| (stream, revision))
+            .unzip();
+        let due = sqlx::query_as::<_, DueExpiry>(
+            "SELECT d.sanction_id,d.decision_revision,d.profile,c.account_id,d.character_id,
+                    (convert_from(c.command, 'UTF8')::jsonb->>'policy_revision')::bigint AS policy_revision,
+                    c.operation_id,head.operation_id AS head_operation,head.decision_revision AS head_revision,
+                    terminal.state AS head_state
+             FROM unnest($1::uuid[], $2::bigint[]) AS page(sanction_id,decision_revision)
+             JOIN support_character_enforcement_decisions d USING(sanction_id,decision_revision)
+             JOIN support_enforcement_commands c ON c.operation_id=d.operation_id
+             LEFT JOIN support_enforcement_current_results confirmed
+               ON confirmed.operation_id=c.operation_id
+               AND confirmed.terminal AND confirmed.state IN ('APPLIED','REPLACED')
+             JOIN LATERAL (
+                 SELECT operation_id,decision_revision
+                 FROM support_enforcement_commands WHERE sanction_stream_id=d.sanction_id
+                 ORDER BY decision_revision DESC,position DESC LIMIT 1
+             ) head ON true
+             LEFT JOIN support_enforcement_current_results terminal
+               ON terminal.operation_id=head.operation_id AND terminal.terminal
+             WHERE d.reconcile_at_ms<=$3
+               AND ((d.profile='MUTE' AND $4) OR (d.profile='JAIL' AND $5))
+               AND ((confirmed.operation_id IS NOT NULL AND terminal.operation_id IS NOT NULL)
+                 OR (c.intent='APPLY' AND head.operation_id=c.operation_id AND terminal.operation_id IS NULL))
+             ORDER BY d.reconcile_at_ms,d.sanction_id",
+        ).bind(streams).bind(revisions).bind(now).bind(self.profiles.enabled(Profile::Mute))
+            .bind(self.profiles.enabled(Profile::Jail)).fetch_all(&mut *tx).await?;
+        for item in due {
+            sqlx::query(
+                "UPDATE support_character_enforcement_decisions SET reconcile_at_ms=NULL,expiry_blocked_by=$3
+                 WHERE sanction_id=$1 AND decision_revision=$2",
+            )
+            .bind(item.sanction_id)
+            .bind(item.decision_revision)
+            .bind(
+                (item.head_operation != item.operation_id && item.head_state.as_deref() == Some("REJECTED"))
+                    .then_some(item.head_operation),
+            )
+            .execute(&mut *tx)
+            .await?;
+            let stream = item.sanction_id;
+            let revision = item.decision_revision;
+            if item.head_operation != item.operation_id {
+                if item.head_state.as_deref() == Some("REJECTED") {
+                    tracing::warn!(target: "support.enforcement_expiry_revision_blocked",
+                        %stream, revision, head_revision = item.head_revision,
+                        "Game expiry of the prior decision is unconfirmed after a newer refusal");
+                }
+                continue;
+            }
+            let profile = Profile::parse(&item.profile).ok_or(Error::Encoding)?;
+            let operation = Uuid::now_v7();
+            let audit_ref = oteryn_admin::audit::append(
+                &mut tx,
+                oteryn_admin::audit::Entry {
+                    context: oteryn_admin::audit::AuditContext {
+                        actor: None,
+                        request_id: operation,
+                    },
+                    action: "game.enforcement.expiry_requested",
+                    target: &stream.to_string(),
+                    before: serde_json::json!({"decision_revision":revision}),
+                    after: serde_json::json!({"operation_id":operation,"state":"pending"}),
+                },
+            )
+            .await
+            .map_err(|_| Error::Encoding)?;
+            let command = Command {
+                operation_id: operation,
+                sanction_stream_id: stream,
+                intent: Intent::Expire,
+                profile,
+                decision_revision: revision,
+                prior_decision_revision: None,
+                policy_revision: item.policy_revision,
+                account_id: item.account_id,
+                character_id: item.character_id,
+                effective_at_ms: None,
+                expires_at_ms: None,
+                reason_code: None,
+                decided_at_ms: now,
+                audit_ref,
+                correlation_id: operation,
+            };
+            record(&mut tx, &self.profiles, &command)
+                .await?
+                .ok_or(Error::Stale)?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+impl oteryn_db::outbox::Cleanup for Expiry {
+    fn clean(&self) -> oteryn_db::outbox::CleanupFuture<'_> {
+        Box::pin(async move { self.reconcile().await.map_err(|error| error.to_string()) })
+    }
+}
+
+/// Checks for overdue receipts even when an individual enforcement profile
+/// has since been turned off.
+#[derive(Debug)]
+pub struct Overdue(pub PgPool);
+
+impl Overdue {
+    async fn check(&self) -> Result<Vec<Uuid>, Error> {
+        let alarms = crate::enforcement_overdue::Scan::new(self.0.clone())
+            .overdue()
+            .await?;
+        for operation in &alarms {
+            tracing::warn!(target: "support.enforcement_result_overdue", %operation,
+                "Enforcement command has no Game receipt after five minutes");
+        }
+        Ok(alarms)
+    }
+}
+
+impl oteryn_db::outbox::Cleanup for Overdue {
+    fn clean(&self) -> oteryn_db::outbox::CleanupFuture<'_> {
+        Box::pin(async move {
+            self.check()
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
 #[cfg(test)]
 #[path = "enforcement_tests.rs"]
 mod enforcement_tests;
+
+#[cfg(test)]
+#[path = "enforcement_correction_tests.rs"]
+mod correction_tests;
