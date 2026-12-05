@@ -178,7 +178,7 @@ test('wiki, atlas and Today refuse unsupported Game reads', async ({page}, info)
     lang === 'pl' ? 'Część źródeł jest niedostępna.' : 'Some sources are unavailable.'
   );
   const daily = page.locator('main section[aria-labelledby=world-daily-title]');
-  await expect(daily.getByRole('heading')).toHaveText(labels.title);
+  await expect(daily.getByRole('heading', {level: 2})).toHaveText(labels.title);
   await expect(daily.getByRole('status')).toHaveText(labels.unavailable);
   await expect(daily.locator('time')).toHaveCount(0);
   for (const prefix of ['', base]) {

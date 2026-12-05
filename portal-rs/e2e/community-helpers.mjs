@@ -69,10 +69,10 @@ export async function withEvents(action) {
     await connection.query(`
       WITH fixtures AS (
         INSERT INTO events (id,status,starts_at,ends_at,created_by,updated_by,published_by)
-        SELECT uuidv7(), CASE WHEN i = 202 THEN 'draft' ELSE 'published' END,
+        SELECT uuidv7(), CASE WHEN i = 203 THEN 'draft' ELSE 'published' END,
                now() + i * interval '1 minute', now() + interval '2 days',
-               $1, $1, CASE WHEN i < 202 THEN $1::uuid END
-        FROM generate_series(1,202) AS i RETURNING id, starts_at
+               $1, $1, CASE WHEN i < 203 THEN $1::uuid END
+        FROM generate_series(1,203) AS i RETURNING id, starts_at
       ), numbered AS (
         SELECT id, row_number() OVER (ORDER BY starts_at) AS n FROM fixtures
       )

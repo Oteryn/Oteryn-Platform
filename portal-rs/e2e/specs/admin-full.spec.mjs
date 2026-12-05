@@ -259,8 +259,9 @@ for (const key of [...platformRoles, ...gameRoles]) {
         const actions = await page.locator('main form[action^="/admin/commerce/"]').evaluateAll(
           forms => forms.filter(form => form.elements.namedItem('target')).map(form => form.getAttribute('action')).sort(),
         );
-        const expected = key === 'platform_admin' ? ['adjust', 'grant', 'refund', 'revoke']
-          : key === 'moderator' ? ['adjust'] : [];
+        const expected = key === 'platform_admin'
+          ? ['adjust', 'freeze-outgoing', 'grant', 'refund', 'refund-coins', 'reverse-transfer', 'revoke', 'unfreeze-outgoing']
+          : key === 'moderator' ? ['adjust', 'freeze-outgoing', 'reverse-transfer', 'unfreeze-outgoing'] : [];
         expect(actions).toEqual(expected.map(action => `/admin/commerce/${action}`));
         await expect(page.locator('main a[href^="/admin/commerce/reconcile"]'))
           .toHaveCount(has('payments.reconcile') ? 1 : 0);
@@ -268,7 +269,7 @@ for (const key of [...platformRoles, ...gameRoles]) {
       if (allowed && path.startsWith('/console/')) {
         if (screen) {
           await expect(page.locator('header nav.op-tabs a')).toHaveCount(
-            Object.values(consolePermissions).filter(has).length,
+            Object.values(consolePermissions).filter(has).length + (has('game.world.read') ? 1 : 0),
           );
           await expect(page.locator('main form[method=post]')).toHaveCount(0);
         }
@@ -353,12 +354,14 @@ test('read console navigation and filters preserve unavailable Game states', asy
     players: ['Postacie i dossier', 'Ekwipunek', 'Kary'],
     audit: ['Platforma · dziennik audytu', 'Agent gry · czas obserwacji'],
     access: ['Role i uprawnienia platformy', 'Identyfikatory kluczy podpisujących i okresy ważności (UTC)',
+      'Weryfikacja wyników agentów', 'Operacje zmieniające stan gry',
       'Połączeni agenci, czasy obserwacji i ogłaszane operacje', 'Polityka gry'],
     approvals: ['Oczekujące żądania R4 i podglądy próbne', 'Zatwierdzanie'],
   } : {
     players: ['Characters and dossier', 'Inventory', 'Sanctions'],
     audit: ['Platform · audit log', 'Game agent · observed at'],
     access: ['Platform roles and permissions', 'Signer key IDs and validity windows (UTC)',
+      'Agent result verification', 'Game-changing operations',
       'Connected agents, observation times and advertised operations', 'Game policy'],
     approvals: ['Pending R4 requests and dry-run previews', 'Approval controls'],
   };
@@ -434,7 +437,8 @@ test('Game console selection, refresh and query refusal on all four pages', asyn
     await guestContext.close();
   }
   const titles = polish ? ['Pulpit', 'Światy', 'Węzły i hosty', 'Baza danych'] : ['Dashboard', 'Worlds', 'Nodes and hosts', 'Database'];
-  const navLabels = polish ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych'] : ['Game overview', 'Worlds', 'Nodes', 'Database'];
+  const navLabels = polish ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Stan katalogów światów']
+    : ['Game overview', 'Worlds', 'Nodes', 'Database', 'World directory status'];
   const key = `console_${manager.id.replaceAll('-', '')}`;
   await staff.goto('/admin/roles');
   await roleAction(staff, 'create', {
@@ -556,7 +560,7 @@ test('analytics navigation, range filters and data endpoints fail closed', async
     expect(filtered.status()).toBe(200);
     expect(filtered.headers()['cache-control']).toBe('no-store, private');
     const cold = staff.locator('[data-state=unavailable]');
-    await expect(cold).toHaveCount(suffix === '/economy' ? 5 : 1);
+    await expect(cold).toHaveCount(suffix === '/economy' ? 5 : suffix === '/health' ? 0 : 1);
     if (suffix === '/economy') {
       const text = polish
         ? 'Niedostępne — wymagana zaakceptowana baza synchronizacji i aktualne dane gry'
@@ -567,6 +571,8 @@ test('analytics navigation, range filters and data endpoints fail closed', async
       await expect(staff).toHaveURL(/\/admin\/analytics$/);
       await staff.locator('main nav').getByRole('link', { name: labels[index], exact: true }).click();
       await staff.goto(filtered.url());
+    } else if (suffix === '/health') {
+      await expect(staff.locator('[data-state=missing_baseline]')).toHaveCount(11);
     } else await expect(cold).toHaveText(polish
       ? 'Niedostępne — wymagana zaakceptowana baza synchronizacji i aktualne dane'
       : 'Unavailable — accepted resync baseline and fresh evidence required');
@@ -584,6 +590,10 @@ test('analytics navigation, range filters and data endpoints fail closed', async
     if (suffix === '/economy') {
       expect(body.state).toBe('available');
       expect(body.groups.filter(group => group.state === 'unavailable')).toHaveLength(5);
+    } else if (suffix === '/health') {
+      expect(body.state).toBe('unavailable');
+      expect(body.feeds).toHaveLength(11);
+      expect(body.feeds.every(feed => feed.state === 'missing_baseline')).toBe(true);
     } else {
       expect(body).toEqual({ state: 'unavailable', cells: [] });
     }
@@ -612,7 +622,7 @@ test('control step-up validates request binding and consumes a fresh TOTP', asyn
   await expect(staff.locator('main button')).toHaveText(polish ? 'Potwierdź' : 'Confirm');
   expect((await page.request.get(path, { maxRedirects: 0 })).status()).toBe(303);
   const review = '/admin/control/approvals';
-  expect((await staff.request.get(`${review}/invalid`)).status()).toBe(422);
+  expect((await staff.request.get(`${review}/invalid`)).status()).toBe(404);
   expect((await staff.request.get(`${review}/${request}`)).status()).toBe(403);
   await page.goto(`/${info.project.metadata.locale}/login`);
   const guestToken = await page.locator('main input[name=_csrf]').inputValue();
