@@ -477,7 +477,8 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[header::LOCATION].to_str()?;
-    finish_mfa(
+    // The dashboard session above was signed out; native-device checks use this new one.
+    let cookie = finish_mfa(
         &app,
         "STAFF.example.test:443",
         location,

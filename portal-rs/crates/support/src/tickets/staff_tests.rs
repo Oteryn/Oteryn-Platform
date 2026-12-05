@@ -1549,7 +1549,7 @@ async fn localized_suspended_ticket(
             ),
         )
     };
-    let reply = "lock_version=1&body=Follow+up";
+    let reply = "lock_version=1&body=Follow+up&reason=Reviewed+ticket";
     for (path, token, form, expected) in [
         ("reply", "invalid", reply, StatusCode::FORBIDDEN),
         ("reply", csrf, reply, StatusCode::FOUND),
@@ -1562,7 +1562,7 @@ async fn localized_suspended_ticket(
         (
             "status",
             csrf,
-            "lock_version=2&status=closed",
+            "lock_version=2&status=closed&reason=Reviewed+ticket",
             StatusCode::FOUND,
         ),
     ] {
@@ -1893,7 +1893,7 @@ async fn typed_issuance_and_appeals(
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
         let html = String::from_utf8(to_bytes(response.into_body(), 100000).await?.to_vec())?;
-        assert!(html.contains("Platform decision status"));
+        assert!(html.contains("<dt>Platform decision</dt>"));
         assert!(html.contains("Rejected by Game"));
         assert!(!html.contains("Awaiting a Game receipt"));
         assert_eq!(html.contains("value=\"submit\""), allow_appeal);

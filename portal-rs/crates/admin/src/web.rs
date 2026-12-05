@@ -865,6 +865,13 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let Some(identity) = s.identity.resolve(session).await else {
+        let target = request.uri().path_and_query().map(|value| value.as_str());
+        if matches!(*request.method(), Method::GET | Method::HEAD)
+            && let Some(target) = target.and_then(admin_return_path)
+            && let Ok(query) = serde_urlencoded::to_string([("next", target)])
+        {
+            return Redirect::to(&format!("/login?{query}")).into_response();
+        }
         return Redirect::to(oteryn_web::staff_host::DASHBOARD_LOGIN_PATH).into_response();
     };
     if !identity.mfa_satisfied {
