@@ -46,6 +46,8 @@ appeal-reviewing = Odwołanie w trakcie rozpatrywania
 appeal-accepted = Odwołanie uwzględnione
 appeal-rejected = Odwołanie odrzucone
 forum-post = Zobacz wpis na forum
+appeal_invalid = Wybierz, czy utrzymać, czy uchylić sankcję, i wpisz uzasadnienie decyzji. Uzasadnienie nie może być puste ani przekraczać 4000 znaków.
+appeal_return = Wróć do odwołania
 
 enforcement = Kary platformy
 administration = Administracja

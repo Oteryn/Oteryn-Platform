@@ -31,6 +31,12 @@ async function settledPayment(db, account) {
     "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state) VALUES($1,$2,'test',$3,250,'PLN','succeeded')",
     [id, account, `test:${id}`],
   );
+  await db.query(
+    `INSERT INTO store_web_topups
+       (operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id,intended_payment_intent_id)
+     VALUES ($1,$2,'e2e-settled-payment',100,250,'PLN',$1,$1)`,
+    [id, account],
+  );
   return id;
 }
 
@@ -300,7 +306,8 @@ test('payment staff reconciles without changing state and approves one full refu
     const reason = 'refund_requested';
     expect((await postAs(requester, refund.url, { ...refund.fields, target: uuid7(), reason })).status()).toBe(422);
     await requester.locator(formFor('refund')).locator('select[name=reason]').selectOption(reason);
-    await submit(requester, formFor('refund'), { target: intent });
+    const requested = await readForm(requester.locator(formFor('refund')));
+    expect((await postAs(requester, requested.url, { ...requested.fields, target: intent })).status()).toBe(303);
     const id = refund.fields.request_id;
     const approval = formFor(`approvals/${id}`);
     await expect(requester.locator(approval).getByRole('button')).toHaveCount(0);

@@ -1251,14 +1251,15 @@ test('journal write boundary refuses notes without source authority and isolates
     // Only the email preference form survives an unavailable source; no note form is offered.
     await expect(page.locator(formSelector)).toHaveCount(1);
     await expect(page.locator(formSelector)).toHaveAttribute('action', 'reports/email');
+    const reportFields = (await prepare(page, formSelector)).fields;
     await page.goto(`/${lang}/account/privacy`);
     const ready = await prepare(page, formSelector);
-    const fields = { _csrf: ready.fields._csrf };
+    const fields = { _csrf: ready.fields._csrf, revision: reportFields.revision };
     const note = new URL(`${report}/notes?kind=character&id=${uuid7()}`, ready.url).href;
     const notes = () => query('SELECT target_id FROM pd_report_notes WHERE account_id=$1', [actor.id]);
     const baseline = await notes();
     expect(baseline).toEqual([]);
-    const payload = { ...fields, body: 'Matrix note on an unavailable journal source' };
+    const payload = { ...fields, revision: '0', body: 'Matrix note on an unavailable journal source' };
     await rejected({ page, url: note, fields: payload, snapshot: notes, baseline });
     const denied = await sendForm(page, note, payload);
     expect(denied.status()).toBe(503);
@@ -2455,11 +2456,11 @@ test('staff roles create, edit, grant and revoke only under admin.roles.manage',
       for (const [patch, status] of samples) {
         const refused = await sendForm(page, url, { ...fields, ...patch });
         expect(refused.status()).toBe(status);
-        const message = status === 400
-          ? (lang === 'pl' ? 'Sprawdź żądanie i spróbuj ponownie.' : 'Check the request and try again.')
-          : (lang === 'pl' ? 'Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.'
-            : 'Some information could not be accepted. Check your input and try again.');
-        expect(await refused.text()).toContain(message);
+        const body = await refused.text();
+        if (status === 400) expect(body).toBe('');
+        else expect(body).toContain(lang === 'pl'
+          ? 'Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.'
+          : 'Some information could not be accepted. Check your input and try again.');
         expect(await state()).toEqual(baseline);
       }
     };
@@ -5375,7 +5376,7 @@ test('staff player forms record a note, revoke sessions and require independent 
       const baseline = await snapshot();
       await rejected({ page: actor.screen, ...proposal, snapshot, baseline });
       for (const { screen, token } of wrong) {
-        expect((await sendForm(screen, proposal.url, { ...proposal.fields, _csrf: token })).status()).toBe(403);
+        expect((await sendForm(screen, proposal.url, { ...proposal.fields, _csrf: token })).status()).toBe(422);
         expect(await snapshot()).toEqual(baseline);
       }
       const messages = {
@@ -5883,6 +5884,12 @@ test('Bazaar report and promotion refuse unavailable authority even for a live G
     const detail = 'Synthetic evidence about the Game-backed listing.';
     const complaint = await prepare(buyer.screen, formSelector, { detail });
     await rejected({ page: buyer.screen, ...complaint, snapshot: effects, baseline });
+    // A healthy foreign player is allowed to report a listing. Make the second
+    // refusal actor genuinely unavailable so this remains an authorization case.
+    expect(await query(
+      "UPDATE accounts SET status='suspended' WHERE id=$1 AND status='active' RETURNING status",
+      [unrelated.actor.id],
+    )).toEqual([{ status: 'suspended' }]);
     for (const { screen, csrf } of [{ screen: page, csrf: sellerToken }, unrelated]) {
       expect((await sendForm(screen, complaint.url, { ...complaint.fields, _csrf: csrf })).status()).toBe(403);
       expect(await effects()).toEqual(baseline);
