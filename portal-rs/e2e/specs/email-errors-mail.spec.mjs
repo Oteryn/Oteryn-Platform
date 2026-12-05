@@ -323,11 +323,11 @@ const supportTest = test.extend({
       const replyCopy = lang === 'pl' ? 'Pomoc odpowiedziała na Twoje zgłoszenie.' : 'Support replied to your ticket.';
       const statusCopy = lang === 'pl' ? 'Zmienił się status Twojego zgłoszenia.' : 'Your support ticket status changed.';
       const [heading, description, openForm] = lang === 'pl'
-        ? ['Konflikt zmian', 'Ten formularz jest nieaktualny.', 'Otwórz aktualny formularz']
-        : ['Update conflict', 'This form is out of date.', 'Open the latest form'];
+        ? ['Konflikt zmian', 'Formularz jest nieaktualny. Otwórz bieżącą stronę i spróbuj ponownie.', 'Otwórz aktualny formularz']
+        : ['Change conflict', 'The form is out of date. Open the current page and try again.', 'Open current form'];
       const stateCopy = lang === 'pl'
-        ? 'Ta akcja jest niedostępna w bieżącym stanie zgłoszenia.'
-        : 'This action is unavailable in the ticket’s current state.';
+        ? 'Ta czynność jest niedostępna w obecnym stanie zgłoszenia.'
+        : 'This action is unavailable in the current ticket state.';
       await use({ account, staff, staffPage, context, lang, other, subject, replyCopy, statusCopy,
         heading, description, openForm, stateCopy });
     } finally {
@@ -437,8 +437,14 @@ supportTest.describe('support email and ticket errors', () => {
     await expect.poll(ticketSnapshot).toMatchObject({ status: 'resolved' });
     const resolved = await ticketSnapshot();
     expect(resolved.status).toBe('resolved');
-    await expect(replyForm.locator('[name=lock_version]')).toHaveValue(resolved.lock_version);
-    const latest = await replyForm.evaluate(form => Object.fromEntries(new FormData(form)));
+    await expect(replyForm).toHaveCount(0);
+    const statusForm = staffPage.locator('form:has(input[value=ticket_status])');
+    await expect(statusForm.locator('[name=lock_version]')).toHaveValue(resolved.lock_version);
+    const latest = {
+      ...stale,
+      _csrf: await statusForm.locator('[name=_csrf]').inputValue(),
+      lock_version: resolved.lock_version,
+    };
     const refusedReply = unique();
     const stateConflict = await staffPage.request.post(`/admin/support/tickets/${id}`, {
       headers: { accept: 'text/html', 'accept-language': lang, origin: new URL(staffPage.url()).origin },
@@ -544,8 +550,8 @@ supportTest.describe('support email and ticket errors', () => {
     expect(neutralConflict.status()).toBe(409);
     const neutralHtml = await neutralConflict.text();
     const neutralCopy = lang === 'pl'
-      ? 'Ta akcja jest sprzeczna z bieżącym stanem.'
-      : 'This action conflicts with the current state.';
+      ? 'Rekord został zmieniony lub działanie jest sprzeczne z jego bieżącym stanem.'
+      : 'The record changed or the action conflicts with its current state.';
     expect(neutralHtml).toContain(`<h1>${heading}</h1>`);
     expect(neutralHtml).toContain(`<p>${neutralCopy}</p>`);
     expect(neutralHtml).not.toContain(description);
@@ -590,25 +596,16 @@ supportTest.describe('support email and ticket errors', () => {
     expect(await appealState()).toEqual([{ status: 'requested', message }]);
 
     await staffPage.reload();
-    // The staff form offers final decisions while the endpoint still accepts the legacy review transition.
-    const reviewForm = staffPage.locator('form:has(input[value=appeal])');
-    const reviewFields = await reviewForm.evaluate(form => Object.fromEntries(new FormData(form)));
-    const staffPath = new URL(staffPage.url()).pathname;
-    const reviewResponse = await staffPage.request.post(staffPath, {
-      headers: { origin: new URL(staffPage.url()).origin, connection: 'close' },
-      form: { ...reviewFields, appeal_status: 'reviewing', appeal_outcome: '' },
-      maxRedirects: 0,
-    });
-    expect(reviewResponse.status()).toBe(303);
+    await action(staffPage, 'form:has(input[value=appeal])', { appeal_status: 'reviewing', appeal_outcome: '' });
     expect(await appealState()).toEqual([{ status: 'reviewing', message }]);
     await staffPage.reload();
-    const reviewCopy = lang === 'pl' ? 'Odwołanie w trakcie rozpatrywania:' : 'Appeal under review:';
+    const reviewCopy = lang === 'pl' ? 'W trakcie weryfikacji:' : 'Under review:';
     const review = await mail(page, account.email, subject, reviewCopy, reviewCopy);
     expect(review.text === `${subject}\n\n${reviewCopy}`, 'only the appeal status is mailed').toBe(true);
     messages.push(review);
     const decision = unique();
     await action(staffPage, 'form:has(input[value=appeal])', { appeal_status: 'accepted', appeal_outcome: decision });
-    const decisionLabel = lang === 'pl' ? 'Odwołanie uwzględnione' : 'Appeal accepted';
+    const decisionLabel = lang === 'pl' ? 'Przyjęte' : 'Accepted';
     const appealCopy = `${decisionLabel}: ${decision}`;
     const appeal = await mail(page, account.email, subject, appealCopy, decision);
     expect(appeal.text === `${subject}\n\n${appealCopy}`, 'only the public appeal outcome is mailed').toBe(true);

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import * as OTPAuth from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { login, pool, register, seedPasswordRange, submit, waitForWikiBudget } from '../helpers.mjs';
@@ -65,6 +66,8 @@ const systemFlagProse = new Set([
 const searchRoute = /^\/(?:(?:pl|en)\/)?search$/u;
 const searchCopy = { pl: 'Szukaj', en: 'Search' };
 const nativeSignInHelp = catalogText('templates/account/overview.en.ftl', 'native-login-help');
+const pageEditorPath = /^\/admin\/pages\/([a-z0-9-]+)\/(pl|en)$/u;
+const legalPageSlugs = new Set(['terms-of-service', 'privacy-policy', 'cookie-policy']);
 // English catalog prose that uses "sign-in" as a word, approved on its own route.
 const signInCatalogProse = new Map([
   ['/en/start', [catalogText('crates/ui/i18n/en.ftl', 'onboarding-first-login')]],
@@ -81,11 +84,13 @@ function rawKeysIn(text, pathname) {
   const legalSlug = pathname === '/admin/console/audit'
     ? /^[a-f0-9-]{36} ·(?: [^·]+)? · [^·]+ · (terms-of-service|privacy-policy|cookie-policy)(?: · |$)/u.exec(text)?.[1]
     : undefined;
+  const editor = pageEditorPath.exec(pathname);
+  const editorSlug = editor && text === `${editor[1]} / ${editor[2]}` ? editor[1] : undefined;
   const nativeSignInPage = pathname === '/account' || pathname === '/en/account/profile';
   if (text === 'search' && searchRoute.test(pathname) && catalogKeys.has(text)) return [text];
   const tokens = text.match(/(?<![\w/-])[a-z][\w]*(?:-[\w]+)+(?![\w/-])/gu) ?? [];
   return tokens.filter((token) =>
-    catalogKeys.has(token) && token !== legalSlug
+    catalogKeys.has(token) && token !== legalSlug && token !== editorSlug
       && !(token === 'sign-in' && (text === signInProse.get(pathname)
         || (pathname === '/admin/system' && systemFlagProse.has(text)) || (nativeSignInPage && text === nativeSignInHelp)
         || approvedSignInProse(text, pathname))));
@@ -540,6 +545,9 @@ const missingSampleId = '019a541b-a000-7000-8000-000000000001';
 function sample(route, locale) {
   return route
     .replace(/\{(?:lang|locale|language)\}/gu, locale)
+    .replace(/^\/\{code\}(?=\/)/u, `/${locale}`)
+    .replaceAll('{DISABLE_PATH}', '/mfa/disable')
+    .replaceAll('{revision}', '0')
     .replaceAll('{kind}', route.includes('stats/rankings') ? 'yesterday' : route.includes('rankings') ? 'experience' : 'items')
     .replaceAll('{tab}', 'experience')
     .replaceAll('{title}', 'players')
@@ -558,6 +566,8 @@ const fragments = new Set(['/announcements/ticker', '/today/widget']);
 // Requests for unavailable assets that negotiate an HTML refusal keep the
 // document contract. This list covers resources served outside the HTML shell.
 const resources = new Map([
+  ['/forum-assets/forum.css', 'text/css'],
+  ['/forum-assets/forum.js', 'application/javascript'],
   ['/admin/analytics/data', 'application/json'],
   ['/admin/system/data', 'application/json'],
   ['/admin/charts/charts.css', 'text/css'],
@@ -573,12 +583,14 @@ const resources = new Map([
   ['/api/v1/game-auth/native-characters', 'application/json'],
   ['/api/v1/stats/watches', ''],
   ['/api/v1/worlds', 'application/json'],
+  ['/v1/client/directory', 'application/json'],
   ['/atlas/delivery.css', 'text/css'],
   ['/favicon.ico', 'image/svg+xml'],
   ['/news/rss.xml', 'application/rss+xml'],
   ['/events/calendar.css', 'text/css'],
   ['/events/upcoming.ics', 'text/calendar'],
   ['/healthz', 'text/plain'],
+  ['/metrics', ''],
   ['/oauth/authorize', 'application/json'],
   ['/readyz', ''],
   ['/register/abuse.js', 'text/javascript'],
@@ -586,6 +598,7 @@ const resources = new Map([
   ['/sitemap.xml', 'application/xml'],
   ['/status/incidents.atom', 'application/atom+xml'],
   ['/static/playerdata/hunts.css', 'text/css'],
+  ['/static/css/support-tickets.css', 'text/css'],
   ['/static/status/status.css', 'text/css'],
 ]);
 const playerJson = new Set(['/account/journal/reports/notes/export', '/account/journal/reports/weekly-note/export', '/atlas/places/participation', '/atlas/private-markers']);
@@ -601,10 +614,15 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
   const missingInvite = route === '/staff-invite' || /^\/referrals\/[^/]+$/u.test(route);
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
+  if (route === '/oauth/challenge' || route === '/metrics' || route === '/journal-reminders/worker.js' || route === '/account/journal/reminders') status = 404;
+  if (route === `/forum/profiles/${missingSampleId}`) status = 404;
+  if (route === `/admin/world-status/${lang}/${missingSampleId}`) status = 404;
+  const missingEditorialRecord = new RegExp(`^/admin/(?:discovery/(?:pages|news|events|announcements)/${missingSampleId}|(?:announcements|news)/${missingSampleId}/revisions|(?:announcements|events|news)/${missingSampleId}/preview/${lang}/0|pages/rules/preview/${lang}/0)$`, 'u');
+  if (missingEditorialRecord.test(route)) status = 404;
   if (['/denied', '/invalid', `/worlds/${missingSampleId}/uptime`, `/admin/charts/${missingSampleId}`,
     `/admin/errors/${missingSampleId}`, `/admin/incidents/${missingSampleId}`, `/admin/newsletter/${missingSampleId}`,
     `/admin/support/tickets/${missingSampleId}`, `/admin/world-operations/${missingSampleId}`,
-    `/announcements/${missingSampleId}`, `/news/media/${missingSampleId}`].includes(route)) status = 404;
+    `/admin/news/discussions/${missingSampleId}`, `/announcements/${missingSampleId}`, `/news/media/${missingSampleId}`].includes(route)) status = 404;
   if (route === '/characters/missing-e2e' || route === '/faq/missing-e2e') status = 404;
   if (route === '/admin/commerce/wallet') status = 422;
   if (/^\/(?:rankings\/loyalty\/[^/]+|account\/sanctions\/[^/]+|(?:admin\/)?support\/tickets\/[^/]+\/attachments\/[^/]+)$/u.test(route)) status = 404;
@@ -614,15 +632,18 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (target === '/forgot-password') pathname = `/${locale}${target}`;
   if (target === '/events') pathname = '/pl/events';
   const consoleRoute = /^\/console(?:\/|$)/u.test(route);
-  if (actor === 'staff' && (consoleRoute || /^\/admin\/operational-mail(?:\/|$)/u.test(route))) status = 403;
+  if (actor === 'staff') {
+    if (route === '/console') return { status: 200, pathname: '/console/dashboard', document: true };
+    if (/^\/admin\/operational-mail(?:\/|$)/u.test(route)) status = 403;
+  }
   // World operation planning needs a per-world grant the crawl actor does not hold.
   if (actor === 'staff' && route === '/admin/world-operations') status = 403;
   // The sampled channel, platform and architecture are not valid package selectors.
   if (route === `/download/missing-e2e/${missingSampleId}/${missingSampleId}/${missingSampleId}`) status = 400;
-  if (route === `/download/${missingSampleId}`) status = 404;
+  if (route === `/download/${missingSampleId}` || route === '/download/missing-e2e') status = 404;
   if (actor === 'anonymous') {
     if (consoleRoute) return { status: 200, pathname: '/login', document: true };
-    if (signInRequired.test(route) || route === '/password/change') {
+    if ((signInRequired.test(route) && route !== '/pass/operator') || route === '/password/change') {
       return { status: 200, pathname: route === '/password/change' ? '/login' : `/${lang}/login`, document: true };
     }
     if (route === '/atlas/private-markers' || route.startsWith('/atlas/bestiary/')) status = 401;
@@ -633,6 +654,8 @@ function routeContract(target, inventoryStatus, actor, locale) {
     if (consoleRoute) status = 403;
     if (['/login', '/mfa/login', '/mfa/challenge'].includes(route)) pathname = `/${lang}/`;
     if (route === '/register') pathname = '/account';
+    if (route === '/mfa/disable') pathname = `/${lang}/mfa`;
+    if (route === '/email-change/recover') pathname = `/${lang}/account/security/email`;
     if (route === '/account/security') pathname = `/${lang}/password/change`;
     if (route === '/account/privacy/export') pathname = `/${lang}/account/sudo`;
   }
@@ -783,7 +806,7 @@ const announcementCopy = (locale, key) => announcementLabels[key][locale === 'pl
 async function assertAnnouncements(page, locale, target) {
   const copy = (key) => announcementCopy(locale, key);
   const main = page.locator('main');
-  await expect(page).toHaveTitle(copy('heading'));
+  await expect(page).toHaveTitle(`${copy('heading')} · Oteryn`);
   await expect(main.locator('h1')).toHaveText(copy('heading'));
   await expect(main.locator(`a[href="${announcementsPath}"]`)).toHaveText(copy('list'));
   await expect(main.locator(`a[href="${announcementEditor}"]`)).toHaveText(copy('create'));
@@ -1195,7 +1218,7 @@ async function assertAnonymousCheckoutRedirects(page, locale) {
 async function signInStaff(page, locale) {
   const account = await register(page, locale);
   await query(
-    "INSERT INTO account_roles(account_id,role_id) SELECT a.id,r.id FROM accounts a CROSS JOIN roles r WHERE a.email=$1 AND r.key='platform_admin'",
+    "INSERT INTO account_roles(account_id,role_id) SELECT a.id,r.id FROM accounts a CROSS JOIN roles r WHERE a.email=$1 AND r.key IN ('platform_admin', 'game_master_senior')",
     [account.email],
   );
   await login(page, locale, account);
@@ -1320,9 +1343,11 @@ const crawls = [
 ];
 for (const { actor, group } of crawls) {
   const scope = group ? `${actor} ${group}` : actor;
-  test(`${scope} HTML pages use the requested language`, async ({ page, browser }, info) => {
+  test(`${scope} HTML pages use the requested language`, async ({ page, browser, context }, info) => {
     test.setTimeout(600_000);
     const locale = info.project.metadata.locale;
+    const source = `2001:db8:${randomBytes(2).toString('hex')}:${randomBytes(2).toString('hex')}::1`;
+    await context.setExtraHTTPHeaders({ 'x-forwarded-for': source });
     const ownedCharacterName = `Parity ${uuid7()}`;
     if (actor === 'staff') await signInStaff(page, locale);
     let checkout;
@@ -1433,7 +1458,11 @@ for (const { actor, group } of crawls) {
         const headers = {
           accept: url.pathname === '/oauth/authorize' ? 'text/html' : contract.mediaType ?? 'text/html',
           'accept-language': locale,
+          'x-forwarded-for': source,
         };
+        if (url.pathname === `/${locale}/league`) {
+          await expect.poll(async () => (await page.request.get(url.href, { headers })).status()).toBe(200);
+        }
         if (url.pathname === '/admin/control/step-up') {
           const missing = await page.request.get(url.href, { headers });
           expect(missing.status()).toBe(422);
@@ -1490,8 +1519,9 @@ for (const { actor, group } of crawls) {
         expect.soft(navigation.status(), target).toBe(probe.status());
         await assertRouteResponse(navigation, url.pathname, contract);
         const localizedPath = /^\/(pl|en)(?:\/|$)/u.exec(contract.pathname)?.[1];
-        const editorialLocale = /^\/admin\/(?:pages\/[^/]+|wiki\/articles\/[^/]+\/preview)\/(pl|en)$/u
-          .exec(contract.pathname)?.[1];
+        const editor = pageEditorPath.exec(contract.pathname);
+        const editorialLocale = editor && legalPageSlugs.has(editor[1]) ? editor[2]
+          : /^\/admin\/wiki\/articles\/[^/]+\/preview\/(pl|en)$/u.exec(contract.pathname)?.[1];
         const documentLocale = localizedPath ?? editorialLocale ?? locale;
         await assertDocument(page, documentLocale, target, actor);
         if (navigation.ok() && /^\/(?:(?:pl|en)\/)?(?:mfa\/)?login$/u.test(contract.pathname)) {
@@ -1549,6 +1579,8 @@ test('raw Fluent tokens distinguish leaks from approved prose', () => {
   expect(rawKeysIn(revoke, passkeys)).toEqual([]);
   expect(rawKeysIn(revoke + ' sign-in', passkeys)).toEqual(['sign-in', 'sign-in']);
   expect(rawKeysIn('Help: sign-in', '/en/atlas')).toEqual(['sign-in']);
+  expect(rawKeysIn('terms-of-service / pl', '/admin/pages/terms-of-service/pl')).toEqual([]);
+  expect(rawKeysIn('terms-of-service', '/admin/pages/terms-of-service/pl')).toEqual(['terms-of-service']);
   expect(rawKeysIn('admin: players.account.edit.display-name', '/admin/console/access')).toEqual(['display-name']);
   expect(rawKeysIn(nativeSignInHelp, '/en/account/profile')).toEqual([]);
   expect(rawKeysIn(nativeSignInHelp, '/en/atlas')).toEqual(['sign-in']);

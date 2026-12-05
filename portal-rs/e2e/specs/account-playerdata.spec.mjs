@@ -1,26 +1,54 @@
+import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 import {test, expect} from '../fixtures.mjs';
 import {csrfRejected, pool, submit} from '../helpers.mjs';
 import {post, privatePage, refusesAnonymous, seedPlayer, signIn, strings, switchPlayer} from '../account-helpers.mjs';
+import {uuid7} from '../game-sim-helpers.mjs';
 
-async function seedHunts(db, account) {
-  const {rows: [ids]} = await db.query(
-    'SELECT uuidv7() AS character, uuidv7() AS generation, uuidv7() AS first, uuidv7() AS second',
+async function seedHunts(db, page, account, foreign) {
+  const ids = {character: uuid7(), generation: uuid7(), first: uuid7(), second: uuid7()};
+  expect((await page.request.post('/__bazaar_game/seed', {
+    data: {
+      seller: foreign, buyer: account, kind: 'item', asset_id: uuid7(),
+      seller_character_id: uuid7(), buyer_character_id: ids.character,
+    },
+  })).status()).toBe(201);
+  const baseline = await db.query(
+    `UPDATE pd_ownership_baselines SET accepted_at=now()-interval '1 hour'
+      WHERE character_id=$1 AND account_id=$2 RETURNING world_id`, [ids.character, account],
   );
+  expect(baseline.rowCount).toBe(1);
+  const source = 'g9.browser.fixture';
+  await db.query(
+    `INSERT INTO pd_g9_streams(source_authority,account_id,stream_generation,admitted,recovery_generation,
+      highest_seen,stored_through,applied_through) VALUES($1,$2,$3,true,3,2,2,2)`,
+    [source, account, ids.generation],
+  );
+  const contract = readFileSync(new URL('../../../docs/contracts/OTERYN_V2_GAME_JOURNAL_SESSIONS_CONTRACT_PROPOSAL.md', import.meta.url), 'utf8');
+  const golden = contract.split('\n').find(line => line.startsWith('{') && line.includes('"record_kind":"HUNT_SEGMENT"'));
   const ended = Math.floor(Date.now() / 1000) - 60;
-  for (const [id, place, experience] of [[ids.first, 'place:forest', 600], [ids.second, 'place:cave', 1200]]) {
-    const facts = {
-      session_id: id, character_id: ids.character, started_at: ended - 600, ended_at: ended,
-      duration_seconds: 600, experience_gained: experience, experience_lost: 20,
-      places: {[place]: 600}, loot: {'item:gold': 10}, supplies: {'item:potion': 2}, monsters_killed: {'monster:rat': 3},
-      damage_dealt: [{damage_type_key: 'damage:fire', source_kind: 'SELF', source_key: null, amount: 42}],
-      damage_taken: [{damage_type_key: 'damage:physical', source_kind: 'MONSTER', source_key: 'monster:rat', amount: 10}],
-      healing_done: 12, healing_received: 4, party: null,
-    };
+  for (const [id, place, experience, revision] of [[ids.first, 'place:forest', '600', 1], [ids.second, 'place:cave', '1200', 2]]) {
+    const envelope = Object.assign(JSON.parse(golden), {
+      source_authority: source, account_id: account, stream_generation: ids.generation, source_revision: String(revision),
+    });
+    const facts = Object.assign(envelope.record, {
+      session_id: id, segment_id: uuid7(), character_id: ids.character, world_id: baseline.rows[0].world_id,
+      started_at: String(ended - 600), ended_at: String(ended), duration_seconds: '600',
+      experience_gained: experience, experience_lost: '20', places: [{place_key: place, duration_seconds: '600'}],
+      loot: [{item_key: 'item:gold', quantity: '10'}], supplies: [{item_key: 'item:potion', quantity: '2'}],
+      monsters_killed: [{monster_key: 'monster:rat', count: '3'}],
+      damage_dealt: [{damage_type_key: 'damage:fire', source_kind: 'SELF', source_key: null, amount: '42'}],
+      damage_taken: [{damage_type_key: 'damage:physical', source_kind: 'MONSTER', source_key: 'monster:rat', amount: '10'}],
+      healing_done: '12', healing_received: '4', rare_drop_count: 0,
+    });
+    const bytes = Buffer.from(JSON.stringify(envelope));
     await db.query(
-      'INSERT INTO pd_hunt_sessions VALUES ($1,$2,$3,1,$4,$5,$6,$7,false,$8)',
-      [account, id, ids.generation, ids.character, facts.started_at, ended, ended + 3600, facts],
+      `INSERT INTO pd_g9_records(source_authority,account_id,stream_generation,source_revision,record_kind,
+        session_id,segment_id,business_id,segment_index,character_id,digest,canonical_bytes,record,resolved,expires_at)
+       VALUES($1,$2,$3,$4,'HUNT_SEGMENT',$5,$6,$6,0,$7,$8,$9,$10,true,$11)`,
+      [source, account, ids.generation, revision, id, facts.segment_id, ids.character,
+        createHash('sha256').update(bytes).digest(), bytes, facts, ended + 3600],
     );
-    await db.query('INSERT INTO pd_hunt_access VALUES ($1,$2,$3,1,true,true)', [account, id, ids.generation]);
   }
   return ids;
 }
@@ -37,7 +65,7 @@ test('hunt owner filters, clears, opens, and compares sessions while sharing sta
   const db = pool();
   let ids;
   try {
-    ids = await seedHunts(db, player.id);
+    ids = await seedHunts(db, page, player.id, foreign.id);
   } finally {
     await db.end();
   }
@@ -48,13 +76,13 @@ test('hunt owner filters, clears, opens, and compares sessions while sharing sta
   await strings(main.getByRole('status'), catalog, ['unavailable']);
   await expect(main.locator('article')).toHaveCount(0);
   await privatePage(page, `${target}/${ids.first}`, 503);
-  await privatePage(page, `${target}/compare?ids=${ids.first},${ids.second}`, 404);
+  await privatePage(page, `${target}/compare?ids=${ids.first},${ids.second}`, 503);
 
   await switchPlayer(page, lang, player);
   await privatePage(page, target);
   await strings(main, catalog, [
     'title', 'derived', 'character', 'place', 'from', 'until', 'party', 'offset', 'apply', 'all',
-    'details', 'compare', 'share-disabled', 'split-note', 'session', 'duration', 'experience',
+    'details', 'compare', 'compare-first', 'compare-second', 'session', 'duration', 'experience',
     'loss', 'experience-rate', 'loot', 'supplies', 'kills', 'dealt', 'taken', 'healing-done',
     'healing-received', 'balance', 'unavailable', 'self', 'monster',
   ]);
@@ -73,18 +101,29 @@ test('hunt owner filters, clears, opens, and compares sessions while sharing sta
   await main.locator(`a[href="${target}/${ids.first}"]`).click();
   await expect(page).toHaveURL(`${target}/${ids.first}`);
   await expect(main.locator('article')).toHaveCount(1);
-  await expect(main.locator('article')).toContainText('3600');
+  await strings(main, catalog, ['private-link', 'split-note']);
+  await expect(main.locator('article dd').filter({hasText: /^3600$/})).toHaveCount(1);
+  const privateLink = main.getByRole('link', {name: lang === 'pl' ? 'Link do sesji dostępny dla właściciela' : 'Owner-only link to this session'});
+  await expect(privateLink).toHaveAttribute('href', `${target}/${ids.first}/share`);
+  const [reopened] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === `${target}/${ids.first}/share`),
+    privateLink.click(),
+  ]);
+  expect(reopened.status()).toBe(303);
+  expect(reopened.headers().location).toBe(`${target}/${ids.first}`);
+  await expect(page).toHaveURL(`${target}/${ids.first}`);
 
+  await privatePage(page, target);
   const compare = main.locator(`form[action="${target}/compare"]`);
-  await compare.locator('[name=ids]').fill(`${ids.first},${ids.second}`);
+  await compare.locator('[name=first]').selectOption(ids.first);
+  await compare.locator('[name=second]').selectOption(ids.second);
   await compare.getByRole('button').click();
-  await expect(page).toHaveURL(/\/account\/hunts\/compare\?ids=/);
+  await expect(page).toHaveURL(`${target}/compare?first=${ids.first}&second=${ids.second}`);
   await expect(main.locator('article')).toHaveCount(2);
-  await expect(main.locator('article').filter({hasText: ids.second})).toContainText('7200');
+  await expect(main.locator('article').filter({hasText: ids.second}).locator('dd').filter({hasText: /^7200$/})).toHaveCount(1);
 
   await privatePage(page, `${target}/compare?ids=${ids.first}`, 400);
   await privatePage(page, `${target}?from=3&until=2`, 400);
-  await privatePage(page, `${target}/${ids.first}/share`, 503);
   const share = await page.request.post(`${target}/${ids.first}/share`);
   expect(share.status()).toBe(503);
   expect(share.headers()['cache-control']).toContain('no-store');

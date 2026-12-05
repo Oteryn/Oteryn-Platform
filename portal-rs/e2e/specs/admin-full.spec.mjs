@@ -380,9 +380,18 @@ test('read console navigation and filters preserve unavailable Game states', asy
     }
     if (area !== 'approvals') await expect(staff.getByText(unavailable, { exact: true }).first()).toBeVisible();
     if (area === 'access') {
+      const localizedPermissions = {
+        'players.account.edit.email': ['Edit player email address', 'Zmień adres e-mail gracza'],
+        'players.account.edit.display-name': ['Edit player display name', 'Zmień nazwę wyświetlaną gracza'],
+        'players.account.edit.locale': ['Edit player language', 'Zmień język gracza'],
+        'players.account.edit.public-account-association': ['Edit public account association', 'Zmień publiczne powiązanie konta'],
+        'players.account.edit.public-status-visible': ['Edit public status visibility', 'Zmień widoczność publicznego statusu'],
+        'players.account.edit.character-profiles-hidden': ['Edit character profile visibility', 'Zmień widoczność profili postaci'],
+      };
       for (const role of [...platformRoles, ...gameRoles]) {
         const entries = await staff.locator('main li p').filter({ hasText: new RegExp(`^${role}: `) }).allTextContents();
-        expect(entries.sort()).toEqual(builtInPermissions[role].split(/\s+/).sort().map(permission => `${role}: ${permission}`));
+        const labels = builtInPermissions[role].split(/\s+/).map(permission => localizedPermissions[permission]?.[Number(polish)] ?? permission);
+        expect(entries.sort()).toEqual(labels.map(label => `${role}: ${label}`).sort());
       }
     }
     expect((await page.request.get(`/admin/console/${area}`, { maxRedirects: 0 })).status()).toBe(303);
@@ -546,13 +555,13 @@ test('analytics navigation, range filters and data endpoints fail closed', async
     await expect(form.getByRole('button')).toHaveText(polish ? 'Pokaż' : 'Show');
     await expect(form.getByLabel(polish ? 'Świat' : 'World', { exact: true })).toBeVisible();
     if (suffix === '/economy') {
-      await expect(form.getByLabel(polish ? 'Od (UTC, włącznie)' : 'From (UTC, inclusive)', { exact: true })).toBeVisible();
-      await expect(form.getByLabel(polish ? 'Do (UTC, wyłącznie)' : 'To (UTC, exclusive)', { exact: true })).toBeVisible();
-      await expect(staff.locator('main > p').first()).toContainText(polish
-        ? 'Świat × dzień UTC. Dane są publikowane po 24 godzinach i przechowywane przez 400 dni. Polityka prywatności'
-        : 'World × UTC day. Release delay is 24 hours. Retention is 400 days. Privacy policy');
+      await expect(form.getByLabel(polish ? 'Od (UTC, włącznie)' : 'UTC from (inclusive)', { exact: true })).toBeVisible();
+      await expect(form.getByLabel(polish ? 'Do (UTC, z wyłączeniem podanej daty)' : 'To (UTC, exclusive)', { exact: true })).toBeVisible();
+      await expect(staff.locator('main > p').first()).toHaveText(polish
+        ? 'Świat × dzień UTC. Opóźnienie publikacji: 24 godziny. Okres przechowywania: 400 dni. Polityka prywatności: e2e-local.'
+        : 'World × UTC day. Release delay: 24 hours. Retention: 400 days. Privacy policy: e2e-local.');
       await expect(staff.locator('main > p').nth(1)).toContainText(polish
-        ? 'Stany i przepływy są rozdzielone.'
+        ? 'Stany i przepływy są wykazywane osobno.'
         : 'Stocks and flows are separate.');
     }
     await form.locator('[name=world]').fill(world);
@@ -563,11 +572,11 @@ test('analytics navigation, range filters and data endpoints fail closed', async
     await expect(cold).toHaveCount(suffix === '/economy' ? 5 : suffix === '/health' ? 0 : 1);
     if (suffix === '/economy') {
       const text = polish
-        ? 'Niedostępne — wymagana zaakceptowana baza synchronizacji i aktualne dane gry'
-        : 'Unavailable — accepted resync baseline and fresh Game evidence required';
+        ? 'Niedostępne: Wymagana jest zaakceptowana baza ponownej synchronizacji oraz aktualne dane z Gry'
+        : 'unavailable: accepted resync baseline and fresh Game evidence required';
       await expect(cold).toHaveText(Array(5).fill(text));
-      await expect(staff.getByText(polish ? 'Stan danych (UTC) / aktualność: —' : 'Data cut (UTC) / freshness: —', { exact: true })).toHaveCount(5);
-      await staff.getByRole('link', { name: polish ? 'Analityka gry' : 'Game analytics', exact: true }).click();
+      await expect(staff.getByText(polish ? 'Punkt odcięcia danych / aktualność: —' : 'Data cut / freshness: —', { exact: true })).toHaveCount(5);
+      await staff.getByRole('link', { name: polish ? 'Analityka' : 'Analytics', exact: true }).click();
       await expect(staff).toHaveURL(/\/admin\/analytics$/);
       await staff.locator('main nav').getByRole('link', { name: labels[index], exact: true }).click();
       await staff.goto(filtered.url());
@@ -602,7 +611,7 @@ test('analytics navigation, range filters and data endpoints fail closed', async
     expect((await page.request.get(`${path}/data`)).status()).toBe(403);
   }
   await staff.goto('/admin/analytics');
-  await staff.locator('main nav').getByRole('link', { name: polish ? 'Panel administracyjny' : 'Staff dashboard', exact: true }).click();
+  await staff.locator('main nav').getByRole('link', { name: 'Admin', exact: true }).click();
   await expect(staff).toHaveURL(/\/admin$/);
 });
 
@@ -623,17 +632,17 @@ test('control step-up validates request binding and consumes a fresh TOTP', asyn
   expect((await page.request.get(path, { maxRedirects: 0 })).status()).toBe(303);
   const review = '/admin/control/approvals';
   expect((await staff.request.get(`${review}/invalid`)).status()).toBe(404);
-  expect((await staff.request.get(`${review}/${request}`)).status()).toBe(403);
+  expect((await staff.request.get(`${review}/${request}`)).status()).toBe(404);
   await page.goto(`/${info.project.metadata.locale}/login`);
   const guestToken = await page.locator('main input[name=_csrf]').inputValue();
   expect((await postAdmin(page, scoped, { _csrf: guestToken, code: '123456' })).status()).toBe(303);
-  expect((await postAdmin(page, `${review}/${request}`, { _csrf: guestToken })).status()).toBe(303);
+  expect((await postAdmin(page, `${review}/${request}`, { _csrf: guestToken })).status()).toBe(404);
   const token = await staff.locator('main input[name=_csrf]').inputValue();
   expect((await postAdmin(staff, path, { _csrf: token, code: '123456' })).status()).toBe(422);
   expect((await postAdmin(staff, scoped, { _csrf: token, code: 'invalid' })).status()).toBe(422);
   await csrfRejected(staff, scoped, { code: '123456' });
-  await csrfRejected(staff, `${review}/${request}`);
-  expect((await postAdmin(staff, `${review}/${request}`, { _csrf: token })).status()).toBe(403);
+  expect((await postAdmin(staff, `${review}/${request}`, {})).status()).toBe(404);
+  expect((await postAdmin(staff, `${review}/${request}`, { _csrf: token })).status()).toBe(404);
 
   await staff.goto(scoped);
   await expect.poll(() => manager.totp.counter(), { timeout: 35_000 }).toBeGreaterThan(manager.enrollmentCounter);

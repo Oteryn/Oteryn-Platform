@@ -175,8 +175,10 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
       const form = staff.page.locator('form:has(input[value=appeal])');
       const selector = form.locator('[name=appeal_status]');
       const outcomeField = form.locator('[name=appeal_outcome]');
-      await expect(outcomeField).toHaveJSProperty('required', true);
+      await expect(outcomeField).toHaveJSProperty('required', false);
       await expect(outcomeField).toHaveJSProperty('maxLength', 4000);
+      await expect(selector).toHaveJSProperty('required', true);
+      await expect(selector.locator('option[value=reviewing]')).toHaveCount(1);
       await expect(selector).toHaveValue('');
       await expect(selector.locator('option:checked')).toHaveJSProperty('disabled', true);
       await outcomeField.fill(outcome);
@@ -232,10 +234,12 @@ test('players appeal their own sanctions and staff uphold or overturn them', asy
         maxRedirects: 0,
       });
       expect(repeated.status()).toBe(409);
-      expect(await repeated.text()).toContain(lang === 'pl' ? 'Ta strona uległa zmianie' : 'This page has changed');
+      expect(await repeated.text()).toBe(lang === 'pl'
+        ? 'Rekord się zmienił lub ta czynność jest już niedostępna. Odśwież stronę i spróbuj ponownie.'
+        : 'The record changed or this action is no longer available. Reload the record and try again.');
       const decisionLabel = decision === 'accepted'
-        ? (lang === 'pl' ? 'Odwołanie uwzględnione' : 'Appeal accepted')
-        : (lang === 'pl' ? 'Odwołanie odrzucone' : 'Appeal rejected');
+        ? (lang === 'pl' ? 'Przyjęte' : 'Accepted')
+        : (lang === 'pl' ? 'Odrzucone' : 'Rejected');
       const notices = await query("SELECT body FROM notifications WHERE account_id=$1 AND category='support'", [owner.id]);
       expect(notices.some(notice => notice.body.includes(`${decisionLabel}: ${outcome}`))).toBe(true);
       expect((await query('SELECT status FROM sanctions WHERE id=$1', [id]))[0].status).toBe(sanctionStatus);

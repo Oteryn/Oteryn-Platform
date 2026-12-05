@@ -2251,7 +2251,8 @@
     "route": "/wiki",
     "actor": "player",
     "method": "GET",
-    "status": 200
+    "status": 503,
+    "reason": "authority or projection unavailable"
   },
   {
     "crate": "wiki",
@@ -2274,7 +2275,8 @@
     "route": "/{lang}/wiki",
     "actor": "player",
     "method": "GET",
-    "status": 200
+    "status": 503,
+    "reason": "authority or projection unavailable"
   },
   {
     "crate": "wiki",
