@@ -1324,6 +1324,15 @@ async fn change<A: AccountStateReader, B: Backend>(
     .await
     {
         Ok(()) => Redirect::to(&destination).into_response(),
+        Err(Error::Invalid) if matches!(input.command, Command::Appeal { .. }) => {
+            let body = format!(
+                "<p>{}</p><a href=\"{}/{id}\">{}</a>",
+                escape(&text(lang, "appeal_invalid")),
+                base(area),
+                escape(&text(lang, "appeal_return"))
+            );
+            (StatusCode::UNPROCESSABLE_ENTITY, shell(lang, body)).into_response()
+        }
         // 2300d357: invalid submissions answer with the localized form message.
         Err(Error::Invalid) => invalid_mutation(&headers),
         Err(e) => status(e, lang),
@@ -1458,6 +1467,10 @@ mod tests {
     fn localized_labels_and_escaping() {
         assert_eq!(text("en", "internal"), "Internal staff note");
         assert_eq!(text("pl", "internal"), "Wewnętrzna notatka zespołu");
+        assert!(text("en", "appeal_invalid").contains("non-blank decision reason"));
+        assert!(text("pl", "appeal_invalid").contains("Uzasadnienie nie może być puste"));
+        assert_eq!(text("en", "appeal_return"), "Back to appeal");
+        assert_eq!(text("pl", "appeal_return"), "Wróć do odwołania");
         let html = QueuePage {
             lang: "en",
             title: "Support".into(),

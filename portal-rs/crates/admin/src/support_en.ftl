@@ -46,6 +46,8 @@ appeal-reviewing = Appeal under review
 appeal-accepted = Appeal accepted
 appeal-rejected = Appeal rejected
 forum-post = View forum post
+appeal_invalid = Choose whether to uphold or overturn the sanction and enter a non-blank decision reason of up to 4,000 characters.
+appeal_return = Back to appeal
 
 enforcement = Platform sanctions
 administration = Administration
