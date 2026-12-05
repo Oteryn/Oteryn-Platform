@@ -281,10 +281,7 @@ async fn handle(
     let status = match result {
         Ok(()) => StatusCode::OK,
         Err(e) => {
-            page.show_filters &= !matches!(
-                e,
-                Error::Unavailable | Error::MissingGameData | Error::Unsupported
-            );
+            page.show_filters &= !matches!(e, Error::Unavailable | Error::Unsupported);
             page.message = text.get(match e {
                 Error::Disabled | Error::NotFound => "not-found",
                 Error::Invalid => "invalid",

@@ -872,7 +872,7 @@ async fn authenticate<I: StaffSession, A: AccountStateReader + 'static>(
         {
             return Redirect::to(&format!("/login?{query}")).into_response();
         }
-        return Redirect::to(oteryn_web::staff_host::DASHBOARD_LOGIN_PATH).into_response();
+        return Redirect::to("/login?next=%2Fadmin").into_response();
     };
     if !identity.mfa_satisfied {
         return staff_mfa_refusal(&request);

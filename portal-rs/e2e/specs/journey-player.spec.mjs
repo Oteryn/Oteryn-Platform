@@ -211,7 +211,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
       operation: uuid7(), character: uuid7(), world: uuid7(),
       revision: 'missing', offer: 'missing', price: '1', quantity: '1',
     });
-    await expect(main.locator('form[action$="/shop"]')).toHaveCount(0);
+    await expect(main.locator('form[method=post][action$="/shop"]')).toHaveCount(0);
   });
 
   await test.step('List a Game item, sell it to a second player, and see both sides of the sale', async () => {

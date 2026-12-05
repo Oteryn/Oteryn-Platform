@@ -744,11 +744,6 @@ fn form(
         || "/admin/news".to_owned(),
         |id| format!("/admin/news/{id}"),
     );
-    let form_action = if id.is_some() || input.lang.is_some() {
-        format!("{action}?lang={lang}")
-    } else {
-        action.clone()
-    };
     let mut html = id.map_or_else(String::new, |id| {
         format!(
             "<a href=\"{}\">{}</a>",
@@ -768,7 +763,7 @@ fn form(
         html.push_str(&preview::Links { links }.render().unwrap_or_default());
     }
     html.push_str(&format!(
-        "<a href=\"/admin/news?lang={lang}\">{}</a><form class=\"op-stack\" method=\"post\" action=\"{form_action}\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\">",
+        "<a href=\"/admin/news?lang={lang}\">{}</a><form class=\"op-stack\" method=\"post\" action=\"{action}?lang={lang}\"><input type=\"hidden\" name=\"_csrf\" value=\"{}\">",
         label(lang, "news"),
         escape(&csrf)
     ));
