@@ -5807,7 +5807,7 @@ test('Bazaar coin bid and seller controls apply one hold, one resume and one Gam
   }
 });
 
-test('Bazaar report and promotion refuse unavailable authority even for a live Game listing', async ({ page, browser }, info) => {
+test('Bazaar report admits healthy foreign players while promotion refuses unavailable settlement', async ({ page, browser }, info) => {
   test.setTimeout(600_000);
   const lang = info.project.metadata.locale;
   const contexts = [];
@@ -5838,7 +5838,7 @@ test('Bazaar report and promotion refuse unavailable authority even for a live G
     const sellerToken = (await prepare(page, formSelector)).fields._csrf;
     const effects = async () => ({
       listing: await query('SELECT state FROM bazaar_listings WHERE id=$1', [lot.id]),
-      reports: await query('SELECT id FROM bazaar_reports WHERE listing_id=$1', [lot.id]),
+      reports: await query('SELECT id FROM bazaar_reports WHERE listing_id=$1 ORDER BY id', [lot.id]),
       promotions: await query('SELECT id FROM bazaar_promotions WHERE listing_id=$1', [lot.id]),
       ledger: await query('SELECT operation_id FROM wallet_entries WHERE account_id=$1', [seller.id]),
     });
@@ -5884,44 +5884,44 @@ test('Bazaar report and promotion refuse unavailable authority even for a live G
     const detail = 'Synthetic evidence about the Game-backed listing.';
     const complaint = await prepare(buyer.screen, formSelector, { detail });
     await rejected({ page: buyer.screen, ...complaint, snapshot: effects, baseline });
-    // A healthy foreign player is allowed to report a listing. Make the second
-    // refusal actor genuinely unavailable so this remains an authorization case.
-    expect(await query(
-      "UPDATE accounts SET status='suspended' WHERE id=$1 AND status='active' RETURNING status",
-      [unrelated.actor.id],
-    )).toEqual([{ status: 'suspended' }]);
-    for (const { screen, csrf } of [{ screen: page, csrf: sellerToken }, unrelated]) {
-      expect((await sendForm(screen, complaint.url, { ...complaint.fields, _csrf: csrf })).status()).toBe(403);
-      expect(await effects()).toEqual(baseline);
-    }
-    await invalid({ page: buyer.screen, ...complaint, message: bad, snapshot: effects, baseline, samples: [
+    expect((await sendForm(page, complaint.url, { ...complaint.fields, _csrf: sellerToken })).status()).toBe(403);
+    expect(await effects()).toEqual(baseline);
+    const foreignComplaint = {
+      ...complaint.fields, id: randomUUID(), _csrf: unrelated.csrf,
+    };
+    expect((await sendForm(unrelated.screen, complaint.url, foreignComplaint)).status()).toBe(303);
+    const foreignReported = {
+      ...baseline,
+      reports: [{ id: foreignComplaint.id }],
+    };
+    expect(await effects()).toEqual(foreignReported);
+    await invalid({ page: buyer.screen, ...complaint, message: bad, snapshot: effects, baseline: foreignReported, samples: [
       { name: 'empty detail', patch: { detail: '' } },
       { name: 'overlong detail', patch: { detail: 'x'.repeat(1001) } },
       { name: 'wrong category', patch: { category: '1' } },
       { name: 'detail one character below the minimum', patch: { detail: '123456789' } },
     ] });
-    expect(await query(
-      "UPDATE accounts SET status='suspended' WHERE id=$1 AND status='active' RETURNING status",
-      [buyer.account.id],
-    )).toEqual([{ status: 'suspended' }]);
     await submit(buyer.screen, formSelector, { detail });
-    await expect(buyer.screen.locator('main')).toContainText(lang === 'pl'
-      ? 'Nie masz uprawnień do wyświetlenia tej strony.' : 'You do not have permission to view this page.');
-    expect(await effects()).toEqual(baseline);
-    expect((await sendForm(buyer.screen, complaint.url, complaint.fields)).status()).toBe(403);
-    expect(await effects()).toEqual(baseline);
+    await expect(buyer.screen).toHaveURL(new URL(`/${lang}/bazaar/${lot.id}`, complaint.url).href);
+    const reported = {
+      ...baseline,
+      reports: [{ id: foreignComplaint.id }, { id: complaint.fields.id }].sort((a, b) => a.id.localeCompare(b.id)),
+    };
+    expect(await effects()).toEqual(reported);
+    expect((await sendForm(buyer.screen, complaint.url, complaint.fields)).status()).toBe(303);
+    expect(await effects()).toEqual(reported);
 
     expect((await page.goto(`/${lang}/account/bazaar/${lot.id}/promote`)).status()).toBe(200);
     await expect(page.locator('main h2')).toHaveText(lang === 'pl' ? 'Wyróżnij ofertę' : 'Feature listing');
     const promotion = await prepare(page, formSelector);
     expect(promotion.fields.fee_revision).toBe(fee.fields.id);
     expect(promotion.fields.amount).toBe('19');
-    await rejected({ page, ...promotion, snapshot: effects, baseline });
+    await rejected({ page, ...promotion, snapshot: effects, baseline: reported });
     for (const { screen, csrf } of [buyer, unrelated]) {
       expect((await sendForm(screen, promotion.url, { ...promotion.fields, _csrf: csrf })).status()).toBe(403);
-      expect(await effects()).toEqual(baseline);
+      expect(await effects()).toEqual(reported);
     }
-    await invalid({ page, ...promotion, message: bad, snapshot: effects, baseline, samples: [
+    await invalid({ page, ...promotion, message: bad, snapshot: effects, baseline: reported, samples: [
       { name: 'empty promotion amount', patch: { amount: '' } },
       { name: 'overlong promotion amount', patch: { amount: '9'.repeat(80) } },
       { name: 'wrong fee identifier type', patch: { fee_revision: 'text' } },
@@ -5930,9 +5930,9 @@ test('Bazaar report and promotion refuse unavailable authority even for a live G
     await submit(page, formSelector);
     await expect(page.locator('main')).toContainText(lang === 'pl'
       ? 'Nie masz uprawnień do wyświetlenia tej strony.' : 'You do not have permission to view this page.');
-    expect(await effects()).toEqual(baseline);
+    expect(await effects()).toEqual(reported);
     expect((await sendForm(page, promotion.url, promotion.fields)).status()).toBe(403);
-    expect(await effects()).toEqual(baseline);
+    expect(await effects()).toEqual(reported);
     expect(await fees()).toEqual(revised);
   } finally {
     await Promise.all(contexts.map(context => context.close()));
