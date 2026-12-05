@@ -319,19 +319,16 @@ test('unavailable Game-backed browser actions refuse writes without durable effe
     );
     const surfaces = [
       {
-        // The live ownership feed lists no such character, so the unknown ID is refused
-        // like a foreign one and the error page still states the collection is unavailable.
-        target: `collection/${character}`, status: 403, anonymousStatus: 303,
+        target: `collection/${character}`, status: 503, anonymousStatus: 303,
         message: lang === 'pl'
           ? 'Kolekcja jest niedostępna. Wymagana jest weryfikacja aktualnego prywatnego postępu i właściciela postaci.'
           : 'Collection is unavailable. Current private progress and ownership must be verified.',
         snapshot: collectionState,
-        // Writes naming that character read the same ownership cut, so they share the view's refusal.
         writes: [
-          { route: `collection/${character}/decks`, form: { name: 'Rejected deck', first: card }, malformed: { first: 'invalid' }, owner: 403, other: 403 },
-          { route: `collection/decks/${deck}/battle`, malformed: { account_id: owner.id }, owner: 403, other: 403 },
+          { route: `collection/${character}/decks`, form: { name: 'Rejected deck', first: card }, malformed: { first: 'invalid' }, owner: 503, other: 503 },
+          { route: `collection/decks/${deck}/battle`, malformed: { account_id: owner.id }, owner: 503, other: 403 },
           { route: `collection/decks/${deck}/delete`, malformed: { account_id: owner.id }, other: 403 },
-          { route: `collection/battles/${battle}`, form: { expected: '0', action: 'strike' }, malformed: { expected: 'invalid' }, owner: 403, other: 403 },
+          { route: `collection/battles/${battle}`, form: { expected: '0', action: 'strike' }, malformed: { expected: 'invalid' }, owner: 503, other: 403 },
           { route: `collection/battles/${battle}/forfeit`, malformed: { account_id: owner.id }, other: 403 },
         ],
       },
@@ -432,26 +429,26 @@ test('unavailable Game-backed browser actions refuse writes without durable effe
 
     // Forfeit first so deletion can detach the preserved battle from its deck.
     const cleanup = [
-      { route: `collection/battles/${battle}/forfeit`, verify: (before, after) => {
+      { route: `collection/battles/${battle}/forfeit`, destination: 'collection', verify: (before, after) => {
         expect(after.decks).toEqual(before.decks);
         const [original] = before.battles;
         expect(after.battles).toEqual([{
           ...original, updated_at: expect.any(String), state: { ...original.state, outcome: 'defeat' },
         }]);
       } },
-      { route: `collection/decks/${deck}/delete`, verify: (before, after) => {
+      { route: `collection/decks/${deck}/delete`, destination: `collection/${character}`, verify: (before, after) => {
         expect(before.decks.map(row => row.id)).toEqual([deck]);
         expect(after.decks).toBeNull();
         expect(after.battles).toEqual([{ ...before.battles[0], deck_id: null }]);
       } },
     ];
-    for (const { route, verify } of cleanup) {
+    for (const { route, destination, verify } of cleanup) {
       await test.step(`owner cleanup POST /${lang}/${route}`, async () => {
         const url = new URL(`/${lang}/${route}`, page.url()).href;
         const [before] = await collectionState();
         const response = await post(page, url, { _csrf: ownerCsrf });
         expect(response.status()).toBe(303);
-        expect(response.headers().location).toBe(`/${lang}/collection`);
+        expect(response.headers().location).toBe(`/${lang}/${destination}`);
         const [after] = await collectionState();
         verify(before, after);
         expect((await post(page, url, { _csrf: ownerCsrf })).status()).toBe(403);
@@ -1266,7 +1263,7 @@ test('journal write boundary refuses notes without source authority and isolates
     expect(denied.headers()['cache-control']).toContain('no-store');
     expect(await notes()).toEqual(baseline);
     for (const { screen, account, csrf } of outsiders) {
-      expect((await sendForm(screen, note, { ...payload, _csrf: csrf })).status()).toBe(503);
+      expect((await sendForm(screen, note, { ...payload, _csrf: csrf })).status()).toBe(404);
       expect(await notes()).toEqual(baseline);
       expect(await query('SELECT target_id FROM pd_report_notes WHERE account_id=$1', [account.id])).toEqual([]);
     }
@@ -1297,15 +1294,20 @@ test('journal write boundary refuses notes without source authority and isolates
         { name: 'numeric flag outside the checkbox contract', patch: { enabled: '2' } },
       ],
     });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const refused = await sendForm(page, email, optIn);
-      expect(refused.status()).toBe(503);
-      expect(refused.headers()['cache-control']).toContain('no-store');
-      expect(await snapshot()).toEqual(preferences);
-    }
-    // A preference stored before delivery was disabled can still be turned off.
-    await query('INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,true)', [actor.id]);
-    expect((await sendForm(page, email, fields)).status()).toBe(204);
+    const enabled = await sendForm(page, email, optIn);
+    expect(enabled.status()).toBe(204);
+    expect(enabled.headers()['cache-control']).toContain('no-store');
+    expect(await snapshot()).toEqual([{ email_enabled: true }]);
+    const stale = await sendForm(page, email, fields);
+    expect(stale.status()).toBe(409);
+    expect(stale.headers()['cache-control']).toContain('no-store');
+    expect(await snapshot()).toEqual([{ email_enabled: true }]);
+    await page.goto(report);
+    const current = (await prepare(page, formSelector)).fields;
+    expect(current.revision).toBe(String(Number(fields.revision) + 1));
+    const disabled = await sendForm(page, email, { _csrf: current._csrf, revision: current.revision });
+    expect(disabled.status()).toBe(204);
+    expect(disabled.headers()['cache-control']).toContain('no-store');
     expect(await snapshot()).toEqual([{ email_enabled: false }]);
   } finally {
     await Promise.all(contexts.map(context => context.close()));
@@ -2069,7 +2071,7 @@ test('native account checkout applies the locked test-provider decision only onc
       const paid = decision === 'pay';
       const state = paid ? 'paid' : 'failed';
       const stateLabel = lang === 'pl'
-        ? (paid ? 'Opłacono' : 'Niepowodzenie')
+        ? (paid ? 'Opłacona' : 'Nieudana')
         : (paid ? 'Paid' : 'Failed');
       await expect(page.locator('main dl dd').last()).toHaveText(stateLabel);
       await expect(page.locator(formSelector)).toHaveCount(0);
@@ -2460,7 +2462,9 @@ test('staff roles create, edit, grant and revoke only under admin.roles.manage',
           ? (lang === 'pl' ? 'Sprawdź żądanie i spróbuj ponownie.' : 'Check the request and try again.')
           : (lang === 'pl' ? 'Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.'
             : 'Some information could not be accepted. Check your input and try again.');
-        expect(await refused.text()).toContain(message);
+        const body = await refused.text();
+        if (Object.hasOwn(patch, 'action')) expect(body).toBe('');
+        else expect(body).toContain(message);
         expect(await state()).toEqual(baseline);
       }
     };
@@ -2639,12 +2643,15 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     automaticPresenceSimulation: true, isUserVerified: true,
   } });
   try {
+    const source = () => `2001:db8:${randomBytes(2).toString('hex')}:${randomBytes(2).toString('hex')}::1`;
+    await context.setExtraHTTPHeaders({ 'x-forwarded-for': source() });
     const owner = await seededPlayer(page, lang);
     const foreign = [];
     for (const role of [undefined, 'content_editor']) {
       const context = await browser.newContext({
         baseURL: origin, locale: lang,
         viewport: info.project.use.viewport,
+        extraHTTPHeaders: { 'x-forwarded-for': source() },
       });
       others.push(context);
       const other = await context.newPage();
@@ -2655,7 +2662,7 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
 
     }
     const json = (screen, url, data, token) => screen.request.post(url, {
-      data, headers: { origin, ...(token === undefined ? {} : { 'x-csrf-token': token }) },
+      data, headers: { origin, 'x-forwarded-for': source(), ...(token === undefined ? {} : { 'x-csrf-token': token }) },
     });
     const keys = () => query('SELECT id FROM account_passkeys WHERE account_id=$1', [owner.id]);
     const sessions = () => query('SELECT session_id FROM web_sessions WHERE account_id=$1', [owner.id]);
@@ -2664,20 +2671,6 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     const register = page.locator('[data-passkey=register]');
     const authenticate = page.locator('[data-passkey=authenticate]');
     const localStatus = page.locator('#passkey-status');
-    const reserve = async (needed = 1) => {
-      await expect.poll(async () => {
-        const [row] = await query(`
-          SELECT
-            COALESCE(max(count) FILTER (WHERE limiter_name='identity-login-source'),0)::int <= 20-$1
-            AND COALESCE(max(count) FILTER (WHERE limiter_name='identity-security-mutation'),0)::int <= 10-$1
-              AS ready
-          FROM web_rate_limits
-          WHERE limiter_name IN ('identity-login-source','identity-security-mutation')
-            AND window_start=date_trunc('minute',clock_timestamp())
-        `, [needed]);
-        return row.ready;
-      }, { timeout: 65_000, intervals: [1000] }).toBe(true);
-    };
     const noCsrf = async (url, data, state, baseline) => {
       for (const token of [undefined, 'invalid']) {
         expect((await json(page, url, data, token)).status()).toBe(403);
@@ -2686,7 +2679,7 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     };
     const browserFinish = async (phase, click) => {
       const pattern = new URL(`${path}/${phase}/finish`, origin).href;
-      let proof;
+      let proof, validationError;
       const check = async route => {
         try {
           proof = route.request().postDataJSON();
@@ -2696,7 +2689,6 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
           expect(await ceremony()).toEqual(baseline);
           const token = await keyPage.getAttribute('data-csrf');
           await noCsrf(pattern, proof, ceremony, baseline);
-          await reserve(5);
           for (const { other, token } of foreign) {
             expect((await json(other, pattern, proof, token)).status()).toBe(403);
             expect(await ceremony()).toEqual(baseline);
@@ -2708,18 +2700,19 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
             expect((await json(page, pattern, { ...proof, ...patch }, token)).status()).toBe(403);
             expect(await ceremony()).toEqual(baseline);
           }
+        } catch (error) {
+          validationError = error;
         } finally {
           await route.continue();
         }
       };
-      await page.route(pattern, check);
-      try {
-        const completed = page.waitForResponse(response => response.url() === pattern && response.request().method() === 'POST', { timeout: 120_000 });
-        await click();
-        expect((await completed).status()).toBe(200);
-      } finally {
-        await page.unroute(pattern, check);
-      }
+      await page.route(pattern, check, { times: 1 });
+      const [response] = await Promise.all([
+        page.waitForResponse(response => response.url() === pattern && response.request().method() === 'POST', { timeout: 120_000 }),
+        click(),
+      ]);
+      if (validationError) throw validationError;
+      expect(response.status()).toBe(200);
       return proof;
     };
     expect((await page.goto(managePath)).status()).toBe(200);
@@ -2729,7 +2722,6 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     const start = `${path}/register/start`;
     const state = () => query("SELECT purpose FROM passkey_ceremonies WHERE account_id=$1", [owner.id]);
     await noCsrf(start, { password: owner.password }, state, []);
-    await reserve(6);
     for (const { other, token } of foreign) {
       expect((await json(other, start, { password: owner.password }, token)).status()).toBe(403);
       expect(await state()).toEqual([]);
@@ -2742,7 +2734,6 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     await passwordField.fill('Wrong local password!');
     await register.click();
     await expect(localStatus).toHaveText(await localStatus.getAttribute('data-error'));
-    await reserve(2);
     await passwordField.fill(owner.password);
     const registration = await browserFinish('register', () => register.click());
     // Registration ends every session and sends the browser to sign in again.
@@ -2753,13 +2744,11 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     expect(await sessions()).toEqual([]);
     const credential = await keys();
     expect(credential).toEqual([{ id: expect.any(String) }]);
-    await reserve(1);
     expect((await json(page, `${path}/register/finish`, registration, await keyPage.getAttribute('data-csrf'))).status()).toBe(403);
     expect(await keys()).toEqual(credential);
 
     const authStart = `${path}/authenticate/start`;
     await noCsrf(authStart, {}, sessions, []);
-    await reserve(7);
     for (const { other, token } of foreign) {
       expect((await json(other, authStart, {}, token)).status()).toBe(403);
       expect(await sessions()).toEqual([]);
@@ -2773,7 +2762,6 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     const signedIn = await sessions();
     expect(signedIn).toHaveLength(1);
     expect(signedIn).not.toEqual(initial);
-    await reserve(1);
     expect((await json(page, `${path}/authenticate/finish`, assertion, await keyPage.getAttribute('data-csrf'))).status()).toBe(403);
     expect(await sessions()).toEqual(signedIn);
     expect((await page.goto(managePath)).status()).toBe(200);
@@ -2781,7 +2769,6 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     const id = credential[0].id;
     const remove = `${path}/${id}/remove`;
     await noCsrf(remove, { password: owner.password }, keys, credential);
-    await reserve(7);
     for (const { other, token, actor } of foreign) {
       expect((await json(other, remove, { password: actor.password }, token)).status()).toBe(403);
       expect(await keys()).toEqual(credential);
@@ -2792,6 +2779,8 @@ test('WebAuthn browser ceremonies save, authenticate and remove only the owner c
     }
     await passwordField.fill(owner.password);
     await page.locator(`[data-remove="${id}"]`).click();
+    await expect(page).toHaveURL(new RegExp(`/${lang}/login$`));
+    expect((await page.goto(path)).status()).toBe(200);
     await expect(authenticate).toBeVisible();
     expect(await keys()).toEqual([]);
     expect(await sessions()).toEqual([]);
@@ -5115,7 +5104,7 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
       await page.locator(`${form} [name=category]`).selectOption(category);
       await submit(page, form, fields);
       await expect(page).toHaveURL(proposal.url);
-      await expect(page.locator('main article > p')).toHaveText(values.public_reason);
+      await expect(page.getByRole('heading', { level: 2, name: values.public_reason, exact: true })).toBeVisible();
       const record = {
         account_id: target.account.id, status: 'active', category, public_reason: values.public_reason,
         moderator_notes: values.moderator_notes, created_by: staff.id, version: 1, appeal: 'none',
@@ -5133,15 +5122,20 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
       await page.locator(`${form} [name=category]`).selectOption(record.category);
       await page.locator(`${form} [name=status]`).selectOption(status);
       await submit(page, form, fields);
-      await expect(page.locator('main article > p')).toHaveText(fields.public_reason);
+      await expect(page.getByRole('heading', { level: 2, name: fields.public_reason, exact: true })).toBeVisible();
       const ended = [{ ...record, status, version: 2 }];
       expect(await snapshot()).toEqual(ended);
       expect((await sendForm(page, update.url, update.fields)).status()).toBe(409);
       expect(await snapshot()).toEqual(ended);
     };
-    await end(await issue('restriction', {
-      effective_at: String(now - 120), expires_at: String(now - 60),
-    }), 'expired');
+    const expiring = await issue('restriction');
+    const [{ effective_at, expires_at }] = await query(
+      `WITH lapsed AS (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint - 1 AS expiry)
+       UPDATE sanctions SET effective_at=to_timestamp(expiry - 3600),expires_at=to_timestamp(expiry)
+       FROM lapsed WHERE id=$1 RETURNING (expiry - 3600)::text AS effective_at,expiry::text AS expires_at`,
+      [expiring.id],
+    );
+    await end({ ...expiring, fields: { ...expiring.fields, effective_at, expires_at } }, 'expired');
     await end(await issue('suspension'), 'revoked');
 
     const appealForm = 'main form:has([name=action][value=appeal])';
@@ -5182,12 +5176,14 @@ test('enforcement forms bind sanctions and appeal decisions to staff authority a
           { name: 'state outside the supported values', patch: { appeal_status: 'accepted ' } },
         ], appealValidation);
         if (appeal_status === 'reviewing') {
-          // The legacy POST still supports a review transition. The form exposes final decisions.
-          await expect(page.locator(`${appealForm} option[value=reviewing]`)).toHaveCount(0);
-          const reviewing = await sendForm(page, offer.url, offer.fields);
+          await page.locator(`${appealForm} [name=appeal_status]`).selectOption(appeal_status);
+          const [reviewing] = await Promise.all([
+            page.waitForResponse(response => response.url() === offer.url && response.request().method() === 'POST' && response.status() !== 403),
+            submit(page, appealForm, { appeal_outcome }),
+          ]);
           expect(reviewing.status()).toBe(303);
           expect(reviewing.headers().location).toBe(`${base}/${created.id}`);
-          expect((await page.reload()).status()).toBe(200);
+          await expect(page).toHaveURL(offer.url);
         } else {
           await page.locator(`${appealForm} [name=appeal_status]`).selectOption(appeal_status);
           await submit(page, appealForm, { appeal_outcome });
@@ -5386,22 +5382,23 @@ test('staff player forms record a note, revoke sessions and require independent 
         expect((await sendForm(screen, proposal.url, { ...proposal.fields, _csrf: token })).status()).toBe(403);
         expect(await snapshot()).toEqual(baseline);
       }
-      const messages = {
-        400: lang === 'pl' ? 'Sprawdź żądanie i spróbuj ponownie.' : 'Check the request and try again.',
-        422: lang === 'pl' ? 'Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.'
-          : 'Some information could not be accepted. Check your input and try again.',
-      };
+      const invalid = lang === 'pl' ? 'Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.'
+        : 'Some information could not be accepted. Check your input and try again.';
       for (const [patch, status] of samples) {
         const denied = await sendForm(actor.screen, proposal.url, { ...proposal.fields, ...patch });
         expect(denied.status()).toBe(status);
-        expect(await denied.text()).toContain(messages[status]);
+        const body = await denied.text();
+        if (status === 422) expect(body).toContain(invalid);
+        else expect(body).toBe('');
         expect(await snapshot()).toEqual(baseline);
       }
       return { selector, ...proposal, baseline };
     };
     expect((await support.screen.goto(path)).status()).toBe(200);
-    const note = await check(support, 'note', { body: reason }, wrongText('body'));
-    await action(support.screen, note.selector, { body: reason }, 'note');
+    const noteFields = { body: reason, reason: 'support_case' };
+    const note = await check(support, 'note', noteFields, wrongText('body').map(([patch, status]) =>
+      [patch, Object.hasOwn(patch, 'body') ? 422 : status]));
+    await action(support.screen, note.selector, noteFields, 'note');
     await expect(support.screen.getByText(reason, { exact: true })).toBeVisible();
     expect(await snapshot()).toEqual({ ...note.baseline, notes: [{ author: support.account.id, body: reason }] });
 
@@ -5448,7 +5445,7 @@ test('staff player forms record a note, revoke sessions and require independent 
 
     const kicked = await check(admin, 'kick', { reason }, wrongText('reason'));
     await action(admin.screen, kicked.selector, { reason }, 'kick');
-    await expect(admin.screen).toHaveURL(new URL(path, kicked.url).href);
+    await expect(admin.screen).toHaveURL(new URL(`${path}#game-revocations`, kicked.url).href);
     expect((await snapshot()).identity).toEqual([{
       ...kicked.baseline.identity[0], generation: kicked.baseline.identity[0].generation + 1,
     }]);

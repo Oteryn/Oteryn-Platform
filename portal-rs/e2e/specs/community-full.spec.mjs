@@ -44,7 +44,7 @@ test('editorial events order, detail links, pagination and empty page', async ({
     await expect(articles.getByRole('link')).toHaveAttribute('href', `${first}/event.ics`);
 
     await open(page, path);
-    const next = page.locator('main a[rel=next]');
+    const next = page.locator('main a[href="?page=1"]');
     await expect(next).toHaveText(t.next);
     await follow(page, next, path, 200, {page: '1'});
     await expect(articles.locator('h2')).toHaveText([`${title} 201`, `${title} 202`]);

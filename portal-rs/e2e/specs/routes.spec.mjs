@@ -1,9 +1,10 @@
+import {randomBytes} from 'node:crypto';
 import {test,expect} from '../fixtures.mjs';
 import {routeRows as rows, routeCase} from '../matrix.mjs';
-import {register,login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
+import {csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
 import {actor, listing, publishFixturePortfolio} from '../game-sim-helpers.mjs';
-import {query, seededAccount, seededStaff} from '../staff-rbac-helpers.mjs';
+import {query, seededAccount, seededLogin, seededStaff} from '../staff-rbac-helpers.mjs';
 export const sample=(route,lang)=>route.replaceAll('{lang}',lang).replaceAll('{kind}',route.includes('stats/rankings')?'yesterday':route.includes('rankings')?'experience':'items').replaceAll('{tab}','experience').replaceAll('{slug}',route.startsWith('/admin/pages/')?'rules':'missing-e2e').replaceAll('{action}','approve').replace(/\{(?:floor|zoom|x|y)\}/g,'0').replace(/\{(?:name|slug|key|family|channel|filename|\*target|\*rest)\}/g,'missing-e2e').replace(/\{[^}]+\}/g,'019a541b-a000-7000-8000-000000000001');
 // One test per route: let the shards split this file by test, not as one block.
 test.describe.configure({mode:'parallel'});
@@ -17,12 +18,14 @@ for (const row of rows) {
 
 async function verify(row, page, browser, info) {
  const lang=info.project.metadata.locale;
+ const source=`2001:db8:${randomBytes(2).toString('hex')}:${randomBytes(2).toString('hex')}::1`;
+ await page.context().setExtraHTTPHeaders({'x-forwarded-for':source});
  const gmRoute=row.actor==='game_master_senior';
  const playerRoute=row.actor==='player'||row.actor==='owner';
  const account=row.actor==='staff'||gmRoute
    ? await seededStaff(page, lang, gmRoute ? row.actor : 'platform_admin')
-   : playerRoute ? await register(page,lang) : undefined;
- if(playerRoute) await login(page,lang,account);
+   : playerRoute ? await seededAccount(lang) : undefined;
+ if(playerRoute) await seededLogin(page,lang,account);
  const disabled=row.disabled && process.env[row.disabled.flag]==='false';
  const expectedStatus=disabled ? row.disabled.status : row.status;
  let target=sample(row.route,lang)+(gmRoute?`?lang=${lang}`:'');

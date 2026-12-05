@@ -553,9 +553,15 @@ test('native coin catalogue, balance, order replay and both sandbox checkout act
       await csrfRejected(page, checkout, { action: decision });
     }
     const csrf = await page.locator('input[name=_csrf]').first().inputValue();
-    await empty(await page.request.post(checkout, {
-      form: { _csrf: csrf, action: 'unknown' }, headers: { origin },
-    }), 400, 'no-store');
+    const invalid = await page.request.post(checkout, {
+      form: { _csrf: csrf, action: 'unknown' }, headers: { ...headers, origin },
+    });
+    expect(invalid.status()).toBe(400);
+    expect(invalid.headers()['cache-control']).toBe('no-store');
+    expect(invalid.headers()['content-type']).toContain('text/html');
+    expect(invalid.headers()['content-language']).toBe(lang);
+    expect(await invalid.text()).toContain(lang === 'pl'
+      ? 'Sprawdź żądanie i spróbuj ponownie.' : 'Check the request and try again.');
     await submit(page, `main form:has([name=action][value=${action}])`);
     await expect(page.locator('main dd').last()).toHaveText(labels[expectedState]);
     // A character order returns to the game; a browser-only order links back to the sandbox orders.
@@ -616,6 +622,9 @@ test('native coin catalogue, balance, order replay and both sandbox checkout act
   });
   expect((await page.goto(pendingOrder.checkout_url)).status()).toBe(200);
   await expect(page.locator('main dd').last()).toHaveText(labels.processing);
-  await expect(page.locator('main form')).toHaveCount(0);
+  const retry = page.locator('main form');
+  await expect(retry).toHaveCount(1);
+  await expect(retry.locator('[name=action]')).toHaveValue('retry_credit');
+  await expect(retry.getByRole('button')).toHaveText(lang === 'pl' ? 'Ponów dodawanie monet' : 'Retry adding coins');
   expect(await balance(0, true)).toBeGreaterThan(lastRevision);
 });

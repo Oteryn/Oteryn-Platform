@@ -1074,6 +1074,11 @@ async fn render_record(
                     "<p><label>{}<br><textarea class=\"op-input\" name=\"reason\" rows=\"3\" cols=\"24\" minlength=\"8\" maxlength=\"500\"></textarea></label></p>",
                     text(lang, field)
                 ));
+            } else if *field == "appeal_outcome" {
+                body.push_str(&format!(
+                    "<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"{MAX_APPEAL_OUTCOME_LENGTH}\"></textarea></label></p>",
+                    text(lang, field),
+                ));
             } else if choices.is_empty() {
                 body.push_str(&format!("<p><label>{}<br><textarea class=\"op-input\" name=\"{field}\" rows=\"3\" cols=\"24\" maxlength=\"8000\">{}</textarea></label></p>",text(lang,field),escape(&value)));
             } else {
@@ -1275,7 +1280,7 @@ async fn change<A: AccountStateReader, B: Backend>(
         Ok(input) => input,
         Err(status) => return status.into_response(),
     };
-    let input = match input {
+    let mut input = match input {
         Ok(Form(input)) => input,
         Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
             return invalid_mutation(&headers);
@@ -1284,6 +1289,9 @@ async fn change<A: AccountStateReader, B: Backend>(
     };
     if input.command.area() != area {
         return status(Error::Invalid, lang);
+    }
+    if let Command::Appeal { appeal_outcome, .. } = &mut input.command {
+        *appeal_outcome = oteryn_web::normalize_textarea(appeal_outcome);
     }
     let retained = s.backend.retained_character_revocation();
     if match &input.command {
@@ -1335,7 +1343,21 @@ async fn change<A: AccountStateReader, B: Backend>(
         }
         // 2300d357: invalid submissions answer with the localized form message.
         Err(Error::Invalid) => invalid_mutation(&headers),
-        Err(e) => status(e, lang),
+        Err(error) => {
+            use oteryn_web::chrome::TicketConflict;
+            let conflict = match (area, error) {
+                (Area::Tickets, Error::StaleTicketVersion) => Some(TicketConflict::StaleVersion {
+                    recovery_path: destination,
+                }),
+                (Area::Tickets, Error::TicketStateConflict) => Some(TicketConflict::State),
+                _ => None,
+            };
+            let mut response = status(error, lang);
+            if let Some(conflict) = conflict {
+                response.extensions_mut().insert(conflict);
+            }
+            response
+        }
     }
 }
 
