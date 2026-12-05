@@ -982,6 +982,7 @@ fn revision_source_scroll_region_is_keyboard_reachable() -> Result<(), askama::E
     for lang in ["pl", "en"] {
         let html = History {
             lang,
+            alternate: "/admin/wiki/articles/123/revisions?lang=en",
             id: Uuid::now_v7(),
             version: 1,
             older: 0,

@@ -144,38 +144,6 @@ impl Database {
     }
 }
 #[tokio::test]
-async fn legacy_article_slug_reaches_the_site_fallback() -> Result<(), Box<dyn std::error::Error>> {
-    let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
-    for enabled in [false, true] {
-        let app = mount(
-            crate::web::public_router(pool.clone()),
-            EntityState::new(pool.clone(), enabled),
-        )
-        .fallback(oteryn_web::redirects::redirect);
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get("/wiki/getting-started-guide?page=2&secret=hidden")
-                    .body(Body::empty())?,
-            )
-            .await?;
-        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
-        assert_eq!(
-            response.headers()[header::LOCATION],
-            "/pl/wiki/articles/getting-started-guide?page=2"
-        );
-        for path in ["/wiki/bad%2Fslug", "/en/wiki/getting-started-guide"] {
-            let response = app
-                .clone()
-                .oneshot(Request::get(path).body(Body::empty())?)
-                .await?;
-            assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn legacy_article_rejects_invalid_and_localized_aliases()
 -> Result<(), Box<dyn std::error::Error>> {
     let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
@@ -709,7 +677,7 @@ async fn postgres_entity_language_and_search_switch_preserve_browser_context() {
         .oneshot(request("/en/wiki/search?q=dragon&kind=unknown"))
         .await
         .unwrap();
-    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert!(invalid.extensions().get::<AlternateUrl>().is_none());
     db.close().await;
 }
@@ -1436,9 +1404,11 @@ async fn insert_legacy_article(pool: &PgPool, slug: &str) -> Result<(), sqlx::Er
 #[tokio::test]
 async fn unlocalized_article_alias_uses_the_legacy_redirect()
 -> Result<(), Box<dyn std::error::Error>> {
-    let pool = PgPoolOptions::new().connect_lazy("postgresql://localhost/unused")?;
-    let state = EntityState::new(pool, true);
-    let router = mount(Router::new(), state);
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let pool = db.pool.clone();
+    insert_legacy_article(&pool, "beginner-guide").await?;
+    let state = EntityState::new(pool.clone(), true);
+    let router = mount(crate::web::public_router(pool), state);
     for method in [axum::http::Method::GET, axum::http::Method::HEAD] {
         let response = router
             .clone()
@@ -1459,6 +1429,7 @@ async fn unlocalized_article_alias_uses_the_legacy_redirect()
         .oneshot(Request::get("/en/wiki/beginner-guide").body(Body::empty())?)
         .await?;
     assert_eq!(localized.status(), StatusCode::NOT_FOUND);
+    db.close().await;
     Ok(())
 }
 

@@ -1281,7 +1281,7 @@ async fn postgres_pd2_01_production_lifecycle_dispatches_item_erasure() {
     let Some(db) = TestDb::with_migrations(true).await else {
         return;
     };
-    let (p, _) = db.projection();
+    let (p, e) = db.projection();
     let inventory = snapshot(vec![item(11)]);
     for r in &inventory {
         ingest(&p, r).await.unwrap();
@@ -1289,6 +1289,10 @@ async fn postgres_pd2_01_production_lifecycle_dispatches_item_erasure() {
     let mut ledger = bank();
     ledger.record_id = ident(9999);
     ingest(&p, &ledger).await.unwrap();
+    // Retention runs on the database clock, so the account ledger must stay
+    // inside its real window while the character rows below age out.
+    let now: i64 = sqlx::query_scalar("UPDATE pd_t76_records r SET occurred_at=extract(epoch FROM clock_timestamp())::bigint FROM pd_t76_streams s WHERE r.stream_key=s.stream_key AND s.character_id IS NULL RETURNING r.occurred_at").fetch_one(&db.pool).await.unwrap();
+    e.now.store(u64::try_from(now).unwrap(), Ordering::SeqCst);
     sqlx::query("INSERT INTO pd_erasure_jobs(account_id,character_id) VALUES($1,$2)")
         .bind(ident(1))
         .bind(ident(3))

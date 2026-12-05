@@ -771,6 +771,7 @@ async fn transition<A: AccountStateReader>(
 #[template(path = "admin/wiki/history.html", config = "wiki_askama.toml")]
 struct History<'a> {
     lang: &'a str,
+    alternate: &'a str,
     id: Uuid,
     version: i64,
     rows: Vec<Revision>,
@@ -823,6 +824,7 @@ async fn history<A: AccountStateReader>(
     match result {
         Ok((guide, rows, csrf, older, has_restore_permission)) => language_page(
             History {
+                alternate: &alternate,
                 lang,
                 id,
                 version: guide.version,
