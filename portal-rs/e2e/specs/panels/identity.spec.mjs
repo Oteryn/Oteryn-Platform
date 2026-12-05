@@ -172,7 +172,7 @@ test('owner edits their profile and the server refuses foreign and invalid edits
   await csrfRejected(page, exportPath);
   const [download] = await Promise.all([
     page.waitForEvent('download'),
-    page.locator('main form[method=post] button[type=submit]').click(),
+    page.locator('main form[method=post] button[type=submit]:not([formaction])').click(),
   ]);
   expect(download.suggestedFilename()).toBe('account-data.json');
   const data = JSON.parse(readFileSync(await download.path(), 'utf8'));

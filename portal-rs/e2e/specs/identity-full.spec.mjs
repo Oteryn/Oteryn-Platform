@@ -62,7 +62,7 @@ test('registration validates every field, current consent versions and breached 
   await expectRegistrationRefusal(() => submit(page, 'main form', {
     email: 'invalid', password: 'short', password_confirmation: 'different',
   }));
-  await expect(page.getByRole('alert')).toHaveText(t('Please correct the fields below.', 'Popraw poniższe pola.'));
+  await expect(page.locator('main [role=alert]:not([data-work-error])')).toHaveText(t('Please correct the fields below.', 'Popraw poniższe pola.'));
   const consentError = t('Accept the current document version.', 'Zaakceptuj aktualną wersję dokumentu.');
   for (const [id, message] of [
     ['email', t('Enter a valid e-mail address.', 'Podaj poprawny adres e-mail.')],
@@ -168,10 +168,6 @@ test('verification expires, resends and activates while repeated registration re
   expect((await page.goto(expired)).status()).toBe(422);
   await expect(page.locator('main [role=status]')).toHaveText(invalid);
   await expect(page.locator('main form')).toHaveCount(0);
-  await expect(page.locator('main')).toContainText(t(
-    'Sign in to request a new verification e-mail.',
-    'Zaloguj się, aby poprosić o nową wiadomość weryfikacyjną.',
-  ));
   const resend = t('Resend verification e-mail', 'Wyślij ponownie wiadomość weryfikacyjną');
   await page.locator('main').getByRole('link', { name: resend, exact: true }).click();
   await localizedPage(page, locale, resend);

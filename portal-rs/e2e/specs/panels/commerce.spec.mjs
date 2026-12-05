@@ -146,7 +146,8 @@ test('staff stage proposals and activate verified Game revisions with replay fen
     const offer = `commerce.${unique()}`;
     const current = importGameCatalog(id, offer, 21);
     const verified = importGameCatalog(id, offer, 41);
-    catalogCommand(['activate', current], id);
+    const request = catalogCommand(['activate', current], id);
+    expect(catalogCommand(['approve', request], reviewerId)).toBe(current);
     await open(page, offers, 403);
     await open(page, activation, 403);
     await open(admin, '/admin');

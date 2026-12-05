@@ -65,6 +65,8 @@ for (const [route, actor, status] of [
   ['/{lang}/account/badges', 'player', 200],
   // This sweep publishes the player's roster. The sampled character is outside it.
   ['/{lang}/collection/{character}', 'player', 403],
+  // The report form refuses a listing that does not exist.
+  ['/{lang}/account/bazaar/{listing}/report', 'player', 404],
 ]) {
   expectations.set(route, { actor, status });
 }
@@ -407,7 +409,7 @@ test('locale parity across the GET route inventory', async ({ browser, page: ano
             const response = await page.goto(target.href, { waitUntil: 'domcontentloaded' });
             expect.soft(response.status(), witness).toBe(probe.status());
             expect.soft(response.headers()['content-type'], witness).toMatch(/^text\/html/u);
-            const documentLocale = ['/events', '/news/{slug}'].includes(route) ? 'pl' : locale;
+            const documentLocale = route === '/events' ? 'pl' : locale;
             await assertLocale(page, documentLocale, witness);
             documents++;
           } finally {

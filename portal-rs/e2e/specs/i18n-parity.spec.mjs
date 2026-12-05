@@ -582,7 +582,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   if (['/denied', '/invalid', `/worlds/${missingSampleId}/uptime`, `/admin/charts/${missingSampleId}`,
     `/admin/errors/${missingSampleId}`, `/admin/newsletter/${missingSampleId}`,
     `/admin/support/tickets/${missingSampleId}`,
-    `/announcements/${missingSampleId}`].includes(route)) status = 404;
+    `/announcements/${missingSampleId}`, `/news/media/${missingSampleId}`].includes(route)) status = 404;
   if (route === '/characters/missing-e2e') status = 404;
   if (route === '/admin/commerce/wallet') status = 422;
   if (/^\/(?:rankings\/loyalty\/[^/]+|account\/sanctions\/[^/]+|(?:admin\/)?support\/tickets\/[^/]+\/attachments\/[^/]+)$/u.test(route)) status = 404;
@@ -675,9 +675,11 @@ async function nativeValidation(page, locale, checked, uncovered) {
     const { method, action, result } = await form.evaluate((form) => {
       const field = Array.from(form.elements).find((element) =>
         element.willValidate && (element.required || element.type === 'email') &&
-        element.matches('input:not([type=hidden], [type=radio]), textarea, select') && element.getClientRects().length);
+        element.matches('input:not([type=hidden], [type=radio]), textarea, select') && element.getClientRects().length &&
+        !element.closest('details:not([open])'));
       const button = Array.from(form.elements).find((element) =>
-        element.type === 'submit' && !element.disabled && !element.formNoValidate && element.getClientRects().length);
+        element.type === 'submit' && !element.disabled && !element.formNoValidate && element.getClientRects().length &&
+        !element.closest('details:not([open])'));
       // Named controls such as "action" shadow HTMLFormElement properties.
       const action = button?.getAttribute('formaction') ?? form.getAttribute('action') ?? '';
       const method = button?.getAttribute('formmethod') ?? form.getAttribute('method') ?? 'get';

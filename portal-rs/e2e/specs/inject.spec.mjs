@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import { test, expect } from '../fixtures.mjs';
-import { login, password, register, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget, waitForWikiBudget } from '../helpers.mjs';
+import { login, register, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget, waitForWikiBudget } from '../helpers.mjs';
 import { enrollMfa, loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
 
 function expectDocumentPolicy(response, cacheControl) {
@@ -113,8 +113,7 @@ test('OAuth authorization rejects an unregistered callback without redirecting',
 test('native OAuth signup solves work without dropping its login attempt', async ({ page, baseURL }, info) => {
   const lang = info.project.metadata.locale;
   const registerPath = `/${lang}/register`;
-  const pass = password();
-  await seedPasswordRange(pass);
+  const pass = await seedPasswordRange('signup');
   await waitForLoginBudget(2);
   const authorization = new URLSearchParams({
     response_type: 'code',

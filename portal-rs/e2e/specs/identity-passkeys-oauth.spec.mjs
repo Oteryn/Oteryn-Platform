@@ -86,7 +86,7 @@ test('OAuth consent localizes, refuses invalid forms, and handles allow and canc
   await waitForIdentityBudget(['identity-login-source'], 8);
   await page.goto(`/${locale}/`);
   await page.goto(authorize);
-  await expect(page).toHaveURL(`/${locale}/login?${new URLSearchParams({ oauth_return: authorize })}`);
+  await expect(page).toHaveURL(new RegExp(`/${locale}/login\\?native_login=[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`));
   const origin = new URL(page.url()).origin;
   const post = form => page.request.post(path, { form, headers: { origin }, maxRedirects: 0 });
   await csrfRejected(page, path, { ...fields, decision: 'approve' });

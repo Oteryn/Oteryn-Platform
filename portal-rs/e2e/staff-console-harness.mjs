@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import https from 'node:https';
 import http from 'node:http';
+import { createServer } from 'node:net';
 import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -307,6 +308,15 @@ async function start() {
     ...staffConsole?.env,
   };
   for (const key of ['PORTAL_E2E_HTTP_PORT', 'PORTAL_E2E_INTERNAL_PORT']) delete env[key];
+  // Other harnesses in the same job hold the default gateway release port.
+  env.GATEWAY_RELEASE_PORT = await new Promise((resolve, reject) => {
+    const reservation = createServer();
+    reservation.once('error', reject);
+    reservation.listen(0, '127.0.0.1', () => {
+      const { port } = reservation.address();
+      reservation.close(error => error ? reject(error) : resolve(String(port)));
+    });
+  });
   fs.writeFileSync(path.join(dirs.secrets, 'env.json'), JSON.stringify(env), { mode: 0o600 });
 
   // ---- build, migrate ----------------------------------------------------------
