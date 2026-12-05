@@ -4303,8 +4303,11 @@
     {
       "source": "crates/payments/templates/coin/checkout.html:22",
       "ordinal": 1,
-      "action": "",
-      "actionVariants": [],
+      "action": "/native-account/coin-checkout/{{ order_id }}{% if explicit_language %}?lang={{ locale.0 }}{% endif %}",
+      "actionVariants": [
+        "/native-account/coin-checkout/{{ order_id }}?lang={{ locale.0 }}",
+        "/native-account/coin-checkout/{{ order_id }}"
+      ],
       "fields": [
         "_csrf",
         "action"
@@ -7170,7 +7173,7 @@
       "route": "/{lang}/reset-password",
       "sources": [
         {
-          "source": "crates/identity/src/reset_http.rs:69",
+          "source": "crates/identity/src/reset_http.rs:66",
           "handler": "submit_reset"
         }
       ]
@@ -7180,7 +7183,7 @@
       "route": "/{lang}/reset-password/reissue/confirm",
       "sources": [
         {
-          "source": "crates/identity/src/reset_http.rs:83",
+          "source": "crates/identity/src/reset_http.rs:80",
           "handler": "confirm_reissue"
         }
       ]
@@ -7190,7 +7193,7 @@
       "route": "/{lang}/reset-password/reissue/start",
       "sources": [
         {
-          "source": "crates/identity/src/reset_http.rs:79",
+          "source": "crates/identity/src/reset_http.rs:76",
           "handler": "start_reissue"
         }
       ]
