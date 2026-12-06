@@ -342,46 +342,51 @@ test('player report submissions allow three, isolate a second account and reset'
 
 test('new email invitations suppress a 26th enqueue, isolate an inviter and reset', async ({ browser, browserDiagnostics }, info) => {
   await withPlayers(browser, browserDiagnostics, info, async ([a, b], lang) => {
-    await query('UPDATE referral_campaign_settings SET enabled=true WHERE singleton');
-    const route = `/${lang}/account/referrals`;
-    const selector = 'form:has(input[name=kind][value=new])';
-    const fields = new Map();
-    for (const player of [a, b]) fields.set(player.id, await formFields(player.page, route, selector));
-    const recipient = index => `invite-${a.id}-${index}@example.invalid`;
-    const invite = async (player, index) => {
-      redirect(await post(player.page, route, { ...fields.get(player.id), email: recipient(index) }), 303, route);
-    };
-    const count = async player => (await query(
-      'SELECT count(*)::int AS count FROM referral_email_attempts WHERE inviter_id=$1', [player.id],
-    ))[0].count;
-    await invite(a, 1);
-    await a.page.goto(route);
-    await expect(a.page.locator('main')).toContainText(inviteMessage[lang]);
-    for (let i = 2; i <= 25; i++) await invite(a, i);
-    expect(await count(a)).toBe(25);
-    await invite(a, 26);
-    await a.page.goto(route);
-    await expect(a.page.locator('main')).toContainText(inviteMessage[lang]);
-    expect(await count(a)).toBe(25);
-    await invite(b, 26);
-    expect(await count(b)).toBe(1);
-    await invite(a, 26);
-    expect(await count(a)).toBe(25);
-    expect((await query(
-      `UPDATE referral_email_attempts SET created_at=clock_timestamp()-interval '24 hours 1 second'
-       WHERE inviter_id=$1 RETURNING id`, [a.id],
-    )).length).toBe(25);
-    await invite(a, 26);
-    expect(await count(a)).toBe(26);
+    const [{ enabled }] = await query('SELECT enabled FROM referral_campaign_settings WHERE singleton');
+    try {
+      await query('UPDATE referral_campaign_settings SET enabled=true WHERE singleton');
+      const route = `/${lang}/account/referrals`;
+      const selector = 'form:has(input[name=kind][value=new])';
+      const fields = new Map();
+      for (const player of [a, b]) fields.set(player.id, await formFields(player.page, route, selector));
+      const recipient = index => `invite-${a.id}-${index}@example.invalid`;
+      const invite = async (player, index) => {
+        redirect(await post(player.page, route, { ...fields.get(player.id), email: recipient(index) }), 303, route);
+      };
+      const count = async player => (await query(
+        'SELECT count(*)::int AS count FROM referral_email_attempts WHERE inviter_id=$1', [player.id],
+      ))[0].count;
+      await invite(a, 1);
+      await a.page.goto(route);
+      await expect(a.page.locator('main')).toContainText(inviteMessage[lang]);
+      for (let i = 2; i <= 25; i++) await invite(a, i);
+      expect(await count(a)).toBe(25);
+      await invite(a, 26);
+      await a.page.goto(route);
+      await expect(a.page.locator('main')).toContainText(inviteMessage[lang]);
+      expect(await count(a)).toBe(25);
+      await invite(b, 26);
+      expect(await count(b)).toBe(1);
+      await invite(a, 26);
+      expect(await count(a)).toBe(25);
+      expect((await query(
+        `UPDATE referral_email_attempts SET created_at=clock_timestamp()-interval '24 hours 1 second'
+         WHERE inviter_id=$1 RETURNING id`, [a.id],
+      )).length).toBe(25);
+      await invite(a, 26);
+      expect(await count(a)).toBe(26);
 
-    await invite(a, 1);
-    expect(await count(a)).toBe(26);
-    expect((await query(
-      `UPDATE referral_email_invitations SET created_at=clock_timestamp()-interval '14 days 1 second'
-       WHERE inviter_id=$1 AND recipient=$2 RETURNING id`, [a.id, recipient(1)],
-    )).length).toBe(1);
-    await invite(a, 1);
-    expect(await count(a)).toBe(27);
+      await invite(a, 1);
+      expect(await count(a)).toBe(26);
+      expect((await query(
+        `UPDATE referral_email_invitations SET created_at=clock_timestamp()-interval '14 days 1 second'
+         WHERE inviter_id=$1 AND recipient=$2 RETURNING id`, [a.id, recipient(1)],
+      )).length).toBe(1);
+      await invite(a, 1);
+      expect(await count(a)).toBe(27);
+    } finally {
+      await query('UPDATE referral_campaign_settings SET enabled=$1 WHERE singleton', [enabled]);
+    }
   });
 });
 
@@ -556,54 +561,65 @@ test('party reports accept twenty, isolate a second reporter and recover under e
 
 test('returning invitations suppress the 21st enqueue in 30 days and reset', async ({ browser, browserDiagnostics }, info) => {
   await withPlayers(browser, browserDiagnostics, info, async ([a, b], lang) => {
-    await query('UPDATE referral_campaign_settings SET enabled=true WHERE singleton');
-    await query("UPDATE portal_referral_coverage SET covered_since=clock_timestamp()-interval '13 months' WHERE id");
-    const candidates = await query(
-      `WITH targets AS (
-         INSERT INTO accounts(email,password_hash,status,locale,email_verified_at,created_at)
-         SELECT $1 || '-' || n || '@example.invalid', password_hash, 'active', locale,
-                clock_timestamp()-interval '13 months', clock_timestamp()-interval '13 months'
-         FROM accounts CROSS JOIN generate_series(1,22) AS n WHERE id=$2
-         RETURNING id,email
-       )
-       SELECT id,email FROM targets ORDER BY email`, [`returning-${a.id}`, a.id],
-    );
-    // These inactive targets never log in. Seed the same historical activity
-    // that the referral service's PostgreSQL tests use for an eligible buddy.
-    await query(
-      `WITH gate AS MATERIALIZED (SELECT set_config('oteryn.referrals_enabled','true',true))
-       INSERT INTO referral_activity(account_id,created_at,last_activity)
-       SELECT id,created_at,created_at FROM gate CROSS JOIN accounts WHERE id=ANY($1)
-       ON CONFLICT(account_id) DO UPDATE SET created_at=EXCLUDED.created_at,last_activity=EXCLUDED.last_activity`,
-      [candidates.map(target => target.id)],
-    );
-    const route = `/${lang}/account/referrals`;
-    const selector = 'form:has(input[name=kind][value=returning])';
-    const fields = new Map();
-    for (const player of [a, b]) fields.set(player.id, await formFields(player.page, route, selector));
-    const invite = async (player, index) => {
-      const response = await post(player.page, route, { ...fields.get(player.id), email: candidates[index].email });
-      redirect(response, 303, route);
-      expect(response.headers()['retry-after']).toBeUndefined();
-    };
-    const count = async player => (await query(
-      'SELECT count(*)::int AS count FROM referral_email_attempts WHERE inviter_id=$1', [player.id],
-    ))[0].count;
-    for (let i = 0; i < 20; i++) await invite(a, i);
-    expect(await count(a)).toBe(20);
-    await invite(a, 20);
-    await a.page.goto(route);
-    await expect(a.page.locator('main [role=status]')).toHaveText(inviteMessage[lang]);
-    expect(await count(a)).toBe(20);
-    await invite(b, 21);
-    expect(await count(b)).toBe(1);
-    await invite(a, 20);
-    expect(await count(a)).toBe(20);
-    expect((await query(
-      `UPDATE referral_email_attempts SET created_at=clock_timestamp()-interval '30 days 1 second'
-       WHERE inviter_id=$1 RETURNING id`, [a.id],
-    )).length).toBe(20);
-    await invite(a, 20);
-    expect(await count(a)).toBe(21);
+    const [{ enabled }] = await query('SELECT enabled FROM referral_campaign_settings WHERE singleton');
+    const [{ covered_since }] = await query('SELECT covered_since::text FROM portal_referral_coverage WHERE id');
+    try {
+      await query('UPDATE referral_campaign_settings SET enabled=true WHERE singleton');
+      await query("UPDATE portal_referral_coverage SET covered_since=clock_timestamp()-interval '13 months' WHERE id");
+      const candidates = await query(
+        `WITH targets AS (
+           INSERT INTO accounts(email,password_hash,status,locale,email_verified_at,created_at)
+           SELECT $1 || '-' || n || '@example.invalid', password_hash, 'active', locale,
+                  clock_timestamp()-interval '13 months', clock_timestamp()-interval '13 months'
+           FROM accounts CROSS JOIN generate_series(1,22) AS n WHERE id=$2
+           RETURNING id,email
+         )
+         SELECT id,email FROM targets ORDER BY email`, [`returning-${a.id}`, a.id],
+      );
+      // These inactive targets never log in. Seed the same historical activity
+      // that the referral service's PostgreSQL tests use for an eligible buddy.
+      await query(
+        `WITH gate AS MATERIALIZED (SELECT set_config('oteryn.referrals_enabled','true',true))
+         INSERT INTO referral_activity(account_id,created_at,last_activity)
+         SELECT id,created_at,created_at FROM gate CROSS JOIN accounts WHERE id=ANY($1)
+         ON CONFLICT(account_id) DO UPDATE SET created_at=EXCLUDED.created_at,last_activity=EXCLUDED.last_activity`,
+        [candidates.map(target => target.id)],
+      );
+      const route = `/${lang}/account/referrals`;
+      const selector = 'form:has(input[name=kind][value=returning])';
+      const fields = new Map();
+      for (const player of [a, b]) fields.set(player.id, await formFields(player.page, route, selector));
+      const invite = async (player, index) => {
+        const response = await post(player.page, route, { ...fields.get(player.id), email: candidates[index].email });
+        redirect(response, 303, route);
+        expect(response.headers()['retry-after']).toBeUndefined();
+      };
+      const count = async player => (await query(
+        'SELECT count(*)::int AS count FROM referral_email_attempts WHERE inviter_id=$1', [player.id],
+      ))[0].count;
+      for (let i = 0; i < 20; i++) await invite(a, i);
+      expect(await count(a)).toBe(20);
+      await invite(a, 20);
+      await a.page.goto(route);
+      await expect(a.page.locator('main [role=status]')).toHaveText(inviteMessage[lang]);
+      expect(await count(a)).toBe(20);
+      await invite(b, 21);
+      expect(await count(b)).toBe(1);
+      await invite(a, 20);
+      expect(await count(a)).toBe(20);
+      expect((await query(
+        `UPDATE referral_email_attempts SET created_at=clock_timestamp()-interval '30 days 1 second'
+         WHERE inviter_id=$1 RETURNING id`, [a.id],
+      )).length).toBe(20);
+      await invite(a, 20);
+      expect(await count(a)).toBe(21);
+    } finally {
+      await query(`
+        WITH restored_settings AS (
+          UPDATE referral_campaign_settings SET enabled=$1 WHERE singleton
+        )
+        UPDATE portal_referral_coverage SET covered_since=$2 WHERE id
+      `, [enabled, covered_since]);
+    }
   });
 });

@@ -129,7 +129,9 @@ test('staff stage proposals and activate verified Game revisions with replay fen
   const reviewerContext = await browser.newContext(opts);
   const offers = `/admin/store-catalog?lang=${lang}`;
   const activation = `/admin/store-activation?lang=${lang}`;
-  const [{catalog_revision: previous}] = await query('SELECT catalog_revision FROM store_active_catalog WHERE id=1');
+  const [previous] = await query(
+    'SELECT catalog_revision, activated_by, created_at::text, updated_at::text FROM store_active_catalog WHERE id=1',
+  );
   try {
     const {id} = await actor(staffContext, lang, 'platform_admin');
     const admin = await staffContext.newPage();
@@ -224,7 +226,10 @@ test('staff stage proposals and activate verified Game revisions with replay fen
     expect(audit[0].before.unit_price).toBe(21);
     expect(audit[0].after.unit_price).toBe(31);
   } finally {
-    await query('UPDATE store_active_catalog SET catalog_revision=$1 WHERE id=1', [previous]);
+    await query(
+      'UPDATE store_active_catalog SET catalog_revision=$1, activated_by=$2, created_at=$3, updated_at=$4 WHERE id=1',
+      [previous.catalog_revision, previous.activated_by, previous.created_at, previous.updated_at],
+    );
     await reviewerContext.close();
     await requesterContext.close();
     await importContext.close();
