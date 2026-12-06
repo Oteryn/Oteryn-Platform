@@ -24,7 +24,7 @@ test('Atlas frame budget includes asynchronous redraws and rendering', () => {
     task(27_000, 7_000),   // Main-thread rendering
     task(1_000, 12_000, 3), // Different thread
   ], 1);
-  assert.deepEqual(samples, [4, 18]);
+  assert.deepEqual(samples, [4, 18, 0]);
   assert.equal(evaluate('atlas-cpu-frame', samples).passed, false);
 });
 
@@ -56,7 +56,7 @@ test('Atlas frame budget includes rendering after the final redraw mark', () => 
     mark(0), mark(16_000), mark(32_000, 'atlas-perf-redrawn-frame'), mark(56_000),
     task(100, 2_000), task(31_000, 1_000), task(32_100, 18_000),
   ], 1);
-  assert.deepEqual(samples, [2, 19]);
+  assert.deepEqual(samples, [2, 1, 18]);
   assert.equal(evaluate('atlas-cpu-frame', samples).passed, false);
 });
 
@@ -135,7 +135,7 @@ test('Atlas samples 100 actual moves on a floor with clamped edges', async t => 
   const { page, cdp, moves } = panFixture(t, { width: 2048, height: 1024 });
   const samples = await measurePan(page, cdp, 100, false);
   assert.equal(moves.length, 100);
-  assert.equal(samples.length, 100);
+  assert.deepEqual(samples, Array(101).fill(2));
 });
 
 test('Atlas rejects stationary input even when a cached tile redraws', async t => {
@@ -145,13 +145,13 @@ test('Atlas rejects stationary input even when a cached tile redraws', async t =
 
 test('Atlas waits for a newly exposed tile after blank pan frames', async t => {
   const { page, cdp, moves } = panFixture(t, { width: 2048, height: 1024, noTilesDuringPan: true });
-  assert.equal((await measurePan(page, cdp, 3, false)).length, 3);
+  assert.deepEqual(await measurePan(page, cdp, 3, false), [2, 2, 2, 2]);
   assert.equal(moves.length, 3);
 });
 
 test('Atlas single-tile wiring succeeds while launch pan still requires a new tile', async t => {
   const { page, cdp, resetPosition } = panFixture(t, { width: 256, height: 256, newTile: false });
-  assert.equal((await measurePan(page, cdp, 3, true)).length, 3);
+  assert.deepEqual(await measurePan(page, cdp, 3, true), [2, 2, 2, 2]);
   resetPosition();
   await assert.rejects(measurePan(page, cdp, 3, false), /tiles did not complete/);
 });
@@ -213,4 +213,20 @@ test('Atlas pan failure preserves completed cold measurements', async () => {
   assert.deepEqual(records[0], ['atlas-first-frame', 'overview-en', [100, 120, 110]]);
   assert.deepEqual(records[1].slice(0, 3), ['atlas-cpu-frame', 'pan-en', []]);
   assert.match(records[1][4], /newly drawn tile/);
+});
+
+test('Atlas measures late redraw and rendering as separate frame intervals', () => {
+  const events = [];
+  for (let index = 0; index <= 112; index++) {
+    const ts = index * 16_000;
+    const redraw = index > 100 && index % 2 === 1;
+    events.push({ name: redraw ? 'atlas-perf-redrawn-frame' : 'atlas-perf-frame',
+      cat: 'blink.user_timing', pid: 1, tid: 2, ts });
+    if (index > 0) {
+      events.push({ name: 'RunTask', ph: 'X', pid: 1, tid: 2, ts: ts - 10_000, dur: 9_000 });
+    }
+  }
+  const samples = frameWork(events, 100);
+  assert.deepEqual(samples, Array(112).fill(9));
+  assert.equal(evaluate('atlas-cpu-frame', samples).passed, true);
 });

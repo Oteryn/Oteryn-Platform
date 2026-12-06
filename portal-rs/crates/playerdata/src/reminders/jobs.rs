@@ -47,35 +47,36 @@ fn bazaar_due_at_ms(ends_at_us: i64) -> i64 {
         - i64::from(LEAD_SECONDS) * 1000
 }
 
-pub(super) async fn current_bazaar_push(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    intent: &super::Intent,
-) -> Result<Option<OffsetDateTime>> {
-    let Some((listing, ends_at_us)) = intent
-        .entity
-        .strip_prefix("bazaar/")
-        .and_then(|key| key.split_once('/'))
-        .and_then(|(id, deadline)| Some((id.parse::<Uuid>().ok()?, deadline.parse::<i64>().ok()?)))
-    else {
-        return Ok(None);
-    };
+pub(super) fn bazaar_push_deadline(intent: &super::Intent) -> Option<(Uuid, OffsetDateTime)> {
+    let (listing, ends_at_us) = intent.entity.strip_prefix("bazaar/")?.split_once('/')?;
+    let listing = listing.parse().ok()?;
+    let ends_at_us = ends_at_us.parse().ok()?;
     if intent.kind != Kind::Bazaar
         || intent.character.is_some()
         || intent.cut.is_some()
         || bazaar_due_at_ms(ends_at_us) != intent.due_at_ms
     {
-        return Ok(None);
+        return None;
     }
-    sqlx::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR SHARE")
-        .bind(listing)
-        .execute(&mut **tx)
-        .await?;
-    let ends_at = bazaar_ends_at(ends_at_us)?;
-    Ok(
-        current_bazaar(tx, listing, intent.owner, ends_at, Channel::WebPush)
-            .await?
-            .then_some(ends_at),
+    Some((listing, bazaar_ends_at(ends_at_us).ok()?))
+}
+
+/// Acquire the active listing before its owner, as Bazaar trading does.
+/// History sharing locks completed listings in account-first order.
+pub(super) async fn lock_active_listing(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    listing: Uuid,
+    ends_at: OffsetDateTime,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM bazaar_listings
+         WHERE id=$1 AND state='active' AND ends_at=$2 FOR SHARE",
     )
+    .bind(listing)
+    .bind(ends_at)
+    .fetch_optional(&mut **tx)
+    .await?
+    .is_some())
 }
 
 #[derive(Template)]
@@ -106,6 +107,15 @@ impl Reminders {
     pub(super) async fn schedule_bazaar(&self, channel: Channel) -> Result<usize> {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
+        let queued = Self::schedule_bazaar_in(&mut tx, channel).await?;
+        tx.commit().await?;
+        Ok(queued)
+    }
+
+    pub(super) async fn schedule_bazaar_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        channel: Channel,
+    ) -> Result<usize> {
         let candidates: Vec<Candidate> = sqlx::query_as(
             "SELECT l.id AS listing,l.owner,source.ends_at_us,p.consent_revision,s.id AS subscription_id
              FROM bazaar_listings l
@@ -142,7 +152,7 @@ impl Reminders {
         }))
         .bind(BATCH)
         .bind(channel.key())
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
         let mut queued = 0;
         for Candidate {
@@ -166,32 +176,35 @@ impl Reminders {
             .bind(channel.key())
             .bind(due_at_ms)
             .bind(if subscription_id.is_some() { "delivered" } else { "pending" })
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
             if inserted.rows_affected() == 0 {
                 continue;
             }
+            let consent_revision = consent_revision.ok_or_else(super::denied)?;
             if let Some(subscription_id) = subscription_id {
                 sqlx::query(
-                    "INSERT INTO pd_journal_push_queue(intent_id,subscription_id) VALUES($1,$2)",
+                    "INSERT INTO pd_journal_push_queue(intent_id,subscription_id,consent_revision)
+                     VALUES($1,$2,$3)",
                 )
                 .bind(reminder)
                 .bind(subscription_id)
-                .execute(&mut *tx)
+                .bind(consent_revision)
+                .execute(&mut **tx)
                 .await?;
             } else {
                 let task = Task {
                     reminder,
                     listing,
                     ends_at_us,
-                    consent_revision: consent_revision.ok_or_else(super::denied)?,
+                    consent_revision,
                 };
                 let due =
                     OffsetDateTime::from_unix_timestamp_nanos(i128::from(due_at_ms) * 1_000_000)?;
                 // SMTP acceptance can be ambiguous after a timeout. One attempt,
                 // with a stable message ID, prevents an automatic resend.
                 outbox::enqueue(
-                    &mut tx,
+                    tx,
                     BAZAAR_REMINDER_DELIVERY_JOB,
                     &serde_json::to_string(&task)?,
                     &task.reminder.to_string(),
@@ -202,7 +215,6 @@ impl Reminders {
             }
             queued += 1;
         }
-        tx.commit().await?;
         Ok(queued)
     }
 
@@ -235,8 +247,7 @@ impl Reminders {
         let Some(owner) = sqlx::query_scalar::<_, Uuid>(
             "SELECT account_id FROM pd_scoped_reminders
              WHERE id=$1 AND kind='bazaar' AND channel='email' AND state='pending'
-               AND entity_key=$2 AND due_at_ms=$3 AND character_id IS NULL AND cut IS NULL
-             FOR UPDATE",
+               AND entity_key=$2 AND due_at_ms=$3 AND character_id IS NULL AND cut IS NULL",
         )
         .bind(task.reminder)
         .bind(task.entity_key())
@@ -247,6 +258,8 @@ impl Reminders {
             return Ok(false);
         };
         oteryn_bazaar::moderation::lock_listing_policy(&mut tx).await?;
+        let ends_at = bazaar_ends_at(task.ends_at_us)?;
+        let listing_locked = lock_active_listing(&mut tx, task.listing, ends_at).await?;
         let recipient: Option<(String, String)> = sqlx::query_as(
             "SELECT a.email,coalesce(a.mail_locale,a.locale)
              FROM accounts a JOIN pd_journal_reminder_preferences p ON p.account_id=a.id
@@ -258,19 +271,17 @@ impl Reminders {
         .bind(task.consent_revision)
         .fetch_optional(&mut *tx)
         .await?;
-        // Holds use the listing lock and item policy uses the moderation gate.
-        sqlx::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR SHARE")
-            .bind(task.listing)
-            .execute(&mut *tx)
-            .await?;
-        let current = current_bazaar(
-            &mut tx,
-            task.listing,
-            owner,
-            bazaar_ends_at(task.ends_at_us)?,
-            Channel::Email,
+        let pending: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM pd_scoped_reminders WHERE id=$1 AND state='pending' FOR UPDATE",
         )
+        .bind(task.reminder)
+        .fetch_optional(&mut *tx)
         .await?;
+        if pending.is_none() {
+            return Ok(false);
+        }
+        let current = listing_locked
+            && current_bazaar(&mut tx, task.listing, owner, ends_at, Channel::Email).await?;
         let email = if let Some((recipient, locale)) = recipient.filter(|_| current) {
             let text = message(&locale, Kind::Bazaar)?;
             Some(Email {
@@ -294,7 +305,7 @@ impl Reminders {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        let Some(email) = email else {
+        let Some(email) = email.filter(|_| ends_at > OffsetDateTime::now_utc()) else {
             return Ok(false);
         };
         tokio::time::timeout(Duration::from_secs(10), sender.send(&email))
@@ -311,7 +322,7 @@ fn bazaar_ends_at(ends_at_us: i64) -> Result<OffsetDateTime> {
     )?)
 }
 
-async fn current_bazaar(
+pub(super) async fn current_bazaar(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     listing: Uuid,
     owner: Uuid,

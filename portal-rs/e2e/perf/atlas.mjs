@@ -45,16 +45,13 @@ export function frameWork(events, minimum) {
   let first = 0;
   const samples = [];
   for (let index = 1; index < marks.length; index++) {
-    const { name } = marks[index];
-    // Include every input frame and any later frame with an asynchronous redraw.
-    if (index > minimum && name !== redrawnFrameMark) continue;
-    const start = marks[index - 1].ts;
-    let end = marks[index].ts;
-    // The observation mark is inside rAF, before paint. Include the following
-    // interval if it would otherwise be dropped, without adding an idle sample.
-    if (name === redrawnFrameMark && index >= minimum && marks[index + 1]?.name === frameMark) {
-      end = marks[++index].ts;
-    }
+    // The redraw mark is inside rAF, before paint. Keep the interval
+    // before the mark and the rendering interval that follows it.
+    const previous = marks[index - 1];
+    const current = marks[index];
+    if (index > minimum && previous.name !== redrawnFrameMark && current.name !== redrawnFrameMark) continue;
+    const start = previous.ts;
+    const end = current.ts;
     while (first < tasks.length && tasks[first].ts + tasks[first].dur <= start) first++;
     let work = 0;
     let covered = start;

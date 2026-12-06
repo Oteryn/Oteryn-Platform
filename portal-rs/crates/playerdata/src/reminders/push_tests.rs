@@ -142,6 +142,10 @@ async fn postgres_browser_consent_and_reference_only_delivery() -> Result<()> {
         bazaar_push_requires_explicit_consent(&pool).await?;
         bazaar_push_rechecks_authority(&pool).await?;
         bazaar_push_checks_deadline_after_account_lock(&pool).await?;
+        bazaar_push_matches_trade_lock_order(&pool).await?;
+        push_claim_follows_account_disposal_order(&pool).await?;
+        bazaar_email_claim_follows_account_disposal_order(&pool).await?;
+        bazaar_push_enrollment_during_schedule(&pool).await?;
         push_batch_survives_post_claim_failures(&pool).await?;
         bazaar_push_waits_for_restriction(&pool).await
     }
@@ -732,14 +736,7 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
     dispatch_due(&reminders, &sender, &|| Ok(true)).await?;
     assert_eq!(sender.capture.0.lock().map_err(|_| denied())?.len(), 14);
 
-    let listing: Uuid = sqlx::query_scalar(
-        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
-         VALUES(uuidv7(),$1,'item','auction','coins',100,false,'active',clock_timestamp()+interval '2 minutes')
-         RETURNING id",
-    )
-    .bind(owner)
-    .fetch_one(pool)
-    .await?;
+    let listing = auction(pool, owner, 2).await?;
     reminders.schedule_bazaar(Channel::WebPush).await?;
     let mut lock = pool.begin().await?;
     sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE")
@@ -763,9 +760,9 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
             }
         })
         .await??;
-        sqlx::query("UPDATE bazaar_listings SET ends_at=clock_timestamp() WHERE id=$1")
+        sqlx::query("SELECT pg_sleep_until(ends_at+interval '10 milliseconds') FROM bazaar_listings WHERE id=$1")
             .bind(listing)
-            .execute(pool)
+            .execute(&mut *lock)
             .await?;
         lock.commit().await?;
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
@@ -967,17 +964,16 @@ async fn enroll(pool: &PgPool, digit: char) -> Result<(Uuid, Router, String, Str
     Ok((owner, app, cookie, csrf, endpoint))
 }
 
-async fn auction(pool: &PgPool, owner: Uuid, seconds: i32) -> Result<()> {
-    sqlx::query(
+async fn auction(pool: &PgPool, owner: Uuid, seconds: i32) -> Result<Uuid> {
+    Ok(sqlx::query_scalar(
         "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
          VALUES(uuidv7(),$1,'item','auction','coins',100,false,'active',
-                clock_timestamp()+make_interval(secs=>$2))",
+                clock_timestamp()+make_interval(secs=>$2)) RETURNING id",
     )
     .bind(owner)
     .bind(f64::from(seconds))
-    .execute(pool)
-    .await?;
-    Ok(())
+    .fetch_one(pool)
+    .await?)
 }
 
 async fn bazaar_push_requires_explicit_consent(pool: &PgPool) -> Result<()> {
@@ -1023,6 +1019,14 @@ async fn bazaar_push_requires_explicit_consent(pool: &PgPool) -> Result<()> {
                 .await?;
         }
         let capture = Capture::default();
+        if !remove_after_queueing {
+            let authority = EvidenceSource {
+                fresh: true.into(),
+                consent: true.into(),
+            };
+            assert!(!deliver_next(&reminders, &authority, &capture).await?);
+            assert!(capture.0.lock().map_err(|_| denied())?.is_empty());
+        }
         assert_eq!(
             deliver_one(&reminders, Source::Bazaar(&|| Ok(true)), &capture).await?,
             Some(!remove_after_queueing)
@@ -1120,6 +1124,181 @@ async fn bazaar_push_checks_deadline_after_account_lock(pool: &PgPool) -> Result
     Ok(())
 }
 
+async fn bazaar_push_matches_trade_lock_order(pool: &PgPool) -> Result<()> {
+    let (owner, ..) = enroll(pool, '8').await?;
+    let listing = auction(pool, owner, 180).await?;
+    let reminders = bazaar_reminders(pool);
+    assert_eq!(reminders.schedule_bazaar(Channel::WebPush).await?, 1);
+
+    let mut trade = pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *trade)
+        .await?;
+    oteryn_bazaar::moderation::lock_listing_policy(&mut trade).await?;
+    sqlx::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR UPDATE")
+        .bind(listing)
+        .execute(&mut *trade)
+        .await?;
+    let complete_trade = async {
+        wait_for_claim_lock(pool, blocker).await?;
+        // Bid/cancel lock the listing first, then the parties FOR SHARE.
+        // NOWAIT turns the inverted lock order into an immediate failure.
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE NOWAIT")
+            .bind(owner)
+            .execute(&mut *trade)
+            .await?;
+        trade.commit().await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let capture = Capture::default();
+    let ((), sent) = tokio::try_join!(
+        complete_trade,
+        deliver_one(&reminders, Source::Bazaar(&|| Ok(true)), &capture),
+    )?;
+    assert_eq!(sent, Some(true));
+    assert_eq!(capture.0.lock().map_err(|_| denied())?.len(), 1);
+    Ok(())
+}
+
+async fn push_claim_follows_account_disposal_order(pool: &PgPool) -> Result<()> {
+    let (owner, ..) = enroll(pool, '9').await?;
+    auction(pool, owner, 180).await?;
+    let reminders = bazaar_reminders(pool);
+    assert_eq!(reminders.schedule_bazaar(Channel::WebPush).await?, 1);
+
+    let mut disposal = pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *disposal)
+        .await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(owner)
+        .execute(&mut *disposal)
+        .await?;
+    let complete_disposal = async {
+        wait_for_claim_lock(pool, blocker).await?;
+        sqlx::query(
+            "SELECT q.intent_id FROM pd_journal_push_queue q JOIN pd_scoped_reminders r ON r.id=q.intent_id
+             WHERE r.account_id=$1 FOR UPDATE OF q NOWAIT",
+        )
+        .bind(owner)
+        .execute(&mut *disposal)
+        .await?;
+        disposal.commit().await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let capture = Capture::default();
+    let ((), sent) = tokio::try_join!(
+        complete_disposal,
+        deliver_one(&reminders, Source::Bazaar(&|| Ok(true)), &capture),
+    )?;
+    assert_eq!(sent, Some(true));
+    assert_eq!(capture.0.lock().map_err(|_| denied())?.len(), 1);
+    Ok(())
+}
+
+async fn bazaar_email_claim_follows_account_disposal_order(pool: &PgPool) -> Result<()> {
+    let (owner, ..) = account(pool, '0').await?;
+    auction(pool, owner, 180).await?;
+    let mut reminders = bazaar_reminders(pool);
+    reminders.flags.email = true;
+    reminders
+        .set_preference(
+            Actor {
+                account: owner,
+                active: true,
+                staff_access: false,
+            },
+            owner,
+            Kind::Bazaar,
+            Channel::Email,
+            true,
+        )
+        .await?;
+    assert_eq!(reminders.schedule_bazaar_reminders().await?, 1);
+    let jobs = oteryn_db::outbox::claim(pool, 1, 60).await?;
+    assert_eq!(jobs.len(), 1);
+
+    let mut disposal = pool.begin().await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *disposal)
+        .await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+        .bind(owner)
+        .execute(&mut *disposal)
+        .await?;
+    let complete_disposal = async {
+        wait_for_claim_lock(pool, blocker).await?;
+        sqlx::query("SELECT id FROM pd_scoped_reminders WHERE account_id=$1 FOR UPDATE NOWAIT")
+            .bind(owner)
+            .execute(&mut *disposal)
+            .await?;
+        disposal.commit().await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let capture = oteryn_notify::CaptureSender::default();
+    let ((), sent) = tokio::try_join!(
+        complete_disposal,
+        reminders.dispatch_bazaar_reminder(&jobs[0], &capture),
+    )?;
+    assert!(sent);
+    assert_eq!(capture.emails.lock().map_err(|_| denied())?.len(), 1);
+    assert!(oteryn_db::outbox::finish(pool, &jobs[0], None, false).await?);
+    Ok(())
+}
+
+async fn bazaar_push_enrollment_during_schedule(pool: &PgPool) -> Result<()> {
+    let (owner, cookie, csrf) = account(pool, 'c').await?;
+    auction(pool, owner, 180).await?;
+    let reminders = bazaar_reminders(pool);
+    let app = browser_router(
+        pool.clone(),
+        reminders.flags,
+        ORIGIN,
+        Some(PUBLIC_KEY.into()),
+    );
+
+    // The pass starts against the old state. Its candidate statement runs
+    // after a separate browser transaction has committed enrollment.
+    let mut pass = pool.begin().await?;
+    oteryn_db::mutation_budget(&mut pass).await?;
+    let started: time::OffsetDateTime = sqlx::query_scalar("SELECT transaction_timestamp()")
+        .fetch_one(&mut *pass)
+        .await?;
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            &cookie,
+            &csrf,
+            ORIGIN,
+            bazaar_subscription(&format!("{ENDPOINT}-race"))
+        )
+        .await?,
+        StatusCode::NO_CONTENT,
+    );
+    let consented: time::OffsetDateTime = sqlx::query_scalar(
+        "SELECT updated_at FROM pd_journal_reminder_preferences WHERE account_id=$1",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    assert!(consented > started);
+    assert_eq!(
+        Reminders::schedule_bazaar_in(&mut pass, Channel::WebPush).await?,
+        1
+    );
+    pass.commit().await?;
+    assert_eq!(reminders.schedule_bazaar(Channel::WebPush).await?, 0);
+
+    let capture = Capture::default();
+    assert_eq!(
+        deliver_one(&reminders, Source::Bazaar(&|| Ok(true)), &capture).await?,
+        Some(true)
+    );
+    assert_eq!(capture.0.lock().map_err(|_| denied())?.len(), 1);
+    Ok(())
+}
+
 async fn bazaar_push_waits_for_restriction(pool: &PgPool) -> Result<()> {
     let reminders = bazaar_reminders(pool);
     let (owner, ..) = enroll(pool, '3').await?;
@@ -1212,4 +1391,32 @@ async fn push_batch_survives_post_claim_failures(pool: &PgPool) -> Result<()> {
     ).bind(&[error, retry, expire, unrelated][..]).fetch_one(pool).await?;
     assert_eq!(terminal, 4);
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn push_tick_drains_same_deadline_burst_with_slow_provider() {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let next = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
+    // Model a single deployed worker with a full 30-second batch cycle.
+    while tokio::time::Instant::now() < deadline {
+        let tick = tokio::time::Instant::now();
+        let failures = drain_tick(
+            || async {
+                if next.fetch_add(1, Ordering::Relaxed) >= 300 {
+                    return Ok(None);
+                }
+                tokio::time::sleep(Duration::from_millis(4800)).await;
+                if tokio::time::Instant::now() < deadline {
+                    completed.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(Some(true))
+            },
+            || tokio::time::Instant::now() < tick + CLAIM_WINDOW,
+        )
+        .await;
+        assert_eq!(failures, 0);
+        tokio::time::sleep_until(tick + Duration::from_secs(30)).await;
+    }
+    assert_eq!(completed.load(Ordering::Relaxed), 300);
 }
