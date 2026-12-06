@@ -66,6 +66,9 @@
       {% if let Some(world) = evidence.world %}
         <dt>{{ self.tr("report-world") }}</dt><dd>{{ world }}</dd>
       {% endif %}
+      {% for (key, value) in evidence.scope %}
+        <dt>{{ self.field(key) }}</dt><dd>{{ value }}</dd>
+      {% endfor %}
       {% if let Some(completeness) = evidence.completeness %}
         <dt>{{ self.field("completeness") }}</dt><dd>{{ self.completeness(completeness) }}</dd>
       {% endif %}

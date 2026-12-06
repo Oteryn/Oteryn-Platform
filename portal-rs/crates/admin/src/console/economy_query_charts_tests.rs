@@ -89,6 +89,10 @@ fn adm3_named_economy_charts_match_pinned_fixtures() -> TestResult {
             assert_eq!((actual.metric, actual.unit), (metric, unit));
             assert_eq!(actual.points.len(), 1);
             assert_eq!(actual.points[0].amount, amount);
+            if query == Analytics::MarketVolume {
+                // Gold, items and trades each use their own scale.
+                assert_eq!(actual.points[0].share, 1.0);
+            }
             assert!(actual.points[0].label.starts_with("2026-11-05T11:00:00Z"));
             for locale in ["en", "pl"] {
                 assert!(!text(locale, actual.unit.key()).is_empty());
@@ -177,6 +181,8 @@ fn adm3_named_economy_charts_reject_mismatched_query_and_show_watermark() -> Tes
     .render()?;
     assert!(rendered.contains("<time datetime=\"2026-11-05T12:00:00Z\">"));
     assert!(rendered.contains(">Unavailable<"));
+    assert!(rendered.contains("<dd>2026-11-05T11:00:00Z</dd>"));
+    assert!(rendered.contains("<dd>3031</dd>"));
     assert!(!rendered.contains("<meter "));
     Ok(())
 }

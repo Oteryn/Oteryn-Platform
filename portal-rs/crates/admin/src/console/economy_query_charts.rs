@@ -127,6 +127,7 @@ struct Evidence {
     completeness: Option<String>,
     revision: Option<String>,
     world: Option<String>,
+    scope: Vec<(&'static str, String)>,
     series: Option<Vec<Series>>,
     truncated: bool,
 }
@@ -149,13 +150,27 @@ impl Evidence {
         let stamp = |value: &Value| OffsetDateTime::parse(value.as_str()?, &Rfc3339).ok();
         let watermark = stamp(&value["watermark"]).filter(|at| *at <= completed && *at <= now);
         let completeness = value["completeness"].as_str();
-        let mut evidence = Self {
-            watermark: watermark.and_then(|at| at.format(&Rfc3339).ok()),
-            completeness: completeness.map(str::to_owned),
-            revision: value["metric_revision"].as_str().map(str::to_owned),
-            world: target.world_id.clone(),
-            ..Self::default()
-        };
+        let mut evidence =
+            Self {
+                watermark: watermark.and_then(|at| at.format(&Rfc3339).ok()),
+                completeness: completeness.map(str::to_owned),
+                revision: value["metric_revision"].as_str().map(str::to_owned),
+                world: target.world_id.clone(),
+                scope: ["from", "to"]
+                    .into_iter()
+                    .filter_map(|key| {
+                        let utc = stamp(&params[key])?
+                            .to_offset(time::UtcOffset::UTC)
+                            .format(&Rfc3339)
+                            .ok()?;
+                        Some((key, utc))
+                    })
+                    .chain(query.filters().iter().filter_map(|&key| {
+                        params["params"].get(key).map(|value| (key, scalar(value)))
+                    }))
+                    .collect(),
+                ..Self::default()
+            };
         if completeness == Some(COMPLETE)
             && watermark.is_some_and(|at| now - at < time::Duration::minutes(1))
         {
@@ -375,6 +390,7 @@ async fn page<P: Permissions>(
                     .await
                     .map_err(|_| Error::Unavailable.into_response())?,
             );
+            page.state = "report-ready";
         }
     }
     if let Some(id) = selection.request.filter(|id| id.get_version_num() == 7) {
@@ -404,9 +420,11 @@ async fn page<P: Permissions>(
                         record_console_view(&console.pool, actor, id, query.id(), json!(target))
                             .await
                             .map_err(|_| Error::Unavailable.into_response())?;
-                        if evidence.series.is_some() {
-                            page.state = "fresh";
-                        }
+                        page.state = if evidence.series.is_some() {
+                            "fresh"
+                        } else {
+                            "unavailable"
+                        };
                         page.evidence = evidence;
                     }
                     Err(_) => page.state = "report-refused",

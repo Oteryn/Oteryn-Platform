@@ -6364,7 +6364,7 @@
       "route": "/console/analytics/query-charts",
       "sources": [
         {
-          "source": "crates/admin/src/console/economy_query_charts.rs:294",
+          "source": "crates/admin/src/console/economy_query_charts.rs:309",
           "handler": "submit::"
         }
       ]
