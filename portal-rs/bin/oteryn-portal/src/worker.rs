@@ -123,6 +123,7 @@ const ENFORCEMENT_ALARM_JOB: &str = "support.enforcement.result-overdue";
 struct EnforcementExpiry {
     pool: PgPool,
     profiles: Profiles,
+    character_expiry: Option<enforcement::Expiry>,
 }
 
 #[derive(serde::Deserialize)]
@@ -137,12 +138,33 @@ impl EnforcementExpiry {
     async fn expire(&self) -> Result<(), enforcement::Error> {
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
+        if !enforcement::lock_expiry_publication(&mut tx).await? {
+            return Ok(());
+        }
+        // The receipt and command writers share this fence. An older typed
+        // stream may expire only from its current, confirmed receipt.
+        sqlx::query("SELECT 1 FROM support_enforcement_counter WHERE singleton FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
         let due = sqlx::query(
             "SELECT c.sanction_stream_id, c.decision_revision, c.profile,
                     c.account_id, c.character_id, c.command
              FROM support_enforcement_commands c
              WHERE c.intent IN ('APPLY', 'REPLACE')
                AND CASE c.profile WHEN 'MUTE' THEN $1 WHEN 'JAIL' THEN $2 END
+               AND NOT EXISTS (
+                   SELECT 1 FROM support_character_enforcement_decisions typed
+                   WHERE typed.sanction_id=c.sanction_stream_id
+               )
+               AND (NOT EXISTS (
+                   SELECT 1 FROM support_enforcement_decisions typed
+                   WHERE typed.id=c.sanction_stream_id
+               ) OR EXISTS (
+                   SELECT 1 FROM support_enforcement_current_results receipt
+                   WHERE receipt.operation_id=c.operation_id AND receipt.terminal
+                     AND receipt.state=CASE c.intent WHEN 'APPLY' THEN 'APPLIED' ELSE 'REPLACED' END
+                     AND (convert_from(receipt.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint=c.decision_revision
+               ))
                AND (convert_from(c.command,'UTF8')::jsonb->>'expires_at_ms')::bigint
                    <= floor(extract(epoch FROM statement_timestamp()) * 1000)::bigint
                AND NOT EXISTS (
@@ -194,7 +216,13 @@ impl EnforcementExpiry {
 
 impl Cleanup for EnforcementExpiry {
     fn clean(&self) -> HandlerFuture<'_> {
-        Box::pin(async move { self.expire().await.map_err(|error| error.to_string()) })
+        Box::pin(async move {
+            self.expire().await.map_err(|error| error.to_string())?;
+            if let Some(character_expiry) = &self.character_expiry {
+                character_expiry.clean().await?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -211,7 +239,9 @@ pub struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         Self {
-            disabled: Vec::new(),
+            // Keep this producer's mail on rollback builds without an invite
+            // consumer. Registering the consumer re-enables claims for the kind.
+            disabled: vec!["email.staff-invite".into()],
             coin_refunds: None,
             handlers: BTreeMap::new(),
             schedules: BTreeMap::new(),
@@ -391,8 +421,11 @@ async fn execute_observed(
                 tokio::select! {
                     result = &mut future => break result,
                     renewed = &mut renewal => {
-                        let owned = renewed.map_err(|_| outbox::Error::Protocol(
-                            "outbox renewal deadline exceeded; lease left for retry".into()))??;
+                        let Ok(renewed) = renewed else {
+                            tracing::warn!(id = %job.id, "outbox renewal deadline exceeded; lease left for retry");
+                            return Ok(());
+                        };
+                        let owned = renewed?;
                         if !owned {
                             return Err(outbox::Error::Protocol("outbox lease lost".into()));
                         }
@@ -729,6 +762,13 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         60,
         Arc::new(oteryn_web::ratelimit::RateLimitCleanup { pool: pool.clone() }),
     )?;
+    if std::env::var("OTERYN_ADMIN_PANEL").as_deref() == Ok("true") {
+        registry.cleanup(
+            "operations.refresh-statistics",
+            300,
+            Arc::new(oteryn_admin::operations::StatisticsRefresh { pool: pool.clone() }),
+        )?;
+    }
     registry.cleanup(
         "cleanup.game-ticket-budgets",
         60,
@@ -768,6 +808,10 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         std::env::var(key).ok()
     });
     if enforcement.reader_enabled {
+        let profiles =
+            crate::game_routes::Configuration::from_env()?.enforcement_expiry_profiles()?;
+        let character_expiry = (profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail))
+            .then(|| enforcement::Expiry::new(pool.clone(), profiles));
         let overdue = Arc::new(EnforcementOverdue(
             oteryn_support::enforcement_overdue::Scan::new(pool.clone()),
         ));
@@ -779,7 +823,8 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             10,
             Arc::new(EnforcementExpiry {
                 pool: pool.clone(),
-                profiles: enforcement.profiles,
+                profiles,
+                character_expiry,
             }),
         )?;
     }
@@ -831,6 +876,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         "email.staff-invite",
         "operations.refresh-statistics",
         oteryn_notify::EMAIL_JOB,
+        "operations.refresh-statistics",
         money_events::SCAN_JOB,
         observability_alerts::ALERT_JOB,
         observability_alerts::MAIL_JOB,

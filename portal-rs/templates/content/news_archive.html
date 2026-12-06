@@ -21,7 +21,10 @@
     <a href="/{{ lang }}/news">{{ self.text("news") }}</a>
     {% endif %}
   </nav>
-  {% if let Some(message) = error %}<p role="alert">{{ message }}</p>{% endif %}
+  {% if let Some(message) = error %}
+  {% if let Some(title) = error_title %}<h2>{{ title }}</h2>{% endif %}
+  <p role="alert">{{ message }}</p>
+  {% endif %}
   <form method="get" action="/{{ lang }}/{{ section }}" class="op-stack">
     {% if section == "news" %}
     <div>

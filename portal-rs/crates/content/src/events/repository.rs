@@ -223,7 +223,7 @@ impl Events {
         .await?
         .ok_or(Error::NotFound)
     }
-    pub(super) async fn public_destination(
+    pub(crate) async fn public_destination(
         &self,
         slug: &str,
         preferred: &str,
@@ -240,7 +240,6 @@ impl Events {
         .fetch_optional(&self.pool)
         .await?)
     }
-
     pub(crate) async fn digest(
         &self,
         locale: &str,

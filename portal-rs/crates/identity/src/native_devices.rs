@@ -184,6 +184,18 @@ pub async fn revoke(
         .execute(&mut *tx)
         .await?;
     }
+    expire_unused_tickets(&mut tx, owner, family).await?;
+    tx.commit().await?;
+    Ok(Revocation::Revoked)
+}
+
+/// Expire tickets for a remembered family in the transaction that revokes it.
+/// The caller must hold the account lock and have checked family ownership.
+pub async fn expire_unused_tickets(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    owner: Uuid,
+    family: Uuid,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE game_login_tickets
          SET expires_at=least(expires_at,clock_timestamp()), updated_at=clock_timestamp()
@@ -191,10 +203,9 @@ pub async fn revoke(
     )
     .bind(family)
     .bind(owner)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
-    Ok(Revocation::Revoked)
+    Ok(())
 }
 
 pub async fn has_native_client(pool: &PgPool, clients: &[Uuid]) -> Result<bool, sqlx::Error> {

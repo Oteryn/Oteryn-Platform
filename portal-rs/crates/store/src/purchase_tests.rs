@@ -1605,21 +1605,12 @@ async fn db_wallet_upgrade_preserves_existing_rows_and_uuid_history() {
     .execute(&pool)
     .await
     .unwrap();
-    for migration in [
-        include_str!("../../../migrations/20261105153000_t31_payments.sql"),
-        include_str!("../../../migrations/20261105220232_t32_topups.sql"),
-        include_str!("../../../migrations/20261115110008_fix_08_checkout_and_publication.sql")
-            .split("-- Publication progress")
-            .next()
-            .unwrap(),
-    ] {
-        sqlx::raw_sql(migration).execute(&pool).await.unwrap();
-    }
     sqlx::raw_sql("CREATE TABLE purchase_test_accounts(id uuid PRIMARY KEY,state text NOT NULL);CREATE TABLE purchase_test_audit(id uuid PRIMARY KEY)").execute(&pool).await.unwrap();
     sqlx::raw_sql(crate::codes::tests::NO_COIN_DEBT_STUB)
         .execute(&pool)
         .await
         .unwrap();
+    crate::codes::tests::migrate_checkout_capacity(&pool).await;
     sqlx::query("INSERT INTO purchase_test_accounts VALUES($1,'active')")
         .bind(uuid(ACCOUNT).unwrap())
         .execute(&pool)

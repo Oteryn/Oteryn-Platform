@@ -61,7 +61,7 @@ impl Config {
         Self::from_lookup(|key| std::env::var(key).ok())
     }
 
-    fn from_lookup(
+    pub(crate) fn from_lookup(
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let values: Vec<Option<String>> = KEYS

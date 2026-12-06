@@ -2803,15 +2803,18 @@ dependencies = [
  "ed25519-dalek",
  "fluent-bundle",
  "jsonschema",
+ "lettre",
  "oteryn-bazaar",
  "oteryn-characters",
  "oteryn-core",
  "oteryn-db",
+ "oteryn-gameauth",
  "oteryn-identity",
  "oteryn-internal-api",
  "oteryn-notify",
  "oteryn-payments",
  "oteryn-store",
+ "oteryn-ui",
  "oteryn-wallet",
  "oteryn-web",
  "rand_core 0.6.4",
@@ -2968,13 +2971,19 @@ dependencies = [
  "askama",
  "axum",
  "axum-extra",
+ "crc32fast",
  "fluent-bundle",
+ "futures-util",
+ "httparse",
  "image",
+ "memchr",
+ "multer",
  "oteryn-admin",
  "oteryn-db",
  "oteryn-identity",
  "oteryn-ui",
  "oteryn-web",
+ "oxiarc-jpeg",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -2986,6 +2995,7 @@ dependencies = [
  "tower",
  "unic-langid",
  "uuid",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -3341,6 +3351,7 @@ dependencies = [
  "http-body-util",
  "hyper-rustls",
  "hyper-util",
+ "oteryn-characters",
  "oteryn-db",
  "oteryn-identity",
  "oteryn-internal-api",
@@ -3517,6 +3528,7 @@ dependencies = [
  "oteryn-identity",
  "oteryn-internal-api",
  "oteryn-notify",
+ "oteryn-playerdata",
  "oteryn-ui",
  "oteryn-web",
  "serde",
@@ -3528,6 +3540,7 @@ dependencies = [
  "time",
  "tokio",
  "tower",
+ "tracing",
  "uuid",
 ]
 
@@ -3538,6 +3551,7 @@ dependencies = [
  "askama",
  "axum",
  "fluent-bundle",
+ "fluent-syntax",
  "unic-langid",
 ]
 
@@ -3585,6 +3599,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "unic-langid",
+ "url",
 ]
 
 [[package]]
@@ -3654,6 +3669,25 @@ name = "outref"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
+
+[[package]]
+name = "oxiarc-core"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7105e98c1e12eb2d8a4e003419455b13747f5b31d02740f451f5413491d1cf84"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "oxiarc-jpeg"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ced146f375e36f693f120ad867f554b29ad826cf72b42a509c7d653de830a219"
+dependencies = [
+ "oxiarc-core",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "p256"

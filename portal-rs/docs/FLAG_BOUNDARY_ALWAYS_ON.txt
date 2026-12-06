@@ -5,6 +5,7 @@ internal G /admin/hunt-journal
 internal G /admin/public-projections
 internal G /admin/today
 internal G /{lang}/account/journal/items
+internal G /{lang}/support/appeals/{id}
 internal P /admin/downloads
 internal P /admin/media/{id}
 internal P /internal/v1/game-public/house
@@ -15,6 +16,7 @@ native G /admin/public-projections
 native G /admin/today
 native G /metrics
 native G /{lang}/account/journal/items
+native G /{lang}/support/appeals/{id}
 native P /admin/downloads
 native P /admin/media/{id}
 native P /internal/v1/game-public/house
@@ -168,6 +170,8 @@ public G /{lang}/status
 public G /{lang}/status/incidents.atom
 public G /{lang}/status/incidents/{id}
 public G /{lang}/status/notices
+public G /{lang}/support/appeals
+public G /{lang}/support/appeals/{id}
 public G /{lang}/support/tickets/{id}/attachments/{attachment}
 public G /{lang}/today
 public G /{locale}/account/journal/reports/weekly-note

@@ -909,7 +909,8 @@ async fn separate_admin_origin_can_submit_login() -> TestResult {
             .env("OTERYN_ACCOUNT_LOGIN", "true")
             .env("OTERYN_ACCOUNT_PASSKEYS", "true")
             .env("OTERYN_PUBLIC_ORIGIN", "https://pub.test")
-            .env("OTERYN_ADMIN_HOST", "staff.test")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", "staff.test:443")
             .status()?;
         assert!(status.success());
         return Ok(());
@@ -1418,6 +1419,7 @@ async fn postgres_login_returns_only_to_the_localized_create_form() -> TestResul
         pool.clone(),
         oteryn_identity::mfa::Mfa::new(pool.clone(), [7; 32]),
         SessionLayer::new(pool.clone()),
+        true,
     );
     for (app, entry, lang, target) in [
         (&app, "/en/login?continue=//example.invalid", "en", "/en/"),

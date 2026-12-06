@@ -138,6 +138,7 @@ test('staff refunds refuse spent coins and dispatch a partial refund after secon
 
     await reviewPage.goto('/admin/commerce');
     await expect(reviewPage.locator(approval)).toContainText('1.25 PLN');
+    await reviewPage.locator(approval).locator('select[name=reason]').selectOption('refund_verified');
     await submit(reviewPage, approval);
     await expect(reviewPage.locator(approval)).toHaveCount(0);
     expect(await operation(accepted)).toEqual([{

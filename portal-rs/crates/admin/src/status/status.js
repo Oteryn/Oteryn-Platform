@@ -18,7 +18,8 @@
   if (!slot || staffArea) return;
   const path = `/${slot.dataset.language}/status/notices`;
   async function showNotices() {
-    const response = await fetch(path, {cache: 'no-store'});
+    // A background response can arrive after navigation installs a new session.
+    const response = await fetch(`${path}?passive=true`, {cache: 'no-store'});
     if (response.status !== 200) return;
     const notice = await response.json();
     const content = document.createElement('div');
@@ -46,8 +47,16 @@
     button.addEventListener('click', async () => {
       button.disabled = true;
       try {
+        let csrf = notice.csrf;
+        if (!csrf) {
+          const current = await fetch(path, {cache: 'no-store'});
+          if (current.status !== 200) return;
+          const dismissal = await current.json();
+          if (dismissal.edition !== notice.edition) return;
+          csrf = dismissal.csrf;
+        }
         const result = await fetch(path, {
-          method: 'POST', body: new URLSearchParams({_csrf: notice.csrf, edition: notice.edition}),
+          method: 'POST', body: new URLSearchParams({_csrf: csrf, edition: notice.edition}),
         });
         if (result.status === 204) {
           slot.hidden = true;

@@ -554,13 +554,13 @@ async fn postgres_filters_search_pagination_and_invalid_input() {
     ] {
         assert_eq!(
             db.get(&format!("/en/wiki/search?{query}"), true).await.0,
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::BAD_REQUEST,
             "{query}"
         );
     }
     assert_eq!(
         db.get("/en/wiki/items?kind=quests", true).await.0,
-        StatusCode::UNPROCESSABLE_ENTITY
+        StatusCode::BAD_REQUEST
     );
     db.close().await;
 }
@@ -677,7 +677,7 @@ async fn postgres_entity_language_and_search_switch_preserve_browser_context() {
         .oneshot(request("/en/wiki/search?q=dragon&kind=unknown"))
         .await
         .unwrap();
-    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert!(invalid.extensions().get::<AlternateUrl>().is_none());
     db.close().await;
 }
@@ -759,7 +759,7 @@ async fn entity_refusals_are_localized_documents_with_unchanged_status() {
     for lang in ["pl", "en"] {
         for status in [
             StatusCode::NOT_FOUND,
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::BAD_REQUEST,
             StatusCode::SERVICE_UNAVAILABLE,
         ] {
             let response = error(status, lang);
@@ -783,7 +783,7 @@ async fn entity_refusals_are_localized_documents_with_unchanged_status() {
             assert!(body.contains("<main"));
             let key = if status == StatusCode::NOT_FOUND {
                 "missing"
-            } else if status == StatusCode::UNPROCESSABLE_ENTITY {
+            } else if status == StatusCode::BAD_REQUEST {
                 "invalid"
             } else {
                 "unavailable"
@@ -1385,19 +1385,60 @@ async fn encoded_entity_kind_shares_page_budget() {
     db.close().await;
 }
 
-#[tokio::test]
-async fn legacy_article_slug_reaches_the_site_fallback() -> Result<(), Box<dyn std::error::Error>> {
-    let db = Database::open().await.ok_or("PostgreSQL required")?;
-    let pool = db.pool.clone();
+async fn insert_legacy_article(pool: &PgPool, slug: &str) -> Result<(), sqlx::Error> {
     let guide: Uuid = sqlx::query_scalar(
         "INSERT INTO wiki_guides(id,status,published_at,revision_version)
          VALUES(uuidv7(),'published',now(),1) RETURNING id",
     )
-    .fetch_one(&pool)
+    .fetch_one(pool)
     .await?;
     sqlx::query("INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
-                 VALUES(uuidv7(),$1,1,'pl','Guide','getting-started-guide','','Guide text',uuidv7(),'')")
-        .bind(guide).execute(&pool).await?;
+                 VALUES(uuidv7(),$1,1,'pl','Guide',$2,'','Guide text',uuidv7(),'')")
+        .bind(guide)
+        .bind(slug)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlocalized_article_alias_uses_the_legacy_redirect()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let pool = db.pool.clone();
+    insert_legacy_article(&pool, "beginner-guide").await?;
+    let state = EntityState::new(pool.clone(), true);
+    let router = mount(crate::web::public_router(pool), state);
+    for method in [axum::http::Method::GET, axum::http::Method::HEAD] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/wiki/beginner-guide?page=2&next=ignored")
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/pl/wiki/articles/beginner-guide?page=2"
+        );
+    }
+    let localized = router
+        .oneshot(Request::get("/en/wiki/beginner-guide").body(Body::empty())?)
+        .await?;
+    assert_eq!(localized.status(), StatusCode::NOT_FOUND);
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_article_slug_reaches_the_site_fallback_with_or_without_catalogue()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let pool = db.pool.clone();
+    insert_legacy_article(&pool, "getting-started-guide").await?;
     for enabled in [false, true] {
         let app = mount(
             crate::web::public_router(pool.clone()),

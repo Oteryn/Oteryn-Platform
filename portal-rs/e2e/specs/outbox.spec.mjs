@@ -6,7 +6,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test as base, expect } from '../fixtures.mjs';
-import { login, password, pool, seedPasswordRange, submit } from '../helpers.mjs';
+import { login, pool, seedPasswordRange, submit } from '../helpers.mjs';
 import { paidTopup } from '../staff-commerce-helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 import { gameJson, gamePeer, nil, portalCommand, seededAccount, seededPlayer, sourceTime } from '../outbox-helpers.mjs';
@@ -36,8 +36,7 @@ async function changePassword(page, lang, account) {
   await page.goto(`/${lang}/account/sudo`);
   await submit(page, 'main form', { current_password: account.password });
   await page.goto(`/${lang}/password/change`);
-  const next = password();
-  await seedPasswordRange(next);
+  const next = await seedPasswordRange();
   await submit(page, 'main form', {
     current_password: account.password,
     password: next,
@@ -169,15 +168,6 @@ test('character services retain pending commands, reconcile receipts and settle 
   });
   const name = 'Aldric';
   const url = `/${lang}/account/characters/${character}/services`;
-  const messages = lang === 'pl' ? {
-    pending: 'Oczekuje na potwierdzenie gry',
-    committed: 'Potwierdzone przez grę',
-    rejected: 'Odrzucone przez grę',
-  } : {
-    pending: 'Pending game confirmation',
-    committed: 'Confirmed by the game',
-    rejected: 'Refused by the game',
-  };
 
   async function publishState(revision, characterRevision, deletion = null, currentName = name) {
     const at = sourceTime();
@@ -195,16 +185,23 @@ test('character services retain pending commands, reconcile receipts and settle 
     await gameJson(service, `${servicePath}/watermark`, { ...serviceHead('PublishCharacterServiceWatermarkV2'), ...watermark });
   }
 
-  async function status(id, expected) {
+  const outcomes = lang === 'pl'
+    ? { PENDING: 'Oczekuje na potwierdzenie gry', COMMITTED: 'Potwierdzone przez grę', REJECTED: 'Odrzucone przez grę' }
+    : { PENDING: 'Pending game confirmation', COMMITTED: 'Confirmed by the game', REJECTED: 'Refused by the game' };
+  async function status(id, expected = 'PENDING') {
     expect((await page.goto(url)).status()).toBe(200);
     const operation = page.locator('[aria-labelledby=history] li').filter({ has: page.getByText(id, { exact: true }) });
     await expect(operation).toHaveCount(1);
-    await expect(operation.getByText(expected, { exact: true })).toBeVisible();
+    await expect(operation).toHaveAttribute('aria-label', `${id}: ${outcomes[expected]}`);
+    await expect(operation.getByText(outcomes[expected], { exact: true })).toBeVisible();
   }
 
-  async function request(action, commandName, fields = {}) {
+  async function request(action, commandName, fields = {}, hidden = {}) {
     expect((await page.goto(url)).status()).toBe(200);
     const selector = `form:has(input[name=action][value=${action}])`;
+    for (const [field, value] of Object.entries(hidden)) {
+      await expect(page.locator(`${selector} input[type=hidden][name=${field}]`)).toHaveValue(value);
+    }
     const requestId = await page.locator(`${selector} input[name=request_id]`).inputValue();
     const accepted = page.waitForResponse(r => r.request().method() === 'POST'
       && r.request().isNavigationRequest() && new URL(r.url()).pathname === url);
@@ -229,7 +226,7 @@ test('character services retain pending commands, reconcile receipts and settle 
     const intent = await command(`${commandPath}/read`, read);
     expect(intent.status).toBe(200);
     expect(JSON.parse(intent.raw)).toMatchObject({ operation_id: id, account_id: account.id, character_id: character, command: commandName });
-    await status(id, messages.pending);
+    await status(id);
     return { id, read, intent };
   }
 
@@ -243,8 +240,11 @@ test('character services retain pending commands, reconcile receipts and settle 
   await page.goto(`/${lang}/account/sudo`);
   await submit(page, 'main form', { current_password: account.password });
   await publishState('1', '8');
+  // The disabled-route case lives in routes.spec. Here both owner and service
+  // publications have been accepted, so the same owner can open the form.
+  expect((await page.goto(url)).status()).toBe(200);
   const renamed = 'Aldric Vale';
-  const rename = await request('rename', 'RenameCharacter', { requested_name: renamed });
+  const rename = await request('rename', 'RenameCharacter', { requested_name: renamed }, { accepted_price: '70' });
   const financialState = async () => query(
     'SELECT financial_state,amount FROM character_service_orders WHERE operation_id=$1', [rename.id],
   );
@@ -278,8 +278,9 @@ test('character services retain pending commands, reconcile receipts and settle 
     { operation_id: settlement, available_delta: '0', reserved_delta: '-70' },
   ]);
   await publishState('2', '9', null, renamed);
-  await status(rename.id, messages.committed);
-  await expect(page.getByRole('heading', { name: renamed, exact: true })).toBeVisible();
+  await status(rename.id, 'COMMITTED');
+  expect(await query(`SELECT snapshot_json::jsonb->>'name' AS name FROM character_service_states
+    WHERE account_id=$1 AND character_id=$2`, [account.id, character])).toEqual([{ name: renamed }]);
   const schedule = await request('schedule', 'ScheduleCharacterDeletion');
 
   // An invalid decision must leave the real pending intent and browser status intact.
@@ -295,7 +296,7 @@ test('character services retain pending commands, reconcile receipts and settle 
   };
   const poison = await command(`${commandPath}/receipt`, { ...receipt, unexpected: true });
   expect(poison.status).toBe(400);
-  await status(schedule.id, messages.pending);
+  await status(schedule.id);
   expect(await query('SELECT state,receipt_json FROM character_commands WHERE id=$1', [schedule.id]))
     .toEqual([{ state: 'PENDING', receipt_json: null }]);
   expect((await command(`${commandPath}/read`, schedule.read)).raw).toBe(schedule.intent.raw);
@@ -303,21 +304,21 @@ test('character services retain pending commands, reconcile receipts and settle 
   const ack = await gameJson(command, `${commandPath}/receipt`, receipt);
   expect(ack).toEqual({ contract_version: 2, result: 'accepted' });
   await publishState('3', '10', deletion, renamed);
-  await status(schedule.id, messages.committed);
+  await status(schedule.id, 'COMMITTED');
   expect(await gameJson(command, `${commandPath}/receipt`, receipt)).toEqual(ack);
   expect(await query('SELECT state,receipt_json FROM character_commands WHERE id=$1', [schedule.id]))
     .toEqual([{ state: 'TERMINAL', receipt_json: JSON.stringify(receipt) }]);
 
-  const cancel = await request('cancel', 'CancelCharacterDeletion');
+  const cancel = await request('cancel', 'CancelCharacterDeletion', {}, { deletion_operation_id: schedule.id });
   await gameJson(command, `${commandPath}/receipt`, {
     ...commandHead('PublishCharacterCommandReceiptV2'),
     command: 'CancelCharacterDeletion', operation_id: cancel.id, outcome: 'REJECTED',
     result_code: 'CHAR_CMD_INTENT_EXPIRED', recovery_generation: '1', decided_at: sourceTime(),
   });
-  await status(cancel.id, messages.rejected);
-  await status(schedule.id, messages.committed);
+  await status(cancel.id, 'REJECTED');
+  await status(schedule.id, 'COMMITTED');
 
-  const retry = await request('cancel', 'CancelCharacterDeletion');
+  const retry = await request('cancel', 'CancelCharacterDeletion', {}, { deletion_operation_id: schedule.id });
   expect(retry.id).not.toBe(cancel.id);
   const cancelReceipt = {
     ...commandHead('PublishCharacterCommandReceiptV2'),
@@ -330,8 +331,11 @@ test('character services retain pending commands, reconcile receipts and settle 
   expect(cancelAck).toEqual({ contract_version: 2, result: 'accepted' });
   expect(await gameJson(command, `${commandPath}/receipt`, cancelReceipt)).toEqual(cancelAck);
   await publishState('4', '11', null, renamed);
-  await status(retry.id, messages.committed);
-  await expect(page.locator('form:has(input[name=action][value=cancel])')).toHaveCount(0);
+  await status(retry.id, 'COMMITTED');
+  expect(await query(`SELECT snapshot_json::jsonb->>'lifecycle' AS lifecycle,
+    snapshot_json::jsonb->>'deletion_operation_id' AS deletion
+    FROM character_service_states WHERE account_id=$1 AND character_id=$2`, [account.id, character]))
+    .toEqual([{ lifecycle: 'ACTIVE', deletion: null }]);
 });
 
 test('Store delivery receipts reconcile an item and premium entitlement without duplicate effects', async ({ page }, info) => {

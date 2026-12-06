@@ -15,6 +15,7 @@ class InventoryTest(unittest.TestCase):
             fixture = Path(directory)
             (fixture / "e2e").mkdir()
             shutil.copy(root / "e2e/inventory.py", fixture / "e2e")
+            (fixture / "e2e/mutation").symlink_to(root / "e2e/mutation", target_is_directory=True)
             for source in ("bin", "crates"):
                 (fixture / source).symlink_to(root / source, target_is_directory=True)
             result = subprocess.run(
@@ -32,7 +33,7 @@ class InventoryTest(unittest.TestCase):
                 ("account-mfa", "shell-account-mfa", "mfa"),
                 ("account-remembered-devices", "shell-account-remembered-devices", "mfa#remembered-devices"),
                 ("account-email-change", "shell-account-email-change", "account/security/email"),
-                ("account-passkeys", "shell-account-passkeys", "account/passkeys"),
+                ("account-passkeys", "shell-account-passkeys", "account/passkeys/manage"),
                 ("account-sessions", "shell-account-sessions", "account/sessions"),
                 ("account-privacy", "shell-account-privacy", "account/privacy"),
                 ("account-closure", "shell-account-closure", "account/privacy/delete"),

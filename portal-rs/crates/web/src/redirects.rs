@@ -2,7 +2,7 @@
 use axum::{
     Router,
     extract::OriginalUri,
-    http::{StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, get},
 };
@@ -52,7 +52,7 @@ const EMAIL_CHANGE_LINKS: &[&str] = &["email-change/confirm/", "email-change/rev
 
 /// Site fallback for legacy aliases and temporarily unmounted mail links.
 /// Concrete module routes take precedence.
-pub async fn redirect(OriginalUri(uri): OriginalUri) -> Response {
+pub async fn redirect(OriginalUri(uri): OriginalUri, headers: HeaderMap) -> Response {
     // Concrete identity routes take precedence. During a pause, preserve the
     // issued URL and prevent browsers from caching its temporary failure.
     let path = uri.path();
@@ -93,13 +93,25 @@ pub async fn redirect(OriginalUri(uri): OriginalUri) -> Response {
             uri.path() == *old
         };
         if matched {
-            let mut location = format!("/pl{target}");
+            let localized = *old == "/forgot-password";
+            let lang = if localized {
+                crate::negotiate(&headers).code()
+            } else {
+                "pl"
+            };
+            let mut location = format!("/{lang}{target}");
             append_public_query(&uri, &mut location);
-            return (
+            let mut response = (
                 StatusCode::MOVED_PERMANENTLY,
                 [(header::LOCATION, location)],
             )
                 .into_response();
+            if localized {
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            }
+            return response;
         }
     }
     StatusCode::NOT_FOUND.into_response()

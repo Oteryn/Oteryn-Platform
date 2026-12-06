@@ -1,5 +1,5 @@
 import { test, expect } from '../fixtures.mjs';
-import { login, password, seedPasswordRange } from '../helpers.mjs';
+import { login, seedPasswordRange } from '../helpers.mjs';
 import { expectSession, otherBrowser, seedAccount } from '../security/auth-fixtures.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 import {
@@ -30,8 +30,7 @@ test('an expired reset link preserves the password and an existing browser sessi
     expect(expired).toMatchObject({ live: false, used_at: null });
     expect(expired.expires_at < issued.expires_at).toBe(true);
 
-    const next = password();
-    await seedPasswordRange(next);
+    const next = await seedPasswordRange('changed');
     await submitReset(recoveryPage, link, { email: account.email, ...passwordFields(next) });
     await expectResetRefused(recoveryPage, lang, link);
     expect(await resetState(account)).toEqual(expired);

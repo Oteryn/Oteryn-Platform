@@ -322,7 +322,7 @@ struct BannerItem {
 #[derive(Serialize)]
 struct Banner {
     edition: String,
-    csrf: String,
+    csrf: Option<String>,
     title: String,
     dismiss: String,
     items: Vec<BannerItem>,
@@ -332,6 +332,7 @@ async fn load_notices(
     db: &PgPool,
     lang: &'static str,
     session: &BrowserSession,
+    passive: bool,
 ) -> Result<Option<Banner>, Error> {
     let labels = Labels(lang);
     let mut tx = snapshot(db).await?;
@@ -379,15 +380,26 @@ async fn load_notices(
 
     Ok(Some(Banner {
         edition,
-        csrf: session.csrf_token().await?,
+        csrf: if passive {
+            session.existing_csrf_token().await
+        } else {
+            Some(session.csrf_token().await?)
+        },
         title: labels.get("banner-title"),
         dismiss: labels.get("banner-dismiss"),
         items,
     }))
 }
 
+#[derive(Deserialize)]
+struct NoticesQuery {
+    #[serde(default)]
+    passive: bool,
+}
+
 async fn notices(
     Path(lang): Path<String>,
+    Query(query): Query<NoticesQuery>,
     State(site): State<Site>,
     Extension(session): Extension<BrowserSession>,
 ) -> Response {
@@ -395,7 +407,7 @@ async fn notices(
         return StatusCode::NOT_FOUND.into_response();
     };
     localized(
-        match load_notices(&site.db, lang, &session).await {
+        match load_notices(&site.db, lang, &session, query.passive).await {
             Ok(Some(banner)) => Json(banner).into_response(),
             Ok(None) => StatusCode::NO_CONTENT.into_response(),
             Err(error) => failure(error, lang),

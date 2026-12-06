@@ -40,8 +40,9 @@
       <p>{{ self.text("test-help") }}</p>
       <label class="op-field">{{ self.text("test-language") }}
         <select class="op-input" name="locale">
-          <option value="pl"{% if lang == "pl" %} selected{% endif %}>{{ self.text("polish") }}</option>
-          <option value="en"{% if lang == "en" %} selected{% endif %}>{{ self.text("english") }}</option>
+          {% for (code, label) in [("pl", "polish"), ("en", "english")] %}
+          <option value="{{ code }}"{% if *code == lang %} selected{% endif %}>{{ self.text(label) }}</option>
+          {% endfor %}
         </select>
       </label>
       <div><button class="op-button op-button--secondary" type="submit">{{ self.text("test") }}</button></div>

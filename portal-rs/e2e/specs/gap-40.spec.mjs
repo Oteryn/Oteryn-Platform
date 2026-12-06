@@ -118,7 +118,11 @@ test('Premium expiry and receipts after a settled Store purchase', async ({ page
     await expect(page.locator('article time').last()).toHaveAttribute('datetime', expiry);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
-    await page.getByRole('link', { name: polish ? 'Płatności' : 'Payments' }).click();
+    const payments = page.locator('nav[data-panel="player"]').getByRole('link', {
+      name: polish ? 'Płatności' : 'Payments', exact: true,
+    });
+    await expect(payments).toHaveAttribute('href', `/${lang}/panel/payments`);
+    await payments.click();
     const invoicePath = `/${lang}/panel/payments/receipts/${invoice.id}`;
     await page.locator(`main a[href="${invoicePath}"]`).click();
     await expect(page.locator('main article')).toContainText(topup.payment_intent_id);

@@ -350,18 +350,19 @@ async fn postgres_operator_contributions_require_staff_guards()
         // Use the same configured composition as serve, with the real publisher.
         let publication_config = |key: &str| match key {
             "OTERYN_WORLD_ENABLED" => Some("true".into()),
+            "OTERYN_COLLECTION_SETS_ENABLED" => None,
             _ => lookup(key),
         };
         let publication_app =
             operator_routes::mount_configured(Router::new(), pool.clone(), &publication_config)?;
-        let publish = async |app: Router, host: &str, token: &str, payload: &str| {
+        let publish = async |app: Router, host: &str, token: &str, payload: String| {
             let request = Request::post("/admin/puzzles/publish")
                 .header(header::HOST, host)
                 .header(header::ORIGIN, "https://staff.example.invalid")
                 .header(header::COOKIE, &cookie)
                 .header("x-csrf-token", token)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(payload.to_owned()))?;
+                .body(Body::from(payload))?;
             Ok::<_, Box<dyn std::error::Error>>(app.oneshot(request).await?)
         };
         let world = uuid::Uuid::now_v7();
@@ -386,7 +387,7 @@ async fn postgres_operator_contributions_require_staff_guards()
         let day: time::Date = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date + 1")
             .fetch_one(&pool)
             .await?;
-        let payload = serde_json::json!({
+        let document = serde_json::json!({
             "day": day.to_string(),
             "definition": {
                 "kind": "quiz", "world_version": world,
@@ -398,46 +399,49 @@ async fn postgres_operator_contributions_require_staff_guards()
                 ],
                 "correct_choice": 1
             }
-        })
-        .to_string();
+        });
+        let payload = document.to_string();
         let staff_host = "staff.example.invalid";
-        let off = |key: &str| {
-            if key == "OTERYN_DAILY_PUZZLES_ENABLED" {
-                None
-            } else {
-                publication_config(key)
-            }
-        };
-        let disabled = operator_routes::mount_configured(Router::new(), pool.clone(), &off)?;
+        let submit = |token, body| publish(publication_app.clone(), staff_host, token, body);
+        for flag in ["OTERYN_DAILY_PUZZLES_ENABLED", "OTERYN_WORLD_ENABLED"] {
+            let off = |key: &str| if key == flag { None } else { publication_config(key) };
+            let disabled = operator_routes::mount_configured(Router::new(), pool.clone(), &off)?;
+            assert_eq!(
+                publish(disabled, staff_host, &csrf, payload.clone()).await?.status(),
+                StatusCode::NOT_FOUND
+            );
+        }
         assert_eq!(
-            publish(disabled, staff_host, &csrf, &payload).await?.status(),
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            publish(publication_app.clone(), "public.example.invalid", &csrf, &payload)
-                .await?
-                .status(),
+            publish(publication_app.clone(), "public.example.invalid", &csrf, payload.clone())
+                .await?.status(),
             StatusCode::NOT_FOUND
         );
         // The fixture continues to have only event/catalog grants here.
-        assert_eq!(
-            publish(publication_app.clone(), staff_host, &csrf, &payload).await?.status(),
-            StatusCode::FORBIDDEN
-        );
+        assert_eq!(submit(&csrf, payload.clone()).await?.status(), StatusCode::FORBIDDEN);
         sqlx::query("INSERT INTO role_permissions (role_id,permission) VALUES ($1,$2)")
             .bind(role)
             .bind(Permission::PublishWiki.as_str())
             .execute(&pool)
             .await?;
+        assert_eq!(submit("", payload.clone()).await?.status(), StatusCode::FORBIDDEN);
         assert_eq!(
-            publish(publication_app.clone(), staff_host, "", &payload).await?.status(),
-            StatusCode::FORBIDDEN
-        );
-        let invalid_date = payload.replace(&day.to_string(), "not-a-date");
-        assert_eq!(
-            publish(publication_app.clone(), staff_host, &csrf, &invalid_date).await?.status(),
+            submit(&csrf, payload.replace(&day.to_string(), "not-a-date")).await?.status(),
             StatusCode::BAD_REQUEST
         );
+        let mut duplicate_choice = document;
+        duplicate_choice["definition"]["choices"][1]["source"] =
+            serde_json::json!({"kind":"items","key":"ore"});
+        assert_eq!(
+            submit(&csrf, duplicate_choice.to_string()).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let mut held = pool.begin().await?;
+        oteryn_minigames::puzzles::Puzzles::lock_publication_day(&mut held, day).await?;
+        assert_eq!(
+            submit(&csrf, payload.clone()).await?.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        held.rollback().await?;
         // A failed publication audit must roll back the puzzle insert.
         sqlx::query(
             "ALTER TABLE audit_log ADD CONSTRAINT test_reject_puzzle_audit
@@ -446,7 +450,7 @@ async fn postgres_operator_contributions_require_staff_guards()
         .execute(&pool)
         .await?;
         assert_eq!(
-            publish(publication_app.clone(), staff_host, &csrf, &payload)
+            submit(&csrf, payload.clone())
                 .await?
                 .status(),
             StatusCode::SERVICE_UNAVAILABLE
@@ -454,15 +458,12 @@ async fn postgres_operator_contributions_require_staff_guards()
         sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT test_reject_puzzle_audit")
             .execute(&pool)
             .await?;
-        let response = publish(publication_app.clone(), staff_host, &csrf, &payload).await?;
+        let response = submit(&csrf, payload.clone()).await?;
         assert_eq!(response.status(), StatusCode::CREATED);
-        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
-        let json: serde_json::Value = serde_json::from_slice(&body)?;
+        let json: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
         let id: uuid::Uuid = serde_json::from_value(json["id"].clone())?;
-        assert_eq!(
-            publish(publication_app, staff_host, &csrf, &payload).await?.status(),
-            StatusCode::CONFLICT
-        );
+        assert_eq!(submit(&csrf, payload).await?.status(), StatusCode::CONFLICT);
         let ids: Vec<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM puzzles_daily")
             .fetch_all(&pool)
             .await?;

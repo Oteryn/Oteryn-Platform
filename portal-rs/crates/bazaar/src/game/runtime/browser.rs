@@ -28,7 +28,7 @@ struct Card {
     kind: String,
     state: String,
     price: i64,
-    currency: String,
+    currency_key: &'static str,
     owner: bool,
     can_bid: bool,
     controls: ListingControls,
@@ -64,7 +64,7 @@ struct Payment {
 }
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title></head><body><header><a href=\"/{{ lang }}/bazaar\">{{ title }}</a> <a href=\"/{{ lang }}/bazaar/discovery\">{{ self.text(\"discovery-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar\">{{ own_label }}</a> <a href=\"/{{ lang }}/account/bazaar/sell\">{{ sell_label }}</a> <a href=\"/{{ lang }}/bazaar/history\">{{ self.history_text(\"history-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar/history\">{{ self.history_text(\"own-title\") }}</a></header><main><h1>{{ title }}</h1>{% if !message.is_empty() %}<p role=\"status\">{{ message }}</p>{% endif %}{% if create %}{% if character_listings %}{% include \"bazaar/listing_deposit_quote.html\" %}{% endif %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/sell\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\">{% if restricted_currency_pairs %}<input type=\"hidden\" name=\"currency\" value=\"PAIR\"><label>{{ self.text(\"auction-type\") }}<select name=\"kind\">{% if character_listings %}<option value=\"character-gold\">{{ character_label }} · {{ self.text(\"gold\") }}</option>{% endif %}<option value=\"item-coins\">{{ item_label }} · {{ self.text(\"coins\") }}</option><option value=\"item-gold\">{{ item_label }} · {{ self.text(\"gold\") }}</option></select></label>{% if character_listings %}<p>{{ self.text(\"character-coins-unavailable\") }}</p>{% endif %}{% else %}<label>{{ kind_label }}<select name=\"kind\">{% if character_listings %}<option value=\"character\">{{ character_label }}</option>{% endif %}<option value=\"item\">{{ item_label }}</option></select></label>{% endif %}<label>{{ world_label }}<input required name=\"world_id\"></label><label>{{ character_label }} ID<input required name=\"seller_character_id\"></label><label>{{ asset_label }}<input required name=\"asset_id\"></label><label>{{ revision_label }}<input name=\"expected_revision\" required value=\"7\"></label><label>{{ quantity_label }}<input name=\"quantity\" required type=\"number\" min=\"1\" value=\"1\"></label><label>{{ definition_label }}<input name=\"definition_key\" value=\"item\"></label><label>{{ version_label }}<input name=\"definition_revision\" value=\"v1\"></label>{% if !restricted_currency_pairs %}<label>{{ currency_label }}<select name=\"currency\"><option value=\"COINS\">{{ self.text(\"coins\") }}</option><option value=\"GOLD\">{{ self.text(\"gold\") }}</option></select></label>{% endif %}<label>{{ price_label }}<input name=\"starting_bid\" required type=\"number\" min=\"1\"></label><label>{{ days_label }}<input name=\"duration_days\" required type=\"number\" min=\"1\" max=\"14\" value=\"1\"></label><label><input type=\"checkbox\" name=\"publish_snapshot\" value=\"true\" required>{{ consent_label }}</label><button type=\"submit\">{{ sell_label }}</button></form>{% endif %}{% for card in cards %}<article data-listing=\"{{ card.id }}\" data-state=\"{{ card.state }}\"><h2><a href=\"/{{ lang }}/bazaar/{{ card.id }}\">{{ card.name }}</a></h2><p>{% if card.kind == \"character\" %}{{ character_label }}{% else %}{{ item_label }}{% endif %} · {{ card.price }} {{ card.currency }}</p><p role=\"status\">{% if card.state == \"annulled\" %}{{ self.text(\"payment-annulled\") }}{% elif card.state == \"payment_expired\" %}{{ self.text(\"payment-expired\") }}{% elif card.state == \"returning\" %}{{ self.text(\"auction-returning\") }}{% elif card.state == \"closing\" %}{{ self.text(\"auction-closing\") }}{% elif card.state == \"awaiting_payment\" %}{{ self.text(\"payment-awaiting\") }}{% elif card.refused %}{{ refused_label }}{% elif card.cancelled %}{{ cancelled_label }}{% elif card.state == \"finalizing\" %}{{ self.text(\"finalizing\") }}{% elif card.completed %}{{ complete_label }}{% elif card.state == \"active\" %}{{ active_label }}{% else %}{{ pending_label }}{% endif %}</p><p>{{ self.text(\"deadline\") }}: {{ card.ends_at }}</p>{% include \"bazaar/auction_payment.html\" %}{% if let Some((label, amount)) = card.deposit %}<p>{{ self.text(label) }}: {{ amount }} {{ self.text(\"deposit-coins\") }}</p>{% endif %}{% if detail %}{% if let Some(snapshot) = card.snapshot %}<dl><dt>{{ self.text(\"world\") }}</dt><dd>{{ snapshot.world }}</dd><dt>{{ self.text(\"level\") }}</dt><dd>{{ snapshot.level }}</dd><dt>{{ self.text(\"vocation\") }}</dt><dd>{{ snapshot.vocation }}</dd><dt>{{ self.text(\"health\") }}</dt><dd>{{ snapshot.health }}</dd><dt>{{ self.text(\"health_max\") }}</dt><dd>{{ snapshot.health_max }}</dd><dt>{{ self.text(\"mana\") }}</dt><dd>{{ snapshot.mana }}</dd><dt>{{ self.text(\"mana_max\") }}</dt><dd>{{ snapshot.mana_max }}</dd><dt>{{ self.text(\"capacity_centi_oz\") }}</dt><dd>{{ snapshot.capacity_centi_oz }}</dd><dt>{{ self.text(\"speed\") }}</dt><dd>{{ snapshot.speed }}</dd><dt>{{ self.text(\"experience\") }}</dt><dd>{{ snapshot.experience }}</dd><dt>{{ self.text(\"snapshot_hash\") }}</dt><dd>{{ snapshot.snapshot_hash }}</dd><dt>{{ self.text(\"captured_at\") }}</dt><dd><time data-unix=\"{{ snapshot.captured_at }}\">{{ self.timestamp(snapshot.captured_at) }}</time></dd>{% if let Some(value) = snapshot.created_at %}<dt>{{ self.text(\"created_at\") }}</dt><dd>{{ self.timestamp(value) }}</dd>{% endif %}{% if let Some(value) = snapshot.world_transfer_eligible %}<dt>{{ self.text(\"world_transfer_eligible\") }}</dt><dd>{{ value }}</dd>{% endif %}</dl><h3>{{ self.text(\"skills\") }}</h3><ul>{% for skill in snapshot.skills %}<li>{{ skill.key }}: {{ skill.level }} ({{ self.progress(skill.progress_bps) }})</li>{% endfor %}</ul><ul>{% for value in snapshot.blessings %}<li>{{ value }}</li>{% endfor %}</ul>{% if let Some(values) = snapshot.outfits %}<section><h3>{{ self.text(\"outfits\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.mounts %}<section><h3>{{ self.text(\"mounts\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.achievements %}<section><h3>{{ self.text(\"achievements\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.quests %}<section><h3>{{ self.text(\"quests\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.items %}<section><h3>{{ self.text(\"items\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.quantity }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.store_grants %}<section><h3>{{ self.text(\"store_grants\") }}</h3><ul>{% for value in values %}<li>{{ value }}</li>{% endfor %}</ul></section>{% endif %}{% endif %}{% if let Some(item) = card.publication %}<dl><dt>{{ quantity_label }}</dt><dd>{{ card.quantity }}</dd>{% for (key,value) in item.attributes %}<dt>{{ self.text(key) }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}{% endif %}{% if can_report %}<p><a href=\"/{{ lang }}/account/bazaar/{{ card.id }}/report\">{{ self.report_label() }}</a></p>{% endif %}{% if detail && (card.controls.resume || card.controls.can_cancel()) %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/control\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\">{% if card.controls.resume %}<button name=\"action\" value=\"resume\">{{ resume_label }}</button>{% endif %}{% if card.controls.can_cancel() %}<button name=\"action\" value=\"cancel\">{{ cancel_label }}</button>{% endif %}</form>{% endif %}{% if detail && card.can_bid %}<form method=\"post\" action=\"{% if card.currency == \"Coins\" && oteryn_wallet::op_auth::enabled() %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/bids{% endif %}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ destination_label }}<input name=\"buyer_character_id\" required></label><label>{{ maximum_label }}<input name=\"maximum\" type=\"number\" min=\"1\" required></label><button type=\"submit\"{% if card.currency == \"Coins\" && oteryn_wallet::op_auth::enabled() %} name=\"action\" value=\"bid\"{% endif %}>{{ bid_label }}</button></form>{% endif %}</article>{% endfor %}{% if !next.is_empty() %}<a rel=\"next\" href=\"?before={{ next }}\">{{ self.text(\"next\") }}</a>{% endif %}</main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title></head><body><header><a href=\"/{{ lang }}/bazaar\">{{ title }}</a> <a href=\"/{{ lang }}/bazaar/discovery\">{{ self.text(\"discovery-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar\">{{ own_label }}</a> <a href=\"/{{ lang }}/account/bazaar/sell\">{{ sell_label }}</a> <a href=\"/{{ lang }}/bazaar/history\">{{ self.history_text(\"history-title\") }}</a> <a href=\"/{{ lang }}/account/bazaar/history\">{{ self.history_text(\"own-title\") }}</a></header><main><h1>{{ title }}</h1>{% if !message.is_empty() %}<p role=\"status\">{{ message }}</p>{% endif %}{% if create %}{% if character_listings %}{% include \"bazaar/listing_deposit_quote.html\" %}{% endif %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/sell\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\">{% if restricted_currency_pairs %}<input type=\"hidden\" name=\"currency\" value=\"PAIR\"><label>{{ self.text(\"auction-type\") }}<select name=\"kind\">{% if character_listings %}<option value=\"character-gold\">{{ character_label }} · {{ self.text(\"gold\") }}</option>{% endif %}<option value=\"item-coins\">{{ item_label }} · {{ self.text(\"coins\") }}</option><option value=\"item-gold\">{{ item_label }} · {{ self.text(\"gold\") }}</option></select></label>{% if character_listings %}<p>{{ self.text(\"character-coins-unavailable\") }}</p>{% endif %}{% else %}<label>{{ kind_label }}<select name=\"kind\">{% if character_listings %}<option value=\"character\">{{ character_label }}</option>{% endif %}<option value=\"item\">{{ item_label }}</option></select></label>{% endif %}<label>{{ world_label }}<input required name=\"world_id\"></label><label>{{ character_label }} ID<input required name=\"seller_character_id\"></label><label>{{ asset_label }}<input required name=\"asset_id\"></label><label>{{ revision_label }}<input name=\"expected_revision\" required value=\"7\"></label><label>{{ quantity_label }}<input name=\"quantity\" required type=\"number\" min=\"1\" value=\"1\"></label><label>{{ definition_label }}<input name=\"definition_key\" value=\"item\"></label><label>{{ version_label }}<input name=\"definition_revision\" value=\"v1\"></label>{% if !restricted_currency_pairs %}<label>{{ currency_label }}<select name=\"currency\"><option value=\"COINS\">{{ self.text(\"coins\") }}</option><option value=\"GOLD\">{{ self.text(\"gold\") }}</option></select></label>{% endif %}<label>{{ price_label }}<input name=\"starting_bid\" required type=\"number\" min=\"1\"></label><label>{{ days_label }}<input name=\"duration_days\" required type=\"number\" min=\"1\" max=\"14\" value=\"1\"></label><label><input type=\"checkbox\" name=\"publish_snapshot\" value=\"true\" required>{{ consent_label }}</label><button type=\"submit\">{{ sell_label }}</button></form>{% endif %}{% for card in cards %}<article data-listing=\"{{ card.id }}\" data-state=\"{{ card.state }}\"><h2><a href=\"/{{ lang }}/bazaar/{{ card.id }}\">{{ card.name }}</a></h2><p>{% if card.kind == \"character\" %}{{ character_label }}{% else %}{{ item_label }}{% endif %} · {{ card.price }} {{ self.text(card.currency_key) }}</p><p role=\"status\">{% if card.state == \"annulled\" %}{{ self.text(\"payment-annulled\") }}{% elif card.state == \"payment_expired\" %}{{ self.text(\"payment-expired\") }}{% elif card.state == \"returning\" %}{{ self.text(\"auction-returning\") }}{% elif card.state == \"closing\" %}{{ self.text(\"auction-closing\") }}{% elif card.state == \"awaiting_payment\" %}{{ self.text(\"payment-awaiting\") }}{% elif card.refused %}{{ refused_label }}{% elif card.cancelled %}{{ cancelled_label }}{% elif card.state == \"finalizing\" %}{{ self.text(\"finalizing\") }}{% elif card.completed %}{{ complete_label }}{% elif card.state == \"active\" %}{{ active_label }}{% else %}{{ pending_label }}{% endif %}</p><p>{{ self.text(\"deadline\") }}: {{ card.ends_at }}</p>{% include \"bazaar/auction_payment.html\" %}{% if let Some((label, amount)) = card.deposit %}<p>{{ self.text(label) }}: {{ amount }} {{ self.text(\"deposit-coins\") }}</p>{% endif %}{% if detail %}{% if let Some(snapshot) = card.snapshot %}<dl><dt>{{ self.text(\"world\") }}</dt><dd>{{ snapshot.world }}</dd><dt>{{ self.text(\"level\") }}</dt><dd>{{ snapshot.level }}</dd><dt>{{ self.text(\"vocation\") }}</dt><dd>{{ snapshot.vocation }}</dd><dt>{{ self.text(\"health\") }}</dt><dd>{{ snapshot.health }}</dd><dt>{{ self.text(\"health_max\") }}</dt><dd>{{ snapshot.health_max }}</dd><dt>{{ self.text(\"mana\") }}</dt><dd>{{ snapshot.mana }}</dd><dt>{{ self.text(\"mana_max\") }}</dt><dd>{{ snapshot.mana_max }}</dd><dt>{{ self.text(\"capacity_centi_oz\") }}</dt><dd>{{ snapshot.capacity_centi_oz }}</dd><dt>{{ self.text(\"speed\") }}</dt><dd>{{ snapshot.speed }}</dd><dt>{{ self.text(\"experience\") }}</dt><dd>{{ snapshot.experience }}</dd><dt>{{ self.text(\"snapshot_hash\") }}</dt><dd>{{ snapshot.snapshot_hash }}</dd><dt>{{ self.text(\"captured_at\") }}</dt><dd><time data-unix=\"{{ snapshot.captured_at }}\">{{ self.timestamp(snapshot.captured_at) }}</time></dd>{% if let Some(value) = snapshot.created_at %}<dt>{{ self.text(\"created_at\") }}</dt><dd>{{ self.timestamp(value) }}</dd>{% endif %}{% if let Some(value) = snapshot.world_transfer_eligible %}<dt>{{ self.text(\"world_transfer_eligible\") }}</dt><dd>{{ value }}</dd>{% endif %}</dl><h3>{{ self.text(\"skills\") }}</h3><ul>{% for skill in snapshot.skills %}<li>{{ skill.key }}: {{ skill.level }} ({{ self.progress(skill.progress_bps) }})</li>{% endfor %}</ul><ul>{% for value in snapshot.blessings %}<li>{{ value }}</li>{% endfor %}</ul>{% if let Some(values) = snapshot.outfits %}<section><h3>{{ self.text(\"outfits\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.mounts %}<section><h3>{{ self.text(\"mounts\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.achievements %}<section><h3>{{ self.text(\"achievements\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.quests %}<section><h3>{{ self.text(\"quests\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.value }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.items %}<section><h3>{{ self.text(\"items\") }}</h3><ul>{% for value in values %}<li>{{ value.key }}: {{ value.quantity }}</li>{% endfor %}</ul></section>{% endif %}{% if let Some(values) = snapshot.store_grants %}<section><h3>{{ self.text(\"store_grants\") }}</h3><ul>{% for value in values %}<li>{{ value }}</li>{% endfor %}</ul></section>{% endif %}{% endif %}{% if let Some(item) = card.publication %}<dl><dt>{{ quantity_label }}</dt><dd>{{ card.quantity }}</dd>{% for (key,value) in item.attributes %}<dt>{{ self.text(key) }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>{% endif %}{% endif %}{% if can_report %}<p><a href=\"/{{ lang }}/account/bazaar/{{ card.id }}/report\">{{ self.report_label() }}</a></p>{% endif %}{% if detail && (card.controls.resume || card.controls.can_cancel()) %}<form method=\"post\" action=\"/{{ lang }}/account/bazaar/{{ card.id }}/control\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\">{% if card.controls.resume %}<button name=\"action\" value=\"resume\">{{ resume_label }}</button>{% endif %}{% if card.controls.can_cancel() %}<button name=\"action\" value=\"cancel\">{{ cancel_label }}</button>{% endif %}</form>{% endif %}{% if detail && card.can_bid %}<form method=\"post\" action=\"{% if card.currency_key == \"coins\" && oteryn_wallet::op_auth::enabled() %}/{{ lang }}/shop/authorize-auction/{{ card.id }}{% else %}/{{ lang }}/account/bazaar/{{ card.id }}/bids{% endif %}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><input type=\"hidden\" name=\"request_id\" value=\"{{ request }}\"><label>{{ destination_label }}<input name=\"buyer_character_id\" required></label><label>{{ maximum_label }}<input name=\"maximum\" type=\"number\" min=\"1\" required></label><button type=\"submit\"{% if card.currency_key == \"coins\" && oteryn_wallet::op_auth::enabled() %} name=\"action\" value=\"bid\"{% endif %}>{{ bid_label }}</button></form>{% endif %}</article>{% endfor %}{% if !next.is_empty() %}<a rel=\"next\" href=\"?before={{ next }}\">{{ self.text(\"next\") }}</a>{% endif %}</main></body></html>",
     ext = "html",
     config = "src/characters/askama.toml"
 )]
@@ -108,7 +108,7 @@ struct Page<'a> {
     cards: Vec<Card>,
     next: String,
 }
-fn translated(lang: &str, key: &str) -> String {
+pub(crate) fn translated(lang: &str, key: &str) -> String {
     translated_args(lang, key, None)
 }
 fn translated_args(lang: &str, key: &str, args: Option<&fluent_bundle::FluentArgs<'_>>) -> String {
@@ -140,6 +140,9 @@ impl<'a> Page<'a> {
 
     fn text(&self, key: &str) -> String {
         translated(self.lang, key)
+    }
+    fn payment_currency(&self, key: &str) -> String {
+        self.text(if key == "gold" { "gold" } else { "coins" })
     }
     fn progress(&self, bps: &u16) -> String {
         format!("{}.{:02}%", bps / 100, bps % 100)
@@ -260,6 +263,13 @@ fn failure(lang: &str, e: Error) -> Response {
             _ => StatusCode::FORBIDDEN,
         },
     )
+}
+fn form_failure(lang: &str, rejection: axum::extract::rejection::FormRejection) -> Response {
+    if rejection.status() == StatusCode::UNPROCESSABLE_ENTITY {
+        failure(lang, Error::Invalid)
+    } else {
+        rejection.into_response()
+    }
 }
 fn locale(lang: &str) -> Result<(), Error> {
     if matches!(lang, "pl" | "en") {
@@ -546,12 +556,11 @@ impl Runtime {
                     format!("{:?}", row.state).to_ascii_lowercase()
                 },
                 price: row.price,
-                currency: if row.currency == Currency::Gold {
-                    "Gold"
+                currency_key: if row.currency == Currency::Gold {
+                    "gold"
                 } else {
-                    "Coins"
-                }
-                .into(),
+                    "coins"
+                },
                 owner,
                 can_bid,
                 controls,
@@ -770,6 +779,12 @@ impl CatalogueQuery {
             .transpose()
     }
 }
+fn invalid_catalogue_cursor(lang: &str) -> Response {
+    let mut response = failure(lang, Error::Invalid);
+    *response.status_mut() = StatusCode::BAD_REQUEST;
+    response
+}
+
 async fn index(
     Query(query): Query<CatalogueQuery>,
     HttpState(runtime): HttpState<Runtime>,
@@ -782,7 +797,7 @@ async fn index(
     let mut page = Page::new(&lang);
     let cursor = match query.cursor() {
         Ok(c) => c,
-        Err(e) => return failure(&lang, e),
+        Err(_) => return invalid_catalogue_cursor(&lang),
     };
     match runtime
         .cards(session.account_id().await, None, false, cursor)
@@ -1652,7 +1667,7 @@ async fn own(
     let mut page = Page::new(&lang);
     let cursor = match query.cursor() {
         Ok(c) => c,
-        Err(e) => return failure(&lang, e),
+        Err(_) => return invalid_catalogue_cursor(&lang),
     };
     match runtime.cards(Some(actor), None, true, cursor).await {
         Ok((cards, next)) => {
@@ -1811,11 +1826,15 @@ async fn bid(
     HttpState(runtime): HttpState<Runtime>,
     Path((lang, id)): Path<(String, Uuid)>,
     Extension(session): Extension<BrowserSession>,
-    BrowserForm(input): BrowserForm<Bid>,
+    input: Result<BrowserForm<Bid>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     if let Err(e) = locale(&lang) {
         return failure("en", e);
     }
+    let BrowserForm(input) = match input {
+        Ok(form) => form,
+        Err(rejection) => return form_failure(&lang, rejection),
+    };
     let Some(actor) = session.account_id().await else {
         return failure(&lang, Error::Denied);
     };
@@ -1923,11 +1942,15 @@ async fn control(
     Path((lang, id)): Path<(String, Uuid)>,
     Extension(session): Extension<BrowserSession>,
     headers: HeaderMap,
-    BrowserForm(input): BrowserForm<Control>,
+    input: Result<BrowserForm<Control>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     if let Err(e) = locale(&lang) {
         return failure("en", e);
     }
+    let BrowserForm(input) = match input {
+        Ok(form) => form,
+        Err(rejection) => return form_failure(&lang, rejection),
+    };
     let Some(actor) = session.account_id().await else {
         return failure(&lang, Error::Denied);
     };
@@ -2126,12 +2149,12 @@ mod catalogue_tests {
             render(&db, Some(buyer), "pl").await?,
         );
         Arc::make_mut(&mut db.runtime.config).coin_maturity = true;
-        for (lang, label, off) in [
-            ("en", "Bid reserve", off_en),
-            ("pl", "Rezerwacja oferty", off_pl),
+        for (lang, currency, label, off) in [
+            ("en", "Coins", "Bid reserve", off_en),
+            ("pl", "Coiny", "Rezerwacja oferty", off_pl),
         ] {
             let html = render(&db, Some(buyer), lang).await?;
-            assert!(html.contains(&format!("<dt>{label}</dt><dd>1500 Coins</dd>")));
+            assert!(html.contains(&format!("<dt>{label}</dt><dd>1500 {currency}</dd>")));
             assert!(!off.contains(label));
             assert!(!render(&db, Some(seller), lang).await?.contains(label));
             assert!(!render(&db, None, lang).await?.contains(label));
@@ -2148,23 +2171,25 @@ mod catalogue_tests {
         .bind(uid("55"))
         .execute(&db.pool)
         .await?;
-        for (lang, applied, due, deadline) in [
+        for (lang, currency, applied, due, deadline) in [
             (
                 "en",
+                "Coins",
                 "Bid reserve applied",
                 "Amount due",
                 "Payment deadline (UTC)",
             ),
             (
                 "pl",
+                "Coiny",
                 "Wykorzystana rezerwa licytacji",
                 "Kwota do zapłaty",
                 "Termin płatności (UTC)",
             ),
         ] {
             let html = render(&db, Some(buyer), lang).await?;
-            assert!(html.contains(&format!("<dt>{applied}</dt>\n  <dd>1500 Coins</dd>")));
-            assert!(html.contains(&format!("<dt>{due}</dt>\n  <dd>8500 Coins</dd>")));
+            assert!(html.contains(&format!("<dt>{applied}</dt>\n  <dd>1500 {currency}</dd>")));
+            assert!(html.contains(&format!("<dt>{due}</dt>\n  <dd>8500 {currency}</dd>")));
             assert!(html.contains(deadline));
             assert!(html.contains(r#"datetime="2090-01-03T12:30:00Z""#));
             assert!(!render(&db, Some(seller), lang).await?.contains(deadline));
@@ -2242,9 +2267,10 @@ mod catalogue_tests {
         .await?;
         tx.commit().await?;
 
-        for (lang, commission, rate, transferable, pending, date) in [
+        for (lang, currency, commission, rate, transferable, pending, date) in [
             (
                 "en",
+                "Coins",
                 "Commission",
                 "rate",
                 "Transferable proceeds",
@@ -2253,6 +2279,7 @@ mod catalogue_tests {
             ),
             (
                 "pl",
+                "Coiny",
                 "Prowizja",
                 "stawka",
                 "Wpływy do przekazania",
@@ -2262,14 +2289,14 @@ mod catalogue_tests {
         ] {
             let html = render(&db, Some(seller), lang).await?;
             let commission_row =
-                format!("<p><span>{commission}: 1000 Coins</span> ({rate} 10%)</p>");
+                format!("<p><span>{commission}: 1000 {currency}</span> ({rate} 10%)</p>");
             assert!(
                 html.replace(['\u{2068}', '\u{2069}'], "")
                     .contains(&commission_row)
             );
-            assert!(html.contains(&format!("<dt>{transferable}</dt><dd>5400 Coins</dd>")));
-            assert!(html.contains(&format!("<dt>{pending}</dt><dd>3600 Coins</dd>")));
-            assert!(html.contains(&format!("<dt>{date}</dt><dd>3600 Coins</dd>")));
+            assert!(html.contains(&format!("<dt>{transferable}</dt><dd>5400 {currency}</dd>")));
+            assert!(html.contains(&format!("<dt>{pending}</dt><dd>3600 {currency}</dd>")));
+            assert!(html.contains(&format!("<dt>{date}</dt><dd>3600 {currency}</dd>")));
             assert!(!render(&db, Some(buyer), lang).await?.contains(pending));
             assert!(matches!(
                 render(&db, None, lang).await,
@@ -3199,6 +3226,77 @@ mod catalogue_tests {
         let (_, body) = discovery_request(&db, "", Some(&seller), None).await?;
         assert!(!body.contains("Private swords"));
         db.end().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_catalogue_cursors_are_bad_requests() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for before in [
+            "unknown",
+            "1:unknown",
+            "invalid:019b0760-0000-7000-8000-000000000001",
+        ] {
+            let query = CatalogueQuery {
+                before: Some(before.into()),
+            };
+            assert!(matches!(query.cursor(), Err(Error::Invalid)));
+        }
+        for (lang, message) in [
+            (
+                "en",
+                "This request was refused. Check your account and the asset details.",
+            ),
+            (
+                "pl",
+                "Prośba została odrzucona. Sprawdź konto i dane obiektu.",
+            ),
+        ] {
+            let response = invalid_catalogue_cursor(lang);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), 65536).await?;
+            let html = std::str::from_utf8(&body)?;
+            assert!(html.contains(&format!("lang=\"{lang}\"")));
+            assert!(html.contains(message));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_bid_and_control_forms_keep_browser_locale()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::{
+            body::{Body, to_bytes},
+            extract::FromRequest,
+            http::Request,
+        };
+
+        let form = |body: String| {
+            Request::post("/")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(body))
+        };
+        let id = Uuid::now_v7();
+        let bid = BrowserForm::<Bid>::from_request(
+            form(format!(
+                "request_id={id}&buyer_character_id={id}&maximum=bad"
+            ))?,
+            &(),
+        )
+        .await;
+        let control =
+            BrowserForm::<Control>::from_request(form("request_id=bad&action=resume".into())?, &())
+                .await;
+        let errors = [
+            bid.err().ok_or("invalid bid form accepted")?,
+            control.err().ok_or("invalid control form accepted")?,
+        ];
+        for (rejection, lang) in errors.into_iter().zip(["en", "pl"]) {
+            let response = form_failure(lang, rejection);
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = to_bytes(response.into_body(), 262_144).await?;
+            assert!(std::str::from_utf8(&body)?.contains(&translated(lang, "denied")));
+        }
         Ok(())
     }
 

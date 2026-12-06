@@ -2,7 +2,6 @@
 
 use axum::{
     Router,
-    body::Body,
     extract::{Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -11,6 +10,10 @@ use axum::{
 };
 
 use crate::AppState;
+
+pub(crate) const HSTS: &str = "max-age=63072000; includeSubDomains";
+pub(crate) const PERMISSIONS: &str = "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
+pub(crate) const REFERRER: &str = "strict-origin-when-cross-origin";
 
 /// Per-response script nonce. Handlers may read this request extension.
 #[derive(Clone, Debug)]
@@ -51,8 +54,11 @@ pub(super) fn shop_fallback_routes() -> Router<AppState> {
 }
 
 async fn shop_fallback(request: Request) -> Response {
-    let lang = path_language(request.uri().path()).unwrap_or_else(|| negotiate(request.headers()));
-    oteryn_ui::shop_fallback(&request_chrome(&request, lang))
+    let lang = request_language(&request);
+    let mut chrome = request_chrome(&request, lang);
+    let other = &chrome.alternate_lang;
+    chrome.alternate_url = format!("/static/thais/shop-{other}.html?lang={other}");
+    oteryn_ui::shop_fallback(&chrome)
 }
 
 /// Build the public surface with explicit transport options.
@@ -81,12 +87,21 @@ pub enum Language {
     En,
 }
 impl Language {
+    /// Resolve the portal locale using the URL, preference cookie, then Accept-Language.
+    pub fn for_request(request: &Request) -> Self {
+        document_language(request.uri(), request.headers())
+    }
+
     /// BCP 47 language code for templates and response headers.
     pub fn code(self) -> &'static str {
         match self {
             Self::Pl => "pl",
             Self::En => "en",
         }
+    }
+    /// Resolve the browser language preference from its cookie or Accept-Language.
+    pub fn from_headers(headers: &HeaderMap) -> Self {
+        negotiate(headers)
     }
     /// Translate a message from the shared Fluent catalog.
     pub fn text(self, id: &str) -> String {
@@ -107,44 +122,43 @@ impl Language {
     }
 }
 
-pub(crate) fn negotiate(headers: &HeaderMap) -> Language {
-    for cookie in headers.get_all(header::COOKIE) {
-        if let Ok(cookie) = cookie.to_str() {
-            for part in cookie.split(';') {
-                if let Some(("portal_language", value)) = part.trim().split_once('=')
-                    && let Some(lang) = Language::parse(value)
-                {
-                    return lang;
-                }
-            }
-        }
+/// Resolve the preferred browser language from its locale cookie and headers.
+pub fn negotiate(headers: &HeaderMap) -> Language {
+    if oteryn_ui::preferred_language(headers) == "en" {
+        Language::En
+    } else {
+        Language::Pl
     }
-    let mut candidates = Vec::new();
-    if let Some(value) = headers
-        .get(header::ACCEPT_LANGUAGE)
-        .and_then(|v| v.to_str().ok())
+}
+
+/// Resolve the public document language before constructing portal chrome.
+pub fn document_language(uri: &axum::http::Uri, headers: &HeaderMap) -> Language {
+    if let Some(fallback) = shop_path_language(uri.path()) {
+        return query_language(uri)
+            .and_then(|lang| Language::parse(&lang))
+            .or_else(|| oteryn_ui::requested_language(headers).and_then(Language::parse))
+            .unwrap_or(fallback);
+    }
+    if let Some(lang) = path_language(uri.path()) {
+        return lang;
+    }
+    if (matches!(uri.path(), "/news" | "/today") || uri.path().starts_with("/news/"))
+        && let Some(lang) = query_language(uri)
     {
-        for (index, item) in value.split(',').enumerate() {
-            let mut parts = item.trim().split(';');
-            let tag = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
-            let quality = match parts.next() {
-                None => 1.0,
-                Some(q) => q
-                    .trim()
-                    .strip_prefix("q=")
-                    .and_then(|q| q.parse::<f32>().ok())
-                    .unwrap_or(0.0),
-            };
-            if quality > 0.0
-                && quality <= 1.0
-                && let Some(lang) = Language::parse(tag.split('-').next().unwrap_or_default())
-            {
-                candidates.push((quality, index, lang));
-            }
-        }
+        return Language::parse(&lang).unwrap_or(Language::Pl);
     }
-    candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    candidates.first().map_or(Language::Pl, |item| item.2)
+    negotiate(headers)
+}
+
+fn query_language(uri: &axum::http::Uri) -> Option<String> {
+    serde_urlencoded::from_str::<Vec<(String, String)>>(uri.query()?)
+        .ok()?
+        .into_iter()
+        .find_map(|(key, value)| (key == "lang").then_some(value))
+}
+
+pub(crate) fn request_language(request: &Request) -> Language {
+    document_language(request.uri(), request.headers())
 }
 
 fn message(lang: Language, id: &str) -> String {
@@ -197,17 +211,21 @@ pub(crate) async fn resolve(data: Option<HomeFuture>) -> oteryn_ui::HomeData {
     }
 }
 async fn localized_home(request: Request) -> Response {
-    let lang = path_language(request.uri().path()).unwrap_or_else(|| negotiate(request.headers()));
+    let lang = request_language(&request);
     let chrome = request_chrome(&request, lang);
     let data = home_data(&request, lang);
     drop(request);
     oteryn_ui::home(&chrome, &resolve(data).await)
 }
 pub(crate) fn path_language(path: &str) -> Option<Language> {
+    Language::parse(path.split('/').nth(1).unwrap_or_default())
+}
+
+pub(crate) fn shop_path_language(path: &str) -> Option<Language> {
     match path {
         "/static/thais/shop-pl.html" => Some(Language::Pl),
         "/static/thais/shop-en.html" => Some(Language::En),
-        _ => Language::parse(path.split('/').nth(1).unwrap_or_default()),
+        _ => None,
     }
 }
 async fn switch_language(Path(lang): Path<String>) -> Response {
@@ -224,24 +242,133 @@ async fn switch_language(Path(lang): Path<String>) -> Response {
     response
 }
 
-fn wants_json(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|accept| {
-            accept.split(',').any(|item| {
-                let mut parts = item.trim().split(';');
-                parts.next() == Some("application/json") && !parts.any(|p| p.trim() == "q=0")
-            })
-        })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ErrorRepresentation {
+    DefaultHtml,
+    Html,
+    Json,
+    Unacceptable,
+}
+
+fn split_media_header(value: &str, delimiter: char) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    let mut escaped = false;
+    value.split(move |character| {
+        if escaped {
+            escaped = false;
+        } else if quoted && character == '\\' {
+            escaped = true;
+        } else if character == '"' {
+            quoted = !quoted;
+        } else if !quoted && character == delimiter {
+            return true;
+        }
+        false
+    })
+}
+
+fn accepts_utf8(value: &str) -> bool {
+    let Some(quoted) = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
+        return value.eq_ignore_ascii_case("utf-8");
+    };
+    let mut bytes = quoted.bytes();
+    b"utf-8".iter().all(|expected| {
+        let actual = match bytes.next() {
+            Some(b'\\') => bytes.next(),
+            other => other,
+        };
+        actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+    }) && bytes.next().is_none()
+}
+
+pub(crate) fn error_representation(headers: &HeaderMap) -> ErrorRepresentation {
+    use ErrorRepresentation::*;
+    if !headers.contains_key(header::ACCEPT) {
+        return DefaultHtml;
+    }
+
+    let mut html = (0, false, 0.0_f32);
+    let mut json = (0, false, 0.0_f32);
+    'media_range: for item in headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| split_media_header(value, ','))
+    {
+        let mut parts = split_media_header(item, ';').map(str::trim);
+        let range = parts.next().unwrap_or_default();
+        let mut quality = 1.0;
+        let mut requires_utf8 = false;
+        for parameter in parts.filter(|part| !part.is_empty()) {
+            let Some((name, value)) = parameter.split_once('=') else {
+                continue 'media_range;
+            };
+            let (name, value) = (name.trim(), value.trim());
+            if name.eq_ignore_ascii_case("q") {
+                quality = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|q| (0.0..=1.0).contains(q))
+                    .unwrap_or(0.0);
+            } else if name.eq_ignore_ascii_case("charset") && accepts_utf8(value) {
+                requires_utf8 = true;
+            } else {
+                continue 'media_range;
+            }
+        }
+
+        // HTML emits charset=utf-8. JSON has no media-type parameters.
+        // Apply the most specific matching range, including a q=0 exclusion.
+        for (exact, range_type, score) in [
+            ("text/html", "text/*", &mut html),
+            ("application/json", "application/*", &mut json),
+        ] {
+            if requires_utf8 && exact != "text/html" {
+                continue;
+            }
+            let specificity = if range.eq_ignore_ascii_case(exact) {
+                3
+            } else if range.eq_ignore_ascii_case(range_type) {
+                2
+            } else if range == "*/*" {
+                1
+            } else {
+                continue;
+            };
+            if (specificity, requires_utf8, quality) > *score {
+                *score = (specificity, requires_utf8, quality);
+            }
+        }
+    }
+
+    match (html, json) {
+        ((_, _, 0.0), (_, _, 0.0)) => Unacceptable,
+        ((1, false, h), (1, false, j)) if h == j => DefaultHtml,
+        ((hs, hp, h), (js, jp, j)) if (h, hs, hp) > (j, js, jp) => Html,
+        _ => Json,
+    }
+}
+
+pub(crate) fn oauth_protocol_path(path: &str) -> bool {
+    matches!(path, "/oauth/authorize" | "/oauth/token")
+}
+
+/// Whether the browser shell owns the response for this path.
+pub(crate) fn browser_path(path: &str) -> bool {
+    !matches!(path, "/api" | "/internal" | "/oauth/token")
+        && !path.starts_with("/api/")
+        && !path.starts_with("/internal/")
 }
 
 async fn policy(mut request: Request, next: Next) -> Response {
-    let lang = path_language(request.uri().path()).unwrap_or_else(|| negotiate(request.headers()));
+    let lang = request_language(&request);
     let chrome = request_chrome(&request, lang);
-    let json = wants_json(request.headers());
+    let representation = error_representation(request.headers());
+    let json = matches!(representation, ErrorRepresentation::Json);
     let path = request.uri().path().to_owned();
-    let is_head = request.method() == axum::http::Method::HEAD;
     let mut random = [0_u8; 32];
     let nonce = if getrandom::fill(&mut random).is_ok() {
         random
@@ -262,48 +389,72 @@ async fn policy(mut request: Request, next: Next) -> Response {
         response = StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let status = response.status();
+    let form_refusal = !json
+        && response
+            .extensions()
+            .get::<crate::RenderedFormRefusal>()
+            .is_some();
     let registration_paused = !json
         && status == StatusCode::SERVICE_UNAVAILABLE
         && response
             .extensions()
             .get::<crate::register::PausedRegistration>()
             .is_some();
-    if !matches!(
-        path.as_str(),
-        oteryn_gameauth::locator::PATH
-            | "/internal/v1/game-auth/native-runtime-status"
-            | "/internal/v1/game-auth/native-scope-assignments"
-            | "/internal/v1/game-auth/native-scope-revocations"
-    ) && !registration_paused
-        && matches!(
+    if !oauth_protocol_path(&path)
+        && !matches!(
+            path.as_str(),
+            oteryn_gameauth::locator::PATH
+                | "/internal/v1/game-auth/native-runtime-status"
+                | "/internal/v1/game-auth/native-scope-assignments"
+                | "/internal/v1/game-auth/native-scope-revocations"
+        )
+        && !registration_paused
+        && (matches!(
             status.as_u16(),
             400 | 403 | 404 | 405 | 413 | 422 | 429 | 500 | 503
-        )
+        ) || (status == StatusCode::UNAUTHORIZED
+            && representation == ErrorRepresentation::Html
+            && browser_path(&path)))
+        && !form_refusal
         && !(status == StatusCode::UNPROCESSABLE_ENTITY
             && response.extensions().get::<crate::RenderedPage>().is_some())
+        && !(status == StatusCode::SERVICE_UNAVAILABLE
+            && !json
+            && response
+                .extensions()
+                .get::<crate::search::SourceUnavailable>()
+                .is_some())
     {
-        let mut replacement = if json {
-            let error = serde_json::json!({"status": status.as_u16(), "error": message(lang, &format!("error-{}-title", status.as_u16()))});
-            (status, axum::Json(error)).into_response()
-        } else {
-            response
+        let mut replacement = match representation {
+            ErrorRepresentation::Json => {
+                let error = serde_json::json!({"status": status.as_u16(), "error": message(lang, &format!("error-{}-title", status.as_u16()))});
+                (status, axum::Json(error)).into_response()
+            }
+            ErrorRepresentation::Html | ErrorRepresentation::DefaultHtml => response
                 .extensions()
                 .get::<oteryn_ui::RefusalMessage>()
                 .map_or_else(
                     || oteryn_ui::error(&chrome, status),
                     |message| oteryn_ui::error_with_message(&chrome, status, &message.0),
-                )
+                ),
+            ErrorRepresentation::Unacceptable => status.into_response(),
         };
         // Preserve protocol metadata, but discard internal content and entity headers.
-        for name in [header::ALLOW, header::RETRY_AFTER] {
+        for name in [
+            header::ALLOW,
+            header::RETRY_AFTER,
+            header::WWW_AUTHENTICATE,
+            header::CONTENT_SECURITY_POLICY,
+            header::REFERRER_POLICY,
+        ] {
             if let Some(value) = response.headers().get(&name) {
                 replacement.headers_mut().insert(name, value.clone());
             }
         }
-        for value in response.headers().get_all(header::SET_COOKIE) {
-            replacement
-                .headers_mut()
-                .append(header::SET_COOKIE, value.clone());
+        for name in [header::SET_COOKIE, header::CACHE_CONTROL] {
+            for value in response.headers().get_all(&name) {
+                replacement.headers_mut().append(&name, value.clone());
+            }
         }
         response = replacement;
     }
@@ -317,28 +468,29 @@ async fn policy(mut request: Request, next: Next) -> Response {
     };
     let headers = response.headers_mut();
     if let Ok(value) = HeaderValue::from_str(&csp) {
-        headers.insert(header::CONTENT_SECURITY_POLICY, value);
+        headers
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert(value);
     }
     headers.insert(
         header::STRICT_TRANSPORT_SECURITY,
-        HeaderValue::from_static("max-age=63072000; includeSubDomains"),
+        HeaderValue::from_static(HSTS),
     );
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static(if crate::verify::is_verification_path(&path) {
-            "no-referrer"
-        } else {
-            "strict-origin-when-cross-origin"
-        }),
-    );
-    headers.insert(
-        "permissions-policy",
-        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=(), usb=()"),
-    );
+    if crate::verify::is_verification_path(&path) {
+        headers.insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+    } else {
+        headers
+            .entry(header::REFERRER_POLICY)
+            .or_insert(HeaderValue::from_static(REFERRER));
+    }
+    headers.insert("permissions-policy", HeaderValue::from_static(PERMISSIONS));
     headers.insert(
         "cross-origin-opener-policy",
         HeaderValue::from_static("same-origin"),
@@ -354,18 +506,15 @@ async fn policy(mut request: Request, next: Next) -> Response {
     let html = headers
         .get(header::CONTENT_TYPE)
         .is_some_and(|value| value.as_bytes().starts_with(b"text/html"));
-    let cache = if path.starts_with("/static/") && status.is_success() && !html {
-        if hashed_name(&path) {
+    if path.starts_with("/static/") && status.is_success() && !html {
+        let cache = if hashed_name(&path) {
             "public, max-age=31536000, immutable"
         } else {
             "public, max-age=300, must-revalidate"
-        }
+        };
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
     } else {
-        "no-store"
-    };
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
-    if is_head {
-        *response.body_mut() = Body::empty();
+        crate::chrome::ensure_no_store(headers);
     }
     response
 }
@@ -380,7 +529,7 @@ fn hashed_name(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::to_bytes;
+    use axum::body::{Body, to_bytes};
     use axum::http::Request as HttpRequest;
     use tower::ServiceExt;
 
@@ -439,6 +588,42 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
             assert!(html(response).await?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shop_fallback_uses_browser_preference_and_allows_explicit_switch() -> TestResult {
+        let pool = oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?;
+        let app = crate::router(AppState { db: pool.clone() }, "../../static").layer(
+            middleware::from_fn_with_state(
+                crate::chrome::Shell {
+                    registry: oteryn_ui::Registry::default(),
+                    sessions: crate::session::SessionLayer::new(pool),
+                },
+                crate::chrome::middleware,
+            ),
+        );
+        for (path, lang, other) in [
+            ("/static/thais/shop-en.html", "pl", "en"),
+            ("/static/thais/shop-en.html?lang=en", "en", "pl"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::get(path)
+                        .header(header::ACCEPT_LANGUAGE, "pl")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            let body = html(response).await?;
+            assert!(body.contains(&format!("<html lang=\"{lang}\"")));
+            assert!(body.contains(&oteryn_ui::text(lang, "skip")));
+            assert!(body.contains(&format!(
+                "href=\"/static/thais/shop-{other}.html?lang={other}\""
+            )));
         }
         Ok(())
     }
@@ -553,6 +738,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_response_policy_survives_surface_rendering() -> TestResult {
+        const EXPLICIT_CSP: &str = "default-src 'none'; frame-ancestors 'none'";
+        let app = finish(Router::new().route(
+            "/en/{status}",
+            get(|Path(status): Path<u16>| async move {
+                (
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+                    [
+                        (header::CONTENT_SECURITY_POLICY, EXPLICIT_CSP),
+                        (header::REFERRER_POLICY, "no-referrer"),
+                    ],
+                )
+            }),
+        ));
+        for status in [StatusCode::OK, StatusCode::NOT_FOUND] {
+            let response = app
+                .clone()
+                .oneshot(HttpRequest::get(format!("/en/{}", status.as_u16())).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers()[header::CONTENT_SECURITY_POLICY],
+                EXPLICIT_CSP
+            );
+            assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn html_json_static_have_policy_and_types() -> TestResult {
         for (uri, accept, status, content_type) in [
             ("/en/", "text/html", StatusCode::OK, "text/html"),
@@ -584,6 +799,53 @@ mod tests {
                     .to_str()?
                     .starts_with(content_type)
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rendered_form_refusal_keeps_status_and_retry_for_html_only() -> TestResult {
+        #[derive(askama::Template)]
+        #[template(source = "<a href='/en/mfa'>Retry verification</a>", ext = "html")]
+        struct Retry;
+
+        let app = finish(
+            Router::new()
+                .route(
+                    "/en/bad",
+                    axum::routing::post(|| async {
+                        crate::render_form_refusal(StatusCode::BAD_REQUEST, &Retry)
+                    }),
+                )
+                .route(
+                    "/en/forbidden",
+                    axum::routing::post(|| async {
+                        crate::render_form_refusal(StatusCode::FORBIDDEN, &Retry)
+                    }),
+                ),
+        );
+        for (uri, expected) in [
+            ("/en/bad", StatusCode::BAD_REQUEST),
+            ("/en/forbidden", StatusCode::FORBIDDEN),
+        ] {
+            for (accept, retry) in [("text/html", true), ("application/json", false)] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        HttpRequest::post(uri)
+                            .header(header::ACCEPT, accept)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), expected);
+                assert_headers(&response);
+                assert!(
+                    response.headers()[header::CONTENT_TYPE]
+                        .to_str()?
+                        .starts_with(accept)
+                );
+                assert_eq!(html(response).await?.contains("Retry verification"), retry);
+            }
         }
         Ok(())
     }
@@ -648,7 +910,15 @@ mod tests {
             )
             .route(
                 "/unavailable",
-                get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "private failure") }),
+                get(|| async {
+                    let mut headers = HeaderMap::new();
+                    headers.append(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("private, no-store"),
+                    );
+                    headers.append(header::CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
+                    (StatusCode::SERVICE_UNAVAILABLE, headers, "private failure")
+                }),
             )
             .route(
                 "/limited",
@@ -693,6 +963,16 @@ mod tests {
                 assert_headers(&response);
                 if status == StatusCode::TOO_MANY_REQUESTS {
                     assert_eq!(response.headers()[header::RETRY_AFTER], "30");
+                }
+                if status == StatusCode::SERVICE_UNAVAILABLE {
+                    assert_eq!(
+                        response
+                            .headers()
+                            .get_all(header::CACHE_CONTROL)
+                            .iter()
+                            .collect::<Vec<_>>(),
+                        ["private, no-store", "max-age=0"],
+                    );
                 }
                 let body = html(response).await?;
                 assert!(body.contains(title));

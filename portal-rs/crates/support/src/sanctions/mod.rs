@@ -112,7 +112,10 @@ pub(crate) fn staff_error(error: Error) -> oteryn_admin::support::Error {
         Error::Denied | Error::Authorization(oteryn_admin::rbac::Error::Denied) => {
             StaffError::Denied
         }
-        Error::Conflict | Error::RevisionExhausted => StaffError::Conflict,
+        Error::Conflict
+        | Error::StaleRevision
+        | Error::RevisionConflict
+        | Error::RevisionExhausted => StaffError::Conflict,
         Error::InvalidInput => StaffError::Invalid,
         _ => StaffError::Unavailable,
     }

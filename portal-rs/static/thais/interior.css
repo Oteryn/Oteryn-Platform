@@ -153,6 +153,7 @@ body.op-shell::before {
 .op-shell :is(.op-shell__page, main.op-main) h2 {
   font-size: clamp(1.85rem, 2.8vw, 2.65rem);
   line-height: 1.12;
+  overflow-wrap: anywhere;
 }
 .op-shell :is(.op-shell__page, main.op-main) h3 {
   font-size: 1.125rem; line-height: 1.4; letter-spacing: 0;

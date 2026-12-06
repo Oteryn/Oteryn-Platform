@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{any, get, post},
 };
+use oteryn_ui::Chrome;
 use oteryn_web::session::{BrowserSession, SessionKey, SessionLayer};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -117,6 +118,10 @@ async fn private(request: Request, next: Next) -> Response {
             .headers_mut()
             .insert(name, HeaderValue::from_static(value));
     }
+    response
+        .headers_mut()
+        .entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
     response
 }
 
@@ -260,6 +265,7 @@ async fn reconcile(
 #[template(path = "coin/checkout.html")]
 struct CheckoutPage {
     locale: Locale,
+    explicit_language: bool,
     browser: bool,
     review: bool,
     retry_credit: bool,
@@ -275,6 +281,18 @@ struct CheckoutPage {
     refund_request: Uuid,
 }
 
+impl CheckoutPage {
+    fn response(&self) -> Response {
+        let mut response = oteryn_web::render(self);
+        // Chromium sends Origin: null on form POSTs from a no-referrer page.
+        response.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("same-origin"),
+        );
+        response
+    }
+}
+
 #[derive(Deserialize)]
 struct Decision {
     action: String,
@@ -288,8 +306,13 @@ struct CheckoutQuery {
     stripe_return: Option<String>,
 }
 impl CheckoutQuery {
-    fn locale(&self) -> Result<Locale, StatusCode> {
-        Locale::parse(self.lang.as_deref().unwrap_or("en"))
+    fn locale(&self, headers: &HeaderMap) -> Result<Locale, StatusCode> {
+        Locale::parse(
+            self.lang
+                .as_deref()
+                .or_else(|| oteryn_ui::requested_language(headers))
+                .unwrap_or("en"),
+        )
     }
     fn target(&self, order: Uuid, locale: Locale) -> String {
         let path = checkout_path(order);
@@ -323,8 +346,9 @@ async fn page(
     Extension(login): Extension<LoginAvailable>,
     Path(order): Path<String>,
     Query(query): Query<CheckoutQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    let Ok(locale) = query.locale() else {
+    let Ok(locale) = query.locale(&headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(order) = canonical_id(&order) else {
@@ -339,8 +363,7 @@ async fn page(
         if session.set(RETURN_KEY, &target).await.is_err() {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
-            .into_response();
+        return Redirect::to(&format!("/{}/login", locale.0)).into_response();
     };
     let CheckoutStatus {
         order,
@@ -368,8 +391,9 @@ async fn page(
     } else {
         0
     };
-    oteryn_web::render(&CheckoutPage {
+    CheckoutPage {
         locale,
+        explicit_language: query.lang.is_some(),
         browser: sandbox && order.character_id.is_none(),
         review: order.review_required,
         retry_credit: sandbox
@@ -379,34 +403,61 @@ async fn page(
         csrf,
         order_id: order.order_id,
         coins: order.coins,
-        price: order.price.display_in(locale.0),
+        price: order.price.display_for_locale(locale.0),
         state: locale.text(order.display_state()),
         sandbox_actions,
         start_stripe: bound && !sandbox && awaiting && !returned && service.issuance_available(),
         refundable_coins,
         refund_request: oteryn_core::new_id(),
         sandbox,
-    })
+    }
+    .response()
+}
+
+fn invalid_checkout_action(chrome: Option<Extension<Chrome>>, headers: &HeaderMap) -> Response {
+    if let Some(Extension(chrome)) = chrome {
+        let language = if chrome.lang == "pl" { "pl" } else { "en" };
+        return (
+            [(header::CONTENT_LANGUAGE, language)],
+            oteryn_ui::error(&chrome, StatusCode::BAD_REQUEST),
+        )
+            .into_response();
+    }
+    let language = if headers
+        .get(header::ACCEPT_LANGUAGE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("pl"))
+    {
+        oteryn_web::Language::Pl
+    } else {
+        oteryn_web::Language::En
+    };
+    (
+        StatusCode::BAD_REQUEST,
+        [(header::CONTENT_LANGUAGE, language.code())],
+        language.text("error-400-description"),
+    )
+        .into_response()
 }
 
 /// CSRF is verified by the session layer before this runs.
 async fn act(
     State(service): State<Arc<CoinPurchases>>,
     Extension(session): Extension<BrowserSession>,
-    Extension(login): Extension<LoginAvailable>,
+    (Extension(login), chrome): (Extension<LoginAvailable>, Option<Extension<Chrome>>),
     Path(order): Path<String>,
     Query(query): Query<CheckoutQuery>,
+    headers: HeaderMap,
     Form(decision): Form<Decision>,
 ) -> Response {
-    let Ok(locale) = query.locale() else {
+    let Ok(locale) = query.locale(&headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(account) = session.account_id().await else {
         if !login.0 {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        return Redirect::to(&format!("/{}/login", query.lang.as_deref().unwrap_or("pl")))
-            .into_response();
+        return Redirect::to(&format!("/{}/login", locale.0)).into_response();
     };
     let Some(order) = canonical_id(&order) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -441,7 +492,7 @@ async fn act(
             .await
             .map(|_| ()),
         "retry_credit" => service.sandbox_reconcile(account, order).await,
-        _ => return StatusCode::BAD_REQUEST.into_response(),
+        _ => return invalid_checkout_action(chrome, &headers),
     };
     match result {
         Ok(_) => Redirect::to(&query.target(order, locale)).into_response(),
@@ -469,6 +520,42 @@ fn refund_refusal(locale: Locale, error: crate::refund_policy::Refusal) -> Respo
 mod tests {
     use super::*;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn native_checkout_locale_preserves_english_without_browser_preference()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut query = CheckoutQuery {
+            lang: None,
+            stripe_return: None,
+        };
+        let mut headers = HeaderMap::new();
+        let locale = query
+            .locale(&headers)
+            .map_err(|status| status.to_string())?;
+        assert_eq!(locale.0, "en");
+        let refusal = refund_refusal(
+            locale,
+            crate::refund_policy::Refusal::ExceedsUnspent { available: 1 },
+        );
+        assert_eq!(refusal.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(refusal.into_body(), 4096).await?;
+        assert!(
+            std::str::from_utf8(&body)?.contains("exceeds the unspent coins from this purchase")
+        );
+        headers.insert(
+            header::ACCEPT_LANGUAGE,
+            HeaderValue::from_static("pl,en;q=0.5"),
+        );
+        assert_eq!(query.locale(&headers).map(|locale| locale.0), Ok("pl"));
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("portal_language=en"),
+        );
+        assert_eq!(query.locale(&headers).map(|locale| locale.0), Ok("en"));
+        query.lang = Some("pl".into());
+        assert_eq!(query.locale(&headers).map(|locale| locale.0), Ok("pl"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn catalogue_head_never_enters_quote_issuance() -> Result<(), axum::http::Error> {
@@ -510,6 +597,58 @@ mod tests {
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()[header::REFERRER_POLICY], policy);
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkout_form_keeps_the_origin_for_csrf_verification() {
+        let response = CheckoutPage {
+            locale: Locale("en"),
+            explicit_language: false,
+            browser: true,
+            review: false,
+            sandbox: true,
+            sandbox_actions: true,
+            start_stripe: false,
+            retry_credit: false,
+            refundable_coins: 0,
+            refund_request: Uuid::now_v7(),
+            csrf: "local-test-value".into(),
+            order_id: Uuid::now_v7(),
+            coins: 1,
+            price: "1.00 PLN".into(),
+            state: "Awaiting payment".into(),
+        }
+        .response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::REFERRER_POLICY], "same-origin");
+    }
+
+    #[tokio::test]
+    async fn invalid_checkout_action_has_localized_feedback() -> Result<(), axum::Error> {
+        for (lang, message) in [
+            ("en", "Check the request and try again."),
+            ("pl", "Sprawdź żądanie i spróbuj ponownie."),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static(lang));
+            let response = invalid_checkout_action(None, &headers);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            let body = to_bytes(response.into_body(), 256).await?;
+            assert_eq!(&body[..], message.as_bytes());
+
+            let chrome = oteryn_ui::Registry::default().chrome(
+                lang,
+                CHECKOUT_PATH,
+                oteryn_ui::Account::Anonymous,
+            );
+            let response = invalid_checkout_action(Some(Extension(chrome)), &headers);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            let body = to_bytes(response.into_body(), 128 * 1024).await?;
+            assert!(String::from_utf8_lossy(&body).contains(message));
         }
         Ok(())
     }
@@ -675,7 +814,9 @@ fn stripe_login_continuation_preserves_only_supported_return_values() -> Result<
         lang: Some("pl".into()),
         stripe_return: Some("cancel".into()),
     };
-    let locale = query.locale().map_err(|_| "expected Polish locale")?;
+    let locale = query
+        .locale(&HeaderMap::new())
+        .map_err(|_| "expected Polish locale")?;
     let path = checkout_path(order);
     let target = query.login_target(order, locale, true);
     assert_eq!(target, format!("{path}?lang=pl&stripe_return=cancel"));

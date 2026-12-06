@@ -28,15 +28,17 @@ async function crawlShell(page, lang, { signedIn = false } = {}) {
       expect(await page.locator(`[id="${target.hash.slice(1)}"]`).count(), url).toBe(1);
       continue;
     }
-    const response = await page.request.get(url, {headers: {accept: 'text/html'}});
     const section = target.pathname.replace(`/${lang}/`, '');
+    const exportRequiresSudo = signedIn && section === 'account/privacy/export';
+    const response = await page.request.get(url, {
+      headers: {accept: 'text/html'}, ...(exportRequiresSudo ? {maxRedirects: 0} : {}),
+    });
     expect(new URL(response.url()).origin, url).toBe(current.origin);
     // Guests reach a sign-in page before Bestiary reads the Game character feed.
     const unavailable = unavailableReads.has(section) && (section !== 'atlas/bestiary' || signedIn);
-    // A direct export probe lacks both recent sudo and browser navigation metadata.
-    const exportRequiresSudo = signedIn && section === 'account/privacy/export' && !target.search;
-    const expectedStatus = exportRequiresSudo ? 403 : unavailable ? 503 : 200;
+    const expectedStatus = exportRequiresSudo ? 303 : unavailable ? 503 : 200;
     expect(response.status(), url).toBe(expectedStatus);
+    if (exportRequiresSudo) expect(response.headers().location).toBe(`/${lang}/account/sudo?return_to=export`);
     if (target.hash) {
       expect(await response.text(), url).toContain(`id="${target.hash.slice(1)}"`);
     }
@@ -87,7 +89,9 @@ test('guest, player and staff can follow the localized portal navigation', async
 
   const player = await seededAccount(lang);
   await seededLogin(page, lang, player);
-  expect((await page.request.get(route('account/privacy/export'), {maxRedirects: 0})).status()).toBe(403);
+  const exportChallenge = await page.request.get(route('account/privacy/export'), {maxRedirects: 0});
+  expect(exportChallenge.status()).toBe(303);
+  expect(exportChallenge.headers().location).toBe(`${route('account/sudo')}?return_to=export`);
   await page.goto(route('start'));
   await crawlShell(page, lang, { signedIn: true });
   await openNav(page, info);
@@ -103,10 +107,10 @@ test('guest, player and staff can follow the localized portal navigation', async
   await openNav(page, info);
   await menu.locator('summary').click();
   await menu.locator(`a[href="${route('account/privacy/export')}"]`).click();
-  await expect(page).toHaveURL(`${route('account/sudo')}?continue=account-export`);
+  await expect(page).toHaveURL(`${route('account/sudo')}?return_to=export`);
   await csrfRejected(page, page.url(), {current_password: player.password});
   await submit(page, 'main form', {current_password: 'incorrect test password'});
-  await expect(page).toHaveURL(`${route('account/sudo')}?continue=account-export`);
+  await expect(page).toHaveURL(`${route('account/sudo')}?return_to=export`);
   await expect(page.locator('main [role="alert"]')).toBeVisible();
   await submit(page, 'main form', {current_password: player.password});
   await expect(page).toHaveURL(route('account/privacy/export'));
@@ -130,7 +134,7 @@ test('guest, player and staff can follow the localized portal navigation', async
     const screen = await staff.newPage();
     await seededStaff(screen, lang, 'platform_admin');
     expect((await screen.goto(`/admin?lang=${lang}`)).status()).toBe(200);
-    const roles = screen.locator('main a[href="/admin/roles"]').first();
+    const roles = screen.locator(`main a[href="/admin/roles?lang=${lang}"]`).first();
     await expect(roles).toBeVisible();
     await roles.click();
     await expect(screen).toHaveURL(/\/admin\/roles/);

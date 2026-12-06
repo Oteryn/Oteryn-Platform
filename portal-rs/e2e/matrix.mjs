@@ -6,7 +6,9 @@ const read = name => JSON.parse(fs.readFileSync(new URL(name, import.meta.url), 
 const routeKey = ({ crate, route }) => `${crate} ${route}`;
 export const routeCase = row => `route ${row.crate} ${row.route} [${row.method} ${row.actor}]`;
 export const navigationCase = row => `registry ${row.section}: destination and shared shell`;
-export const routeRows = read('./route-expectations.json');
+export const routeRows = read('./route-expectations.json').flatMap(({ additionalChecks, ...row }) => [
+  row, ...(additionalChecks ?? []).map(check => ({ crate: row.crate, route: row.route, ...check })),
+]);
 export const profile = 'local';
 export const projects = ['pl-1440', 'pl-390', 'en-1440', 'en-390'];
 

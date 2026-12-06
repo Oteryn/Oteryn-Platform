@@ -253,6 +253,18 @@ async fn check_signup_legal(
 }
 
 async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
+    run_configured(
+        role,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn run_configured(
+    role: Role,
+    #[cfg(test)] test_listener: Option<(tokio::net::TcpListener, std::net::SocketAddr)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let legal_profile = std::env::var("OTERYN_ENV").ok();
     if role == Role::InstallLegalPages && !legal::permits_install(legal_profile.as_deref()) {
         return Err(
@@ -290,9 +302,38 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             tokio::signal::ctrl_c().await?;
         }
         Role::Serve => {
-            let turnstile = oteryn_identity::abuse::turnstile::Verifier::from_env()?;
+            use oteryn_identity::abuse::turnstile::Verifier;
+            #[cfg(not(test))]
+            let turnstile = Verifier::from_env()?;
+            #[cfg(test)]
+            let turnstile = match &test_listener {
+                Some((_, verify_address)) => Verifier::from_lookup(|name| {
+                    if name == "OTERYN_TURNSTILE_VERIFY_URL" {
+                        Some(format!("http://{verify_address}/siteverify"))
+                    } else {
+                        std::env::var(name).ok()
+                    }
+                })?,
+                None => Verifier::from_env()?,
+            };
             let proxies = oteryn_web::ratelimit::TrustedProxies::configured()?;
             let internal_configuration = game_routes::Configuration::from_env()?;
+            let lcfa_settings = oteryn_characters::overview::configured_projection();
+            let lcfa_eligible = lcfa_settings.available();
+            let lcfa = game_login::lcfa_router(
+                db.clone(),
+                std::env::var(game_login::LCFA_IDENTITY).ok(),
+                lcfa_settings,
+            )?;
+            let enforcement_profiles = if lcfa_eligible && lcfa.is_some() {
+                internal_configuration.enforcement_profiles()?
+            } else {
+                oteryn_support::sanctions::enforcement::Profiles::default()
+            };
+            let character_enforcement_available = enforcement_profiles
+                .enabled(oteryn_support::sanctions::enforcement::Profile::Mute)
+                || enforcement_profiles
+                    .enabled(oteryn_support::sanctions::enforcement::Profile::Jail);
             let internal_tls_config = internal_tls::Config::from_env()?;
             let catalog_db = db.clone();
             let catalog_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -363,13 +404,44 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             // module routes on the same paths never overlap with them.
             let app = app.merge(oteryn_web::seo::router(seo));
             let app = app.merge(oteryn_admin::console::configured_router(db.clone())?);
-            let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
+            let staff_confirmation = credentials_http::staff_confirmation_routes(db.clone());
+            let app = if staff_confirmation.has_routes() {
+                app.merge(oteryn_admin::web::configured_guard(
+                    staff_confirmation,
+                    db.clone(),
+                    oteryn_admin::rbac::Permission::GrantRoles,
+                )?)
+            } else {
+                app
+            };
+            let app = app.merge(oteryn_admin::staff_invites::router(
+                db.clone(),
+                registration_delivery::staff_invite_key(&db),
+            )?);
             let app = app.merge(oteryn_admin::status::configured_router(db.clone())?);
             let app = app.merge(oteryn_downloads::admin::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::analytics::configured_router(db.clone())?);
+            let app = app.merge(oteryn_admin::operations::configured_router(db.clone())?);
             let app = app.merge(oteryn_admin::console::access::configured_router(
                 db.clone(),
             )?);
+            let app = if character_enforcement_available {
+                let enforcement = oteryn_support::sanctions::enforcement::configured_browser(
+                    db.clone(),
+                    enforcement_profiles,
+                )?;
+                if enforcement.has_routes() {
+                    app.merge(enforcement).layer(axum::Extension(
+                        oteryn_admin::console::enforcement::BrowserEnabled,
+                    ))
+                } else {
+                    app
+                }
+            } else {
+                app
+            };
+            let app = app.merge(oteryn_admin::web::configured_router(db.clone())?);
+            let app = app.merge(oteryn_store::web_orders::mount(db.clone()));
             let app = app.merge(coin_purchases::configured_router(db.clone()));
             let wiki_entities =
                 oteryn_wiki::entities::EntityState::configured(db.clone(), catalog_ready.clone());
@@ -443,24 +515,30 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(passkeys_http::configured_router(db.clone())?);
             let app = oteryn_wiki::entities::mount(app, wiki_entities);
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
-            let app = app.merge(credentials_http::configured_router(
+            let (credentials, password_confirmation) = credentials_http::configured_router(
                 db.clone(),
                 closure.terminations.accepts_requests()
-                    && oteryn_identity::navigation::closure_enabled(),
-            ));
-            let app = app.merge(account_export_router(
+                    && oteryn_identity::navigation::game_closure_enabled(),
+            );
+            let app = app.merge(credentials);
+            let export = account_export_router(
                 db.clone(),
                 export::ExportConfig::configured(),
-            ));
+                password_confirmation,
+            );
+            let export_enabled = export.has_routes();
+            let app = app.merge(export);
+            let app = app.merge(profile_http::configured_router(db.clone()));
             let app = app.merge(oteryn_content::today::router(db.clone()));
             let app = app.layer(axum::middleware::from_fn_with_state(
                 db.clone(),
                 oteryn_content::announcements::banner,
             ));
             let email_change = email_change_http::configured_router(db.clone());
-            let email_recovery = email_change.has_routes();
+            let email_change_enabled = email_change.has_routes();
             let app = app.merge(email_change);
             let app = app.merge(oteryn_admin::commerce::configured_router(db.clone())?);
+            let app = app.merge(oteryn_admin::commerce::panels::configured(db.clone())?);
             let app = app.merge(oteryn_admin::controls::http::configured_router(db.clone())?);
             let app = sessions_http::configured(app, db.clone());
             let app = app.merge(privacy_web::configured_router(db.clone()));
@@ -488,14 +566,18 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 .layer(axum::Extension(account_reads));
             let staff_game_enforcement =
                 internal_configuration.staff_enforcement_enabled(config.environment);
+            let internal_routing_accepted = internal_configuration.identities_valid();
             let game_routes =
                 game_routes::build(db.clone(), config.environment, internal_configuration).await;
-            let app = app.merge(oteryn_support::tickets::configured_staff_router(
-                db.clone(),
-                staff_game_enforcement
-                    && internal_listener_configured
-                    && game_routes.enforcement_exchange_available,
-            )?);
+            let profiles = if staff_game_enforcement
+                && internal_listener_configured
+                && game_routes.enforcement_exchange_available
+            {
+                enforcement_profiles
+            } else {
+                Default::default()
+            };
+            let app = app.merge(support_routes(db.clone(), &origin, profiles)?);
             let app = app.merge(
                 oteryn_atlas::spawns::configured_router(db.clone(), wiki_entities_enabled)
                     .layer(axum::Extension(wiki_links)),
@@ -521,11 +603,15 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_playerdata::reminders::push::router(db.clone(), None));
             let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
             let app = owner_surfaces::mount(app, db.clone());
-            let app = mfa_http::configured(app, db.clone())
+            let route_report = (config.environment == oteryn_core::Environment::Testing)
+                .then(|| std::env::var_os("PORTAL_E2E_ROUTE_REPORT"))
+                .flatten();
+            let mut fallback_routes = route_report.as_ref().map(|_| String::new());
+            let app = mfa_http::configured(app, db.clone(), fallback_routes.as_mut())
                 .await?
                 .layer(axum::Extension(login_http::RecoveryLinks {
                     password: password_recovery,
-                    email: email_recovery,
+                    email: email_change_enabled,
                     ..Default::default()
                 }));
             let app = app.merge(oteryn_web::search::routes(
@@ -597,6 +683,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 bazaar.clone(),
             ));
             let app = app.merge(oteryn_admin::bazaar::configured_router(db.clone())?);
+            let app = app.merge(oteryn_bazaar::activity::configured_router(db.clone()));
             let app = app.merge(oteryn_playerdata::places::configured_router(
                 db.clone(),
                 oteryn_atlas::web::configured_viewer_mounted(),
@@ -618,8 +705,14 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
                 db.clone(),
                 oteryn_wiki::places::sample_catalog_enabled(),
             ));
+            #[cfg(not(test))]
             let listener = tokio::net::TcpListener::bind(config.bind).await?;
-            tracing::info!(bind = %config.bind, environment = ?config.environment, "serving");
+            #[cfg(test)]
+            let listener = match test_listener {
+                Some((listener, _)) => listener,
+                None => tokio::net::TcpListener::bind(config.bind).await?,
+            };
+            tracing::info!(bind = %listener.local_addr()?, environment = ?config.environment, "serving");
             let app = app.merge(oteryn_atlas::delivery::configured_router(
                 db.clone(),
                 wiki_entities_enabled,
@@ -631,10 +724,37 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let delivery = registration_delivery::ready();
             let signup = navigation.login && delivery;
             navigation.registration = signup;
-            navigation.account = true; // The account menu also serves the independent account routes.
+            navigation.account = true; // /account is always mounted.
+            use oteryn_ui::panels::{Entry, Panel, Permission};
+            for (enabled, route, label) in [
+                (
+                    email_change_enabled,
+                    "account/security/email",
+                    "panel-email",
+                ),
+                (export_enabled, "account/privacy/export", "panel-export"),
+                (
+                    true, // The owner check also allows existing closure history.
+                    "account/privacy/delete",
+                    "panel-delete",
+                ),
+            ] {
+                navigation.panels.register(
+                    enabled,
+                    Entry {
+                        panel: Panel::Player,
+                        route,
+                        label,
+                        permission: Permission::AccountOwner,
+                    },
+                );
+            }
+            oteryn_identity::navigation::register_identity_panel(&mut navigation.panels);
             oteryn_identity::navigation::register(&mut navigation);
             oteryn_characters::navigation::register(&mut navigation);
+            oteryn_characters::overview::register_navigation(&mut navigation);
             oteryn_store::navigation::register(&mut navigation);
+            oteryn_store::web_orders::register(&mut navigation.panels);
             oteryn_content::navigation::register(&mut navigation);
             oteryn_wiki::navigation::register(&mut navigation);
             oteryn_community::navigation::register(&mut navigation);
@@ -645,21 +765,56 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             oteryn_playerdata::navigation::register(&mut navigation);
             oteryn_payments::navigation::register(&mut navigation);
             oteryn_support::navigation::register(&mut navigation);
-            oteryn_bazaar::navigation::register(&mut navigation, bazaar.is_some());
+            oteryn_bazaar::navigation::register(
+                &mut navigation,
+                bazaar.is_some(),
+                oteryn_bazaar::activity::enabled(),
+            );
             oteryn_web::entry_points::register(&mut navigation);
             let app = app.merge(oteryn_forum::router(db.clone(), &mut navigation)?);
+            let app = app.merge(code_routes::configured(db.clone())?);
             let app = app.layer(axum::middleware::from_fn_with_state(
                 oteryn_web::chrome::Shell {
-                    registry: navigation,
+                    registry: navigation.clone(),
                     sessions: oteryn_web::session::SessionLayer::new(db.clone()),
                 },
                 staff_host::shell,
             ));
+            let export_pool = db.clone();
+            let app = app.layer(axum::Extension(vec![
+                oteryn_web::chrome::OwnerLink {
+                    route: "account/privacy/export",
+                    allows: std::sync::Arc::new(move |account, headers| {
+                        let pool = export_pool.clone();
+                        Box::pin(async move {
+                            export_http::link_available(
+                                &pool,
+                                headers,
+                                account,
+                                password_confirmation,
+                            )
+                            .await
+                        })
+                    }),
+                },
+                account_lifecycle_http::deletion_link(
+                    closure.terminations.clone(),
+                    oteryn_identity::navigation::game_closure_enabled(),
+                ),
+            ]));
+            let app = if let Some(dashboard) =
+                oteryn_admin::web::configured_dashboard_link(db.clone())?
+            {
+                app.layer(axum::Extension(dashboard))
+            } else {
+                app
+            };
+            let app = oteryn_support::appeals::with_browser_deadline(app);
+            let app = oteryn_admin::support::web::with_browser_deadline(app);
             // Internal-only exports stay off the public and native listeners.
             // Apply browser configuration after all public modules are merged.
             let app = oteryn_web::register::configured(app);
             let app = registration_delivery::admission(app, delivery, signup);
-            let app = app.merge(code_routes::configured(db.clone())?);
             let app = with_proxy_policy(app, db.clone(), proxies);
             let app = match turnstile {
                 Some(verifier) => app.layer(axum::Extension(verifier)),
@@ -678,11 +833,7 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             let app = app.merge(oteryn_store::loyalty::stream::http::configured_router(
                 db.clone(),
             ));
-            let app = match game_login::lcfa_router(
-                db.clone(),
-                std::env::var(game_login::LCFA_IDENTITY).ok(),
-                oteryn_characters::overview::configured_projection(),
-            )? {
+            let app = match lcfa {
                 Some(lcfa) => app.merge(lcfa),
                 None => app,
             };
@@ -692,13 +843,38 @@ async fn run(role: Role) -> Result<(), Box<dyn std::error::Error>> {
             #[cfg(test)]
             record_route_registrations("internal", &app)?;
             let public_app = public_app.merge(readiness::worker_route(db.clone()));
-            let public_app = staff_host::configured(public_app)?;
+            let public_app = staff_host::configured(oteryn_web::secure_public(public_app))?;
+            let public_app = if let Some(path) = route_report {
+                let mut routers = vec![format!("{public_app:?}")];
+                routers.extend(fallback_routes.filter(|snapshot| !snapshot.is_empty()));
+                std::fs::write(
+                    path,
+                    serde_json::to_vec(&serde_json::json!({
+                        "routers": routers,
+                        "legacy": oteryn_web::redirects::MAPPINGS,
+                        "mfaLoginRewrite": routers.len() > 1,
+                    }))?,
+                )?;
+                observe_route_matches(public_app)
+                    .layer(axum::middleware::from_fn(report_route_match))
+            } else {
+                public_app
+            };
             #[cfg(test)]
             record_route_registrations("public", &public_app)?;
             let (public_app, app) = oteryn_web::observability::instrument(public_app, app, db);
             let internal_listener =
                 internal_tls::start(app, game_ingress, internal_tls_config).await?;
-            let app = public_app;
+            let app = public_app
+                .layer(axum::Extension(
+                    oteryn_admin::operations::AccountExportReachable(export_enabled),
+                ))
+                .layer(axum::Extension(
+                    oteryn_admin::operations::InternalListenerRunning(internal_listener.is_some()),
+                ))
+                .layer(axum::Extension(
+                    oteryn_admin::operations::InternalRoutingAccepted(internal_routing_accepted),
+                ));
             let native_listener = oteryn_gameauth::devices::tls::start(app.clone()).await?;
             #[cfg(test)]
             if native_listener.is_some() {
@@ -743,6 +919,40 @@ fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = ()>> {
     })
 }
 
+// A testing-only witness for the pattern selected by Axum, including after
+// the MFA rewrite. The captured value is a registration, never a request URI.
+#[derive(Clone, Default)]
+struct RouteMatch(std::sync::Arc<std::sync::OnceLock<axum::http::HeaderValue>>);
+
+fn observe_route_matches(app: axum::Router) -> axum::Router {
+    app.route_layer(axum::middleware::from_fn(
+        |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            if let Some(witness) = request.extensions().get::<RouteMatch>()
+                && let Some(path) = request.extensions().get::<axum::extract::MatchedPath>()
+                && let Ok(value) = path.as_str().parse()
+            {
+                let _ = witness.0.set(value);
+            }
+            next.run(request).await
+        },
+    ))
+}
+
+async fn report_route_match(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let witness = RouteMatch::default();
+    request.extensions_mut().insert(witness.clone());
+    let mut response = next.run(request).await;
+    if let Some(pattern) = witness.0.get() {
+        response
+            .headers_mut()
+            .insert("x-portal-e2e-matched-route", pattern.clone());
+    }
+    response
+}
+
 #[cfg(test)]
 fn record_route_registrations(name: &str, router: &axum::Router) -> std::io::Result<()> {
     if let Some(dir) = std::env::var_os("FLAG_BOUNDARY_ROUTE_DIR") {
@@ -768,8 +978,13 @@ impl export::JournalSource for AccountJournal {
     }
 }
 
-fn account_export_router(pool: sqlx::PgPool, config: export::ExportConfig) -> axum::Router {
-    let router = export_http::router(pool.clone(), config.clone());
+fn account_export_router(
+    pool: sqlx::PgPool,
+    config: export::ExportConfig,
+    password_confirmation: bool,
+) -> axum::Router {
+    let router =
+        export_http::configured_router(pool.clone(), config.clone(), password_confirmation);
     if config.enabled
         && std::env::var(oteryn_playerdata::journal_export::ENABLED).as_deref() == Ok("true")
     {
@@ -822,7 +1037,7 @@ async fn journal_export_router_delivers_qualified_opt_in() -> Result<(), Box<dyn
         "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,sudo_until)
          VALUES($1,$2,$3,'journal export router fixture',now()+interval '1 hour',now()+interval '1 day',now()+interval '5 minutes')",
     ).bind(Sha256::digest(token.as_bytes()).to_vec()).bind(owner).bind(&csrf).execute(&pool).await?;
-    let app = account_export_router(pool.clone(), export::ExportConfig::configured());
+    let app = account_export_router(pool.clone(), export::ExportConfig::configured(), false);
     let request = |method, path: &str, valid_csrf| {
         let mut request = Request::builder()
             .method(method)
@@ -1119,10 +1334,15 @@ mod credentials_http;
 mod email_change_http;
 #[path = "../../../crates/identity/src/export_http.rs"]
 mod export_http;
+#[cfg(test)]
+#[path = "../../../crates/identity/src/mfa_test_db.rs"]
+pub(crate) mod identity_test_db;
 #[path = "../../../crates/identity/src/passkeys_http.rs"]
 mod passkeys_http;
 #[path = "../../../crates/identity/src/privacy_web.rs"]
 mod privacy_web;
+#[path = "../../../crates/identity/src/profile_http.rs"]
+mod profile_http;
 #[path = "../../../crates/identity/src/reset_delivery.rs"]
 mod reset_delivery;
 #[path = "../../../crates/identity/src/reset_http.rs"]
@@ -1147,10 +1367,36 @@ mod catalog_cli;
 mod closure_reconcile_cli;
 mod code_routes;
 mod game_route_cli;
+mod puzzles_cli;
 mod refund_reconcile_cli;
 
 #[cfg(test)]
 mod browser_configuration_tests {
+    #[test]
+    fn serve_mounts_both_staff_publication_routes_via_shared_configuration()
+    -> Result<(), &'static str> {
+        let (_, serve) = include_str!("main.rs")
+            .split_once("async fn run(role: Role)")
+            .ok_or("missing serve composition")?;
+        let (serve, _) = serve
+            .split_once("\ntype ListenerCompletion")
+            .ok_or("missing listener boundary")?;
+        assert!(serve.contains("operator_routes::mount_configured(app, db.clone(),"));
+        let routes = include_str!("operator_routes.rs");
+        assert!(routes.contains("mount(app, pool, puzzles, fixed_sets, lookup)"));
+        for (factory, permission) in [
+            ("puzzles::publication_router", "Permission::PublishWiki"),
+            (
+                "fixed_sets::configured_operator_routes",
+                "Permission::ActivateStoreCatalog",
+            ),
+        ] {
+            assert!(routes.contains(factory));
+            assert!(routes.contains(permission));
+        }
+        Ok(())
+    }
+
     #[test]
     fn csrf_configuration_wraps_coin_and_moderation_routes() {
         let source = include_str!("main.rs");
@@ -1221,6 +1467,31 @@ mod browser_configuration_tests {
 
 #[cfg(test)]
 mod large_pages_tests;
+
+fn support_routes(
+    pool: sqlx::PgPool,
+    origin: &str,
+    profiles: oteryn_support::sanctions::enforcement::Profiles,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    use oteryn_support::sanctions::enforcement::Profile;
+
+    let support = oteryn_support::tickets::configured_support_router_with_enforcement(
+        pool.clone(),
+        origin,
+        profiles,
+    )?;
+    if !(profiles.enabled(Profile::Mute) || profiles.enabled(Profile::Jail))
+        || std::env::var("PORTAL_GAME_ENFORCEMENT_ENABLED").as_deref() != Ok("true")
+    {
+        return Ok(support);
+    }
+    Ok(support.merge(
+        oteryn_admin::web::configured_enforcement_confirmation_guard(
+            credentials_http::enforcement_confirmation_routes(pool.clone()),
+            pool,
+        )?,
+    ))
+}
 
 /// Last browser composition layer shares one validated policy across module adapters.
 fn with_proxy_policy(

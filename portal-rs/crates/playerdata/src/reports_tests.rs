@@ -39,6 +39,7 @@ fn snapshot(owner: Uuid) -> Snapshot {
 struct Source {
     owner: Uuid,
     deny: std::sync::atomic::AtomicBool,
+    experience_gained: &'static str,
     unavailable: std::sync::atomic::AtomicBool,
 }
 impl JournalSource for Source {
@@ -55,6 +56,7 @@ impl JournalSource for Source {
             data.covered_start = week.start;
             data.covered_end = week.end;
             for session in &mut data.sessions {
+                session.experience_gained = self.experience_gained.into();
                 session.started_at += delta;
                 session.ended_at += delta;
             }
@@ -250,6 +252,7 @@ impl Database {
         let source = Arc::new(Source {
             owner: id(1),
             deny: false.into(),
+            experience_gained: "9223372036854775807",
             unavailable: false.into(),
         });
         (
@@ -410,6 +413,34 @@ async fn postgres_http_owner_csrf_and_downloads() -> TestResult {
         )
         .await?;
     assert_eq!(missing_preference_token.status(), StatusCode::FORBIDDEN);
+    for (lang, message) in [
+        ("en", "Check your email preference and try again."),
+        (
+            "pl",
+            "Sprawdź ustawienie wiadomości e-mail i spróbuj ponownie.",
+        ),
+    ] {
+        let invalid = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/{lang}/account/journal/reports/email"))
+                    .header(
+                        header::COOKIE,
+                        format!("__Host-oteryn_session={}", "a".repeat(64)),
+                    )
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={}&enabled=invalid",
+                        "c".repeat(64)
+                    )))?,
+            )
+            .await?;
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            to_bytes(invalid.into_body(), 2048).await?.as_ref(),
+            message.as_bytes(),
+        );
+    }
     for lang in ["pl", "en"] {
         let response = app
             .clone()
@@ -867,9 +898,37 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
     assert_ne!(status, StatusCode::OK);
     assert!(!foreign.contains("item:ruby"));
 
+    let (mut qualified, _) = db.service();
+    qualified.source = Arc::new(Source {
+        owner: id(1),
+        deny: false.into(),
+        experience_gained: "100",
+        unavailable: false.into(),
+    });
+    let qualified = http::router(qualified);
+    for (format, expected) in [
+        ("html", None),
+        ("csv&dataset=drops", Some("item:ruby")),
+        ("json", Some("\"experience_gained\":\"100\"")),
+    ] {
+        let (status, body) =
+            journal_request(&qualified, &format!("{report}&format={format}"), "a", None).await?;
+        assert_eq!(status, StatusCode::OK, "qualified owner: {format}");
+        if let Some(expected) = expected {
+            assert!(body.contains(expected));
+        }
+    }
+    let (status, foreign) =
+        journal_request(&qualified, &format!("{report}&format=json"), "b", None).await?;
+    assert_ne!(status, StatusCode::OK);
+    assert!(!foreign.contains("item:ruby"));
+
     let csrf = format!("_csrf={}", "c".repeat(64));
     let (service, _) = db.service();
-    for lang in ["pl", "en"] {
+    for (lang, opt_in_label) in [
+        ("en", "Email me a link to my weekly report"),
+        ("pl", "Wyślij mi link do raportu tygodniowego"),
+    ] {
         let page = format!("/{lang}/account/journal/reports?week={week}");
         let email = format!("/{lang}/account/journal/reports/email");
         let (_, smtp_html) = journal_request(&smtp_app, &page, "a", None).await?;
@@ -877,8 +936,7 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         let optin = format!("{csrf}&revision={revision}&enabled=true");
         assert_eq!(
             journal_request(&app, &email, "a", Some(&optin)).await?.0,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{lang}: opt-in while weekly delivery is off"
+            StatusCode::SERVICE_UNAVAILABLE
         );
         assert!(!service.email_enabled(id(1)).await?);
         let (status, html) = journal_request(&app, &page, "a", None).await?;
@@ -888,7 +946,7 @@ async fn postgres_configured_reports_and_notes_follow_current_journal() -> TestR
         let (status, html) = journal_request(&smtp_app, &page, "a", None).await?;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(html.contains("name=\"enabled\" value=\"true\">"));
-        assert!(html.contains(&render::message(Locale::parse(lang)?, "optin")?));
+        assert!(html.contains(opt_in_label));
         for (input, expected) in [
             (
                 format!("_csrf=wrong&revision={revision}&enabled=true"),

@@ -182,10 +182,17 @@ pub(crate) fn language(headers: &HeaderMap) -> &'static str {
 }
 pub(crate) fn locale(uri: &axum::http::Uri, headers: &HeaderMap) -> Result<&'static str, Error> {
     match uri.path().split('/').nth(1) {
-        Some("wiki") => Ok(oteryn_web::Language::negotiate(headers).code()),
+        Some("wiki") => Ok(oteryn_ui::preferred_language(headers)),
         Some("pl") => Ok("pl"),
         Some("en") => Ok("en"),
         _ => Err(Error::NotFound),
+    }
+}
+pub(crate) fn language_vary(path: &str) -> &'static str {
+    if path.split('/').nth(1) == Some("wiki") {
+        "Accept-Language, Cookie"
+    } else {
+        "Accept-Language"
     }
 }
 fn other_language(lang: &str) -> &'static str {
@@ -319,7 +326,7 @@ async fn index(
     };
     let Query(query) = match query {
         Ok(value) => value,
-        Err(_) => return failure(Error::Invalid, lang),
+        Err(_) => return notice(StatusCode::BAD_REQUEST, lang, text(lang, "invalid")),
     };
     let number = query.page.unwrap_or(1);
     match repo
@@ -344,6 +351,7 @@ async fn index(
                 next: number + 1,
             })
         }
+        Err(Error::Invalid) => notice(StatusCode::BAD_REQUEST, lang, text(lang, "invalid")),
         Err(e) => failure(e, lang),
     }
 }
@@ -910,17 +918,13 @@ async fn preview<A: AccountStateReader>(
 }
 
 async fn response_policy(mut request: Request, next: Next) -> Response {
+    let vary = language_vary(request.uri().path());
     let lang = locale(request.uri(), request.headers()).unwrap_or(language(request.headers()));
     request.extensions_mut().insert(if lang == "pl" {
         oteryn_web::Language::Pl
     } else {
         oteryn_web::Language::En
     });
-    let vary = if request.uri().path().split('/').nth(1) == Some("wiki") {
-        "Accept-Language, Cookie"
-    } else {
-        "Accept-Language"
-    };
     let mut response = next.run(request).await;
     for (name, value) in [
         (

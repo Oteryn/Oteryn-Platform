@@ -116,6 +116,7 @@ pub enum Error {
     Invalid,
     Unsupported,
     Unavailable,
+    MissingGameData,
     NotFound,
 }
 impl From<sqlx::Error> for Error {

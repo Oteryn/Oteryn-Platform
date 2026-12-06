@@ -9,6 +9,16 @@ fn challenge_links_localized_retry_guidance_to_the_code_field() -> Result<(), as
     ] {
         let mut page = Page {
             failed: true,
+            recovery_notice: String::new(),
+            passkeys_enabled: false,
+            recovery_links: RecoveryLinks::default(),
+            secret: String::new(),
+            codes: vec![],
+            devices: vec![],
+            remaining_codes: 0,
+            native_enabled: false,
+            native_devices: vec![],
+            turnstile: Widget::default(),
             ..Page::new(language, "challenge", false)
         };
         let rendered = page.render()?;
@@ -79,6 +89,7 @@ async fn r2_mfa_rotation_preserves_cookie_against_concurrent_verification()
         db.pool.clone(),
         mfa,
         SessionLayer::new(db.pool.clone()),
+        false,
     );
     let old_token = "a".repeat(64);
     let csrf = "b".repeat(64);
@@ -252,7 +263,7 @@ async fn browser_flow(
         .ok_or("confirm")?;
     let mut layer = SessionLayer::new(db.pool.clone());
     layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
-    let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer);
+    let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer, false);
     let report = "/en/account/journal/reports?week=1794787200";
     let query = serde_urlencoded::to_string([("report", report)])?;
     let response = app
@@ -581,29 +592,55 @@ async fn browser_flow(
             .fetch_one(&db.pool)
             .await?;
     let device = mfa.devices(id).await?.pop().ok_or("remembered device")?;
-    let response = app
-        .clone()
-        .oneshot(
-            axum::http::Request::post("/en/mfa/devices")
-                .header(header::COOKIE, authenticated_cookie)
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
-                .body(axum::body::Body::from(format!(
-                    "_csrf={authenticated_csrf}&device={device}"
-                )))?,
-        )
+    let remove_request = || -> Result<_, Box<dyn std::error::Error>> {
+        Ok(axum::http::Request::post("/en/mfa/devices")
+            .header(header::COOKIE, authenticated_cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?))
+            .body(axum::body::Body::from(format!(
+                "_csrf={authenticated_csrf}&device={device}"
+            )))?)
+    };
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_browser_reissue() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'test refusal of browser reissue'; END $$;
+         CREATE TRIGGER refuse_browser_reissue BEFORE UPDATE OF id_hash ON web_sessions
+         FOR EACH ROW WHEN (OLD.id_hash IS DISTINCT FROM NEW.id_hash)
+         EXECUTE FUNCTION refuse_browser_reissue();",
+    )
+    .execute(&db.pool)
+    .await?;
+    let failed = app.clone().oneshot(remove_request()?).await?;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        mfa.devices(id).await?.as_slice(),
+        std::slice::from_ref(&device)
+    );
+    sqlx::query("DROP TRIGGER refuse_browser_reissue ON web_sessions")
+        .execute(&db.pool)
         .await?;
+    let response = app.clone().oneshot(remove_request()?).await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
         response.headers()[header::LOCATION],
         "/en/mfa#remembered-devices"
     );
     assert!(mfa.devices(id).await?.is_empty());
+    let rotated_cookie = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with(session::COOKIE_NAME) && !value.contains("Max-Age=0"))
+        .and_then(|value| value.split(';').next())
+        .ok_or("rotated session cookie")?
+        .to_owned();
+    assert_ne!(rotated_cookie, authenticated_cookie);
     let response = app
         .clone()
         .oneshot(
             axum::http::Request::get("/en/mfa")
-                .header(header::COOKIE, authenticated_cookie)
+                .header(header::COOKIE, rotated_cookie)
                 .body(axum::body::Body::empty())?,
         )
         .await?;
@@ -657,6 +694,7 @@ async fn postgres_mfa_limits_and_missing_transport() -> Result<(), Box<dyn std::
         return Ok(());
     };
     let context = Context {
+        native_enabled: false,
         mfa: Mfa::new(db.pool.clone(), [7; 32]),
         limiter: RateLimiter::new(db.pool.clone()),
     };
@@ -727,6 +765,7 @@ async fn mfa_composition_preserves_unrelated_response_policy()
         pool.clone(),
         Mfa::new(pool.clone(), [7; 32]),
         SessionLayer::new(pool),
+        false,
     );
     let response = app
         .oneshot(
@@ -759,6 +798,7 @@ async fn postgres_password_browser_rotation_releases_account_lock()
         db.pool.clone(),
         Mfa::new(db.pool.clone(), [7; 32]),
         SessionLayer::new(db.pool.clone()),
+        false,
     );
     let response = app
         .clone()
@@ -850,6 +890,7 @@ async fn postgres_mfa_http_refusal_records_only_the_session_account()
         db.pool.clone(),
         Mfa::new(db.pool.clone(), [7; 32]),
         SessionLayer::new(db.pool.clone()),
+        false,
     );
     let post = || {
         axum::http::Request::post("/en/mfa/devices")
@@ -906,7 +947,7 @@ async fn r9_admin_origin_login_reaches_challenge() -> Result<(), Box<dyn std::er
             .env("OTERYN_ACCOUNT_LOGIN", "true")
             .env("OTERYN_ACCOUNT_PASSKEYS", "true")
             .env("OTERYN_ADMIN_PANEL", "true")
-            .env("OTERYN_ADMIN_HOST", "admin.example.test")
+            .env("OTERYN_ADMIN_HOST", "admin.example.test:443")
             .env("OTERYN_PUBLIC_ORIGIN", "https://portal.example.test")
             .env("OTERYN_MFA_KEY", "07".repeat(32))
             .status()?;
@@ -916,7 +957,8 @@ async fn r9_admin_origin_login_reaches_challenge() -> Result<(), Box<dyn std::er
     let db = database::Database::open()
         .await?
         .ok_or("PostgreSQL required")?;
-    let app = oteryn_web::register::configured(configured(Router::new(), db.pool.clone()).await?);
+    let app =
+        oteryn_web::register::configured(configured(Router::new(), db.pool.clone(), None).await?);
     let mfa = Mfa::new(db.pool.clone(), [7; 32]);
     let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('browser@example.test',$1,'active','en',now()) RETURNING id").bind(oteryn_identity::password::hash("test password")?).fetch_one(&db.pool).await?;
     let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
@@ -1021,6 +1063,7 @@ async fn authenticated_challenge_routes_redirect_home() -> Result<(), Box<dyn st
         db.pool.clone(),
         Mfa::new(db.pool.clone(), [7; 32]),
         SessionLayer::new(db.pool.clone()),
+        false,
     );
     for (method, path) in [
         ("GET", "challenge"),
@@ -1082,7 +1125,7 @@ async fn postgres_signed_out_recovery_disables_mfa_without_changing_password()
 
     let mut layer = SessionLayer::new(pool.clone());
     layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
-    let app = compose(Router::new(), pool.clone(), mfa.clone(), layer);
+    let app = compose(Router::new(), pool.clone(), mfa.clone(), layer, false);
     let path = "/en/mfa/disable";
     let off = app
         .clone()
@@ -1257,7 +1300,7 @@ async fn mfa_login_native_challenge_child() -> Result<(), Box<dyn std::error::Er
         .ok_or("confirm")?;
     let mut layer = SessionLayer::new(db.pool.clone());
     layer.csrf.trusted_origins = vec!["https://portal.example.test".into()];
-    let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer);
+    let app = compose(Router::new(), db.pool.clone(), mfa.clone(), layer, false);
     let response = app
         .clone()
         .oneshot(
@@ -1379,6 +1422,107 @@ async fn mfa_login_native_challenge_child() -> Result<(), Box<dyn std::error::Er
 }
 
 #[tokio::test]
+async fn postgres_mfa_native_device_revocation_expires_only_the_owners_family_tickets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let owner_cookie = "a".repeat(64);
+    let other_cookie = "b".repeat(64);
+    let csrf = "c".repeat(64);
+    for (email, cookie) in [
+        ("owner@example.test", &owner_cookie),
+        ("other@example.test", &other_cookie),
+    ] {
+        sqlx::query(
+            "WITH account AS (
+                 INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+                 VALUES($1,'fixture','active','en',now()) RETURNING id
+             )
+             INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
+                                      idle_expires_at,absolute_expires_at,sudo_until)
+             SELECT sha256($2::bytea),id,$3,'test',now()+interval '1 hour',
+                    now()+interval '1 day',now()+interval '10 minutes' FROM account",
+        )
+        .bind(email)
+        .bind(cookie.as_bytes())
+        .bind(&csrf)
+        .execute(pool)
+        .await?;
+    }
+    let family = uuid::Uuid::now_v7();
+    let sibling = uuid::Uuid::now_v7();
+    for (id, hash) in [(family, [1u8; 32]), (sibling, [2u8; 32])] {
+        sqlx::query(
+            "WITH device AS (
+                 INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,
+                     game_generation,native_generation,absolute_expires_at,idle_expires_at)
+                 SELECT $1,id,uuidv7(),uuidv7()::text,game_auth_generation,native_security_generation,
+                        extract(epoch FROM now()+interval '1 day')::bigint,
+                        extract(epoch FROM now()+interval '1 hour')::bigint
+                 FROM accounts WHERE email='owner@example.test'
+                 RETURNING id,account_id,game_generation,native_generation
+             )
+             INSERT INTO game_login_tickets(ticket_hash,account_id,game_generation,native_generation,
+                                            audience,expires_at,device_family_id)
+             SELECT $2,account_id,game_generation::text,native_generation::text,
+                    'oteryn-native-game-gateway',now()+interval '10 minutes',id FROM device",
+        )
+        .bind(id)
+        .bind(&hash[..])
+        .execute(pool)
+        .await?;
+    }
+
+    let app = compose(
+        Router::new(),
+        pool.clone(),
+        Mfa::new(pool.clone(), [7; 32]),
+        SessionLayer::new(pool.clone()),
+        true,
+    );
+    let source = "192.0.2.81:1234".parse::<SocketAddr>()?;
+    let post = |cookie: &str| {
+        axum::http::Request::post("/en/mfa/native-devices")
+            .header(header::COOKIE, format!("{}={cookie}", session::COOKIE_NAME))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(ConnectInfo(source))
+            .body(axum::body::Body::from(format!(
+                "_csrf={csrf}&family={family}"
+            )))
+    };
+    let state = |id| {
+        sqlx::query_as::<_, (bool, bool, bool)>(
+            "SELECT d.revoked_at IS NOT NULL, t.used_at IS NULL, t.expires_at>clock_timestamp()
+             FROM device_sessions d JOIN game_login_tickets t ON t.device_family_id=d.id
+             WHERE d.id=$1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+    };
+
+    let response = app.clone().oneshot(post(&other_cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(state(family).await?, (false, true, true));
+
+    let response = app.oneshot(post(&owner_cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], "/en/mfa");
+    assert!(response.headers().contains_key(header::SET_COOKIE));
+    let revoked = state(family).await?;
+    assert!(revoked.0, "the owner's family should be revoked");
+    assert!(revoked.1, "revocation should leave the ticket unused");
+    assert!(
+        !revoked.2,
+        "the revoked family's unused ticket should expire"
+    );
+    assert_eq!(state(sibling).await?, (false, true, true));
+
+    db.close().await
+}
+
+#[tokio::test]
 async fn enrollment_renders_recovery_codes_after_transactional_session_revocation()
 -> Result<(), Box<dyn std::error::Error>> {
     let db = database::Database::open()
@@ -1418,6 +1562,7 @@ async fn enrollment_renders_recovery_codes_after_transactional_session_revocatio
         db.pool.clone(),
         mfa.clone(),
         SessionLayer::new(db.pool.clone()),
+        false,
     );
     let attempt = |password: &str, code: &str| -> Result<_, Box<dyn std::error::Error>> {
         let mut request = axum::http::Request::post("/en/mfa/confirm")
@@ -1473,6 +1618,7 @@ async fn mfa_login_displays_recovery_confirmation_once() -> Result<(), Box<dyn s
         db.pool.clone(),
         mfa,
         SessionLayer::new(db.pool.clone()),
+        false,
     );
     let cookie = "a".repeat(64);
     sqlx::query(r#"INSERT INTO web_sessions(id_hash,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,data)
@@ -1592,6 +1738,7 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
         db.pool.clone(),
         mfa,
         SessionLayer::new(db.pool.clone()),
+        true,
     );
     let raw = "a".repeat(64);
     let csrf = "b".repeat(64);
@@ -1976,7 +2123,7 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
         .bind(id)
         .execute(&db.pool)
         .await?;
-    let app = configured(oauth_browser(&db), db.pool.clone()).await?;
+    let app = configured(oauth_browser(&db), db.pool.clone(), None).await?;
     let fields = oauth_query_for("state-from-step-up")?;
     let target = format!("/oauth/authorize?{fields}");
     let guest = app
@@ -2148,7 +2295,7 @@ async fn oauth_mfa_route_refreshes_grant_and_returns_to_consent() -> OAuthTestRe
         .bind(account)
         .execute(&db.pool)
         .await?;
-    let app = configured(oauth_browser(&db), db.pool.clone()).await?;
+    let app = configured(oauth_browser(&db), db.pool.clone(), None).await?;
     let fields = oauth_query_for("state-from-legacy-mfa")?;
     let target = format!("/oauth/authorize?{fields}");
     let query = serde_urlencoded::to_string([("oauth_return", &target)])?;

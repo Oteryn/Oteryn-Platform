@@ -1,9 +1,10 @@
 //! Server-side browser sessions. Raw identifiers are never persisted or logged.
 
 use axum::{
-    extract::{Request, State},
+    Router,
+    extract::{MatchedPath, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
-    middleware::Next,
+    middleware::{self, Next},
     response::{IntoResponse, Response},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -267,13 +268,21 @@ impl BrowserSession {
             .map(|r| r.csrf.clone())
             .ok_or(sqlx::Error::RowNotFound)
     }
-    pub(crate) async fn existing_csrf_token(&self) -> Option<String> {
+    pub async fn existing_csrf_token(&self) -> Option<String> {
         self.inner
             .lock()
             .await
             .record
             .as_ref()
-            .map(|r| r.csrf.clone())
+            .map(|record| record.csrf.clone())
+    }
+    pub(crate) async fn csrf_proof(&self) -> Option<(String, [u8; 32])> {
+        self.inner
+            .lock()
+            .await
+            .record
+            .as_ref()
+            .map(|r| (r.csrf.clone(), Sha256::digest(r.id.as_bytes()).into()))
     }
     pub async fn account_id(&self) -> Option<Uuid> {
         self.inner
@@ -770,25 +779,44 @@ pub async fn finish_mfa_in(
 pub async fn rotate_in_transaction(
     session: &BrowserSession,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    until: OffsetDateTime,
+    until: impl Into<Option<OffsetDateTime>>,
 ) -> Result<CommittedRotation, sqlx::Error> {
     let inner = session.inner.lock().await;
     let record = inner.record.as_ref().ok_or(sqlx::Error::RowNotFound)?;
     let account = record.account_id.ok_or(sqlx::Error::RowNotFound)?;
+    reissue_in_transaction(tx, account, &hash(&record.id), until.into()).await
+}
+
+/// Reissue a locked authenticated session and retain its validated session data.
+/// A missing sudo deadline clears prior step-up authority.
+pub async fn reissue_in_transaction(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account: Uuid,
+    previous_hash: &[u8],
+    sudo_until: Option<OffsetDateTime>,
+) -> Result<CommittedRotation, sqlx::Error> {
     let id = random_token()?;
     let csrf = random_token()?;
-    let changed = sqlx::query("UPDATE web_sessions SET id_hash=$2,csrf_token=$3,sudo_until=$4,updated_at=clock_timestamp() WHERE id_hash=$1 AND account_id=$5 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()")
-        .bind(hash(&record.id)).bind(hash(&id)).bind(&csrf).bind(until).bind(account).execute(&mut **tx).await?;
-    if changed.rows_affected() != 1 {
-        return Err(sqlx::Error::RowNotFound);
-    }
+    let session_id = sqlx::query_scalar(
+        "UPDATE web_sessions SET id_hash=$2,csrf_token=$3,sudo_until=$4,updated_at=clock_timestamp()
+         WHERE id_hash=$1 AND account_id=$5 AND idle_expires_at>clock_timestamp()
+         AND absolute_expires_at>clock_timestamp() RETURNING session_id",
+    )
+    .bind(previous_hash)
+    .bind(hash(&id))
+    .bind(&csrf)
+    .bind(sudo_until)
+    .bind(account)
+    .fetch_one(&mut **tx)
+    .await?;
     Ok(CommittedRotation {
-        session_id: record.session_id,
+        session_id,
         id,
         csrf,
         account: Some(account),
     })
 }
+
 pub async fn apply_rotation(session: &BrowserSession, rotation: CommittedRotation) {
     let mut inner = session.inner.lock().await;
     inner.cookie = Some(cookie(&rotation.id));
@@ -810,6 +838,12 @@ impl BrowserSession {
             .map(|record| hash(&record.id))
     }
 }
+/// Clear request-local identity after the caller has durably revoked its session.
+pub async fn clear_revoked_session(session: &BrowserSession) {
+    let mut inner = session.inner.lock().await;
+    expire_cookie(&mut inner);
+}
+
 /// Reset only the browser token that authorized verification. A concurrent
 /// sign-in rotates that token, so its session and response cookie take precedence.
 pub(crate) async fn logout_for_verification(
@@ -1009,8 +1043,130 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     });
     Ok(())
 }
+fn expire_cookie(inner: &mut Inner) {
+    inner.record = None;
+    inner.cookie = Some(format!(
+        "{COOKIE_NAME}=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+    ));
+}
+
 fn cookie(id: &str) -> String {
     format!("{COOKIE_NAME}={id}; Secure; HttpOnly; SameSite=Lax; Path=/")
+}
+
+/// Monotonic request deadline shared by chrome and bounded session refresh.
+#[derive(Clone, Copy, Debug)]
+pub struct BrowserMutationDeadline(tokio::time::Instant);
+
+/// Start a browser POST's budget before shared chrome looks up the session.
+pub fn with_post_deadline(app: Router, matches_path: fn(&str) -> bool) -> Router {
+    app.layer(middleware::from_fn(
+        move |mut request: Request, next: Next| async move {
+            if request.method() == Method::POST
+                && (request
+                    .extensions()
+                    .get::<MatchedPath>()
+                    .is_some_and(|path| matches_path(path.as_str()))
+                    || matches_path(request.uri().path()))
+            {
+                let deadline = *request
+                    .extensions_mut()
+                    .get_or_insert_with(BrowserMutationDeadline::start);
+                request
+                    .extensions_mut()
+                    .get_or_insert(crate::BoundedBrowserRead(deadline.0));
+            }
+            next.run(request).await
+        },
+    ))
+}
+
+impl BrowserMutationDeadline {
+    pub fn start() -> Self {
+        Self(tokio::time::Instant::now() + std::time::Duration::from_secs(3))
+    }
+
+    async fn read<T>(
+        self,
+        read: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+    ) -> Result<T, sqlx::Error> {
+        self.within(read).await.ok_or(sqlx::Error::PoolTimedOut)?
+    }
+
+    pub(crate) async fn within<T>(self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        if tokio::time::Instant::now() >= self.0 {
+            return None;
+        }
+        tokio::time::timeout_at(self.0, work).await.ok()
+    }
+
+    async fn calibrate(
+        self,
+        tx: &mut sqlx::PgConnection,
+    ) -> Result<SessionMutationDeadline, sqlx::Error> {
+        let database_now: OffsetDateTime = self
+            .read(sqlx::query_scalar("SELECT clock_timestamp()").fetch_one(tx))
+            .await?;
+        // Sample the remaining time after the reply. Round-trip latency can only
+        // shorten the resulting deadline on PostgreSQL's clock.
+        let remaining = self
+            .0
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or(sqlx::Error::PoolTimedOut)?;
+        Ok(SessionMutationDeadline {
+            database: database_now + remaining,
+            request: self,
+        })
+    }
+}
+
+/// Same request deadline calibrated once to the database clock at session refresh.
+#[derive(Clone, Debug)]
+pub struct SessionMutationDeadline {
+    database: OffsetDateTime,
+    request: BrowserMutationDeadline,
+}
+
+impl SessionMutationDeadline {
+    /// Bound request body reads without dropping a future that can commit a mutation.
+    pub async fn read_request<T>(
+        &self,
+        read: impl std::future::Future<Output = T>,
+    ) -> Result<T, StatusCode> {
+        self.request
+            .within(read)
+            .await
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    /// Bound admission work that cannot write, including its pool wait.
+    pub async fn read<T>(
+        &self,
+        read: impl std::future::Future<Output = Result<T, sqlx::Error>>,
+    ) -> Result<T, sqlx::Error> {
+        self.request.read(read).await
+    }
+
+    async fn configure(&self, tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+        self.read(async {
+            sqlx::query("SELECT set_config('oteryn.mutation_deadline', extract(epoch FROM $1::timestamptz)::text, true)")
+                .bind(self.database)
+                .execute(&mut *tx)
+                .await?;
+            oteryn_db::mutation_budget(tx).await?;
+            oteryn_db::transaction::arm_timeout(tx, 0).await
+        }).await
+    }
+
+    /// Acquire a transaction before the request deadline and carry the database budget into it.
+    pub async fn begin(
+        &self,
+        pool: &PgPool,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+        let mut tx = self.read(pool.begin()).await?;
+        self.configure(&mut tx).await?;
+        Ok(tx)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1018,6 +1174,7 @@ pub struct SessionLayer {
     pub pool: PgPool,
     pub config: SessionConfig,
     pub csrf: crate::csrf::CsrfConfig,
+    bounded_refresh: bool,
 }
 impl SessionLayer {
     pub fn new(pool: PgPool) -> Self {
@@ -1025,7 +1182,14 @@ impl SessionLayer {
             pool,
             config: SessionConfig::from_env(),
             csrf: crate::csrf::CsrfConfig::default(),
+            bounded_refresh: false,
         }
+    }
+
+    /// Start the mutation budget before refreshing the session for an unsafe method.
+    pub fn with_bounded_refresh(mut self) -> Self {
+        self.bounded_refresh = true;
+        self
     }
 }
 /// Attach after route matching. Deployment overrides can be supplied as outer
@@ -1075,11 +1239,16 @@ async fn with_session(
         .get::<crate::csrf::CsrfConfig>()
         .cloned()
         .unwrap_or_else(|| layer.csrf.clone());
-    // The login router knows both deployment origins. Bind logout to the
-    // configured origin matching this host, including the dedicated staff host.
+    // Logout and password confirmation are available on the staff host.
+    // Use the configured origin matching the request host for those routes.
     if matches!(
         request.uri().path(),
-        "/logout" | "/en/logout" | "/pl/logout"
+        "/logout"
+            | "/en/logout"
+            | "/pl/logout"
+            | "/account/sudo"
+            | "/en/account/sudo"
+            | "/pl/account/sudo"
     ) {
         let mut hosts = request.headers().get_all(header::HOST).iter();
         if let Some(host) = hosts.next().and_then(|value| value.to_str().ok())
@@ -1104,6 +1273,7 @@ async fn with_session(
             .unwrap_or(layer.config),
         csrf,
         pool: layer.pool,
+        bounded_refresh: layer.bounded_refresh,
     };
     let form_read = matches!(*request.method(), Method::GET | Method::HEAD);
     match run(&layer, &mut request, refresh).await {
@@ -1144,7 +1314,37 @@ async fn with_session(
                 }
             }
             request.extensions_mut().insert(session.clone());
-            if let Err(status) = crate::csrf::verify(&layer.csrf, &session, &mut request).await {
+            let deadline = request
+                .extensions()
+                .get::<SessionMutationDeadline>()
+                .cloned();
+            let verification = crate::csrf::verify(&layer.csrf, &session, &mut request);
+            let verified = match deadline {
+                Some(deadline) => deadline
+                    .read_request(verification)
+                    .await
+                    .and_then(std::convert::identity),
+                None => verification.await,
+            };
+            if let Err(status) = verified {
+                if status == StatusCode::FORBIDDEN
+                    && request
+                        .extensions()
+                        .get::<crate::csrf::LocalizedRefusal>()
+                        .is_some()
+                {
+                    let lang = crate::surface::request_language(&request).code();
+                    let fallback = oteryn_ui::Registry::default().chrome(
+                        lang,
+                        request.uri().path(),
+                        oteryn_ui::Account::Anonymous,
+                    );
+                    let chrome = request
+                        .extensions()
+                        .get::<oteryn_ui::Chrome>()
+                        .unwrap_or(&fallback);
+                    return oteryn_ui::error(chrome, status);
+                }
                 return status.into_response();
             }
             let mut response = next.run(request).await;
@@ -1169,9 +1369,45 @@ async fn with_session(
         Err(sqlx::Error::Protocol(message)) if message == "invalid session cookie" => {
             StatusCode::BAD_REQUEST.into_response()
         }
+        Err(error)
+            if (layer.bounded_refresh
+                || request
+                    .extensions()
+                    .get::<crate::BoundedBrowserRead>()
+                    .is_some())
+                && refresh_timed_out(&error) =>
+        {
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
+fn refresh_timed_out(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::PoolTimedOut)
+        || error
+            .as_database_error()
+            .and_then(|error| error.code())
+            .is_some_and(|code| matches!(code.as_ref(), "55P03" | "57014" | "25P04"))
+}
+
+async fn refresh_session<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id_hash: Vec<u8>,
+    idle_seconds: i32,
+) -> Result<Option<(Uuid, String, Option<Uuid>)>, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
+            idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
+         WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
+            AND absolute_expires_at>clock_timestamp()
+         RETURNING session_id,csrf_token,account_id",
+    )
+    .bind(id_hash)
+    .bind(f64::from(idle_seconds))
+    .fetch_optional(db)
+    .await
+}
+
 async fn run(
     layer: &SessionLayer,
     request: &mut Request,
@@ -1197,27 +1433,56 @@ async fn run(
     }
     if let Some(id) = cookie_id(request.headers())? {
         let id_hash = hash(id);
-        let row: Option<(Uuid, String, Option<Uuid>)> = if refresh {
-            sqlx::query_as(
-                "UPDATE web_sessions SET last_seen_at=now(), updated_at=now(),
-                idle_expires_at=LEAST(absolute_expires_at,now()+make_interval(secs=>$2))
-             WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
-                AND absolute_expires_at>clock_timestamp()
-             RETURNING session_id,csrf_token,account_id",
-            )
-            .bind(&id_hash)
-            .bind(f64::from(layer.config.idle_seconds))
-            .fetch_optional(&layer.pool)
-            .await?
+        let (row, deadline) = if refresh && layer.bounded_refresh && !request.method().is_safe() {
+            let request_deadline = request
+                .extensions()
+                .get::<BrowserMutationDeadline>()
+                .copied()
+                .unwrap_or_else(BrowserMutationDeadline::start);
+            let mut tx = request_deadline.read(layer.pool.begin()).await?;
+            let deadline = request_deadline.calibrate(&mut tx).await?;
+            deadline.configure(&mut tx).await?;
+            // Evaluate expiry in the refresh statement after the row lock is acquired.
+            sqlx::query("SELECT id_hash FROM web_sessions WHERE id_hash=$1 FOR UPDATE")
+                .bind(&id_hash)
+                .execute(&mut *tx)
+                .await?;
+            oteryn_db::mutation_budget(&mut tx).await?;
+            let row = refresh_session(&mut *tx, id_hash.clone(), layer.config.idle_seconds).await?;
+            oteryn_db::mutation_budget(&mut tx).await?;
+            if !oteryn_db::transaction::arm_commit(&mut tx, None).await? {
+                return Err(sqlx::Error::PoolTimedOut);
+            }
+            tx.commit().await?;
+            (row, Some(deadline))
+        } else if refresh {
+            let idle_seconds = layer.config.idle_seconds;
+            let row =
+                if let Some(deadline) = request.extensions().get::<crate::BoundedBrowserRead>() {
+                    crate::bounded_browser_query(&layer.pool, *deadline, async |connection| {
+                        refresh_session(connection, id_hash.clone(), idle_seconds).await
+                    })
+                    .await?
+                } else {
+                    refresh_session(&layer.pool, id_hash.clone(), idle_seconds).await?
+                };
+            (row, None)
         } else {
-            sqlx::query_as(
-                "SELECT session_id,csrf_token,account_id FROM web_sessions
+            let bounded = request
+                .extensions()
+                .get::<crate::BoundedBrowserRead>()
+                .copied();
+            (
+                sqlx::query_as(
+                    "SELECT session_id,csrf_token,account_id FROM web_sessions
                  WHERE id_hash=$1 AND idle_expires_at>clock_timestamp()
                  AND absolute_expires_at>clock_timestamp()",
+                )
+                .bind(&id_hash)
+                .fetch_for_browser(layer, bounded)
+                .await?,
+                None,
             )
-            .bind(&id_hash)
-            .fetch_optional(&layer.pool)
-            .await?
         };
         session.presented_hash = Some(id_hash);
         if let Some((session_id, csrf, account_id)) = row {
@@ -1227,6 +1492,9 @@ async fn run(
                 csrf,
                 account_id,
             });
+        }
+        if let Some(deadline) = deadline {
+            request.extensions_mut().insert(deadline);
         }
     }
     Ok(session)
@@ -1241,7 +1509,7 @@ fn cookies(headers: &HeaderMap) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(|v| v.trim().split_once('='))
 }
 
-fn cookie_id(headers: &HeaderMap) -> Result<Option<&str>, sqlx::Error> {
+pub(crate) fn cookie_id(headers: &HeaderMap) -> Result<Option<&str>, sqlx::Error> {
     let mut identifiers = cookies(headers)
         .filter(|(name, _)| *name == COOKIE_NAME)
         .map(|(_, value)| value);
@@ -1252,11 +1520,44 @@ fn cookie_id(headers: &HeaderMap) -> Result<Option<&str>, sqlx::Error> {
     Ok(id)
 }
 
+/// Load an existing signed-in session for a preflight check without extending
+/// its expiry or setting a cookie. The normal request guard still runs later.
+pub async fn signed_in_session(
+    layer: &SessionLayer,
+    connection: &mut sqlx::PgConnection,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<BrowserSession>, sqlx::Error> {
+    let Some(id) = cookie_id(headers)? else {
+        return Ok(None);
+    };
+    let row: Option<(Uuid, String, Uuid)> = sqlx::query_as(
+        "SELECT s.session_id, s.csrf_token, s.account_id FROM web_sessions s
+         JOIN accounts a ON a.id=s.account_id AND a.native_security_generation=s.authorization_generation
+         WHERE s.id_hash=$1 AND s.idle_expires_at>clock_timestamp()
+         AND s.absolute_expires_at>clock_timestamp()",
+    )
+    .bind(hash(id))
+    .fetch_optional(connection)
+    .await?;
+    let Some((session_id, csrf, account_id)) = row else {
+        return Ok(None);
+    };
+    let session = BrowserSession::new(layer.pool.clone(), layer.config, None, "");
+    session.inner.lock().await.record = Some(Record {
+        session_id,
+        csrf,
+        id: id.into(),
+        account_id: Some(account_id),
+    });
+    Ok(Some(session))
+}
+
 /// Existing authenticated session data for a read-only page.
 #[derive(Clone)]
 pub struct SignedInSession {
     pub account_id: Uuid,
     pub csrf: String,
+    passkeys_eligible: bool,
 }
 impl std::fmt::Debug for SignedInSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1277,15 +1578,27 @@ async fn read_signed_in(
     let Some(id) = cookie_id(request.headers())? else {
         return Ok(None);
     };
-    let row: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT account_id,csrf_token FROM web_sessions WHERE id_hash=$1
-         AND account_id IS NOT NULL AND idle_expires_at>clock_timestamp()
-         AND absolute_expires_at>clock_timestamp()",
+    let row: Option<(Uuid, String, String, bool, bool)> = sqlx::query_as(
+        "SELECT ws.account_id, ws.csrf_token, COALESCE(a.status, ''), a.email_verified_at IS NOT NULL,
+                COALESCE(a.login_mfa_required, true)
+         FROM web_sessions ws LEFT JOIN accounts a ON a.id=ws.account_id
+         WHERE ws.id_hash=$1 AND ws.account_id IS NOT NULL AND ws.idle_expires_at>clock_timestamp()
+           AND ws.absolute_expires_at>clock_timestamp()",
     )
     .bind(hash(id))
     .fetch_optional(&layer.pool)
     .await?;
-    Ok(row.map(|(account_id, csrf)| SignedInSession { account_id, csrf }))
+    Ok(row.map(
+        |(account_id, csrf, status, verified, mfa_required)| SignedInSession {
+            account_id,
+            csrf,
+            passkeys_eligible: oteryn_identity::passkeys::account_eligible(
+                &status,
+                verified,
+                mfa_required,
+            ),
+        },
+    ))
 }
 
 /// Attach existing session data to a read-only route without refreshing or creating a session.
@@ -1312,26 +1625,17 @@ pub async fn read_only_middleware(
 pub(crate) async fn chrome_account(
     layer: &SessionLayer,
     request: &mut Request,
-) -> oteryn_ui::Account {
+) -> (oteryn_ui::Account, Option<Uuid>) {
     let Ok(Some(session)) = read_signed_in(layer, request).await else {
-        return oteryn_ui::Account::Anonymous;
+        return (oteryn_ui::Account::Anonymous, None);
     };
-    let policy: Result<Option<(String, bool, bool)>, _> = sqlx::query_as(
-        "SELECT status, email_verified_at IS NOT NULL, COALESCE(login_mfa_required, true)
-         FROM accounts WHERE id=$1",
+    (
+        oteryn_ui::Account::SignedIn {
+            csrf: session.csrf,
+            passkeys_eligible: session.passkeys_eligible,
+        },
+        Some(session.account_id),
     )
-    .bind(session.account_id)
-    .fetch_optional(&layer.pool)
-    .await;
-    let passkeys_eligible = matches!(
-        policy,
-        Ok(Some((status, verified, mfa_required)))
-            if oteryn_identity::passkeys::account_eligible(&status, verified, mfa_required)
-    );
-    oteryn_ui::Account::SignedIn {
-        csrf: session.csrf,
-        passkeys_eligible,
-    }
 }
 
 /// Drain expired sessions in batches under the enclosing worker deadline.
@@ -1393,5 +1697,89 @@ impl oteryn_db::outbox::Cleanup for SessionCleanup {
 impl std::fmt::Debug for CommittedRotation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CommittedRotation([redacted])")
+    }
+}
+
+/// Load presentation state for an admitted landing request in one bounded query.
+pub(crate) async fn bounded_chrome_account(
+    layer: &SessionLayer,
+    request: &mut Request,
+    deadline: crate::BoundedBrowserRead,
+) -> Result<(oteryn_ui::Account, Option<Uuid>), sqlx::Error> {
+    let config = request
+        .extensions()
+        .get::<SessionConfig>()
+        .copied()
+        .unwrap_or(layer.config);
+    let Ok(Some(id)) = cookie_id(request.headers()) else {
+        return Ok((oteryn_ui::Account::Anonymous, None));
+    };
+    if config.validate().is_err() {
+        return Ok((oteryn_ui::Account::Anonymous, None));
+    }
+    let deadline = request
+        .extensions()
+        .get::<BrowserMutationDeadline>()
+        .map_or_else(
+            || {
+                deadline
+                    .0
+                    .min(tokio::time::Instant::now() + std::time::Duration::from_secs(1))
+            },
+            |mutation| mutation.0,
+        );
+    let row = crate::browser_query_until(&layer.pool, deadline, async |connection| {
+        sqlx::query_as::<_, (Uuid, String, Option<String>, bool, bool)>(
+            "SELECT s.account_id, s.csrf_token, a.status, a.email_verified_at IS NOT NULL,
+                    COALESCE(a.login_mfa_required, true)
+             FROM web_sessions s LEFT JOIN accounts a ON a.id=s.account_id
+             WHERE s.id_hash=$1 AND s.account_id IS NOT NULL
+               AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp()",
+        )
+        .bind(hash(id))
+        .fetch_optional(connection)
+        .await
+    })
+    .await?;
+    Ok(match row {
+        Some((account, csrf, status, verified, mfa_required)) => (
+            oteryn_ui::Account::SignedIn {
+                csrf,
+                passkeys_eligible: status.is_some_and(|status| {
+                    oteryn_identity::passkeys::account_eligible(&status, verified, mfa_required)
+                }),
+            },
+            Some(account),
+        ),
+        None => (oteryn_ui::Account::Anonymous, None),
+    })
+}
+
+type SessionRow = (Uuid, String, Option<Uuid>);
+
+trait FetchSession {
+    async fn fetch_for_browser(
+        self,
+        layer: &SessionLayer,
+        deadline: Option<crate::BoundedBrowserRead>,
+    ) -> Result<Option<SessionRow>, sqlx::Error>;
+}
+
+impl FetchSession
+    for sqlx::query::QueryAs<'_, sqlx::Postgres, SessionRow, sqlx::postgres::PgArguments>
+{
+    async fn fetch_for_browser(
+        self,
+        layer: &SessionLayer,
+        deadline: Option<crate::BoundedBrowserRead>,
+    ) -> Result<Option<SessionRow>, sqlx::Error> {
+        if let Some(deadline) = deadline {
+            crate::bounded_browser_query(&layer.pool, deadline, async |connection| {
+                self.fetch_optional(connection).await
+            })
+            .await
+        } else {
+            self.fetch_optional(&layer.pool).await
+        }
     }
 }

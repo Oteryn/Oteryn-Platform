@@ -8,6 +8,9 @@ use super::{Accounts, Service};
 use crate::appeals::{Action, Appeals, Status};
 use oteryn_admin::{
     audit::{self, AuditContext, Entry},
+    console::enforcement::{
+        Action as ConsoleAction, Decision as ConsoleDecision, Target as ConsoleTarget,
+    },
     rbac::{self, Authorizer, CheckContext, Permission},
     support::GameSanction,
 };
@@ -54,6 +57,35 @@ pub struct EnforcementVersion {
     pub revision: i64,
 }
 
+struct Publication {
+    profiles: Profiles,
+    intent: Option<Intent>,
+    operation_id: Uuid,
+    prior_revision: Option<i64>,
+    resolve_staff_revision: bool,
+}
+
+impl Publication {
+    fn staff(profiles: Profiles, intent: Option<Intent>, state: &Decision) -> Self {
+        Self {
+            profiles,
+            intent,
+            operation_id: Uuid::now_v7(),
+            prior_revision: state.command_revision,
+            resolve_staff_revision: true,
+        }
+    }
+
+    fn dispatch(&self, enabled: bool) -> Result<Option<Intent>, Error> {
+        if self.intent.is_some() && self.prior_revision.is_some() && !enabled {
+            return Err(Error::Unavailable);
+        }
+        Ok(self.intent.filter(|intent| {
+            enabled && (*intent == Intent::Apply || self.prior_revision.is_some())
+        }))
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct Decision {
     id: Uuid,
@@ -91,12 +123,7 @@ impl Decision {
         })
     }
 
-    async fn update_terms(
-        &mut self,
-        tx: &mut Transaction<'_, Postgres>,
-        terms: EnforcementTerms<'_>,
-        decided_at_ms: i64,
-    ) -> Result<(), Error> {
+    fn set_terms(&mut self, terms: EnforcementTerms<'_>, decided_at_ms: i64) -> Result<(), Error> {
         let reason = terms.public_reason.trim();
         if reason.is_empty()
             || reason.len() > 120
@@ -110,13 +137,11 @@ impl Decision {
         {
             return Err(Error::InvalidInput);
         }
-        require_character(tx, self.account_id, self.character_id).await?;
         self.effective_at_ms = terms.effective_at_ms;
         self.expires_at_ms = terms.expires_at_ms;
         self.policy_revision = terms.policy_revision;
         self.reason_code = i32::from(terms.reason_code);
         self.public_reason = reason.to_owned();
-
         Ok(())
     }
 
@@ -273,10 +298,12 @@ impl Service {
         };
         let decided_at_ms = decision_time(tx).await?;
         if let Some(terms) = terms {
-            state.update_terms(tx, terms, decided_at_ms).await?;
+            state.set_terms(terms, decided_at_ms)?;
+            require_character(tx, owner, state.character_id).await?;
         }
         state.revoked = intent == Intent::Revoke;
-        self.record_enforcement(
+        let publication = Publication::staff(self.enforcement_profiles, Some(intent), &state);
+        Self::record_enforcement(
             tx,
             &mut state,
             AuditContext {
@@ -284,7 +311,7 @@ impl Service {
                 request_id: request,
             },
             before,
-            Some(intent),
+            publication,
             decided_at_ms,
         )
         .await?;
@@ -352,7 +379,8 @@ impl Service {
                     public_reason,
                     policy_revision: state.policy_revision,
                 };
-                state.update_terms(tx, terms, decided_at_ms).await?;
+                state.set_terms(terms, decided_at_ms)?;
+                require_character(tx, state.account_id, state.character_id).await?;
                 Intent::Replace
             }
             "revoked" => {
@@ -367,7 +395,8 @@ impl Service {
             }
             _ => return Err(Error::InvalidInput),
         };
-        self.record_enforcement(
+        let publication = Publication::staff(self.enforcement_profiles, Some(intent), &state);
+        Self::record_enforcement(
             tx,
             &mut state,
             AuditContext {
@@ -375,7 +404,7 @@ impl Service {
                 request_id: Uuid::now_v7(),
             },
             before.clone(),
-            Some(intent),
+            publication,
             decided_at_ms,
         )
         .await?;
@@ -558,13 +587,92 @@ impl Service {
         require_target_account(tx, owner).await
     }
 
+    /// The console has authorized its mutation, proved ownership and locked
+    /// publication in this transaction. Keep the correction in that same transaction.
+    pub(in crate::sanctions) async fn correct_from_console(
+        tx: &mut Transaction<'_, Postgres>,
+        profiles: Profiles,
+        target: &ConsoleTarget,
+        input: &ConsoleDecision,
+        current: EnforcementVersion,
+        game_revision: i64,
+    ) -> Result<(i64, Option<i64>), Error> {
+        let mut state = Decision::lock(tx, current.sanction_stream_id).await?;
+        let profile = input.profile.into();
+        if !profiles.enabled(profile) {
+            return Err(Error::Disabled);
+        }
+        if state.revision != current.revision
+            || state.account_id != target.account
+            || state.character_id != target.character
+            || state.profile != profile.as_str()
+            || state.command_revision.is_none()
+            || (state.revoked && input.action != ConsoleAction::Revoke)
+        {
+            return Err(Error::Conflict);
+        }
+
+        let before = state.audit();
+        let decided_at_ms = decision_time(tx).await?;
+        let code = input.reason.code();
+        let locale: String = sqlx::query_scalar("SELECT locale FROM accounts WHERE id=$1")
+            .bind(target.account)
+            .fetch_one(&mut **tx)
+            .await?;
+        let reason = enforcement::public_reason(code, &locale);
+        let intent = match (input.action, input.minutes) {
+            (ConsoleAction::Replace, Some(minutes)) => {
+                state.set_terms(
+                    EnforcementTerms {
+                        effective_at_ms: decided_at_ms,
+                        expires_at_ms: decided_at_ms + i64::from(minutes) * 60_000,
+                        reason_code: code,
+                        public_reason: reason,
+                        policy_revision: state.policy_revision,
+                    },
+                    decided_at_ms,
+                )?;
+                Intent::Replace
+            }
+            (ConsoleAction::Revoke, None) => {
+                state.revoked = true;
+                state.reason_code = i32::from(code);
+                state.public_reason = reason.to_owned();
+                Intent::Revoke
+            }
+            _ => return Err(Error::InvalidInput),
+        };
+        Self::record_enforcement(
+            tx,
+            &mut state,
+            AuditContext {
+                actor: Some(input.actor),
+                request_id: input.operation,
+            },
+            before,
+            Publication {
+                profiles,
+                intent: Some(intent),
+                operation_id: input.operation,
+                // A rejected command can leave Game at an earlier revision.
+                prior_revision: Some(game_revision),
+                resolve_staff_revision: false,
+            },
+            decided_at_ms,
+        )
+        .await?;
+        Ok((
+            state.revision,
+            (intent == Intent::Replace).then_some(state.expires_at_ms),
+        ))
+    }
+
     async fn record_enforcement(
-        &self,
         tx: &mut Transaction<'_, Postgres>,
         state: &mut Decision,
         audit_context: AuditContext,
         before: Value,
-        intent: Option<Intent>,
+        publication: Publication,
         decided_at_ms: i64,
     ) -> Result<(), Error> {
         state.revision = state
@@ -576,16 +684,10 @@ impl Service {
             "JAIL" => (Profile::Jail, 2),
             _ => return Err(Error::Unavailable),
         };
-        let enabled = self.enforcement_profiles.enabled(profile);
-        let prior = state.command_revision;
-        if intent.is_some() && prior.is_some() && !enabled {
-            // A previously dispatched decision still has a Game-side effect.
-            // Keep the current decision and workflow retryable until dispatch returns.
-            return Err(Error::Unavailable);
-        }
-        let dispatch =
-            intent.filter(|intent| enabled && (*intent == Intent::Apply || prior.is_some()));
-        if intent.is_some() {
+        let enabled = publication.profiles.enabled(profile);
+        let prior = publication.prior_revision;
+        let dispatch = publication.dispatch(enabled)?;
+        if publication.intent.is_some() {
             state.local_only = dispatch.is_none();
         }
         if dispatch.is_some() {
@@ -615,9 +717,19 @@ impl Service {
             state.publish(tx, kind).await?;
         }
         if let Some(intent) = dispatch {
+            let prior = if publication.resolve_staff_revision && prior.is_some() {
+                Some(
+                    enforcement::staff_correction_revision(tx, state.id)
+                        .await?
+                        .filter(|revision| *revision > 0)
+                        .ok_or(Error::Conflict)?,
+                )
+            } else {
+                prior
+            };
             let timed = matches!(intent, Intent::Apply | Intent::Replace);
             let command = Command {
-                operation_id: Uuid::now_v7(),
+                operation_id: publication.operation_id,
                 sanction_stream_id: state.id,
                 intent,
                 profile,
@@ -635,7 +747,7 @@ impl Service {
                 audit_ref,
                 correlation_id: audit_context.request_id,
             };
-            enforcement::record(tx, &self.enforcement_profiles, &command)
+            enforcement::record(tx, &publication.profiles, &command)
                 .await
                 .map_err(|error| match error {
                     enforcement::Error::Storage(error) => Error::Storage(error),
@@ -661,7 +773,9 @@ impl Service {
         let before = state.audit();
         state.revoked = true;
         let decided_at_ms = decision_time(tx).await?;
-        self.record_enforcement(
+        let publication =
+            Publication::staff(self.enforcement_profiles, Some(Intent::Revoke), &state);
+        Self::record_enforcement(
             tx,
             &mut state,
             AuditContext {
@@ -669,7 +783,7 @@ impl Service {
                 request_id: Uuid::now_v7(),
             },
             before.clone(),
-            Some(Intent::Revoke),
+            publication,
             decided_at_ms,
         )
         .await?;
@@ -734,7 +848,12 @@ impl Service {
             state.revoked = true;
         }
         let decided_at_ms = decision_time(tx).await?;
-        self.record_enforcement(
+        let publication = Publication::staff(
+            self.enforcement_profiles,
+            revoke.then_some(Intent::Revoke),
+            &state,
+        );
+        Self::record_enforcement(
             tx,
             &mut state,
             AuditContext {
@@ -742,7 +861,7 @@ impl Service {
                 request_id,
             },
             before.clone(),
-            revoke.then_some(Intent::Revoke),
+            publication,
             decided_at_ms,
         )
         .await?;
@@ -871,4 +990,30 @@ async fn change_appeal(
             crate::appeals::Error::Database(error) => Error::Storage(error),
             _ => Error::Unavailable,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_correction_dispatch_requires_enabled_profile_after_publication() {
+        for intent in [Intent::Replace, Intent::Revoke] {
+            let mut publication = Publication {
+                profiles: Profiles::default(),
+                intent: Some(intent),
+                operation_id: Uuid::now_v7(),
+                prior_revision: Some(1),
+                resolve_staff_revision: true,
+            };
+            assert!(matches!(
+                publication.dispatch(false),
+                Err(Error::Unavailable)
+            ));
+            assert!(matches!(publication.dispatch(true), Ok(Some(result)) if result == intent));
+            publication.prior_revision = None;
+            assert!(matches!(publication.dispatch(false), Ok(None)));
+            assert!(matches!(publication.dispatch(true), Ok(None)));
+        }
+    }
 }

@@ -4,7 +4,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{OriginalUri, Path, Query, Request, State},
-    http::{StatusCode, header},
+    http::{Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::get,
@@ -270,7 +270,10 @@ pub(crate) fn fail(error: Error, language: &str) -> Response {
         Error::Invalid => StatusCode::UNPROCESSABLE_ENTITY,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Denied => StatusCode::FORBIDDEN,
-        Error::Conflict | Error::RequestKeyConflict => StatusCode::CONFLICT,
+        Error::Conflict
+        | Error::RequestKeyConflict
+        | Error::StaleVersion
+        | Error::StateConflict => StatusCode::CONFLICT,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
     (code, text::text(language, "error")).into_response()
@@ -345,6 +348,7 @@ struct Page {
     version_text: String,
     reply_text: String,
     internal_text: String,
+    reason_text: String,
     unread_text: String,
     previous_text: String,
     next_text: String,
@@ -410,6 +414,7 @@ impl Page {
             version_text: tr("version"),
             reply_text: tr("reply"),
             internal_text: tr("internal"),
+            reason_text: tr("reason"),
             unread_text: tr("new-reply"),
             previous_text: tr("previous"),
             next_text: tr("next"),
@@ -537,7 +542,7 @@ async fn mark_read(
     State(t): State<Tickets>,
     Path((language, id)): Path<(String, Uuid)>,
     Extension(session): Extension<BrowserSession>,
-    Form(form): Form<ReadForm>,
+    form: std::result::Result<Form<ReadForm>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     if let Err(e) = lang(&language) {
         return e.into_response();
@@ -545,6 +550,13 @@ async fn mark_read(
     let (owner, _) = match account(&t, &session, None).await {
         Ok(v) => v,
         Err(e) => return e.into_response(),
+    };
+    let Form(form) = match form {
+        Ok(form) => form,
+        Err(rejection) if rejection.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            return fail(Error::Invalid, &language);
+        }
+        Err(rejection) => return rejection.into_response(),
     };
     match t
         .load_page(
@@ -706,6 +718,7 @@ async fn create(
 #[derive(Deserialize)]
 struct Mutation {
     lock_version: i64,
+    reason: Option<String>,
     #[serde(default)]
     body: String,
     #[serde(default)]
@@ -725,13 +738,7 @@ fn form_bool<'de, D: serde::Deserializer<'de>>(
 pub(crate) fn redirect(language: &str, staff: bool, id: Uuid) -> Response {
     (
         StatusCode::FOUND,
-        [(
-            header::LOCATION,
-            format!(
-                "/{language}/{}support/tickets/{id}",
-                if staff { "admin/" } else { "" }
-            ),
-        )],
+        [(header::LOCATION, ticket_path(language, staff, id))],
     )
         .into_response()
 }
@@ -755,13 +762,19 @@ async fn status(
     Extension(session): Extension<BrowserSession>,
     staff: Option<Extension<CheckContext>>,
     peer: Option<ClientSource>,
+    method: Method,
     form: std::result::Result<Form<Mutation>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     let form = match form {
         Ok(Form(form)) => form,
         Err(_) => return fail(Error::Invalid, &language),
     };
-    mutate(t, (language, id), session, staff, peer, form, false).await
+    let mut response = mutate(t, (language, id), session, staff, peer, form, false).await;
+    if method == Method::PUT && response.status() == StatusCode::FOUND {
+        // Browsers can preserve PUT across a 302. The ticket detail accepts GET.
+        *response.status_mut() = StatusCode::SEE_OTHER;
+    }
+    response
 }
 async fn mutate(
     t: Tickets,
@@ -793,6 +806,7 @@ async fn mutate(
     {
         return limiter_response(e, &language);
     }
+    let reason = form.reason.as_deref();
     let change = if reply {
         Change::Reply {
             body: &form.body,
@@ -802,18 +816,31 @@ async fn mutate(
         Change::Status(&form.status)
     };
     match t
-        .change_with_session(
+        .change_direct(
             account,
             staff,
-            id,
-            form.lock_version,
+            (id, form.lock_version),
             change,
-            Some(&session),
+            (reason, Some(&session)),
         )
         .await
     {
         Ok(_) => redirect(&language, staff.is_some(), id),
-        Err(e) => fail(e, &language),
+        Err(error) => {
+            use oteryn_web::chrome::TicketConflict;
+            let reason = match error {
+                Error::StaleVersion => Some(TicketConflict::StaleVersion {
+                    recovery_path: ticket_path(&language, staff.is_some(), id),
+                }),
+                Error::StateConflict => Some(TicketConflict::State),
+                _ => None,
+            };
+            let mut response = fail(error, &language);
+            if let Some(reason) = reason {
+                response.extensions_mut().insert(reason);
+            }
+            response
+        }
     }
 }
 
@@ -838,6 +865,13 @@ async fn limiter_response_preserves_retry_after_and_locale() -> std::result::Res
         assert!(String::from_utf8_lossy(&body).contains(title));
     }
     Ok(())
+}
+
+fn ticket_path(language: &str, staff: bool, id: Uuid) -> String {
+    format!(
+        "/{language}/{}support/tickets/{id}",
+        if staff { "admin/" } else { "" }
+    )
 }
 
 #[cfg(test)]
@@ -1080,7 +1114,7 @@ mod route_tests {
                 retry_after,
                 |version| {
                     form(&reply, staff_origin, staff_host, &staff_cookie).body(Body::from(format!(
-                        "_csrf={staff_csrf}&lock_version={version}&body=Reply+{version}"
+                        "_csrf={staff_csrf}&lock_version={version}&body=Reply+{version}&reason=Staff+reply+review"
                     )))
                 },
             )
@@ -1099,7 +1133,7 @@ mod route_tests {
                     let version = ticket.lock_version + attempt - 1;
                     let next = if attempt % 2 == 1 { "closed" } else { "open" };
                     form(&status, staff_origin, staff_host, &staff_cookie).body(Body::from(
-                        format!("_csrf={staff_csrf}&lock_version={version}&status={next}"),
+                        format!("_csrf={staff_csrf}&lock_version={version}&status={next}&reason=Staff+status+review"),
                     ))
                 },
             )

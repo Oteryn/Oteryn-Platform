@@ -356,22 +356,39 @@ async fn postgres_pages_authentication_flags_and_pagination() -> TestResult {
             );
         }
     }
-    for query in [
-        "before=bad",
-        "before=00000000-0000-0000-0000-000000000000",
-        "account=other",
+    let browser = app.layer(axum::middleware::from_fn_with_state(
+        oteryn_web::chrome::Shell {
+            registry: Default::default(),
+            sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        },
+        oteryn_web::chrome::middleware,
+    ));
+    for (lang, message) in [
+        ("en", "Check the submitted values."),
+        ("pl", "Sprawdź przesłane wartości."),
     ] {
-        assert_eq!(
-            app.clone()
-                .oneshot(
-                    HttpRequest::get(format!("/en/shop/history?{query}"))
-                        .header(header::COOKIE, &cookie)
-                        .body(Body::empty())?
-                )
-                .await?
-                .status(),
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
+        for query in [
+            "before=bad",
+            "before=00000000-0000-0000-0000-000000000000",
+            "before=019b0760-0000-7000-8000-000000000001&before=019b0760-0000-7000-8000-000000000002",
+            "account=other",
+        ] {
+            for accept in ["*/*", "text/html"] {
+                let response = browser
+                    .clone()
+                    .oneshot(
+                        HttpRequest::get(format!("/{lang}/shop/history?{query}"))
+                            .header(header::ACCEPT, accept)
+                            .header(header::COOKIE, &cookie)
+                            .body(Body::empty())?,
+                    )
+                    .await?;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let html = body(response).await?;
+                assert!(html.contains(&format!("lang=\"{lang}\"")));
+                assert!(html.contains(message));
+            }
+        }
     }
     db.close().await
 }
@@ -833,6 +850,78 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
         .with_browser_item_offers(),
     ));
     let app = app(db.pool.clone(), Arc::new(d));
+    let malformed_buyer = Uuid::now_v7();
+    let wallet = domain(db.pool.clone()).wallet;
+    wallet
+        .adjust(
+            Uuid::now_v7(),
+            malformed_buyer,
+            1000,
+            Uuid::now_v7(),
+            "fixture",
+        )
+        .await?;
+    let (malformed_cookie, malformed_csrf) = session(&db.pool, malformed_buyer).await?;
+    let character_input = character.to_string();
+    let world_input = world.to_string();
+    let snapshot = || {
+        sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM store_purchase_requests),
+                    (SELECT count(*) FROM store_orders),
+                    (SELECT count(*) FROM wallet_operations),
+                    (SELECT count(*) FROM wallet_entries),
+                    (SELECT count(*) FROM store_fulfilment_units),
+                    (SELECT count(*) FROM store_operations)",
+        )
+        .fetch_one(&db.pool)
+    };
+    let baseline = snapshot().await?;
+    for (field, invalid_value) in [
+        ("operation", "invalid"),
+        ("character", "invalid"),
+        ("world", "invalid"),
+        ("revision", "invalid"),
+        ("offer", ""),
+        ("price", "-1"),
+        ("quantity", "invalid"),
+        ("quantity", "101"),
+    ] {
+        let operation = Uuid::now_v7().to_string();
+        let fields = [
+            ("_csrf", malformed_csrf.as_str()),
+            ("operation", operation.as_str()),
+            ("character", character_input.as_str()),
+            ("world", world_input.as_str()),
+            ("revision", revision.as_str()),
+            ("offer", "potion-pack-10"),
+            ("price", "250"),
+            ("quantity", "1"),
+        ];
+        let encoded = serde_urlencoded::to_string(
+            fields.map(|(name, value)| (name, if name == field { invalid_value } else { value })),
+        )?;
+        let response = app
+            .clone()
+            .oneshot(post_request("/en/shop", &malformed_cookie, encoded)?)
+            .await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{field}"
+        );
+        assert!(
+            body(response)
+                .await?
+                .contains("Check the submitted values.")
+        );
+        assert_eq!(
+            snapshot().await?,
+            baseline,
+            "{field} changed purchase state"
+        );
+        assert_eq!(wallet.balance(malformed_buyer).await?.available, 1000);
+    }
+
     let (cookie, csrf) = session(&db.pool, buyer).await?;
     let key = Uuid::now_v7();
     let form = format!(
@@ -908,6 +997,43 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
     .bind(operation)
     .fetch_one(&db.pool)
     .await?;
+    sqlx::query(
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale) VALUES
+         ($1,'order-owner@example.invalid',now(),'unused-test-hash','active','en'),
+         ($2,'order-other@example.invalid',now(),'unused-test-hash','active','en')",
+    )
+    .bind(buyer)
+    .bind(malformed_buyer)
+    .execute(&db.pool)
+    .await?;
+    let order_id: Uuid = sqlx::query_scalar("SELECT order_id FROM store_orders")
+        .fetch_one(&db.pool)
+        .await?;
+    let detail_path = format!("/en/account/store-orders/{order_id}");
+    let order_app = crate::web_orders::routes(db.pool.clone()).layer(Extension(
+        oteryn_ui::Registry::default().chrome("en", &detail_path, oteryn_ui::Account::Anonymous),
+    ));
+    let detail = |path: &str, cookie: &str| {
+        order_app.clone().oneshot(
+            HttpRequest::get(path)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let pending = detail(&detail_path, &cookie).await?;
+    assert_eq!(pending.status(), StatusCode::OK);
+    assert!(body(pending).await?.contains("<p>Awaiting delivery</p>"));
+    assert_eq!(
+        detail(&detail_path, &malformed_cookie).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        detail("/en/account/store-orders/invalid", &cookie)
+            .await?
+            .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     use oteryn_internal_api::canonical::{self, Value};
     let mut receipt: Value = serde_json::from_str(include_str!(
         "../../../../docs/contracts/fixtures/store-wire-v1/receipt.deliver-item.committed.json"
@@ -952,6 +1078,9 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
             .await?
             .contains("Awaiting Game claim")
     );
+    let claim_pending = detail(&detail_path, &cookie).await?;
+    assert_eq!(claim_pending.status(), StatusCode::OK);
+    let claim_pending = body(claim_pending).await?;
     let mut restore = db.pool.begin().await?;
     assert_eq!(
         delivery
@@ -968,6 +1097,19 @@ async fn postgres_purchase_uses_quote_ownership_and_domain_idempotency() -> Test
     assert!(reopened.contains("Awaiting Game reconciliation after restore"));
     assert!(reopened.contains(&operation.to_string()));
     assert!(!reopened.contains("Awaiting Game claim"));
+    let reopened_detail = detail(&detail_path, &cookie).await?;
+    assert_eq!(reopened_detail.status(), StatusCode::OK);
+    let reopened_detail = body(reopened_detail).await?;
+    assert_eq!(
+        (
+            claim_pending.contains("<p>Claim pending</p>"),
+            reopened_detail.contains("<p>Awaiting Game reconciliation after restore</p>"),
+        ),
+        (true, true),
+        "pending claim and reopened operation must take precedence on order detail"
+    );
+    assert!(!claim_pending.contains("<p>Delivered</p>"));
+    assert!(!reopened_detail.contains("<p>Awaiting delivery</p>"));
     let invalid = form.replace("quantity=1", "quantity=0");
     assert_eq!(
         app.oneshot(post_request("/en/shop", &cookie, invalid)?)
@@ -1579,11 +1721,13 @@ impl TopUps for QuotedCheckout {
 #[tokio::test]
 async fn postgres_sandbox_topup_mount_requires_a_test_checkout_adapter() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
-    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
     let account = Uuid::now_v7();
     sqlx::query(
-        "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
-         VALUES($1,'sandbox-buyer@example.invalid','test','active','en',now())",
+        "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
+         VALUES($1,'topup-gate@example.invalid',now(),'unused-test-hash','active','en')",
     )
     .bind(account)
     .execute(&db.pool)

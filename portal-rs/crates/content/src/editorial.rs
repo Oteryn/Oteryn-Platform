@@ -45,6 +45,17 @@ pub(crate) fn format_timestamp(value: Option<OffsetDateTime>) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn normalize_audit_timestamps(record: &mut serde_json::Value, keys: &[&str]) {
+    for &key in keys {
+        if let Some(value) = record[key].as_str()
+            && let Ok(timestamp) = OffsetDateTime::parse(value, &Rfc3339)
+            && let Some(utc) = timestamp.checked_to_offset(UtcOffset::UTC)
+        {
+            record[key] = serde_json::Value::String(format_timestamp(Some(utc)));
+        }
+    }
+}
+
 pub(crate) fn status(starts: bool, pending: bool, expired: bool, current: bool) -> &'static str {
     match (starts, pending, expired, current) {
         (false, ..) => "publication-draft",
@@ -69,6 +80,61 @@ pub(crate) fn staff_language(
         |chrome| chrome.lang == "en",
     );
     if english { "en" } else { "pl" }
+}
+
+pub(crate) fn validation_error(
+    lang: &str,
+    status: axum::http::StatusCode,
+) -> Option<axum::response::Response> {
+    use axum::http::{StatusCode, header};
+    use axum::response::IntoResponse;
+    let key = match status {
+        StatusCode::BAD_REQUEST => "error-400-description",
+        StatusCode::UNPROCESSABLE_ENTITY => "error-422-description",
+        _ => return None,
+    };
+    let lang = if lang == "en" { "en" } else { "pl" };
+    Some(
+        (
+            status,
+            [(header::CONTENT_LANGUAGE, lang)],
+            oteryn_ui::text(lang, key),
+        )
+            .into_response(),
+    )
+}
+
+pub(crate) async fn localized_validation(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::header;
+
+    let write = !request.method().is_safe();
+    let requested = request.uri().query().and_then(|query| {
+        query.split('&').find_map(|parameter| match parameter {
+            "lang=en" => Some("en"),
+            "lang=pl" => Some("pl"),
+            _ => None,
+        })
+    });
+    let lang = requested.unwrap_or_else(|| oteryn_ui::preferred_language(request.headers()));
+    let mut response = next.run(request).await;
+    if !write
+        || response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| !value.as_bytes().starts_with(b"text/plain"))
+    {
+        return response;
+    }
+    let Some(localized) = validation_error(lang, response.status()) else {
+        return response;
+    };
+    response.headers_mut().remove(header::CONTENT_LENGTH);
+    response.headers_mut().extend(localized.headers().clone());
+    *response.body_mut() = localized.into_body();
+    response
 }
 
 #[derive(askama::Template)]

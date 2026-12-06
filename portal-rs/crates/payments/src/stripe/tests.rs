@@ -260,6 +260,7 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
         StripeProvider::configured(pool.clone(), |name| vars.get(name).cloned())
             .ok_or("valid Stripe settings")?;
     assert!(settings.enabled && stripe.live);
+    assert!(!stripe.checkout_ready);
     assert!(!stripe.dispute_reinstatement_enabled);
     for (value, enabled) in [("TRUE", false), ("false", false), ("true", true)] {
         vars.insert("OTERYN_STRIPE_DISPUTE_REINSTATEMENT_ENABLED", value.into());
@@ -280,9 +281,16 @@ async fn stripe_configuration_is_off_until_every_input_is_valid() -> TestResult 
         StripeProvider::configured_checkout(pool.clone(), |name| vars.get(name).cloned()).is_some()
     );
     assert!(Reconciliation::configured(pool.clone(), |name| vars.get(name).cloned()).is_some());
-    let (live_checkout, _) =
+    let (live_checkout, stripe) =
         StripeProvider::configured_coin_purchases(pool.clone(), |name| vars.get(name).cloned())
             .ok_or("live Stripe status surface")?;
+    assert!(!stripe.checkout_ready);
+    assert!(live_checkout.packages.is_empty());
+    vars.insert("OTERYN_COIN_MATURITY_ENABLED", "true".into());
+    let (live_checkout, stripe) =
+        StripeProvider::configured_coin_purchases(pool.clone(), |name| vars.get(name).cloned())
+            .ok_or("live Stripe status with qualified maturity")?;
+    assert!(stripe.checkout_ready);
     assert!(live_checkout.packages.is_empty());
     vars.insert("OTERYN_ENV", "testing".into());
     std::fs::write(&key, "sk_test_checkout_transport_fixture")?;
@@ -3376,6 +3384,119 @@ async fn postgres_independent_full_refund_disposes_of_undispatched_partial_booki
             .refunds
             .is_empty()
     );
+    h.close().await
+}
+
+#[tokio::test]
+async fn postgres_exhausted_undispatched_stripe_refund_settles_original_booking() -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let remote = Arc::new(QualifiedRemote::default());
+    let (h, provider) = Harness::qualified(remote.clone()).await?;
+    let order = h.new_order().await?;
+    h.start(&order).await?;
+    bind_qualified_order(&h, &order, true).await?;
+    h.deliver(
+        &charge_capture(
+            &order,
+            "exhausted_capture",
+            webhook::now()?,
+            authenticated_card(),
+        ),
+        StatusCode::OK,
+    )
+    .await?;
+    let dispatch = crate::refund_policy::Dispatch::for_checkout(
+        h.pool.clone(),
+        provider.environment.clone(),
+        Some(provider),
+    );
+    let intent: Uuid =
+        sqlx::query_scalar("SELECT payment_intent_id FROM coin_purchase_orders WHERE id=$1")
+            .bind(order.order_id)
+            .fetch_one(&h.pool)
+            .await?;
+    let mut tx = h.pool.begin().await?;
+    let booking = dispatch
+        .queue_in(&mut tx, intent, Uuid::now_v7(), Some(40), h.payer, None)
+        .await?;
+    tx.commit().await?;
+    h.assert_state(&order, OrderState::Paid, 60).await?;
+
+    // The worker lost its final lease before entering provider dispatch.
+    let jobs = oteryn_db::outbox::claim(&h.pool, 5, 60).await?;
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    sqlx::query("UPDATE outbox SET attempts=max_attempts,leased_until=now() WHERE id=$1")
+        .bind(job.id)
+        .execute(&h.pool)
+        .await?;
+    assert!(oteryn_db::outbox::claim(&h.pool, 5, 60).await?.is_empty());
+
+    let recovery = dispatch.clone().recovery(true);
+    for amount in [0_i64, 200] {
+        sqlx::query(
+            "UPDATE outbox SET run_after=clock_timestamp()-interval '1 second',
+             payload=jsonb_set(payload,'{amount,minor_units}',to_jsonb($2::bigint)) WHERE id=$1",
+        )
+        .bind(job.id)
+        .bind(amount)
+        .execute(&h.pool)
+        .await?;
+        assert_eq!(recovery.clean().await, Err(Error::InvalidInput.to_string()));
+    }
+    sqlx::query("UPDATE outbox SET run_after=clock_timestamp()-interval '1 second',payload=$2::jsonb WHERE id=$1")
+        .bind(job.id)
+        .bind(serde_json::from_str::<Value>(&job.payload)?)
+        .execute(&h.pool)
+        .await?;
+    let disabled = dispatch.clone().recovery(false);
+    assert_eq!(disabled.clean().await, Err(Error::Unavailable.to_string()));
+    assert!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds
+            .is_empty()
+    );
+    let unresolved: (String, bool, bool) = sqlx::query_as(
+        "SELECT state, EXISTS (SELECT FROM wallet_incoming_capacity WHERE id=$2),
+                EXISTS (SELECT FROM audit_log WHERE request_id=$2 AND action='coin_purchase.refund_attempted')
+         FROM outbox WHERE id=$1",
+    )
+    .bind(job.id)
+    .bind(booking.request_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(unresolved, ("dead".into(), true, false));
+
+    sqlx::query("UPDATE outbox SET run_after=clock_timestamp()-interval '1 second' WHERE id=$1")
+        .bind(job.id)
+        .execute(&h.pool)
+        .await?;
+    let (first, second) = tokio::join!(recovery.clean(), recovery.clean());
+    assert_eq!((first, second), (Ok(()), Ok(())));
+    assert_eq!(
+        remote
+            .state
+            .lock()
+            .map_err(|_| "remote fixture lock")?
+            .refunds,
+        [(format!("refund:{}", booking.intent), 199)],
+    );
+    let outcome: (String, bool, i64, i64) = sqlx::query_as(
+        "SELECT state, EXISTS (SELECT FROM wallet_incoming_capacity WHERE id=$2),
+                (SELECT count(*) FROM audit_log WHERE request_id=$2 AND action='coin_purchase.refund_attempted'),
+                (SELECT count(*) FROM audit_log WHERE request_id=$2 AND action='coin_purchase.refund_dispatched')
+         FROM outbox WHERE id=$1",
+    )
+    .bind(job.id)
+    .bind(booking.request_id)
+    .fetch_one(&h.pool)
+    .await?;
+    assert_eq!(outcome, ("done".into(), false, 1, 1));
+    h.assert_state(&order, OrderState::Paid, 60).await?;
     h.close().await
 }
 
@@ -6846,4 +6967,97 @@ async fn postgres_full_capture_refund_combines_prior_clawback_and_exact_lot_payo
     .await?;
     assert_eq!((intent.as_str(), clawbacks), ("refunded", 50));
     h.close().await
+}
+
+#[tokio::test]
+async fn postgres_settled_refund_recovery_checks_tampering_after_final_lease() -> TestResult {
+    use oteryn_db::outbox::{self, Cleanup};
+
+    for tampered in [false, true] {
+        let remote = Arc::new(QualifiedRemote::default());
+        let (h, provider) = Harness::qualified(remote.clone()).await?;
+        let order = h.new_order().await?;
+        h.start(&order).await?;
+        bind_qualified_order(&h, &order, true).await?;
+        h.deliver(
+            &charge_capture(
+                &order,
+                "final_lease_capture",
+                webhook::now()?,
+                authenticated_card(),
+            ),
+            StatusCode::OK,
+        )
+        .await?;
+        let booking = h
+            .coins
+            .refund_order(h.payer, order.order_id, Uuid::now_v7(), 40)
+            .await?;
+        sqlx::query("UPDATE outbox SET max_attempts=1 WHERE kind=$1 AND idempotency_key=$2")
+            .bind(crate::refund_policy::JOB_KIND)
+            .bind(order.order_id.to_string())
+            .execute(&h.pool)
+            .await?;
+        let jobs = outbox::claim(&h.pool, 5, 60).await?;
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!(job.attempts, 1);
+        let dispatch = crate::refund_policy::Dispatch::for_checkout(
+            h.pool.clone(),
+            provider.environment.clone(),
+            Some(provider),
+        );
+        dispatch.deliver(job).await?;
+        let reserved: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT FROM wallet_incoming_capacity WHERE id=$1)")
+                .bind(booking.request_id)
+                .fetch_one(&h.pool)
+                .await?;
+        assert!(!reserved);
+
+        // Settlement committed, but the worker never acknowledged the last lease.
+        sqlx::query("UPDATE outbox SET leased_until=now()-interval '1 second' WHERE id=$1")
+            .bind(job.id)
+            .execute(&h.pool)
+            .await?;
+        assert!(outbox::claim(&h.pool, 5, 60).await?.is_empty());
+        let status = async || -> TestResult<(String, i32, Option<String>)> {
+            Ok(
+                sqlx::query_as("SELECT state,attempts,last_error FROM outbox WHERE id=$1")
+                    .bind(job.id)
+                    .fetch_one(&h.pool)
+                    .await?,
+            )
+        };
+        let dead = (
+            "dead".into(),
+            1,
+            Some("lease expired on final attempt".into()),
+        );
+        assert_eq!(status().await?, dead);
+
+        if tampered {
+            // Keep the real request ID, but break its binding to the booked coins.
+            sqlx::query("UPDATE outbox SET payload=jsonb_set(payload,'{coins}','41') WHERE id=$1")
+                .bind(job.id)
+                .execute(&h.pool)
+                .await?;
+            assert_eq!(dispatch.clean().await, Err(Error::InvalidInput.to_string()));
+            assert_eq!(status().await?, dead);
+        } else {
+            dispatch.clean().await?;
+            assert_eq!(status().await?, ("done".into(), 1, None));
+        }
+        h.assert_state(&order, OrderState::Paid, 60).await?;
+        assert_eq!(
+            remote
+                .state
+                .lock()
+                .map_err(|_| "remote fixture lock")?
+                .refunds,
+            [(format!("refund:{}", booking.intent), 199)],
+        );
+        h.close().await?;
+    }
+    Ok(())
 }

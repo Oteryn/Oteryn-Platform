@@ -820,4 +820,9 @@ pub(super) const RECORDS: &[(&str, &str)] = &[
         "inviter=$1 OR (accepted_at IS NOT NULL AND id::text IN
             (SELECT target FROM audit_log WHERE actor=$1 AND action='rbac.invitation.accepted'))"
     ),
+    rows!(
+        "staff_invites",
+        "id, role_ids, locale, created_at, expires_at, accepted_at, revoked_at",
+        "invited_by=$1 OR accepted_by=$1"
+    ),
 ];
