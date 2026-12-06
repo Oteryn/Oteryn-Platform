@@ -603,7 +603,8 @@ async fn render_detail(
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let refused: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1
-            AND action='console.command.result_refused' AND after->>'status'='failed')",
+            AND action='console.command.result_refused' AND after->>'status'='failed'
+            AND before->>'status'<>after->>'status')",
         )
         .bind(request_id)
         .fetch_one(&state.pool)
