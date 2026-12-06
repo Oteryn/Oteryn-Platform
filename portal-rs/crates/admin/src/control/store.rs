@@ -852,6 +852,13 @@ impl Store {
                   ELSE ($6::text[] IS NULL OR (r.kind='query' AND r.operation_version=1
                         AND NOT r.dry_run AND r.operation=ANY($6)))
                   END
+                AND (NOT EXISTS (
+                    SELECT 1 FROM admin_control_scheduled_commands s WHERE s.intent_id=r.request_id
+                ) OR EXISTS (
+                    SELECT 1 FROM audit_log checked WHERE checked.request_id=r.request_id
+                    AND checked.action='console.command.schedule_dispatched'
+                    AND checked.after->>'agent_id'=a.agent_id
+                    AND checked.after->>'owner_epoch'=a.owner_epoch::text))
                 AND (r.risk_class NOT IN ('R3','R4') OR EXISTS (SELECT 1 FROM audit_log e
                     WHERE e.request_id=r.request_id AND e.action='admin.control.evidence.attached'))
                 AND a.advertised_operations @> jsonb_build_array(jsonb_build_object(

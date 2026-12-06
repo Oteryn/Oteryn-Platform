@@ -8,6 +8,10 @@ use sqlx::{PgPool, Postgres, Transaction, types::Json};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+#[path = "scheduled_commands.rs"]
+mod scheduled;
+pub(crate) use scheduled::Schedule;
+
 type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Debug, thiserror::Error)]
@@ -97,7 +101,22 @@ impl Commands {
         target: Target,
         raw: &str,
     ) -> Result<Uuid, CommandError> {
+        self.preview_with_schedule(context, operation, target, raw, None)
+            .await
+    }
+
+    pub async fn preview_with_schedule(
+        &self,
+        context: CheckContext,
+        operation: &str,
+        target: Target,
+        raw: &str,
+        due_at: Option<OffsetDateTime>,
+    ) -> Result<Uuid, CommandError> {
         let op = self.operation(operation)?;
+        if due_at.is_some() && op.name.starts_with("sanction.") {
+            return Err(Error::Disabled.into());
+        }
         let params = parse_params(op, raw)?;
         validate_target(op, &target, &params)?;
         let id = Uuid::now_v7();
@@ -116,6 +135,9 @@ impl Commands {
         .bind(&params)
         .execute(&mut *tx)
         .await?;
+        if let Some(due_at) = due_at {
+            self.create_schedule(&mut tx, id, due_at).await?;
+        }
         command_audit(
             &mut tx,
             id,
@@ -123,7 +145,7 @@ impl Commands {
             "console.command.previewed",
             json!({
                 "operation": operation, "target": target, "risk": op.minimum,
-                "params_digest": digest(&params)?,
+                "params_digest": digest(&params)?, "due_at": due_at.map(|at| at.to_string()),
             }),
         )
         .await?;
@@ -149,7 +171,13 @@ impl Commands {
         action: Action,
     ) -> Result<Uuid, CommandError> {
         let saved = self.intent(id).await?;
-        let op = self.operation(&saved.operation)?;
+        let op = if matches!(action, Action::Cancel) {
+            definitions()
+                .find(|op| op.name == saved.operation)
+                .ok_or(Error::NotFound)?
+        } else {
+            self.operation(&saved.operation)?
+        };
         let permissions = permissions(op)?;
         let auth = self.authorizer();
         let mut tx = self.pool.begin().await?;
@@ -160,6 +188,12 @@ impl Commands {
                 .bind(id)
                 .fetch_one(&mut *tx)
                 .await?;
+        if let Some(schedule) = Self::schedule_in(&mut tx, id).await? {
+            self.advance_schedule(&mut tx, context, intent, op, schedule, action)
+                .await?;
+            tx.commit().await?;
+            return Ok(id);
+        }
         if intent.replayed(context.account, op.minimum, &action)? {
             tx.commit().await?;
             return Ok(id);
@@ -193,6 +227,7 @@ impl Commands {
                 intent.requester_evidence = Some(Json(actor));
                 None
             }
+            Action::Cancel => return Err(Error::NotFound.into()),
             Action::Approve => {
                 for scope in permissions {
                     auth.check_subject_in(&mut tx, intent.requester, scope)
@@ -224,7 +259,8 @@ impl Commands {
             }
         };
         if op.minimum < signer::RiskClass::R3 || approval.is_some() {
-            self.dispatch(&mut tx, intent, op, approval).await?;
+            self.dispatch(&mut tx, &intent, op, approval, intent.id)
+                .await?;
         }
         tx.commit().await?;
         Ok(id)
@@ -233,14 +269,20 @@ impl Commands {
     async fn dispatch(
         &self,
         tx: &mut Tx<'_>,
-        intent: Intent,
+        intent: &Intent,
         op: &catalog::GameOperation,
         approval: Option<Approval>,
+        id: Uuid,
     ) -> Result<(), CommandError> {
         let (keys, key_id) = self.signer.as_ref().ok_or(Error::Unavailable)?;
-        let actor = intent.requester_evidence.ok_or(Error::Conflict)?.0;
-        let reason = intent.reason.ok_or(Error::Conflict)?.0;
-        let id = intent.id;
+        let actor = intent
+            .requester_evidence
+            .as_ref()
+            .ok_or(Error::Conflict)?
+            .0
+            .clone();
+        let reason = intent.reason.as_ref().ok_or(Error::Conflict)?.0.clone();
+        let dry_run = id != intent.id;
         let approved_by = approval.as_ref().map(|a| a.approver);
         let approvals: Vec<_> = approval.into_iter().collect();
         let wire_approvals = approvals
@@ -258,15 +300,19 @@ impl Commands {
             node_id,
             character_id,
             account_ref,
-        } = intent.target.0;
-        let operation_id = intent
-            .params
-            .get("operation_id")
-            .and_then(Value::as_str)
-            .map(str::parse::<Uuid>)
-            .transpose()
-            .map_err(|_| Error::InvalidInput)?
-            .unwrap_or(id);
+        } = intent.target.0.clone();
+        let operation_id = if dry_run {
+            id
+        } else {
+            intent
+                .params
+                .get("operation_id")
+                .and_then(Value::as_str)
+                .map(str::parse::<Uuid>)
+                .transpose()
+                .map_err(|_| Error::InvalidInput)?
+                .unwrap_or(id)
+        };
         let envelope = signer::RequestEnvelope {
             contract: "oteryn.admin-control.v1".into(),
             request_id: id,
@@ -280,8 +326,8 @@ impl Commands {
                 character_id,
                 account_ref,
             },
-            params: canonical::Json(intent.params),
-            dry_run: false,
+            params: canonical::Json(intent.params.clone()),
+            dry_run,
             actor: actor.clone(),
             reason: Some(reason.clone()),
             approvals: wire_approvals,
@@ -326,6 +372,9 @@ impl Commands {
             }),
         };
         Store::attach_control_evidence(tx, &request, &evidence).await?;
+        if dry_run {
+            return Ok(());
+        }
         sqlx::query(
             "UPDATE admin_control_command_intents SET approved_by=$2,dispatched=$1 WHERE id=$1",
         )
@@ -340,6 +389,7 @@ impl Commands {
 pub(crate) enum Action {
     Confirm(signer::Reason),
     Approve,
+    Cancel,
 }
 
 impl Intent {
@@ -350,6 +400,7 @@ impl Intent {
         action: &Action,
     ) -> Result<bool, Error> {
         match action {
+            Action::Cancel => Err(Error::NotFound),
             Action::Confirm(_) if self.requester != account => Err(Error::NotFound),
             Action::Confirm(reason) => match &self.reason {
                 Some(saved) if &saved.0 != reason => Err(Error::Conflict),

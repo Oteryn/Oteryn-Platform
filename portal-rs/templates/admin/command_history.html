@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.label("commands-history") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav><a href="/console/commands?lang={{ lang }}">{{ self.label("commands-title") }}</a></nav>
+  <h1>{{ self.label("commands-history") }}</h1>
+  <form class="op-row" method="get">
+    <input type="hidden" name="lang" value="{{ lang }}">
+    <label>{{ self.label("commands-history-operation") }} <input name="operation" value="{{ operation }}" maxlength="128"></label>
+    <label>{{ self.label("commands-history-actor") }} <input name="actor" value="{{ actor }}" maxlength="36"></label>
+    <label>{{ self.label("commands-target") }} <input name="target" value="{{ target }}" maxlength="256"></label>
+    <label>{{ self.label("commands-history-state") }}
+      <select name="state">
+        <option value="">{{ self.label("commands-history-all") }}</option>
+        {% for choice in states %}<option value="{{ choice }}"{% if state.as_str() == *choice %} selected{% endif %}>{{ self.state_label(choice) }}</option>{% endfor %}
+      </select>
+    </label>
+    <button class="op-button">{{ self.label("commands-history-filter") }}</button>
+  </form>
+  {% if rows.is_empty() %}<p>{{ self.label("commands-history-empty") }}</p>{% else %}
+  <table>
+    <thead><tr><th>{{ self.label("commands-receipt") }}</th><th>{{ self.label("commands-history-actor") }}</th><th>{{ self.label("commands-target") }}</th><th>{{ self.label("commands-history-state") }}</th></tr></thead>
+    <tbody>{% for row in rows %}
+      <tr><td><a href="/console/commands/{{ row.id }}?lang={{ lang }}">{{ row.operation }}</a></td>
+      <td>{{ row.actor }}</td><td><code>{{ row.target }}</code></td><td>{{ self.state_label(row.state.as_str()) }}</td></tr>
+    {% endfor %}</tbody>
+  </table>
+  {% endif %}
+  {% if let Some(query) = next %}<a href="?{{ query }}">{{ self.label("commands-history-next") }}</a>{% endif %}
+</main>
+</body>
+</html>

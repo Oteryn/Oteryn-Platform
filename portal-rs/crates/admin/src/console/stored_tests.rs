@@ -2201,3 +2201,25 @@ async fn game_staff_navigation_and_approval_evidence_respect_permissions()
         .await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn adm2_ops_history_requires_both_flags() -> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    for (console, transport) in [(false, false), (false, true), (true, false)] {
+        let channel = StoredChannel {
+            pool: pool.clone(),
+            signer: None,
+            store: control::Store::new(pool.clone(), control::Config { enabled: transport }),
+            bindings: Vec::new(),
+        };
+        let router = super::super::configured_routes(pool.clone(), console, channel);
+        let response = router
+            .oneshot(Request::get(super::super::command_history::PATH).body(Body::empty())?)
+            .await?;
+        assert!(matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+        ));
+    }
+    Ok(())
+}

@@ -2,7 +2,7 @@
 use super::*;
 use crate::control::{
     self,
-    commands::{Action, CommandError, Commands, Intent},
+    commands::{Action, CommandError, Commands, Intent, Schedule},
     signer,
 };
 use axum::extract::{DefaultBodyLimit, Path};
@@ -12,7 +12,14 @@ type CommandResponse = Result<Response, StatusCode>;
 const ROOT: &str = "/console/commands";
 
 pub(super) fn routes(enabled: bool, pool: PgPool, channel: &StoredChannel) -> Router {
+    if !enabled || channel.store.enabled().is_err() {
+        return Router::new();
+    }
     Router::new()
+        .route(
+            super::command_history::PATH,
+            get(super::command_history::page),
+        )
         .route(ROOT, get(index).post(preview))
         .route("/console/commands/{id}", get(detail).post(advance))
         .route("/console/commands/{id}/sudo", axum::routing::post(sudo))
@@ -44,7 +51,7 @@ pub(super) async fn visible(pool: &PgPool, context: CheckContext) -> bool {
     false
 }
 
-async fn can_access(
+pub(super) async fn can_access(
     auth: &rbac::Authorizer<web::PortalIdentity>,
     context: CheckContext,
     op: &control::catalog::GameOperation,
@@ -114,6 +121,12 @@ struct Detail {
     result: Option<String>,
     csrf: String,
     message: Option<String>,
+    due_at: Option<String>,
+    schedule_issue: Option<String>,
+    scheduled_preview: Option<String>,
+    can_cancel: bool,
+    is_scheduled: bool,
+    timed_out: bool,
 }
 
 impl Index {
@@ -183,6 +196,7 @@ struct Preview {
     character_id: Option<String>,
     account_ref: Option<String>,
     params: String,
+    due_at: Option<String>,
 }
 
 async fn preview(
@@ -200,10 +214,31 @@ async fn preview(
         account_ref: nonempty(form.account_ref),
     };
     let lang = query.language(&headers);
-    match state
-        .preview(context, &form.operation, target, &form.params)
-        .await
-    {
+    let result = match nonempty(form.due_at) {
+        None => {
+            state
+                .preview(context, &form.operation, target, &form.params)
+                .await
+        }
+        Some(stamp) => match time::OffsetDateTime::parse(
+            &stamp,
+            &time::format_description::well_known::Rfc3339,
+        ) {
+            Ok(due) if due.offset() == time::UtcOffset::UTC => {
+                state
+                    .preview_with_schedule(
+                        context,
+                        &form.operation,
+                        target,
+                        &form.params,
+                        Some(due),
+                    )
+                    .await
+            }
+            _ => Err(control::Error::InvalidInput.into()),
+        },
+    };
+    match result {
         Ok(id) => Ok(receipt_redirect(id, lang)),
         Err(error) => Ok(locale::error_page(
             lang,
@@ -221,20 +256,35 @@ async fn access(
     state: &Commands,
     context: CheckContext,
     id: Uuid,
-) -> Result<(Intent, &'static control::catalog::GameOperation), StatusCode> {
+) -> Result<
+    (
+        Intent,
+        &'static control::catalog::GameOperation,
+        Option<Schedule>,
+    ),
+    StatusCode,
+> {
     let intent = state.intent(id).await.map_err(|e| status(&e.into()))?;
-    let op = state
-        .operation(&intent.operation)
-        .map_err(|e| status(&e.into()))?;
-    let related =
-        intent.requester == context.account || intent.approved_by == Some(context.account);
-    let awaiting_approval = op.minimum == signer::RiskClass::R3
-        && intent.reason.is_some()
-        && intent.dispatched.is_none();
+    let op = control::commands::definitions()
+        .find(|op| op.name == intent.operation)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let schedule = state.schedule(id).await.map_err(|e| status(&e))?;
+    let related = intent.requester == context.account
+        || intent.approved_by == Some(context.account)
+        || schedule
+            .as_ref()
+            .and_then(|s| s.approval.as_ref())
+            .is_some_and(|a| a.approver == context.account);
+    let awaiting_approval = schedule.as_ref().map_or(
+        op.minimum == signer::RiskClass::R3
+            && intent.reason.is_some()
+            && intent.dispatched.is_none(),
+        Schedule::awaiting_approval,
+    );
     if !(related || awaiting_approval) || !can_access(&state.authorizer(), context, op).await {
         return Err(StatusCode::NOT_FOUND);
     }
-    Ok((intent, op))
+    Ok((intent, op, schedule))
 }
 
 async fn detail(
@@ -256,12 +306,40 @@ async fn render_detail(
     lang: &'static str,
     error: Option<CommandError>,
 ) -> CommandResponse {
-    let (intent, op) = access(&state, context, id).await?;
+    let (intent, op, schedule) = access(&state, context, id).await?;
     let requester = intent.requester == context.account;
     let fresh = intent.created_at + time::Duration::minutes(15) > time::OffsetDateTime::now_utc();
-    let can_confirm = fresh && requester && intent.reason.is_none();
-    let can_approve = fresh && !requester && intent.dispatched.is_none() && intent.reason.is_some();
+    let enabled = state.operation(op.name).is_ok();
+    let pending = schedule
+        .as_ref()
+        .is_none_or(|s| s.state == "pending" && s.cancellable());
+    let can_confirm = enabled && pending && fresh && requester && intent.reason.is_none();
+    let mut scheduled_preview = None;
+    if let Some(preview_id) = schedule.as_ref().and_then(|s| s.preview_id) {
+        scheduled_preview = state
+            .store
+            .results(preview_id, 1)
+            .await
+            .map_err(|e| status(&e.into()))?
+            .first()
+            .filter(|row| row.payload["dry_run_preview"].is_object())
+            .map(|row| {
+                pretty(&serde_json::json!({
+                    "preview": row.payload["dry_run_preview"],
+                    "effective_revision": row.payload["effective_revision"],
+                }))
+            })
+            .transpose()?;
+    }
+    let can_approve = enabled
+        && pending
+        && fresh
+        && !requester
+        && intent.dispatched.is_none()
+        && intent.reason.is_some()
+        && (schedule.is_none() || scheduled_preview.is_some());
     let mut result = None;
+    let mut timed_out = false;
     let status_label = if let Some(request_id) = intent.dispatched {
         let request = state
             .store
@@ -295,7 +373,15 @@ async fn render_detail(
                 })
                 .transpose()?;
         }
-        let key = if refused {
+        timed_out = !refused
+            && (request.status == control::Status::Expired && result.is_none()
+                || matches!(
+                    request.status,
+                    control::Status::Queued | control::Status::Delivered
+                ) && request.expires_at <= time::OffsetDateTime::now_utc());
+        let key = if timed_out {
+            "commands-history-timed-out".into()
+        } else if refused {
             "commands-result-refused".into()
         } else {
             format!(
@@ -304,6 +390,25 @@ async fn render_detail(
             )
         };
         text(lang, &key)
+    } else if let Some(s) = &schedule {
+        let key = if s.state == "pending" {
+            if !fresh || s.due_at <= time::OffsetDateTime::now_utc() {
+                "commands-status-expired"
+            } else if intent.reason.is_none() {
+                "commands-preview"
+            } else if scheduled_preview.is_none() {
+                "commands-schedule-awaiting-preview"
+            } else {
+                "commands-pending"
+            }
+        } else {
+            match s.state.as_str() {
+                "scheduled" => "commands-history-scheduled",
+                "cancelled" => "commands-status-cancelled",
+                _ => "commands-history-needs-reconfirmation",
+            }
+        };
+        text(lang, key)
     } else if !fresh {
         text(lang, "commands-status-expired")
     } else if intent.reason.is_some() {
@@ -336,6 +441,15 @@ async fn render_detail(
         status: status_label,
         result,
         csrf: csrf(&session).await?,
+        due_at: schedule.as_ref().map(|s| s.due_at.to_string()),
+        schedule_issue: schedule
+            .as_ref()
+            .and_then(|s| s.issue.as_ref())
+            .map(|key| text(lang, key)),
+        scheduled_preview,
+        can_cancel: requester && schedule.as_ref().is_some_and(Schedule::cancellable),
+        is_scheduled: schedule.is_some(),
+        timed_out,
         message: error.as_ref().map(|e| text(lang, error_key(e))),
     });
     if let Some(error) = error {
@@ -358,6 +472,9 @@ enum Advance {
         ticket_ref: Option<String>,
     },
     Approve {
+        _csrf: String,
+    },
+    Cancel {
         _csrf: String,
     },
 }
@@ -383,6 +500,7 @@ async fn advance(
             ticket_ref: nonempty(ticket_ref),
         }),
         Advance::Approve { .. } => Action::Approve,
+        Advance::Cancel { .. } => Action::Cancel,
     };
     match state.advance(context, id, action).await {
         Ok(receipt) => Ok(receipt_redirect(receipt, lang)),
@@ -406,8 +524,12 @@ async fn sudo(
     (Path(id), headers, Query(query)): (Path<Uuid>, HeaderMap, Query<Selection>),
     Form(form): Form<Sudo>,
 ) -> CommandResponse {
-    let (intent, op) = access(&state, context, id).await?;
-    if intent.dispatched.is_some()
+    let (intent, op, schedule) = access(&state, context, id).await?;
+    state.operation(op.name).map_err(|e| status(&e.into()))?;
+    if schedule
+        .as_ref()
+        .is_some_and(|s| !s.cancellable() || s.state != "pending")
+        || intent.dispatched.is_some()
         || (intent.requester == context.account && intent.reason.is_some())
     {
         return Err(StatusCode::CONFLICT);
