@@ -209,6 +209,7 @@ struct Pending {
     adjustment_amount: Option<i64>,
     refund_amount: Option<String>,
     can_approve: bool,
+    transfer_target: bool,
 }
 #[derive(Template)]
 #[template(path = "commerce/page.html", config = "src/commerce/askama.toml")]
@@ -393,7 +394,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     };
     let operation_status = qualification.as_ref().map(|_| locale.text("status-title"));
     // Apply permission predicates in SQL before exposing any queue entries.
-    let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind'='adjust' AND $1) OR (command->>'kind' IN ('refund','refund_coins') AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
+    let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind' IN ('adjust','reverse_transfer') AND $1) OR (command->>'kind' IN ('refund','refund_coins') AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
         .bind(actions.iter().any(|a| a.key=="adjust")).bind(actions.iter().any(|a| a.key=="refund")).bind(filter.after).bind(actions.iter().any(|a| a.key=="grant")).fetch_all(&s.pool).await;
     let mut pending = match rows.and_then(|rows| {
         rows.into_iter()
@@ -403,10 +404,10 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     .get("kind")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let label_key = if kind == "refund_coins" {
-                    "refund-coins"
-                } else {
-                    kind
+                let label_key = match kind {
+                    "refund_coins" => "refund-coins",
+                    "reverse_transfer" => "reverse-transfer",
+                    _ => kind,
                 };
                 let label = if let Some(amount) = command
                     .get("amount")
@@ -427,6 +428,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     actor: r.try_get("actor_id")?,
                     command: label,
                     can_approve: r.try_get::<Uuid, _>("actor_id")? != context.account,
+                    transfer_target: kind == "reverse_transfer",
                     adjustment_amount: amount.filter(|_| kind == "adjust"),
                     refund_amount: amount
                         .filter(|_| matches!(kind, "refund" | "refund_coins"))
@@ -577,8 +579,9 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         .await?
         .ok_or(Error::Invalid)?;
         let saved: Command = serde_json::from_value(saved).map_err(|_| Error::Unavailable)?;
-        let owner = payment_owner(&mut tx, &saved, target).await?;
-        rbac::lock_accounts_and_mutation(&mut tx, &[context.account, original, owner]).await?;
+        let mut participants = vec![context.account, original];
+        add_target_accounts(&mut tx, &saved, target, &mut participants).await?;
+        rbac::lock_accounts_and_mutation(&mut tx, &participants).await?;
         let row = sqlx::query("SELECT command,requires_approval,result,approved_by FROM commerce_operations WHERE id=$1 FOR UPDATE")
             .bind(id).fetch_one(&mut *tx).await?;
         let command: Command =
@@ -586,7 +589,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         command.validate(self.flags)?;
         self.authorize_in(&mut tx, context, &command).await?;
         if original == context.account
-            || owner == context.account
+            || participants[2..].contains(&context.account)
             || !row.try_get::<bool, _>("requires_approval")?
         {
             return Err(Error::Denied);
