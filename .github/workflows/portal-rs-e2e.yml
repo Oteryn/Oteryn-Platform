@@ -25,9 +25,9 @@ on:
         required: false
         default: all
       shards:
-        description: Shards per project (1-4)
+        description: Shards per project (1-8)
         required: false
-        default: '1'
+        default: '6'
 
 permissions:
   contents: read
@@ -92,9 +92,10 @@ jobs:
         working-directory: portal-rs/e2e
         env:
           PROJECTS: ${{ github.event_name == 'workflow_dispatch' && inputs.projects || 'all' }}
-          SHARDS: ${{ github.event_name == 'workflow_dispatch' && inputs.shards || '4' }}
+          SHARDS: ${{ github.event_name == 'workflow_dispatch' && inputs.shards || '6' }}
         run: |
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --ignore-scripts --no-audit --no-fund
+          node --test shard-plan.test.mjs
           node --input-type=module -e '
             const {default: config} = await import("./playwright.config.mjs");
             const known = config.projects.map(p => p.name);
@@ -102,7 +103,7 @@ jobs:
             const unknown = asked.filter(p => !known.includes(p));
             if (!asked.length || unknown.length) { console.error(`unknown or empty projects: ${unknown.join(",")}; known: ${known.join(",")}`); process.exit(1); }
             const shards = Number(process.env.SHARDS);
-            if (!Number.isInteger(shards) || shards < 1 || shards > 4) { console.error("shards must be 1-4"); process.exit(1); }
+            if (!Number.isInteger(shards) || shards < 1 || shards > 8) { console.error("shards must be 1-8"); process.exit(1); }
             const include = asked.flatMap(project => Array.from({length: shards}, (_, i) => ({project, shard: `${i + 1}/${shards}`})));
             console.log(`projects=${asked.join(",")} shards=${shards} jobs=${include.length}`);
             (await import("node:fs")).appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({include})}\n`);
@@ -221,12 +222,15 @@ jobs:
           PROJECT: ${{ matrix.project }}
           SHARD: ${{ matrix.shard }}
         run: |
-          listed="$(node run.mjs "$PORTAL_E2E_SCRATCH/env.json" test --project="$PROJECT" --shard="$SHARD" --list | grep -oE '^Total: [0-9]+' | grep -oE '[0-9]+' || true)"
+          node run.mjs "$PORTAL_E2E_SCRATCH/env.json" test --project="$PROJECT" --list --reporter=json > "$PORTAL_E2E_SCRATCH/full-list.json"
+          test_list="$PORTAL_E2E_SCRATCH/shard-files.txt"
+          node shard-plan.mjs "$PROJECT" "$SHARD" < "$PORTAL_E2E_SCRATCH/full-list.json" > "$test_list"
+          listed="$(node run.mjs "$PORTAL_E2E_SCRATCH/env.json" test --project="$PROJECT" --test-list "$test_list" --list | grep -oE '^Total: [0-9]+' | grep -oE '[0-9]+' || true)"
           echo "tests listed: $listed"
           test "${listed:-0}" -gt 0
           started=$SECONDS
           status=0
-          node run.mjs "$PORTAL_E2E_SCRATCH/env.json" test --project="$PROJECT" --shard="$SHARD" || status=$?
+          node run.mjs "$PORTAL_E2E_SCRATCH/env.json" test --project="$PROJECT" --test-list "$test_list" || status=$?
           echo "playwright seconds: $((SECONDS - started))"
           # Every listed test must have run and passed: no skips, nothing missing.
           LISTED="$listed" node --input-type=module -e '
