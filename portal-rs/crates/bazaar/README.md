@@ -62,7 +62,7 @@ unchanged. PostgreSQL test: `postgres_item_receipt_to_verified_delivery_to_walle
 
 ## Validation
 
-Run the workspace acceptance commands with Rust 1.97.0. Queries use bound runtime SQL, not query
+Run the workspace acceptance commands with Rust 1.100.1. Queries use bound runtime SQL, not query
 macros, so no offline metadata is needed; builds also work with `SQLX_OFFLINE=true`.
 
 `tests/postgres.rs` reads `PORTAL_TEST_DATABASE_URL`, prints a skip notice when unset, and otherwise

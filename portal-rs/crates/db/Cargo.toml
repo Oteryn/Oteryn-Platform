@@ -13,10 +13,10 @@ workspace = true
 test-support = ["tokio/sync"]
 
 [dependencies]
-oteryn-core = { version = "0.1.0", path = "../core" }
 sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "uuid", "time", "migrate", "macros"] }
 tracing = "0.1.44"
 tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
+oteryn-core = { version = "0.1.0", path = "../core" }
 tokio = { version = "1", features = ["macros", "rt"] }
