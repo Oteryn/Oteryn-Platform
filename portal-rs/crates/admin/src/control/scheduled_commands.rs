@@ -263,8 +263,8 @@ impl Commands {
                     preview_digest: reviewed,
                     decision: Decision::Approved,
                 };
-                let fresh_deadline = approval_deadline(original, &actor, now)
-                    .ok_or(CommandError::Expired)?;
+                let fresh_deadline =
+                    approval_deadline(original, &actor, now).ok_or(CommandError::Expired)?;
                 let deadline = deadline.min(fresh_deadline);
                 sqlx::query(
                     "UPDATE admin_control_scheduled_commands
@@ -368,15 +368,19 @@ impl Commands {
         let evidence = &intent.requester_evidence.as_ref().ok_or(Error::Conflict)?.0;
         if !authorization_current(evidence.step_up_at.as_deref(), approval.approved_at, now)
             || !schedule_authorized_at(op.minimum, evidence, approval.approved_at, now)
-            || !schedule_authorized(&intent, &approval, now) || !fresh_phase2_authorization(
-            op.minimum,
-            evidence,
-            std::slice::from_ref(&approval),
-            db_now(&mut tx).await?,
-        ) {
+            || !schedule_authorized(&intent, &approval, now)
+            || !fresh_phase2_authorization(
+                op.minimum,
+                evidence,
+                std::slice::from_ref(&approval),
+                db_now(&mut tx).await?,
+            )
+        {
             return reconfirm(tx, &intent, "commands-schedule-authorization-expired").await;
         }
-        if intent.operation == "node.drain" && !schedule_authorization_current(&intent, &approval, now) {
+        if intent.operation == "node.drain"
+            && !schedule_authorization_current(&intent, &approval, now)
+        {
             return reconfirm(tx, &intent, "commands-schedule-authorization-expired").await;
         }
         let auth = self.authorizer();
@@ -410,7 +414,7 @@ impl Commands {
             let recheck = Uuid::now_v7();
             match self.dispatch(&mut tx, &intent, op, None, recheck).await {
                 Ok(()) => (),
-                Err(CommandError::Store(Error::Unavailable) | CommandError::Unavailable(_)) => {
+                Err(error) if schedule_owner_unavailable(&error) => {
                     return reconfirm(tx, &intent, "commands-agent-unavailable").await;
                 }
                 Err(error) => return Err(error),
@@ -430,7 +434,7 @@ impl Commands {
             intent.params["preview_digest"] = receipt.preview["digest"].clone();
             match self.dispatch(&mut tx, &intent, op, Some(approval), id).await {
                 Ok(()) => (),
-                Err(CommandError::Store(Error::Unavailable) | CommandError::Unavailable(_)) => {
+                Err(error) if schedule_owner_unavailable(&error) => {
                     return reconfirm(tx, &intent, "commands-agent-unavailable").await;
                 }
                 Err(error) => return Err(error),
@@ -570,9 +574,16 @@ fn step_deadline(proof: Option<&str>) -> Option<OffsetDateTime> {
         .and_then(|at| at.checked_add(Duration::minutes(5)))
 }
 
-fn schedule_authorization_current(intent: &Intent, approval: &Approval, now: OffsetDateTime) -> bool {
+fn schedule_authorization_current(
+    intent: &Intent,
+    approval: &Approval,
+    now: OffsetDateTime,
+) -> bool {
     authorization_current(
-        intent.requester_evidence.as_ref().and_then(|actor| actor.step_up_at.as_deref()),
+        intent
+            .requester_evidence
+            .as_ref()
+            .and_then(|actor| actor.step_up_at.as_deref()),
         approval.approved_at,
         now,
     )
@@ -773,7 +784,10 @@ fn adm2_ops_schedule_digest_binds_game_target_state_and_inputs() -> Result<(), E
     );
     receipt.revision = Some("10".into());
     intent.target.0.world_id = Some("world-b".into());
-    assert_ne!(approved, preview_digest(&intent, &schedule, &receipt)?);
+    assert_ne!(
+        approved,
+        preview_digest(&intent, Some(&schedule), &receipt)?
+    );
     intent.target.0.world_id = Some("world-a".into());
     intent.params["countdown_seconds"] = json!(60);
     assert_ne!(

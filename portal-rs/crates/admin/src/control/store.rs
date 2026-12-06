@@ -866,9 +866,7 @@ impl Store {
             })
         {
             // Keep role changes serialized with the final delivery decision.
-            sqlx::query("SELECT pg_advisory_xact_lock_shared(71010)")
-                .execute(&mut *tx)
-                .await?;
+            crate::rbac::lock_mutation_for_read(&mut tx).await?;
         }
         ownership_lock(&mut tx, true).await?;
         let available: Option<String> = sqlx::query_scalar(
@@ -907,11 +905,11 @@ impl Store {
                     SELECT 1 FROM admin_control_scheduled_commands s
                     WHERE s.intent_id=r.request_id AND s.intent_id=ANY($13)
                       AND s.state='executed' AND s.approval_expires_at>clock_timestamp()))
-                AND (r.risk_class<>'R3' OR r.dry_run OR NOT EXISTS (
+                AND ((r.risk_class<>'R3' AND r.operation<>'node.drain') OR r.dry_run OR NOT EXISTS (
                     SELECT 1 FROM admin_control_command_intents i WHERE i.id=r.request_id
                 ) OR r.request_id=ANY($13) OR EXISTS (
                     SELECT 1 FROM audit_log checked WHERE checked.request_id=r.request_id
-                    AND checked.action='console.command.schedule_dispatched'
+                    AND checked.action='console.command.preview_dispatched'
                     AND checked.after->>'agent_id'=a.agent_id
                     AND checked.after->>'owner_epoch'=a.owner_epoch::text))
                 AND NOT (r.operation LIKE 'sanction.%' AND EXISTS (
@@ -922,14 +920,7 @@ impl Store {
                 AND a.advertised_operations @> jsonb_build_array(jsonb_build_object(
                     'operation',r.operation,'operation_version',r.operation_version,'kind',r.kind))
                 AND (
-                    (r.kind='query' AND r.operation='ops.alerts.list'
-                     AND r.target->>'world_id' IS NULL AND r.target->>'node_id' IS NULL
-                     AND r.target->>'character_id' IS NULL AND r.target->>'account_ref' IS NULL
-                     AND EXISTS (SELECT 1 FROM audit_log admission
-                          WHERE admission.request_id=r.request_id AND admission.actor=r.actor
-                          AND admission.action='console.query.admitted' AND admission.target=a.agent_id
-                          AND admission.after->>'owner_epoch'=a.owner_epoch::text))
-                    OR (r.kind='query' AND (r.operation=ANY($4) OR (
+                    (r.kind='query' AND (r.operation=ANY($4) OR (
                          r.operation='player.search' AND cardinality(a.served_worlds)>0
                          AND EXISTS (SELECT 1 FROM audit_log admission
                              WHERE admission.request_id=r.request_id AND admission.actor=r.actor
@@ -949,9 +940,12 @@ impl Store {
                     OR (
                         r.operation IN ('ops.alerts.ack','ops.alerts.list')
                         AND r.target->>'world_id' IS NULL AND r.target->>'node_id' IS NULL
+                        AND r.target->>'character_id' IS NULL AND r.target->>'account_ref' IS NULL
                         AND EXISTS (SELECT 1 FROM audit_log routed WHERE routed.request_id=r.request_id
-                            AND routed.action='admin.control.phase2.routed' AND routed.target=a.agent_id
-                            AND routed.after->>'owner_epoch'=a.owner_epoch::text)
+                            AND routed.actor=r.actor AND routed.target=a.agent_id
+                            AND routed.after->>'owner_epoch'=a.owner_epoch::text
+                            AND (routed.action='admin.control.phase2.routed'
+                                OR (r.operation='ops.alerts.list' AND routed.action='console.query.admitted')))
                         AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
                             WHERE other.agent_id<>a.agent_id
                               AND other.last_seen_at BETWEEN clock_timestamp()-interval '30 seconds' AND clock_timestamp()
@@ -1015,6 +1009,9 @@ impl Store {
             "UPDATE admin_control_requests SET status='delivered',agent_id=$2,
                 delivered_at=clock_timestamp(),updated_at=clock_timestamp()
              WHERE request_id=ANY($1) AND expires_at>clock_timestamp()
+               AND NOT EXISTS (SELECT 1 FROM admin_control_scheduled_commands s
+                   WHERE s.intent_id=admin_control_requests.request_id
+                     AND s.approval_expires_at<=clock_timestamp())
                AND ($3::bigint IS NULL OR floor(extract(epoch FROM clock_timestamp()))<$3)
              RETURNING *",
         )
@@ -1034,10 +1031,9 @@ impl Store {
                 Some(epoch),
             )
             .await?;
-            deliverable.push(request);
         }
         tx.commit().await?;
-        Ok(deliverable)
+        Ok(delivered)
     }
 
     fn validate_result(&self, input: &NewResult, epoch: i64) -> Result<(), Error> {
@@ -1372,7 +1368,7 @@ async fn scheduled_delivery_authorized(
         if !active {
             return Ok(false);
         }
-        for permission in super::commands::permissions(op)? {
+        for permission in super::commands::required_permissions(op)? {
             match crate::rbac::Authorizer::<crate::web::PortalIdentity>::check_permission(
                 tx, account, permission,
             )

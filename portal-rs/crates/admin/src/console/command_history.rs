@@ -102,31 +102,6 @@ pub(super) async fn page(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    super::commands::view_audit(
-        &commands.pool,
-        context,
-        "console.command.history_viewed",
-        "command-history",
-    )
-    .await?;
-    let mut rows: Vec<Row> = sqlx::query_as(include_str!("command_history.sql"))
-        .bind(context.account)
-        .bind(operations)
-        .bind(&operation)
-        .bind(actor_id)
-        .bind(&target)
-        .bind(&state)
-        .bind(filters.before)
-        .fetch_all(&commands.pool)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    super::commands::view_audit(
-        &commands,
-        context,
-        "console.command.history_viewed",
-        "command-history",
-    )
-    .await?;
     let next = if rows.len() > 50 {
         rows.truncate(50);
         let last = rows.last().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
@@ -144,16 +119,14 @@ pub(super) async fn page(
     } else {
         None
     };
-    if !rows.is_empty() {
-        super::commands::audit_view_with_data(
-            &commands.pool,
-            context,
-            "console.command.history_viewed",
-            "commands/history",
-            serde_json::json!({"intents": rows.iter().map(|row| row.id).collect::<Vec<_>>() }),
-        )
-        .await?;
-    }
+    super::commands::audit_view_with_data(
+        &commands.pool,
+        context,
+        "console.command.history_viewed",
+        "commands/history",
+        serde_json::json!({"intents": rows.iter().map(|row| row.id).collect::<Vec<_>>() }),
+    )
+    .await?;
     Ok(oteryn_web::render(&History {
         lang: language,
         operation,

@@ -701,6 +701,7 @@ fn adm2_integrity_native_forms_send_same_origin() -> std::result::Result<(), ask
     };
     let detail = CaseDetail {
         case: Case {
+            alert_id: None,
             id: Uuid::now_v7(),
             subject: "character:42".into(),
             summary: "Review".into(),

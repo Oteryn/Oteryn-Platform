@@ -391,7 +391,7 @@ async fn section(
         && receipt.status == signer::Status::Succeeded
         && let Ok(rows) = rows(lang, selection, &agent.agent_id, op, &receipt.result.0)
     {
-        super::super::commands::audit_view(
+        super::super::commands::view_audit(
             &channel.pool,
             context,
             "console.topology.viewed",

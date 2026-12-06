@@ -8,7 +8,10 @@ async fn adm2_commands_default_empty_allowlist_disables_every_command() -> Resul
     let commands = Commands::new(pool, store, None, true);
     assert_eq!(definitions().count(), 16);
     for op in definitions() {
-        assert!(matches!(commands.clone().with_console_admission().operation(op.name), Err(Error::Disabled)));
+        assert!(matches!(
+            commands.clone().with_console_admission().operation(op.name),
+            Err(Error::Disabled)
+        ));
     }
     Ok(())
 }
@@ -60,7 +63,10 @@ fn adm2_command_shared_admission_matches_read_scope_and_wire_contract()
         ("node.drain", Permission::GameNodeRead),
         ("world.state.set", Permission::GameWorldRead),
     ] {
-        assert!(permissions(definition(name)?)?.contains(&read), "{name}");
+        assert!(
+            required_permissions(definition(name)?)?.contains(&read),
+            "{name}"
+        );
     }
     let kick = definition("player.kick")?;
     assert!(
@@ -92,7 +98,11 @@ fn adm2_command_shared_admission_matches_read_scope_and_wire_contract()
         let params = parse_params(definition(name)?, &request["params"].to_string())?;
         let target: Target = serde_json::from_value(request["target"].clone())?;
         validate_target(definition(name)?, &target, &params)?;
-        validate_reason(&serde_json::from_value(request["reason"].clone())?)?;
+        validate_reason(
+            definition(name)?,
+            &serde_json::from_value(request["reason"].clone())?,
+            &params,
+        )?;
     }
     let revoke = definition("sanction.revoke")?;
     let mut routed = target();
@@ -144,7 +154,7 @@ async fn adm2_command_generic_state_cannot_supply_its_own_revision()
     let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
     let store = Store::new(pool.clone(), Config { enabled: true })
         .with_phase2_allowlist(Phase2Allowlist::new(vec!["world.state.set".into()])?);
-    let commands = Commands::new(pool, store, None, true);
+    let commands = Commands::new(pool, store, None, true).with_console_admission();
     let context = CheckContext {
         account: Uuid::now_v7(),
         require_staff_mfa: true,
@@ -394,6 +404,7 @@ async fn advance_test(
         Action::Confirm(_) => Review {
             target: Some(intent.confirmation_target()),
             digest: Some(intent.confirmation_digest()?),
+            ..Review::default()
         },
         Action::Approve | Action::Reject => {
             let schedule = service.schedule(id).await?;
@@ -404,6 +415,7 @@ async fn advance_test(
             Review {
                 target: None,
                 digest,
+                ..Review::default()
             }
         }
         Action::Cancel => Review::default(),
@@ -456,7 +468,6 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         owner_epoch: 1,
     };
     store.register_agent(&agent).await?;
-    let app = result_router(pool, &store)?;
     let replay = Commands::new(
         pool.clone(),
         store
@@ -511,6 +522,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
                 Review {
                     target: Some("different-world".into()),
                     digest: Some(digest),
+                    ..Review::default()
                 }
             )
             .await,
@@ -532,7 +544,15 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(advance_test(&service, requester, id, reason()).await?, id);
     assert!(matches!(
         service
-            .advance(approver, id, Action::Approve, Review { binding: Some("other-intent".into()), ..Review::default() })
+            .advance(
+                approver,
+                id,
+                Action::Approve,
+                Review {
+                    binding: Some("other-intent".into()),
+                    ..Review::default()
+                }
+            )
             .await,
         Err(CommandError::Store(Error::Conflict))
     ));
@@ -551,7 +571,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         .await?
         .ok_or(Error::NotFound)?;
     record_schedule_preview(
-        &app,
+        pool,
         &store,
         preview,
         signer::Validity {
@@ -609,6 +629,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     assert_eq!(batch.len(), 1);
     assert_eq!(batch[0].request_id, id);
+    let delivered = &batch[0];
     let invalid = signer::ResultEnvelope {
         request_id: id,
         admin_operation_id: id,
@@ -695,7 +716,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         .await?
         .ok_or(Error::NotFound)?;
     record_schedule_preview(
-        &app,
+        pool,
         &store,
         preview,
         signer::Validity {
@@ -848,7 +869,7 @@ async fn exercise_command_views(
         assert_eq!(count, 2, "{action}");
     }
 
-    let restricted = staff(pool, 6, true).await?;
+    let restricted = staff(pool, 9, true).await?;
     let role: Uuid =
         sqlx::query_scalar("INSERT INTO roles(key) VALUES ('core_limited') RETURNING id")
             .fetch_one(pool)
@@ -942,9 +963,8 @@ async fn exercise_sanction_replay(
         .initial_preview_id(id, None)
         .await?
         .ok_or(Error::NotFound)?;
-    let app = result_router(pool, &service.store)?;
     record_schedule_preview(
-        &app,
+        pool,
         &service.store,
         preview,
         crate::control_http::tests::result_key().1,
@@ -972,7 +992,7 @@ async fn exercise_sanction_replay(
 async fn postgres_command_operation_key_replays_preview(
     pool: &PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let requester = staff(pool, 8, true).await?;
+    let requester = staff(pool, 10, true).await?;
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_support'")
         .bind(requester.account).execute(pool).await?;
     let store = Store::new(pool.clone(), Config { enabled: true })
@@ -1028,7 +1048,6 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
         true,
     )
     .with_agent_bindings(vec![test_binding()?]);
-    let app = result_router(pool, &store)?;
     let due = OffsetDateTime::now_utc() + Duration::seconds(8);
     let mut ids = Vec::new();
     for _ in 0..9 {
@@ -1047,7 +1066,7 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
             .await?
             .and_then(|s| s.preview_id)
             .ok_or(Error::NotFound)?;
-        record_schedule_preview(&app, &store, preview, validity, "10").await?;
+        record_schedule_preview(pool, &store, preview, validity, "10").await?;
         assert!(
             service
                 .pending(approver.account, &["world.restart"])
@@ -1097,6 +1116,14 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     .bind(stamp(OffsetDateTime::now_utc() - Duration::minutes(5))?)
     .execute(pool)
     .await?;
+    sqlx::query(
+        "UPDATE admin_control_scheduled_commands
+         SET approval=jsonb_set(approval,'{approved_at}',to_jsonb($2::text)) WHERE intent_id=$1",
+    )
+    .bind(aged)
+    .bind(stamp(OffsetDateTime::now_utc() - Duration::minutes(31))?)
+    .execute(pool)
+    .await?;
     tokio::time::sleep(
         std::time::Duration::try_from(due - OffsetDateTime::now_utc()).unwrap_or_default()
             + std::time::Duration::from_secs(1),
@@ -1134,7 +1161,7 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
         .bind(id)
         .fetch_one(pool)
         .await?;
-        record_schedule_preview(&app, &store, recheck, validity, revision).await?;
+        record_schedule_preview(pool, &store, recheck, validity, revision).await?;
     }
     // Process the unchanged and changed previews before revoking the approver.
     // Park the fourth schedule through this tick without changing its approved due time.
@@ -1307,17 +1334,29 @@ fn result_router(
 }
 
 async fn record_schedule_preview(
-    app: &axum::Router,
+    pool: &PgPool,
     store: &Store,
     id: Uuid,
     validity: signer::Validity,
     revision: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    store.heartbeat("agent-a", 1).await?;
+    let request = store.get(id).await?.ok_or(Error::NotFound)?;
+    let agent_id = if request.operation == "node.drain" {
+        "worker"
+    } else {
+        "agent-a"
+    };
+    let agent = store
+        .agents()
+        .await?
+        .into_iter()
+        .find(|agent| agent.agent_id == agent_id)
+        .ok_or(Error::NotFound)?;
+    store.heartbeat(agent_id, agent.owner_epoch).await?;
     let requests = store
         .claim_channel(
-            "agent-a",
-            1,
+            agent_id,
+            agent.owner_epoch,
             32,
             ChannelDelivery {
                 worlds: &agent.served_worlds,
@@ -1345,12 +1384,19 @@ async fn record_schedule_preview(
         "effective_revision": revision,
         "progress": null,
         "completed_at": stamp(OffsetDateTime::now_utc())?,
-        "agent_id": "agent-a",
+        "agent_id": agent_id,
         "agent_build": "phase2",
         "signature": "",
     }));
-    let response = crate::control_http::tests::post(app.clone(), "results", receipt, true).await;
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let status = if agent_id == "worker" {
+        post_worker_receipt(pool, store, validity, serde_json::from_value(receipt)?).await?
+    } else {
+        let app = result_router(pool, store)?;
+        crate::control_http::tests::post(app, "results", receipt, true)
+            .await
+            .status()
+    };
+    assert_eq!(status, axum::http::StatusCode::OK);
     Ok(())
 }
 
@@ -1609,7 +1655,11 @@ fn adm2_sanction_admission_preserves_mute_vectors_and_platform_account_ban_bound
         let params = parse_params(op, &request["params"].to_string())?;
         let target = serde_json::from_value(request["target"].clone())?;
         validate_target(op, &target, &params)?;
-        validate_reason(op, &serde_json::from_value(request["reason"].clone())?, &params)?;
+        validate_reason(
+            op,
+            &serde_json::from_value(request["reason"].clone())?,
+            &params,
+        )?;
         let mut invalid = params;
         invalid["prior_decision_revision"] = invalid["decision_revision"].clone();
         assert!(matches!(
@@ -1718,12 +1768,15 @@ fn adm2_command_acknowledgement_binds_intent_target_and_preview() -> Result<(), 
     intent.target = Json(target());
     intent.id = Uuid::now_v7();
     assert_ne!(review_ack, intent.acknowledgement(Some(preview), true)?);
+    Ok(())
 }
 
 async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     use axum::http::StatusCode;
     let requester = staff(pool, 5, true).await?;
     let approver = staff(pool, 6, true).await?;
+    record_test_totp(pool, requester).await?;
+    record_test_totp(pool, approver).await?;
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let validity = signer::Validity {
         not_before: now - 60,
@@ -1742,9 +1795,7 @@ async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::erro
         store.clone(),
         Some((std::sync::Arc::new(keys), "drain-test".into())),
         true,
-    )
-
-    ;
+    );
     let agent = AgentHello {
         agent_id: "worker".into(),
         build: "phase2".into(),
@@ -1860,6 +1911,11 @@ async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::erro
         Err(CommandError::Store(Error::Unavailable))
     ));
     service.drain_bindings.push(binding);
+    let preview = service
+        .initial_preview_id(immediate, None)
+        .await?
+        .ok_or(Error::NotFound)?;
+    record_schedule_preview(pool, &store, preview, validity, "10").await?;
     let (first, retry) = tokio::join!(
         advance_test(&service, approver, immediate, Action::Approve),
         advance_test(&service, approver, immediate, Action::Approve),
@@ -1914,7 +1970,7 @@ async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::erro
 
     let due = OffsetDateTime::now_utc() + Duration::minutes(1);
     for issue in [
-        "commands-status-expired",
+        "commands-schedule-authorization-expired",
         "commands-agent-unavailable",
         "commands-schedule-scope",
     ] {
@@ -1990,7 +2046,7 @@ async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::erro
             sqlx::query("UPDATE admin_control_scheduled_commands
                          SET due_at=clock_timestamp(), next_check_at=clock_timestamp() WHERE intent_id=$1")
                 .bind(id).execute(pool).await?;
-            if issue == "commands-status-expired" {
+            if issue == "commands-schedule-authorization-expired" {
                 sqlx::query(
                     "UPDATE admin_control_command_intents
                              SET requester_evidence=requester_evidence || $2::jsonb WHERE id=$1",
@@ -2080,6 +2136,7 @@ async fn adm2_drain_shared_policy_requires_read_four_eyes_and_trusted_owner()
     assert_eq!(reason(&service), None);
     service.drain_bindings[0].allowed_nodes.clear();
     assert_eq!(reason(&service), Some("commands-agent-unavailable"));
+    Ok(())
 }
 
 #[test]
@@ -2118,7 +2175,10 @@ async fn adm2_player_browser_sanctions_are_owned_by_support()
     let commands = Commands::new(pool, store, None, true);
     for op in sanctions {
         assert!(
-            matches!(commands.clone().with_console_admission().operation(op.name), Err(Error::Disabled)),
+            matches!(
+                commands.clone().with_console_admission().operation(op.name),
+                Err(Error::Disabled)
+            ),
             "{}",
             op.name
         );
@@ -2188,7 +2248,10 @@ fn adm2_player_target_acknowledgement_binds_action_target_and_preview() -> Resul
     let (mut intent, _) = scheduled_player_intent(OffsetDateTime::UNIX_EPOCH)?;
     let preview = Uuid::now_v7();
     let original = intent.acknowledgement(Some(preview), true)?;
-    assert_ne!(original, intent.acknowledgement(Some(Uuid::now_v7()), true)?);
+    assert_ne!(
+        original,
+        intent.acknowledgement(Some(Uuid::now_v7()), true)?
+    );
     intent.target.character_id = Some("character-b".into());
     assert_ne!(original, intent.acknowledgement(Some(preview), true)?);
     intent.target.character_id = Some("character-a".into());

@@ -11,7 +11,6 @@ use uuid::Uuid;
 #[path = "scheduled_commands.rs"]
 pub(super) mod scheduled;
 pub(crate) use scheduled::Schedule;
-pub(super) use scheduled::scheduled_drain_delivery_allowed;
 
 async fn load_intent<'e>(
     executor: impl sqlx::PgExecutor<'e>,
@@ -115,6 +114,11 @@ impl Commands {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_live_agent_requirement(self) -> Self {
+        self.with_agent_bindings(crate::control_http::configured_bindings().unwrap_or_default())
+    }
+
     pub(crate) fn with_console_admission(mut self) -> Self {
         self.console_admission = true;
         self
@@ -191,12 +195,10 @@ impl Commands {
                 crate::control_http::configured_bindings().map_err(|_| Error::Unavailable)?;
             &configured
         };
-        Ok(binding_is_live(
-            bindings,
-            &owner,
-            OffsetDateTime::now_utc().unix_timestamp(),
+        Ok(
+            binding_is_live(bindings, &owner, OffsetDateTime::now_utc().unix_timestamp())
+                .then_some(owner),
         )
-        .then_some(owner))
     }
 
     pub(crate) fn disabled_reason(
@@ -208,27 +210,30 @@ impl Commands {
         if op.name == "sanction.ban.account" {
             return Some("commands-platform-account");
         }
-        if op.name == "ops.alerts.ack" {
-            return Some("commands-agent-unavailable");
-        }
         if self.operation(op.name).is_err() {
             return Some("commands-not-allowlisted");
         }
         if self.signer.is_none() {
             return Some("commands-signer-unavailable");
         }
+        let bindings = self.agent_bindings.as_deref().or_else(|| {
+            (op.name == "node.drain" || CHARACTER_ACTIONS.contains(&op.name))
+                .then_some(self.drain_bindings.as_slice())
+        });
+        (!Self::owner_available(op, agents, target, bindings))
+            .then_some("commands-agent-unavailable")
+    }
+
+    pub(crate) fn owner_available(
+        op: &catalog::GameOperation,
+        agents: &[Agent],
+        target: Option<&Target>,
+        bindings: Option<&[crate::control_http::AgentBinding]>,
+    ) -> bool {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let offered = |agent: &super::Agent| {
             agent.connected
-                && self.agent_bindings.as_ref().is_none_or(|bindings| {
-                    bindings.iter().any(|binding| {
-                        binding.agent_id == agent.agent_id
-                            && binding.allows_agent_scope(agent)
-                            && binding.current_result_key(now).is_some()
-                    })
-                })
-                && (op.name != "node.drain"
-                    || has_result_authority(&self.drain_bindings, agent, now))
+                && bindings.is_none_or(|bindings| has_result_authority(bindings, agent, now))
                 && agent.advertised_operations.iter().any(|entry| {
                     entry.operation == op.name
                         && entry.operation_version == catalog::PHASE2_VERSION
@@ -374,15 +379,14 @@ impl Commands {
         due_at: Option<OffsetDateTime>,
     ) -> Result<Uuid, CommandError> {
         let op = self.operation(operation)?;
+        if !generic_command(op) && self.console_admission {
+            return Err(Error::InvalidInput.into());
+        }
         if !generic_command(op) || (due_at.is_some() && op.name.starts_with("sanction.")) {
             return Err(Error::Disabled.into());
         }
-        let mut params = parse_params(op, raw)?;
+        let params = parse_params(op, raw)?;
         validate_target(op, &target, &params)?;
-        if op.name == "world.state.set" {
-            self.verified_world_revision(context, &target, &mut params)
-                .await?;
-        }
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         let id = self
@@ -411,12 +415,9 @@ impl Commands {
             return Err(Error::InvalidInput.into());
         }
         let world = target.world_id.as_deref().ok_or(Error::InvalidInput)?;
-        if op.name == "world.state.set"
-            && params["expected_revision"]
-                .as_str()
-                .is_none_or(str::is_empty)
-        {
-            return Err(Error::InvalidInput.into());
+        if op.name == "world.state.set" && self.console_admission {
+            self.verified_world_revision(context, target, &mut params)
+                .await?;
         }
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
@@ -547,10 +548,6 @@ impl Commands {
         Ok(id)
     }
 
-    pub fn needs_game_preview(&self, op: &catalog::GameOperation) -> bool {
-        self.console_admission && op.minimum == signer::RiskClass::R3
-    }
-
     pub async fn intent(&self, id: Uuid) -> Result<Intent, Error> {
         self.enabled()?;
         load_intent(&self.pool, id).await?.ok_or(Error::NotFound)
@@ -625,10 +622,15 @@ impl Commands {
             parse_params(op, &intent.params.to_string())?;
         }
         let schedule = Self::schedule_in(&mut tx, id).await?;
-        if self.console_admission && !matches!(action, Action::Cancel)
+        if (self.console_admission || review.binding.is_some())
+            && !matches!(action, Action::Cancel)
             && (requires_approval(op) || schedule.is_some())
             && review.binding.as_deref()
-                != Some(intent.decision_token(action.verb(), schedule.as_ref())?.as_str())
+                != Some(
+                    intent
+                        .decision_token(action.verb(), schedule.as_ref())?
+                        .as_str(),
+                )
         {
             return Err(Error::Conflict.into());
         }
@@ -690,7 +692,7 @@ impl Commands {
         let mut reviewed_owner = None;
         let approval = match action {
             Action::Confirm(reason) => {
-                let preview_id = (op.minimum >= signer::RiskClass::R3).then(Uuid::now_v7);
+                let preview_id = requires_approval(op).then(Uuid::now_v7);
                 sqlx::query("UPDATE admin_control_command_intents SET reason=$2,requester_evidence=$3 WHERE id=$1")
                     .bind(id).bind(Json(&reason)).bind(Json(&actor)).execute(&mut *tx).await?;
                 command_audit(
@@ -855,7 +857,6 @@ impl Commands {
             })
             .collect::<Result<_, Error>>()?;
         validate_target(op, &intent.target.0, &intent.params)?;
-        self.check_live_agent(tx, op, &intent.target.0).await?;
         self.require_drain_owner(tx, op, &intent.target.0).await?;
         self.check_live_agent(tx, op, &intent.target.0).await?;
         let Target {
@@ -1266,7 +1267,10 @@ fn binding_is_live(
 }
 
 pub(crate) fn permissions(op: &catalog::GameOperation) -> Result<[Permission; 2], Error> {
-    Ok([Permission::Access, op.permission.parse().map_err(|_| Error::InvalidInput)?])
+    Ok([
+        Permission::Access,
+        op.permission.parse().map_err(|_| Error::InvalidInput)?,
+    ])
 }
 
 /// This command needs the verified world revision collected by the world wizard.
@@ -1475,10 +1479,14 @@ pub(crate) async fn recent_totp(
     let now = OffsetDateTime::now_utc();
     Ok(at.filter(|at| {
         current_totp_step(
-            controls::StepUp { account, step_up_at: at.unix_timestamp() },
+            controls::StepUp {
+                account,
+                step_up_at: at.unix_timestamp(),
+            },
             account,
             now,
-        ).is_some()
+        )
+        .is_some()
     }))
 }
 
@@ -1490,11 +1498,21 @@ async fn actor_evidence(
     op: &catalog::GameOperation,
 ) -> Result<signer::Actor, CommandError> {
     let proof = context.session_proof.ok_or(CommandError::Denied)?;
-    if oteryn_identity::credentials::sudo_account(tx, &proof.session_hash).await? != Some(context.account) {
+    if oteryn_identity::credentials::sudo_account(&mut **tx, &proof.session_hash).await?
+        != Some(context.account)
+    {
         return Err(CommandError::Sudo);
     }
     let totp_time = if requires_approval(op) {
-        Some(recent_totp(tx, context.account, &proof.session_hash, commands.console_admission.then_some(id)).await?.ok_or(CommandError::Sudo)?)
+        let bound = command_totp(&mut **tx, context, id).await?;
+        let audited = recent_totp(
+            tx,
+            context.account,
+            &proof.session_hash,
+            commands.console_admission.then_some(id),
+        )
+        .await?;
+        Some(bound.or(audited).ok_or(CommandError::Sudo)?)
     } else {
         None
     };
@@ -1530,7 +1548,32 @@ async fn actor_evidence(
     })
 }
 
-#[cfg(test)]
+pub(crate) async fn command_totp<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    context: CheckContext,
+    id: Uuid,
+) -> Result<Option<OffsetDateTime>, sqlx::Error> {
+    let Some(proof) = context.session_proof else {
+        return Ok(None);
+    };
+    let row: Option<(Option<Json<controls::BoundStepUp>>, OffsetDateTime)> = sqlx::query_as(
+        "SELECT data->$2,clock_timestamp() FROM web_sessions WHERE id_hash=$1 AND account_id=$3",
+    )
+    .bind(proof.session_hash.as_slice())
+    .bind(controls::BOUND_STEP_UP_NAME)
+    .bind(context.account)
+    .fetch_optional(executor)
+    .await?;
+    Ok(row.and_then(|(bound, now)| {
+        let bound = bound?.0;
+        let grant_hash: [u8; 32] = Sha256::digest(bound.grant.as_bytes()).into();
+        if bound.request_id != id || grant_hash != proof.grant_hash {
+            return None;
+        }
+        validated_totp(Some(bound.step), context.account, now)
+    }))
+}
+
 fn validated_totp(
     step: Option<controls::StepUp>,
     account: Uuid,
@@ -1748,7 +1791,7 @@ fn adm2_world_shared_commands_preserve_pinned_input_boundaries()
         let target = serde_json::from_value(vector["request"]["target"].clone())?;
         let reason = serde_json::from_value(vector["request"]["reason"].clone())?;
         validate_target(op, &target, &params)?;
-        validate_reason(&reason)?;
+        validate_reason(op, &reason, &params)?;
     }
     let op = definitions()
         .find(|op| op.name == "player.kick")
@@ -1775,7 +1818,7 @@ fn adm2_world_shared_commands_preserve_pinned_input_boundaries()
     ))?;
     assert!(matches!(
         parse_params(op, &vector["request"]["params"].to_string()),
-        Err(Error::InvalidInput)
+        Err(Error::Disabled)
     ));
     Ok(())
 }

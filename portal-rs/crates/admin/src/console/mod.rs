@@ -1064,8 +1064,7 @@ fn world_ops_label(
     enabled: bool,
     language: &str,
 ) -> Option<String> {
-    world_ops_link(op, target, enabled)
-        .then(|| text(language, "world-ops-title"))
+    world_ops_link(op, target, enabled).then(|| text(language, "world-ops-title"))
 }
 
 #[test]

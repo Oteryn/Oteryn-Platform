@@ -15,7 +15,6 @@ struct Field {
     kind: &'static str,
     options: Vec<String>,
     required: bool,
-    accepts_empty: bool,
     nullable: bool,
     accepts_empty: bool,
 }
@@ -91,13 +90,11 @@ fn collect(
     };
     let field = fields.entry(path.into()).or_insert_with(|| Field {
         path: path.into(),
-        allows_empty: kind == "text" && schema.get("minLength").and_then(Value::as_u64) == Some(0),
         kind,
         options: Vec::new(),
         required,
         accepts_empty: kind == "text" && schema["minLength"].as_u64() == Some(0),
         nullable,
-        accepts_empty: required && kind == "text" && schema["minLength"] == 0,
     });
     field.accepts_empty |= kind == "text" && schema["minLength"].as_u64() == Some(0);
     field.options.extend(options);
@@ -314,9 +311,10 @@ mod tests {
             params(op.params_schema, [("param.text".into(), "".into())].into())?,
             r#"{"text":""}"#,
         );
-}
+        Ok(())
+    }
 
-#[cfg(test)]
+    #[test]
     fn adm2_typed_forms_submit_empty_motd() -> Result<(), Box<dyn std::error::Error>> {
         let op = control::commands::definitions()
             .find(|op| op.name == "world.motd.set")
@@ -332,6 +330,8 @@ mod tests {
             schema: op.params_schema.into(),
             typed: true,
             fields: alias_fields,
+            show_capabilities: false,
+            worlds_visible: false,
             csrf: "fixture".into(),
         };
         let standalone = Page {
@@ -419,6 +419,7 @@ fn adm2_commands_typed_preserves_empty_motd() -> Result<(), StatusCode> {
         BTreeMap::from([("param.text".into(), String::new())]),
     )?;
     assert_eq!(result, r#"{"text":""}"#);
+    Ok(())
 }
 
 #[cfg(test)]

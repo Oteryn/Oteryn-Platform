@@ -131,7 +131,6 @@ struct Detail {
     params: String,
     reason: Option<signer::Reason>,
     can_confirm: bool,
-    acknowledgement: Option<String>,
     can_approve: bool,
     needs_sudo: bool,
     needs_totp: bool,
@@ -422,6 +421,8 @@ pub(super) async fn view_audit(
     target: &str,
 ) -> Result<(), StatusCode> {
     super::access::audit_view(pool, context, action, target)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 pub(super) async fn audit_view_with_data(
@@ -621,7 +622,10 @@ async fn render_detail(
         && pending
         && announcement.is_none()
         && approval_digest.is_some()
-        && state.reviewable(&intent, op, context.account).await.map_err(|e| status(&e))?;
+        && state
+            .reviewable(&intent, op, context.account)
+            .await
+            .map_err(|e| status(&e))?;
     let mut result = None;
     let mut timed_out = false;
     let status_label = if schedule
@@ -655,9 +659,20 @@ async fn render_detail(
             .map_err(|e| status(&e.into()))?
             .into_iter()
             .next()
+            .filter(|row| {
+                request.agent_id.as_deref() == Some(&row.agent_id)
+                    && (row.status != control::Status::Succeeded
+                        || control::result_schema::valid_operation_result(
+                            &request.operation,
+                            request.operation_version,
+                            &request.params,
+                            &row.payload["result"],
+                        ))
+            })
             .map(|row| {
                 result_status = Some(row.status);
-                message_not_delivered = player_message_not_delivered(op.name, row.status, &row.payload);
+                message_not_delivered =
+                    player_message_not_delivered(op.name, row.status, &row.payload);
                 pretty(&serde_json::json!({
                     "result": row.payload.get("result"),
                     "progress": row.payload.get("progress"),
@@ -763,16 +778,7 @@ async fn render_detail(
     } else if intent.reason.is_some() && approval_digest.is_none() {
         text(lang, "commands-schedule-awaiting-preview")
     } else if intent.reason.is_some() {
-        text(
-            lang,
-            if preview_unavailable {
-                "commands-schedule-preview-unavailable"
-            } else if state.needs_game_preview(op) && scheduled_preview.is_none() {
-                "commands-schedule-awaiting-preview"
-            } else {
-                "commands-pending"
-            },
-        )
+        text(lang, "commands-pending")
     } else {
         text(lang, "commands-preview")
     };
@@ -799,7 +805,11 @@ async fn render_detail(
                 )
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                .is_none())
+                .is_none()
+                && control::commands::command_totp(&mut *connection, context, id)
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                    .is_none())
     } else {
         false
     };
@@ -821,7 +831,8 @@ async fn render_detail(
     } else {
         approval_digest
     };
-    let acknowledgement = ((control::commands::requires_approval(op) || schedule.is_some()) && (can_confirm || can_approve))
+    let acknowledgement = ((control::commands::requires_approval(op) || schedule.is_some())
+        && (can_confirm || can_approve))
         .then(|| acknowledgement(&intent, schedule.as_ref(), can_approve))
         .transpose()?;
     let mut response = oteryn_web::render(&Detail {
@@ -883,7 +894,6 @@ async fn render_detail(
             .map(|key| text(lang, key)),
         related,
         announcement,
-        acknowledgement,
     });
     if let Some(error) = error {
         *response.status_mut() = status(&error);
@@ -905,7 +915,10 @@ fn preview_problem(
     now: time::OffsetDateTime,
 ) -> Option<&'static str> {
     use control::Status::*;
-    if !preview_refused(status, expires_at <= now) || !preview_failed(status, expires_at, now) {
+    if !initial_preview_unavailable(status, expires_at <= now, false)
+        || !preview_refused(status, expires_at <= now)
+        || !preview_failed(status, expires_at, now)
+    {
         return None;
     }
     match status {
@@ -1167,7 +1180,15 @@ async fn advance(
     };
     if (control::commands::requires_approval(op) || schedule.is_some())
         && let Some((supplied, review)) = confirmation
-        && !valid_acknowledgement(&intent, schedule.as_ref().filter(|_| review).and_then(|s| s.preview_id), review, supplied.as_deref())?
+        && !valid_acknowledgement(
+            &intent,
+            schedule
+                .as_ref()
+                .filter(|_| review)
+                .and_then(|s| s.preview_id),
+            review,
+            supplied.as_deref(),
+        )?
     {
         return Ok(preview_error(lang, &control::Error::InvalidInput.into()));
     }
@@ -1188,6 +1209,7 @@ async fn advance(
             reason,
             ticket_ref,
             target_confirmation,
+            confirmation,
             review_digest,
             binding,
             ..
@@ -1199,11 +1221,16 @@ async fn advance(
             }),
             Review {
                 binding,
-                target: target_confirmation,
+                target: target_confirmation.or(confirmation),
                 digest: review_digest,
             },
         ),
-        Advance::Approve { review_digest, binding, approve_binding, .. } => (
+        Advance::Approve {
+            review_digest,
+            binding,
+            approve_binding,
+            ..
+        } => (
             Action::Approve,
             Review {
                 binding: binding.or(approve_binding),
@@ -1212,7 +1239,12 @@ async fn advance(
             },
         ),
         Advance::Cancel { .. } => (Action::Cancel, Review::default()),
-        Advance::Reject { review_digest, binding, reject_binding, .. } => (
+        Advance::Reject {
+            review_digest,
+            binding,
+            reject_binding,
+            ..
+        } => (
             Action::Reject,
             Review {
                 binding: binding.or(reject_binding),
@@ -1482,7 +1514,6 @@ mod tests {
             acknowledgement: None,
             can_approve: false,
             needs_sudo: false,
-            needs_totp: false,
             confirmation_target: None,
             decision_digest: None,
             confirm_token: String::new(),
@@ -1501,7 +1532,6 @@ mod tests {
             timed_out: false,
             related: None,
             announcement: None,
-            acknowledgement: None,
         };
         let html = receipt.render()?;
         assert!(html.contains("Timed out, outcome unknown"));
@@ -1692,6 +1722,19 @@ mod tests {
                 .with_agent_bindings(vec![current])
                 .disabled_reason(op, std::slice::from_ref(&agent), None),
             unavailable
+        );
+        let mut unbound = agent.clone();
+        unbound.agent_id = Uuid::now_v7().to_string();
+        assert_eq!(
+            state.clone().with_live_agent_requirement().disabled_reason(
+                op,
+                &[unbound],
+                Some(&control::Target {
+                    world_id: Some("world-a".into()),
+                    ..Default::default()
+                }),
+            ),
+            Some("commands-agent-unavailable")
         );
         let mut other = agent.clone();
         other.agent_id = "agent-b".into();

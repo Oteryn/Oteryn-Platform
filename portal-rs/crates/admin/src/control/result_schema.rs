@@ -268,16 +268,19 @@ pub(super) fn valid_operation_result(
             });
         }
         "ops.alerts.ack" => &[("alert_id", "alert_id")],
-        "sanction.ban.account"
-        | "sanction.ban.character"
-        | "sanction.mute"
-        | "sanction.unmute"
-        => &[
+        "sanction.ban.account" | "sanction.ban.character" | "sanction.mute" | "sanction.unmute" => {
+            &[
+                ("operation_id", "operation_id"),
+                ("sanction_stream_id", "sanction_stream_id"),
+                ("decision_revision", "decision_revision"),
+            ]
+        }
+        "sanction.revoke" => &[
             ("operation_id", "operation_id"),
             ("sanction_stream_id", "sanction_stream_id"),
             ("decision_revision", "decision_revision"),
+            ("profile", "profile"),
         ],
-        "sanction.revoke" => &[("operation_id", "operation_id"), ("sanction_stream_id", "sanction_stream_id"), ("decision_revision", "decision_revision"), ("profile", "profile")],
         "player.kick" => &[("expected_session_generation", "fenced_session_generation")],
         "world.state.set" => &[("state", "state")],
         "world.motd.set" => &[("text", "text")],
@@ -517,6 +520,7 @@ fn adm2_receipt_checks_echoed_analytics_filters() -> Result<(), serde_json::Erro
         params,
         &result
     ));
+    Ok(())
 }
 
 #[cfg(test)]

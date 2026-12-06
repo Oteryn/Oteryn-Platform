@@ -12,7 +12,6 @@ pub(super) struct Field {
     pub kind: String,
     pub options: Vec<String>,
     pub required: bool,
-    pub accepts_empty: bool,
     pub nullable: bool,
     pub accepts_empty: bool,
 }
@@ -89,16 +88,12 @@ fn collect(
         .collect::<Result<Vec<_>>>()?;
     let field = fields.entry(prefix.to_owned()).or_insert_with(|| Field {
         name: prefix.to_owned(),
-        allows_empty: kind == "string"
-            && schema.get("minLength").and_then(Value::as_u64) == Some(0),
         kind: kind.to_owned(),
         options: Vec::new(),
         required,
-        accepts_empty: false,
         nullable: false,
         accepts_empty: false,
     });
-    field.accepts_empty |= required && kind == "string" && schema["minLength"] == 0;
     field.nullable |= kind == "null"
         || field_type
             .as_array()
@@ -138,7 +133,8 @@ pub(super) fn parameters(fields: &[Field], mut input: BTreeMap<String, String>) 
         let value = match (field.kind.as_str(), explicit_null.is_some()) {
             (_, true) => Value::Null,
             ("string", false)
-                if field.options.is_empty() || field.options.iter().any(|option| option == raw) =>
+                if field.options.is_empty()
+                    || field.options.iter().any(|option| option == &raw) =>
             {
                 Value::String(raw.to_owned())
             }

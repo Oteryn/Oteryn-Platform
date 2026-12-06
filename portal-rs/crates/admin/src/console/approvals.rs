@@ -60,16 +60,19 @@ async fn inbox(
         .await
         .map_err(|_| Error::Unavailable)?;
     for intent in pending {
-        if !operations.contains(intent.operation.as_str()) {
+        if !operations.contains(&intent.operation.as_str()) {
             continue;
         }
         let op = commands
             .operation(&intent.operation)
             .map_err(|_| Error::Unavailable)?;
-        if commands.disabled_reason(op, &agents, Some(&intent.target.0)).is_some() || !commands
-            .reviewable(&intent, op, actor.account)
-            .await
-            .map_err(|_| Error::Unavailable)?
+        if commands
+            .disabled_reason(op, &agents, Some(&intent.target.0))
+            .is_some()
+            || !commands
+                .reviewable(&intent, op, actor.account)
+                .await
+                .map_err(|_| Error::Unavailable)?
         {
             continue;
         }
