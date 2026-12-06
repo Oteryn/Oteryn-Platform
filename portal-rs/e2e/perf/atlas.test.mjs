@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
-import { atlasBrowserEnv, frameWork } from './atlas.mjs';
+import { atlasBrowserEnv, atlasPanResult, frameWork, measurePan } from './atlas.mjs';
 import { evaluate } from './evaluate.mjs';
 
 const exec = promisify(execFile);
@@ -42,4 +43,120 @@ test('Atlas imports its private CA into an isolated Chromium trust database', as
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test('Atlas frame budget includes rendering after the final redraw mark', () => {
+  const mark = (ts, name = 'atlas-perf-frame') => ({ name, cat: 'blink.user_timing', pid: 1, tid: 2, ts });
+  const task = (ts, dur) => ({ name: 'RunTask', ph: 'X', pid: 1, tid: 2, ts, dur });
+  const samples = frameWork([
+    mark(0), mark(16_000), mark(32_000, 'atlas-perf-redrawn-frame'), mark(56_000),
+    task(100, 2_000), task(31_000, 1_000), task(32_100, 18_000),
+  ], 1);
+  assert.deepEqual(samples, [2, 19]);
+  assert.equal(evaluate('atlas-cpu-frame', samples).passed, false);
+});
+
+function panFixture(t, { width, height, noTilesDuringPan = false, newTile = true, stuck = false }) {
+  const data = {
+    floor: 7, x: width / 2, y: height / 2, zoom: 0,
+    manifests: [{
+      floor: 7, bounds: { min_x: 0, min_y: 0, max_x: width, max_y: height }, levels: [{ z: 0 }],
+    }],
+  };
+  const perf = { drawnTiles: new Set(['first']), visibleTiles: 1, tileDraws: 1, pendingImages: 0 };
+  const position = { x: data.x, y: data.y };
+  const status = { textContent: JSON.stringify(position) };
+  const moves = [];
+  function control(axis, delta, max) {
+    return { click() {
+      const next = stuck ? position[axis] : Math.min(max - 1, Math.max(0, position[axis] + delta));
+      if (next !== position[axis]) moves.push([axis, next]);
+      position[axis] = next;
+      status.textContent = JSON.stringify(position);
+      perf.redrawn = true;
+      if (noTilesDuringPan) {
+        perf.visibleTiles = 0;
+        perf.pendingImages = 1;
+      } else {
+        perf.tileDraws++;
+      }
+    } };
+  }
+  const elements = {
+    atlas: { dataset: { map: JSON.stringify(data) } },
+    status, 'tile-status': { textContent: '' },
+    east: control('x', 64, width), west: control('x', -64, width),
+    south: control('y', 64, height), north: control('y', -64, height),
+  };
+  const events = [];
+  let now = 0;
+  globalThis.requestAnimationFrame = callback => setImmediate(callback);
+  t.mock.method(globalThis.performance, 'mark', name => {
+    events.push({ name, cat: 'blink.user_timing', pid: 1, tid: 2, ts: now });
+    events.push({ name: 'RunTask', ph: 'X', pid: 1, tid: 2, ts: now + 1, dur: 2000 });
+    now += 16_000;
+  });
+  const page = {
+    async evaluate(fn, arg) {
+      return fn(arg);
+    },
+    async waitForLoadState() {},
+    async waitForFunction(predicate, arg) {
+      if (noTilesDuringPan) assert.equal(predicate(arg), false);
+      perf.pendingImages = 0;
+      perf.visibleTiles = 1;
+      if (newTile) perf.drawnTiles.add('loaded-during-pan');
+      if (!predicate(arg)) throw new Error('Atlas tiles did not complete');
+    },
+  };
+  const cdp = new EventEmitter();
+  cdp.send = async name => {
+    if (name === 'Tracing.end') {
+      perf.sampling = false;
+      cdp.emit('Tracing.dataCollected', { value: events });
+      cdp.emit('Tracing.tracingComplete');
+    }
+  };
+  globalThis.window = { atlasPerf: perf };
+  globalThis.document = { getElementById: id => elements[id] };
+  t.after(() => {
+    delete globalThis.window;
+    delete globalThis.document;
+    delete globalThis.requestAnimationFrame;
+  });
+  return { page, cdp, moves, resetPosition() { Object.assign(position, { x: data.x, y: data.y }); } };
+}
+
+test('Atlas samples 100 actual moves on a floor with clamped edges', async t => {
+  const { page, cdp, moves } = panFixture(t, { width: 2048, height: 1024 });
+  const samples = await measurePan(page, cdp, 100, false);
+  assert.equal(moves.length, 100);
+  assert.equal(samples.length, 100);
+});
+
+test('Atlas rejects stationary input even when a cached tile redraws', async t => {
+  const { page, cdp } = panFixture(t, { width: 256, height: 256, stuck: true });
+  await assert.rejects(measurePan(page, cdp, 3, true), /did not move/);
+});
+
+test('Atlas waits for a newly exposed tile after blank pan frames', async t => {
+  const { page, cdp, moves } = panFixture(t, { width: 2048, height: 1024, noTilesDuringPan: true });
+  assert.equal((await measurePan(page, cdp, 3, false)).length, 3);
+  assert.equal(moves.length, 3);
+});
+
+test('Atlas single-tile wiring succeeds while launch pan still requires a new tile', async t => {
+  const { page, cdp, resetPosition } = panFixture(t, { width: 256, height: 256, newTile: false });
+  assert.equal((await measurePan(page, cdp, 3, true)).length, 3);
+  resetPosition();
+  await assert.rejects(measurePan(page, cdp, 3, false), /tiles did not complete/);
+});
+
+test('Atlas pan failure produces a CPU error alongside completed cold trials', async t => {
+  const { page, cdp } = panFixture(t, { width: 256, height: 256, newTile: false });
+  const atlas = await atlasPanResult([25, 30, 35], page, cdp, 3, false);
+  assert.ok(atlas.panError);
+  assert.deepEqual(atlas.cpuFrames, []);
+  assert.equal(evaluate('atlas-first-frame', atlas.firstFrames).observed.count, 3);
+  assert.equal(evaluate('atlas-first-frame', atlas.firstFrames).passed, true);
 });

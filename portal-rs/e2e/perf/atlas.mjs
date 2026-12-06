@@ -42,10 +42,16 @@ export function frameWork(events, minimum) {
   let first = 0;
   const samples = [];
   for (let index = 1; index < marks.length; index++) {
-    const { ts: end, name } = marks[index];
+    const { name } = marks[index];
     // Include every input frame and any later frame with an asynchronous redraw.
     if (index > minimum && name !== redrawnFrameMark) continue;
     const start = marks[index - 1].ts;
+    let end = marks[index].ts;
+    // The observation mark is inside rAF, before paint. Include the following
+    // interval if it would otherwise be dropped, without adding an idle sample.
+    if (name === redrawnFrameMark && index >= minimum && marks[index + 1]?.name === frameMark) {
+      end = marks[++index].ts;
+    }
     while (first < tasks.length && tasks[first].ts + tasks[first].dur <= start) first++;
     let work = 0;
     let covered = start;
@@ -60,7 +66,37 @@ export function frameWork(events, minimum) {
   return samples;
 }
 
-async function measurePan(page, cdp, frames) {
+// Follow alternating horizontal sweeps, advancing a row at each edge. For
+// single-axis floors the plan reverses along the available axis.
+export function panDirections({ bounds, levels }, { x, y, zoom }, frames) {
+  if (bounds.max_x - bounds.min_x === 1 && bounds.max_y - bounds.min_y === 1) {
+    throw new Error('Atlas floor has no room to pan');
+  }
+  const step = 64 * 2 ** (levels.at(-1).z - zoom);
+  let dx = bounds.max_x - 1 - x >= x - bounds.min_x ? 1 : -1;
+  let dy = bounds.max_y - 1 - y >= y - bounds.min_y ? 1 : -1;
+  const xEdge = () => dx > 0 ? bounds.max_x - 1 : bounds.min_x;
+  const yEdge = () => dy > 0 ? bounds.max_y - 1 : bounds.min_y;
+  const route = [];
+  while (route.length < frames) {
+    if (x !== xEdge()) {
+      x += dx * Math.min(step, Math.abs(xEdge() - x));
+      route.push(dx > 0 ? 'east' : 'west');
+      continue;
+    }
+    if (y === yEdge()) dy = -dy;
+    if (y !== yEdge()) {
+      y += dy * Math.min(step, Math.abs(yEdge() - y));
+      route.push(dy > 0 ? 'south' : 'north');
+    }
+    dx = -dx;
+  }
+  return route;
+}
+
+export async function measurePan(page, cdp, frames, wiring) {
+  const data = await page.evaluate(() => JSON.parse(document.getElementById('atlas').dataset.map));
+  const route = panDirections(data.manifests.find(m => m.floor === data.floor), data, frames);
   const events = [];
   cdp.on('Tracing.dataCollected', ({ value }) => {
     for (const event of value) events.push(event);
@@ -68,56 +104,68 @@ async function measurePan(page, cdp, frames) {
   const completed = new Promise(resolve => cdp.once('Tracing.tracingComplete', resolve));
   await cdp.send('Tracing.start', { categories: 'devtools.timeline,disabled-by-default-devtools.timeline,blink.user_timing' });
   try {
-    await page.evaluate(async ({ frames, frameMark, redrawnFrameMark }) => {
+    await page.evaluate(async ({ route, frameMark, redrawnFrameMark }) => {
       const { atlasPerf } = window;
-      const view = document.getElementById('atlas');
-      const { manifests, floor, x, y } = JSON.parse(view.dataset.map);
-      const { bounds } = manifests.find(m => m.floor === floor);
-      const controls = [
-        document.getElementById(x - bounds.min_x > bounds.max_x - x ? 'west' : 'east'),
-        document.getElementById(y - bounds.min_y > bounds.max_y - y ? 'north' : 'south'),
-      ];
+      const status = document.getElementById('status');
+      const controls = route.map(id => document.getElementById(id));
       atlasPerf.tilesBeforePan = atlasPerf.drawnTiles.size;
+      atlasPerf.redrawn = false;
       atlasPerf.sampling = true;
       await new Promise((resolve, reject) => {
         let frame = 0;
         function sample() {
+          if (!atlasPerf.sampling) return;
           performance.mark(atlasPerf.redrawn ? redrawnFrameMark : frameMark);
           atlasPerf.redrawn = false;
-          if (frame < frames) {
-            const previousDraws = atlasPerf.tileDraws;
-            controls[frame % controls.length].click();
-            if (atlasPerf.tileDraws === previousDraws) {
-              reject(new Error('Pan did not draw a tile'));
+          if (frame < controls.length) {
+            const previousPosition = status.textContent;
+            controls[frame].click();
+            if (status.textContent === previousPosition) {
+              reject(new Error('Pan did not move the viewport'));
               return;
             }
           }
-          if (++frame === frames + 1) resolve();
-          if (atlasPerf.sampling) requestAnimationFrame(sample);
+          if (++frame === controls.length + 1) resolve();
+          requestAnimationFrame(sample);
         }
         requestAnimationFrame(sample);
       });
-    }, { frames, frameMark, redrawnFrameMark });
-    // Tile loads and their redraws may outlive the last pan input.
-    await page.waitForFunction(() => {
+    }, { route, frameMark, redrawnFrameMark });
+    // Image completions and their coalesced redraw can outlive the last input.
+    await page.waitForFunction(wiring => {
       const perf = window.atlasPerf;
-      return perf.pendingImages === 0 && perf.drawnTiles.size > perf.tilesBeforePan;
-    }, undefined, { timeout: 30_000 });
+      return perf.pendingImages === 0 && perf.visibleTiles > 0 &&
+        !document.getElementById('tile-status').textContent &&
+        (wiring || perf.drawnTiles.size > perf.tilesBeforePan);
+    }, wiring, { timeout: 30_000 });
     await page.evaluate(async () => {
       await new Promise(requestAnimationFrame);
       await new Promise(requestAnimationFrame);
-      window.atlasPerf.sampling = false;
+      await new Promise(requestAnimationFrame);
     });
   } finally {
-    await cdp.send('Tracing.end');
-    await completed;
+    try {
+      await page.evaluate(() => { window.atlasPerf.sampling = false; });
+    } finally {
+      await cdp.send('Tracing.end');
+      await completed;
+    }
   }
   return frameWork(events, frames);
 }
 
-export async function measureAtlas({ origin, caFile }, { coldTrials, frames }) {
+export async function atlasPanResult(firstFrames, page, cdp, frames, wiring) {
+  try {
+    await page.waitForLoadState('networkidle', { timeout: 30_000 });
+    return { firstFrames, cpuFrames: await measurePan(page, cdp, frames, wiring) };
+  } catch {
+    return { firstFrames, cpuFrames: [], panError: 'Atlas pan or frame measurement failed' };
+  }
+}
+
+export async function measureAtlas({ origin, caFile }, { coldTrials, frames, atlasWiring = false }) {
   const firstFrames = [];
-  const cpuFrames = [];
+  let result = { firstFrames, cpuFrames: [] };
   const { chromium } = await import('@playwright/test');
   const directory = caFile && await mkdtemp(join(tmpdir(), 'atlas-perf-'));
   let browser;
@@ -147,7 +195,11 @@ export async function measureAtlas({ origin, caFile }, { coldTrials, frames }) {
           window.atlasPerf = { drawnTiles: new Set(), tileDraws: 0, firstFrame: null, pendingImages: 0 };
           const fillRect = CanvasRenderingContext2D.prototype.fillRect;
           CanvasRenderingContext2D.prototype.fillRect = function (...args) {
-            if (window.atlasPerf.sampling && this.canvas.closest('#atlas')) window.atlasPerf.redrawn = true;
+            if (this.canvas.closest('#atlas')) {
+              const perf = window.atlasPerf;
+              perf.visibleTiles = 0;
+              if (perf.sampling) perf.redrawn = true;
+            }
             return fillRect.apply(this, args);
           };
           const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
@@ -169,6 +221,7 @@ export async function measureAtlas({ origin, caFile }, { coldTrials, frames }) {
             const result = drawImage.call(this, image, ...args);
             if (this.canvas.closest('#atlas') && image instanceof HTMLImageElement &&
                 new URL(image.currentSrc || image.src).pathname.startsWith('/atlas/tiles/')) {
+              window.atlasPerf.visibleTiles++;
               const first = ++window.atlasPerf.tileDraws === 1;
               window.atlasPerf.drawnTiles.add(image.currentSrc || image.src);
               if (first) {
@@ -188,14 +241,13 @@ export async function measureAtlas({ origin, caFile }, { coldTrials, frames }) {
         await page.waitForFunction(() => Number.isFinite(window.atlasPerf?.firstFrame), undefined, { timeout: 30_000 });
         firstFrames.push(await page.evaluate(() => window.atlasPerf.firstFrame));
         if (trial === coldTrials - 1) {
-          await page.waitForLoadState('networkidle', { timeout: 30_000 });
-          cpuFrames.push(...await measurePan(page, cdp, frames));
+          result = await atlasPanResult(firstFrames, page, cdp, frames, atlasWiring);
         }
       } finally {
         await context.close();
       }
     }
-    return { firstFrames, cpuFrames, chromium: browser.version() };
+    return { ...result, chromium: browser.version() };
   } finally {
     try {
       await browser?.close();

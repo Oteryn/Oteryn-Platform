@@ -18,6 +18,9 @@ const toolsRoutes = [
 ];
 
 function validate(config) {
+  if (config.atlasWiring !== undefined && typeof config.atlasWiring !== 'boolean') {
+    throw new Error('atlasWiring must be a boolean');
+  }
   for (const [key, minimum] of Object.entries({
     httpSamplesPerRoute: 100, coldTrials: 3, frames: 100, buildTrials: 3,
   })) {
@@ -72,7 +75,7 @@ async function runBuild([command, ...args], cwd, trial, phase) {
 function markdown(report) {
   const ms = (value) => value === undefined ? '—' : value.toFixed(3);
   return [
-    '# Portal launch performance',
+    report.atlasWiring ? '# Portal performance wiring' : '# Portal launch performance',
     '',
     report.source,
     '',
@@ -118,6 +121,7 @@ async function main() {
       expectedInternalRps: config.expectedInternalRps, internalRps,
       atlasDownloadBitsPerSecond: budgets.atlasDownloadBitsPerSecond,
     },
+    atlasWiring: config.atlasWiring === true,
     results: [],
   };
   function record(metric, fixture, samples, baseline, error) {
@@ -155,7 +159,7 @@ async function main() {
     const atlas = await measureAtlas(config.public, config);
     report.runner.chromium = atlas.chromium;
     record('atlas-first-frame', 'overview-en', atlas.firstFrames);
-    record('atlas-cpu-frame', 'pan-en', atlas.cpuFrames);
+    record('atlas-cpu-frame', config.atlasWiring ? 'wiring-pan-en' : 'pan-en', atlas.cpuFrames, undefined, atlas.panError);
   } catch {
     for (const metric of ['atlas-first-frame', 'atlas-cpu-frame']) {
       record(metric, 'atlas-en', [], undefined, 'Atlas fixture, browser, or frame measurement failed');
@@ -177,7 +181,7 @@ async function main() {
   report.passed = report.results.every(({ passed }) => passed);
   await writeFile(join(outputDirectory, 'report.json'), JSON.stringify(report, null, 2) + '\n');
   await writeFile(join(outputDirectory, 'report.md'), markdown(report));
-  console.log(`Portal launch performance ${report.passed ? 'PASS' : 'FAIL'}`);
+  console.log(`Portal ${report.atlasWiring ? 'performance wiring' : 'launch performance'} ${report.passed ? 'PASS' : 'FAIL'}`);
   process.exitCode = report.passed ? 0 : 1;
 }
 

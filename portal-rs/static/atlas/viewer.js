@@ -16,6 +16,30 @@
   const list = document.getElementById('entities');
   const zoomIn = document.getElementById('in'), zoomOut = document.getElementById('out');
   const cache = new Map();
+  const failedImages = new Set();
+  let imageFrame;
+  function scheduleImageDraw() {
+    if (imageFrame !== undefined) return;
+    imageFrame = requestAnimationFrame(() => {
+      imageFrame = undefined;
+      draw();
+    });
+  }
+  function imageFor(url, visibleImages) {
+    visibleImages.add(url);
+    if (!cache.has(url)) {
+      const image = new Image();
+      cache.set(url, image);
+      image.onload = scheduleImageDraw;
+      image.onerror = () => {
+        cache.set(url, null);
+        failedImages.add(url);
+        scheduleImageDraw();
+      };
+      image.src = url;
+    }
+    return cache.get(url);
+  }
   let markerFloor = null, markersShown = false;
   let historyTimer, shareUrl;
   let x = data.x, y = data.y, z = data.floor, zoom = data.zoom;
@@ -37,16 +61,13 @@
     ctx.fillStyle = '#111820'; ctx.fillRect(0,0,canvas.width,canvas.height);
     const left = (x-m.bounds.min_x)/scale-canvas.width/2;
     const top = (y-m.bounds.min_y)/scale-canvas.height/2;
+    const visibleImages = new Set();
     let missing = false;
     if (tiles.checked) {
       for (let tx=Math.max(0,Math.floor(left/256));tx<Math.min(level.columns,Math.ceil((left+canvas.width)/256));tx++) {
         for (let ty=Math.max(0,Math.floor(top/256));ty<Math.min(level.rows,Math.ceil((top+canvas.height)/256));ty++) {
           const url = `/atlas/tiles/${encodeURIComponent(m.world_version)}/${z}/${zoom}/${tx}/${ty}.webp?publication=${data.publication}`;
-          if (!cache.has(url)) {
-            const image = new Image(); cache.set(url,image);
-            image.onload = draw; image.onerror = () => { cache.set(url,null); draw(); }; image.src = url;
-          }
-          const image = cache.get(url);
+          const image = imageFor(url, visibleImages);
           if (image && image.complete && image.naturalWidth) ctx.drawImage(image,tx*256-left,ty*256-top);
           if (image === null) missing = true;
         }
@@ -64,14 +85,7 @@
       const my = (marker.y - m.bounds.min_y) / scale - top;
       if (mx >= -16 && mx <= canvas.width + 16 && my >= -16 && my <= canvas.height + 16) {
         const url = npcThumbnails.get(marker.entity_key);
-        if (url && !cache.has(url)) {
-          const image = new Image();
-          cache.set(url, image);
-          image.onload = draw;
-          image.onerror = () => { cache.set(url, null); draw(); };
-          image.src = url;
-        }
-        const image = cache.get(url);
+        const image = url && imageFor(url, visibleImages);
         if (image?.complete && image.naturalWidth) {
           const scale = 32 / Math.max(image.naturalWidth, image.naturalHeight);
           const width = image.naturalWidth * scale;
@@ -87,6 +101,14 @@
         const label = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;
         li.append(wikiEntityLabel(wikiNpcs.has(marker.entity_key), lang, 'npcs', marker.entity_key, label));
         list.append(li);
+      }
+    }
+    // Retry failed images when they next enter view. A failed visible
+    // image must not spin in a request/redraw loop.
+    for (const url of failedImages) {
+      if (!visibleImages.has(url)) {
+        failedImages.delete(url);
+        cache.delete(url);
       }
     }
     announce(status, status.dataset.position.replace(/%(x|y|floor|zoom)/g,
