@@ -24,6 +24,8 @@ time = { version = "0.3", features = ["formatting"] }
 axum = "0.8.9"
 base64 = "0.23.1"
 http-body-util = "0.1"
+httpdate = "1.0.3"
+tracing = "0.1.44"
 hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "aws-lc-rs", "webpki-tokio"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1"] }
 p256 = { version = "0.14.0", features = ["ecdh"] }

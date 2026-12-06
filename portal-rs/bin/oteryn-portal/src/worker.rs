@@ -528,7 +528,8 @@ impl Cleanup for ReminderPush {
     fn clean(&self) -> HandlerFuture<'_> {
         Box::pin(async move {
             push::dispatch_due(&self.reminders, &self.transport, &|| {
-                Ok(self.authority.current()?)
+                self.authority.current()?;
+                Ok(true)
             })
             .await
             .map_err(|_| "journal push dispatch failed".to_owned())
