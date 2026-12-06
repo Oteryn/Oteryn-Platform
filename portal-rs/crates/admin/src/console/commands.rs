@@ -44,7 +44,7 @@ pub(super) async fn visible(pool: &PgPool, context: CheckContext) -> bool {
     false
 }
 
-async fn can_access(
+pub(super) async fn can_access(
     auth: &rbac::Authorizer<web::PortalIdentity>,
     context: CheckContext,
     op: &control::catalog::GameOperation,
@@ -226,11 +226,11 @@ async fn access(
     let op = state
         .operation(&intent.operation)
         .map_err(|e| status(&e.into()))?;
-    let related =
-        intent.requester == context.account || intent.approved_by == Some(context.account);
-    let awaiting_approval = op.minimum == signer::RiskClass::R3
-        && intent.reason.is_some()
-        && intent.dispatched.is_none();
+    let related = intent.requester == context.account
+        || intent.approved_by == Some(context.account)
+        || intent.rejected_by == Some(context.account);
+    let awaiting_approval =
+        intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc());
     if !(related || awaiting_approval) || !can_access(&state.authorizer(), context, op).await {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -260,7 +260,8 @@ async fn render_detail(
     let requester = intent.requester == context.account;
     let fresh = intent.created_at + time::Duration::minutes(15) > time::OffsetDateTime::now_utc();
     let can_confirm = fresh && requester && intent.reason.is_none();
-    let can_approve = fresh && !requester && intent.dispatched.is_none() && intent.reason.is_some();
+    let can_approve =
+        intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc());
     let mut result = None;
     let status_label = if let Some(request_id) = intent.dispatched {
         let request = state
@@ -298,12 +299,11 @@ async fn render_detail(
         let key = if refused {
             "commands-result-refused".into()
         } else {
-            format!(
-                "commands-status-{}",
-                request.status.as_str().replace('_', "-")
-            )
+            receipt_status(request.status, result.is_some())
         };
         text(lang, &key)
+    } else if intent.rejected_by.is_some() {
+        text(lang, "commands-status-rejected")
     } else if !fresh {
         text(lang, "commands-status-expired")
     } else if intent.reason.is_some() {
@@ -344,6 +344,14 @@ async fn render_detail(
     Ok(response)
 }
 
+fn receipt_status(status: control::Status, has_result: bool) -> String {
+    if status == control::Status::Expired && !has_result {
+        "commands-timeout-unknown".into()
+    } else {
+        format!("commands-status-{}", status.as_str().replace('_', "-"))
+    }
+}
+
 fn pretty(value: &impl serde::Serialize) -> Result<String, StatusCode> {
     serde_json::to_string_pretty(value).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
@@ -358,6 +366,9 @@ enum Advance {
         ticket_ref: Option<String>,
     },
     Approve {
+        _csrf: String,
+    },
+    Reject {
         _csrf: String,
     },
 }
@@ -383,6 +394,7 @@ async fn advance(
             ticket_ref: nonempty(ticket_ref),
         }),
         Advance::Approve { .. } => Action::Approve,
+        Advance::Reject { .. } => Action::Reject,
     };
     match state.advance(context, id, action).await {
         Ok(receipt) => Ok(receipt_redirect(receipt, lang)),
@@ -408,6 +420,7 @@ async fn sudo(
 ) -> CommandResponse {
     let (intent, op) = access(&state, context, id).await?;
     if intent.dispatched.is_some()
+        || intent.rejected_by.is_some()
         || (intent.requester == context.account && intent.reason.is_some())
     {
         return Err(StatusCode::CONFLICT);
@@ -507,6 +520,35 @@ fn error_key(error: &CommandError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adm2_ops_receipt_without_game_result_renders_unavailable() -> Result<(), askama::Error> {
+        let receipt = Detail {
+            lang: "en",
+            id: Uuid::now_v7(),
+            op: "world.restart",
+            effect: String::new(),
+            risk: "R3".into(),
+            target: "world-a".into(),
+            params: "{}".into(),
+            reason: None,
+            can_confirm: false,
+            can_approve: false,
+            needs_sudo: false,
+            status: text("en", &receipt_status(control::Status::Expired, false)),
+            result: None,
+            csrf: String::new(),
+            message: None,
+        };
+        let html = receipt.render()?;
+        assert!(html.contains("Timed out, outcome unknown"));
+        assert!(html.contains("<p>Unavailable</p>"));
+        assert_eq!(
+            receipt_status(control::Status::Expired, true),
+            "commands-status-expired"
+        );
+        Ok(())
+    }
 
     #[test]
     fn adm2_commands_browser_confirmation_and_approval_forms_decode()

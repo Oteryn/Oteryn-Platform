@@ -602,21 +602,49 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         return Ok(Router::new());
     }
     let panel = crate::web::config_from_env()?;
+    let identity = crate::web::PortalIdentity::configured(pool.clone());
+    let channel = super::StoredChannel::configured(pool.clone())?;
+    let commands = crate::control::commands::Commands::new(
+        pool.clone(),
+        channel.store.clone(),
+        channel.signer.clone(),
+        flags.console,
+    );
     let backend = StoredMetadata::new(
         pool.clone(),
         flags,
-        crate::web::PortalIdentity::configured(pool.clone()),
+        identity.clone(),
         crate::control::Config::from_env(),
     )
-    .with_channel(super::StoredChannel::configured(pool.clone())?);
-    Ok(router(
+    .with_channel(channel);
+    let mut app = router(
         pool.clone(),
         flags,
-        panel,
-        crate::web::PortalIdentity::configured(pool.clone()),
-        crate::web::PortalIdentity::configured(pool.clone()),
+        panel.clone(),
+        identity.clone(),
+        identity.clone(),
+        backend.clone(),
+    );
+    let state = Arc::new(Console {
+        pool: pool.clone(),
+        flags,
         backend,
-    ))
+    });
+    let localized = super::approvals::localized_routes(state, commands.clone());
+    if localized.has_routes() {
+        app = app.layer(Extension(commands)).merge(
+            crate::web::guarded(
+                localized,
+                pool,
+                panel,
+                identity.clone(),
+                identity,
+                Permission::Access,
+            )
+            .route_layer(axum::middleware::from_fn(super::locale::response_language)),
+        );
+    }
+    Ok(app)
 }
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -640,6 +668,7 @@ pub(crate) struct Page {
     pub title: String,
     pub path: String,
     pub language_label: String,
+    pub(super) language_paths: Option<(&'static str, &'static str)>,
     pub skip: String,
     pub audit_rows: Option<super::audit::Rows>,
     pub source: String,
@@ -653,6 +682,7 @@ pub(crate) struct Page {
     pub invitations: Option<String>,
     pub is_access: bool,
     pub approvals: Option<String>,
+    pub(super) command_approvals: Option<super::approvals::Inbox>,
     pub sanction_reviews: Option<String>,
     pub character_enforcement: Option<String>,
     pub retries: Vec<super::players::Retry>,
@@ -693,6 +723,7 @@ impl Page {
             title: tr(lang, title),
             path: format!("/admin/console/{title}"),
             language_label: tr(lang, "language"),
+            language_paths: None,
             skip: tr(lang, "skip"),
             audit_rows: None,
             source: tr(lang, "source"),
@@ -706,6 +737,7 @@ impl Page {
             invitations: None,
             is_access: title == "access",
             approvals: None,
+            command_approvals: None,
             sanction_reviews: None,
             character_enforcement: None,
             retries: Vec::new(),
@@ -792,6 +824,7 @@ impl Page {
         Ok((
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CONTENT_LANGUAGE, self.lang),
                 (header::CACHE_CONTROL, "no-store"),
                 (header::REFERRER_POLICY, referrer),
             ],

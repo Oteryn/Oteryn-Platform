@@ -178,3 +178,38 @@ fn report_invalid_pinned_result_is_refused_before_projection() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn adm2_ops_reports_without_game_results_are_unavailable() -> TestResult {
+    let pool =
+        sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused@localhost/unused")?;
+    let allowlist = control::Phase2Allowlist::new(
+        Report::all()
+            .map(|report| report.operation().to_owned())
+            .collect(),
+    )?;
+    let channel = StoredChannel::with_phase2_test_config(pool.clone(), allowlist);
+    let actor = CheckContext {
+        account: Uuid::now_v7(),
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: None,
+    };
+    for report in Report::all() {
+        let response = routes(Console {
+            enabled: true,
+            pool: pool.clone(),
+            channel: channel.clone(),
+            permissions: ReportGrants(report.permission()?),
+        })
+        .layer(Extension(actor))
+        .oneshot(Request::get(format!("{}?lang=en", report.path())).body(Body::empty())?)
+        .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 128 * 1024).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(">Unavailable<"), "{}", report.id());
+        assert!(!html.contains("<table"), "{}", report.id());
+    }
+    Ok(())
+}
