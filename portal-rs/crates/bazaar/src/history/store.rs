@@ -385,3 +385,41 @@ async fn share(db: &mut PgConnection, actor: Uuid, sale: Uuid, enabled: bool) ->
     }
     Ok(())
 }
+
+/// Median whole gold per unit from consented settlements in the last seven
+/// complete UTC days. Return only aggregates with at least five distinct
+/// sellers and five distinct buyers, with at most one sample per seller.
+pub async fn settled_item_quote(
+    db: &mut PgConnection,
+    world: Uuid,
+    item: &str,
+    revision: &str,
+) -> Result<Option<(i64, i64, Date)>, Error> {
+    Ok(sqlx::query_as(
+        "WITH cutoff AS (
+             SELECT (now() AT TIME ZONE 'UTC')::date AS day
+         ), latest AS (
+             SELECT DISTINCT ON (s.seller) s.buyer, s.amount/a.quantity AS unit_gold
+             FROM bazaar_history_settled s
+             JOIN bazaar_history_shares h ON h.listing=s.id
+             JOIN bazaar_history_market m ON m.id=h.public_id
+             JOIN bazaar_authority_assets a ON a.listing_id=s.id
+             JOIN bazaar_authority_gold_sales g ON g.listing_id=s.id
+             CROSS JOIN cutoff c
+             WHERE s.kind='item' AND s.currency='gold'
+               AND a.world_id=$1 AND a.definition_key=$2 AND a.definition_revision=$3
+               AND a.publication_consent AND s.amount>=a.quantity
+               AND s.completed_at >= ((c.day-7)::timestamp AT TIME ZONE 'UTC')
+               AND s.completed_at < (c.day::timestamp AT TIME ZONE 'UTC')
+             ORDER BY s.seller, s.completed_at DESC, s.id DESC
+         )
+         SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY unit_gold),
+                count(*), (SELECT day FROM cutoff)
+         FROM latest HAVING count(*)>=5 AND count(DISTINCT buyer)>=5",
+    )
+    .bind(world)
+    .bind(item)
+    .bind(revision)
+    .fetch_optional(db)
+    .await?)
+}

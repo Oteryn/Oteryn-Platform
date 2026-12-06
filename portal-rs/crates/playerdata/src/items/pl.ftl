@@ -61,3 +61,9 @@ items-container = Pojemnik
 items-next = Następna strona
 items-previous = Poprzednia strona
 items-history-empty = Brak zatwierdzonych zdarzeń w podanym okresie.
+items-price-choices = Źródła cen jednostkowych
+items-price-help = Wpisz jeden wybór na wiersz. Na przykład loot item:ruby=100 ustawia cenę gracza, loot item:ruby=npc:merchant|service:trade wybiera ofertę NPC, a loot item:ruby=bazaar korzysta z rozliczonych sprzedaży za złoto.
+items-player-price = Cena podana przez gracza
+items-npc-price = Oferta NPC
+items-bazaar-price = Mediana rozliczonych sprzedaży za złoto na bazarze (liczba transakcji · granica UTC)
+items-missing-price = Brak ceny

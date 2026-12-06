@@ -1365,3 +1365,38 @@ async fn postgres_pd2_03_production_item_metadata_cleanup_advances_floor() {
         started.elapsed()
     );
 }
+
+#[test]
+fn qualified_price_inventory_marks_missing_rows() {
+    let html = web::render_inventory(
+        Inventory {
+            at_logout: 1_800_000_000,
+            snapshot_id: ident(4),
+            depots: Vec::new(),
+            items: vec![
+                ValuedItem {
+                    item: item(11),
+                    container: None,
+                    estimate: Some(30),
+                    price_source: Some("Player-entered price".into()),
+                    bazaar_shortcut: false,
+                },
+                ValuedItem {
+                    item: item(12),
+                    container: None,
+                    estimate: None,
+                    price_source: None,
+                    bazaar_shortcut: false,
+                },
+            ],
+            estimated_total: None,
+            unpriced: 1,
+            snapshot_empty: false,
+        },
+        "en",
+    );
+    assert!(html.contains("<dd>30</dd>"));
+    assert!(html.contains("<dd>Player-entered price</dd>"));
+    assert!(html.contains("<dd>Missing price</dd>"));
+    assert!(html.contains("<dd>Unavailable</dd>"));
+}

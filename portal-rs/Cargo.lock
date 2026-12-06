@@ -3351,6 +3351,7 @@ dependencies = [
  "http-body-util",
  "hyper-rustls",
  "hyper-util",
+ "oteryn-bazaar",
  "oteryn-characters",
  "oteryn-db",
  "oteryn-identity",
