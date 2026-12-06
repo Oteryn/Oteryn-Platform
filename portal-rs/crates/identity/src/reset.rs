@@ -457,6 +457,7 @@ async fn live_backup(
             WHERE r.account_id=$1
               AND (CASE WHEN $3 THEN r.key_reissue_email ELSE r.recovery_email END)=$2
               AND a.status='active' AND a.email_verified_at IS NOT NULL
+              AND NOT a.login_mfa_required
               AND lower(b.email)=$2
               AND b.verified_at=CASE WHEN $3 THEN r.key_reissue_backup_verified_at ELSE r.backup_verified_at END
               AND b.verified_at<=clock_timestamp()
@@ -549,6 +550,7 @@ pub async fn confirm_key_reissue(
     enabled: Enabled,
     grant: &str,
     raw: &str,
+    current_password: &str,
     browser: &[u8],
 ) -> Result<(), Error> {
     enabled.check()?;
@@ -556,29 +558,41 @@ pub async fn confirm_key_reissue(
         return Err(Error::InvalidInput);
     }
     recovery_key::validate_key(raw)?;
+    recovery_key::validate_current(current_password)?;
     let hash = reissue_grant_hash(grant, browser);
     // A newer reset can change recovery_email while this grant is still live.
-    let candidate: Option<(AccountId, String, String)> = sqlx::query_as(
-        "SELECT account_id,key_reissue_email,key_reissue_key_hash FROM account_password_resets
-         WHERE key_reissue_grant_hash=$1 AND key_reissue_expires_at>clock_timestamp()
-           AND key_reissue_key_hash IS NOT NULL",
+    let candidate: Option<(AccountId, String, String, String)> = sqlx::query_as(
+        "SELECT a.id,r.key_reissue_email,r.key_reissue_key_hash,a.password_hash
+         FROM account_password_resets r JOIN accounts a ON a.id=r.account_id
+         WHERE r.key_reissue_grant_hash=$1 AND r.key_reissue_expires_at>clock_timestamp()
+           AND r.key_reissue_key_hash IS NOT NULL AND NOT a.login_mfa_required",
     )
     .bind(&hash)
     .fetch_optional(pool)
     .await?;
-    let (id, email, digest) = candidate.ok_or(Error::Rejected)?;
+    let (id, email, digest, password_hash) = candidate.ok_or(Error::Rejected)?;
     let argon2 = Argon2Slot::acquire().await?;
-    if !argon2.matches_digest(Some(digest.clone()), raw).await? {
+    let current_password = current_password.to_owned();
+    let (password_hash, verified) = argon2
+        .run(move || {
+            let verified = password::verify(&current_password, &password_hash);
+            (password_hash, verified)
+        })
+        .await?;
+    if !verified || !argon2.matches_digest(Some(digest.clone()), raw).await? {
         return Err(Error::Rejected);
     }
     let mut tx = oteryn_db::transaction::begin_mutation(pool).await?;
     claim_lock(&mut tx, &email).await?;
-    let account: Option<AccountId> =
-        sqlx::query_scalar("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+    // Recheck the verified password and MFA policy under the account lock.
+    let locked_hash: Option<String> =
+        sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
-    if account.is_none() || !live_backup(&mut tx, id, &email, true).await? {
+    if locked_hash.as_deref() != Some(password_hash.as_str())
+        || !live_backup(&mut tx, id, &email, true).await?
+    {
         return Err(Error::Rejected);
     }
     let consumed = sqlx::query(
@@ -598,6 +612,15 @@ pub async fn confirm_key_reissue(
     }
     recovery_key::store_candidate(&mut tx, id, &digest).await?;
     recovery_key::mark_confirmed(&mut tx, id).await?;
+    sqlx::query("UPDATE accounts SET native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    recovery_key::revoke_sessions(&mut tx, id).await?;
     tx.commit().await?;
     Ok(())
 }

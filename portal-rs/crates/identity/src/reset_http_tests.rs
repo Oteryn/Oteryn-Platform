@@ -611,6 +611,7 @@ async fn browser_backup_key_reissue() -> TestResult {
                         ("_csrf", csrf),
                         ("grant", grant),
                         ("recovery_key", &old),
+                        ("current_password", password),
                     ])?;
                     let refused = app.clone().oneshot(post(confirm, &cookie, wrong)).await?;
                     assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -627,6 +628,7 @@ async fn browser_backup_key_reissue() -> TestResult {
                 ("_csrf", csrf),
                 ("grant", grant),
                 ("recovery_key", raw),
+                ("current_password", password),
             ])?;
             if case == "request-during-confirmation" {
                 // Age the link's issuance as if the owner opened it from an older message.
@@ -647,6 +649,7 @@ async fn browser_backup_key_reissue() -> TestResult {
                     ("_csrf", other_csrf),
                     ("grant", grant),
                     ("recovery_key", raw),
+                    ("current_password", password),
                 ])?;
                 assert_eq!(
                     app.clone()
