@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme op-stack">
+<a class="op-button op-button--secondary" href="#content">{{ self.tr("skip") }}</a>
+<header class="op-panel op-stack">
+  {% let panel_links = nav %}
+  {% let panel_label = self.tr("report-console") %}
+  {% let panel_name = "gm" %}
+  {% include "components/panel-navigation.html" %}
+</header>
+<main id="content" tabindex="-1" class="op-panel op-stack">
+  <h1>{{ title }}</h1>
+  <nav class="op-row" aria-label="{{ self.tr("report-navigation") }}">
+    {% for (id, link) in queries %}
+      <a class="op-button op-button--secondary" href="{{ link.url }}"{% if *id == query %} aria-current="page"{% endif %}>{{ link.label }}</a>
+    {% endfor %}
+  </nav>
+  {% if let Some(token) = csrf %}
+  <form class="op-card op-stack" method="post" action="/console/analytics/query-charts">
+    <input type="hidden" name="_csrf" value="{{ token }}">
+    <input type="hidden" name="lang" value="{{ lang }}">
+    <input type="hidden" name="query" value="{{ query }}">
+    <div class="op-field">
+      <label for="target">{{ self.tr("report-world") }}</label>
+      <select id="target" class="op-input" name="target" required>
+        <option value="" selected disabled>{{ self.tr("report-select-target") }}</option>
+        {% for target in targets %}<option value="{{ target }}">{{ target }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="op-field">
+      <label for="range">{{ self.tr("report-range") }}</label>
+      <select id="range" class="op-input" name="range">
+        <option value="1h">{{ self.tr("report-value-1h") }}</option>
+        <option value="24h">{{ self.tr("report-value-24h") }}</option>
+        <option value="7d">{{ self.tr("report-value-7d") }}</option>
+      </select>
+    </div>
+    {% for filter in filters %}
+    <div class="op-field">
+      <label for="{{ filter }}">{{ self.field(filter) }}</label>
+      {% if *filter == "item_type_id" %}
+        <input id="{{ filter }}" class="op-input" name="item_type_id" type="number" min="0" max="4294967295"{% if price %} required{% endif %}>
+      {% else if *filter == "npc_type_id" %}
+        <input id="npc_type_id" class="op-input" name="npc_type_id" maxlength="128">
+      {% else if *filter == "source" %}
+        <input id="source" class="op-input" name="source" maxlength="128">
+      {% endif %}
+    </div>
+    {% endfor %}
+    <button type="submit" class="op-button">{{ self.tr("query") }}</button>
+  </form>
+  {% endif %}
+  <section class="op-card op-stack">
+    <h2>{{ self.tr("report-result") }}</h2>
+    <p role="status">{{ self.tr(state) }}</p>
+    <dl>
+      <dt>{{ self.tr("report-last-update") }}</dt>
+      <dd>{% if let Some(stamp) = evidence.watermark %}<time datetime="{{ stamp }}">{{ stamp }}</time>{% else %}{{ self.tr("unknown") }}{% endif %}</dd>
+      {% if let Some(world) = evidence.world %}
+        <dt>{{ self.tr("report-world") }}</dt><dd>{{ world }}</dd>
+      {% endif %}
+      {% for (key, value) in evidence.scope %}
+        <dt>{{ self.field(key) }}</dt><dd>{{ value }}</dd>
+      {% endfor %}
+      {% if let Some(completeness) = evidence.completeness %}
+        <dt>{{ self.field("completeness") }}</dt><dd>{{ self.completeness(completeness) }}</dd>
+      {% endif %}
+      {% if let Some(revision) = evidence.revision %}
+        <dt>{{ self.field("metric_revision") }}</dt><dd>{{ revision }}</dd>
+      {% endif %}
+    </dl>
+    {% if let Some(url) = poll %}<a class="op-button op-button--secondary" href="{{ url }}">{{ self.tr("poll") }}</a>{% endif %}
+    {% if let Some(series) = evidence.series %}
+      {% if series.is_empty() %}
+        <p>{{ self.tr("report-empty") }}</p>
+      {% else %}
+        {% if evidence.truncated %}<p>{{ self.tr("report-truncated") }}</p>{% endif %}
+        <p>{{ self.tr("adm3-d-bar-scale") }}</p>
+        {% for chart in series %}
+        <section>
+          <h3>{{ self.field(chart.metric) }} ({{ self.tr(chart.unit.key()) }})</h3>
+          <ul class="op-stack">
+            {% for point in chart.points %}
+            <li class="op-row">
+              <span>{{ point.label }}</span>
+              <meter value="{{ point.share }}" min="0" max="1" aria-hidden="true"></meter>
+              <span>{{ point.amount }}</span>
+            </li>
+            {% endfor %}
+          </ul>
+        </section>
+        {% endfor %}
+      {% endif %}
+    {% endif %}
+  </section>
+</main>
+</body>
+</html>

@@ -2275,6 +2275,27 @@
     ]
   },
   {
+    "template": "templates/admin/economy_query_charts.html",
+    "line": 26,
+    "action": "/console/analytics/query-charts",
+    "method": "POST",
+    "route_pattern": "/console/analytics/query-charts",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "item_type_id",
+      "lang",
+      "npc_type_id",
+      "query",
+      "range",
+      "source",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/errors/detail.html",
     "line": 34,
     "action": "/admin/errors/{id}/resolve",
