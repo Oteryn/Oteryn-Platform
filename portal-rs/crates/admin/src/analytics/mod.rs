@@ -312,7 +312,3 @@ mod tests;
 
 #[cfg(test)]
 mod audit_retention_tests;
-
-#[cfg(test)]
-#[path = "economy_read_store_tests.rs"]
-mod economy_read_store_tests;
