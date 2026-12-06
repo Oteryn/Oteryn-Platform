@@ -1806,6 +1806,56 @@
     ]
   },
   {
+    "template": "templates/admin/alert_triage.html",
+    "line": 21,
+    "action": "/console/monitoring/alerts",
+    "method": "POST",
+    "route_pattern": "/console/monitoring/alerts",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "lang",
+      "scope"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/alert_triage.html",
+    "line": 69,
+    "action": "/console/monitoring/alerts/ack",
+    "method": "POST",
+    "route_pattern": "/console/monitoring/alerts/ack",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "alert_id",
+      "lang",
+      "request"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/alert_triage.html",
+    "line": 87,
+    "action": "/console/monitoring/alerts",
+    "method": "POST",
+    "route_pattern": "/console/monitoring/alerts",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "lang",
+      "previous",
+      "scope"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/analytics.html",
     "line": 5,
     "action": "/admin/analytics",

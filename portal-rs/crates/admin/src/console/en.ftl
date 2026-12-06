@@ -446,3 +446,5 @@ adm3-b-tail = Fetch latest logs
 adm3-b-never = Never verified
 adm3-b-search = Search these results
 adm3-b-no-matches = No matching lines.
+adm3-c-title = Alert triage
+adm3-c-acknowledge = Review acknowledgment

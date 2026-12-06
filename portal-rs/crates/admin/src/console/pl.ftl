@@ -448,3 +448,5 @@ adm3-b-tail = Pobierz najnowsze wpisy
 adm3-b-never = Brak zweryfikowanych aktualizacji
 adm3-b-search = Szukaj w tych wynikach
 adm3-b-no-matches = Brak pasujących wpisów.
+adm3-c-title = Obsługa alertów
+adm3-c-acknowledge = Sprawdź potwierdzenie alertu

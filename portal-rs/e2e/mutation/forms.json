@@ -347,6 +347,50 @@
       ]
     },
     {
+      "source": "templates/admin/alert_triage.html:21",
+      "ordinal": 1,
+      "action": "/console/monitoring/alerts",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "scope"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/alert_triage.html:69",
+      "ordinal": 1,
+      "action": "/console/monitoring/alerts/ack",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "request",
+        "alert_id"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/alert_triage.html:87",
+      "ordinal": 1,
+      "action": "/console/monitoring/alerts",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "scope",
+        "previous"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/audit_evidence.html:15",
       "ordinal": 1,
       "action": "/admin/audit-evidence",
@@ -6414,7 +6458,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:595",
+          "source": "crates/admin/src/console/mod.rs:606",
           "handler": "submit::"
         }
       ]
@@ -6424,7 +6468,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:607",
+          "source": "crates/admin/src/console/mod.rs:618",
           "handler": "submit::"
         }
       ]
@@ -6521,6 +6565,26 @@
     },
     {
       "method": "POST",
+      "route": "/console/monitoring/alerts",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/alert_triage.rs:14",
+          "handler": "list::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/monitoring/alerts/ack",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/alert_triage.rs:15",
+          "handler": "ack::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
       "route": "/console/monitoring/logs",
       "sources": [
         {
@@ -6544,7 +6608,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:603",
+          "source": "crates/admin/src/console/mod.rs:614",
           "handler": "submit::"
         }
       ]
@@ -6564,7 +6628,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:599",
+          "source": "crates/admin/src/console/mod.rs:610",
           "handler": "submit::"
         }
       ]
