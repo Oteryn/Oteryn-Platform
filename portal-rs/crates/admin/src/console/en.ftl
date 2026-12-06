@@ -434,3 +434,10 @@ integrity-login-volume = Platform successful logins (count per window)
 integrity-last-checked = Last checked
 commands-schedule-delivery-refused = Authorization expired or was revoked before delivery.
 commands-totp = Verify with an authenticator code
+
+adm3-a-title = Node telemetry
+adm3-a-resources = Resources
+adm3-a-topology = Node topology
+adm3-a-drain = Open node drain preview
+adm3-a-select-node = Select a node
+adm3-a-series = Metric samples
