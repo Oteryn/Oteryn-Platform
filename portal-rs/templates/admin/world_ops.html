@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.t("world-ops-title") }} · {{ world }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <script src="/admin/console/world-ops.js" defer></script>
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav><a href="/console/worlds?lang={{ lang }}">{{ self.t("worlds") }}</a></nav>
+  <h1>{{ self.t("world-ops-title") }} · {{ world }}</h1>
+  <section class="op-card op-stack">
+    <h2>{{ self.t("world-ops-current") }}</h2>
+    {% if let Some(current) = observation %}
+    <p>{{ current.state }} · {{ self.t("world-ops-observed") }} <time datetime="{{ current.at }}">{{ current.at }}</time></p>
+    {% else %}
+    <p>{{ self.t("world-ops-unavailable") }}</p>
+    {% endif %}
+    {% if can_read %}
+    <form method="post">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <button class="op-button" name="operation" value="world.get">{{ self.t("world-ops-request-read") }}</button>
+      <a href="">{{ self.t("commands-refresh") }}</a>
+    </form>
+    {% endif %}
+  </section>
+  {% for choice in choices %}
+  <form method="post" class="op-card op-stack">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="operation" value="{{ choice.name }}">
+    <h2>{{ choice.label }}</h2>
+    {% if let Some(reason) = choice.disabled %}<p>{{ self.t(reason) }}</p>{% endif %}
+    <fieldset class="op-stack"{% if choice.disabled.is_some() %} disabled{% endif %}>
+      {% for field in choice.fields %}
+      {% match field.kind %}
+      {% when InputKind::Integer { min, max } %}
+      <label>{{ self.field_label(field.name) }}
+        <input class="op-input" type="number" name="{{ field.name }}" min="{{ min }}" max="{{ max }}" step="1" required>
+      </label>
+      <div class="op-row">
+        <button type="button" class="op-button" data-countdown="60">1 min</button>
+        <button type="button" class="op-button" data-countdown="300">5 min</button>
+        <button type="button" class="op-button" data-countdown="900">15 min</button>
+        <button type="button" class="op-button" data-countdown="1800">30 min</button>
+      </div>
+      {% when InputKind::Text { max } %}
+      <label for="{{ choice.name }}-text">{{ self.field_label(field.name) }}</label>
+      <textarea class="op-input" id="{{ choice.name }}-text" name="{{ field.name }}" rows="3"
+        data-max-chars="{{ max }}" data-too-long="{{ self.t("world-ops-text-too-long") }}" aria-describedby="{{ choice.name }}-count"{% if field.required %} required{% endif %}></textarea>
+      <p id="{{ choice.name }}-count"><output for="{{ choice.name }}-text">0</output> / {{ max }}</p>
+      {% when InputKind::Options(options) %}
+      <label>{{ self.field_label(field.name) }}
+        <select class="op-input" name="{{ field.name }}" required>
+          {% for option in options %}<option value="{{ option }}">{{ self.field_label(option) }}</option>{% endfor %}
+        </select>
+      </label>
+      {% when InputKind::Checkbox %}
+      <label><input type="checkbox" name="{{ field.name }}" value="true"> {{ self.field_label(field.name) }}</label>
+      {% endmatch %}
+      {% endfor %}
+      {% if choice.announcement %}
+      <label for="restart-announcement">{{ self.t("world-ops-announcement") }}</label>
+      {% if let Some(reason) = broadcast_disabled %}<p>{{ self.t(reason) }}</p>{% endif %}
+      <textarea class="op-input" id="restart-announcement" name="announcement" rows="3"
+        data-max-chars="{{ announcement_max }}" data-too-long="{{ self.t("world-ops-text-too-long") }}" aria-describedby="restart-count"{% if broadcast_disabled.is_some() %} disabled{% endif %}></textarea>
+      <p id="restart-count"><output for="restart-announcement">0</output> / {{ announcement_max }}</p>
+      {% endif %}
+      <button class="op-button">{{ self.t("commands-preview") }}</button>
+    </fieldset>
+  </form>
+  {% endfor %}
+</main>
+</body>
+</html>
