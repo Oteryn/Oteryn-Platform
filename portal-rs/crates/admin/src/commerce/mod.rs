@@ -78,7 +78,11 @@ impl Command {
         // premium grant needs four eyes. Revocation only removes value.
         matches!(
             self,
-            Self::Grant { .. } | Self::Adjust { .. } | Self::Refund | Self::RefundCoins { .. }
+            Self::Grant { .. }
+                | Self::Adjust { .. }
+                | Self::ReverseTransfer
+                | Self::Refund
+                | Self::RefundCoins { .. }
         )
     }
     fn validate(&self, flags: Flags) -> Result<(), Error> {
@@ -115,7 +119,7 @@ impl Command {
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub request_id: Uuid,
-    /// Immutable account id, or payment intent id for payment operations.
+    /// Immutable account, payment intent, or wallet transfer ID.
     pub target: Uuid,
     pub reason: String,
     pub command: Command,
@@ -385,10 +389,11 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
                 .fetch_one(&mut *tx)
                 .await?;
         let saved: Command = serde_json::from_value(saved).map_err(|_| Error::Unavailable)?;
-        let owner = payment_owner(&mut tx, &saved, target).await?;
+        let mut participants = vec![context.account, original];
+        add_target_accounts(&mut tx, &saved, target, &mut participants).await?;
         rbac::authorize_mutation_with_resources(
             &mut tx,
-            &[context.account, original, owner],
+            &participants,
             move |connection| {
                 Box::pin(async move {
                     sqlx::query("SELECT id FROM commerce_operations WHERE id=$1 FOR UPDATE")
@@ -411,7 +416,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         command.validate(self.flags)?;
         self.authorize_in(&mut tx, context, &command).await?;
         if actor == context.account
-            || owner == context.account
+            || participants[2..].contains(&context.account)
             || !row.try_get::<bool, _>("requires_approval")?
         {
             return Err(Error::Denied);
@@ -551,4 +556,22 @@ async fn payment_owner(
     } else {
         Ok(target)
     }
+}
+
+// Approval and cancellation use the same account lock scope as submission.
+async fn add_target_accounts(
+    tx: &mut Transaction<'_, Postgres>,
+    command: &Command,
+    target: Uuid,
+    participants: &mut Vec<Uuid>,
+) -> Result<(), Error> {
+    if matches!(command, Command::ReverseTransfer) {
+        let (sender, recipient, _) = oteryn_wallet::transfer_parties_in(tx, target)
+            .await
+            .map_err(wallet_action_error)?;
+        participants.extend([sender, recipient]);
+    } else {
+        participants.push(payment_owner(tx, command, target).await?);
+    }
+    Ok(())
 }
