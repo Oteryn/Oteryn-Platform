@@ -152,6 +152,17 @@ pub(crate) async fn page<B: Backend>(
     if let Some(Extension(commands)) = commands {
         state.check(actor, Permission::Access.as_str()).await?;
         page.command_approvals = inbox(&commands, actor, lang).await?;
+        if page.command_approvals.is_some() {
+            super::record_console_view(
+                &state.pool,
+                actor,
+                Uuid::now_v7(),
+                "approvals.commands",
+                serde_json::Value::Null,
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
     }
     if let Err(error) = state.check(actor, PERMISSION.as_str()).await {
         return if page.command_approvals.is_some() {
@@ -163,6 +174,15 @@ pub(crate) async fn page<B: Backend>(
     }
     let pending = state.backend.for_session(session).approvals(actor).await?;
     let lines = if let Some(rows) = pending {
+        super::record_console_view(
+            &state.pool,
+            actor,
+            Uuid::now_v7(),
+            "approvals.previews",
+            serde_json::Value::Null,
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
         let mut lines = Vec::new();
         for row in rows.into_iter().take(100) {
             // The backend has already qualified this stored evidence for the reviewer and target.

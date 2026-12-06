@@ -338,10 +338,32 @@ tests:
   - interval: 10s
     input_series:
       - series: 'portal_admin_agent_contact_age_seconds{job="portal",instance="staff",agent_id="world-a"}'
-        values: '0 10 20 30 40 0'
+        values: '0 10 20 30 40 0 -1 0'
       - series: 'portal_admin_agent_lost_after_seconds{job="portal",instance="staff"}'
-        values: '40+0x5'
+        values: '40+0x7'
+      - series: 'portal_admin_control_agents_lost{job="portal",instance="staff"}'
+        values: '0 0 0 1 1 0 1 0'
     alert_rule_test:
+      - eval_time: 30s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+      - eval_time: 40s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+      - eval_time: 60s
+        alertname: PortalAdminAgentLost
+        exp_alerts:
+          - exp_labels:
+              job: portal
+              instance: staff
+              agent_id: world-a
+              severity: warning
+              service: portal
+            exp_annotations:
+              summary: Game admin agent world-a has lost contact or reported an invalid contact time.
+      - eval_time: 70s
+        alertname: PortalAdminAgentLost
+        exp_alerts: []
       - eval_time: 30s
         alertname: PortalAdminAgentLost
         exp_alerts: []
@@ -355,7 +377,7 @@ tests:
               severity: warning
               service: portal
             exp_annotations:
-              summary: Game admin agent world-a exceeded its contact timeout.
+              summary: Game admin agent world-a has lost contact or reported an invalid contact time.
       - eval_time: 50s
         alertname: PortalAdminAgentLost
         exp_alerts: []

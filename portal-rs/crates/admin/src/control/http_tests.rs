@@ -1818,7 +1818,7 @@ async fn postgres_adm2_transport_sign_claim_validate_and_retry() {
     .unwrap();
     let store = db.store().with_phase2_allowlist(allowlist);
     let mut keys = signer::KeyRing::new(true);
-    let key_id = "test-signer";
+    let key_id = "platform-admin-signer-1";
     keys.add(
         signer::AdminKey::new(
             key_id.into(),
@@ -1903,13 +1903,29 @@ async fn postgres_adm2_transport_sign_claim_validate_and_retry() {
             .unwrap()
             .is_empty()
     );
-    let valid = post(
-        app.clone(),
-        "results",
-        query_receipt(query["result"].clone()),
-        true,
-    )
-    .await;
+    let mut matching = query["result"].clone();
+    matching["context"]["world_id"] = json!("world-a");
+    let mut different_filters = matching.clone();
+    different_filters["filters"]["from"] = json!("2026-11-05T11:01:00Z");
+    assert_eq!(
+        post(
+            app.clone(),
+            "results",
+            query_receipt(different_filters),
+            true
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        store
+            .results(query_row.request_id, 32)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let valid = post(app.clone(), "results", query_receipt(matching), true).await;
     assert_eq!(valid.status(), StatusCode::OK);
 
     let commands = || game_hello(2, json!([{"operation":"world.broadcast","version":1}]));

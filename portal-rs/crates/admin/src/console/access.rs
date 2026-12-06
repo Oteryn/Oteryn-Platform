@@ -1015,9 +1015,15 @@ pub(crate) async fn page<B: Backend>(
             .as_ref()
             .map(|snapshot| (snapshot.observed_at.as_str(), false)),
     );
-    super::commands::view_audit(&state.pool, actor, "console.access.viewed", "access")
-        .await
-        .map_err(|_| Error::Unavailable)?;
+    super::record_console_view(
+        &state.pool,
+        actor,
+        uuid::Uuid::now_v7(),
+        "access",
+        serde_json::json!({"policy": policy.is_some()}),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?;
     page.response()
 }
 
@@ -1030,6 +1036,13 @@ fn agent_contact_crosses_threshold_and_recovers() {
     assert!(contact_lost(first, now, 40));
     assert!(!contact_lost(now, now, 40));
     assert!(contact_lost(now, first, 40));
+}
+
+#[cfg(test)]
+#[test]
+fn adm2_frozen_regression_future_contact_is_lost() {
+    let now = time::OffsetDateTime::UNIX_EPOCH;
+    assert!(contact_lost(now + time::Duration::seconds(1), now, 40));
 }
 
 #[cfg(test)]

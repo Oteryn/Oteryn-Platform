@@ -154,13 +154,13 @@ async fn body(response: Response) -> String {
     )
     .unwrap()
 }
-struct Db {
+pub(super) struct Db {
     root: PgPool,
-    pool: PgPool,
+    pub(super) pool: PgPool,
     schema: String,
 }
 impl Db {
-    async fn new() -> Option<Self> {
+    pub(super) async fn new() -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("Skipping PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -207,7 +207,7 @@ impl Db {
             .unwrap();
         actor
     }
-    async fn close(self) {
+    pub(super) async fn close(self) {
         self.pool.close().await;
         sqlx::query(AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
@@ -565,6 +565,13 @@ async fn postgres_binding_alerts_require_the_dedicated_permission() {
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_admin' AND built_in")
         .bind(actor).execute(&db.pool).await.unwrap();
     let page = body(read(true).await).await;
+    let _ = body(read(true).await).await;
+    for target in ["dashboard.binding_alerts", "dashboard.character_creation"] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='console.viewed' AND target=$2",
+        ).bind(actor).bind(target).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(count, 2);
+    }
     assert!(page.contains("IMMUTABLE_BINDING"));
     assert!(page.contains(&alarm.to_string()));
     assert!(page.contains("binding-fingerprint"));

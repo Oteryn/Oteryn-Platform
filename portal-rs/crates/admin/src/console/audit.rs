@@ -174,15 +174,15 @@ async fn platform_rows(
     query
         .push(
             "visible.target, created_at, before, after,
-            COALESCE(action='admin.control.transition' AND (
-                after->>'status'='expired' OR (
-                    after->>'status' IN ('accepted','in_progress') AND EXISTS (
-                        SELECT 1 FROM admin_control_requests q WHERE q.request_id=audit_log.request_id
-                        AND q.expires_at<=clock_timestamp()
-                    )
-                )) AND NOT EXISTS (SELECT 1 FROM admin_control_results result
-                    WHERE result.request_id=audit_log.request_id
-                    AND result.status IN ('succeeded','failed','rejected','expired','cancelled')), false)
+            COALESCE(action='admin.control.transition' AND EXISTS (
+                SELECT 1 FROM admin_control_requests r WHERE r.request_id=audit_log.request_id
+                  AND r.delivered_at IS NOT NULL AND r.expires_at <= clock_timestamp()
+                  AND r.status=after->>'status' AND r.status IN ('expired','accepted','in_progress')
+                  AND (r.status<>'expired' OR before->>'status'='delivered')
+                  AND NOT EXISTS (SELECT 1 FROM admin_control_results result
+                                  WHERE result.request_id=r.request_id
+                                    AND result.status IN ('succeeded','failed','rejected','expired','cancelled'))
+            ), false)
                 AS timed_out_without_result
             FROM audit_log CROSS JOIN LATERAL (VALUES (CASE WHEN action = ANY(",
         )
@@ -655,6 +655,8 @@ pub(crate) async fn page<B: Backend>(
             .await
             .is_ok();
         page.audit_rows = Some(platform_rows(&state.pool, &filter, lang, binding_alerts).await?);
+        super::record_console_view(&state.pool, actor, Uuid::now_v7(), "audit.platform",
+            serde_json::json!({"binding_alerts": binding_alerts, "source_request_id": filter.request_id})).await.map_err(|_| Error::Unavailable)?;
         page.audit_diff = Some(DiffLabels {
             field: tr(lang, "audit-diff-field"),
             before: tr(lang, "audit-diff-before"),

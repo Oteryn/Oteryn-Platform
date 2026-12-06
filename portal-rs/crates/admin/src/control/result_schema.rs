@@ -227,6 +227,25 @@ pub(super) fn valid_operation_frame(
         || completed.is_some_and(|at| at < request.expires_at || admitted_command)
 }
 
+pub(crate) fn analytics_filters_match(params: &Value, result: &Value) -> bool {
+    let Some(applied) = result.get("filters").and_then(Value::as_object) else {
+        return false;
+    };
+    applied.len() == 5
+        && ["query_id", "grain", "params"].iter().all(|key| {
+            applied
+                .get(*key)
+                .is_some_and(|value| Some(value) == params.get(*key))
+        })
+        && ["from", "to"].iter().all(|key| {
+            let stamp = |value: &Value| OffsetDateTime::parse(value.as_str()?, &Rfc3339).ok();
+            params
+                .get(*key)
+                .and_then(stamp)
+                .is_some_and(|at| applied.get(*key).and_then(stamp) == Some(at))
+        })
+}
+
 pub(super) fn valid_operation_result(
     operation: &str,
     version: i32,
@@ -240,7 +259,7 @@ pub(super) fn valid_operation_result(
         "analytics.query" => {
             return query_form(operation, params).is_some_and(|form| {
                 result.get("query_id").and_then(Value::as_str) == Some(form)
-                    && result.get("filters") == Some(params)
+                    && analytics_filters_match(params, result)
                     && valid_payload(operation, version, Some(form), result)
             });
         }
@@ -285,6 +304,10 @@ pub(crate) fn matches_detail_target(
 ) -> bool {
     let matches = |field, expected| payload.get(field).and_then(Value::as_str) == Some(expected);
     match operation {
+        "analytics.query" => target
+            .world_id
+            .as_deref()
+            .is_some_and(|id| payload["context"]["world_id"].as_str() == Some(id)),
         "world.get" => target
             .world_id
             .as_deref()
@@ -415,4 +438,34 @@ mod tests {
         ));
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn adm2_frozen_regression_rejects_same_form_mismatched_filters() -> Result<(), serde_json::Error> {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-v1/vectors/phase-2/analytics.query.top_wealth-valid.json"
+    ))?;
+    let params = &fixture["request"]["params"];
+    let mut result = fixture["result"].clone();
+    assert!(valid_operation_result(
+        "analytics.query",
+        1,
+        params,
+        &result
+    ));
+    result["filters"]["from"] = serde_json::json!("2026-11-05T11:01:00Z");
+    assert!(valid_payload(
+        "analytics.query",
+        1,
+        Some("top_wealth"),
+        &result
+    ));
+    assert!(!valid_operation_result(
+        "analytics.query",
+        1,
+        params,
+        &result
+    ));
+    Ok(())
 }

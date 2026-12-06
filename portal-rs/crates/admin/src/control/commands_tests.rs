@@ -187,7 +187,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let mut keys = signer::KeyRing::new(true);
     keys.add(signer::AdminKey::new(
-        "commands-test".into(),
+        "platform-admin-signer-1".into(),
         ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
         signer::Validity {
             not_before: now - 60,
@@ -205,7 +205,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let service = Commands::new(
         pool.clone(),
         store.clone(),
-        Some((std::sync::Arc::new(keys), "commands-test".into())),
+        Some((std::sync::Arc::new(keys), "platform-admin-signer-1".into())),
         true,
     );
     let agent = AgentHello {
@@ -663,7 +663,7 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     };
     let mut keys = signer::KeyRing::new(true);
     keys.add(signer::AdminKey::new(
-        "scheduled-test".into(),
+        "platform-admin-signer-2".into(),
         ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
         validity,
     )?)?;
@@ -672,14 +672,14 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     let service = Commands::new(
         pool.clone(),
         store.clone(),
-        Some((std::sync::Arc::new(keys), "scheduled-test".into())),
+        Some((std::sync::Arc::new(keys), "platform-admin-signer-2".into())),
         true,
     )
     .with_agent_bindings(vec![test_binding()?]);
     let app = result_router(pool, &store)?;
     let due = OffsetDateTime::now_utc() + Duration::seconds(8);
     let mut ids = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..7 {
         let id = service
             .preview_with_schedule(
                 requester,
@@ -719,11 +719,16 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
         revoked,
         expired,
         disconnected,
+        stale,
     ] = ids.try_into().map_err(|_| Error::Conflict)?;
     sqlx::query("UPDATE admin_control_scheduled_commands SET approval_expires_at=clock_timestamp()-interval '1 second' WHERE intent_id=$1")
         .bind(expired).execute(pool).await?;
     sqlx::query("UPDATE admin_control_scheduled_commands SET next_check_at=clock_timestamp()+interval '1 hour' WHERE intent_id=$1")
         .bind(disconnected).execute(pool).await?;
+    let old_step = stamp(OffsetDateTime::now_utc() - Duration::minutes(5))?;
+    sqlx::query("UPDATE admin_control_command_intents
+        SET requester_evidence=jsonb_set(requester_evidence,'{step_up_at}',to_jsonb($2::text)) WHERE id=$1")
+        .bind(stale).bind(old_step).execute(pool).await?;
     advance_test(&service, requester, cancelled, Action::Cancel).await?;
     tokio::time::sleep(
         std::time::Duration::try_from(due - OffsetDateTime::now_utc()).unwrap_or_default()
@@ -769,6 +774,23 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     );
     let request = store.get(unchanged).await?.ok_or(Error::NotFound)?;
     assert!(!request.dry_run);
+    let delivered = store
+        .claim_channel(
+            "worker",
+            1,
+            32,
+            ChannelDelivery {
+                worlds: &["world-a".into()],
+                nodes: &[],
+                validity,
+            },
+        )
+        .await?;
+    assert!(!delivered.iter().any(|row| row.request_id == unchanged));
+    assert_eq!(
+        store.get(unchanged).await?.ok_or(Error::NotFound)?.status,
+        Status::Queued
+    );
     assert_eq!(request.params["preview_digest"], "preview-digest");
     for (id, state, issue) in [
         (
@@ -792,6 +814,11 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
             Some("commands-agent-unavailable"),
         ),
         (cancelled, "cancelled", None),
+        (
+            stale,
+            "needs-reconfirmation",
+            Some("commands-schedule-authorization-expired"),
+        ),
     ] {
         let schedule = service.schedule(id).await?.ok_or(Error::NotFound)?;
         assert_eq!(schedule.state, state);
@@ -829,6 +856,13 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     .fetch_one(pool)
     .await?;
     assert!(cancelled_recheck.is_none());
+    let stale_recheck: Option<Uuid> = sqlx::query_scalar(
+        "SELECT recheck_id FROM admin_control_scheduled_commands WHERE intent_id=$1",
+    )
+    .bind(stale)
+    .fetch_one(pool)
+    .await?;
+    assert!(stale_recheck.is_none());
     Ok(())
 }
 
@@ -881,9 +915,10 @@ async fn record_schedule_preview(
         let request = store.get(id).await?.ok_or(Error::NotFound)?;
         assert!(request.dry_run && request.status == Status::Delivered);
     }
+    let request = store.get(id).await?.ok_or(Error::NotFound)?;
     let receipt = crate::control_http::tests::sign_envelope(json!({
         "request_id": id,
-        "admin_operation_id": id,
+        "admin_operation_id": request.admin_operation_id,
         "status": "succeeded",
         "error": null,
         "result": null,

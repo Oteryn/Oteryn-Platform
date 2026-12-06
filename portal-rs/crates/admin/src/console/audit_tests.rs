@@ -424,3 +424,75 @@ fn adm2_ops_history_labels_expiry_without_an_outcome() {
     event.timed_out_without_result = false;
     assert!(!event.details("en").contains("Timed out, outcome unknown"));
 }
+
+#[tokio::test]
+async fn postgres_platform_audit_records_each_view_and_classifies_delivery_timeout() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some((pool, root, schema)) = with_db().await? else {
+        return Ok(());
+    };
+    let (app, actor) = app(
+        &pool,
+        BackendFixture {
+            platform: true,
+            game: false,
+            request: Uuid::now_v7(),
+            binding_alarms: false,
+        },
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO admin_control_agents
+        (agent_id,build,catalog_digest,advertised_operations,served_worlds,served_nodes,owner_epoch)
+        VALUES ('worker','test',decode(repeat('00',32),'hex'),'[]','{}','{}',1)",
+    )
+    .execute(&pool)
+    .await?;
+    for (before, status, sent, unknown) in [
+        ("queued", "expired", false, false),
+        ("delivered", "expired", true, true),
+        ("accepted", "in_progress", true, true),
+    ] {
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO admin_control_requests (request_id, admin_operation_id, operation,
+            operation_version, kind, target, params, params_digest, dry_run, risk_class, actor,
+            reason, approvals, issued_at, expires_at, nonce, signer_key_id, canonical_envelope,
+            signature, status, agent_id, delivered_at)
+          VALUES ($1,$1,'world.restart',1,'command','{}','{}',decode(repeat('00',32),'hex'),
+            false,'R3',$2,'{}','[]',now()-interval '2 minutes',now()-interval '1 minute',
+            decode(repeat('00',16),'hex'),'fixture',decode('00','hex'),decode(repeat('00',64),'hex'),
+            $3,CASE WHEN $4 THEN 'worker' END, CASE WHEN $4 THEN now()-interval '2 minutes' END)")
+            .bind(id).bind(actor).bind(status).bind(sent).execute(&pool).await?;
+        sqlx::query(
+            "INSERT INTO audit_log (action,target,request_id,before,after)
+            VALUES ('admin.control.transition','world-a',$1,jsonb_build_object('status',$2::text),
+             jsonb_build_object('status',$3::text))",
+        )
+        .bind(id)
+        .bind(before)
+        .bind(status)
+        .execute(&pool)
+        .await?;
+        if status == "in_progress" {
+            sqlx::query(
+                "INSERT INTO admin_control_results (request_id,agent_id,status,payload)
+                VALUES ($1,'worker','in_progress','{}')",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        }
+        let (code, html) = get(
+            &app,
+            &format!("/admin/console/audit?lang=en&request_id={id}"),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(html.contains("Timed out, outcome unknown"), unknown);
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='console.viewed' AND target='audit.platform'",
+    ).bind(actor).fetch_one(&pool).await?;
+    assert_eq!(count, 3);
+    cleanup(pool, root, schema).await
+}

@@ -123,6 +123,7 @@ impl StoredChannel {
                         && match operation {
                             "node.get" => target
                                 .is_some_and(|id| a.served_nodes.iter().any(|node| node == id)),
+                            "node.list" => true,
                             _ => global || !a.served_worlds.is_empty(),
                         }
                         && agent.is_none_or(|id| a.agent_id == id)
@@ -281,6 +282,25 @@ impl StoredChannel {
         {
             return Err(Error::Unavailable);
         }
+        let phase2 = self.phase2_enabled(operation);
+        let unscoped_alerts =
+            operation == "ops.alerts.list" && target.world_id.is_none() && target.node_id.is_none();
+        if unscoped_alerts {
+            let agents = self
+                .store
+                .current_channel_agents(&mut *tx)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            let mut eligible = agents
+                .iter()
+                .filter(|agent| self.phase2_agent_ready(agent, operation));
+            if eligible.next().is_none_or(|current| {
+                current.agent_id != agent.agent_id || current.owner_epoch != agent.owner_epoch
+            }) || eligible.next().is_some()
+            {
+                return Err(Error::Unavailable);
+            }
+        }
         let agent_bound_search = operation == "player.search" && target.world_id.is_none();
         let owns: bool = sqlx::query_scalar(
             "SELECT EXISTS (
@@ -295,7 +315,8 @@ impl StoredChannel {
                        SELECT 1 FROM admin_control_agents b
                        WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch
                          AND ($3=ANY(b.served_worlds) OR $4=ANY(b.served_nodes)
-                              OR ($6 AND a.served_worlds && b.served_worlds))
+                              OR ($6 AND a.served_worlds && b.served_worlds)
+                              OR ($7 AND (a.served_worlds && b.served_worlds OR a.served_nodes && b.served_nodes)))
                    )
              )",
         )
@@ -305,6 +326,7 @@ impl StoredChannel {
         .bind(&target.node_id)
         .bind(json!([{"operation":operation,"operation_version":1,"kind":"query"}]))
         .bind(agent_bound_search)
+        .bind(phase2)
         .fetch_one(&mut *tx)
         .await?;
         if !owns || !self.has_result_authority(agent) {
@@ -385,8 +407,8 @@ impl StoredChannel {
         .bind(&params)
         .bind(&agent.agent_id)
         .bind(agent.owner_epoch)
-        .bind(control::catalog::GLOBAL_READS.contains(&operation) || agent_bound_search)
-        .bind(agent_bound_search)
+        .bind(control::catalog::GLOBAL_READS.contains(&operation) || agent_bound_search || unscoped_alerts)
+        .bind(agent_bound_search || unscoped_alerts)
         .bind(matches!(admission, QueryAdmission::Snapshot))
         .fetch_optional(&mut *tx)
         .await?;
@@ -543,12 +565,14 @@ impl StoredChannel {
              WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3
                  AND (r.params=$4 OR ($4::jsonb IS NULL AND $5::uuid IS NOT NULL))
                  AND ($5::uuid IS NULL OR r.request_id=$5) AND r.issued_at<=clock_timestamp()
-                 AND (r.operation<>'player.search' OR r.target->>'world_id' IS NOT NULL
+                 AND (r.operation NOT IN ('player.search','ops.alerts.list')
+                      OR r.target->>'node_id' IS NOT NULL OR r.target->>'world_id' IS NOT NULL
                       OR (a.target=g.agent_id AND a.after->>'owner_epoch'=g.owner_epoch::text))
                  AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
                      WHERE other.agent_id<>g.agent_id AND other.owner_epoch>=g.owner_epoch
                          AND (r.target->>'world_id'=ANY(other.served_worlds)
                              OR r.target->>'node_id'=ANY(other.served_nodes)
+                             OR ($8 AND (g.served_worlds && other.served_worlds OR g.served_nodes && other.served_nodes))
                              OR (r.operation='player.search' AND r.target->>'world_id' IS NULL
                                  AND g.served_worlds && other.served_worlds)))
                  AND ($5::uuid IS NOT NULL OR r.status NOT IN ('succeeded','failed','rejected') OR
@@ -567,6 +591,7 @@ impl StoredChannel {
         .bind(request_id)
         .bind(&agent.agent_id)
         .bind(agent.owner_epoch)
+        .bind(self.phase2_enabled(operation))
         .fetch_optional(&self.pool)
         .await?;
         Ok(request)
@@ -658,7 +683,8 @@ impl StoredChannel {
                  AND NOT EXISTS (SELECT 1 FROM admin_control_agents b
                      WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch
                          AND ($4=ANY(b.served_worlds) OR $5=ANY(b.served_nodes)
-                             OR ($6 AND a.served_worlds && b.served_worlds)))",
+                             OR ($6 AND a.served_worlds && b.served_worlds)
+                             OR ($7 AND (a.served_worlds && b.served_worlds OR a.served_nodes && b.served_nodes))))",
         )
         .bind(request.request_id)
         .bind(&agent.agent_id)
@@ -666,6 +692,7 @@ impl StoredChannel {
         .bind(&request.target.world_id)
         .bind(&request.target.node_id)
         .bind(request.operation == "player.search" && request.target.world_id.is_none())
+        .bind(phase2)
         .fetch_one(connection)
         .await?;
         if !current_delivery {
@@ -897,12 +924,18 @@ impl Channel for StoredChannel {
                 request,
             )
             .await?;
+        let missing_selection = request.is_some() && selected.is_none();
         let (verified, read_error) = match self.verified_result(&owner, selected.as_ref()).await {
             Ok(result) => (result, None),
             Err(Error::Read(error)) => (None, Some(error)),
             Err(error) => return Err(error),
         };
-        let status = selected.as_ref().map_or(QueryStatus::Pending, |request| {
+        let default_status = if missing_selection {
+            QueryStatus::Unavailable
+        } else {
+            QueryStatus::Pending
+        };
+        let status = selected.as_ref().map_or(default_status, |request| {
             use control::Status;
             match request.status {
                 Status::Queued | Status::Delivered | Status::Expired
@@ -929,8 +962,7 @@ impl Channel for StoredChannel {
         });
         let mut view = AgentView {
             owner_epoch: owner.owner_epoch as u64,
-            last_contact: SystemTime::UNIX_EPOCH
-                + Duration::from_secs(owner.last_seen_at.unix_timestamp().max(0) as u64),
+            last_contact: owner.last_seen_at.into(),
             current_owner: true,
             operations: vec![(operation, 1)],
             result: None,
