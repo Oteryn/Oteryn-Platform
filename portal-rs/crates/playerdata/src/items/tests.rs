@@ -898,7 +898,13 @@ async fn pg_browser_owner_foreign_and_unknown_evidence() {
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES($1,$1::text||'@example.invalid','test','active',clock_timestamp(),'en')")
             .bind(account).execute(&db.pool).await.unwrap();
     }
-    for r in snapshot((11..62).map(item).collect()) {
+    let priced = Item {
+        definition_family: "Item".into(),
+        definition_production_key: "ruby".into(),
+        quantity: 3,
+        ..item(62)
+    };
+    for r in snapshot((11..62).map(item).chain([priced]).collect()) {
         ingest(&p, &r).await.unwrap();
     }
     let mut bank_entry = bank();
@@ -961,6 +967,42 @@ async fn pg_browser_owner_foreign_and_unknown_evidence() {
     assert!(!std::str::from_utf8(&body).unwrap().contains("backpack"));
     let r = app.clone().oneshot(request("")).await.unwrap();
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let prices = "loot%20ruby%3D23";
+    for (page, other, cookie, status) in [
+        (1, 2, &owner, StatusCode::OK),
+        (2, 1, &owner, StatusCode::OK),
+        (2, 1, &foreign, StatusCode::NOT_FOUND),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "{uri}?location=equipment&prices={prices}&page={page}"
+                ))
+                .header("cookie", cookie)
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let html = std::str::from_utf8(&body).unwrap();
+        if status == StatusCode::OK {
+            assert!(html.contains("<dt>Estimated assets in game gold</dt><dd>579</dd>"));
+            assert!(html.contains(&format!(
+                "href=\"?q=&amp;location=equipment&amp;prices={prices}&amp;page={other}\""
+            )));
+            if page == 2 {
+                assert!(html.contains("<h2>ruby</h2>"));
+                assert!(html.contains("<dt>Estimated assets in game gold</dt><dd>69</dd>"));
+                assert!(html.contains("<dd>Player-entered price</dd>"));
+            }
+        } else {
+            assert!(!html.contains("ruby"));
+            assert!(!html.contains("Player-entered price"));
+        }
+    }
     let snapshot = || async {
         sqlx::query_scalar::<_, serde_json::Value>(
             "SELECT jsonb_build_object(

@@ -401,8 +401,11 @@ impl Item {
 }
 fn definition(f: &str, k: &str, r: &str) -> Result<()> {
     key(f, 128)?;
-    key(k, 512)?;
+    definition_key(k)?;
     key(r, 512)
+}
+pub(crate) fn definition_key(value: &str) -> Result<()> {
+    key(value, 512)
 }
 impl Bank {
     fn validate(&self) -> Result<()> {

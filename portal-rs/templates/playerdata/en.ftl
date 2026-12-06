@@ -49,7 +49,7 @@ drops-empty = No recorded rare drops in this session.
 private-link = Owner-only link to this session
 back = Back to hunts
 custom-prices = Unit price sources
-custom-prices-help = Enter one choice per line. For example, loot item:ruby=100 sets a custom price, loot item:ruby=bazaar uses completed gold sales, and supply item:potion=npc:merchant|service:trade selects an NPC offer. Choices apply to this estimate.
+custom-prices-help = Enter up to 40 choices, one per line. For example, loot item:ruby=100 sets a custom price, loot item:ruby=bazaar uses completed gold sales, and supply item:potion=npc:merchant|service:trade selects an NPC offer. Choices apply to this estimate.
 custom-provenance = Player estimate
 party-interval = Party segment (UTC Unix seconds)
 party-slot = Anonymous party slot
