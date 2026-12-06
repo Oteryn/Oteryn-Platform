@@ -101,7 +101,7 @@ class SilentHandler(BaseHTTPRequestHandler):
 class PortalFixture(SilentHandler):
     def do_GET(self):
         status, body = 404, b''
-        if self.path == '/healthz':
+        if self.path in ('/healthz', '/static/css/tokens.css'):
             status = 200
         elif self.path == '/release/worker':
             status = self.server.worker_status
@@ -127,6 +127,79 @@ class SmtpFixture(socketserver.StreamRequestHandler):
         self.wfile.write(b'220 Ready for TLS\r\n')
         with self.server.tls.wrap_socket(self.connection, server_side=True):
             pass
+
+
+class OperationalAlertRules(unittest.TestCase):
+    def test_operational_alert_fixtures(self):
+        portal = '{job="portal"}'
+        disk = '{job="oracle_disk",fstype="ext4",mountpoint="/"}'
+        cdn = '{job="probe_http",service="cdn"}'
+        webhook = ('{job="portal",route="/api/v1/payments/provider-webhook",'
+                   'status_class="5xx"}')
+        triage = 'docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#alert-and-telemetry-triage'
+        # Each case covers a healthy sample, a pending alert, firing, and recovery.
+        cases = [
+            ('PortalCharacterCommandStalled', 'warning', 'character-commands', {'job': 'portal'},
+             [('portal_character_command_oldest_pending_age_seconds' + portal, '900 901x2 0')],
+             '3m', '4m',
+             'A character command has been waiting for a Game receipt for more than 15 minutes.',
+             triage),
+            ('PortalNativeAdmissionRateLimited', 'warning', 'native-admission', {'job': 'portal'},
+             [('portal_native_admission_rate_limited' + portal, '0 1x2 0')],
+             '3m', '4m', 'Native requests are repeatedly exceeding the shared issuer budget.', triage),
+            ('PortalDiskSpaceLow', 'critical', 'disk',
+             {'job': 'oracle_disk', 'fstype': 'ext4', 'mountpoint': '/'},
+             [('node_filesystem_avail_bytes' + disk, '10 9x5 10'),
+              ('node_filesystem_size_bytes' + disk, '100x7'),
+              ('node_filesystem_avail_bytes' + disk.replace('ext4', 'tmpfs'), '1x7'),
+              ('node_filesystem_size_bytes' + disk.replace('ext4', 'tmpfs'), '100x7')],
+             '6m', '7m', 'An Oracle filesystem has less than 10% space available.',
+             'docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#read-status-and-isolate'),
+            ('PortalPaymentWebhookFailures', 'critical', 'payments', {},
+             [('portal_http_requests_total' + webhook, '0+1x5 5x15'),
+              ('portal_http_requests_total' + webhook.replace('5xx', '4xx'), '0+10x21')],
+             '5m', '20m', 'The payment provider webhook is returning repeated server errors.',
+             'docs/operations/PAYMENTS_SECURITY_FOUNDATION.md'),
+            ('PortalContentImportFailed', 'warning', 'content', {'job': 'portal'},
+             [('portal_content_import_failures_last_hour' + portal, '0 1x2 0')],
+             '3m', '4m', 'A world content validation or publication failed within the last hour.',
+             triage),
+            ('PortalCdnAssetUnavailable', 'warning', 'cdn', {'job': 'probe_http'},
+             [('probe_success' + cdn, '1 0x2 1')],
+             '3m', '4m', 'The public CDN probe could not fetch the portal stylesheet.', triage),
+            ('PortalCdnAssetUnavailable', 'warning', 'cdn', {'job': 'probe_http'},
+             [('probe_success' + cdn, '1 stale _ _ 1')],
+             '3m', '4m', 'The public CDN probe could not fetch the portal stylesheet.', triage),
+        ]
+        tests = []
+        for alert, severity, service, labels, series, firing, recovered, summary, runbook in cases:
+            expected = {
+                'exp_labels': {**labels, 'severity': severity, 'service': service},
+                'exp_annotations': {
+                    'summary': summary,
+                    'runbook_url': 'https://github.com/Oteryn/Oteryn-Platform/blob/main/' + runbook,
+                },
+            }
+            pending = f'{int(firing[:-1]) - 1}m'
+            tests.append({
+                'interval': '1m',
+                'input_series': [{'series': name, 'values': values} for name, values in series],
+                'alert_rule_test': [
+                    {'eval_time': at, 'alertname': alert, 'exp_alerts': alerts}
+                    for at, alerts in [('0m', []), (pending, []), (firing, [expected]), (recovered, [])]
+                ],
+            })
+
+        with TemporaryDirectory() as temporary:
+            fixture = Path(temporary) / 'rules.test.yml'
+            fixture.write_text(json.dumps({
+                'rule_files': [str(HERE / 'alerts.yml')],
+                'evaluation_interval': '30s',
+                'tests': tests,
+            }))
+            result = subprocess.run(['promtool', 'test', 'rules', fixture],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class Monitoring(unittest.TestCase):
@@ -236,6 +309,7 @@ class Monitoring(unittest.TestCase):
                 '127.0.0.1:19093', alertmanager_address).replace('127.0.0.1:19115', blackbox_address).replace(
                 '127.0.0.1:19080', private).replace(
                 'https://oteryn.com/healthz', f'http://{public}/healthz').replace(
+                'https://oteryn.com/static/css/tokens.css', f'http://{public}/static/css/tokens.css').replace(
                 '/run/monitoring/metrics-token', str(metrics_file)).replace(
                 '/run/monitoring/targets', str(target_dir)).replace('30s', '1s').replace('8s', '900ms')
             prometheus_config = prometheus_config.replace('      - files: [', '      - refresh_interval: 1s\n        files: [')
@@ -267,7 +341,7 @@ class Monitoring(unittest.TestCase):
             def contents():
                 return '\n'.join(message['content'] for message in sent)
 
-            eventually(lambda: len(metric('probe_success == 1')) == 3
+            eventually(lambda: len(metric('probe_success == 1')) == 4
                        and metric('portal_metrics_db_up == 1'))
             origin.database_signal = None
             eventually(lambda: '[firing / critical] database' in contents())

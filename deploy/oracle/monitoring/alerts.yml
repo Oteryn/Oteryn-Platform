@@ -45,3 +45,63 @@ groups:
           service: smtp
         annotations:
           summary: No successful TLS probe for the configured SMTP submission service.
+
+      - alert: PortalCharacterCommandStalled
+        expr: portal_character_command_oldest_pending_age_seconds{job="portal"} > 900
+        for: 2m
+        labels:
+          severity: warning
+          service: character-commands
+        annotations:
+          summary: A character command has been waiting for a Game receipt for more than 15 minutes.
+          runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#alert-and-telemetry-triage
+
+      - alert: PortalNativeAdmissionRateLimited
+        expr: portal_native_admission_rate_limited{job="portal"} == 1
+        for: 2m
+        labels:
+          severity: warning
+          service: native-admission
+        annotations:
+          summary: Native requests are repeatedly exceeding the shared issuer budget.
+          runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#alert-and-telemetry-triage
+
+      - alert: PortalDiskSpaceLow
+        expr: node_filesystem_avail_bytes{job="oracle_disk",fstype!~"tmpfs|devtmpfs|overlay|squashfs"} / node_filesystem_size_bytes{job="oracle_disk"} < 0.1
+        for: 5m
+        labels:
+          severity: critical
+          service: disk
+        annotations:
+          summary: An Oracle filesystem has less than 10% space available.
+          runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#read-status-and-isolate
+
+      - alert: PortalPaymentWebhookFailures
+        expr: sum(increase(portal_http_requests_total{job="portal",route="/api/v1/payments/provider-webhook",status_class="5xx"}[10m])) > 2
+        for: 2m
+        labels:
+          severity: critical
+          service: payments
+        annotations:
+          summary: The payment provider webhook is returning repeated server errors.
+          runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/PAYMENTS_SECURITY_FOUNDATION.md
+
+      - alert: PortalContentImportFailed
+        expr: portal_content_import_failures_last_hour{job="portal"} > 0
+        for: 2m
+        labels:
+          severity: warning
+          service: content
+        annotations:
+          summary: A world content validation or publication failed within the last hour.
+          runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#alert-and-telemetry-triage
+
+      - alert: PortalCdnAssetUnavailable
+        expr: probe_success{job="probe_http",service="cdn"} == 0 or absent(probe_success{job="probe_http",service="cdn"})
+        for: 2m
+        labels:
+          severity: warning
+          service: cdn
+        annotations:
+          summary: The public CDN probe could not fetch the portal stylesheet.
+          runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#alert-and-telemetry-triage

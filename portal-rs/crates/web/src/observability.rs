@@ -434,7 +434,7 @@ fn exposition(telemetry: &Telemetry, database: &str) -> String {
 
 async fn database_metrics(pool: &PgPool) -> String {
     let mut output = String::from("# TYPE portal_metrics_db_up gauge\n");
-    match tokio::time::timeout(STORAGE_BUDGET, outbox_metrics(pool)).await {
+    match tokio::time::timeout(STORAGE_BUDGET, storage_metrics(pool)).await {
         Ok(Ok(database)) => {
             let _ = writeln!(output, "portal_metrics_db_up 1");
             output.push_str(&database);
@@ -446,7 +446,7 @@ async fn database_metrics(pool: &PgPool) -> String {
     output
 }
 
-async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
+async fn storage_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
     let mut tx = telemetry_transaction(pool).await?;
     let (pending, running, done, dead, oldest, mail): (i64, i64, i64, i64, f64, i64) =
         sqlx::query_as(
@@ -463,6 +463,31 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
         )
         .fetch_one(&mut *tx)
         .await?;
+    let (command_age, content_failures): (f64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT COALESCE(GREATEST(0, extract(epoch FROM statement_timestamp() -
+                min(created_at))), 0)::float8 FROM character_commands WHERE state = 'PENDING'),
+            (SELECT count(*) FROM world_versions WHERE status = 'failed'
+                AND updated_at > statement_timestamp() - interval '1 hour')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let admission_limited = if let Some(limit) = native_admission_limit() {
+        // The private issuer is outside the web router. Its shared budget
+        // records requests refused after the limit, without user identifiers.
+        let hash = Sha256::digest(b"native-admission-gateway");
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM native_admission_budgets
+             WHERE credential_hash = $1 AND requests > $2
+             AND window_start > statement_timestamp() - interval '60 seconds')",
+        )
+        .bind(&hash[..])
+        .bind(i64::from(limit))
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        false
+    };
     tx.commit().await?;
 
     let mut output = String::from("# TYPE portal_worker_jobs gauge\n");
@@ -481,7 +506,26 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
          # TYPE portal_mail_outbox_backlog gauge\nportal_mail_outbox_backlog {mail}",
         pending + running,
     );
+    let _ = writeln!(
+        output,
+        "# TYPE portal_character_command_oldest_pending_age_seconds gauge\n\
+         portal_character_command_oldest_pending_age_seconds {command_age}\n\
+         # TYPE portal_native_admission_rate_limited gauge\n\
+         portal_native_admission_rate_limited {}\n\
+         # TYPE portal_content_import_failures_last_hour gauge\n\
+         portal_content_import_failures_last_hour {content_failures}",
+        u8::from(admission_limited),
+    );
     Ok(output)
+}
+
+fn native_admission_limit() -> Option<u32> {
+    if std::env::var("PORTAL_NATIVE_ADMISSIONS_ENABLED").as_deref() != Ok("true") {
+        return None;
+    }
+    let limit = std::env::var("PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE")
+        .map_or(120, |value| value.parse().unwrap_or(0));
+    (1..=600).contains(&limit).then_some(limit)
 }
 
 #[cfg(test)]
