@@ -284,6 +284,7 @@ async fn postgres_phase2_staff_command_workflow() -> Result<(), Box<dyn std::err
         .await?;
     let result = async {
         exercise(&pool).await?;
+        exercise_adm2_migration_replay(&pool).await?;
         postgres_command_operation_key_replays_preview(&pool).await?;
         exercise_schedules(&pool).await?;
         exercise_drain_authority(&pool).await
@@ -294,6 +295,34 @@ async fn postgres_phase2_staff_command_workflow() -> Result<(), Box<dyn std::err
         .execute(&root)
         .await?;
     result
+}
+
+async fn exercise_adm2_migration_replay(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let before: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM admin_control_command_intents),
+                (SELECT count(*) FROM admin_integrity_rule_versions),
+                (SELECT count(*) FROM role_permissions)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    for migration in [
+        include_str!("../../../../migrations/20261207210000_adm2_command_approvals.sql"),
+        include_str!("../../../../migrations/20261207210010_adm2_scheduled_commands.sql"),
+        include_str!("../../../../migrations/20261207210020_adm2_integrity_cases.sql"),
+        include_str!("../../../../migrations/20261207210030_adm2_integrity_rules.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(&mut *tx).await?;
+    }
+    let after: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM admin_control_command_intents),
+                (SELECT count(*) FROM admin_integrity_rule_versions),
+                (SELECT count(*) FROM role_permissions)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(before, after);
+    tx.commit().await
 }
 
 async fn staff(pool: &PgPool, seed: u8, sudo: bool) -> Result<CheckContext, sqlx::Error> {

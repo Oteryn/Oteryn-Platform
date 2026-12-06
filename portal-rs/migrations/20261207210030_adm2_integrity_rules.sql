@@ -1,9 +1,9 @@
-CREATE TABLE admin_integrity_rules (
+CREATE TABLE IF NOT EXISTS admin_integrity_rules (
     id uuid PRIMARY KEY DEFAULT uuidv7(),
     archived_at timestamptz
 );
 
-CREATE TABLE admin_integrity_rule_versions (
+CREATE TABLE IF NOT EXISTS admin_integrity_rule_versions (
     rule_id uuid NOT NULL REFERENCES admin_integrity_rules(id),
     version integer NOT NULL CHECK (version > 0),
     config jsonb NOT NULL CHECK (jsonb_typeof(config) = 'object'),
@@ -14,7 +14,7 @@ CREATE TABLE admin_integrity_rule_versions (
     CHECK (promoted_at IS NULL OR promoted_at >= created_at + shadow_days * interval '24 hours')
 );
 
-CREATE TABLE admin_integrity_evaluations (
+CREATE TABLE IF NOT EXISTS admin_integrity_evaluations (
     id uuid NOT NULL UNIQUE DEFAULT uuidv7(),
     rule_id uuid NOT NULL,
     version integer NOT NULL,
@@ -29,10 +29,10 @@ CREATE TABLE admin_integrity_evaluations (
     PRIMARY KEY (rule_id, version, window_start, mode),
     FOREIGN KEY (rule_id, version) REFERENCES admin_integrity_rule_versions(rule_id, version)
 );
-CREATE INDEX admin_integrity_alerts_idx
+CREATE INDEX IF NOT EXISTS admin_integrity_alerts_idx
     ON admin_integrity_evaluations (mode, (status = 'hit'), window_start DESC, id DESC);
 
-ALTER TABLE admin_integrity_cases ADD COLUMN alert_id uuid
+ALTER TABLE admin_integrity_cases ADD COLUMN IF NOT EXISTS alert_id uuid
     REFERENCES admin_integrity_evaluations(id);
 
 WITH templates(id, kind, name, threshold, window_days) AS (VALUES
@@ -40,7 +40,8 @@ WITH templates(id, kind, name, threshold, window_days) AS (VALUES
     ('0193e000-0000-7000-8000-000000002302'::uuid, 'market_price', 'Market price deviation', 3, 7),
     ('0193e000-0000-7000-8000-000000002303'::uuid, 'wealth', 'Daily character wealth increase', 1000000, 1)
 ), rules AS (
-    INSERT INTO admin_integrity_rules(id) SELECT id FROM templates RETURNING id
+    INSERT INTO admin_integrity_rules(id) SELECT id FROM templates
+    ON CONFLICT (id) DO NOTHING RETURNING id
 )
 INSERT INTO admin_integrity_rule_versions(rule_id, version, config, shadow_days)
 SELECT t.id, 1, jsonb_build_object('kind', t.kind, 'name', t.name, 'threshold', t.threshold,

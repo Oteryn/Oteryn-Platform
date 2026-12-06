@@ -1,4 +1,4 @@
-CREATE TABLE admin_control_command_intents (
+CREATE TABLE IF NOT EXISTS admin_control_command_intents (
     id uuid PRIMARY KEY,
     requester uuid NOT NULL,
     operation text NOT NULL,
@@ -14,6 +14,6 @@ CREATE TABLE admin_control_command_intents (
     CHECK (dispatched IS NULL OR (dispatched = id AND reason IS NOT NULL))
 );
 
-CREATE INDEX admin_control_command_intent_operation_key
+CREATE INDEX IF NOT EXISTS admin_control_command_intent_operation_key
     ON admin_control_command_intents ((params->>'operation_id'))
     WHERE params ? 'operation_id';

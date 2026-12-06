@@ -1,4 +1,4 @@
-CREATE TABLE admin_control_scheduled_commands (
+CREATE TABLE IF NOT EXISTS admin_control_scheduled_commands (
     intent_id uuid PRIMARY KEY REFERENCES admin_control_command_intents(id),
     due_at timestamptz NOT NULL,
     next_check_at timestamptz NOT NULL,
@@ -13,6 +13,6 @@ CREATE TABLE admin_control_scheduled_commands (
     CHECK (state <> 'needs-reconfirmation' OR issue IS NOT NULL)
 );
 
-CREATE INDEX admin_control_scheduled_due
+CREATE INDEX IF NOT EXISTS admin_control_scheduled_due
     ON admin_control_scheduled_commands (next_check_at, intent_id)
     WHERE state = 'scheduled';
