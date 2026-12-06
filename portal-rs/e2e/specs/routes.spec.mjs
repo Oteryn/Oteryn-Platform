@@ -2,6 +2,7 @@ import {test,expect} from '../fixtures.mjs';
 import {routeRows as rows, routeCase} from '../matrix.mjs';
 import {login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
+import {requestSource} from '../gameapi-helpers.mjs';
 import {actor, listing, publishFixturePortfolio} from '../game-sim-helpers.mjs';
 import {query, seededAccount, seededStaff} from '../staff-rbac-helpers.mjs';
 export const sample=(route,lang)=>route.replaceAll('{lang}',lang).replaceAll('{kind}',route.includes('stats/rankings')?'yesterday':route.includes('rankings')?'experience':'items').replaceAll('{tab}','experience').replaceAll('{slug}',route.startsWith('/admin/pages/')?'rules':'missing-e2e').replaceAll('{action}','approve').replace(/\{(?:floor|zoom|x|y)\}/g,'0').replace(/\{(?:name|slug|key|family|channel|filename|\*target|\*rest)\}/g,'missing-e2e').replace(/\{[^}]+\}/g,'019a541b-a000-7000-8000-000000000001');
@@ -17,6 +18,10 @@ for (const row of rows) {
 
 async function verify(row, page, browser, info) {
  const lang=info.project.metadata.locale;
+ if (row.route === '/oauth/authorize' || row.route === '/oauth/token') {
+   // OAuth and sign-in share a source budget. Reserve a source per OAuth route and project.
+   await page.context().setExtraHTTPHeaders(requestSource(info, row.route === '/oauth/authorize' ? 15 : 16));
+ }
  const gmRoute=row.actor==='game_master_senior';
  const playerRoute=row.actor==='player'||row.actor==='owner';
  const account=row.actor==='staff'||gmRoute
