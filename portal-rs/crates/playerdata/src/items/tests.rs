@@ -326,6 +326,7 @@ fn market_and_trade_validation() {
 struct TestEvidence {
     deny: AtomicBool,
     now: std::sync::atomic::AtomicU64,
+    coverage_start: u64,
     unpriced: AtomicBool,
     second_bank_account: Option<Uuid>,
 }
@@ -334,6 +335,7 @@ impl TestEvidence {
         Self {
             deny: AtomicBool::new(false),
             now: NOW.into(),
+            coverage_start: NOW,
             unpriced: AtomicBool::new(false),
             second_bank_account: None,
         }
@@ -361,7 +363,7 @@ impl Evidence for TestEvidence {
         }
         Ok(Proof {
             now: self.now.load(Ordering::SeqCst),
-            coverage_start: NOW,
+            coverage_start: self.coverage_start,
             coverage_through: self.now.load(Ordering::SeqCst),
         })
     }
@@ -1280,13 +1282,29 @@ async fn postgres_pd2_01_production_lifecycle_dispatches_item_erasure() {
     let Some(db) = TestDb::with_migrations(true).await else {
         return;
     };
-    let (p, _) = db.projection();
-    let inventory = snapshot(vec![item(11)]);
-    for r in &inventory {
+    // Production retention uses the database clock. Keep the fresh BANK
+    // record and its authorization window on the same clock.
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let fresh = u64::try_from(now).unwrap();
+    let (p, _) = db.projection_with(TestEvidence {
+        now: fresh.into(),
+        coverage_start: fresh,
+        ..TestEvidence::new()
+    });
+    let mut inventory = snapshot(vec![item(11)]);
+    for r in &mut inventory {
+        r.occurred_at = fresh.to_string();
+        r.coverage_start_at = fresh.to_string();
         ingest(&p, r).await.unwrap();
     }
     let mut ledger = bank();
     ledger.record_id = ident(9999);
+    ledger.occurred_at = fresh.to_string();
+    ledger.coverage_start_at = fresh.to_string();
     ingest(&p, &ledger).await.unwrap();
     sqlx::query("INSERT INTO pd_erasure_jobs(account_id,character_id) VALUES($1,$2)")
         .bind(ident(1))
@@ -1294,7 +1312,11 @@ async fn postgres_pd2_01_production_lifecycle_dispatches_item_erasure() {
         .execute(&db.pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE pd_t76_records r SET occurred_at=extract(epoch FROM clock_timestamp())::bigint-62*86400 FROM pd_t76_streams s WHERE r.stream_key=s.stream_key AND s.character_id IS NOT NULL").execute(&db.pool).await.unwrap();
+    sqlx::query("UPDATE pd_t76_records r SET occurred_at=$1 FROM pd_t76_streams s WHERE r.stream_key=s.stream_key AND s.character_id IS NOT NULL")
+        .bind(now - 62 * 86400)
+        .execute(&db.pool)
+        .await
+        .unwrap();
     crate::retention::Retention(db.pool.clone())
         .expire_batch()
         .await
