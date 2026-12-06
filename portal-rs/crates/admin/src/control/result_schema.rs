@@ -142,30 +142,14 @@ pub(super) fn valid_operation_receipt(
     payload: &Value,
     now: OffsetDateTime,
 ) -> bool {
+    if !valid_operation_frame(request, result, payload, now) {
+        return false;
+    }
     use signer::Status::*;
-    if result.request_id != request.request_id
-        || result.admin_operation_id != request.admin_operation_id
-        || result.dry_run_preview.is_some() != (request.dry_run && result.status == Succeeded)
-        || !ENVELOPE
-            .as_ref()
-            .is_some_and(|schema| schema.is_valid(payload))
-    {
-        return false;
-    }
-    let completed = result
-        .completed_at
-        .as_deref()
-        .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok());
-    if result.completed_at.is_some()
-        && completed.is_none_or(|at| !completed_after_issuance(request, at) || at > now)
-    {
-        return false;
-    }
     match result.status {
         Succeeded => {
             result.error.is_none()
                 && result.progress.is_none()
-                && completed.is_some_and(|at| at < request.expires_at)
                 && if request.dry_run {
                     result.result.0.is_null()
                 } else {
@@ -184,7 +168,7 @@ pub(super) fn valid_operation_receipt(
         Accepted | InProgress => {
             result.error.is_none()
                 && result.result.0.is_null()
-                && completed.is_none()
+                && result.completed_at.is_none()
                 && if result.status == Accepted {
                     result.progress.is_none()
                 } else {
@@ -202,19 +186,85 @@ pub(super) fn valid_operation_receipt(
     }
 }
 
+pub(super) fn valid_operation_frame(
+    request: &store::Request,
+    result: &signer::ResultEnvelope,
+    payload: &Value,
+    now: OffsetDateTime,
+) -> bool {
+    use signer::Status::Succeeded;
+    // The operation body is checked separately against its selected schema.
+    let mut frame = payload.clone();
+    let Some(fields) = frame.as_object_mut() else {
+        return false;
+    };
+    fields.insert("result".into(), Value::Null);
+    if result.request_id != request.request_id
+        || result.admin_operation_id != request.admin_operation_id
+        || result.dry_run_preview.is_some() != (request.dry_run && result.status == Succeeded)
+        || !ENVELOPE
+            .as_ref()
+            .is_some_and(|schema| schema.is_valid(&frame))
+    {
+        return false;
+    }
+    let completed = result
+        .completed_at
+        .as_deref()
+        .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok());
+    if result.completed_at.is_some()
+        && completed.is_none_or(|at| !completed_after_issuance(request, at) || at > now)
+    {
+        return false;
+    }
+    let admitted_command = request.kind == store::Kind::Command
+        && !request.dry_run
+        && matches!(
+            request.status,
+            store::Status::Accepted | store::Status::InProgress
+        );
+    result.status != Succeeded
+        || completed.is_some_and(|at| at < request.expires_at || admitted_command)
+}
+
 pub(super) fn valid_operation_result(
     operation: &str,
     version: i32,
     params: &Value,
     result: &Value,
 ) -> bool {
-    if operation != "analytics.query" {
-        return valid_success(operation, version, result);
+    if operation == "sanction.revoke" && result.get("profile") != params.get("profile") {
+        return false;
     }
-    query_form(operation, params).is_some_and(|form| {
-        result.get("query_id").and_then(Value::as_str) == Some(form)
-            && valid_payload(operation, version, Some(form), result)
-    })
+    let echoes: &[(&str, &str)] = match operation {
+        "analytics.query" => {
+            return query_form(operation, params).is_some_and(|form| {
+                result.get("query_id").and_then(Value::as_str) == Some(form)
+                    && result.get("filters") == Some(params)
+                    && valid_payload(operation, version, Some(form), result)
+            });
+        }
+        "ops.alerts.ack" => &[("alert_id", "alert_id")],
+        "sanction.ban.account"
+        | "sanction.ban.character"
+        | "sanction.mute"
+        | "sanction.unmute"
+        | "sanction.revoke" => &[
+            ("operation_id", "operation_id"),
+            ("sanction_stream_id", "sanction_stream_id"),
+            ("decision_revision", "decision_revision"),
+        ],
+        "player.kick" => &[("expected_session_generation", "fenced_session_generation")],
+        "world.state.set" => &[("state", "state")],
+        "world.motd.set" => &[("text", "text")],
+        _ => &[],
+    };
+    valid_success(operation, version, result)
+        && echoes.iter().all(|(expected, actual)| {
+            params
+                .get(expected)
+                .is_some_and(|value| result.get(actual) == Some(value))
+        })
 }
 
 // Game reports completion in whole seconds. Legacy Platform queries could
@@ -254,5 +304,115 @@ pub(crate) fn matches_detail_target(
                     .is_none_or(|id| matches("world_id", id))
         }
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adm2_receipt_requires_matching_effects_and_filters() -> Result<(), serde_json::Error> {
+        for (operation, params, result, wrong_field, wrong_value) in [
+            (
+                "ops.alerts.ack",
+                json!({"alert_id":"alert-1"}),
+                json!({"alert_id":"alert-1","acknowledged_at":"2026-11-05T12:00:00Z"}),
+                "alert_id",
+                json!("alert-2"),
+            ),
+            (
+                "player.kick",
+                json!({"expected_session_generation":"4"}),
+                json!({"fenced_session_generation":"4"}),
+                "fenced_session_generation",
+                json!("5"),
+            ),
+            (
+                "world.state.set",
+                json!({"state":"maintenance"}),
+                json!({"previous_state":"closed","state":"maintenance","sessions_kicked":0}),
+                "state",
+                json!("open"),
+            ),
+            (
+                "world.motd.set",
+                json!({"text":""}),
+                json!({"text":""}),
+                "text",
+                json!("other"),
+            ),
+        ] {
+            assert!(
+                valid_operation_result(operation, 1, &params, &result),
+                "{operation}"
+            );
+            let mut mismatched = result;
+            mismatched[wrong_field] = wrong_value;
+            assert!(valid_success(operation, 1, &mismatched), "{operation}");
+            assert!(
+                !valid_operation_result(operation, 1, &params, &mismatched),
+                "{operation}"
+            );
+        }
+        for (operation, profile, state) in [
+            ("sanction.ban.character", "ban_character", "active"),
+            ("sanction.mute", "mute", "active"),
+            ("sanction.unmute", "mute", "revoked"),
+            ("sanction.revoke", "ban_character", "revoked"),
+        ] {
+            let operation_id = uuid::Uuid::now_v7();
+            let stream_id = uuid::Uuid::now_v7();
+            let params = json!({
+                "operation_id": operation_id, "sanction_stream_id": stream_id, "decision_revision": 2,
+                "profile": profile,
+            });
+            let valid = json!({
+                "operation_id": operation_id, "sanction_stream_id": stream_id, "decision_revision": 2,
+                "profile": profile, "sanction_state": state, "runtime_effect": "none",
+            });
+            assert!(
+                valid_operation_result(operation, 1, &params, &valid),
+                "{operation}"
+            );
+            for (key, value) in [
+                ("operation_id", json!(uuid::Uuid::now_v7())),
+                ("sanction_stream_id", json!(uuid::Uuid::now_v7())),
+                ("decision_revision", json!(3)),
+            ] {
+                let mut wrong = valid.clone();
+                wrong[key] = value;
+                assert!(valid_success(operation, 1, &wrong), "{operation}.{key}");
+                assert!(
+                    !valid_operation_result(operation, 1, &params, &wrong),
+                    "{operation}.{key}"
+                );
+            }
+        }
+        let vector: Value = serde_json::from_str(include_str!(
+            "fixtures/admin-control-v1/vectors/phase-2/analytics.query.top_wealth-valid.json"
+        ))?;
+        let params = &vector["request"]["params"];
+        let mut result = vector["result"].clone();
+        assert!(valid_operation_result(
+            "analytics.query",
+            1,
+            params,
+            &result
+        ));
+        result["filters"]["params"]["limit"] = json!(5);
+        assert!(valid_payload(
+            "analytics.query",
+            1,
+            Some("top_wealth"),
+            &result
+        ));
+        assert!(!valid_operation_result(
+            "analytics.query",
+            1,
+            params,
+            &result
+        ));
+        Ok(())
     }
 }

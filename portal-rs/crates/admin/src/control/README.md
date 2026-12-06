@@ -181,3 +181,13 @@ and rollups. `PORTAL_ADMIN_CONTROL_AGENT_LOST_AFTER_SECONDS` accepts positive
 whole seconds and defaults to 30 when unset or invalid. This threshold is for
 operator visibility. The transport's ownership lease and admission checks
 continue to use their existing rules.
+
+### Phase-2 withdrawal
+
+Remove the operation from `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS` and reload
+the Platform configuration to stop new admission and channel delivery for that
+operation. Keep the listener, agent identity and result verification key
+available while previously delivered requests may still report results. Keep
+command intents, schedules, request and result rows, and the audit trail for
+reconciliation. The SQLx migrator tracks applied versions. The ADM2 table
+migrations are forward-only and are applied once by that migrator.

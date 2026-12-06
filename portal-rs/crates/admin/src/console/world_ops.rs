@@ -35,7 +35,7 @@ pub(super) fn routes(enabled: bool, pool: PgPool, channel: &StoredChannel) -> Ro
         accounts: web::PortalIdentity::configured(pool.clone()),
     };
     panel_routes(PanelState {
-        commands: Commands::new(pool, channel.store.clone(), channel.signer.clone(), enabled),
+        commands: channel.commands(enabled),
         channel: channel.clone(),
         permissions,
     })
@@ -387,6 +387,15 @@ async fn index<P: Permissions>(
             _ => None,
         })
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if let Some(observation) = &observation {
+        super::commands::view_audit(
+            &state.commands.pool,
+            context,
+            "console.world_ops.viewed",
+            &observation.request_id.to_string(),
+        )
+        .await?;
+    }
     Ok(oteryn_web::render(&Page {
         lang,
         world,

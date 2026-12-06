@@ -373,3 +373,8 @@ commands-agent-unavailable = Żaden połączony właściciel nie oferuje tej ope
 integrity-rules-title = Reguły integralności
 commands-typed = Formularz polecenia
 commands-platform-account = Blokady kont są zarządzane w Platformie
+
+commands-totp = Kod uwierzytelniający
+commands-schedule-authorization-expired = Uprawnienie wygasło przed wykonaniem.
+commands-confirm-target = Wpisz identyfikator celu
+report-global-alerts = Wszystkie alerty

@@ -13,3 +13,7 @@ CREATE TABLE admin_control_command_intents (
     CHECK (approved_by IS NULL OR (approved_by <> requester AND dispatched IS NOT NULL)),
     CHECK (dispatched IS NULL OR (dispatched = id AND reason IS NOT NULL))
 );
+
+CREATE INDEX admin_control_command_intent_operation_key
+    ON admin_control_command_intents ((params->>'operation_id'))
+    WHERE params ? 'operation_id';

@@ -317,6 +317,13 @@ async fn page(
     } else {
         None
     };
+    commands::view_audit(
+        &state.pool,
+        actor,
+        "console.character_actions.viewed",
+        character,
+    )
+    .await?;
     let mut response = oteryn_web::render(&Page {
         lang,
         world,

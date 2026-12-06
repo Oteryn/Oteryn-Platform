@@ -130,6 +130,56 @@ async fn staff(pool: &PgPool, seed: u8, sudo: bool) -> Result<CheckContext, sqlx
     })
 }
 
+async fn record_test_totp(pool: &PgPool, context: CheckContext) -> Result<(), CommandError> {
+    let proof = context.session_proof.ok_or(CommandError::Denied)?;
+    let mut tx = pool.begin().await?;
+    audit::append(
+        &mut tx,
+        audit::Entry {
+            context: audit::AuditContext {
+                actor: Some(context.account),
+                request_id: Uuid::now_v7(),
+            },
+            action: "console.command.totp_verified",
+            target: &session_ref(&proof.session_hash),
+            before: Value::Null,
+            after: Value::Null,
+        },
+    )
+    .await
+    .map_err(Error::from)?;
+    tx.commit().await?;
+    Ok(())
+}
+
+async fn advance_test(
+    service: &Commands,
+    context: CheckContext,
+    id: Uuid,
+    action: Action,
+) -> Result<Uuid, CommandError> {
+    let intent = service.intent(id).await?;
+    let review = match &action {
+        Action::Confirm(_) => Review {
+            target: Some(intent.confirmation_target()),
+            digest: Some(intent.confirmation_digest()?),
+        },
+        Action::Approve | Action::Reject => {
+            let schedule = service.schedule(id).await?;
+            let digest = service
+                .approval_preview(&intent, schedule.as_ref())
+                .await?
+                .map(|(_, digest)| digest);
+            Review {
+                target: None,
+                digest,
+            }
+        }
+        Action::Cancel => Review::default(),
+    };
+    service.advance(context, id, action, review).await
+}
+
 async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     oteryn_db::migrate(pool).await?;
     let requester = staff(pool, 1, false).await?;
@@ -144,14 +194,38 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
             not_after: now + 3600,
         },
     )?)?;
-    let store = Store::new(pool.clone(), Config { enabled: true })
-        .with_phase2_allowlist(Phase2Allowlist::new(vec!["world.restart".into()])?);
+    let store = Store::new(pool.clone(), Config { enabled: true }).with_phase2_allowlist(
+        Phase2Allowlist::new(vec![
+            "world.restart".into(),
+            "player.kick".into(),
+            "node.drain".into(),
+            "sanction.ban.character".into(),
+        ])?,
+    );
     let service = Commands::new(
         pool.clone(),
         store.clone(),
         Some((std::sync::Arc::new(keys), "commands-test".into())),
         true,
     );
+    let agent = AgentHello {
+        agent_id: "agent-a".into(),
+        build: "phase2".into(),
+        catalog_digest: vec![1; 32],
+        advertised_operations: ["world.restart", "sanction.ban.character"]
+            .into_iter()
+            .map(|name| AdvertisedOperation {
+                operation: name.into(),
+                operation_version: 1,
+                kind: Kind::Command,
+            })
+            .collect(),
+        served_worlds: vec!["world-a".into()],
+        served_nodes: vec![],
+        owner_epoch: 1,
+    };
+    store.register_agent(&agent).await?;
+    let app = result_router(pool, &store)?;
     let id = service
         .preview(
             requester,
@@ -161,23 +235,63 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
 
+    let digest = service.intent(id).await?.confirmation_digest()?;
     assert!(matches!(
-        service.advance(requester, id, reason()).await,
+        service
+            .advance(
+                requester,
+                id,
+                reason(),
+                Review {
+                    target: Some("different-world".into()),
+                    digest: Some(digest),
+                }
+            )
+            .await,
+        Err(CommandError::Store(Error::Conflict))
+    ));
+    assert!(matches!(
+        advance_test(&service, requester, id, reason()).await,
         Err(CommandError::Sudo)
     ));
     assert!(store.get(id).await?.is_none());
     sqlx::query("UPDATE web_sessions SET sudo_until=clock_timestamp()+interval '14 minutes' WHERE account_id=$1")
         .bind(requester.account).execute(pool).await?;
-    assert_eq!(service.advance(requester, id, reason()).await?, id);
+    assert!(matches!(
+        advance_test(&service, requester, id, reason()).await,
+        Err(CommandError::Sudo)
+    ));
+    record_test_totp(pool, requester).await?;
+    record_test_totp(pool, approver).await?;
+    assert_eq!(advance_test(&service, requester, id, reason()).await?, id);
     assert!(store.get(id).await?.is_none());
     assert!(matches!(
-        service.advance(requester, id, Action::Approve).await,
+        advance_test(&service, requester, id, Action::Approve).await,
         Err(CommandError::Store(Error::SelfApproval))
     ));
 
+    assert!(matches!(
+        advance_test(&service, approver, id, Action::Approve).await,
+        Err(CommandError::Store(Error::Unavailable))
+    ));
+    let preview = service
+        .initial_preview_id(id, None)
+        .await?
+        .ok_or(Error::NotFound)?;
+    record_schedule_preview(
+        &app,
+        &store,
+        preview,
+        signer::Validity {
+            not_before: now - 60,
+            not_after: now + 3600,
+        },
+        "10",
+    )
+    .await?;
     let (first, retry) = tokio::join!(
-        service.advance(approver, id, Action::Approve),
-        service.advance(approver, id, Action::Approve)
+        advance_test(&service, approver, id, Action::Approve),
+        advance_test(&service, approver, id, Action::Approve)
     );
     assert_eq!(first?, id);
     assert_eq!(retry?, id);
@@ -187,7 +301,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         request.expires_at - request.issued_at,
         Duration::seconds(60)
     );
-    assert_eq!(service.advance(requester, id, reason()).await?, id);
+    assert_eq!(advance_test(&service, requester, id, reason()).await?, id);
     let counts: (i64, i64, i64, i64, i64) = sqlx::query_as("SELECT
         (SELECT count(*) FROM audit_log WHERE request_id=$1 AND action='console.command.confirmed'),
         (SELECT count(*) FROM audit_log WHERE request_id=$1 AND action='console.command.approved'),
@@ -206,20 +320,6 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(approval_count, 1);
 
     // Enter the delivered state through the same channel selector used in production.
-    let agent = AgentHello {
-        agent_id: "worker".into(),
-        build: "phase2".into(),
-        catalog_digest: vec![1; 32],
-        advertised_operations: vec![AdvertisedOperation {
-            operation: "world.restart".into(),
-            operation_version: 1,
-            kind: Kind::Command,
-        }],
-        served_worlds: vec!["world-a".into()],
-        served_nodes: vec![],
-        owner_epoch: 1,
-    };
-    store.register_agent(&agent).await?;
     let batch = store
         .claim_channel(
             &agent.agent_id,
@@ -254,13 +354,61 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         signature: String::new(),
     };
     let mut tx = pool.begin().await?;
-    assert!(refuse_invalid_result(&mut tx, delivered, &invalid, OffsetDateTime::now_utc()).await?);
+    let now = OffsetDateTime::now_utc();
+    let mut future = invalid.clone();
+    future.completed_at = Some(stamp(now + Duration::minutes(10))?);
+    assert!(
+        !refuse_invalid_result(
+            &mut tx,
+            delivered,
+            &future,
+            &serde_json::to_value(&future)?,
+            now,
+        )
+        .await?
+    );
+    assert!(
+        refuse_invalid_result(
+            &mut tx,
+            delivered,
+            &invalid,
+            &serde_json::to_value(&invalid)?,
+            now,
+        )
+        .await?
+    );
     tx.commit().await?;
     assert_eq!(
         store.get(id).await?.ok_or(Error::NotFound)?.status,
-        Status::Failed
+        Status::Delivered
     );
     assert!(store.results(id, 1).await?.is_empty());
+    let refusals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log
+        WHERE request_id=$1 AND action='console.command.result_refused'",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(refusals, 1);
+    let mut corrected = serde_json::to_value(&invalid)?;
+    corrected["result"] = json!({
+        "restarted_node_ids": [],
+        "save_receipt": {"save_receipt_id": "save-restart", "saved_at": stamp(now)?},
+        "state": "open",
+    });
+    let corrected = crate::control_http::tests::sign_envelope(corrected);
+    let app = result_router(pool, &store)?;
+    assert_eq!(
+        crate::control_http::tests::post(app.clone(), "results", corrected, true)
+            .await
+            .status(),
+        axum::http::StatusCode::OK
+    );
+    assert_eq!(
+        store.get(id).await?.ok_or(Error::NotFound)?.status,
+        Status::Succeeded
+    );
     let timed_out = service
         .preview(
             requester,
@@ -269,10 +417,23 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
             r#"{"countdown_seconds":30}"#,
         )
         .await?;
-    service.advance(requester, timed_out, reason()).await?;
-    service
-        .advance(approver, timed_out, Action::Approve)
-        .await?;
+    advance_test(&service, requester, timed_out, reason()).await?;
+    let preview = service
+        .initial_preview_id(timed_out, None)
+        .await?
+        .ok_or(Error::NotFound)?;
+    record_schedule_preview(
+        &app,
+        &store,
+        preview,
+        signer::Validity {
+            not_before: now.unix_timestamp() - 60,
+            not_after: now.unix_timestamp() + 3600,
+        },
+        "10",
+    )
+    .await?;
+    advance_test(&service, approver, timed_out, Action::Approve).await?;
     sqlx::query(
         "UPDATE admin_control_requests SET issued_at=clock_timestamp()-interval '61 seconds',
         expires_at=clock_timestamp()-interval '1 second' WHERE request_id=$1",
@@ -294,10 +455,30 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].0, timed_out);
     assert_eq!(history[0].4, "timed-out");
+    sqlx::query("UPDATE admin_control_requests SET status='in_progress' WHERE request_id=$1")
+        .bind(timed_out)
+        .execute(pool)
+        .await?;
+    let state: Option<String> = sqlx::query_as::<_, (Uuid, Uuid, String, Value, String)>(
+        include_str!("../console/command_history.sql"),
+    )
+    .bind(requester.account)
+    .bind(vec!["world.restart"])
+    .bind("")
+    .bind(None::<Uuid>)
+    .bind("")
+    .bind("timed-out")
+    .bind(None::<Uuid>)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .find(|row| row.0 == timed_out)
+    .map(|row| row.4);
+    assert_eq!(state.as_deref(), Some("timed-out"));
     // Replaying the confirmation uses the initial request identity and does
     // not extend its lifetime or claim a new effect.
     assert_eq!(
-        service.advance(requester, timed_out, reason()).await?,
+        advance_test(&service, requester, timed_out, reason()).await?,
         timed_out
     );
     assert!(
@@ -308,12 +489,173 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
             .expires_at
             < OffsetDateTime::now_utc()
     );
+    exercise_command_views(pool, &service, requester).await?;
+    exercise_sanction_replay(pool, &service).await?;
+    Ok(())
+}
+
+async fn exercise_command_views(
+    pool: &PgPool,
+    service: &Commands,
+    operator: CheckContext,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::Body,
+        http::{Request as HttpRequest, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    let paths = ["/admin/console/capabilities", "/console/commands/history"];
+    let routes = crate::console::command_view_test_routes(service.clone());
+    for path in paths {
+        for _ in 0..2 {
+            let mut request = HttpRequest::get(path).body(Body::empty())?;
+            request.extensions_mut().insert(operator);
+            assert_eq!(
+                routes.clone().oneshot(request).await?.status(),
+                StatusCode::OK
+            );
+        }
+    }
+    for action in [
+        "console.capabilities.viewed",
+        "console.command.history_viewed",
+    ] {
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE actor=$1 AND action=$2")
+                .bind(operator.account)
+                .bind(action)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(count, 2, "{action}");
+    }
+
+    let restricted = staff(pool, 6, true).await?;
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES ('core_limited') RETURNING id")
+            .fetch_one(pool)
+            .await?;
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission)
+                 SELECT $1,unnest(ARRAY['admin.access','game.player.moderate','game.node.ops'])",
+    )
+    .bind(role)
+    .execute(pool)
+    .await?;
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(restricted.account)
+        .execute(pool)
+        .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+        .bind(restricted.account)
+        .bind(role)
+        .execute(pool)
+        .await?;
+    let mut request = HttpRequest::get(paths[0]).body(Body::empty())?;
+    request.extensions_mut().insert(restricted);
+    assert_eq!(
+        routes.oneshot(request).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    for (operation, target, params) in [
+        (
+            "player.kick",
+            Target {
+                character_id: Some("char-a".into()),
+                ..target()
+            },
+            r#"{"expected_session_generation":"1"}"#,
+        ),
+        (
+            "node.drain",
+            Target {
+                node_id: Some("node-a".into()),
+                ..Target::default()
+            },
+            r#"{}"#,
+        ),
+    ] {
+        assert!(
+            matches!(
+                service.preview(restricted, operation, target, params).await,
+                Err(CommandError::Authorization(rbac::Error::Denied))
+            ),
+            "{operation}"
+        );
+    }
+    Ok(())
+}
+
+async fn exercise_sanction_replay(
+    pool: &PgPool,
+    service: &Commands,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let requester = staff(pool, 7, true).await?;
+    let reviewer = staff(pool, 8, true).await?;
+    for actor in [requester, reviewer] {
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+            .bind(actor.account).execute(pool).await?;
+        record_test_totp(pool, actor).await?;
+    }
+    let target = Target {
+        character_id: Some(Uuid::now_v7().to_string()),
+        ..target()
+    };
+    let op = "sanction.ban.character";
+    let params = json!({
+        "operation_id": Uuid::now_v7(),
+        "sanction_stream_id": Uuid::now_v7(),
+        "decision_revision": 1,
+        "effective_at_ms": 1793880000000_i64,
+        "expires_at_ms": 1793883600000_i64,
+    });
+    let raw = params.to_string();
+    let id = service.preview(requester, op, target.clone(), &raw).await?;
+    assert_eq!(
+        service.preview(requester, op, target.clone(), &raw).await?,
+        id
+    );
+    assert!(matches!(
+        service.preview(reviewer, op, target.clone(), &raw).await,
+        Err(CommandError::Store(Error::Conflict))
+    ));
+    advance_test(service, requester, id, reason()).await?;
+    let preview = service
+        .initial_preview_id(id, None)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let app = result_router(pool, &service.store)?;
+    record_schedule_preview(
+        &app,
+        &service.store,
+        preview,
+        crate::control_http::tests::result_key().1,
+        "10",
+    )
+    .await?;
+    advance_test(service, reviewer, id, Action::Approve).await?;
+    assert_eq!(
+        service.preview(requester, op, target.clone(), &raw).await?,
+        id
+    );
+    let request = service.store.get(id).await?.ok_or(Error::NotFound)?;
+    assert_eq!(json!(request.admin_operation_id), params["operation_id"]);
+    let mut changed = params.clone();
+    changed["decision_revision"] = json!(2);
+    assert!(matches!(
+        service
+            .preview(requester, op, target, &changed.to_string())
+            .await,
+        Err(CommandError::Store(Error::Conflict))
+    ));
     Ok(())
 }
 
 async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let requester = staff(pool, 3, true).await?;
     let approver = staff(pool, 4, true).await?;
+    record_test_totp(pool, requester).await?;
+    record_test_totp(pool, approver).await?;
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let validity = signer::Validity {
         not_before: now - 60,
@@ -332,10 +674,12 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
         store.clone(),
         Some((std::sync::Arc::new(keys), "scheduled-test".into())),
         true,
-    );
+    )
+    .with_agent_bindings(vec![test_binding()?]);
+    let app = result_router(pool, &store)?;
     let due = OffsetDateTime::now_utc() + Duration::seconds(8);
     let mut ids = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..6 {
         let id = service
             .preview_with_schedule(
                 requester,
@@ -345,20 +689,42 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
                 Some(due),
             )
             .await?;
-        service.advance(requester, id, reason()).await?;
+        advance_test(&service, requester, id, reason()).await?;
         let preview = service
             .schedule(id)
             .await?
             .and_then(|s| s.preview_id)
             .ok_or(Error::NotFound)?;
-        record_schedule_preview(&store, preview, validity, "10").await?;
-        service.advance(approver, id, Action::Approve).await?;
+        record_schedule_preview(&app, &store, preview, validity, "10").await?;
+        assert!(
+            service
+                .pending(approver.account, &["world.restart"])
+                .await?
+                .iter()
+                .any(|intent| intent.id == id)
+        );
+        assert!(matches!(
+            service
+                .advance(approver, id, Action::Approve, Review::default())
+                .await,
+            Err(CommandError::Store(Error::Conflict))
+        ));
+        advance_test(&service, approver, id, Action::Approve).await?;
         ids.push(id);
     }
-    let [unchanged, changed, cancelled, revoked] = ids.try_into().map_err(|_| Error::Conflict)?;
-    service
-        .advance(requester, cancelled, Action::Cancel)
-        .await?;
+    let [
+        unchanged,
+        changed,
+        cancelled,
+        revoked,
+        expired,
+        disconnected,
+    ] = ids.try_into().map_err(|_| Error::Conflict)?;
+    sqlx::query("UPDATE admin_control_scheduled_commands SET approval_expires_at=clock_timestamp()-interval '1 second' WHERE intent_id=$1")
+        .bind(expired).execute(pool).await?;
+    sqlx::query("UPDATE admin_control_scheduled_commands SET next_check_at=clock_timestamp()+interval '1 hour' WHERE intent_id=$1")
+        .bind(disconnected).execute(pool).await?;
+    advance_test(&service, requester, cancelled, Action::Cancel).await?;
     tokio::time::sleep(
         std::time::Duration::try_from(due - OffsetDateTime::now_utc()).unwrap_or_default()
             + std::time::Duration::from_secs(1),
@@ -372,7 +738,7 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
         .bind(id)
         .fetch_one(pool)
         .await?;
-        record_schedule_preview(&store, recheck, validity, revision).await?;
+        record_schedule_preview(&app, &store, recheck, validity, revision).await?;
     }
     // Process the unchanged and changed previews before revoking the approver.
     // Park the fourth schedule through this tick without changing its approved due time.
@@ -380,6 +746,12 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
         .bind(revoked).execute(pool).await?;
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     service.tick().await?;
+    sqlx::query("UPDATE admin_control_agents SET last_seen_at=clock_timestamp()-interval '31 seconds' WHERE agent_id='agent-a'")
+        .execute(pool).await?;
+    sqlx::query("UPDATE admin_control_scheduled_commands SET next_check_at=clock_timestamp() WHERE intent_id=$1")
+        .bind(disconnected).execute(pool).await?;
+    service.tick().await?;
+    store.heartbeat("agent-a", 1).await?;
     sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
         .bind(approver.account)
         .execute(pool)
@@ -409,6 +781,16 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
             "needs-reconfirmation",
             Some("commands-schedule-scope"),
         ),
+        (
+            expired,
+            "needs-reconfirmation",
+            Some("commands-schedule-authorization-expired"),
+        ),
+        (
+            disconnected,
+            "needs-reconfirmation",
+            Some("commands-agent-unavailable"),
+        ),
         (cancelled, "cancelled", None),
     ] {
         let schedule = service.schedule(id).await?.ok_or(Error::NotFound)?;
@@ -416,6 +798,30 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
         assert_eq!(schedule.issue.as_deref(), issue);
         assert!(store.get(id).await?.is_none());
     }
+    // The unchanged schedule was already queued when the reviewer lost their grant.
+    let claimed = store
+        .claim_channel(
+            "agent-a",
+            1,
+            32,
+            ChannelDelivery {
+                worlds: &["world-a".into()],
+                nodes: &[],
+                validity,
+            },
+        )
+        .await?;
+    assert!(
+        !claimed
+            .iter()
+            .any(|request| request.request_id == unchanged)
+    );
+    let blocked = service.schedule(unchanged).await?.ok_or(Error::NotFound)?;
+    assert_eq!(blocked.issue.as_deref(), Some("commands-schedule-scope"));
+    assert_eq!(
+        store.get(unchanged).await?.ok_or(Error::NotFound)?.status,
+        Status::Cancelled
+    );
     let cancelled_recheck: Option<Uuid> = sqlx::query_scalar(
         "SELECT recheck_id FROM admin_control_scheduled_commands WHERE intent_id=$1",
     )
@@ -426,16 +832,40 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
+fn test_binding()
+-> Result<crate::control_http::AgentBinding, oteryn_internal_api::guard::ConfigError> {
+    Ok(crate::control_http::AgentBinding {
+        agent_id: "agent-a".into(),
+        identity: oteryn_internal_api::guard::Identity::san("urn:test:agent-a")?,
+        allowed_worlds: vec!["world-a".into()],
+        allowed_nodes: vec![],
+        result_key: Some(crate::control_http::tests::result_key()),
+    })
+}
+
+fn result_router(
+    pool: &PgPool,
+    store: &Store,
+) -> Result<axum::Router, oteryn_internal_api::guard::ConfigError> {
+    crate::control_http::router_with_phase2(
+        pool.clone(),
+        true,
+        vec![test_binding()?],
+        store.phase2().clone(),
+    )
+}
+
 async fn record_schedule_preview(
+    app: &axum::Router,
     store: &Store,
     id: Uuid,
     validity: signer::Validity,
     revision: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    store.heartbeat("worker", 1).await?;
+    store.heartbeat("agent-a", 1).await?;
     let requests = store
         .claim_channel(
-            "worker",
+            "agent-a",
             1,
             32,
             ChannelDelivery {
@@ -451,20 +881,24 @@ async fn record_schedule_preview(
         let request = store.get(id).await?.ok_or(Error::NotFound)?;
         assert!(request.dry_run && request.status == Status::Delivered);
     }
-    store
-        .record_result(
-            &NewResult {
-                request_id: id,
-                agent_id: "worker".into(),
-                status: Status::Succeeded,
-                game_ledger_id: None,
-                error_code: None,
-                payload: json!({"dry_run_preview": {"digest":"preview-digest","effects":[]},
-            "effective_revision": revision, "completed_at": stamp(OffsetDateTime::now_utc())?}),
-            },
-            1,
-        )
-        .await?;
+    let receipt = crate::control_http::tests::sign_envelope(json!({
+        "request_id": id,
+        "admin_operation_id": id,
+        "status": "succeeded",
+        "error": null,
+        "result": null,
+        "dry_run_preview": {"digest": "preview-digest", "effects": []},
+        "game_ledger_id": null,
+        "audit_event_ids": [],
+        "effective_revision": revision,
+        "progress": null,
+        "completed_at": stamp(OffsetDateTime::now_utc())?,
+        "agent_id": "agent-a",
+        "agent_build": "phase2",
+        "signature": "",
+    }));
+    let response = crate::control_http::tests::post(app.clone(), "results", receipt, true).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
     Ok(())
 }
 
@@ -529,5 +963,100 @@ fn adm2_ops_inbox_requires_a_distinct_viewer_and_live_undecided_confirmation() -
     intent.dispatched = None;
     intent.reason = None;
     assert!(!intent.pending_for(reviewer, risk, now));
+    Ok(())
+}
+
+#[tokio::test]
+async fn adm2_commands_route_requires_read_scope_and_world_revision_wizard()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (operation, prerequisite) in [
+        ("player.kick", Permission::GamePlayerRead),
+        ("player.message", Permission::GamePlayerRead),
+        ("player.teleport", Permission::GamePlayerRead),
+        ("node.drain", Permission::GameNodeRead),
+        ("world.state.set", Permission::GameWorldRead),
+    ] {
+        let op = definitions()
+            .find(|op| op.name == operation)
+            .ok_or(Error::NotFound)?;
+        assert!(
+            required_permissions(op)?.contains(&prerequisite),
+            "{operation}"
+        );
+    }
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let store = Store::new(pool.clone(), Config { enabled: true })
+        .with_phase2_allowlist(Phase2Allowlist::new(vec!["world.state.set".into()])?);
+    let service = Commands::new(pool, store, None, true);
+    for params in [
+        r#"{"state":"maintenance"}"#,
+        r#"{"state":"maintenance","expected_revision":"forged"}"#,
+    ] {
+        assert!(matches!(
+            service
+                .preview(
+                    CheckContext {
+                        account: Uuid::now_v7(),
+                        require_staff_mfa: true,
+                        mfa_verified: true,
+                        session_proof: None,
+                    },
+                    "world.state.set",
+                    target(),
+                    params
+                )
+                .await,
+            Err(CommandError::Store(Error::Disabled)),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn adm2_commands_wire_target_and_semantics() -> Result<(), Box<dyn std::error::Error>> {
+    for fixture in [
+        include_str!("fixtures/admin-control-v1/vectors/phase-2/sanction.mute-valid.json"),
+        include_str!("fixtures/admin-control-v1/vectors/phase-2/sanction.unmute-valid.json"),
+        include_str!("fixtures/admin-control-v1/vectors/phase-2/ops.alerts.ack-valid.json"),
+        include_str!("fixtures/admin-control-v1/vectors/phase-2/player.kick-valid.json"),
+    ] {
+        let vector: Value = serde_json::from_str(fixture)?;
+        let wire: signer::RequestEnvelope = serde_json::from_value(vector["request"].clone())?;
+        let op = definitions()
+            .find(|op| op.name == wire.operation)
+            .ok_or(Error::NotFound)?;
+        let params = parse_params(op, &wire.params.0.to_string())?;
+        let target = serde_json::from_value(vector["request"]["target"].clone())?;
+        validate_target(op, &target, &params)?;
+        validate_reason(op, &wire.reason.ok_or(Error::InvalidInput)?, &params)?;
+    }
+    let kick = definitions()
+        .find(|op| op.name == "player.kick")
+        .ok_or(Error::NotFound)?;
+    assert!(matches!(
+        parse_params(
+            kick,
+            r#"{"expected_session_generation":"18446744073709551616"}"#
+        ),
+        Err(Error::InvalidInput)
+    ));
+    let vector: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-v1/vectors/phase-2/sanction.revoke-valid.json"
+    ))?;
+    let revoke = definitions()
+        .find(|op| op.name == "sanction.revoke")
+        .ok_or(Error::NotFound)?;
+    assert!(matches!(
+        parse_params(revoke, &vector["request"]["params"].to_string()),
+        Err(Error::InvalidInput)
+    ));
+    let mut params = vector["request"]["params"].clone();
+    params["profile"] = json!("ban_character");
+    assert!(parse_params(revoke, &params.to_string()).is_ok());
+    params["decision_revision"] = params["prior_decision_revision"].clone();
+    assert!(matches!(
+        parse_params(revoke, &params.to_string()),
+        Err(Error::InvalidInput)
+    ));
     Ok(())
 }

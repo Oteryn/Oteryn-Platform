@@ -13,7 +13,7 @@ pub(in crate::console) fn routes(enabled: bool, pool: PgPool, channel: StoredCha
         pool: pool.clone(),
         accounts: web::PortalIdentity::configured(pool.clone()),
     };
-    router(enabled, pool, channel, permissions)
+    router(enabled, channel, permissions)
 }
 
 struct LiveWorlds<P> {
@@ -22,12 +22,7 @@ struct LiveWorlds<P> {
     permissions: P,
 }
 
-fn router<P: Permissions>(
-    enabled: bool,
-    pool: PgPool,
-    channel: StoredChannel,
-    permissions: P,
-) -> Router {
+fn router<P: Permissions>(enabled: bool, channel: StoredChannel, permissions: P) -> Router {
     if !enabled || channel.store.enabled().is_err() {
         return Router::new();
     }
@@ -39,7 +34,7 @@ fn router<P: Permissions>(
         )
         .layer(DefaultBodyLimit::max(4096))
         .with_state(Arc::new(LiveWorlds {
-            commands: Commands::new(pool, channel.store.clone(), channel.signer.clone(), enabled),
+            commands: channel.commands(enabled),
             channel,
             permissions,
         }))
@@ -322,6 +317,20 @@ async fn page<P: Permissions>(
     let Extension(session) = session
         .ok_or(StatusCode::FORBIDDEN)
         .map_err(IntoResponse::into_response)?;
+    for section in &sections {
+        if section.state == "live-worlds-observed"
+            && let Some(id) = selection.request(section.op)
+        {
+            super::commands::view_audit(
+                &state.commands.pool,
+                context,
+                "console.live_worlds.viewed",
+                &format!("{}:{id}", section.op.name()),
+            )
+            .await
+            .map_err(IntoResponse::into_response)?;
+        }
+    }
     let mut response = oteryn_web::render(&Page {
         lang,
         action: selection

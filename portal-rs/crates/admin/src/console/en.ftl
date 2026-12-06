@@ -371,3 +371,8 @@ commands-agent-unavailable = No connected owner advertises this operation
 integrity-rules-title = Integrity rules
 commands-typed = Typed command form
 commands-platform-account = Account bans are managed in Platform
+
+commands-totp = Authentication code
+commands-schedule-authorization-expired = The authorization expired before execution.
+commands-confirm-target = Type the target identifier
+report-global-alerts = All alerts

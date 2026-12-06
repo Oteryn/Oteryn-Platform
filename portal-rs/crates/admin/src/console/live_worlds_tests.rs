@@ -91,7 +91,7 @@ async fn adm2_live_worlds_drain_disabled_without_allowlist() {
 async fn adm2_live_worlds_flags_off_return_404() -> Result<(), Box<dyn std::error::Error>> {
     for (console_on, control_on) in [(false, true), (true, false), (false, false)] {
         let channel = channel(control_on);
-        let app = router(console_on, channel.pool.clone(), channel, Viewer);
+        let app = router(console_on, channel, Viewer);
         for (method, url) in [
             ("GET", URL),
             ("GET", "/pl/admin/console/worlds?node=test-node"),
@@ -139,8 +139,7 @@ async fn adm2_live_worlds_viewer_cannot_read_node_or_preview_drain()
     }
 
     let read_channel = channel(true);
-    let app =
-        router(true, read_channel.pool.clone(), read_channel, Viewer).layer(Extension(context()));
+    let app = router(true, read_channel, Viewer).layer(Extension(context()));
     let response = app
         .oneshot(Request::get("/en/admin/console/worlds?node=test-node").body(Body::empty())?)
         .await?;
@@ -148,13 +147,7 @@ async fn adm2_live_worlds_viewer_cannot_read_node_or_preview_drain()
 
     let drain_channel = channel(true);
     let checked = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let app = router(
-        true,
-        drain_channel.pool.clone(),
-        drain_channel,
-        NodeViewer(checked.clone()),
-    )
-    .layer(Extension(context()));
+    let app = router(true, drain_channel, NodeViewer(checked.clone())).layer(Extension(context()));
     let response = app
         .oneshot(
             Request::post("/en/admin/console/worlds/drain?node=test-node")

@@ -1,10 +1,7 @@
 //! Command approval inbox and read-only pending R4 preview review.
 use super::access::{Backend, Console, Error, Locale, Page, tr};
 use crate::{
-    control::{
-        commands::{self, Commands},
-        signer::RiskClass,
-    },
+    control::commands::{self, Commands},
     rbac::{CheckContext, Permission},
 };
 use axum::{
@@ -41,12 +38,12 @@ async fn inbox(
     lang: &str,
 ) -> Result<Option<Inbox>, Error> {
     let auth = commands.authorizer();
-    let mut operations = std::collections::HashSet::new();
-    for op in commands::definitions().filter(|op| op.minimum == RiskClass::R3) {
+    let mut operations = Vec::new();
+    for op in commands::definitions() {
         if commands.operation(op.name).is_ok()
             && super::commands::can_access(&auth, actor, op).await
         {
-            operations.insert(op.name);
+            operations.push(op.name);
         }
     }
     if operations.is_empty() {
@@ -54,25 +51,42 @@ async fn inbox(
     }
     let mut entries = Vec::new();
     let pending = commands
-        .pending(actor.account)
+        .pending(actor.account, &operations)
         .await
         .map_err(|_| Error::Unavailable)?;
-    let mut connection = commands.pool.acquire().await?;
+    let agents = commands
+        .store
+        .agents()
+        .await
+        .map_err(|_| Error::Unavailable)?;
     for intent in pending {
-        if !operations.contains(intent.operation.as_str())
-            || !intent.pending_for(
-                actor.account,
-                RiskClass::R3,
-                time::OffsetDateTime::now_utc(),
-            )
-        {
-            continue;
-        }
         let op = commands
             .operation(&intent.operation)
             .map_err(|_| Error::Unavailable)?;
+        if commands
+            .disabled_reason(op, &agents, Some(&intent.target.0))
+            .is_some()
+        {
+            continue;
+        }
+        let schedule = commands
+            .schedule(intent.id)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        if !schedule.as_ref().map_or_else(
+            || intent.pending_for(actor.account, op.minimum, time::OffsetDateTime::now_utc()),
+            |schedule| schedule.awaiting_approval(),
+        ) || commands
+            .approval_preview(&intent, schedule.as_ref())
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .is_none()
+        {
+            continue;
+        }
+        let mut connection = commands.pool.acquire().await?;
         let mut requester_authorized = true;
-        for permission in commands::permissions(op).map_err(|_| Error::Unavailable)? {
+        for permission in commands::required_permissions(op).map_err(|_| Error::Unavailable)? {
             match auth
                 .check_subject_in(&mut connection, intent.requester, permission)
                 .await
@@ -141,6 +155,7 @@ pub(crate) async fn page<B: Backend>(
     }
     if let Err(error) = state.check(actor, PERMISSION.as_str()).await {
         return if page.command_approvals.is_some() {
+            audit_view(&state.pool, actor, uri.path()).await?;
             page.response()
         } else {
             Err(error)
@@ -172,7 +187,14 @@ pub(crate) async fn page<B: Backend>(
     };
     page.section("pending", lines);
     page.section("review", Some(vec![tr(lang, "read-only")]));
+    audit_view(&state.pool, actor, uri.path()).await?;
     page.response()
+}
+
+async fn audit_view(pool: &sqlx::PgPool, actor: CheckContext, path: &str) -> Result<(), Error> {
+    super::commands::view_audit(pool, actor, "console.approvals.viewed", path)
+        .await
+        .map_err(|_| Error::Unavailable)
 }
 
 #[cfg(test)]

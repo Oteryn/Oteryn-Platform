@@ -99,7 +99,7 @@ fn contact_lost(
     now: time::OffsetDateTime,
     threshold: u32,
 ) -> bool {
-    now - last_contact >= time::Duration::seconds(i64::from(threshold))
+    last_contact > now || now - last_contact >= time::Duration::seconds(i64::from(threshold))
 }
 
 /// Trusted bridge to the channel, permission and approval services.
@@ -632,12 +632,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     let panel = crate::web::config_from_env()?;
     let identity = crate::web::PortalIdentity::configured(pool.clone());
     let channel = super::StoredChannel::configured(pool.clone())?;
-    let commands = crate::control::commands::Commands::new(
-        pool.clone(),
-        channel.store.clone(),
-        channel.signer.clone(),
-        flags.console,
-    );
+    let commands = channel.commands(flags.console);
     let backend = StoredMetadata::new(
         pool.clone(),
         flags,
@@ -1020,6 +1015,9 @@ pub(crate) async fn page<B: Backend>(
             .as_ref()
             .map(|snapshot| (snapshot.observed_at.as_str(), false)),
     );
+    super::commands::view_audit(&state.pool, actor, "console.access.viewed", "access")
+        .await
+        .map_err(|_| Error::Unavailable)?;
     page.response()
 }
 
@@ -1031,6 +1029,7 @@ fn agent_contact_crosses_threshold_and_recovers() {
     assert!(!contact_lost(first, now, 41));
     assert!(contact_lost(first, now, 40));
     assert!(!contact_lost(now, now, 40));
+    assert!(contact_lost(now, first, 40));
 }
 
 #[cfg(test)]

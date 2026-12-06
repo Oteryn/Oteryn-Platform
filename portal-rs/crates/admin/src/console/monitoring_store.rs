@@ -45,11 +45,26 @@ impl StoredChannel {
         Ok(targets.into_iter().collect())
     }
 
+    pub(in crate::console) async fn global_alerts_ready(&self) -> bool {
+        self.signer.is_some()
+            && self
+                .phase2_owner("ops.alerts.list", &control::Target::default())
+                .await
+                .is_ok()
+    }
+
     async fn phase2_owner(
         &self,
         operation: &str,
         target: &control::Target,
     ) -> Result<control::Agent, Error> {
+        if control::catalog::global_alerts(operation, target) {
+            let agents = self.store.agents().await.map_err(|_| Error::Unavailable)?;
+            return control::catalog::global_alerts_owner(&agents, operation, control::Kind::Query)
+                .filter(|owner| self.has_result_authority(owner))
+                .cloned()
+                .ok_or(Error::Unavailable);
+        }
         let (id, node) = match (target.world_id.as_ref(), target.node_id.as_ref()) {
             (Some(id), None) => (id, false),
             (None, Some(id)) => (id, true),

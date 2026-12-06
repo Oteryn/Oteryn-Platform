@@ -2,14 +2,14 @@ WITH history AS (
     SELECT i.id,i.requester AS actor,i.operation,i.target,
         CASE
             WHEN rejection.actor IS NOT NULL THEN 'refused'
-            WHEN q.status='succeeded' THEN 'succeeded'
+            WHEN q.status='succeeded' AND terminal.status='succeeded' THEN 'succeeded'
+            WHEN q.status='succeeded' THEN 'refused'
             WHEN q.status IN ('failed','rejected') THEN 'refused'
+            WHEN s.state='needs-reconfirmation' THEN s.state
             WHEN q.status='cancelled' THEN 'cancelled'
-            WHEN q.status='expired' AND EXISTS (
-                SELECT 1 FROM admin_control_results r
-                WHERE r.request_id=q.request_id AND r.status='expired'
-            ) THEN 'expired'
-            WHEN q.status='expired' OR (q.status IN ('queued','delivered') AND q.expires_at<=clock_timestamp())
+            WHEN q.status='expired' AND terminal.status='expired' THEN 'expired'
+            WHEN q.status='expired' OR (q.status IN ('queued','delivered','accepted','in_progress')
+                AND q.expires_at<=clock_timestamp() AND terminal.status IS NULL)
                 THEN 'timed-out'
             WHEN q.status='queued' THEN 'queued'
             WHEN q.status IN ('delivered','accepted','in_progress') THEN 'sent'
@@ -21,6 +21,11 @@ WITH history AS (
     FROM admin_control_command_intents i
     LEFT JOIN admin_control_requests q ON q.request_id=i.dispatched
     LEFT JOIN admin_control_scheduled_commands s ON s.intent_id=i.id
+    LEFT JOIN LATERAL (
+        SELECT status FROM admin_control_results
+        WHERE request_id=q.request_id AND status IN ('succeeded','failed','rejected','expired','cancelled')
+        ORDER BY received_at DESC,result_id DESC LIMIT 1
+    ) terminal ON true
     LEFT JOIN LATERAL (
         SELECT actor FROM audit_log
         WHERE request_id=i.id AND action='console.command.rejected'

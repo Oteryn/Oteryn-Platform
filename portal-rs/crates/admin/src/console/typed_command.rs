@@ -110,9 +110,13 @@ fn collect(
 pub(super) fn parameters(fields: &[Field], mut input: BTreeMap<String, String>) -> Result<String> {
     let mut params = Map::new();
     for field in fields {
-        let raw = input
-            .remove(&format!("param.{}", field.name))
-            .unwrap_or_default();
+        let input_value = input.remove(&format!("param.{}", field.name));
+        let empty_string = input_value.is_some()
+            && field.required
+            && field.kind == "string"
+            && !field.nullable
+            && field.options.is_empty();
+        let raw = input_value.unwrap_or_default();
         let explicit_null = input.remove(&format!("null.{}", field.name));
         if explicit_null
             .as_deref()
@@ -120,7 +124,11 @@ pub(super) fn parameters(fields: &[Field], mut input: BTreeMap<String, String>) 
         {
             return Err(INVALID);
         }
-        if raw.is_empty() && explicit_null.is_none() && !(field.kind == "null" && field.required) {
+        if raw.is_empty()
+            && explicit_null.is_none()
+            && !empty_string
+            && !(field.kind == "null" && field.required)
+        {
             continue; // The existing validator checks all schema requirements.
         }
         let value = match (field.kind.as_str(), explicit_null.is_some()) {

@@ -447,6 +447,10 @@ async fn page<P: Permissions>(
                 })
                 .collect();
         }
+        if report == Report::Alerts && console.channel.global_alerts_ready().await {
+            page.targets
+                .insert(0, ("global".into(), text(language, "report-global-alerts")));
+        }
         if !page.targets.is_empty() {
             let session = session.ok_or_else(|| Error::Denied.into_response())?;
             page.csrf = session
@@ -470,6 +474,14 @@ async fn page<P: Permissions>(
                     value,
                     completed,
                 }) if report.matches_params(&params) => {
+                    super::commands::view_audit(
+                        &console.pool,
+                        actor,
+                        "console.report.viewed",
+                        &format!("{}:{id}", report.operation()),
+                    )
+                    .await
+                    .map_err(IntoResponse::into_response)?;
                     page.apply_result(report, &params, &value, completed)
                 }
                 Ok(Phase2Result::Succeeded { .. }) => page.state = "report-refused",
@@ -551,22 +563,26 @@ async fn submit<P: Permissions>(
     if !console.channel.phase2_enabled(report.operation()) {
         return Ok(Redirect::to(&format!("{path}?lang={language}")).into_response());
     }
-    let (kind, id) = form
-        .target
-        .split_once(':')
-        .ok_or_else(|| Error::Invalid.into_response())?;
-    let is_node = match kind {
-        "world" => false,
-        "node" => true,
-        _ => return Err(Error::Invalid.into_response()),
-    };
-    if !report.accepts_target(is_node) {
-        return Err(Error::Invalid.into_response());
-    }
-    let target = control::Target {
-        world_id: (!is_node).then(|| id.to_owned()),
-        node_id: is_node.then(|| id.to_owned()),
-        ..control::Target::default()
+    let target = if report == Report::Alerts && form.target == "global" {
+        control::Target::default()
+    } else {
+        let (kind, id) = form
+            .target
+            .split_once(':')
+            .ok_or_else(|| Error::Invalid.into_response())?;
+        let is_node = match kind {
+            "world" => false,
+            "node" => true,
+            _ => return Err(Error::Invalid.into_response()),
+        };
+        if !report.accepts_target(is_node) {
+            return Err(Error::Invalid.into_response());
+        }
+        control::Target {
+            world_id: (!is_node).then(|| id.to_owned()),
+            node_id: is_node.then(|| id.to_owned()),
+            ..control::Target::default()
+        }
     };
     let params = report
         .params(&form, OffsetDateTime::now_utc())

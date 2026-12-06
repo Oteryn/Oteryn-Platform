@@ -15,7 +15,7 @@
   </nav>
   <nav class="op-row">
     <a href="/{{ lang }}/admin/console/approvals">{{ self.label("commands-inbox-heading") }}</a>
-    <a href="/admin/console/capabilities?lang={{ lang }}">{{ self.label("capabilities-title") }}</a>
+    {% if show_capabilities %}<a href="/admin/console/capabilities?lang={{ lang }}">{{ self.label("capabilities-title") }}</a>{% endif %}
   </nav>
   <a href="/console/commands/typed?lang={{ lang }}">{{ self.label("commands-typed") }}</a>
   <h1>{{ self.label("commands-title") }}</h1>
@@ -55,7 +55,7 @@
             {% for option in field.options %}<option value="{{ option }}">{{ option }}</option>{% endfor %}
           </select>
         {% else %}
-          <input class="op-input" name="param.{{ field.name }}"{% if field.kind == "integer" %} type="number" step="1"{% endif %}{% if field.required %} required{% endif %}>
+          <input class="op-input" name="param.{{ field.name }}"{% if field.kind == "integer" %} type="number" step="1"{% endif %}{% if field.required && op.name != "world.motd.set" %} required{% endif %}>
         {% endif %}
         </label>
         {% if field.nullable %}
