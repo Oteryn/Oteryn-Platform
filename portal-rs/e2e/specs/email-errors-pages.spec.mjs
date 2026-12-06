@@ -82,8 +82,8 @@ test('public browser errors use the localized shell and no-store', async ({ page
   const unsupported = await page.request.post(`/${lang}/`, options);
   expect(unsupported.headers().allow.split(/,\s*/)).toEqual(expect.arrayContaining(['GET', 'HEAD']));
   await assertError(page, lang, 405, unsupported);
-  // The portal can reject the known Content-Length before reading the upload.
-  // Send it directly to the disposable listener to observe that early response.
+  // Send the full oversized upload directly to the disposable listener so the
+  // test observes the portal's 413 and localized page without proxy mediation.
   const listener = new URL(`http://${process.env.OTERYN_BIND || '127.0.0.1:18080'}`);
   expect(listener.hostname).toBe('127.0.0.1');
   const oversized = await page.request.post(new URL(`/${lang}/`, listener).href, {

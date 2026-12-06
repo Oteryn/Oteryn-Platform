@@ -599,6 +599,7 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
         .merge(oteryn_gameauth::scopes::routes(state.db.clone()))
         .with_state(state)
         .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn(drain_oversized_http1_body))
         .layer(TraceLayer::new_for_http().make_span_with(request_span));
     let router = router
         .layer(axum::middleware::from_fn(resolve_client_ip))
@@ -981,3 +982,111 @@ pub mod decoration;
 #[cfg(test)]
 #[path = "routes/verify_budget_db.rs"]
 mod auth_test_database;
+
+// Only drain uploads that are reasonably close to the public limit.
+const MAX_REJECTED_BODY_DRAIN_BYTES: usize = 2 * MAX_BODY_BYTES;
+
+async fn drain_oversized_http1_body(
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::http::Version;
+    use http_body::Body as _;
+    use std::{future::poll_fn, pin::Pin, time::Duration};
+
+    if matches!(request.version(), Version::HTTP_10 | Version::HTTP_11)
+        && !request.headers().contains_key(header::EXPECT)
+        && let Some(length) = request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+        && (MAX_BODY_BYTES + 1..=MAX_REJECTED_BODY_DRAIN_BYTES).contains(&length)
+    {
+        // Give a client already writing the upload a chance to finish before
+        // the 413 closes its connection. Keep Content-Length so the existing
+        // limit still rejects the request without invoking the route.
+        let body = request.body_mut();
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut remaining = length;
+            while remaining > 0 {
+                let Some(Ok(frame)) = poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await
+                else {
+                    break;
+                };
+                let Ok(data) = frame.into_data() else {
+                    break;
+                };
+                remaining = remaining.saturating_sub(data.len());
+            }
+        })
+        .await;
+    }
+    next.run(request).await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn oversized_http1_upload_is_drained_before_rejection()
+-> Result<(), Box<dyn std::error::Error>> {
+    use axum::{body::Body, http::Request};
+    use std::{
+        pin::Pin,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Poll},
+    };
+    use tower::ServiceExt;
+
+    struct Upload {
+        remaining: usize,
+        consumed: Arc<AtomicUsize>,
+    }
+
+    impl http_body::Body for Upload {
+        type Data = axum::body::Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            let len = self.remaining.min(16 * 1024);
+            if len == 0 {
+                return Poll::Ready(None);
+            }
+            self.remaining -= len;
+            self.consumed.fetch_add(len, Ordering::Relaxed);
+            Poll::Ready(Some(Ok(http_body::Frame::data(vec![0; len].into()))))
+        }
+    }
+
+    let app = router(
+        AppState {
+            db: oteryn_db::lazy_pool("postgres://portal@127.0.0.1:1/unreachable")?,
+        },
+        "static",
+    );
+    for (length, expect_continue, expected_consumed) in [
+        (MAX_BODY_BYTES + 1, false, MAX_BODY_BYTES + 1),
+        (MAX_REJECTED_BODY_DRAIN_BYTES + 1, false, 0),
+        (MAX_BODY_BYTES + 1, true, 0),
+    ] {
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let mut request = Request::post("/en/").header(header::CONTENT_LENGTH, length);
+        if expect_continue {
+            request = request.header(header::EXPECT, "100-continue");
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::new(Upload {
+                remaining: length,
+                consumed: Arc::clone(&consumed),
+            }))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(consumed.load(Ordering::Relaxed), expected_consumed);
+    }
+    Ok(())
+}
