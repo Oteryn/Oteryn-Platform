@@ -132,10 +132,14 @@ fn tail_url(language: &str, selector: &str, request: Option<Uuid>) -> Result<Str
 async fn submit<P: Permissions>(
     State(console): State<Arc<Console<P, StoredChannel>>>,
     Extension(actor): Extension<CheckContext>,
-    Extension(session): Extension<BrowserSession>,
+    session: Option<Extension<BrowserSession>>,
+    csrf: Option<Extension<oteryn_web::csrf::Verified>>,
     Form(form): Form<TailForm>,
 ) -> Result<Response, Response> {
     authorize(&console, actor).await?;
+    let (Some(Extension(session)), Some(_)) = (session, csrf) else {
+        return Err(Error::Denied.into_response());
+    };
     let language = if form.lang == "en" { "en" } else { "pl" };
     let scope = target(&form.target).map_err(IntoResponse::into_response)?;
     let params = tail_params(OffsetDateTime::now_utc()).map_err(IntoResponse::into_response)?;
@@ -198,6 +202,12 @@ impl LogPage {
         self.last_update = last.and_then(|at| at.format(&Rfc3339).ok());
     }
 
+    fn has_selected_target(&self) -> bool {
+        self.targets
+            .iter()
+            .any(|(value, _)| value == &self.selected)
+    }
+
     fn columns(&self) -> impl Iterator<Item = String> {
         COLUMNS
             .iter()
@@ -252,20 +262,23 @@ fn verified_tail(
     Ok(VerifiedTail { completed, rows })
 }
 
+// Read timestamp and scope from the audit of a previously verified receipt.
 async fn last_verified(
     pool: &PgPool,
     actor: Uuid,
-    scope: &Target,
-) -> Result<Option<OffsetDateTime>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT max((after->>'completed_at')::timestamptz)
+    scope: Option<&Target>,
+) -> Result<Option<(sqlx::types::Json<Target>, OffsetDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT after->'scope', (after->>'completed_at')::timestamptz AS completed
          FROM audit_log
-         WHERE actor=$1 AND action='console.viewed' AND target=$2 AND after->'scope'=$3",
+         WHERE actor=$1 AND action='console.viewed' AND target=$2
+           AND ($3::jsonb IS NULL OR after->'scope'=$3)
+         ORDER BY completed DESC NULLS LAST LIMIT 1",
     )
     .bind(actor)
     .bind(OPERATION)
-    .bind(json!(scope))
-    .fetch_one(pool)
+    .bind(scope.map(sqlx::types::Json))
+    .fetch_optional(pool)
     .await
 }
 
@@ -309,7 +322,7 @@ async fn page<P: Permissions>(
         lang: language,
         nav: navigation(&console.permissions, actor, language).await,
         targets: vec![],
-        selected: selection.target.unwrap_or_default(),
+        selected: selection.target.clone().unwrap_or_default(),
         csrf: String::new(),
         poll: None,
         state: "unavailable",
@@ -339,11 +352,21 @@ async fn page<P: Permissions>(
                 .map_err(|_| Error::Unavailable.into_response())?;
         }
     }
-    if !view.selected.is_empty() {
-        let scope = target(&view.selected).map_err(IntoResponse::into_response)?;
-        let last = last_verified(&console.pool, actor.account, &scope)
+    let scope = selection
+        .target
+        .as_deref()
+        .map(target)
+        .transpose()
+        .map_err(IntoResponse::into_response)?;
+    let previous = if enabled || scope.is_some() {
+        last_verified(&console.pool, actor.account, scope.as_ref())
             .await
-            .map_err(|_| Error::Unavailable.into_response())?;
+            .map_err(|_| Error::Unavailable.into_response())?
+    } else {
+        None
+    };
+    if let Some(scope) = scope {
+        let last = previous.map(|(_, completed)| completed);
         let mut result = Err("unavailable");
         if enabled && let Some(id) = selection.request.filter(|id| id.get_version_num() == 7) {
             let receipt = scoped_result(&console.channel, actor.account, &scope, id).await;
@@ -371,6 +394,11 @@ async fn page<P: Permissions>(
             );
         }
         view.show_result(result, last);
+    } else if let Some((sqlx::types::Json(scope), completed)) = previous
+        && let Some((kind, id)) = scoped(&scope)
+    {
+        view.selected = format!("{kind}:{id}");
+        view.show_result(Err("unavailable"), Some(completed));
     }
     Ok(oteryn_web::render(&view))
 }

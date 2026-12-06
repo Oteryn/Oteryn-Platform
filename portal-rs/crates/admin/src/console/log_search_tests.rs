@@ -26,38 +26,35 @@ fn log_page() -> LogPage {
     }
 }
 
-fn receipt(fixture: &Value, completed: OffsetDateTime) -> Phase2Result {
-    Phase2Result::Succeeded {
-        target: serde_json::from_value(fixture["request"]["target"].clone()).unwrap(),
+fn receipt(fixture: &Value, completed: OffsetDateTime) -> Result<Phase2Result, serde_json::Error> {
+    Ok(Phase2Result::Succeeded {
+        target: serde_json::from_value(fixture["request"]["target"].clone())?,
         params: fixture["request"]["params"].clone(),
         value: fixture["result"].clone(),
         completed,
-    }
+    })
 }
 
-async fn base_log_route() -> StatusCode {
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgres://unused@localhost/unused")
-        .unwrap();
+async fn base_log_route() -> Result<StatusCode, Box<dyn std::error::Error>> {
+    let pool =
+        sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused@localhost/unused")?;
     let channel = StoredChannel::with_phase2_test_config(
         pool.clone(),
         crate::control::Phase2Allowlist::default(),
     );
-    configured_routes(pool, true, channel)
+    Ok(configured_routes(pool, true, channel)
         .oneshot(
             axum::http::Request::builder()
                 .uri("/console/monitoring/logs")
-                .body(axum::body::Body::empty())
-                .unwrap(),
+                .body(axum::body::Body::empty())?,
         )
-        .await
-        .unwrap()
-        .status()
+        .await?
+        .status())
 }
 
 #[tokio::test]
 async fn adm3_log_search_stays_within_redacted_result() -> TestResult {
-    assert_ne!(base_log_route().await, StatusCode::NOT_FOUND);
+    assert_ne!(base_log_route().await?, StatusCode::NOT_FOUND);
     let valid: Value = serde_json::from_str(VALID)?;
     let invalid: Value = serde_json::from_str(INVALID)?;
     let now = OffsetDateTime::parse("2026-11-05T12:00:00Z", &Rfc3339)?;
@@ -65,7 +62,9 @@ async fn adm3_log_search_stays_within_redacted_result() -> TestResult {
 
     // The lane uses the pinned request's time window and changes only the tail size.
     let mut expected = valid["request"]["params"].clone();
-    let expected = expected.as_object_mut().unwrap();
+    let expected = expected
+        .as_object_mut()
+        .ok_or("missing signed parameters")?;
     expected.remove("level");
     expected.insert("limit".into(), json!(100));
     assert_eq!(tail_params(now)?, Value::Object(expected.clone()));
@@ -73,11 +72,11 @@ async fn adm3_log_search_stays_within_redacted_result() -> TestResult {
         let scope = target(selector)?;
         let mut fixture = valid.clone();
         fixture["request"]["target"] = json!(scope);
-        assert!(verified_tail(receipt(&fixture, now), &scope, now).is_ok());
+        assert!(verified_tail(receipt(&fixture, now)?, &scope, now).is_ok());
     }
     let mut view = log_page();
     view.selected = "node:<scope>".into();
-    view.show_result(verified_tail(receipt(&valid, now), &scope, now), None);
+    view.show_result(verified_tail(receipt(&valid, now)?, &scope, now), None);
     let html = view.render()?;
     assert!(html.contains("<td>queue_full</td>"));
     assert!(html.contains("<td>oteryn-game-server</td>"));
@@ -85,18 +84,16 @@ async fn adm3_log_search_stays_within_redacted_result() -> TestResult {
     assert!(!html.contains("node:<scope>"));
     assert!(html.contains("id=\"log-lines\""));
     let search = html
-        .split("id=\"log-search\"")
-        .nth(1)
-        .unwrap()
-        .split('>')
-        .next()
-        .unwrap();
+        .split_once("id=\"log-search\"")
+        .and_then(|(_, attributes)| attributes.split_once('>'))
+        .ok_or("missing search input")?
+        .0;
     assert!(!search.contains("name="));
     assert!(SCRIPT.contains("cell.textContent"));
     assert!(!SCRIPT.contains("innerHTML"));
     assert!(!SCRIPT.contains("fetch("));
     view.show_result(
-        verified_tail(receipt(&invalid, now), &scope, now),
+        verified_tail(receipt(&invalid, now)?, &scope, now),
         Some(now),
     );
     let html = view.render()?;
@@ -107,7 +104,7 @@ async fn adm3_log_search_stays_within_redacted_result() -> TestResult {
 
 #[tokio::test]
 async fn adm3_log_tail_unavailable_shows_last_verified_update() -> TestResult {
-    assert_ne!(base_log_route().await, StatusCode::NOT_FOUND);
+    assert_ne!(base_log_route().await?, StatusCode::NOT_FOUND);
     let valid: Value = serde_json::from_str(VALID)?;
     let now = OffsetDateTime::parse("2026-11-05T12:00:00Z", &Rfc3339)?;
     let scope = target("node:node-1")?;
@@ -123,7 +120,7 @@ async fn adm3_log_tail_unavailable_shows_last_verified_update() -> TestResult {
         assert!(!html.contains("id=\"log-lines\""));
     }
     let stale = now - time::Duration::minutes(1);
-    view.show_result(verified_tail(receipt(&valid, stale), &scope, now), None);
+    view.show_result(verified_tail(receipt(&valid, stale)?, &scope, now), None);
     let html = view.render()?;
     assert!(html.contains("<time datetime=\"2026-11-05T11:59:00Z\">"));
     assert!(!html.contains("queue_full"));
@@ -142,7 +139,7 @@ fn adm3_log_changed_scope_cannot_display_receipt() -> TestResult {
     for selector in ["node:node-2", "world:node-1"] {
         let scope = target(selector)?;
         assert!(matches!(
-            verified_tail(receipt(&valid, now), &scope, now),
+            verified_tail(receipt(&valid, now)?, &scope, now),
             Err("unavailable")
         ));
     }
@@ -166,7 +163,7 @@ impl Permissions for Grants {
 }
 
 #[tokio::test]
-async fn adm3_log_wrong_role_cannot_read_logs_or_script() -> TestResult {
+async fn adm3_log_wrong_role_cannot_read_or_submit_tail() -> TestResult {
     let pool =
         sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused@localhost/unused")?;
     let actor = CheckContext {
@@ -190,10 +187,23 @@ async fn adm3_log_wrong_role_cannot_read_logs_or_script() -> TestResult {
             permissions: Grants(grant),
         })
         .layer(Extension(actor));
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post(PATH)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("_csrf=unverified&lang=en&target=node%3Anode-1"))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
         for path in [PATH, "/console/monitoring/logs.js"] {
             let response = router
                 .clone()
-                .oneshot(Request::builder().uri(format!("{path}?lang=en")).body(Body::empty())?)
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("{path}?lang=en"))
+                        .body(Body::empty())?,
+                )
                 .await?;
             assert_eq!(response.status(), status);
             if path == PATH && status == StatusCode::OK {
@@ -202,5 +212,52 @@ async fn adm3_log_wrong_role_cannot_read_logs_or_script() -> TestResult {
             }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_log_tail_timestamp_is_actor_and_scope_bound() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = crate::console::tests::Db::new()
+        .await
+        .ok_or("PostgreSQL required")?;
+    let actor = CheckContext {
+        account: Uuid::now_v7(),
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: None,
+    };
+    let other_actor = Uuid::now_v7();
+    let scope = target("world:w-antica")?;
+    let other_scope = target("node:node-1")?;
+    let latest = OffsetDateTime::parse("2026-11-05T12:00:00Z", &Rfc3339)?;
+    let older = latest - time::Duration::minutes(1);
+    for completed in [latest, older] {
+        record_console_view(
+            &db.pool,
+            actor,
+            Uuid::now_v7(),
+            OPERATION,
+            json!({"scope": scope, "completed_at": completed.format(&Rfc3339)?}),
+        )
+        .await?;
+    }
+    for selector in [Some(&scope), None] {
+        let (sqlx::types::Json(saved), stamp) = last_verified(&db.pool, actor.account, selector)
+            .await?
+            .ok_or("missing verified update")?;
+        assert_eq!(saved, scope);
+        assert_eq!(stamp, latest);
+    }
+    assert!(
+        last_verified(&db.pool, actor.account, Some(&other_scope))
+            .await?
+            .is_none()
+    );
+    assert!(
+        last_verified(&db.pool, other_actor, Some(&scope))
+            .await?
+            .is_none()
+    );
     Ok(())
 }

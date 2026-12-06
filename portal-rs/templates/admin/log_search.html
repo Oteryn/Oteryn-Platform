@@ -25,7 +25,7 @@
     <div class="op-field">
       <label for="target">{{ self.tr("report-target") }}</label>
       <select id="target" class="op-input" name="target" required>
-        <option value="" disabled{% if selected.is_empty() %} selected{% endif %}>{{ self.tr("report-select-target") }}</option>
+        <option value="" disabled{% if !self.has_selected_target() %} selected{% endif %}>{{ self.tr("report-select-target") }}</option>
         {% for (value, label) in targets %}<option value="{{ value }}"{% if *value == selected %} selected{% endif %}>{{ label }}</option>{% endfor %}
       </select>
     </div>
