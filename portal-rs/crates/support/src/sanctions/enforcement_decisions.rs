@@ -62,6 +62,7 @@ struct Publication {
     intent: Option<Intent>,
     operation_id: Uuid,
     prior_revision: Option<i64>,
+    resolve_staff_revision: bool,
 }
 
 impl Publication {
@@ -71,7 +72,17 @@ impl Publication {
             intent,
             operation_id: Uuid::now_v7(),
             prior_revision: state.command_revision,
+            resolve_staff_revision: true,
         }
+    }
+
+    fn dispatch(&self, enabled: bool) -> Result<Option<Intent>, Error> {
+        if self.intent.is_some() && self.prior_revision.is_some() && !enabled {
+            return Err(Error::Unavailable);
+        }
+        Ok(self.intent.filter(|intent| {
+            enabled && (*intent == Intent::Apply || self.prior_revision.is_some())
+        }))
     }
 }
 
@@ -645,6 +656,7 @@ impl Service {
                 operation_id: input.operation,
                 // A rejected command can leave Game at an earlier revision.
                 prior_revision: Some(game_revision),
+                resolve_staff_revision: false,
             },
             decided_at_ms,
         )
@@ -674,9 +686,7 @@ impl Service {
         };
         let enabled = publication.profiles.enabled(profile);
         let prior = publication.prior_revision;
-        let dispatch = publication
-            .intent
-            .filter(|intent| enabled && (*intent == Intent::Apply || prior.is_some()));
+        let dispatch = publication.dispatch(enabled)?;
         if publication.intent.is_some() {
             state.local_only = dispatch.is_none();
         }
@@ -707,6 +717,16 @@ impl Service {
             state.publish(tx, kind).await?;
         }
         if let Some(intent) = dispatch {
+            let prior = if publication.resolve_staff_revision && prior.is_some() {
+                Some(
+                    enforcement::staff_correction_revision(tx, state.id)
+                        .await?
+                        .filter(|revision| *revision > 0)
+                        .ok_or(Error::Conflict)?,
+                )
+            } else {
+                prior
+            };
             let timed = matches!(intent, Intent::Apply | Intent::Replace);
             let command = Command {
                 operation_id: publication.operation_id,
@@ -750,7 +770,6 @@ impl Service {
         if state.revoked || staff_version(state.revision, workflow_version)? != version {
             return Err(Error::Conflict);
         }
-        self.require_staff_revocation_available(&state)?;
         let before = state.audit();
         state.revoked = true;
         let decided_at_ms = decision_time(tx).await?;
@@ -826,7 +845,6 @@ impl Service {
         let before = state.audit();
         let revoke = status == Status::Accepted && !state.revoked;
         if revoke {
-            self.require_staff_revocation_available(&state)?;
             state.revoked = true;
         }
         let decided_at_ms = decision_time(tx).await?;
@@ -852,18 +870,6 @@ impl Service {
             "decision": state.audit(), "appeal_status": appeal_status, "lock_version": version
         });
         Ok(Some((owner, before, after)))
-    }
-
-    fn require_staff_revocation_available(&self, state: &Decision) -> Result<(), Error> {
-        let profile = match state.profile.as_str() {
-            "MUTE" => Profile::Mute,
-            "JAIL" => Profile::Jail,
-            _ => return Err(Error::Unavailable),
-        };
-        if state.command_revision.is_some() && !self.enforcement_profiles.enabled(profile) {
-            return Err(Error::Unavailable);
-        }
-        Ok(())
     }
 }
 
@@ -984,4 +990,30 @@ async fn change_appeal(
             crate::appeals::Error::Database(error) => Error::Storage(error),
             _ => Error::Unavailable,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_correction_dispatch_requires_enabled_profile_after_publication() {
+        for intent in [Intent::Replace, Intent::Revoke] {
+            let mut publication = Publication {
+                profiles: Profiles::default(),
+                intent: Some(intent),
+                operation_id: Uuid::now_v7(),
+                prior_revision: Some(1),
+                resolve_staff_revision: true,
+            };
+            assert!(matches!(
+                publication.dispatch(false),
+                Err(Error::Unavailable)
+            ));
+            assert!(matches!(publication.dispatch(true), Ok(Some(result)) if result == intent));
+            publication.prior_revision = None;
+            assert!(matches!(publication.dispatch(false), Ok(None)));
+            assert!(matches!(publication.dispatch(true), Ok(None)));
+        }
+    }
 }

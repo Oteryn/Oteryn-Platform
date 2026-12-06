@@ -332,23 +332,46 @@ async fn exercise_corrections(pool: &PgPool) -> TestResult {
     ));
     tx.rollback().await?;
 
-    // A local correction while the profile is off advances only the Platform revision.
-    let local = service
-        .with_enforcement_profiles(Profiles::default())
-        .decide_enforcement(
-            context,
-            Uuid::now_v7(),
-            EnforcementAction::Replace {
-                current: crate::sanctions::EnforcementVersion {
-                    sanction_stream_id: stream,
-                    revision: 2,
-                },
-                terms,
-            },
-        )
+    let edit = oteryn_admin::support::Command::CharacterSanction {
+        create: false,
+        status: "active".into(),
+        target: account,
+        character_id: character,
+        profile: oteryn_admin::support::EnforcementProfile::Mute,
+        reason_code: None,
+        public_reason: terms.public_reason.into(),
+        moderator_notes: String::new(),
+        effective_at: terms.effective_at_ms / 1_000,
+        expires_at: terms.expires_at_ms / 1_000,
+    };
+    let unavailable = service
+        .clone()
+        .with_enforcement_profiles(Profiles::default());
+    let mut tx = pool.begin().await?;
+    assert!(matches!(
+        unavailable
+            .staff_update_typed(&mut tx, context, (stream, 2), 1, &edit)
+            .await,
+        Err(crate::sanctions::Error::Unavailable)
+    ));
+    tx.rollback().await?;
+
+    // Retrying with dispatch enabled still sees Platform revision 2, but
+    // the new command must fence against Game's surviving revision 1.
+    let mut tx = pool.begin().await?;
+    service
+        .staff_update_typed(&mut tx, context, (stream, 2), 1, &edit)
         .await?;
-    assert_eq!(local.revision, 3);
-    submit(&browser, pool, &target, revocation(replace_position)).await?;
+    tx.commit().await?;
+    store_active_receipt(pool, stream, 3, 1, "REJECTED", "STALE_REVISION").await?;
+    let (staff_replace, staff_position): (Uuid, i64) = sqlx::query_as(
+        "SELECT operation_id,position FROM support_enforcement_commands
+         WHERE sanction_stream_id=$1 AND decision_revision=3",
+    )
+    .bind(stream)
+    .fetch_one(pool)
+    .await?;
+    submit(&browser, pool, &target, revocation(staff_position)).await?;
 
     let state: (i64, Option<i64>, bool) = sqlx::query_as(
         "SELECT revision,command_revision,revoked FROM support_enforcement_decisions WHERE id=$1",
@@ -376,6 +399,7 @@ async fn exercise_corrections(pool: &PgPool) -> TestResult {
         commands,
         [
             (replace, stream, "REPLACE".into(), 2, Some(1), 9),
+            (staff_replace, stream, "REPLACE".into(), 3, Some(1), 9),
             (revoke, stream, "REVOKE".into(), 4, Some(1), 9),
         ]
     );

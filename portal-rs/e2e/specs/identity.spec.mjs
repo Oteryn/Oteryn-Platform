@@ -1,6 +1,7 @@
 import { test, expect } from '../fixtures.mjs';
 import { register, login, logout, submit, csrfRejected, mailLink, seedPasswordRange } from '../helpers.mjs';
 import * as OTPAuth from 'otpauth';
+import { recordedPrincipals } from '../ledger/record.mjs';
 
 test('registration, mail verification, wrong password, login, logout, reset and single-use link',async({page},info)=>{
  const lang=info.project.metadata.locale;
@@ -29,7 +30,14 @@ test('registration, mail verification, wrong password, login, logout, reset and 
  await expect(page).toHaveURL(/login/);
  await login(page,lang,{...account,password:next});
  await expect(page).not.toHaveURL(/login/);
+ const logoutRoute = '/{lang}/logout';
+ const earlier = await recordedPrincipals(info, logoutRoute, 'POST');
  await logout(page,lang);
+ const recorded = await recordedPrincipals(info, logoutRoute, 'POST');
+ expect(recorded.slice(earlier.length)).toEqual([
+  { actor: ['player'], credential: 'session', status: 403 },
+  { actor: ['player'], credential: 'session', status: 302 },
+ ]);
  await page.goto(link);
  const replay = await seedPasswordRange('replay');
  await submit(page,'main form',{email:account.email,password:replay,password_confirmation:replay});

@@ -331,6 +331,41 @@ pub struct Recorded {
     pub command_digest: String,
 }
 
+async fn latest_command(
+    tx: &mut Transaction<'_, Postgres>,
+    stream: Uuid,
+) -> Result<Option<sqlx::postgres::PgRow>, sqlx::Error> {
+    sqlx::query("SELECT c.decision_revision,c.intent,c.profile,c.account_id,c.character_id,
+            (convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint AS refused_high_water
+        FROM support_enforcement_commands c
+        LEFT JOIN support_enforcement_current_results r
+          ON r.operation_id=c.operation_id AND r.terminal AND r.state='REJECTED'
+        WHERE c.sanction_stream_id=$1 ORDER BY c.decision_revision DESC,c.position DESC LIMIT 1")
+        .bind(stream)
+        .fetch_optional(&mut **tx)
+        .await
+}
+
+fn accepted_correction_revision(row: &sqlx::postgres::PgRow) -> Result<i64, sqlx::Error> {
+    Ok(row
+        .try_get::<Option<i64>, _>("refused_high_water")?
+        .unwrap_or(row.try_get("decision_revision")?))
+}
+
+/// Resolve the Game revision while holding the same lock used by receipt ingestion
+/// and journal publication. The caller retains the lock through append and commit.
+pub(super) async fn staff_correction_revision(
+    tx: &mut Transaction<'_, Postgres>,
+    stream: Uuid,
+) -> Result<Option<i64>, sqlx::Error> {
+    lock_publication(tx).await?;
+    latest_command(tx, stream)
+        .await?
+        .as_ref()
+        .map(accepted_correction_revision)
+        .transpose()
+}
+
 /// Append one command to the journal, in the caller's decision transaction
 /// (§6.1). The caller has authorized the decision and owns commit/rollback.
 ///
@@ -366,15 +401,7 @@ pub async fn record(
     if taken {
         return Err(Error::Conflict);
     }
-    let latest = sqlx::query("SELECT c.decision_revision,c.intent,c.profile,c.account_id,c.character_id,
-            (convert_from(r.result,'UTF8')::jsonb->>'accepted_decision_revision')::bigint AS refused_high_water
-        FROM support_enforcement_commands c
-        LEFT JOIN support_enforcement_current_results r
-          ON r.operation_id=c.operation_id AND r.terminal AND r.state='REJECTED'
-        WHERE c.sanction_stream_id=$1 ORDER BY c.decision_revision DESC,c.position DESC LIMIT 1")
-        .bind(command.sanction_stream_id)
-        .fetch_optional(&mut **tx)
-        .await?;
+    let latest = latest_command(tx, command.sanction_stream_id).await?;
     match latest {
         None if command.intent != Intent::Apply => return Ok(None),
         None => {}
@@ -394,9 +421,7 @@ pub async fn record(
                 Intent::Replace | Intent::Revoke => {
                     // A rejected request may leave Game on the previous decision.
                     // The next operation advances the journal but fences on Game's receipt.
-                    let high_water = row
-                        .try_get::<Option<i64>, _>("refused_high_water")?
-                        .unwrap_or(current);
+                    let high_water = accepted_correction_revision(&row)?;
                     command.decision_revision > current
                         && command.prior_decision_revision == Some(high_water)
                 }

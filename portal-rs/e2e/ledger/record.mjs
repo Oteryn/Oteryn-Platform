@@ -105,17 +105,19 @@ function formAction(url, method, contentType, body, referer) {
 const directory = process.env.PORTAL_E2E_LEDGER_HITS ??
   fileURLToPath(new URL('../test-results/ledger/', import.meta.url));
 const testDirectory = fileURLToPath(new URL('../', import.meta.url));
-const sessionCookie = /(?:^|;\s*)__Host-oteryn_session=([^;]+)/;
+const sessionCookieName = '__Host-oteryn_session';
+const sessionCookie = new RegExp(`(?:^|;\\s*)${sessionCookieName}=([^;]+)`);
 const attempts = new WeakMap();
 let database;
 
-async function sessionActor(token) {
+const sessionHash = token => createHash('sha256').update(token).digest();
+
+async function sessionActor(hash) {
   if (!database) {
     database = pool();
     database.options.allowExitOnIdle = true;
     database.options.max = 2;
   }
-  const hash = createHash('sha256').update(token).digest();
   const { rows } = await database.query(`
     SELECT s.account_id, ARRAY(SELECT r.key FROM account_roles ar JOIN roles r ON r.id = ar.role_id
                  WHERE ar.account_id = s.account_id ORDER BY r.key) AS roles
@@ -163,7 +165,14 @@ async function attribute(hit, headers) {
     return;
   }
   try {
-    hit.row.actor = await sessionActor(token);
+    const hash = sessionHash(token);
+    const snapshot = hit.sessionBeforeDispatch;
+    hit.row.actor = snapshot?.hash.equals(hash) && snapshot.actor !== null
+      ? snapshot.actor
+      : await sessionActor(hash);
+    if (hit.row.actor === null && hit.sessionSnapshotFailed) {
+      hit.attempt.errors.add('session actor lookup');
+    }
   } catch {
     hit.attempt.errors.add('session actor lookup');
   }
@@ -276,7 +285,7 @@ export function installRecorder() {
     return submissions;
   };
   playwright._instrumentation.addListener({
-    runAfterCreateBrowserContext(context) {
+    async runAfterCreateBrowserContext(context) {
       watchApi(context.request);
       const pageForms = new WeakMap();
       context.on('page', page => {
@@ -293,6 +302,29 @@ export function installRecorder() {
         if (hit) hit.resourceType = request.resourceType();
         browserRequests.set(request, hit);
       });
+      await context.route(url => {
+        const attempt = currentAttempt();
+        return attempt && url.origin === new URL(attempt.info.project.use.baseURL).origin
+          && routes.some(route => route.match.test(url.pathname));
+      }, async route => {
+        const request = route.request();
+        const hit = browserRequests.get(request);
+        if (hit?.local && (request.isNavigationRequest() || !['GET', 'HEAD'].includes(request.method()))) {
+          // The route is paused before dispatch. Read the browser's session now
+          // and match it against the actual outgoing cookie once headers arrive.
+          try {
+            const cookies = await context.cookies(request.url());
+            const session = cookies.find(cookie => cookie.name === sessionCookieName);
+            if (session) {
+              const hash = sessionHash(session.value);
+              hit.sessionBeforeDispatch = { hash, actor: await sessionActor(hash) };
+            }
+          } catch {
+            hit.sessionSnapshotFailed = true;
+          }
+        }
+        await route.fallback();
+      });
       context.on('response', response => {
         const request = response.request();
         const hit = browserRequests.get(request);
@@ -300,7 +332,7 @@ export function installRecorder() {
         hit.row.status = response.status();
         if (!hit.local) return;
         // Chromium can leave raw headers pending for a preload abandoned on
-        // navigation. Start attribution once a response can become evidence.
+        // navigation. Read raw headers once a response can become evidence.
         captureActor(hit, request.allHeaders());
         if (!request.isNavigationRequest() || request.redirectedFrom()) return;
         hit.form = (async () => {

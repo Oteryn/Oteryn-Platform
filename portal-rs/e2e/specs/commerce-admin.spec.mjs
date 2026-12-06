@@ -315,7 +315,12 @@ test('payment staff reconciles without changing state and approves one full refu
     expect((await postAs(requester, requested.url, { ...requested.fields, target: intent })).status()).toBe(303);
     const id = refund.fields.request_id;
     const approval = formFor(`approvals/${id}`);
-    await expect(requester.locator(approval).getByRole('button')).toHaveCount(0);
+    await requester.reload();
+    const pending = requester.locator(approval);
+    await expect(pending).toBeVisible();
+    await expect(pending.getByRole('button')).toHaveCount(0);
+    const self = await readForm(pending);
+    expect((await postAs(requester, self.url, { ...self.fields, reason: 'refund_verified' })).status()).toBe(403);
     expect((await db.query('SELECT state FROM commerce_refunds WHERE operation_id=$1', [id])).rows).toEqual([]);
     await reviewer.goto(commerce);
     await reviewer.locator(approval).locator('select[name=reason]').selectOption('refund_verified');
