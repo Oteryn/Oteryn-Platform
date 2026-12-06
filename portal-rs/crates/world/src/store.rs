@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgPool, Postgres, QueryBuilder, Transaction};
 use uuid::Uuid;
 
 use crate::{
@@ -230,21 +230,54 @@ impl WorldStore {
         previous: Option<Uuid>,
         documents: &[Document],
     ) -> Result<(), WorldError> {
-        for document in documents {
-            sqlx::query(
-                "INSERT INTO world_entities (version_id, kind, key, data, publishable) VALUES ($1, $2, $3, $4, $5)",
-            )
+        Self::write_ready(tx, id, documents).await?;
+        switch_active(tx, id, previous).await?;
+        Ok(())
+    }
+
+    /// Write a ready version inside the staff caller's authorized audit transaction.
+    pub(crate) async fn stage_directory(
+        tx: &mut Transaction<'_, Postgres>,
+        source_commit: &str,
+        documents: &[Document],
+    ) -> Result<ImportReport, WorldError> {
+        validate_source_commit(source_commit)?;
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO world_versions (id, source_commit) VALUES ($1, $2)")
             .bind(id)
-            .bind(&document.kind)
-            .bind(&document.key)
-            .bind(&document.data)
-            .bind(document.publishable)
+            .bind(source_commit)
             .execute(&mut **tx)
             .await?;
+        Self::write_ready(tx, id, documents).await?;
+        Ok(ImportReport {
+            version_id: id,
+            source_commit: source_commit.into(),
+            status: VersionStatus::Ready,
+            document_count: documents.len() as i64,
+            errors: Vec::new(),
+        })
+    }
+
+    async fn write_ready(
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        documents: &[Document],
+    ) -> Result<(), WorldError> {
+        for batch in documents.chunks(500) {
+            let mut query = QueryBuilder::new(
+                "INSERT INTO world_entities (version_id, kind, key, data, publishable) ",
+            );
+            query.push_values(batch, |mut row, document| {
+                row.push_bind(id)
+                    .push_bind(&document.kind)
+                    .push_bind(&document.key)
+                    .push_bind(&document.data)
+                    .push_bind(document.publishable);
+            });
+            query.build().execute(&mut **tx).await?;
         }
         sqlx::query("UPDATE world_versions SET status = 'ready', document_count = $2, updated_at = now() WHERE id = $1")
             .bind(id).bind(documents.len() as i64).execute(&mut **tx).await?;
-        switch_active(tx, id, previous).await?;
         Ok(())
     }
 
