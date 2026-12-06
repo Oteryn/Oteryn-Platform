@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
+<body class="op-theme"><main class="op-panel op-stack">
+<h1>{{ title }}</h1>
+<nav><a href="/admin/world">{{ back }}</a></nav>
+<p>{{ source }} <code>{{ revision }}</code></p>
+{% if let Some(report) = staged %}
+<section class="op-stack">
+<h2>{{ ready }}</h2>
+<p>{{ records }} {{ report.document_count }}</p>
+<a href="/admin/world?version={{ report.version_id }}">{{ inspect }}</a>
+</section>
+{% endif %}
+{% if !issues.is_empty() %}
+<section class="op-stack">
+<h2>{{ rejected }}</h2>
+<ul>
+{% for issue in issues %}<li><code>{{ issue.file }}</code> <code>{{ issue.pointer }}</code> {{ issue.message }}</li>{% endfor %}
+</ul>
+</section>
+{% endif %}
+{% if staged.is_none() %}
+<form method="post" action="/admin/world/import">
+<input type="hidden" name="_csrf" value="{{ csrf }}">
+<button class="op-button">{{ submit }}</button>
+</form>
+{% endif %}
+</main></body></html>

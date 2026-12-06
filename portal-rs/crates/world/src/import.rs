@@ -12,6 +12,13 @@ use url::Url;
 
 use crate::{ImportConfig, ImportIssue, ImportMapping, SchemaScope, types::validate_label};
 
+/// The deployment supplies immutable, provenance-verified bytes for this revision.
+pub(crate) const PINNED_GAME_COMMIT: &str = "857f15f376907c592bb28d854fccff18a15cdf87";
+
+pub(crate) fn pinned_game_config() -> Result<ImportConfig, serde_json::Error> {
+    serde_json::from_str(include_str!("../config/game-857f15f3.json"))
+}
+
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RECORDS: usize = 100_000;
 
@@ -538,8 +545,7 @@ mod tests {
 
     #[test]
     fn copied_game_shard_validates_with_original_schema_and_nested_keys() {
-        let config: ImportConfig =
-            serde_json::from_str(include_str!("../config/game-857f15f3.json")).unwrap();
+        let config: ImportConfig = pinned_game_config().unwrap();
         let mapping = config
             .mappings
             .into_iter()

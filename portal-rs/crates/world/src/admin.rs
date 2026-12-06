@@ -1,9 +1,10 @@
 //! Staff-only presentation and publication controls for immutable world versions.
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use crate::{
-    WorldOptions, WorldStore,
+    ImportConfig, ImportIssue, ImportReport, WorldOptions, WorldStore,
     catalog::{self, CatalogStore, Source, review},
+    import::{self, PINNED_GAME_COMMIT},
 };
 use askama::Template;
 use axum::{
@@ -116,6 +117,20 @@ fn routes<A: AccountStateReader + 'static>(
         publication: native_publication,
     });
     let router = Router::new().route("/admin/world", get(page::<A>).post(change::<A>));
+    // The operator provides a read-only, provenance-verified export of PINNED_GAME_COMMIT.
+    // Filesystem paths and commit labels never come from the HTTP request.
+    let router =
+        match std::env::var_os("OTERYN_WORLD_PINNED_DIRECTORY").filter(|path| !path.is_empty()) {
+            Some(root) => router.merge(
+                Router::new()
+                    .route(
+                        "/admin/world/import",
+                        get(import_page::<A>).post(stage_import::<A>),
+                    )
+                    .layer(Extension(PathBuf::from(root))),
+            ),
+            None => router,
+        };
     let router = if native.publication && native.source.is_some() {
         router.route(
             "/admin/world/catalog/authorize",
@@ -131,6 +146,152 @@ fn routes<A: AccountStateReader + 'static>(
     };
     router.layer(Extension(native)).with_state(state)
 }
+#[derive(Template)]
+#[template(path = "world/import.html", config = "src/admin_askama.toml")]
+struct ImportPage {
+    lang: &'static str,
+    csrf: String,
+    revision: &'static str,
+    title: &'static str,
+    back: String,
+    source: String,
+    inspect: String,
+    submit: &'static str,
+    ready: &'static str,
+    rejected: &'static str,
+    records: &'static str,
+    staged: Option<ImportReport>,
+    issues: Vec<ImportIssue>,
+}
+
+impl ImportPage {
+    fn new(lang: &'static str, csrf: String) -> Self {
+        let (title, submit, ready, rejected, records) = if lang == "pl" {
+            (
+                "Import przypiętej wersji świata",
+                "Sprawdź i przygotuj wersję",
+                "Wersja gotowa do publikacji",
+                "Import odrzucony",
+                "Liczba rekordów",
+            )
+        } else {
+            (
+                "Import pinned world directory",
+                "Validate and stage version",
+                "Version ready to publish",
+                "Import rejected",
+                "Records validated",
+            )
+        };
+        Self {
+            lang,
+            csrf,
+            title,
+            submit,
+            ready,
+            rejected,
+            records,
+            revision: PINNED_GAME_COMMIT,
+            back: text(lang, "title"),
+            source: text(lang, "source"),
+            inspect: text(lang, "inspect"),
+            staged: None,
+            issues: Vec::new(),
+        }
+    }
+}
+
+const IMPORT_PERMISSION: Permission = Permission::ImportGameCatalogSnapshots;
+
+async fn prepare_import_page<A: AccountStateReader>(
+    s: &Panel<A>,
+    context: CheckContext,
+    session: BrowserSession,
+    headers: &HeaderMap,
+) -> Result<ImportPage, StatusCode> {
+    authorize(s, context, Permission::ViewGameCatalogSnapshots).await?;
+    authorize(s, context, IMPORT_PERMISSION).await?;
+    let csrf = session.csrf_token().await.map_err(unavailable)?;
+    Ok(ImportPage::new(locale(headers), csrf))
+}
+
+async fn import_page<A: AccountStateReader + 'static>(
+    State(s): State<Arc<Panel<A>>>,
+    Extension(context): Extension<CheckContext>,
+    Extension(session): Extension<BrowserSession>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let page = prepare_import_page(&s, context, session, &headers).await?;
+    Ok(oteryn_web::render(&page))
+}
+
+async fn stage_import<A: AccountStateReader + 'static>(
+    State(s): State<Arc<Panel<A>>>,
+    Extension(context): Extension<CheckContext>,
+    Extension(session): Extension<BrowserSession>,
+    Extension(root): Extension<PathBuf>,
+    Extension(_csrf): Extension<oteryn_web::csrf::Verified>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let page = prepare_import_page(&s, context, session, &headers).await?;
+    let config = import::pinned_game_config().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let result = validate_and_stage(&s, context, root, config).await?;
+    Ok(render_import_result(page, result))
+}
+
+fn render_import_result(
+    mut page: ImportPage,
+    result: Result<ImportReport, Vec<ImportIssue>>,
+) -> Response {
+    match result {
+        Ok(report) => {
+            page.staged = Some(report);
+            oteryn_web::render(&page)
+        }
+        Err(issues) => {
+            page.issues = issues;
+            oteryn_web::render_form_refusal(StatusCode::UNPROCESSABLE_ENTITY, &page)
+        }
+    }
+}
+
+async fn validate_and_stage<A: AccountStateReader>(
+    s: &Panel<A>,
+    context: CheckContext,
+    root: PathBuf,
+    config: ImportConfig,
+) -> Result<Result<ImportReport, Vec<ImportIssue>>, StatusCode> {
+    let documents = match tokio::task::spawn_blocking(move || import::validate_config(root, config))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        Ok(documents) => documents,
+        Err(issues) => return Ok(Err(issues)),
+    };
+    let mut tx = begin_mutation(s, context, IMPORT_PERMISSION).await?;
+    let report = WorldStore::stage_directory(&mut tx, PINNED_GAME_COMMIT, &documents)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    audit::append(
+        &mut tx,
+        Entry {
+            context: AuditContext {
+                actor: Some(context.account),
+                request_id: Uuid::now_v7(),
+            },
+            action: "world.import.staged",
+            target: &report.version_id.to_string(),
+            before: json!(null),
+            after: json!({"source_commit": report.source_commit, "document_count": report.document_count}),
+        },
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    recheck_mutation(s, &mut tx, context, IMPORT_PERMISSION).await?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(Ok(report))
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
@@ -1079,3 +1240,169 @@ mod pool_tests;
 #[cfg(test)]
 #[path = "last_wait_tests.rs"]
 mod last_wait_tests;
+
+#[cfg(test)]
+mod pinned_import_tests {
+    use super::*;
+    use oteryn_admin::rbac::{AccountState, AccountStateUnavailable};
+    use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
+    use std::path::Path;
+
+    type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    struct Active;
+    impl AccountStateReader for Active {
+        async fn state(&self, _: Uuid) -> Result<AccountState, AccountStateUnavailable> {
+            Ok(AccountState::Active)
+        }
+
+        async fn authenticated_in(
+            &self,
+            _: &mut sqlx::PgConnection,
+            context: CheckContext,
+        ) -> Result<bool, AccountStateUnavailable> {
+            Ok(context.mfa_verified)
+        }
+    }
+
+    fn panel(pool: PgPool) -> Panel<Active> {
+        Panel {
+            auth: Arc::new(Authorizer::new(pool.clone(), Active)),
+            pool,
+            enabled: true,
+        }
+    }
+
+    fn actor() -> CheckContext {
+        CheckContext {
+            account: Uuid::now_v7(),
+            require_staff_mfa: true,
+            mfa_verified: true,
+            session_proof: None,
+        }
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    fn config() -> ImportConfig {
+        ImportConfig {
+            mappings: vec![crate::ImportMapping {
+                path_glob: "content/synthetic/*.json".into(),
+                schema_file: "tools/content-schema/envelope.schema.json".into(),
+                kind: "synthetic-entry".into(),
+                key_field: "code".into(),
+                records_pointer: "/payload".into(),
+                schema_scope: crate::SchemaScope::Document,
+                hidden_when_true: Vec::new(),
+            }],
+            ..ImportConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_import_invalid_renders_report_without_staging() -> TestResult {
+        let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+        // A closed pool makes any attempt to write a staged version fail.
+        pool.close().await;
+        let result = validate_and_stage(&panel(pool), actor(), fixture("invalid"), config())
+            .await
+            .map_err(|status| format!("unexpected import status {status}"))?;
+        let response = render_import_result(ImportPage::new("en", String::new()), result);
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains("Import rejected"));
+        assert!(html.contains("content/synthetic/entries.json"));
+        assert!(html.contains("/payload/0/weight"));
+        assert!(!html.contains("/admin/world?version="));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn postgres_stage_and_activation_require_separate_permissions() -> TestResult {
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+        let root = PgPool::connect(&url).await?;
+        let schema = format!("pinned_import_{}", Uuid::now_v7().simple());
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&root)
+            .await?;
+        let search_path = format!("SET search_path TO {schema}");
+        let pool = PgPoolOptions::new()
+            .after_connect(move |connection, _| {
+                let search_path = search_path.clone();
+                Box::pin(async move {
+                    sqlx::query(AssertSqlSafe(search_path))
+                        .execute(connection)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await?;
+        oteryn_db::migrate(&pool).await?;
+        let actor = actor();
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+            .bind(actor.account)
+            .execute(&pool)
+            .await?;
+        sqlx::query(
+            "DELETE FROM role_permissions WHERE permission='game_catalog.snapshots.activate'",
+        )
+        .execute(&pool)
+        .await?;
+
+        let panel = panel(pool.clone());
+        let store = WorldStore::new(pool.clone(), WorldOptions { enabled: true });
+        let rejected = validate_and_stage(&panel, actor, fixture("invalid"), config())
+            .await
+            .map_err(|status| format!("unexpected import status {status}"))?;
+        assert!(rejected.is_err());
+        let versions: i64 = sqlx::query_scalar("SELECT count(*) FROM world_versions")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(versions, 0);
+        let report = validate_and_stage(&panel, actor, fixture("valid"), config())
+            .await
+            .map_err(|status| format!("unexpected import status {status}"))?
+            .map_err(|issues| format!("unexpected validation errors: {issues:?}"))?;
+        assert_eq!(report.document_count, 2);
+        assert_eq!(
+            store.import_report(report.version_id).await?,
+            Some(report.clone())
+        );
+        assert_eq!(store.active_version_id().await?, None);
+
+        let publish = || ChangeForm {
+            action: "publish".into(),
+            version: report.version_id,
+            kind: None,
+            key: None,
+            allowed: None,
+            pl: None,
+            en: None,
+        };
+        assert_eq!(
+            mutate(&panel, actor, publish()).await,
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(store.active_version_id().await?, None);
+        sqlx::query("INSERT INTO role_permissions(role_id, permission) SELECT id,'game_catalog.snapshots.activate' FROM roles WHERE key='platform_admin'")
+            .execute(&pool)
+            .await?;
+        mutate(&panel, actor, publish())
+            .await
+            .map_err(|status| format!("publish failed: {status}"))?;
+        assert_eq!(store.active_version_id().await?, Some(report.version_id));
+
+        pool.close().await;
+        sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await?;
+        Ok(())
+    }
+}
