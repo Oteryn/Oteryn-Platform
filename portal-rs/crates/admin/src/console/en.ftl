@@ -434,3 +434,10 @@ integrity-login-volume = Platform successful logins (count per window)
 integrity-last-checked = Last checked
 commands-schedule-delivery-refused = Authorization expired or was revoked before delivery.
 commands-totp = Verify with an authenticator code
+
+adm3-d-title = Economy query charts
+adm3-d-unit-gold = Gold pieces
+adm3-d-unit-price = Gold pieces per item
+adm3-d-unit-items = Items
+adm3-d-unit-trades = Trades
+adm3-d-bar-scale = Bars share a scale within each unit. Labels show exact values.

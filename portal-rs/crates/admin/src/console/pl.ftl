@@ -436,3 +436,10 @@ integrity-login-volume = Udane logowania do Platformy (liczba w oknie)
 integrity-last-checked = Ostatnio sprawdzono
 commands-schedule-delivery-refused = Uprawnienia wygasły lub zostały cofnięte przed dostarczeniem polecenia.
 commands-totp = Potwierdź kodem z aplikacji uwierzytelniającej
+
+adm3-d-title = Wykresy zapytań ekonomicznych
+adm3-d-unit-gold = Sztuki złota
+adm3-d-unit-price = Sztuki złota za przedmiot
+adm3-d-unit-items = Przedmioty
+adm3-d-unit-trades = Transakcje
+adm3-d-bar-scale = Słupki mają wspólną skalę w obrębie każdej jednostki. Etykiety pokazują dokładne wartości.

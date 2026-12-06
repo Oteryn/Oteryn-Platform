@@ -26,6 +26,7 @@ mod analytics;
 mod character_creation;
 mod dashboard;
 mod database;
+mod economy_query_charts;
 pub(crate) mod integrity;
 mod integrity_rules;
 mod monitoring;
@@ -473,6 +474,15 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
         channel: channel.clone(),
         pool: pool.clone(),
     });
+    let query_charts = economy_query_charts::routes(Console {
+        enabled,
+        permissions: PgPermissions {
+            pool: pool.clone(),
+            accounts: web::PortalIdentity::configured(pool.clone()),
+        },
+        channel: channel.clone(),
+        pool: pool.clone(),
+    });
     routes(Console {
         enabled,
         permissions: PgPermissions {
@@ -486,6 +496,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     .merge(commands)
     .merge(live_worlds)
     .merge(reports)
+    .merge(query_charts)
     .merge(capabilities)
     .merge(world_ops)
     .merge(rules)
@@ -515,6 +526,18 @@ async fn navigation<P: Permissions>(
                 permission: panels::Permission::Staff(permission.as_str()),
             },
         );
+    }
+    if permissions
+        .check_report(context, economy_query_charts::PERMISSION)
+        .await
+        .is_ok()
+    {
+        let mut links = registry.links(Panel::Gm, language, |_| true);
+        links.push(panels::Link {
+            label: text(language, "adm3-d-title"),
+            url: format!("{}?lang={language}", economy_query_charts::PATH),
+        });
+        return links;
     }
     registry.links(Panel::Gm, language, |_| true)
 }
