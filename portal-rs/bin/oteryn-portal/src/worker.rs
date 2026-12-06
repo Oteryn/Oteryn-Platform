@@ -467,6 +467,7 @@ async fn run_until(
     registry: Registry,
     shutdown: impl Future<Output = ()>,
     progress_interval: Duration,
+    on_drain: impl FnOnce(),
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::pin!(shutdown);
     let mut progress_due = tokio::time::Instant::now();
@@ -489,6 +490,7 @@ async fn run_until(
                 if !claim_started.load(Ordering::Relaxed) {
                     return Ok(());
                 }
+                on_drain();
                 tracing::info!(name: "outbox_worker_drain_started", "outbox worker draining in-flight batch");
                 if let Ok(result) = tokio::time::timeout(registry.shutdown_budget, &mut batch).await {
                     result?;
@@ -942,7 +944,7 @@ pub async fn run(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let registry = configured(pool.clone()).await?;
     let shutdown = crate::shutdown_signal()?;
     tracing::info!("outbox worker started");
-    run_until(pool, registry, shutdown, Duration::from_secs(15)).await
+    run_until(pool, registry, shutdown, Duration::from_secs(15), || {}).await
 }
 impl Handler for oteryn_notify::Delivery {
     fn run<'a>(&'a self, job: &'a Job) -> HandlerFuture<'a> {
@@ -1393,6 +1395,7 @@ mod tests {
                 Registry::default(),
                 shutdown,
                 Duration::from_secs(15),
+                || {},
             ),
         )
         .await?;

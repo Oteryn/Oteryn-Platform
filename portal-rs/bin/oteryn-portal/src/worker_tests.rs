@@ -568,25 +568,13 @@ impl Handler for GatedHandler {
 
 #[tokio::test]
 async fn shutdown_drains_in_flight_job() -> TestResult {
-    use tracing::instrument::WithSubscriber;
-    use tracing_subscriber::{Layer, layer::SubscriberExt};
-
-    struct ObserveDrain(Arc<tokio::sync::Notify>);
-    impl<S: tracing::Subscriber> Layer<S> for ObserveDrain {
-        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-            if event.metadata().name() == "outbox_worker_drain_started" {
-                self.0.notify_one();
-            }
-        }
-    }
-
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let shutdown = tokio::sync::Notify::new();
-    let draining = Arc::new(tokio::sync::Notify::new());
+    let draining = tokio::sync::Notify::new();
     let mut registry = Registry::default();
     registry.register(
         "gated",
@@ -595,8 +583,14 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
             release: release.clone(),
         }),
     )?;
-    let subscriber = tracing_subscriber::registry().with(ObserveDrain(draining.clone()));
-    let worker = run_until(db.pool.clone(), registry, shutdown.notified(), Duration::from_millis(50)).with_subscriber(subscriber);
+    // Synchronize with the drain branch independently of tracing filters.
+    let worker = run_until(
+        db.pool.clone(),
+        registry,
+        shutdown.notified(),
+        Duration::from_millis(50),
+        || draining.notify_one(),
+    );
     let control = async {
         // Observe two distinct completed cycles before starting the gated job.
         let mut previous = None;
@@ -621,7 +615,7 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
         assert!(blocked >= completed);
         shutdown.notify_one();
         tokio::time::timeout(Duration::from_secs(3), draining.notified())
-            .await.map_err(|_| "worker did not emit drain event")?;
+            .await.map_err(|_| "worker did not enter the drain branch")?;
         assert_eq!(outbox::counts(&db.pool).await?.running, 1);
         let draining: OffsetDateTime = query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
             .fetch_one(&db.pool).await?;
@@ -1262,7 +1256,7 @@ async fn shutdown_budget_cancels_locked_topup_and_leaves_retryable_lease() -> Te
     };
     let (result, signalled) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            run_until(db.pool.clone(), registry, shutdown.notified(), Duration::from_millis(50)),
+            run_until(db.pool.clone(), registry, shutdown.notified(), Duration::from_millis(50), || {}),
             control
         )
     })
