@@ -3614,7 +3614,10 @@ async fn collection_evidence_requires_current_ownership_and_valid_character_id()
         &[BUYER],
     )
     .await;
-    assert!(matches!(read(other, character).await, Err(Error::Unavailable)));
+    assert!(matches!(
+        read(other, character).await,
+        Err(Error::Unavailable)
+    ));
     assert!(matches!(
         read(other, Uuid::now_v7()).await,
         Err(Error::Unavailable)
