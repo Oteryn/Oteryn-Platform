@@ -287,6 +287,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adm2_typed_motd_preserves_empty_text() -> Result<(), StatusCode> {
+        let op = control::commands::definitions()
+            .find(|op| op.name == "world.motd.set")
+            .ok_or(StatusCode::NOT_FOUND)?;
+        assert_eq!(
+            params(op.params_schema, [("param.text".into(), "".into())].into())?,
+            r#"{"text":""}"#,
+        );
+        Ok(())
+    }
+
+    #[test]
     fn adm2_integrity_typed_fields_cover_catalog() {
         for op in control::commands::definitions() {
             assert!(fields(op.params_schema).is_ok(), "{}", op.name);

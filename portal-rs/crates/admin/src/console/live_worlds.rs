@@ -286,12 +286,12 @@ async fn page<P: Permissions>(
     let mut sections = Vec::new();
     if selection.node.is_some() {
         authorize_read(&state, context, Operation::Node).await?;
-        sections.push(section(&state.channel, context, lang, &selection, Operation::Node).await);
+        sections.push(section(&state.channel, context, lang, &selection, Operation::Node).await?);
     } else {
         for op in [Operation::Worlds, Operation::Nodes] {
             match state.permissions.check(context, op).await {
                 Ok(()) => {
-                    sections.push(section(&state.channel, context, lang, &selection, op).await)
+                    sections.push(section(&state.channel, context, lang, &selection, op).await?)
                 }
                 Err(Error::Denied) => {}
                 Err(error) => return Err(error.into_response()),
@@ -360,7 +360,7 @@ async fn section(
     lang: &str,
     selection: &Selection,
     op: Operation,
-) -> ReadSection {
+) -> Result<ReadSection, Response> {
     let mut section = ReadSection {
         op,
         disabled: Some("live-worlds-no-read-agent"),
@@ -370,7 +370,7 @@ async fn section(
         next: None,
     };
     let Ok((agent, target)) = scope(channel, selection, op).await else {
-        return section;
+        return Ok(section);
     };
     if channel.signer.is_some() {
         section.disabled = None;
@@ -378,21 +378,29 @@ async fn section(
         section.disabled = Some("live-worlds-no-signer");
     }
     let Some(id) = selection.request(op) else {
-        return section;
+        return Ok(section);
     };
     let Ok(Some(request)) = channel
         .authorized_request(context.account, &agent, op.name(), &target, None, Some(id))
         .await
     else {
-        return section;
+        return Ok(section);
     };
     let verified = channel.verified_result(&agent, Some(&request)).await;
     if let Ok(Some(receipt)) = &verified
         && receipt.status == signer::Status::Succeeded
         && let Ok(rows) = rows(lang, selection, &agent.agent_id, op, &receipt.result.0)
     {
+        super::super::commands::audit_view(
+            &channel.pool,
+            context,
+            "console.topology.viewed",
+            &format!("{}:{}:{}", op.name(), agent.agent_id, id),
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
+        section.state = topology_status(op, &receipt.result.0);
         section.rows = rows;
-        section.state = "live-worlds-observed";
         section.observed_at.clone_from(&receipt.completed_at);
         section.next = receipt.result.0["next_cursor"].as_str().map(|_| id);
     } else {
@@ -415,7 +423,34 @@ async fn section(
             _ => "unavailable",
         };
     }
-    section
+    Ok(section)
+}
+
+fn topology_status(op: Operation, value: &Value) -> &'static str {
+    let incomplete = match op {
+        Operation::Worlds => value["worlds"].as_array().is_none_or(|worlds| {
+            worlds.is_empty()
+                || worlds
+                    .iter()
+                    .any(|world| world["channels"].as_array().is_none_or(Vec::is_empty))
+        }),
+        Operation::Nodes => value["nodes"]
+            .as_array()
+            .is_none_or(|nodes| nodes.is_empty() || nodes.iter().any(node_metrics_missing)),
+        Operation::Node => node_metrics_missing(value),
+        _ => false,
+    };
+    if incomplete {
+        "game-result-partial"
+    } else {
+        "live-worlds-observed"
+    }
+}
+
+fn node_metrics_missing(node: &Value) -> bool {
+    ["build", "memory_bytes"]
+        .iter()
+        .any(|key| node[key].as_str().is_none_or(str::is_empty))
 }
 
 fn rows(
@@ -430,7 +465,13 @@ fn rows(
     records
         .into_iter()
         .take(100)
-        .map(|record| {
+        .enumerate()
+        .map(|(index, record)| {
+            let entry = match op {
+                Operation::Nodes => &value["nodes"][index],
+                Operation::Worlds => &value["worlds"][index],
+                _ => value,
+            };
             let RecordName::Text(title) = record.name else {
                 return Err(StatusCode::BAD_GATEWAY);
             };
@@ -446,6 +487,19 @@ fn rows(
                     }
                     .url(lang, "")?,
                 )
+            } else if op == Operation::Worlds {
+                entry["world_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && !matches!(*id, "." | ".."))
+                    .map(|id| {
+                        let encoded = serde_urlencoded::to_string([("", id)])
+                            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                        Ok::<_, StatusCode>(format!(
+                            "/{lang}/admin/console/worlds/{}/ops",
+                            encoded.trim_start_matches('=').replace('+', "%20")
+                        ))
+                    })
+                    .transpose()?
             } else {
                 None
             };
@@ -454,6 +508,15 @@ fn rows(
                 .into_iter()
                 .map(|field| {
                     let value = match field.value {
+                        FieldValue::Text(value)
+                            if value.is_empty()
+                                || (matches!(op, Operation::Node | Operation::Nodes)
+                                    && field.label.key() == "cpu"
+                                    && entry["cpu_percent"].as_f64() == Some(0.0)
+                                    && node_metrics_missing(entry)) =>
+                        {
+                            text(lang, "unavailable")
+                        }
                         FieldValue::Text(value) => value,
                         FieldValue::Label(key) => text(lang, key),
                     };

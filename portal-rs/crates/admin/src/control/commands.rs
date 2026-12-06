@@ -11,6 +11,7 @@ use uuid::Uuid;
 #[path = "scheduled_commands.rs"]
 pub(super) mod scheduled;
 pub(crate) use scheduled::Schedule;
+pub(super) use scheduled::scheduled_drain_delivery_allowed;
 
 async fn load_intent<'e>(
     executor: impl sqlx::PgExecutor<'e>,
@@ -84,6 +85,7 @@ pub(crate) struct Commands {
     pub signer: Option<(std::sync::Arc<signer::KeyRing>, String)>,
     enabled: bool,
     agent_bindings: Option<Vec<crate::control_http::AgentBinding>>,
+    drain_bindings: Vec<crate::control_http::AgentBinding>,
 }
 
 impl Commands {
@@ -99,6 +101,7 @@ impl Commands {
             signer,
             enabled,
             agent_bindings: None,
+            drain_bindings: crate::control_http::configured_bindings().unwrap_or_default(),
         }
     }
 
@@ -212,6 +215,8 @@ impl Commands {
                             && binding.current_result_key(now).is_some()
                     })
                 })
+                && (op.name != "node.drain"
+                    || has_result_authority(&self.drain_bindings, agent, now))
                 && agent.advertised_operations.iter().any(|entry| {
                     entry.operation == op.name
                         && entry.operation_version == catalog::PHASE2_VERSION
@@ -280,14 +285,7 @@ impl Commands {
     }
 
     pub fn authorizer(&self) -> rbac::Authorizer<web::PortalIdentity> {
-        rbac::Authorizer::new(
-            self.pool.clone(),
-            web::PortalIdentity::configured(self.pool.clone()),
-        )
-        .with_game_flags(rbac::GamePermissionFlags {
-            enabled: true,
-            deploy: false,
-        })
+        command_authorizer(&self.pool)
     }
 
     pub async fn preview(
@@ -509,8 +507,10 @@ impl Commands {
         let now = OffsetDateTime::now_utc();
         let schedule = self.schedule(intent.id).await?;
         Ok(intent.pending_for(viewer, op.minimum, now)
-            && schedule.as_ref().is_none_or(Schedule::awaiting_approval)
-            && self.approval_preview(intent, schedule.as_ref()).await?.is_some())
+            && match &schedule {
+                Some(schedule) => self.reviewable_schedule(intent, schedule).await?,
+                None => self.approval_preview(intent, None).await?.is_some(),
+            })
     }
 
     /// Approval uses the same scope as submission. Serializing under the row
@@ -593,6 +593,8 @@ impl Commands {
         if intent.created_at + Duration::minutes(15) <= now {
             return Err(CommandError::Expired);
         }
+        self.require_drain_owner(&mut tx, op, &intent.target.0)
+            .await?;
         self.check_live_agent(&mut tx, op, &intent.target.0).await?;
         let mut reviewed_owner = None;
         let approval = match action {
@@ -672,7 +674,7 @@ impl Commands {
                 }
             }
         };
-        if op.minimum < signer::RiskClass::R3 || approval.is_some() {
+        if !requires_approval(op) || approval.is_some() {
             self.dispatch(&mut tx, &intent, op, approval, intent.id)
                 .await?;
             if let Some((agent, epoch)) = reviewed_owner {
@@ -700,7 +702,15 @@ impl Commands {
             let node = target.node_id.as_deref().ok_or(Error::InvalidInput)?;
             ownership_lock(tx, true).await?;
             let agents = self.store.agents_in(&mut **tx).await?;
-            drain_owner(&agents, node).ok_or(Error::Unavailable)?;
+            let owner = drain_owner(&agents, node).ok_or(Error::Unavailable)?;
+            if target
+                .world_id
+                .as_ref()
+                .is_some_and(|world| !owner.served_worlds.contains(world))
+                || self.disabled_reason(op, &agents, Some(target)).is_some()
+            {
+                return Err(Error::Unavailable);
+            }
         }
         Ok(())
     }
@@ -722,6 +732,14 @@ impl Commands {
             .clone();
         let reason = intent.reason.as_ref().ok_or(Error::Conflict)?.0.clone();
         let dry_run = id != intent.id;
+        if !dry_run
+            && op.name == "node.drain"
+            && approval
+                .as_ref()
+                .is_none_or(|a| a.approver == intent.requester)
+        {
+            return Err(Error::SelfApproval.into());
+        }
         let approved_by = approval.as_ref().map(|a| a.approver);
         let approvals: Vec<_> = approval.into_iter().collect();
         let wire_approvals = approvals
@@ -1000,16 +1018,19 @@ impl Intent {
     }
 
     pub fn pending_for(&self, account: Uuid, risk: signer::RiskClass, now: OffsetDateTime) -> bool {
-        risk == signer::RiskClass::R3
+        (risk == signer::RiskClass::R3 || self.operation == "node.drain")
             && self.requester != account
             && self.reason.is_some()
             && self.dispatched.is_none()
             && self.rejected_by.is_none()
             && self.created_at + Duration::minutes(15) > now
-            && self
-                .requester_evidence
-                .as_ref()
-                .is_some_and(|actor| fresh_step(actor.step_up_at.as_deref(), now))
+            && self.has_fresh_step(now)
+    }
+
+    fn has_fresh_step(&self, now: OffsetDateTime) -> bool {
+        self.requester_evidence
+            .as_ref()
+            .is_some_and(|actor| fresh_step(actor.step_up_at.as_deref(), now))
     }
 
     fn replayed(
@@ -1029,7 +1050,8 @@ impl Intent {
                 Err(Error::SelfApproval)
             }
             Action::Approve | Action::Reject
-                if risk != signer::RiskClass::R3 || self.reason.is_none() =>
+                if (risk != signer::RiskClass::R3 && self.operation != "node.drain")
+                    || self.reason.is_none() =>
             {
                 Err(Error::NotFound)
             }
@@ -1055,6 +1077,18 @@ pub(crate) fn offers_character_action(agent: &Agent, op: &catalog::GameOperation
         advertised.operation == op.name
             && advertised.operation_version == catalog::PHASE2_VERSION
             && advertised.kind == Kind::Command
+    })
+}
+
+pub(crate) fn has_result_authority(
+    bindings: &[crate::control_http::AgentBinding],
+    agent: &Agent,
+    now: i64,
+) -> bool {
+    bindings.iter().any(|binding| {
+        binding.agent_id == agent.agent_id
+            && binding.allows_agent_scope(agent)
+            && binding.current_result_key(now).is_some()
     })
 }
 
@@ -1114,6 +1148,18 @@ pub(crate) fn permissions(op: &catalog::GameOperation) -> Result<[Permission; 2]
 /// This command needs the verified world revision collected by the world wizard.
 pub(crate) fn generic_command(op: &catalog::GameOperation) -> bool {
     op.name != "world.state.set"
+}
+
+fn command_authorizer(pool: &PgPool) -> rbac::Authorizer<web::PortalIdentity> {
+    rbac::Authorizer::new(pool.clone(), web::PortalIdentity::configured(pool.clone()))
+        .with_game_flags(rbac::GamePermissionFlags {
+            enabled: true,
+            deploy: false,
+        })
+}
+
+pub(crate) fn requires_approval(op: &catalog::GameOperation) -> bool {
+    op.minimum == signer::RiskClass::R3 || op.name == "node.drain"
 }
 
 pub(crate) fn definitions() -> impl Iterator<Item = &'static catalog::GameOperation> {
@@ -1375,6 +1421,23 @@ pub(super) async fn refuse_invalid_result(
     if !console_command {
         return Ok(false);
     }
+    if request.operation == "node.drain" {
+        audit::append(
+            tx,
+            audit::Entry {
+                context: audit::AuditContext {
+                    actor: None,
+                    request_id: request.request_id,
+                },
+                action: "console.command.result_refused",
+                target: &request.request_id.to_string(),
+                before: json!({"status": request.status}),
+                after: json!({"status": request.status, "agent": result.agent_id}),
+            },
+        )
+        .await?;
+        return Ok(true);
+    }
     if request.status.permits(Status::Failed)
         || (request.status == Status::Expired
             && request.delivered_at.is_some()
@@ -1407,14 +1470,11 @@ pub(super) async fn refuse_invalid_result(
                 before: json!({"status": request.status}),
                 after: json!({"status": request.status, "agent": result.agent_id}),
             },
-            action: "console.command.result_refused",
-            target: &request.request_id.to_string(),
-            before: json!({"status": request.status}),
-            after: json!({"agent": result.agent_id}),
-        },
-    )
-    .await?;
-    Ok(true)
+        )
+        .await?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn invalid_success(request: &Request, result: &signer::ResultEnvelope) -> bool {

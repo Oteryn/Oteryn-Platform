@@ -853,6 +853,22 @@ async fn render<P: Permissions, C: Channel>(
             .as_ref()
             .and_then(|view| view.result.as_ref())
             .map(|result| result.request_id);
+        if view.as_ref().is_some_and(|view| view.result.is_some())
+            && matches!(
+                op,
+                Operation::Worlds | Operation::World | Operation::Nodes | Operation::Node
+            )
+        {
+            commands::audit_view_with_data(
+                &s.pool,
+                context,
+                "console.topology.viewed",
+                op.name(),
+                serde_json::json!({"agent": q.agent, "target": q.target, "request_id": q.request}),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
         let section = game_section(language, context.account, &q, *op, view, SystemTime::now());
         if let (Some(request_id), Some(_)) = (request_id, &section.observed_at) {
             record_console_view(

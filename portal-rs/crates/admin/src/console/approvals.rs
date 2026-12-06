@@ -39,7 +39,7 @@ async fn inbox(
 ) -> Result<Option<Inbox>, Error> {
     let auth = commands.authorizer();
     let mut operations = Vec::new();
-    for op in commands::definitions() {
+    for op in commands::definitions().filter(|op| commands::requires_approval(op)) {
         if commands.operation(op.name).is_ok()
             && super::commands::can_access(&auth, actor, op).await
         {
@@ -100,6 +100,17 @@ async fn inbox(
                 ),
             ));
         }
+    }
+    if !entries.is_empty() {
+        super::commands::audit_view_with_data(
+            &commands.pool,
+            actor,
+            "console.command.inbox_viewed",
+            "commands/approvals",
+            serde_json::json!({"intents": entries.iter().map(|(id, _)| id).collect::<Vec<_>>() }),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
     }
     Ok(Some(Inbox {
         heading: super::text(lang, "commands-inbox-heading"),

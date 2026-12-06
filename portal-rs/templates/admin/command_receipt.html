@@ -71,6 +71,10 @@
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     {% if let Some(digest) = decision_digest %}<input type="hidden" name="review_digest" value="{{ digest }}">{% endif %}
     {% if let Some(value) = acknowledgement %}<label><input type="checkbox" name="acknowledge" value="{{ value }}" required> {{ self.label("commands-target-checked") }}</label>{% endif %}
+    {% if let Some(preview) = drain_preview_id %}
+    <input type="hidden" name="reviewed_intent" value="{{ id }}">
+    <input type="hidden" name="reviewed_preview" value="{{ preview }}">
+    {% endif %}
     <button class="op-button" name="action" value="approve">{% if is_scheduled %}{{ self.label("commands-schedule-approve") }}{% else %}{{ self.label("commands-approve") }}{% endif %}</button>
     {% if !is_scheduled %}<button class="op-button" name="action" value="reject">{{ self.label("commands-reject") }}</button>{% endif %}
   </form>

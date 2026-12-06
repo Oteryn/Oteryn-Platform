@@ -939,8 +939,8 @@ impl Store {
                          AND admission.action='console.query.admitted' AND admission.target<>a.agent_id))
                     OR (
                         NOT (r.kind='query' AND r.operation=ANY($4))
-                        AND (r.kind<>'query' OR NOT (r.operation=ANY($5))
-                             OR r.operation IN ('node.get','node.list') OR cardinality(a.served_worlds)>0)
+                        AND (r.kind<>'query' OR r.operation IN ('node.get', 'node.list') OR NOT (r.operation=ANY($5))
+                             OR cardinality(a.served_worlds)>0)
                         AND (r.target->>'world_id' IS NOT NULL OR r.target->>'node_id' IS NOT NULL)
                     )
                     OR (
@@ -1031,6 +1031,7 @@ impl Store {
                 Some(epoch),
             )
             .await?;
+            delivered.push(request);
         }
         tx.commit().await?;
         Ok(delivered)

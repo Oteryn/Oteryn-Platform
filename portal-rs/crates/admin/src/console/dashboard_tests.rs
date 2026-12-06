@@ -629,3 +629,40 @@ async fn game_freshness_uses_observed_time_and_marks_partial_or_unavailable() {
     assert!(missing.observed_at.is_none());
     assert!(missing.records.is_empty());
 }
+
+#[tokio::test]
+async fn postgres_topology_views_append_audit_before_disclosure() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::new().await.expect("PostgreSQL required");
+    let actor = db.staff().await;
+    let router = app(db.pool.clone(), actor, fixture(0), true, true);
+    for path in [
+        "/console/worlds?agent=agent-a&lang=en",
+        "/console/worlds?agent=agent-a&lang=en",
+        "/console/nodes?agent=agent-a&target=node-a&lang=en",
+    ] {
+        let response = get(router.clone(), path).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body(response).await.contains("fixture-healthy"));
+    }
+    let viewed: Vec<String> = sqlx::query_scalar(
+        "SELECT target FROM audit_log WHERE actor=$1 AND action='console.topology.viewed' ORDER BY target",
+    )
+    .bind(actor)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(viewed, ["node.get", "world.list", "world.list"]);
+
+    sqlx::query(
+        "ALTER TABLE audit_log ADD CONSTRAINT test_refuse_topology_view
+         CHECK (action <> 'console.topology.viewed') NOT VALID",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let response = get(router, "/console/worlds?agent=agent-a&lang=en").await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!body(response).await.contains("fixture-healthy"));
+    db.close().await;
+}

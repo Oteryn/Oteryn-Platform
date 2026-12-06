@@ -9,7 +9,7 @@
 <main class="op-panel op-stack">
   <nav class="op-row"><a href="/admin">{{ self.label("commands-staff") }}</a>
     <a href="/console/commands/history?lang={{ lang }}">{{ self.label("commands-history") }}</a>
-    <a href="/{{ lang }}/admin/console/worlds">{{ self.label("live-worlds-title") }}</a>
+    {% if worlds_visible %}<a href="/{{ lang }}/admin/console/worlds">{{ self.label("live-worlds-title") }}</a>{% endif %}
     <a href="/console/commands?lang=pl" lang="pl">Polski</a>
     <a href="/console/commands?lang=en" lang="en">English</a>
   </nav>
