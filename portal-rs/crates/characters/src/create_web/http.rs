@@ -18,6 +18,7 @@ use uuid::Uuid;
 #[derive(Clone, Default)]
 pub struct BrowserContext {
     pub account_id: Option<Uuid>,
+    pub session_hash: Option<Vec<u8>>,
     pub csrf_token: String,
     pub flash: Option<Flash>,
 }
@@ -258,7 +259,10 @@ where
         })
     });
     let result = match parsed {
-        Ok(input) => state.creation.submit(account, input).await,
+        Ok(input) => {
+            let hash = ctx.session_hash.as_deref().ok_or(StatusCode::FORBIDDEN)?;
+            state.creation.submit(account, hash, input).await
+        }
         Err(error) => Err(error),
     };
     match result {

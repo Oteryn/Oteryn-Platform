@@ -630,6 +630,9 @@ async fn mutate(
                             return Err(error.into());
                         }
                         Err(error) => {
+                            if !session.live_in(&mut tx).await? {
+                                return Err(Error::SignIn);
+                            }
                             tx.commit().await?;
                             return Err(error.into());
                         }
@@ -645,6 +648,9 @@ async fn mutate(
         }
         _ => return Err(Error::NotFound),
     };
+    if !session.live_in(&mut tx).await? {
+        return Err(Error::SignIn);
+    }
     tx.commit().await?;
     Ok(Redirect::to(&location).into_response())
 }

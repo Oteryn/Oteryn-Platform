@@ -286,9 +286,7 @@ pub(super) async fn store(
         scope(&mut tx, actor, true, ticket).await?
     } else {
         tickets.lock_account(&mut tx, actor).await?;
-        let status = scope(&mut tx, actor, false, ticket).await?;
-        crate::tickets::require_live_owner(session, &mut tx).await?;
-        status
+        scope(&mut tx, actor, false, ticket).await?
     };
     let original: Option<(Uuid, bool)> = sqlx::query_as(
         "SELECT id, mime_type=$4 AND content=$5
@@ -308,6 +306,7 @@ pub(super) async fn store(
         if !matches {
             return Err(Error::RequestKeyConflict.into());
         }
+        crate::tickets::require_live_owner(session, &mut tx).await?;
         tx.commit().await?;
         return Ok(id);
     }
@@ -366,6 +365,7 @@ pub(super) async fn store(
             .await
             .map_err(ticket_authority_error)?;
     }
+    crate::tickets::require_live_owner(session, &mut tx).await?;
     tx.commit().await?;
     Ok(id)
 }

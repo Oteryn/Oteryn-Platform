@@ -19,6 +19,7 @@ use super::{
 use crate::{Accounts, Bazaar, Currency, Flags, Form, Kind, Listing, NewListing, Reservations};
 pub use config::{Config, Fence};
 use oteryn_internal_api::canonical::{self, Value};
+use oteryn_web::session::BrowserSession;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool, Row};
 use std::sync::Arc;
@@ -285,7 +286,7 @@ impl Runtime {
         session_hash: [u8; 32],
         input: NewAuction,
     ) -> Result<Uuid, Error> {
-        self.create_auction(actor, session_hash, input, false).await
+        self.create_auction(actor, session_hash, input, None).await
     }
 
     async fn create_auction(
@@ -293,7 +294,7 @@ impl Runtime {
         actor: Uuid,
         session_hash: [u8; 32],
         input: NewAuction,
-        require_quote: bool,
+        browser: Option<&BrowserSession>,
     ) -> Result<Uuid, Error> {
         self.config.current()?;
         input.validate()?;
@@ -378,7 +379,7 @@ impl Runtime {
                 return Err(Error::Unavailable);
             }
             let amount = self.character_deposit_quote(&mut tx, actor).await?;
-            if require_quote
+            if browser.is_some()
                 && !super::listing_deposit::browser_quote_matches(
                     &mut tx,
                     actor,
@@ -426,6 +427,11 @@ impl Runtime {
         }
         self.stage_deposit(&mut tx, &stored, Some(session_hash))
             .await?;
+        if let Some(session) = browser
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(listing_id)
     }
@@ -529,6 +535,11 @@ impl Runtime {
         if row.currency == Currency::Gold {
             self.request_gold_bid(&mut tx, &row, actor, maximum, buyer_character, key)
                 .await?;
+            if let Some(hash) = session_hash
+                && !oteryn_db::live_browser_session(&mut tx, actor, hash).await?
+            {
+                return Err(Error::Denied);
+            }
             tx.commit().await?;
             return Ok(());
         }
@@ -617,6 +628,11 @@ impl Runtime {
             .await?;
         if outcome.leader == actor {
             sqlx::query("INSERT INTO bazaar_authority_destinations(listing_id,buyer,character_id) VALUES($1,$2,$3) ON CONFLICT(listing_id,buyer) DO UPDATE SET character_id=EXCLUDED.character_id").bind(listing).bind(actor).bind(buyer_character).execute(&mut *tx).await?;
+        }
+        if let Some(hash) = session_hash
+            && !oteryn_db::live_browser_session(&mut tx, actor, hash).await?
+        {
+            return Err(Error::Denied);
         }
         tx.commit().await?;
         Ok(())
@@ -762,10 +778,25 @@ impl Runtime {
         request: Uuid,
         action: &str,
     ) -> Result<(), Error> {
+        self.control_with_session(actor, hash, listing, request, action, None)
+            .await
+    }
+
+    async fn control_with_session(
+        &self,
+        actor: Uuid,
+        hash: [u8; 32],
+        listing: Uuid,
+        request: Uuid,
+        action: &str,
+        browser: Option<&BrowserSession>,
+    ) -> Result<(), Error> {
         self.config.current()?;
         id(&request.to_string())?;
         if action == "pay" {
-            return self.pay_auction(actor, hash, listing, request).await;
+            return self
+                .pay_auction(actor, hash, listing, request, browser)
+                .await;
         }
         if !matches!(action, "resume" | "cancel") {
             return Err(Error::Invalid);
@@ -823,6 +854,11 @@ impl Runtime {
             .await?;
         }
         sqlx::query("INSERT INTO bazaar_authority_browser_requests(request_id,listing_id,actor,action) VALUES($1,$2,$3,$4)").bind(request).bind(listing).bind(actor).bind(action).execute(&mut *tx).await?;
+        if let Some(session) = browser
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }

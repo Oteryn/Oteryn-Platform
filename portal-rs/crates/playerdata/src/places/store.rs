@@ -232,6 +232,18 @@ impl PlacesStore {
         revision: i64,
         participating: bool,
     ) -> Result<(), Error> {
+        self.set_preference_with_session(actor, owner, revision, participating, None)
+            .await
+    }
+
+    pub(super) async fn set_preference_with_session(
+        &self,
+        actor: Uuid,
+        owner: Uuid,
+        revision: i64,
+        participating: bool,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<(), Error> {
         self.enabled()?;
         if revision < 0 {
             return Err(Error::Invalid);
@@ -257,6 +269,11 @@ impl PlacesStore {
         )
         .bind(owner).bind(participating).bind(changed).execute(&mut *tx).await?;
         if !changed {
+            if let Some(session) = session
+                && !session.live_in(&mut tx).await?
+            {
+                return Err(Error::Denied);
+            }
             tx.commit().await?;
             return Ok(());
         }
@@ -271,6 +288,11 @@ impl PlacesStore {
             .bind(owner)
             .execute(&mut *tx)
             .await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }

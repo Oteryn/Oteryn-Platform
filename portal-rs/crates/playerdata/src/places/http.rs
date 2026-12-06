@@ -198,7 +198,13 @@ async fn update(
         .charge(store.pool(), account)
         .await?;
     store
-        .set_preference(account, account, form.revision, participating)
+        .set_preference_with_session(
+            account,
+            account,
+            form.revision,
+            participating,
+            Some(&session),
+        )
         .await?;
     Ok(Redirect::to(&format!("/{lang}/atlas/places")))
 }

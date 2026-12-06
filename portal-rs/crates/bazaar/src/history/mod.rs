@@ -385,7 +385,7 @@ async fn mutate(
         Ok(change) => change,
         Err(error) => return failure(&lang, true, error),
     };
-    match store::change(&pool, actor, change).await {
+    match store::change(&pool, actor, change, Some(&session)).await {
         Ok(()) => Redirect::to(&format!(
             "/{lang}/account/bazaar/history{}",
             destination.as_deref().unwrap_or_default()

@@ -344,7 +344,7 @@ async fn postgres_http_owner_form_csrf_and_localization() {
             "/test-login",
             get(
                 move |Extension(session): Extension<BrowserSession>| async move {
-                    oteryn_web::session::rotate(&session, PrivilegeChange::Login(id))
+                    oteryn_web::session::rotate(&session, PrivilegeChange::AuthorizedLogin(id, 1))
                         .await
                         .unwrap();
                     StatusCode::OK

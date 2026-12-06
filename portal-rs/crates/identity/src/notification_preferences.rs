@@ -151,7 +151,7 @@ async fn save_inner(
     .fetch_optional(&mut *tx)
     .await?
     .is_some();
-    if !eligible || !actor.live(&mut tx).await? {
+    if !eligible {
         return Ok(SaveOutcome::Refused);
     }
     if let Some(baseline) = baseline {
@@ -206,6 +206,9 @@ async fn save_inner(
     .bind(portal)
     .execute(&mut *tx)
     .await?;
+    if !actor.live_before_commit(&mut tx).await? {
+        return Ok(SaveOutcome::Refused);
+    }
     tx.commit().await?;
     Ok(SaveOutcome::Saved)
 }

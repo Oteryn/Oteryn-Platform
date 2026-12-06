@@ -349,7 +349,7 @@ async fn report<A: Accounts, V: PublicViews, L: PromotionLedger>(
 ) -> Result<Response, StatusCode> {
     Locale::parse(&lang)?;
     let actor = session.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    api.report(
+    api.report_with_session(
         actor,
         ReportInput {
             id: input.id,
@@ -357,6 +357,7 @@ async fn report<A: Accounts, V: PublicViews, L: PromotionLedger>(
             category: input.category,
             detail: input.detail,
         },
+        Some(&session),
     )
     .await
     .map_err(status)?;
@@ -370,7 +371,7 @@ async fn promote<A: Accounts, V: PublicViews, L: PromotionLedger>(
 ) -> Result<Response, StatusCode> {
     Locale::parse(&lang)?;
     let actor = session.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    api.promote(
+    api.promote_with_session(
         actor,
         listing,
         input.id,
@@ -378,6 +379,7 @@ async fn promote<A: Accounts, V: PublicViews, L: PromotionLedger>(
             revision: input.fee_revision.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
             amount: input.amount.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
         },
+        Some(&session),
     )
     .await
     .map_err(status)?;

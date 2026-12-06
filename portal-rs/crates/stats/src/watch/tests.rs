@@ -357,7 +357,7 @@ async fn postgres_configured_watch_access_lifecycle() -> Result<()> {
     let session = "a".repeat(64);
     let csrf = "b".repeat(64);
     let session_hash = Sha256::digest(&session).to_vec();
-    sqlx::query("INSERT INTO web_sessions(id_hash, account_id, csrf_token, user_agent_summary, idle_expires_at, absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 hour')")
+    sqlx::query("INSERT INTO web_sessions(id_hash, account_id, csrf_token, user_agent_summary, idle_expires_at, absolute_expires_at,authorization_generation) SELECT $1,id,$3,'test',now()+interval '30 minutes',now()+interval '1 hour',native_security_generation FROM accounts WHERE id=$2")
         .bind(&session_hash).bind(account).bind(&csrf).execute(&pool).await?;
     let mut config = web::Readiness::default();
     config.watches = true;
@@ -492,7 +492,7 @@ async fn postgres_configured_watch_access_lifecycle() -> Result<()> {
     let csrf = "d".repeat(64);
     let session_hash = Sha256::digest(&session).to_vec();
     let cookie = format!("{}={session}", oteryn_web::session::COOKIE_NAME);
-    sqlx::query("INSERT INTO web_sessions(id_hash, account_id, csrf_token, user_agent_summary, idle_expires_at, absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 hour')")
+    sqlx::query("INSERT INTO web_sessions(id_hash, account_id, csrf_token, user_agent_summary, idle_expires_at, absolute_expires_at,authorization_generation) SELECT $1,id,$3,'test',now()+interval '30 minutes',now()+interval '1 hour',native_security_generation FROM accounts WHERE id=$2")
         .bind(&session_hash).bind(account).bind(&csrf).execute(&pool).await?;
     let (token, _) = access::update(&pool, account, &session_hash, access::Action::Issue)
         .await
@@ -578,7 +578,7 @@ async fn postgres_qualified_death_watch() -> Result<()> {
     let session = "a".repeat(64);
     let csrf = "b".repeat(64);
     let session_hash = Sha256::digest(&session).to_vec();
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '30 minutes',now()+interval '1 hour')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,$3,'test',now()+interval '30 minutes',now()+interval '1 hour',native_security_generation FROM accounts WHERE id=$2")
         .bind(&session_hash).bind(account).bind(&csrf).execute(&pool).await?;
     let character = Uuid::now_v7();
     let world = Uuid::now_v7();

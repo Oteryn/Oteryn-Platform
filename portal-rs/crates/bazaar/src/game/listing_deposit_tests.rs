@@ -469,8 +469,8 @@ async fn authorize_buyer(db: &BrowserFixture) {
         .unwrap();
     sqlx::query(
         "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
-                                idle_expires_at,absolute_expires_at,sudo_until)
-         VALUES($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day',now()+interval '15 minutes')",
+                                idle_expires_at,absolute_expires_at,sudo_until,authorization_generation)
+         SELECT $1,id,$3,'fixture',now()+interval '1 hour',now()+interval '1 day',now()+interval '15 minutes',native_security_generation FROM accounts WHERE id=$2",
     )
     .bind(buyer_session_hash().as_slice()).bind(uid("13")).bind("c".repeat(64)).execute(&db.pool).await.unwrap();
 }
@@ -1788,7 +1788,7 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
 
     let other_token = "a".repeat(64);
     use sha2::{Digest, Sha256};
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES ($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,$3,'fixture',now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2")
         .bind(Sha256::digest(other_token.as_bytes()).to_vec()).bind(buyer).bind("c".repeat(64)).execute(&db.pool).await?;
     let bid_path = format!("/en/account/bazaar/{listing}/bids");
     let bid_form = format!("request_id={bid}&maximum=121&buyer_character_id={character}");

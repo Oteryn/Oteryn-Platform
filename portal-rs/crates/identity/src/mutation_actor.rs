@@ -22,6 +22,27 @@ impl MutationActor {
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM web_sessions WHERE account_id=$1 AND csrf_token=$2 AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp())")
             .bind(self.account).bind(binding).fetch_one(conn).await
     }
+
+    /// Resolve the existing server-side binding and validate it at the commit boundary.
+    pub(crate) async fn live_before_commit(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<bool, sqlx::Error> {
+        let Some(binding) = &self.binding else {
+            return Ok(true);
+        };
+        let hash: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT id_hash FROM web_sessions WHERE account_id=$1 AND csrf_token=$2",
+        )
+        .bind(self.account)
+        .bind(binding)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(hash) = hash else {
+            return Ok(false);
+        };
+        oteryn_db::live_browser_session(conn, self.account, &hash).await
+    }
 }
 /// Account-only service calls are trusted internal operations, not browser entry points.
 impl From<AccountId> for MutationActor {
