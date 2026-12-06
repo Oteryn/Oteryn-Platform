@@ -1,0 +1,426 @@
+//! Staff alert triage over the signed Game query and command stores.
+use super::{monitoring::Phase2Result, *};
+use crate::control::{self, Target};
+use oteryn_web::csrf::Verified;
+use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+const PATH: &str = "/console/monitoring/alerts";
+const LIST: &str = "ops.alerts.list";
+const ACK: &str = "ops.alerts.ack";
+
+pub(super) fn routes<P: Permissions>(console: Console<P, StoredChannel>) -> Router {
+    Router::new()
+        .route("/console/monitoring/alerts", get(page::<P>).post(list::<P>))
+        .route(
+            "/console/monitoring/alerts/ack",
+            axum::routing::post(ack::<P>),
+        )
+        .with_state(Arc::new(console))
+}
+
+pub(super) async fn link<P: Permissions>(
+    permissions: &P,
+    actor: CheckContext,
+    lang: &str,
+) -> Option<panels::Link> {
+    permissions
+        .check_report(actor, Permission::GameOpsRead)
+        .await
+        .ok()?;
+    Some(panels::Link {
+        url: format!("{PATH}?lang={lang}"),
+        label: text(lang, "adm3-c-title"),
+    })
+}
+
+async fn authorize<P: Permissions>(
+    console: &Console<P, StoredChannel>,
+    actor: CheckContext,
+) -> Result<(), Response> {
+    if !console.enabled {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+    console
+        .permissions
+        .check_report(actor, Permission::GameOpsRead)
+        .await
+        .map_err(IntoResponse::into_response)
+}
+
+fn scope(selector: &str) -> Result<Target, Error> {
+    if selector == "global" {
+        return Ok(Target::default());
+    }
+    let (kind, id) = selector.split_once(':').ok_or(Error::Invalid)?;
+    if id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+        return Err(Error::Invalid);
+    }
+    match kind {
+        "world" => Ok(Target {
+            world_id: Some(id.into()),
+            ..Target::default()
+        }),
+        "node" => Ok(Target {
+            node_id: Some(id.into()),
+            ..Target::default()
+        }),
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn selector(target: &Target) -> String {
+    if let Some(id) = &target.node_id {
+        format!("node:{id}")
+    } else if let Some(id) = &target.world_id {
+        format!("world:{id}")
+    } else {
+        "global".to_owned()
+    }
+}
+
+async fn authorize_ack<P: Permissions>(
+    permissions: &P,
+    actor: CheckContext,
+    op: &control::catalog::GameOperation,
+) -> Result<(), Error> {
+    for grant in control::commands::required_permissions(op).map_err(|_| Error::Denied)? {
+        permissions.check_report(actor, grant).await?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectionQuery {
+    lang: Option<String>,
+    request: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListForm {
+    _csrf: String,
+    lang: Option<String>,
+    scope: String,
+    previous: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AckForm {
+    _csrf: String,
+    lang: Option<String>,
+    request: Uuid,
+    alert_id: String,
+}
+
+#[derive(Deserialize)]
+struct Alert {
+    alert_id: String,
+    kind: String,
+    opened_at: String,
+    acknowledged_at: Option<String>,
+    world_id: Option<String>,
+    node_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AlertList {
+    alerts: Vec<Alert>,
+    next_cursor: Option<String>,
+}
+
+impl AlertList {
+    fn verified(value: &Value) -> Result<Self, Error> {
+        if !control::result_schema::valid_success(LIST, 1, value) {
+            return Err(Error::Unavailable);
+        }
+        serde_json::from_value(value.clone()).map_err(|_| Error::Unavailable)
+    }
+}
+
+#[derive(Template)]
+#[template(
+    path = "admin/alert_triage.html",
+    config = "src/console/templates/askama.toml"
+)]
+struct Page {
+    lang: &'static str,
+    nav: Vec<panels::Link>,
+    scopes: Vec<(String, String)>,
+    csrf: String,
+    request: Option<Uuid>,
+    selected: String,
+    feed: Feed,
+    can_ack: bool,
+}
+
+impl Page {
+    fn tr(&self, key: &str) -> String {
+        text(self.lang, key)
+    }
+
+    fn kind(&self, kind: &str) -> String {
+        self.tr(&format!("report-value-{}", kind.replace('_', "-")))
+    }
+}
+
+struct Feed {
+    state: &'static str,
+    updated: Option<String>,
+    list: Option<AlertList>,
+}
+
+impl Feed {
+    fn from_result(
+        result: Result<Phase2Result, Error>,
+        updated: Option<String>,
+        now: OffsetDateTime,
+    ) -> Self {
+        let (state, list) = match result {
+            Ok(Phase2Result::Pending) => ("pending", None),
+            Ok(Phase2Result::Refused) => ("report-refused", None),
+            Ok(Phase2Result::Succeeded {
+                value, completed, ..
+            }) if fresh(completed, now) => match AlertList::verified(&value) {
+                Ok(list) => ("fresh", Some(list)),
+                Err(_) => ("report-refused", None),
+            },
+            _ => ("unavailable", None),
+        };
+        Self {
+            state,
+            list,
+            updated,
+        }
+    }
+}
+
+fn fresh(completed: OffsetDateTime, now: OffsetDateTime) -> bool {
+    completed <= now && now - completed < time::Duration::minutes(1)
+}
+
+// Receipt intake verifies and commits the success before recording it here.
+// This historical timestamp never supplies rows, cursors or command authority.
+async fn last_update(pool: &PgPool, actor: Uuid, request: Uuid) -> Result<Option<String>, Error> {
+    let received: Option<OffsetDateTime> = sqlx::query_scalar(
+        "SELECT max(receipt.received_at)
+         FROM admin_control_requests selected
+         JOIN admin_control_requests previous ON previous.actor=selected.actor
+            AND previous.operation=selected.operation AND previous.target=selected.target
+            AND previous.kind='query' AND previous.operation_version=1 AND NOT previous.dry_run
+         JOIN admin_control_results receipt ON receipt.request_id=previous.request_id
+            AND receipt.agent_id=previous.agent_id AND receipt.status='succeeded'
+         WHERE selected.request_id=$1 AND selected.actor=$2 AND selected.operation=$3
+            AND selected.kind='query' AND selected.operation_version=1 AND NOT selected.dry_run
+            AND previous.status='succeeded'
+            AND EXISTS (SELECT 1 FROM audit_log a WHERE a.request_id=selected.request_id
+                AND a.actor=selected.actor AND a.action='console.query.admitted')
+            AND EXISTS (SELECT 1 FROM audit_log a WHERE a.request_id=previous.request_id
+                AND a.actor=previous.actor AND a.action='console.query.admitted')",
+    )
+    .bind(request)
+    .bind(actor)
+    .bind(LIST)
+    .fetch_one(pool)
+    .await?;
+    Ok(received.and_then(|stamp| stamp.format(&Rfc3339).ok()))
+}
+
+async fn page<P: Permissions>(
+    State(console): State<Arc<Console<P, StoredChannel>>>,
+    Extension(actor): Extension<CheckContext>,
+    session: Option<Extension<BrowserSession>>,
+    headers: HeaderMap,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
+    Query(query): Query<SelectionQuery>,
+) -> Result<Response, Response> {
+    authorize(&console, actor).await?;
+    let language = lang(
+        &headers,
+        chrome.as_deref(),
+        &Selection {
+            lang: query.lang,
+            ..Selection::default()
+        },
+    );
+    let scopes: Vec<_> = console
+        .channel
+        .phase2_targets(LIST)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|target| {
+            let key = selector(target);
+            let label = if key == "global" {
+                text(language, "report-global-alerts")
+            } else {
+                key.clone()
+            };
+            (key, label)
+        })
+        .collect();
+    let mut selected = String::new();
+    let mut can_ack = false;
+    let mut feed = Feed::from_result(Err(Error::Unavailable), None, OffsetDateTime::now_utc());
+    if let Some(request) = query.request {
+        let result = console
+            .channel
+            .phase2_result(actor.account, LIST, request)
+            .await;
+        let updated = last_update(&console.pool, actor.account, request)
+            .await
+            .ok()
+            .flatten();
+        let now = OffsetDateTime::now_utc();
+        if let Ok(Phase2Result::Succeeded {
+            target, completed, ..
+        }) = &result
+            && fresh(*completed, now)
+        {
+            selected = selector(target);
+            let command = console.channel.commands(console.enabled);
+            if let Ok(op) = command.operation(ACK)
+                && authorize_ack(&console.permissions, actor, op).await.is_ok()
+                && let Ok(agents) = command.store.agents().await
+            {
+                can_ack = command.disabled_reason(op, &agents, Some(target)).is_none();
+            }
+            record_console_view(&console.pool, actor, request, "alert-triage", json!(target))
+                .await
+                .map_err(|_| Error::Unavailable.into_response())?;
+        }
+        feed = Feed::from_result(result, updated, now);
+    }
+    let csrf = if scopes.is_empty() {
+        String::new()
+    } else {
+        let Extension(session) = session.ok_or_else(|| Error::Denied.into_response())?;
+        commands::csrf(&session)
+            .await
+            .map_err(IntoResponse::into_response)?
+    };
+    Ok(oteryn_web::render(&Page {
+        lang: language,
+        nav: navigation(&console.permissions, actor, language).await,
+        scopes,
+        csrf,
+        request: query.request,
+        selected,
+        feed,
+        can_ack,
+    }))
+}
+
+fn continuation(target: &Target, result: Phase2Result) -> Result<Value, Error> {
+    let Phase2Result::Succeeded {
+        target: previous,
+        mut params,
+        value,
+        ..
+    } = result
+    else {
+        return Err(Error::Unavailable);
+    };
+    if *target != previous {
+        return Err(Error::Invalid);
+    }
+    let cursor = AlertList::verified(&value)?
+        .next_cursor
+        .ok_or(Error::Invalid)?;
+    params["cursor"] = json!(cursor);
+    Ok(params)
+}
+
+fn form_lang(lang: Option<&str>) -> &'static str {
+    if lang == Some("en") { "en" } else { "pl" }
+}
+
+async fn list<P: Permissions>(
+    State(console): State<Arc<Console<P, StoredChannel>>>,
+    Extension(actor): Extension<CheckContext>,
+    Extension(session): Extension<BrowserSession>,
+    Extension(_csrf): Extension<Verified>,
+    Form(form): Form<ListForm>,
+) -> Result<Response, Response> {
+    authorize(&console, actor).await?;
+    let target = scope(&form.scope).map_err(IntoResponse::into_response)?;
+    let params = if let Some(previous) = form.previous {
+        let result = console
+            .channel
+            .phase2_result(actor.account, LIST, previous)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        continuation(&target, result).map_err(IntoResponse::into_response)?
+    } else {
+        json!({"limit": 25})
+    };
+    let request = console
+        .channel
+        .submit_phase2(actor, &session, LIST, target, params)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let language = form_lang(form.lang.as_deref());
+    Ok(Redirect::to(&format!("{PATH}?lang={language}&request={request}")).into_response())
+}
+
+fn ack_target(result: Phase2Result, alert_id: &str, now: OffsetDateTime) -> Result<Target, Error> {
+    let Phase2Result::Succeeded {
+        target,
+        value,
+        completed,
+        ..
+    } = result
+    else {
+        return Err(Error::Unavailable);
+    };
+    if !fresh(completed, now) {
+        return Err(Error::Unavailable);
+    }
+    let list = AlertList::verified(&value)?;
+    if !list
+        .alerts
+        .iter()
+        .any(|alert| alert.alert_id == alert_id && alert.acknowledged_at.is_none())
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(target)
+}
+
+async fn ack<P: Permissions>(
+    State(console): State<Arc<Console<P, StoredChannel>>>,
+    Extension(actor): Extension<CheckContext>,
+    csrf: Option<Extension<Verified>>,
+    Form(form): Form<AckForm>,
+) -> Result<Response, Response> {
+    authorize(&console, actor).await?;
+    let command = console.channel.commands(console.enabled);
+    let op = control::commands::definitions()
+        .find(|op| op.name == ACK)
+        .ok_or_else(|| Error::Unavailable.into_response())?;
+    if csrf.is_none() {
+        return Err(Error::Denied.into_response());
+    }
+    authorize_ack(&console.permissions, actor, op)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let result = console
+        .channel
+        .phase2_result(actor.account, LIST, form.request)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let target = ack_target(result, &form.alert_id, OffsetDateTime::now_utc())
+        .map_err(IntoResponse::into_response)?;
+    let params = json!({"alert_id": form.alert_id}).to_string();
+    let language = form_lang(form.lang.as_deref());
+    Ok(match command.preview(actor, ACK, target, &params).await {
+        Ok(id) => commands::receipt_redirect(id, language),
+        Err(error) => commands::preview_error(language, &error),
+    })
+}
+
+#[cfg(test)]
+#[path = "alert_triage_tests.rs"]
+mod tests;

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.tr("adm3-c-title") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme op-stack">
+<a class="op-button op-button--secondary" href="#content">{{ self.tr("skip") }}</a>
+<header class="op-panel op-stack">
+  {% let panel_links = nav %}
+  {% let panel_label = self.tr("report-console") %}
+  {% let panel_name = "gm" %}
+  {% include "components/panel-navigation.html" %}
+</header>
+<main id="content" tabindex="-1" class="op-panel op-stack">
+  <h1>{{ self.tr("adm3-c-title") }}</h1>
+  {% if !csrf.is_empty() %}
+  <form method="post" action="/console/monitoring/alerts" class="op-row">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="lang" value="{{ lang }}">
+    <label for="alert-scope">{{ self.tr("report-target") }}</label>
+    <select class="op-input" id="alert-scope" name="scope" required>
+      <option value="" disabled{% if selected.is_empty() %} selected{% endif %}>{{ self.tr("report-select-target") }}</option>
+      {% for (scope, label) in scopes %}
+      <option value="{{ scope }}"{% if scope.as_str() == selected.as_str() %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+    <button class="op-button">{{ self.tr("query") }}</button>
+  </form>
+  {% endif %}
+  <section class="op-card op-stack">
+    <h2 id="alert-results">{{ self.tr("report-result") }}</h2>
+    <p role="status">{{ self.tr(feed.state) }}</p>
+    <dl>
+      <dt>{{ self.tr("report-last-update") }}</dt>
+      <dd>{% if let Some(stamp) = feed.updated %}<time datetime="{{ stamp }}">{{ stamp }}</time>{% else %}{{ self.tr("unknown") }}{% endif %}</dd>
+    </dl>
+    {% if let Some(id) = request %}
+      <a class="op-button op-button--secondary" href="/console/monitoring/alerts?lang={{ lang }}&amp;request={{ id }}">{{ self.tr("poll") }}</a>
+      {% if let Some(result) = feed.list %}
+        {% if result.alerts.is_empty() %}
+          <p>{{ self.tr("report-empty") }}</p>
+        {% else %}
+        <div class="op-table-wrap" role="region" aria-labelledby="alert-results" tabindex="0">
+          <table class="op-table">
+            <thead><tr>
+              <th scope="col">{{ self.tr("report-field-alert-id") }}</th>
+              <th scope="col">{{ self.tr("report-field-kind") }}</th>
+              <th scope="col">{{ self.tr("report-field-world-id") }}</th>
+              <th scope="col">{{ self.tr("report-field-node-id") }}</th>
+              <th scope="col">{{ self.tr("report-field-opened-at") }}</th>
+              <th scope="col">{{ self.tr("report-field-acknowledged-at") }}</th>
+            </tr></thead>
+            <tbody>
+            {% for alert in result.alerts %}
+              <tr>
+                <td>{{ alert.alert_id }}</td>
+                <td>{{ self.kind(alert.kind) }}</td>
+                <td>{{ alert.world_id.as_deref().unwrap_or("—") }}</td>
+                <td>{{ alert.node_id.as_deref().unwrap_or("—") }}</td>
+                <td>{{ alert.opened_at }}</td>
+                <td>
+                  {% if let Some(stamp) = alert.acknowledged_at %}
+                    {{ stamp }}
+                  {% else if can_ack && !csrf.is_empty() %}
+                    <form method="post" action="/console/monitoring/alerts/ack">
+                      <input type="hidden" name="_csrf" value="{{ csrf }}">
+                      <input type="hidden" name="lang" value="{{ lang }}">
+                      <input type="hidden" name="request" value="{{ id }}">
+                      <input type="hidden" name="alert_id" value="{{ alert.alert_id }}">
+                      <button class="op-button op-button--secondary">{{ self.tr("adm3-c-acknowledge") }}</button>
+                    </form>
+                  {% else %}
+                    —
+                  {% endif %}
+                </td>
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+        {% if result.next_cursor.is_some() && !csrf.is_empty() %}
+          <form method="post" action="/console/monitoring/alerts">
+            <input type="hidden" name="_csrf" value="{{ csrf }}">
+            <input type="hidden" name="lang" value="{{ lang }}">
+            <input type="hidden" name="scope" value="{{ selected }}">
+            <input type="hidden" name="previous" value="{{ id }}">
+            <button class="op-button op-button--secondary">{{ self.tr("live-worlds-next") }}</button>
+          </form>
+        {% endif %}
+      {% endif %}
+    {% endif %}
+  </section>
+</main>
+</body>
+</html>

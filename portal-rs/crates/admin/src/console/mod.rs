@@ -21,6 +21,7 @@ mod remediation;
 mod stored;
 mod typed_command;
 pub use stored::StoredChannel;
+mod alert_triage;
 mod alerts;
 mod analytics;
 mod character_creation;
@@ -464,6 +465,15 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     let capabilities = capabilities::routes(enabled, channel.commands(enabled));
     let live_worlds = stored::live_worlds::routes(enabled, pool.clone(), channel.clone());
     let rules = integrity_rules::routes(pool.clone(), enabled);
+    let alert_triage = alert_triage::routes(Console {
+        enabled,
+        permissions: PgPermissions {
+            pool: pool.clone(),
+            accounts: web::PortalIdentity::configured(pool.clone()),
+        },
+        channel: channel.clone(),
+        pool: pool.clone(),
+    });
     let reports = monitoring::routes(Console {
         enabled,
         permissions: PgPermissions {
@@ -486,6 +496,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     .merge(commands)
     .merge(live_worlds)
     .merge(reports)
+    .merge(alert_triage)
     .merge(capabilities)
     .merge(world_ops)
     .merge(rules)
@@ -978,6 +989,7 @@ async fn render<P: Permissions, C: Channel>(
             label: text(language, "commands-title"),
         });
     }
+    nav.extend(alert_triage::link(&s.permissions, context, language).await);
     if let Some(link) = monitoring::links(&s.permissions, context, language)
         .await
         .into_iter()

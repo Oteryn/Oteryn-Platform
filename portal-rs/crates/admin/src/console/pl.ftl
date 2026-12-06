@@ -436,3 +436,6 @@ integrity-login-volume = Udane logowania do Platformy (liczba w oknie)
 integrity-last-checked = Ostatnio sprawdzono
 commands-schedule-delivery-refused = Uprawnienia wygasły lub zostały cofnięte przed dostarczeniem polecenia.
 commands-totp = Potwierdź kodem z aplikacji uwierzytelniającej
+
+adm3-c-title = Obsługa alertów
+adm3-c-acknowledge = Sprawdź potwierdzenie alertu
