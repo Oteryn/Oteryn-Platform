@@ -399,10 +399,21 @@ async fn exercise_corrections(pool: &PgPool) -> TestResult {
         commands,
         [
             (replace, stream, "REPLACE".into(), 2, Some(1), 9),
-            (staff_replace, stream, "REPLACE".into(), 3, Some(1), 9),
             (revoke, stream, "REVOKE".into(), 4, Some(1), 9),
         ]
     );
+    // The staff correction is audited by the staff handler, not as a typed
+    // decision, so it is checked on its own: REPLACE fenced on Game's revision 1.
+    let staff: (String, i64, Option<i64>, i64) = sqlx::query_as(
+        "SELECT c.intent,c.decision_revision,
+            (convert_from(c.command,'UTF8')::jsonb->>'prior_decision_revision')::bigint,
+            (convert_from(c.command,'UTF8')::jsonb->>'policy_revision')::bigint
+         FROM support_enforcement_commands c WHERE c.operation_id=$1",
+    )
+    .bind(staff_replace)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(staff, ("REPLACE".into(), 3, Some(1), 9));
     let legacy_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM sanctions WHERE id=$1")
         .bind(stream)
         .fetch_one(pool)
