@@ -158,7 +158,22 @@ impl<A: AccountStateReader> Repository<A> {
     ) -> Result<Vec<Revision>, Error> {
         self.authorize(context, Permission::ManageWikiArticles)
             .await?;
-        Ok(sqlx::query_as("SELECT version,locale,title,slug,summary,markdown,editor,change_note,source_version,entity_binding FROM wiki_revisions WHERE guide_id=$1 AND version IN (SELECT DISTINCT version FROM wiki_revisions WHERE guide_id=$1 AND ($2::bigint IS NULL OR version<$2) ORDER BY version DESC LIMIT $3) ORDER BY version DESC,locale").bind(id).bind(before).bind(HISTORY_PAGE_VERSIONS).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as(
+            "SELECT version,locale,title,slug,summary,markdown,editor,change_note,
+                    source_version,entity_binding
+             FROM wiki_revisions
+             WHERE guide_id=$1 AND version IN (
+                 SELECT DISTINCT version FROM wiki_revisions
+                 WHERE guide_id=$1 AND ($2::bigint IS NULL OR version<$2)
+                 ORDER BY version DESC LIMIT $3
+             )
+             ORDER BY version DESC,locale",
+        )
+        .bind(id)
+        .bind(before)
+        .bind(HISTORY_PAGE_VERSIONS)
+        .fetch_all(&self.pool)
+        .await?)
     }
     pub(crate) async fn can_publish(&self, context: CheckContext) -> bool {
         // Callers already authorize the staff editor before rendering actions.
@@ -344,7 +359,7 @@ impl<A: AccountStateReader> Repository<A> {
             .await
     }
 
-    /// For a historical revision, an explicit empty choice clears the binding.
+    /// An explicit empty choice clears the binding on a historical restore.
     pub(crate) async fn restore_with_binding(
         &self,
         context: CheckContext,
@@ -571,7 +586,25 @@ async fn append(
     change: RevisionChange<'_>,
 ) -> Result<(), Error> {
     for value in input {
-        sqlx::query("INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note,source_version,entity_binding) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)").bind(Uuid::now_v7()).bind(id).bind(version).bind(&value.locale).bind(&value.title).bind(&value.slug).bind(&value.summary).bind(&value.markdown).bind(editor).bind(change.note).bind(change.source).bind(change.binding.unwrap_or_default()).execute(&mut **tx).await?;
+        sqlx::query(
+            "INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,
+                                        editor,change_note,source_version,entity_binding)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(id)
+        .bind(version)
+        .bind(&value.locale)
+        .bind(&value.title)
+        .bind(&value.slug)
+        .bind(&value.summary)
+        .bind(&value.markdown)
+        .bind(editor)
+        .bind(change.note)
+        .bind(change.source)
+        .bind(change.binding.unwrap_or_default())
+        .execute(&mut **tx)
+        .await?;
     }
     Ok(())
 }

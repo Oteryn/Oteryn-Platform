@@ -129,7 +129,7 @@ impl Authority for ProductionAuthority {
                 .execute(&mut *tx)
                 .await
                 .ok()?;
-            let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts a WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM sanctions s WHERE s.account_id=a.id AND s.status='active' AND s.category IN ('restriction','suspension') AND s.effective_at<=clock_timestamp() AND (s.expires_at IS NULL OR s.expires_at>clock_timestamp())))")
+            let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM accounts a WHERE a.id=$1 AND a.status='active' AND a.email_verified_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM sanctions s WHERE s.account_id=a.id AND s.enforcement_profile IS NULL AND s.status='active' AND s.category IN ('restriction','suspension') AND s.effective_at<=clock_timestamp() AND (s.expires_at IS NULL OR s.expires_at>clock_timestamp())))")
                 .bind(account).fetch_one(&mut *tx).await.ok()?;
             allowed.then_some(())
         })
@@ -442,10 +442,21 @@ fn language(lang: &str) -> Result<(), Error> {
 async fn page(
     State(board): State<Board>,
     Path(lang): Path<String>,
-    Query(filter): Query<Filter>,
+    query: Result<Query<Filter>, axum::extract::rejection::QueryRejection>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
 ) -> Result<Response, Error> {
     language(&lang)?;
+    let filter = match query {
+        Ok(Query(filter)) if filter.valid() => filter,
+        _ => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                [(axum::http::header::CONTENT_LANGUAGE, lang.as_str())],
+                oteryn_ui::text(&lang, "error-400-description"),
+            )
+                .into_response());
+        }
+    };
     let discovery = board.list(&filter).await?;
     let current = filter.page.unwrap_or(1);
     let actor = account(&board, &session).await.ok();
@@ -477,16 +488,58 @@ async fn page(
         party_view::View::Public(Box::new(public)),
     )
 }
+type FormInput<T> = Result<Form<T>, axum::extract::rejection::FormRejection>;
+
+fn form_error(lang: &str, rejection: axum::extract::rejection::FormRejection) -> Response {
+    if rejection.status() != StatusCode::UNPROCESSABLE_ENTITY {
+        return rejection.into_response();
+    }
+    invalid_input(lang)
+}
+
+fn invalid_input(lang: &str) -> Response {
+    let language = if lang == "pl" {
+        oteryn_web::Language::Pl
+    } else {
+        oteryn_web::Language::En
+    };
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        [(axum::http::header::CONTENT_LANGUAGE, language.code())],
+        language.text("error-422-description"),
+    )
+        .into_response()
+}
+
+fn mutation_response<T>(
+    lang: &str,
+    target: &str,
+    result: Result<T, Error>,
+) -> Result<Response, Error> {
+    match result {
+        Ok(_) => Ok(Redirect::to(target).into_response()),
+        Err(Error::Invalid) => Ok(invalid_input(lang)),
+        Err(error) => Err(error),
+    }
+}
+
 async fn create(
     State(board): State<Board>,
     Path(lang): Path<String>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
-    Form(draft): Form<Draft>,
+    input: FormInput<Draft>,
 ) -> Result<Response, Error> {
     language(&lang)?;
+    let Form(draft) = match input {
+        Ok(form) => form,
+        Err(error) => return Ok(form_error(&lang, error)),
+    };
     let owner = account(&board, &session).await?;
-    board.create_attempt(owner, draft, Some(&session)).await?;
-    Ok(Redirect::to(&format!("/{lang}/party")).into_response())
+    mutation_response(
+        &lang,
+        &format!("/{lang}/party"),
+        board.create_attempt(owner, draft, Some(&session)).await,
+    )
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -499,9 +552,10 @@ async fn report(
     State(board): State<Board>,
     Path((lang, id)): Path<(String, Uuid)>,
     Extension(session): Extension<oteryn_web::session::BrowserSession>,
-    Form(input): Form<Reason>,
+    input: FormInput<Reason>,
 ) -> Result<Response, Error> {
     language(&lang)?;
+    let Form(input) = input.map_err(|_| Error::Invalid)?;
     board
         .report_attempt(
             account(&board, &session).await?,
@@ -557,26 +611,35 @@ async fn moderate(
     Path((lang, id)): Path<(String, Uuid)>,
     Extension(context): Extension<oteryn_admin::rbac::CheckContext>,
     Extension(authority): Extension<oteryn_admin::rbac::MutationAuthorization>,
-    Form(input): Form<Decision>,
+    input: FormInput<Decision>,
 ) -> Result<Response, Error> {
     language(&lang)?;
-    let report_ids = input
+    let Form(input) = match input {
+        Ok(form) => form,
+        Err(error) => return Ok(form_error(&lang, error)),
+    };
+    let Ok(report_ids) = input
         .report_ids
         .split(',')
         .map(str::parse::<Uuid>)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| Error::Invalid)?;
-    board
-        .moderate(
-            context,
-            &authority,
-            id,
-            &input.action,
-            &input.reason,
-            &report_ids,
-        )
-        .await?;
-    Ok(Redirect::to(&format!("/admin/{lang}/party")).into_response())
+    else {
+        return Ok(invalid_input(&lang));
+    };
+    mutation_response(
+        &lang,
+        &format!("/admin/{lang}/party"),
+        board
+            .moderate(
+                context,
+                &authority,
+                id,
+                &input.action,
+                &input.reason,
+                &report_ids,
+            )
+            .await,
+    )
 }
 
 #[cfg(test)]

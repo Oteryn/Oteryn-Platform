@@ -1,6 +1,6 @@
 import { test, expect } from '../fixtures.mjs';
 import { uuid7 } from '../game-sim-helpers.mjs';
-import { csrfRejected, login, logout, password, seedPasswordRange, submit } from '../helpers.mjs';
+import { csrfRejected, login, logout, seedPasswordRange, submit } from '../helpers.mjs';
 import { otherBrowser, seedAccount } from '../security/auth-fixtures.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 import { seedCoins, seedStaff } from './seed.mjs';
@@ -85,8 +85,7 @@ async function recover(page, lang, account) {
 
   const path = `/${lang}/recovery-key`;
   expect((await page.goto(path)).status()).toBe(200);
-  const next = password();
-  await seedPasswordRange(next);
+  const next = await seedPasswordRange('changed');
   const response = responseFor(page, path, 'POST');
   await submit(page, 'main form', {
     email: account.email, recovery_key: key, password: next, password_confirmation: next,

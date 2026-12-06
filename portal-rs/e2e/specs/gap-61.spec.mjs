@@ -3,6 +3,8 @@ import { csrfRejected } from '../helpers.mjs';
 import { messages } from '../public-depth-helpers.mjs';
 import { query, seededAccount, seededLogin, seededStaff } from '../staff-rbac-helpers.mjs';
 
+import { publishEmptyFixturePortfolio } from '../game-sim-helpers.mjs';
+
 const localeDirectory = 'crates/minigames/src/collection';
 
 test('an owner opens Collection from navigation and sees the current progress state', async ({ page, browser }, info) => {
@@ -100,6 +102,7 @@ test('an owner opens Collection from navigation and sees the current progress st
   try {
     const other = await context.newPage();
     await seededLogin(other, lang, visitor);
+    await publishEmptyFixturePortfolio(visitor.id);
     expect((await other.goto(`${path}/${character}`)).status()).toBe(403);
     await expect(other.getByRole('region', { name: t.bestiary })).toHaveCount(0);
   } finally {

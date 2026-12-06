@@ -24,8 +24,9 @@
   <div class="op-field">
     <label for="display-locale">{{ self.t("display-locale") }}</label>
     <select class="op-input" id="display-locale" name="locale">
-      <option value="pl"{% if locale == "pl" %} selected{% endif %}>Polski</option>
-      <option value="en"{% if locale == "en" %} selected{% endif %}>English</option>
+      {% for (code, label) in [("pl", "Polski"), ("en", "English")] %}
+      <option value="{{ code }}"{% if *code == locale %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
     </select>
   </div>
   <div><button class="op-button" type="submit">{{ self.t("display-save") }}</button></div>

@@ -268,6 +268,7 @@ pub fn configured_router_with_topups_from(
     let wallet_enabled = enabled("OTERYN_WALLET_ENABLED");
     let flags = Flags {
         shop: enabled("OTERYN_SHOP_ENABLED"),
+        // Match wallet credit delivery prerequisites while retaining the adapter for status reads.
         top_ups: topups.is_some()
             && enabled("OTERYN_SHOP_TOP_UPS_ENABLED")
             && enabled("OTERYN_PAYMENTS_ENABLED")
@@ -303,7 +304,7 @@ pub fn configured_router_with_topups_from(
         routes
     }
 }
-async fn private(request: Request, next: Next) -> Response {
+pub(crate) async fn private(request: Request, next: Next) -> Response {
     private_response(next.run(request).await)
 }
 fn private_response(mut response: Response) -> Response {
@@ -319,16 +320,16 @@ fn private_response(mut response: Response) -> Response {
     response
 }
 #[derive(Clone, Copy)]
-struct Locale(&'static str);
+pub(super) struct Locale(&'static str);
 impl Locale {
-    fn parse(lang: &str) -> Result<Self, StatusCode> {
+    pub(super) fn parse(lang: &str) -> Result<Self, StatusCode> {
         match lang {
             "pl" => Ok(Self("pl")),
             "en" => Ok(Self("en")),
             _ => Err(StatusCode::NOT_FOUND),
         }
     }
-    fn text(self, key: &str) -> String {
+    pub(super) fn text(self, key: &str) -> String {
         self.text_args(key, None)
     }
     fn gift_codes(self) -> &'static str {
@@ -425,13 +426,11 @@ pub fn gift_code_page(
         return StatusCode::NOT_FOUND.into_response();
     };
     let success = outcome == Some(StatusCode::OK);
-    let message = match (outcome, locale.0) {
-        (None, _) => String::new(),
-        (Some(StatusCode::OK), "pl") => "Kod został zrealizowany.".into(),
-        (Some(StatusCode::OK), _) => "Gift code redeemed.".into(),
-        (Some(StatusCode::SERVICE_UNAVAILABLE), _) => locale.text("unavailable"),
-        (Some(_), "pl") => "Nie udało się zrealizować kodu.".into(),
-        (Some(_), _) => "The gift code could not be redeemed.".into(),
+    let message = match outcome {
+        None => String::new(),
+        Some(StatusCode::OK) => locale.text("gift-code-redeemed"),
+        Some(StatusCode::SERVICE_UNAVAILABLE) => locale.text("unavailable"),
+        Some(_) => locale.text("gift-code-refused"),
     };
     let mut response = oteryn_web::render(&GiftCodePage {
         lang: locale.0,
@@ -932,11 +931,16 @@ async fn history(
         Ok(p) => p,
         Err(r) => return *r,
     };
+    let invalid_cursor = || {
+        let mut response = failure(l, Error::Invalid);
+        *response.status_mut() = StatusCode::BAD_REQUEST;
+        response
+    };
     let Ok(Query(query)) = query else {
-        return failure(l, Error::Invalid);
+        return invalid_cursor();
     };
     if query.before.is_some_and(|id| !uuid7(id)) {
-        return failure(l, Error::Invalid);
+        return invalid_cursor();
     }
     let mut entries = match s.backend.history(a, query.before).await {
         Ok(e) => e,
@@ -1429,6 +1433,7 @@ pub(crate) use tests::Target as TestTarget;
 #[path = "web_checkout.rs"]
 mod checkout;
 pub use checkout::{Checkout, CheckoutTransferability};
+
 use checkout::{CheckoutStatus, checkout_page, checkout_post};
 
 #[cfg(test)]

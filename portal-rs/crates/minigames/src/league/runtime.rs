@@ -12,7 +12,7 @@ pub(super) fn now() -> Result<u64> {
 }
 #[derive(Debug, Clone)]
 pub struct GameAuthority {
-    config: Option<Arc<Config>>,
+    pub(super) config: Option<Arc<Config>>,
     missing_source: bool,
 }
 impl GameAuthority {

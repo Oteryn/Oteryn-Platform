@@ -96,3 +96,5 @@ op-email-code = Wpisz kod wysłany na zweryfikowany adres e-mail
 op-totp-code = Wpisz kod z aplikacji uwierzytelniającej
 op-invalid-code = Kod został odrzucony. Sprawdź aktualny kod i spróbuj ponownie.
 op-confirm-submit = Potwierdź
+gift-code-redeemed = Kod został zrealizowany.
+gift-code-refused = Nie udało się zrealizować kodu.

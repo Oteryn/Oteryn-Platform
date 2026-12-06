@@ -57,6 +57,28 @@ fn uint64_and_activity_arithmetic_boundaries() {
         assert!(wire::parse("page", &serde_json::to_vec(&p).unwrap(), NOW).is_err());
     }
 }
+#[test]
+fn configured_ingestion_requires_the_flag_and_its_peer_mapping() {
+    let config = Config {
+        ingest: true,
+        ..Config::default()
+    };
+    assert!(!resolve_ingest(&config, None).unwrap().1.0);
+    assert!(
+        resolve_ingest(&config, Some("game-admin-analytics"))
+            .unwrap()
+            .1
+            .0
+    );
+    assert!(resolve_ingest(&config, Some("another-purpose")).is_err());
+    assert!(
+        !resolve_ingest(&Config::default(), Some("game-admin-analytics"))
+            .unwrap()
+            .1
+            .0
+    );
+}
+
 #[tokio::test]
 async fn analytics_startup_ignores_stale_settings_only_when_disabled() {
     let pool = PgPoolOptions::new()
@@ -216,10 +238,10 @@ async fn wrong_purpose_transport_and_bounds() {
     }
 }
 async fn database() -> Option<(PgPool, PgPool, String)> {
-    database_at(i64::MAX).await
+    database_at(None).await
 }
 
-async fn database_at(version: i64) -> Option<(PgPool, PgPool, String)> {
+async fn database_at(version: Option<i64>) -> Option<(PgPool, PgPool, String)> {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL").ok()?;
     let root = PgPool::connect(&url).await.unwrap();
     let name = format!("analytics_test_{}", Uuid::now_v7().simple());
@@ -233,17 +255,10 @@ async fn database_at(version: i64) -> Option<(PgPool, PgPool, String)> {
         .connect_with(options.database(&name))
         .await
         .unwrap();
-    for migration in oteryn_db::MIGRATOR
-        .iter()
-        .take_while(|migration| migration.version <= version)
-    {
-        if migration.migration_type.is_down_migration() {
-            continue;
-        }
-        sqlx::raw_sql(AssertSqlSafe(migration.sql.as_ref()))
-            .execute(&pool)
-            .await
-            .unwrap();
+    if let Some(version) = version {
+        oteryn_db::MIGRATOR.run_to(version, &pool).await.unwrap();
+    } else {
+        oteryn_db::migrate(&pool).await.unwrap();
     }
     Some((pool, root, name))
 }
@@ -434,10 +449,13 @@ fn panel(pool: PgPool, actor: Option<crate::web::StaffIdentity>, present: bool) 
     )
 }
 async fn get(app: Router, path: &str) -> axum::response::Response {
+    get_in_language(app, path, "en").await
+}
+async fn get_in_language(app: Router, path: &str, lang: &str) -> axum::response::Response {
     app.oneshot(
         Request::get(path)
             .header("host", "staff.test")
-            .header("accept-language", "en")
+            .header("accept-language", lang)
             .body(Body::empty())
             .unwrap(),
     )
@@ -459,6 +477,57 @@ async fn staff(pool: &PgPool, role: &str) -> crate::web::StaffIdentity {
         mfa_satisfied: true,
     }
 }
+#[tokio::test]
+async fn postgres_economy_routes_and_navigation_require_platform_analytics() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (pool, root, name) = database().await.expect("PostgreSQL required");
+    let analyst = staff(&pool, "game_analyst").await;
+    let admin = staff(&pool, "platform_admin").await;
+    let economy_link = r#"href="/admin/analytics/economy""#;
+
+    for path in ["/admin/analytics/economy", "/admin/analytics/economy/data"] {
+        let denied = get(panel(pool.clone(), Some(analyst), true), path).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{path}");
+        let request_id: Uuid = denied.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let audit: (Uuid, String, String) =
+            sqlx::query_as("SELECT actor, action, target FROM audit_log WHERE request_id=$1")
+                .bind(request_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            audit,
+            (
+                analyst.account,
+                "admin.analytics.denied".into(),
+                path.into()
+            )
+        );
+
+        let app = panel(pool.clone(), Some(admin), true);
+        assert_eq!(get(app.clone(), path).await.status(), StatusCode::OK);
+        assert_eq!(
+            get(app, &format!("{path}?invalid=1")).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    for (actor, show_link) in [(analyst, false), (admin, true)] {
+        let overview = get(panel(pool.clone(), Some(actor), true), "/admin/analytics").await;
+        assert_eq!(overview.status(), StatusCode::OK);
+        let body = to_bytes(overview.into_body(), 200000).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body).contains(economy_link),
+            show_link
+        );
+    }
+    clean(pool, root, name).await;
+}
+
 #[tokio::test]
 async fn postgres_audit_before_read_outage_and_rbac_denials() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -1029,7 +1098,7 @@ async fn postgres_refused_messages_preserve_epoch_and_active_generation() {
 #[tokio::test]
 async fn postgres_reversible_analytics_migration_preserves_role_catalog() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let Some((pool, root, name)) = database_at(20261107140001).await else {
+    let Some((pool, root, name)) = database_at(Some(20261107140001)).await else {
         eprintln!("PORTAL_TEST_DATABASE_URL unset");
         return;
     };
@@ -1396,16 +1465,19 @@ async fn postgres_economy_members_panel_and_refusal_fence() {
     .unwrap();
     for text in [
         "48210377",
+        "Key / item / currency",
+        "Source",
+        "<th scope=\"col\">Status</th>",
+        "Epoch / revision",
         "low-n (below five)",
         "depot source coverage not yet delivered by Game",
-        "gold_in / gold_out",
-        "median_unit_price",
-        "purchased",
-        "Platform wallet ledger",
+        "Gold in / gold out",
+        "median unit price",
+        "Purchased",
+        "Platform wallet ledger (all worlds)",
         "spent_in_game/coin",
         "refund/coin",
-        "Data cut",
-        "freshness",
+        "Data cut (UTC) / freshness",
     ] {
         assert!(body.contains(text), "{text}");
     }
@@ -1424,6 +1496,98 @@ async fn postgres_economy_members_panel_and_refusal_fence() {
     }
     let audit:i64=sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE action='admin.analytics.read' AND target='/admin/analytics/economy'").fetch_one(&pool).await.unwrap();
     assert_eq!(audit, 1);
+    let response = get(
+        panel(pool.clone(), Some(admin), true),
+        &path.replace("/economy?", "/economy/data?"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let wire: serde_json::Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 200000).await.unwrap()).unwrap();
+    let groups = wire["groups"].as_array().unwrap();
+    for (family, columns) in [
+        ("economy_flows_daily", "gold_in / gold_out"),
+        (
+            "economy_market_daily",
+            "traded_units / traded_gold / offers_created / median_unit_price",
+        ),
+    ] {
+        let group = groups
+            .iter()
+            .find(|group| group["family"] == family)
+            .unwrap();
+        assert_eq!(group["columns"], columns);
+        assert!(group["age"].is_u64());
+    }
+
+    let response = get_in_language(panel(pool.clone(), Some(admin), true), &path, "pl").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let polish = String::from_utf8(
+        to_bytes(response.into_body(), 200000)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for text in [
+        "Klucz / przedmiot / waluta",
+        "<th scope=\"col\">Źródło</th>",
+        "<th scope=\"col\">Stan</th>",
+        "Stan danych (UTC) / aktualność",
+        "Epoka / rewizja",
+        "Wpływy złota / wypływy złota",
+        "mediana ceny jednostkowej",
+        "Mała próba (poniżej pięciu)",
+        "Niekompletne: Gra nie dostarczyła jeszcze danych dla klucza depot",
+        "Widoczne",
+        "Zakupy — księga portfela Platformy (wszystkie światy)",
+        "48210377",
+    ] {
+        assert!(polish.contains(text), "{text}");
+    }
+    assert!(!polish.contains("source coverage not yet delivered by Game"));
+    assert!(!polish.contains("median_unit_price"));
+    let data = path.replacen("/economy?", "/economy/data?", 1);
+    for lang in ["en", "pl"] {
+        let response = get_in_language(panel(pool.clone(), Some(admin), true), &data, lang).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let raw: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 200000).await.unwrap()).unwrap();
+        let group = &raw["groups"][0];
+        assert_eq!(group["family"], "economy_circulation_daily");
+        assert_eq!(group["columns"], "gold (end-of-day stock by location)");
+        assert_eq!(group["source"], "Game");
+        let cells = group["cells"].as_array().unwrap();
+        let depot = cells.iter().find(|cell| cell["key"] == "depot").unwrap();
+        assert_eq!(depot["state"], "incomplete");
+        assert_eq!(
+            depot["gap"],
+            "economy_circulation_daily: depot source coverage not yet delivered by Game"
+        );
+        assert!(cells.iter().any(|cell| cell["state"] == "low_n"));
+    }
+
+    for (path, title) in [
+        ("/admin/analytics", "Przegląd analityki administratora"),
+        (path.as_str(), "Analityka gospodarki"),
+    ] {
+        let response = panel(pool.clone(), Some(admin), true)
+            .oneshot(
+                Request::get(path)
+                    .header("host", "staff.test")
+                    .header(header::ACCEPT_LANGUAGE, "en")
+                    .header(header::COOKIE, "portal_language=pl")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = to_bytes(response.into_body(), 200000).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(html.contains("<html lang=\"pl\">"));
+        assert!(html.contains(title));
+    }
     for query in [
         "family=characters_created_daily",
         "account=0192f4a0-7c00-7000-8000-000000000001",

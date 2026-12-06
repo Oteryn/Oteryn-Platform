@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { test, expect } from '../fixtures.mjs';
-import { login, mailLink, password, seedPasswordRange, submit } from '../helpers.mjs';
+import { login, mailLink, seedPasswordRange, submit } from '../helpers.mjs';
 import { otherBrowser, seedAccount, seedEntity } from '../security/auth-fixtures.mjs';
 import { listing } from '../game-sim-helpers.mjs';
 import { seedCoins } from '../admin-wallet/seed.mjs';
@@ -98,8 +98,7 @@ test('a password reset holds otherwise eligible outgoing coins', async ({ page }
   await page.goto(`/${lang}/forgot-password`);
   await submit(page, 'main form', { email: player.email });
   const link = await mailLink(page, player.email, /https:\/\/localhost:18443\/(?:pl|en)\/reset-password\/[a-f0-9]+/);
-  const next = password();
-  await seedPasswordRange(next);
+  const next = await seedPasswordRange('changed');
   await page.goto(link);
   await submit(page, 'main form', { email: player.email, password: next, password_confirmation: next });
   await expect(page).toHaveURL(`/${lang}/login`);

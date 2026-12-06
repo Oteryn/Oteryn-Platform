@@ -244,7 +244,7 @@ pub async fn budget(
     seconds: i64,
 ) -> Result<(), Box<Response>> {
     use sha2::{Digest, Sha256};
-    let result: Result<(i64,i64),_> = sqlx::query_as("WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS t), bucket AS (SELECT to_timestamp((floor(extract(epoch FROM t)/$3::bigint)*$3)::double precision) AS start,greatest(1,ceil($3::bigint-mod(extract(epoch FROM t),$3::bigint)))::bigint AS retry FROM clock), charged AS (INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count) SELECT $1,$2,start,1 FROM bucket ON CONFLICT(limiter_name,key_hash,window_start) DO UPDATE SET count=least(web_rate_limits.count+1,$4+1) RETURNING count) SELECT count,retry FROM charged CROSS JOIN bucket")
+    let result: Result<(i64,i64),_> = sqlx::query_as("WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS t), bucket AS (SELECT to_timestamp((floor(extract(epoch FROM t)/$3::bigint)*$3)::double precision) AS start,greatest(1,ceil($3::bigint-mod(extract(epoch FROM t),$3::bigint)))::bigint AS retry FROM clock), charged AS (INSERT INTO web_rate_limits(limiter_name,key_hash,window_start,count,limit_threshold) SELECT $1,$2,start,1,$4 FROM bucket ON CONFLICT(limiter_name,key_hash,window_start) DO UPDATE SET count=least(web_rate_limits.count+1,$4+1),limit_threshold=coalesce(web_rate_limits.limit_threshold,EXCLUDED.limit_threshold),denied=web_rate_limits.denied OR web_rate_limits.count >= $4 RETURNING count) SELECT count,retry FROM charged CROSS JOIN bucket")
         .bind(policy).bind(Sha256::digest(key.as_bytes()).to_vec()).bind(seconds).bind(limit).fetch_one(pool).await;
     match result {
         Ok((count, _)) if count <= limit => Ok(()),

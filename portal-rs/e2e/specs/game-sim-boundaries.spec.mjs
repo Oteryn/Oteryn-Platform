@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import {test,expect} from '../fixtures.mjs';
 import {submit,pool,csrfRejected} from '../helpers.mjs';
-import {actor,post,uuid7} from '../game-sim-helpers.mjs';
+import {actor,post,publishEmptyFixturePortfolio,uuid7} from '../game-sim-helpers.mjs';
 
 test('character submission persists pending; another account cannot read the request',async({browser},info)=>{
  test.setTimeout(240000);
@@ -47,6 +47,7 @@ test('minigame catalogue and hirelings expose documented unavailable state witho
   await expect(player.page.locator('main form[method=post]'),'no answer form may invent an unpublished puzzle').toHaveCount(0);
   await player.page.goto(`/${lang}/account/sudo`);
   expect((await post(player.page,`/${lang}/puzzles/${uuid7()}/answer`,{choice:'0'})).status(),'unknown puzzle refuses an authorized answer').toBe(404);
+  await publishEmptyFixturePortfolio(player.id);
   const collection=await player.page.goto(`/${lang}/collection/${uuid7()}`);expect(collection.status(),'collection refuses a character outside the player portfolio').toBe(403);expect(collection.headers()['cache-control']).toContain('no-store');
   const pass=await player.page.goto(`/${lang}/pass`);expect(pass.status(),'season source adapter is unavailable').toBe(503);expect(pass.headers()['cache-control']).toContain('no-store');
   // hirelings::web only mounts GET; command_outbox=false. There is no browser

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { expect, test } from '../fixtures.mjs';
-import { mailLink, password, seedPasswordRange, submit } from '../helpers.mjs';
+import { mailLink, seedPasswordRange, submit } from '../helpers.mjs';
 import { messages } from '../public-depth-helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 import { heading, openPage, quality, refusal, ui } from './checks.mjs';
@@ -92,8 +92,7 @@ test('signup fails with draft terms and records only the restored published edit
   const registerPath = `/${lang}/register`;
   const termsPath = `/${lang}/legal/terms`;
   const email = `public-legal-${randomUUID()}@local.test`;
-  const pass = password();
-  await seedPasswordRange(pass);
+  const pass = await seedPasswordRange('signup');
   const editions = await query(
     `SELECT p.slug, e.page_id, e.title, e.body, e.published_at::text, e.legal_version AS version
        FROM pages p JOIN editorial_pages e ON e.page_id=p.id

@@ -840,6 +840,92 @@ async fn invalid_input_overflow_and_recipient_failure_roll_back() {
 }
 
 #[tokio::test]
+async fn round3_paid_topup_capacity_survives_competing_credits_and_reservations() {
+    let db = Database::open().await.expect("real PostgreSQL is required");
+    let (account, sender) = (id(), id());
+    let ledger = db.ledger(&[account, sender]);
+    fund(&ledger, account, MAX_BALANCE - 60).await;
+    fund(&ledger, sender, 11).await;
+    ledger.reserve(id(), account, 100).await.unwrap();
+
+    // Reproduce the committed state after the success webhook and before delivery.
+    let packages = [(id(), 30), (id(), 20)];
+    for (intent, coins) in packages {
+        let mut tx = db.pool.begin().await.unwrap();
+        sqlx::query(
+            "INSERT INTO payment_intents(id,account_id,provider,provider_reference,amount,currency,state)
+             VALUES ($1,$2,'test',$1::uuid::text,300,'EUR','succeeded')",
+        )
+        .bind(intent)
+        .bind(account)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO store_web_topups(operation_id,account_id,package_key,coins,minor_units,currency,payment_intent_id)
+             VALUES ($1,$2,'test-package',$3,300,'EUR',$1)",
+        )
+        .bind(intent)
+        .bind(account)
+        .bind(coins)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let credit = id();
+    refused(
+        ledger
+            .adjust(credit, account, 11, id(), "Competing grant")
+            .await,
+        Refusal::Overflow,
+    );
+    assert!(ledger.operation(credit).await.unwrap().is_none());
+    let transfer = id();
+    refused(
+        ledger.transfer(transfer, sender, account, 11).await,
+        Refusal::Overflow,
+    );
+    assert!(ledger.operation(transfer).await.unwrap().is_none());
+    assert_eq!(ledger.balance(sender).await.unwrap().available, 11);
+
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT account_id FROM wallet_accounts WHERE account_id=$1 FOR UPDATE")
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    refused(
+        reserve_incoming_in(&mut tx, id(), account, 11).await,
+        Refusal::Overflow,
+    );
+    reserve_incoming_in(&mut tx, id(), account, 5)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    ledger.transfer(transfer, sender, account, 5).await.unwrap();
+
+    let topup = ledger.clone().with_adjustment_kind(AdjustmentKind::TopUp);
+    for (intent, coins) in packages {
+        let reason = format!("wallet-top-up:{intent}");
+        for replayed in [false, true] {
+            let mut tx = db.pool.begin().await.unwrap();
+            let receipt = topup
+                .adjust_in(&mut tx, intent, account, coins, account, &reason)
+                .await
+                .unwrap();
+            assert_eq!(receipt.replayed, replayed);
+            tx.commit().await.unwrap();
+        }
+    }
+    let balance = ledger.balance(account).await.unwrap();
+    assert_eq!(balance.reserved, 100);
+    assert_eq!(balance.available + balance.reserved, MAX_BALANCE - 5);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn paid_topup_replays_after_account_becomes_ineligible() {
     let Some(db) = Database::open().await else {
         return;

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import { test, expect } from '../fixtures.mjs';
-import { login, password, register, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget, waitForWikiBudget } from '../helpers.mjs';
+import { login, register, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget, waitForWikiBudget } from '../helpers.mjs';
 import { enrollMfa, loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
 
 function expectDocumentPolicy(response, cacheControl) {
@@ -113,8 +113,7 @@ test('OAuth authorization rejects an unregistered callback without redirecting',
 test('native OAuth signup solves work without dropping its login attempt', async ({ page, baseURL }, info) => {
   const lang = info.project.metadata.locale;
   const registerPath = `/${lang}/register`;
-  const pass = password();
-  await seedPasswordRange(pass);
+  const pass = await seedPasswordRange('signup');
   await waitForLoginBudget(2);
   const authorization = new URLSearchParams({
     response_type: 'code',
@@ -246,9 +245,11 @@ test('editorial media validates image format and size and serves safe image head
   const recoveryCode = await page.locator('main textarea[readonly]').first().inputValue();
   await loginWithRecoveryCode(page, lang, account, recoveryCode);
 
-  const route = '/admin/media';
+  const localeQuery = `?lang=${lang}`;
+  const route = `/admin/media${localeQuery}`;
   expect((await page.goto(route)).status()).toBe(200);
-  const form = page.locator('main form[action="/admin/media"]');
+  const selector = `main form[action="${route}"]`;
+  const form = page.locator(selector);
   const input = form.locator('input[type=file]');
   const alt = 'Diagram "A" with <em>label</em> & detail';
   const origin = new URL(page.url()).origin;
@@ -273,7 +274,7 @@ test('editorial media validates image format and size and serves safe image head
   }
 
   await input.setInputFiles({ name: 'example.png', mimeType: 'image/png', buffer: pngAtSize(maxFileSize) });
-  await submit(page, 'main form[action="/admin/media"]', { alt_text: alt });
+  await submit(page, selector, { alt_text: alt });
   const image = page.getByRole('img', { name: alt, exact: true });
   await expect(image).toBeVisible();
   await expect(image).toHaveAttribute('alt', alt);
@@ -296,6 +297,6 @@ test('editorial media validates image format and size and serves safe image head
     expect(headers['cache-control']).toMatch(/(?:^|,\s*)no-store(?:,|$)/);
     expect((await response.body()).subarray(0, 8)).toEqual(png.subarray(0, 8));
   }
-  await submit(page, `main form[action="${thumbnail.replace(/\/thumbnail$/, '/delete')}"]`);
+  await submit(page, `main form[action="${thumbnail.replace(/\/thumbnail$/, '/delete')}${localeQuery}"]`);
   expect((await page.request.get(content)).status()).toBe(404);
 });

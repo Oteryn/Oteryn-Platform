@@ -7,7 +7,7 @@ import {register,login,csrfRejected,submit,pool,exportOptions} from '../helpers.
 function previousWeek(){const d=new Date();d.setUTCHours(0,0,0,0);d.setUTCDate(d.getUTCDate()-(d.getUTCDay()+6)%7-7);return Math.floor(d.getTime()/1000);}
 
 const surfaces=[
- ['/account','overview'],['account/privacy','privacy'],['account/sessions','sessions'],['account/passkeys','passkeys'],
+ ['/account','overview'],['account/privacy','privacy'],['account/sessions','sessions'],['account/passkeys/manage','passkeys'],
  ['account/security/email','email change'],['password/change','password change'],['account/sudo','sudo'],['mfa','MFA settings'],
  ['account/characters/new','character creation'],['shop/history','wallet balance'],['panel/premium','premium'],['panel/payments','payments'],
  ['shop','store'],['shop/coins','top up'],['shop/history','wallet history'],['shop/transfer','transfer'],
@@ -48,8 +48,21 @@ for(const [path,label] of surfaces) test(gameRefusals[path]?`${label}: documente
    return;
  }
  if(path.endsWith('/export')) {
-   await page.goto(`/${lang}/account/sudo`);
-   await submit(page,'main form',{current_password:account.password});
+   const challenge = await page.request.get(target, {maxRedirects: 0});
+   expect(challenge.status()).toBe(303);
+   const sudo = `/${lang}/account/sudo?return_to=export`;
+   expect(challenge.headers().location).toBe(sudo);
+   expect((await page.goto(sudo)).status()).toBe(200);
+   await csrfRejected(page, sudo, {current_password: account.password});
+   const passwordForm = page.locator('main form');
+   await passwordForm.locator('[name=current_password]').fill(account.password);
+   const [confirmed] = await Promise.all([
+     page.waitForResponse(response => response.request().method() === 'POST'
+       && new URL(response.url()).pathname === new URL(sudo, page.url()).pathname),
+     passwordForm.getByRole('button').click(),
+   ]);
+   expect(confirmed.status()).toBe(302);
+   expect(confirmed.headers().location).toBe(target);
    const exported=await page.request.post(target,await exportOptions(page,lang));
    expect(exported.status()).toBe(200);
    expect(exported.headers()['content-type']).toContain('json');

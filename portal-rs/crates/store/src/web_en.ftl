@@ -93,3 +93,5 @@ op-email-code = Enter the code sent to your verified email address
 op-totp-code = Enter the code from your authenticator
 op-invalid-code = The code was refused. Check the current code and try again.
 op-confirm-submit = Confirm
+gift-code-redeemed = Gift code redeemed.
+gift-code-refused = The gift code could not be redeemed.

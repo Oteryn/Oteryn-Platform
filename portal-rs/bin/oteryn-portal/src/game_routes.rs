@@ -97,6 +97,47 @@ fn qualified_environment(environment: Environment) -> bool {
     matches!(environment, Environment::Testing | Environment::Preprod)
 }
 
+fn qualified_configured_environment(values: &Values) -> bool {
+    values
+        .get("OTERYN_ENV")
+        .and_then(|value| Environment::parse(value).ok())
+        .is_some_and(qualified_environment)
+}
+
+fn restore_settings(values: &Values, enabled: bool, qualified: bool) -> restore::Settings {
+    restore::Settings {
+        enabled,
+        source_authority: values
+            .get("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY")
+            .cloned()
+            .unwrap_or_default(),
+        // Reopened intents are answerable only where the command routes may run.
+        exchange_available: qualified,
+        requests_per_minute: values
+            .get("PORTAL_GAME_RESTORE_NOTICE_REQUESTS_PER_MINUTE")
+            .map_or_else(
+                || restore::Settings::default().requests_per_minute,
+                |value| value.parse().unwrap_or(0),
+            ),
+    }
+}
+
+fn enforcement_exchange_configured(settings: enforcement::Settings, bindings: &[Binding]) -> bool {
+    settings.reader_enabled
+        && settings.results_enabled
+        && [enforcement::READER_GROUP, enforcement::RESULTS_GROUP]
+            .into_iter()
+            .all(|group| bindings.iter().any(|binding| binding.group == group))
+}
+
+fn restore_notice_qualified(settings: &restore::Settings, bindings: &[Binding]) -> bool {
+    settings.available()
+        && settings.exchange_available
+        && bindings
+            .iter()
+            .any(|binding| binding.group == restore::GROUP)
+}
+
 fn character_command_settings(
     values: &Values,
     qualified: bool,
@@ -168,11 +209,7 @@ impl Configuration {
                 })
                 .collect(),
         )?;
-        let qualified = config
-            .values
-            .get("OTERYN_ENV")
-            .and_then(|value| Environment::parse(value).ok())
-            .is_some_and(qualified_environment);
+        let qualified = qualified_configured_environment(&config.values);
         let mut exchange = character_command_settings(&config.values, qualified, &config.registry);
         let listener = crate::internal_tls::Config::from_env().is_ok_and(|tls| tls.is_some());
         let bindings = config.registry.as_ref().is_ok_and(|bindings| {
@@ -246,6 +283,10 @@ impl Configuration {
         validate_store_restore(&values)?;
         let registry = bindings(&values);
         Ok(Self { values, registry })
+    }
+
+    pub fn identities_valid(&self) -> bool {
+        self.registry.is_ok()
     }
 }
 
@@ -477,35 +518,15 @@ impl Routes {
             command_settings.source_authority.clone(),
         );
         let restore_enabled = on("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
-        let restore_settings = restore::Settings {
-            enabled: valid && restore_enabled,
-            source_authority: get("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY")
-                .unwrap_or_default(),
-            // Reopened intents are answerable only where the command routes may run.
-            exchange_available: qualified,
-            requests_per_minute: get("PORTAL_GAME_RESTORE_NOTICE_REQUESTS_PER_MINUTE").map_or_else(
-                || restore::Settings::default().requests_per_minute,
-                |value| value.parse().unwrap_or(0),
-            ),
-        };
+        let restore_settings = restore_settings(values, valid && restore_enabled, qualified);
         let mut enforcement_settings = enforcement::Settings::from_lookup(get);
         enforcement_settings.reader_enabled &= valid;
         enforcement_settings.results_enabled &= valid;
         // Restore fences against every committed notice, including when the
         // wire routes are disabled. Only reopened work needs a live exchange.
         let enforcement_exchange = enforcement_participant.map(|participant| {
-            let available = restore_settings.available()
-                && qualified
-                && enforcement_settings.reader_enabled
-                && enforcement_settings.results_enabled
-                && has_groups(
-                    &bindings,
-                    &[
-                        restore::GROUP,
-                        enforcement::READER_GROUP,
-                        enforcement::RESULTS_GROUP,
-                    ],
-                );
+            let available = enforcement_exchange_configured(enforcement_settings, &bindings)
+                && restore_notice_qualified(&restore_settings, &bindings);
             restore::EnforcementExchange {
                 participant,
                 available,
@@ -726,15 +747,15 @@ impl Routes {
     }
 }
 
-/// Bindings for the shared authentication configuration schema. Dedicated settings
-/// get their route group; other authentication purposes retain their setting name
-/// and participate in overlap checks without reaching any route here.
 fn has_groups(bindings: &[Binding], groups: &[&str]) -> bool {
     groups
         .iter()
         .all(|group| bindings.iter().any(|binding| binding.group == *group))
 }
 
+/// Bindings for the shared authentication configuration schema. Dedicated settings
+/// get their route group; other authentication purposes retain their setting name
+/// and participate in overlap checks without reaching any route here.
 fn bindings(values: &Values) -> Result<Vec<Binding>, ConfigError> {
     let analytics_ingest = values
         .get("OTERYN_ADMIN_ANALYTICS_INGEST")
@@ -1286,3 +1307,64 @@ mod tests;
 #[cfg(test)]
 #[path = "game_routes_store_tests.rs"]
 mod store_tests;
+
+impl Configuration {
+    /// Profiles available to the staff browser routes.
+    pub fn enforcement_profiles(
+        &self,
+    ) -> Result<enforcement::Profiles, Box<dyn std::error::Error>> {
+        if self.enforcement_browser_available()
+            && crate::internal_tls::Config::from_env()?.is_some()
+        {
+            Ok(enforcement::Settings::from_lookup(|key| self.values.get(key).cloned()).profiles)
+        } else {
+            Ok(enforcement::Profiles::default())
+        }
+    }
+
+    pub fn enforcement_browser_available(&self) -> bool {
+        let Ok(bindings) = &self.registry else {
+            return false;
+        };
+        let settings = enforcement::Settings::from_lookup(|key| self.values.get(key).cloned());
+        let restore_enabled = self
+            .values
+            .get("PORTAL_GAME_RESTORE_NOTICE_ENABLED")
+            .map(String::as_str)
+            == Some("true");
+        enforcement_exchange_configured(settings, bindings)
+            && (!restore_enabled
+                || restore_notice_qualified(
+                    &restore_settings(
+                        &self.values,
+                        true,
+                        qualified_configured_environment(&self.values),
+                    ),
+                    bindings,
+                ))
+    }
+
+    /// Confirmed timers can publish when the internal exchange can carry their results.
+    pub fn enforcement_expiry_profiles(
+        &self,
+    ) -> Result<enforcement::Profiles, Box<dyn std::error::Error>> {
+        let Ok(bindings) = &self.registry else {
+            return Ok(enforcement::Profiles::default());
+        };
+        let get = |key: &str| self.values.get(key).cloned();
+        let enforcement = enforcement::Settings::from_lookup(get);
+        let restore_enabled = get("PORTAL_GAME_RESTORE_NOTICE_ENABLED").as_deref() == Some("true");
+        let restore = restore_settings(
+            &self.values,
+            restore_enabled,
+            qualified_configured_environment(&self.values),
+        );
+        let available = enforcement_exchange_configured(enforcement, bindings)
+            && (!restore.enabled || restore_notice_qualified(&restore, bindings));
+        if available && crate::internal_tls::Config::from_lookup(get)?.is_some() {
+            Ok(enforcement.profiles)
+        } else {
+            Ok(enforcement::Profiles::default())
+        }
+    }
+}

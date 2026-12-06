@@ -8,6 +8,8 @@ mod errors;
 pub mod rbac;
 
 mod hireling_status;
+pub mod staff_actions;
+pub mod staff_invites;
 pub mod web;
 
 pub mod bazaar;
@@ -78,3 +80,4 @@ async fn test_staff_authenticate(
 
 #[cfg(test)]
 mod operational_mail_tests;
+pub mod operations;

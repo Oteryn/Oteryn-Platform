@@ -262,7 +262,7 @@ async fn preference(
     csrf(&token, &form.csrf)?;
     let hash = Sha256::digest(cookie(&headers).ok_or(StatusCode::FORBIDDEN)?.as_bytes());
     if form.enabled.as_deref().is_some_and(|v| v != "true") {
-        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        return preference_error(locale);
     }
     let week = form.week.unwrap_or(query.week);
     Week::closed(week, now()?).map_err(status)?;
@@ -502,6 +502,11 @@ pub fn configured_router(pool: PgPool) -> Router {
 pub(super) fn configured_router_from(pool: PgPool, get: impl Fn(&str) -> Option<String>) -> Router {
     let flags = Flags::from_lookup(&get);
     router(Reports::with_session_source(pool, flags, get))
+}
+
+fn preference_error(locale: Locale) -> std::result::Result<Response, StatusCode> {
+    let message = render::message(locale, "invalid-preference").map_err(status)?;
+    Ok((StatusCode::UNPROCESSABLE_ENTITY, message).into_response())
 }
 
 #[cfg(test)]

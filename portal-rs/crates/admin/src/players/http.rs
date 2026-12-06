@@ -1,6 +1,7 @@
 //! SSR routes; always wrapped in the existing staff host/session/CSRF/MFA guard.
 use super::*;
 use crate::web::{self, PanelConfig, PortalIdentity, StaffSession};
+use crate::{rbac::MutationAuthorization, staff_actions};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -21,16 +22,25 @@ pub fn configured_router(
     pool: PgPool,
     internal_listener_configured: bool,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    configured_router_from(pool, internal_listener_configured, &|key| {
-        std::env::var(key).ok()
-    })
+    configured_router_from(
+        pool,
+        internal_listener_configured,
+        &|key| std::env::var(key).ok(),
+        |pool| {
+            let worker = oteryn_identity::email_change::Worker::configured(pool)
+                .ok()
+                .flatten()?;
+            worker.service.ready().then_some(worker.service.origin)
+        },
+    )
 }
 
-/// [`configured_router`] reading its configuration through `lookup`.
+/// [`configured_router`] with injectable settings and mail delivery configuration.
 pub(crate) fn configured_router_from(
     pool: PgPool,
     internal_listener_configured: bool,
     lookup: &dyn Fn(&str) -> Option<String>,
+    delivery_origin: impl FnOnce(PgPool) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let mut flags = flags_from_lookup(lookup);
     flags.game_revocation_export &= internal_listener_configured && export_available(lookup);
@@ -38,7 +48,7 @@ pub(crate) fn configured_router_from(
         return Ok(Router::new());
     }
     let characters_enabled = flags.characters;
-    let routes = routes(Players::new(
+    let mut players = Players::new(
         pool.clone(),
         flags,
         PortalIdentity::configured_from(pool.clone(), lookup),
@@ -50,10 +60,15 @@ pub(crate) fn configured_router_from(
                 lookup,
             )),
         },
-    ));
+    );
+    players.edits = edits::Settings::configured(lookup, || delivery_origin(pool.clone()));
+    let routes = routes(players);
     // Every handler checks its own permission; the guard admits any staff member
     // so a kick-only moderator reaches the kick view.
-    web::configured_guard_from(routes, pool, Permission::Access, lookup)
+    Ok(
+        web::configured_guard_from(routes, pool, Permission::Access, lookup)?
+            .layer(Extension(oteryn_web::csrf::LocalizedRefusal)),
+    )
 }
 pub(super) fn flags_from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Flags {
     let players = lookup("OTERYN_ADMIN_PLAYERS").as_deref() == Some("true");
@@ -81,6 +96,7 @@ where
 {
     let routes = routes(Players::new(pool.clone(), flags, staff.clone(), accounts));
     web::guarded(routes, pool, panel, identity, staff, Permission::Access)
+        .layer(Extension(oteryn_web::csrf::LocalizedRefusal))
 }
 fn routes<A: AccountStateReader + 'static, I: Accounts>(players: Players<A, I>) -> Router {
     Router::new()
@@ -120,6 +136,7 @@ struct Action {
     action: String,
     #[serde(default)]
     body: String,
+    submission: Option<Uuid>,
     #[serde(default)]
     reason: String,
     evidence: Option<Uuid>,
@@ -132,6 +149,7 @@ struct Action {
 #[template(path = "page.html", config = "src/players/askama.toml")]
 struct Page {
     lang: &'static str,
+    audit_label: Option<String>,
     title: String,
     search: String,
     query_label: String,
@@ -155,6 +173,23 @@ struct Page {
     characters_unavailable: bool,
     csrf: String,
     add_note: String,
+    note_submission: Uuid,
+    support_reason: String,
+    request_email: String,
+    email_help: String,
+    email_label: String,
+    email_pending_label: String,
+    save_status: String,
+    suspended: String,
+    active: String,
+    save_flag: String,
+    review_flag: String,
+    pending_email: bool,
+    needs_review: bool,
+    email_edit: bool,
+    status_edit: bool,
+    flag_edit: bool,
+    account_status: String,
     logout: String,
     reason: String,
     reset: String,
@@ -232,6 +267,7 @@ impl Page {
 
     fn new(lang: &'static str) -> Self {
         Self {
+            audit_label: None,
             lang,
             title: text(lang, "title"),
             search: text(lang, "search"),
@@ -256,6 +292,23 @@ impl Page {
             characters_unavailable: false,
             csrf: String::new(),
             add_note: text(lang, "add-note"),
+            note_submission: Uuid::now_v7(),
+            request_email: text(lang, "request-email"),
+            email_help: text(lang, "email-help"),
+            email_label: text(lang, "new-email"),
+            email_pending_label: text(lang, "email-pending"),
+            save_status: text(lang, "save-status"),
+            suspended: text(lang, "status-suspended"),
+            active: text(lang, "status-active"),
+            save_flag: text(lang, "save-flag"),
+            review_flag: text(lang, "review-flag"),
+            pending_email: false,
+            needs_review: false,
+            email_edit: false,
+            status_edit: false,
+            flag_edit: false,
+            account_status: String::new(),
+            support_reason: text(lang, "support-reason"),
             logout: text(lang, "logout"),
             reason: text(lang, "reason"),
             reset: text(lang, "reset"),
@@ -377,6 +430,42 @@ async fn detail<A: AccountStateReader, I: Accounts>(
             "edit-unchanged"
         });
     }
+    if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true")
+        && s.check(context, Permission::ViewAudit).await.is_ok()
+    {
+        page.audit_label = Some(text(page.lang, "audit"));
+    }
+    page.account_status = account.status.clone();
+    page.flag_edit = can_edit(&s, context, edits::Field::Flag).await?;
+    page.status_edit = s.edits.status
+        && account.email_verified
+        && matches!(account.status.as_str(), "active" | "suspended")
+        && can_edit(&s, context, edits::Field::Status).await?;
+    page.email_edit = s.edits.email_origin.is_some()
+        && account.email_verified
+        && account.status == "active"
+        && can_edit(&s, context, edits::Field::Email).await?;
+    if page.flag_edit || page.status_edit || page.email_edit {
+        let protected = edits::target_state(&mut *s.pool.acquire().await?, id)
+            .await?
+            .is_none_or(|(_, _, protected)| protected);
+        page.flag_edit &= !protected;
+        page.status_edit &= !protected && id != context.account;
+        page.email_edit &= !protected && id != context.account;
+    }
+    if page.flag_edit {
+        page.needs_review = edits::needs_review(&mut *s.pool.acquire().await?, id).await?;
+    }
+    if page.email_edit {
+        page.pending_email = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM account_email_changes WHERE account_id=$1
+             AND initiated_by_staff AND applied_at IS NULL AND cancelled_at IS NULL
+             AND reverted_at IS NULL AND expires_at>clock_timestamp())",
+        )
+        .bind(id)
+        .fetch_one(&s.pool)
+        .await?;
+    }
     account.status = text(page.lang, &format!("status-{}", account.status));
     page.account = Some(account);
     page.can_kick = s.can_kick(context, id).await?;
@@ -432,14 +521,99 @@ async fn detail<A: AccountStateReader, I: Accounts>(
     }
     Ok(oteryn_web::render(&page))
 }
+async fn can_edit<A: AccountStateReader, I: Accounts>(
+    players: &Players<A, I>,
+    actor: CheckContext,
+    field: edits::Field,
+) -> Result<bool, Error> {
+    match players.check(actor, field.permission()).await {
+        Ok(()) => Ok(true),
+        Err(Error::Denied | Error::Authorization(crate::rbac::Error::Denied)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 async fn change<A: AccountStateReader, I: Accounts>(
     State(s): State<Arc<Players<A, I>>>,
     Extension(context): Extension<CheckContext>,
+    Extension(authority): Extension<MutationAuthorization>,
+    (csrf, chrome): (
+        Option<Extension<oteryn_web::csrf::Verified>>,
+        Option<Extension<oteryn_ui::Chrome>>,
+    ),
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    Form(form): Form<Action>,
+    form: Result<Form<Action>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, Error> {
+    let lang = oteryn_web::negotiate(&headers);
+    let form = match form {
+        Ok(Form(form)) => form,
+        Err(error) if error.status() == StatusCode::UNPROCESSABLE_ENTITY => {
+            return Ok((error.status(), lang.text("error-422-description")).into_response());
+        }
+        Err(error) => return Ok(error.into_response()),
+    };
     let mut location = format!("/admin/players/{id}");
+    if form.action == "note" && form.submission.is_none() {
+        match s.note(context, id, &form.body).await {
+            Ok(()) => {}
+            Err(Error::BadInput) => {
+                return Ok(
+                    (StatusCode::BAD_REQUEST, lang.text("error-400-description")).into_response(),
+                );
+            }
+            Err(error) => return Err(error),
+        }
+        return Ok(Redirect::to(&location).into_response());
+    }
+    if let Some(field) = edits::Field::parse(&form.action) {
+        let view_authority = authority.clone();
+        let result = staff_actions::run(
+            &s.pool,
+            staff_actions::Guard {
+                actor: context,
+                authority: &authority,
+                csrf: csrf.map(|Extension(proof)| proof),
+            },
+            staff_actions::Action {
+                permission: field.permission(),
+                reason: &form.reason,
+                reason_codes: &[staff_actions::ACCOUNT_REASON],
+                step_up: staff_actions::StepUp::SessionMfa,
+            },
+            || {
+                if id.is_nil() {
+                    return Err(staff_actions::Error::Invalid);
+                }
+                Ok((
+                    vec![id],
+                    field.validate(&form.body, &s.edits, form.submission)?,
+                ))
+            },
+            move |db, edit| {
+                Box::pin(async move {
+                    use crate::rbac::MutationCheck;
+                    view_authority
+                        .check(db, context, Permission::ManageSupportTickets)
+                        .await?;
+                    edit.apply(db, context.account, id).await
+                })
+            },
+        )
+        .await;
+        let response = match result {
+            Ok(()) => Redirect::to(&location).into_response(),
+            Err(error) => {
+                let fallback = oteryn_ui::Registry::default().chrome(
+                    language(&headers),
+                    &location,
+                    oteryn_ui::Account::Anonymous,
+                );
+                error.response(chrome.as_ref().map_or(&fallback, |Extension(value)| value))
+            }
+        };
+        return Ok(response);
+    }
     if let Some(key) = form.action.strip_prefix("edit-") {
         let field = Field::ALL
             .into_iter()
@@ -468,7 +642,6 @@ async fn change<A: AccountStateReader, I: Accounts>(
         return Ok(Redirect::to(&location).into_response());
     }
     match form.action.as_str() {
-        "note" => s.note(context, id, &form.body).await?,
         "logout" => s.logout_all(context, id, &form.reason).await?,
         "kick" => {
             s.kick(

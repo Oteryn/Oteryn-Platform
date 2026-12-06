@@ -268,6 +268,19 @@ async fn postgres_four_eyes_queues_once_and_retains_value() -> TestResult {
     let second = Uuid::now_v7();
     let listing = db.listing(Uuid::now_v7()).await;
     let id = Uuid::now_v7();
+    let mut tx = db.pool.begin().await?;
+    assert!(matches!(
+        lock_staff_target(
+            &mut tx,
+            &StaffCommand::ApproveInvalidation {
+                id: Uuid::nil(),
+                reason: "Reviewed invalidation evidence".into(),
+            }
+        )
+        .await,
+        Err(Error::InvalidInput)
+    ));
+    tx.rollback().await?;
     db.staff(first, suspend(listing)).await?;
     db.staff(
         first,
@@ -486,10 +499,37 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
         );
     }
 
-    db.staff(Uuid::now_v7(), fees()).await?;
     let (owner, owner_cookie, owner_csrf) = actor(&db.pool).await?;
     let (foreign, foreign_cookie, foreign_csrf) = actor(&db.pool).await?;
     let other_listing = db.listing(foreign).await;
+    let cases = [
+        ("en", db.listing(owner).await, "Feature listing"),
+        ("pl", db.listing(owner).await, "Wyróżnij ofertę"),
+    ];
+    let get_quote = |path: &str, cookie: &str| {
+        Request::get(path)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+    };
+    for (lang, listing, _) in cases {
+        let path = format!("/{lang}/account/bazaar/{listing}/promote");
+        let cold = app
+            .clone()
+            .oneshot(get_quote(&path, &owner_cookie)?)
+            .await?;
+        assert_eq!(cold.status(), StatusCode::FORBIDDEN);
+    }
+
+    let fee = fees();
+    let StaffCommand::Fees {
+        id: revision,
+        promotion_price: amount,
+        ..
+    } = fee
+    else {
+        return Err("expected a fee revision fixture".into());
+    };
+    db.staff(Uuid::now_v7(), fee).await?;
     let effect_counts = || async {
         sqlx::query_as::<_, (i64, i64)>(
             "SELECT (SELECT count(*) FROM bazaar_promotions),
@@ -509,13 +549,31 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
             promotions: true,
         },
     );
-    for lang in ["en", "pl"] {
-        let listing = db.listing(owner).await;
+    for (lang, listing, title) in cases {
         let quote = db
             .api(View::default(), Ledger::default())
             .promotion_quote(owner, listing)
             .await?;
         let path = format!("/{lang}/account/bazaar/{listing}/promote");
+        let response = app
+            .clone()
+            .oneshot(get_quote(&path, &owner_cookie)?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 64 * 1024).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains(&format!("<h2>{title}</h2>")));
+        assert!(html.contains(&format!("name=\"fee_revision\" value=\"{revision}\"")));
+        assert!(html.contains(&format!("name=\"amount\" value=\"{amount}\"")));
+        let refused = app
+            .clone()
+            .oneshot(get_quote(&path, &foreign_cookie)?)
+            .await?;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(refused.into_body(), 64 * 1024).await?;
+        assert!(!std::str::from_utf8(&body)?.contains(&revision.to_string()));
+
         let id = Uuid::now_v7();
         let post = |cookie: &str, csrf: &str, path: &str| {
             Request::post(path)

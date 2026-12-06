@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
 use crate::rbac::{AccountState, AccountStateUnavailable};
+use sha2::{Digest, Sha256};
 #[test]
 fn transitions_success_refusal_and_bad_input() {
     let reply = Command::Reply {
@@ -41,6 +42,28 @@ fn transitions_success_refusal_and_bad_input() {
         clear_moderator_notes: false,
     };
     assert_eq!(missing.validate(), Err(Error::Invalid));
+    for moderator_notes in ["", " \t\n"] {
+        assert_eq!(
+            Command::Moderate {
+                status: "reviewing".into(),
+                public_outcome: String::new(),
+                moderator_notes: moderator_notes.into(),
+                clear_moderator_notes: false,
+            }
+            .validate(),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        Command::Moderate {
+            status: "reviewing".into(),
+            public_outcome: String::new(),
+            moderator_notes: "Reviewing the report evidence".into(),
+            clear_moderator_notes: false,
+        }
+        .validate(),
+        Ok(())
+    );
     let appeal = Command::Appeal {
         appeal_status: "accepted".into(),
         appeal_outcome: "Revoked".into(),
@@ -103,6 +126,24 @@ fn sanction_forms_bind_valid_times_and_pending_approval() {
         Err(Error::Conflict)
     );
 }
+#[test]
+fn report_verification_and_sanction_linking_allow_reviewing() {
+    for command in [
+        Command::VerifyReportTarget {
+            target: Uuid::now_v7(),
+        },
+        Command::LinkSanction {
+            sanction: Uuid::now_v7(),
+            public_outcome: "The restriction was confirmed".into(),
+        },
+    ] {
+        assert_eq!(command.transition("submitted"), Ok(()));
+        assert_eq!(command.transition("reviewing"), Ok(()));
+        assert_eq!(command.transition("resolved"), Err(Error::Conflict));
+        assert_eq!(command.transition("under_review"), Err(Error::Conflict));
+    }
+}
+
 #[tokio::test]
 async fn missing_backend_denies_reads() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -184,6 +225,8 @@ impl Backend for TestBackend {
                 character_id: Uuid::now_v7(),
                 profile: EnforcementProfile::Mute,
                 outcome,
+                confirmed: crate::console::enforcement::StateLabel::Unconfirmed,
+                managed_by_console: false,
             }),
         ))
     }
@@ -374,6 +417,115 @@ async fn assert_game_issuance_dispatch(
 }
 
 #[tokio::test]
+async fn postgres_enforcement_authorization_obeys_browser_deadline() {
+    use axum::{
+        Extension, Router,
+        body::Body,
+        http::{Request, StatusCode},
+        middleware,
+        routing::post,
+    };
+    use oteryn_web::session::{SessionLayer, middleware as session_middleware};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tower::ServiceExt;
+
+    #[derive(Clone)]
+    struct BlockedAccountState(Arc<AtomicBool>);
+    impl AccountStateReader for BlockedAccountState {
+        async fn state(&self, _: Uuid) -> Result<AccountState, AccountStateUnavailable> {
+            self.0.store(true, Ordering::Relaxed);
+            std::future::pending().await
+        }
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let (pool, root, schema) = crate::audit::control_tests::database()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+         VALUES('enforcement@example.test','fixture','active',now(),'en') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(&pool, account)
+        .await
+        .unwrap();
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let started = Arc::new(AtomicBool::new(false));
+    let auth = Authorizer::new(pool.clone(), BlockedAccountState(started.clone()));
+    let sessions = SessionLayer::new(pool.clone()).with_bounded_refresh();
+    let context = CheckContext {
+        account,
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: Some(proof),
+    };
+    let request_key = Uuid::now_v7();
+    let path = format!("/admin/moderation/enforcement/{request_key}");
+    let handler_pool = pool.clone();
+    let app = web::with_browser_deadline(
+        Router::new()
+            .route(
+                "/admin/moderation/enforcement/{id}",
+                post(
+                    async move |Extension(deadline): Extension<SessionMutationDeadline>| {
+                        let command = Command::IssueGameSanction(GameSanction {
+                            profile: GameSanctionProfile::Mute,
+                            target: Uuid::now_v7(),
+                            character: Uuid::now_v7(),
+                            reason_code: NonZeroU16::MIN,
+                            public_reason: "Chat moderation".into(),
+                            moderator_notes: String::new(),
+                            effective_at: 2_000_000_000,
+                            expires_at: 2_000_000_300,
+                        });
+                        assert_eq!(
+                            execute_with_deadline(
+                                &handler_pool,
+                                &auth,
+                                &PendingSupport,
+                                context,
+                                (request_key, 1),
+                                &command,
+                                (Some(&deadline), None),
+                            )
+                            .await,
+                            Err(Error::Unavailable)
+                        );
+                        StatusCode::SERVICE_UNAVAILABLE
+                    },
+                ),
+            )
+            .layer(middleware::from_fn_with_state(sessions, session_middleware)),
+    );
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.oneshot(
+            Request::post(path)
+                .header("cookie", cookie)
+                .header("x-csrf-token", csrf)
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("enforcement authorization must finish at the browser deadline")
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(started.load(Ordering::Relaxed));
+    crate::audit::control_tests::close(pool, root, schema).await;
+}
+
+#[tokio::test]
 async fn postgres_support_atomic_audit_and_refusal() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
@@ -405,14 +557,17 @@ async fn postgres_support_atomic_audit_and_refusal() {
         .await
         .unwrap();
     let actor = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'fixture','active','en',now())")
+        .bind(actor).bind(format!("{actor}@support-test.invalid")).execute(&pool).await.unwrap();
     sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'").bind(actor).execute(&pool).await.unwrap();
     let auth = Authorizer::new(pool.clone(), Active);
     let backend = TestBackend::default();
+    let proof = crate::test_staff::proof(&pool, actor).await.unwrap();
     let context = CheckContext {
         account: actor,
         require_staff_mfa: true,
         mfa_verified: true,
-        session_proof: None,
+        session_proof: Some(proof),
     };
     assert_game_issuance_dispatch(&pool, &auth, context).await;
     let command = Command::Reply {
@@ -427,14 +582,66 @@ async fn postgres_support_atomic_audit_and_refusal() {
         execute(&pool, &auth, &backend, context, id, 2, &command).await,
         Err(Error::Conflict)
     );
-    let denied = CheckContext {
-        account: Uuid::now_v7(),
+    let without_mfa = CheckContext {
+        mfa_verified: false,
+        session_proof: None,
         ..context
     };
+    let denied = CheckContext {
+        account: Uuid::now_v7(),
+        session_proof: None,
+        ..context
+    };
+    assert_eq!(
+        execute(&pool, &auth, &backend, without_mfa, id, 1, &command).await,
+        Err(Error::Denied)
+    );
     assert_eq!(
         execute(&pool, &auth, &backend, denied, id, 1, &command).await,
         Err(Error::Denied)
     );
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        execute(&pool, &auth, &backend, context, id, 1, &command).await,
+        Err(Error::Denied)
+    );
+    sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='game_support'")
+        .bind(actor).execute(&pool).await.unwrap();
+    auth.check(context, Permission::Access).await.unwrap();
+    assert_eq!(
+        execute(&pool, &auth, &backend, context, id, 1, &command).await,
+        Err(Error::Denied)
+    );
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('support_ticket_only') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,$2)")
+        .bind(role)
+        .bind(Permission::ManageSupportTickets.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE account_roles SET role_id=$1 WHERE account_id=$2")
+        .bind(role)
+        .bind(actor)
+        .execute(&pool)
+        .await
+        .unwrap();
+    auth.check(context, Permission::ManageSupportTickets)
+        .await
+        .unwrap();
+    assert_eq!(
+        execute(&pool, &auth, &backend, context, id, 1, &command).await,
+        Err(Error::Denied)
+    );
+    sqlx::query("INSERT INTO account_roles (account_id,role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
+        .bind(actor).execute(&pool).await.unwrap();
     assert_eq!(
         execute(&pool, &auth, &backend, context, id, 0, &command).await,
         Err(Error::Invalid)
@@ -450,6 +657,15 @@ async fn postgres_support_atomic_audit_and_refusal() {
     assert_eq!(
         execute(&pool, &auth, &backend, context, id, 1, &command).await,
         Err(Error::Unavailable)
+    );
+    sqlx::query("DELETE FROM account_mfa_tokens WHERE token_hash=$1")
+        .bind(proof.grant_hash.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        execute(&pool, &auth, &backend, context, id, 1, &command).await,
+        Err(Error::Denied)
     );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM support_probe")
         .fetch_one(&pool)
@@ -469,24 +685,16 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
         body::Body,
         http::{Request, StatusCode},
     };
-    use sha2::{Digest, Sha256};
     use tower::ServiceExt;
 
-    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'unused','active','en',now())")
-        .bind(actor).bind(format!("{actor}@local.test")).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true)")
-        .bind(actor)
-        .bind([1_u8; 32].as_slice())
-        .execute(pool)
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(pool, actor)
         .await
         .unwrap();
-    let session = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
-    let grant = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
-    let csrf = format!("{:x}", Sha256::digest(Uuid::now_v7().as_bytes()));
-    sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at) SELECT $1,account_id,generation,$2,'grant',now()+interval '1 hour' FROM account_mfa_totp WHERE account_id=$3")
-        .bind(Sha256::digest(&grant).to_vec()).bind(Sha256::digest(b"unused").to_vec()).bind(actor).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,idle_expires_at,absolute_expires_at,data,csrf_token,authorization_generation) SELECT $1,id,'staff-test',now()+interval '1 hour',now()+interval '1 day',jsonb_build_object('mfa_grant',$3::text),$4,native_security_generation FROM accounts WHERE id=$2")
-        .bind(Sha256::digest(&session).to_vec()).bind(actor).bind(&grant).bind(&csrf).execute(pool).await.unwrap();
+    let csrf: String = sqlx::query_scalar("SELECT csrf_token FROM web_sessions WHERE id_hash=$1")
+        .bind(proof.session_hash.as_slice())
+        .fetch_one(pool)
+        .await
+        .unwrap();
     sqlx::query("ALTER TABLE audit_log DROP CONSTRAINT reject_support")
         .execute(pool)
         .await
@@ -516,7 +724,7 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
             Request::post(&path)
                 .header("host", "staff.test")
                 .header("origin", "https://staff.test")
-                .header("cookie", format!("__Host-oteryn_session={session}"))
+                .header("cookie", &cookie)
                 .header("x-csrf-token", csrf_token)
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from(form.to_owned()))
@@ -574,7 +782,7 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
             Request::get(path)
                 .header("host", "staff.test")
                 .header("accept-language", "en")
-                .header("cookie", format!("__Host-oteryn_session={session}"))
+                .header("cookie", &cookie)
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -650,8 +858,18 @@ async fn character_enforcement_requests(pool: &PgPool, actor: Uuid) {
     .execute(pool)
     .await
     .unwrap();
-    sqlx::query("UPDATE account_roles SET role_id=(SELECT id FROM roles WHERE key='support') WHERE account_id=$1")
-        .bind(actor).execute(pool).await.unwrap();
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(actor)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='support'",
+    )
+    .bind(actor)
+    .execute(pool)
+    .await
+    .unwrap();
     assert_eq!(
         post(enabled, &csrf, &form).await.unwrap().status(),
         StatusCode::FORBIDDEN

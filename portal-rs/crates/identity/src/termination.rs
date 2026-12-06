@@ -9,7 +9,7 @@ pub mod retention;
 pub mod status;
 
 use crate::{AccountId, accounts::Account, password};
-use sqlx::{PgPool, Postgres, Transaction, types::time::OffsetDateTime};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction, types::time::OffsetDateTime};
 use std::{future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
@@ -208,8 +208,8 @@ async fn check_role_survivors(
 }
 
 /// Read the same open lifecycle record that the closure page uses.
-pub async fn pending_closure<'a>(
-    db: impl sqlx::PgExecutor<'a>,
+pub async fn pending_closure<'e>(
+    executor: impl PgExecutor<'e>,
     account: Uuid,
 ) -> std::result::Result<bool, sqlx::Error> {
     sqlx::query_scalar(
@@ -217,7 +217,7 @@ pub async fn pending_closure<'a>(
          WHERE account_id=$1 AND cancelled_at IS NULL AND finalized_at IS NULL)",
     )
     .bind(account)
-    .fetch_one(db)
+    .fetch_one(executor)
     .await
 }
 
@@ -391,7 +391,7 @@ impl Terminations {
         sqlx::query("UPDATE tickets SET status='closed',closed_at=now(),updated_at=now(),lock_version=lock_version+1 WHERE account_id=$1 AND status IN ('open','waiting_staff','waiting_user')")
             .bind(account).execute(&mut *tx).await?;
         // Closed status and a non-PHC password prevent credential use even after a retry.
-        sqlx::query("UPDATE accounts SET email=$2,password_hash='!closed',status='closed',email_verified_at=NULL,display_name='',public_account_association=false,public_status_visible=false,native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
+        sqlx::query("UPDATE accounts SET email=$2,password_hash='!closed',status='closed',email_verified_at=NULL,display_name='',profile_display_name='',public_account_association=false,public_status_visible=false,native_security_generation=native_security_generation+1,updated_at=now() WHERE id=$1")
             .bind(account).bind(format!("terminated+{account}")).execute(&mut *tx).await?;
         sqlx::query(
             "UPDATE account_terminations SET finalized_at=now(),updated_at=now() WHERE id=$1",

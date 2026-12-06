@@ -112,6 +112,9 @@ pub fn router(db: PgPool, enabled: bool, visibility: Arc<dyn PublicVisibility>) 
             visibility,
         })
 }
+const MAX_ROWS: usize = 1000;
+const PAGE_SIZE: usize = 50;
+
 // Level and experience are two presentations of the same producer ordering.
 const KINDS: &[(&str, u8)] = &[
     ("level", 1),
@@ -291,14 +294,14 @@ async fn handle(
     };
     let vocation = filters.vocation.as_deref().unwrap_or("0");
     if !matches!(vocation, "0" | "1" | "2" | "3" | "4" | "5") {
-        return failure(lang, StatusCode::NOT_FOUND, "rankings-not-found");
+        return failure(lang, StatusCode::BAD_REQUEST, "rankings-bad-query");
     }
     if filters
         .world
         .as_ref()
         .is_some_and(|w| uuid::Uuid::parse_str(w).map_or(true, |id| id.to_string() != *w))
     {
-        return failure(lang, StatusCode::NOT_FOUND, "rankings-not-found");
+        return failure(lang, StatusCode::BAD_REQUEST, "rankings-bad-query");
     }
     let mut page = Page::new(lang);
     page.kind = kind.into();
@@ -494,8 +497,6 @@ impl Entry {
     }
 }
 
-const PAGE_SIZE: usize = 50;
-const MAX_ROWS: usize = 1000;
 const WATERMARK_MAX_AGE: i64 = 29;
 const SNAPSHOT_MAX_AGE: i64 = 299;
 const CLOCK_UNCERTAINTY: i64 = 1;

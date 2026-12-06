@@ -1,4 +1,5 @@
-title = Support i moderacja
+title = Pomoc i moderacja
+password-confirmation = Potwierdź hasło
 next = Następna strona
 internal = Wewnętrzna notatka zespołu
 public = Wiadomość publiczna
@@ -6,8 +7,11 @@ body = Wiadomość
 status = Status
 public_outcome = Publiczny wynik
 moderator_notes = Prywatne notatki moderatora
+close-report-notes-hint = Pozostaw pole notatek puste, aby zachować zapisane notatki. Aby je usunąć, zaznacz pole wyboru i pozostaw pole notatek puste.
+clear-report-notes = Usuń prywatne notatki moderatora
 clear_moderator_notes = Usuń dotychczasowe prywatne notatki
 appeal_status = Status odwołania
+choose_decision = Wybierz rozstrzygnięcie
 appeal_outcome = Publiczny wynik odwołania
 reply = Dodaj odpowiedź lub notatkę
 ticket_status = Zmień status zgłoszenia
@@ -42,6 +46,8 @@ appeal-reviewing = Odwołanie w trakcie rozpatrywania
 appeal-accepted = Odwołanie uwzględnione
 appeal-rejected = Odwołanie odrzucone
 forum-post = Zobacz wpis na forum
+appeal_invalid = Wybierz, czy utrzymać, czy uchylić sankcję, i wpisz uzasadnienie decyzji. Uzasadnienie nie może być puste ani przekraczać 4000 znaków.
+appeal_return = Wróć do odwołania
 
 enforcement = Kary platformy
 administration = Administracja
@@ -70,6 +76,7 @@ revoke_character_sanction = Cofnij karę dla postaci
 character-sanction-title = Kary dla postaci
 character_id = UUID postaci gracza
 platform-decision = Decyzja platformy
+game-confirmed-state = Stan potwierdzony przez grę
 platform-local = Tylko na platformie · Kara nie jest egzekwowana w grze
 game-pending = Oczekiwanie na potwierdzenie z gry
 game-applied = Gra zastosowała karę
@@ -77,6 +84,52 @@ game-replaced = Gra zastąpiła karę
 game-revoked = Gra uchyliła karę
 game-expired = Gra potwierdziła wygaśnięcie kary
 game-rejected = Gra odrzuciła polecenie
+tickets-title = Kolejka spraw pomocy
+reports-title = Zgłoszenia graczy
+sanctions-title = Kary platformy
+previous = Poprzednia strona
+filter = Filtruj sprawy
+all = Wszystkie
+account = Konto
+ticket-category-character = Postać
+technical = Techniczne
+payment = Płatność
+other = Inne
+assigned-to = Osoba przypisana
+unassigned = Nie przypisano
+assign_ticket = Przypisz sprawę
+assignee = UUID konta członka zespołu (pozostaw puste, aby przypisać do siebie)
+reason = Powód decyzji (do 500 znaków)
+private-reason = Prywatny powód decyzji
+link_sanction = Powiąż karę platformy
+verify_report_target = Zweryfikuj zgłoszone konto
+verified-target = Zweryfikowane zgłoszone konto
+report-target-account = UUID zweryfikowanego konta platformy
+linked-sanction = Powiązana kara platformy
+sanction-id = UUID kary platformy
+apply_sanction = Nałóż karę platformy
+revoke_sanction = Cofnij karę platformy
+revocation-reason = Publiczny powód cofnięcia kary
+duration_hours = Czas trwania w godzinach (1–8760)
+error-conflict = Rekord się zmienił lub ta czynność jest już niedostępna. Odśwież stronę i spróbuj ponownie.
+error-queue-query = Sprawdź numer strony i filtry spraw.
+error-invalid = Sprawdź przesłane dane i podaj powód.
+error-not-found = Nie znaleziono rekordu pomocy.
+error-denied = Nie masz uprawnień do wykonania tej czynności.
+error-unavailable = Pomoc jest chwilowo niedostępna.
+report-evidence = Dowody w zgłoszeniu
+escalate-report = Przekaż do weryfikacji
+dismiss-report = Odrzuć zgłoszenie
+
+
+moderator_reason = Prywatne uzasadnienie
+
+
+enforcement-profile = Sankcja postaci
+game-request = Ostatnie żądanie do gry
+
 
 map-publication = Publikacja mapy
 game-confirmed = Decyzja potwierdzona przez grę
+
+report-category-map-error = Błąd mapy

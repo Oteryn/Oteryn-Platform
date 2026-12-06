@@ -69,6 +69,52 @@ async fn request(app: Router, path: &str, host: &str) -> Response {
     .await
     .unwrap()
 }
+#[test]
+fn panel_config_accepts_only_host_and_optional_port() {
+    let configured = |host: &str, enabled: bool| {
+        config_from(&|key| match key {
+            "OTERYN_ADMIN_HOST" => Some(host.into()),
+            "OTERYN_ADMIN_PANEL" => Some(enabled.to_string()),
+            _ => None,
+        })
+    };
+    for (input, host) in [
+        ("staff.example", "staff.example"),
+        ("Staff.Example:443", "staff.example"),
+        ("admin-panel.example:8443", "admin-panel.example:8443"),
+        ("localhost:18443", "localhost:18443"),
+        ("127.0.0.1:18443", "127.0.0.1:18443"),
+        ("[::1]:18443", "[::1]:18443"),
+        ("[0:0:0:0:0:0:0:1]:443", "[::1]"),
+    ] {
+        let panel = configured(input, true).unwrap();
+        assert_eq!(panel.host, host);
+        assert_eq!(panel.csrf_origin(), format!("https://{host}"));
+    }
+    for invalid in [
+        "",
+        "fixture-user:fixture-value@staff.example",
+        "fixture-user@staff.example",
+        "https://staff.example",
+        "staff.example/",
+        "staff.example:",
+        "staff.example:invalid",
+        "staff.example:65536",
+        "staff.example:+443",
+        "-staff.example",
+        "staff..example",
+        "staff_%40.example",
+        "[not-ip]:443",
+    ] {
+        let error = configured(invalid, true).unwrap_err();
+        assert_eq!(error.to_string(), "invalid admin host");
+    }
+    for host in ["", "https://staff.example", "fixture-user@staff.example"] {
+        let panel = configured(host, false).unwrap();
+        assert!(!panel.admin_panel);
+        assert!(panel.host.is_empty());
+    }
+}
 
 #[tokio::test]
 async fn legacy_invitation_redemption_requires_panel_and_csrf() {
@@ -256,6 +302,47 @@ async fn host_flag_session_and_mfa_boundaries() {
     .unwrap();
     assert!(body.contains("wieloskładnikowe"));
 }
+
+#[tokio::test]
+async fn mfa_refusal_uses_explicit_staff_locale() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let identity = Some(StaffIdentity {
+        account: Uuid::now_v7(),
+        mfa_satisfied: false,
+    });
+    for (router, path) in [
+        (app(pool.clone(), identity, true), "/admin"),
+        (feature(pool, identity, true), "/admin/feature"),
+    ] {
+        for (lang, browser_lang) in [("pl", "en"), ("en", "pl")] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::get(format!("{path}?lang={lang}"))
+                        .header(header::HOST, "staff.test")
+                        .header(header::ACCEPT_LANGUAGE, browser_lang)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response.headers()[header::CONTENT_LANGUAGE], lang);
+            let body = to_bytes(response.into_body(), 10000).await.unwrap();
+            let body = std::str::from_utf8(&body).unwrap();
+            let heading = text(lang, "mfa");
+            if lang == "pl" {
+                assert!(body.contains("wieloskładnikowe"));
+            }
+            assert!(body.contains(&format!("<html lang=\"{lang}\">")));
+            assert!(body.contains(&format!("<title>{heading}</title>")));
+            assert!(body.contains(&format!("<h1>{heading}</h1>")));
+        }
+    }
+}
+
 #[tokio::test]
 async fn client_build_qualification_uses_the_staff_session() {
     let pool = PgPoolOptions::new()
@@ -275,8 +362,10 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         "/admin",
         "/admin/roles?view=active",
         "/admin/items/caf%C3%A9",
+        "/pl/admin/roles/confirm",
+        "/en/admin/roles/confirm?view=active",
     ] {
-        assert_eq!(admin_return_path(target), Some(target));
+        assert_eq!(admin_return_path(target), Some(target), "{target}");
     }
     for target in [
         "/en/",
@@ -292,6 +381,13 @@ fn staff_return_path_stays_inside_admin_after_url_normalization() {
         r"/admin/..\en/",
         "/admin#fragment",
         "/admin/ bad",
+        "/en/admin/roles",
+        "/fr/admin/roles/confirm",
+        "/pl/admin/roles/confirm/",
+        "https://staff.example.test/en/admin/roles/confirm",
+        "//outside.example.test/pl/admin/roles/confirm",
+        "/en/admin/roles/../roles/confirm",
+        "/pl/admin/roles/%2e%2e/roles/confirm",
     ] {
         assert_eq!(admin_return_path(target), None, "{target}");
     }
@@ -352,6 +448,11 @@ fn localized_responsive_labelled_template() {
             account_label: text(lang, "account"),
             role_label: text(lang, "role"),
             grant: text(lang, "grant"),
+            can_grant: true,
+            reason_label: "Reason".into(),
+            reason_assignment: "Role assignment".into(),
+            step_up_label: "Confirm password".into(),
+            navigation: Vec::new(),
             revoke: text(lang, "revoke"),
             csrf: "token".into(),
             roles: vec![(Uuid::now_v7(), "<unsafe>".into())],
@@ -555,7 +656,42 @@ async fn database_navigation_authorization_csrf_and_owner() {
         .unwrap();
     oteryn_db::migrate(&pool).await.unwrap();
     portal_identity_lifecycle(&pool).await;
+    let confirmation = configured_guard_from(
+        Router::new().route(
+            "/{locale}/admin/roles/confirm",
+            get(|| async { StatusCode::OK }),
+        ),
+        pool.clone(),
+        Permission::GrantRoles,
+        &|key| match key {
+            "OTERYN_ADMIN_PANEL" => Some("true".into()),
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            _ => None,
+        },
+    )
+    .unwrap();
+    let stale_cookie = format!("{}={}", oteryn_web::session::COOKIE_NAME, "0".repeat(64));
+    for locale in ["pl", "en"] {
+        let response = confirmation
+            .clone()
+            .oneshot(
+                Request::get(format!("/{locale}/admin/roles/confirm"))
+                    .header(header::HOST, "staff.test")
+                    .header(header::COOKIE, &stale_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("/login?next=%2F{locale}%2Fadmin%2Froles%2Fconfirm"),
+        );
+    }
     let actor = Uuid::now_v7();
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'synthetic','active','en',now())")
+        .bind(actor).bind(format!("{actor}@example.test")).execute(&pool).await.unwrap();
     let identity = Some(StaffIdentity {
         account: actor,
         mfa_satisfied: true,
@@ -596,6 +732,53 @@ async fn database_navigation_authorization_csrf_and_owner() {
     assert!(!body.contains("href=\"/admin/roles\""));
     assert!(!body.contains("href=\"/admin/client-build\""));
     assert!(!body.contains("href=\"/admin/account-closure\""));
+    let operations_links = [
+        ("statistics", "Platform statistics", "Statystyki platformy"),
+        ("rate-limits", "Rate limits", "Limity żądań"),
+        (
+            "flags",
+            "Effective feature flags",
+            "Aktywne ustawienia funkcji",
+        ),
+        ("health", "System health", "Stan systemu"),
+    ];
+    for (path, ..) in operations_links {
+        assert!(!body.contains(&format!("href=\"/admin/operations/{path}")));
+    }
+    let platform_admin: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles
+         WHERE key='platform_admin' RETURNING role_id",
+    )
+    .bind(actor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    for lang in ["en", "pl"] {
+        let response = app(pool.clone(), identity, true)
+            .oneshot(
+                Request::get(format!("/admin?lang={lang}"))
+                    .header("host", "staff.test")
+                    .header(header::ACCEPT_LANGUAGE, lang)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = to_bytes(response.into_body(), 100_000).await.unwrap();
+        let html = String::from_utf8_lossy(&html);
+        for (path, english, polish) in operations_links {
+            let label = if lang == "en" { english } else { polish };
+            assert!(html.contains(&format!("/admin/operations/{path}")));
+            assert!(html.contains(&format!(">{label}</a>")), "{lang}: {label}");
+        }
+    }
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1 AND role_id=$2")
+        .bind(actor)
+        .bind(platform_admin)
+        .execute(&pool)
+        .await
+        .unwrap();
     let status_path = "/admin/native-login";
     assert!(!body.contains(status_path));
     assert_eq!(
@@ -908,7 +1091,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
         StatusCode::FORBIDDEN
     );
     sqlx::query(
-        "INSERT INTO role_permissions(role_id,permission) VALUES ($1,'admin.roles.manage')",
+        "INSERT INTO role_permissions(role_id,permission) VALUES ($1,'admin.roles.manage'),($1,'admin.roles.grant')",
     )
     .bind(role)
     .execute(&pool)
@@ -945,13 +1128,19 @@ async fn database_navigation_authorization_csrf_and_owner() {
             .to_vec(),
     )
     .unwrap();
-    assert!(body.contains("href=\"/admin/roles\""));
+    assert!(body.contains("href=\"/admin/roles?lang=pl\""));
     let csrf = body
         .split("name=\"_csrf\" value=\"")
         .nth(1)
         .unwrap()
         .split('"')
         .next()
+        .unwrap();
+    crate::test_staff::browser(&pool, actor, &cookie)
+        .await
+        .unwrap();
+    crate::test_staff::recent_password(&pool, &cookie)
+        .await
         .unwrap();
     // Match register::configured's outer public-origin extension without changing
     // process environment shared by concurrent tests.
@@ -997,12 +1186,99 @@ async fn database_navigation_authorization_csrf_and_owner() {
             );
         }
     }
+    for (lang, input, status, message) in [
+        (
+            "en",
+            "action=create&key=&permissions=admin.access",
+            StatusCode::BAD_REQUEST,
+            "Check the request and try again.",
+        ),
+        (
+            "pl",
+            "action=grant&account=invalid",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Niektóre informacje nie zostały zaakceptowane. Sprawdź dane i spróbuj ponownie.",
+        ),
+    ] {
+        let response = app(pool.clone(), identity, true)
+            .oneshot(
+                Request::post("/admin/roles")
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", &cookie)
+                    .header("x-csrf-token", csrf)
+                    .header("accept-language", lang)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(input))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap().as_ref(),
+            message.as_bytes()
+        );
+    }
     let target = Uuid::now_v7();
-    let ordinary: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='panel_test'")
+    let protected_role: Uuid = sqlx::query_scalar("SELECT id FROM roles WHERE key='panel_test'")
         .fetch_one(&pool)
         .await
         .unwrap();
-    // A grant to a role manager is refused pending four-eyes approval.
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale) VALUES($1,$2,'test-only','active',now(),'en')")
+        .bind(target).bind(format!("{target}@example.test")).execute(&pool).await.unwrap();
+    let ordinary: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES ('ordinary_staff') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let disabled = panel_router_with_confirmation(
+        pool.clone(),
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Identity(identity),
+        Identity(identity),
+        false,
+        false,
+        false,
+    );
+    let page = disabled
+        .clone()
+        .oneshot(
+            Request::get("/admin/roles")
+                .header("host", "staff.test")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    let page = to_bytes(page.into_body(), 100_000).await.unwrap();
+    let page = std::str::from_utf8(&page).unwrap();
+    assert!(page.contains("value=\"revoke\""));
+    assert!(!page.contains("/admin/roles/confirm"));
+    assert!(!page.contains("return_to=roles"));
+    assert!(!page.contains("value=\"grant\""));
+    let disabled_grant = disabled
+        .oneshot(
+            Request::post("/admin/roles")
+                .header("host", "staff.test")
+                .header("cookie", &cookie)
+                .header("x-csrf-token", csrf)
+                .header("origin", "https://staff.test")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "account={target}&role={ordinary}&action=grant&reason=role_assignment"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled_grant.status(), StatusCode::FORBIDDEN);
+    // Granting a role that manages roles requires four-eyes approval.
     let denied = app(pool.clone(), identity, true)
         .oneshot(
             Request::post("/admin/roles")
@@ -1012,24 +1288,32 @@ async fn database_navigation_authorization_csrf_and_owner() {
                 .header("origin", "https://staff.test")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(Body::from(format!(
-                    "account={target}&role={ordinary}&action=grant"
+                    "account={target}&role={protected_role}&action=grant&reason=role_assignment"
                 )))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    let ordinary: Uuid =
-        sqlx::query_scalar("INSERT INTO roles(key) VALUES ('ordinary_staff') RETURNING id")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let grants = panel_router_with_confirmation(
+        pool.clone(),
+        PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Identity(identity),
+        Identity(identity),
+        false,
+        false,
+        true,
+    );
     for (account, action, status) in [
         (target.to_string(), "grant", StatusCode::SEE_OTHER),
         (target.to_string(), "revoke", StatusCode::SEE_OTHER),
         ("invalid".into(), "grant", StatusCode::UNPROCESSABLE_ENTITY),
     ] {
-        let response = app(pool.clone(), identity, true)
+        let response = grants
+            .clone()
             .oneshot(
                 Request::post("/admin/roles")
                     .header("host", "staff.test")
@@ -1038,7 +1322,7 @@ async fn database_navigation_authorization_csrf_and_owner() {
                     .header("origin", "https://staff.test")
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "account={account}&role={ordinary}&action={action}"
+                        "account={account}&role={ordinary}&action={action}&reason=role_assignment"
                     )))
                     .unwrap(),
             )
@@ -1078,13 +1362,15 @@ async fn database_navigation_authorization_csrf_and_owner() {
     let panel = Panel {
         config: PanelConfig::default(),
         required: Vec::new(),
+        grant_confirmation: false,
+        use_any_permission: false,
         players_enabled: false,
         identity: Identity(identity),
         auth: Arc::new(Authorizer::new(pool.clone(), Identity(identity))),
         pool: pool.clone(),
     };
     assert!(matches!(
-        revoke(&panel, context, actor, owner).await,
+        revoke(&panel, context, actor, owner, staff_actions::ROLE_REASON).await,
         Err(Error::Denied)
     ));
     assert!(matches!(
@@ -1121,12 +1407,14 @@ async fn database_navigation_authorization_csrf_and_owner() {
     .await
     .unwrap();
     // Two competing removals cannot both discard the last full-access holder.
-    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
-        SELECT id,id::text||'@example.test','unused','active',now(),'en' FROM unnest($1::uuid[]) AS candidates(id)")
-        .bind(vec![actor, other])
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
+        VALUES($1,$1::uuid::text||'@example.test','unused','active',now(),'en')",
+    )
+    .bind(other)
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
         .bind(other)
         .bind(owner)
@@ -1134,8 +1422,8 @@ async fn database_navigation_authorization_csrf_and_owner() {
         .await
         .unwrap();
     let (first, second) = tokio::join!(
-        revoke(&panel, context, actor, owner),
-        revoke(&panel, context, other, owner)
+        revoke(&panel, context, actor, owner, staff_actions::ROLE_REASON),
+        revoke(&panel, context, other, owner, staff_actions::ROLE_REASON)
     );
     assert_ne!(first.is_ok(), second.is_ok());
     let holders: i64 = sqlx::query_scalar("SELECT count(*) FROM account_roles WHERE role_id=$1")
@@ -1156,7 +1444,14 @@ async fn database_navigation_authorization_csrf_and_owner() {
         .await
         .unwrap();
     assert!(matches!(
-        revoke(&panel, context, actor, explicit_owner).await,
+        revoke(
+            &panel,
+            context,
+            actor,
+            explicit_owner,
+            staff_actions::ROLE_REASON
+        )
+        .await,
         Err(Error::Denied)
     ));
     pool.close().await;

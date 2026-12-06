@@ -60,19 +60,25 @@ async fn operator_grant_checks_account_and_role_and_audits_once() {
         staff::operator_grant(&db.pool, "active@example.invalid", "bad role").await,
         Err(Error::InvalidInput)
     ));
-    let custom_role: Uuid =
-        sqlx::query_scalar("INSERT INTO roles (key) VALUES ('custom_role_manager') RETURNING id")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    sqlx::query(
-        "INSERT INTO role_permissions (role_id,permission) VALUES ($1,'admin.roles.manage')",
-    )
-    .bind(custom_role)
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    for role in ["platform_admin", "custom_role_manager"] {
+    for (role, permission) in [
+        ("custom_role_manager", "admin.roles.manage"),
+        ("custom_role_granter", "admin.roles.grant"),
+    ] {
+        sqlx::query(
+            "WITH new_role AS (INSERT INTO roles(key) VALUES ($1) RETURNING id)
+             INSERT INTO role_permissions(role_id, permission) SELECT id,$2 FROM new_role",
+        )
+        .bind(role)
+        .bind(permission)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+    for role in [
+        "platform_admin",
+        "custom_role_manager",
+        "custom_role_granter",
+    ] {
         assert!(
             matches!(
                 staff::operator_grant(&db.pool, "active@example.invalid", role).await,
@@ -329,6 +335,52 @@ async fn invites_validate_scope_lifetime_and_recipient() {
         .await
         .unwrap();
     let proof = crate::test_staff::proof(pool, recipient).await.unwrap();
+
+    // An outstanding invitation cannot grant a role that became protected.
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,'admin.roles.grant')")
+        .bind(support)
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        !staff::delegable_roles(pool, admin)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(role, _)| *role == support)
+    );
+    assert!(matches!(
+        staff::create(
+            pool,
+            &auth,
+            actor,
+            &key,
+            input("foreign@example.invalid", support, 1)
+        )
+        .await,
+        Err(InviteError::Rbac(Error::Denied))
+    ));
+    assert!(matches!(
+        staff::accept(pool, recipient, &proof.session_hash, &token).await,
+        Err(InviteError::Unavailable)
+    ));
+    let (consumed, assigned): (bool, bool) = sqlx::query_as(
+        "SELECT accepted_at IS NOT NULL,
+                 EXISTS(SELECT FROM account_roles WHERE account_id=$2 AND role_id=$3)
+         FROM staff_invitations WHERE id=$1",
+    )
+    .bind(id)
+    .bind(recipient)
+    .bind(support)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!((consumed, assigned), (false, false));
+    sqlx::query("DELETE FROM role_permissions WHERE role_id=$1 AND permission='admin.roles.grant'")
+        .bind(support)
+        .execute(pool)
+        .await
+        .unwrap();
 
     let revoked = staff::create(
         pool,

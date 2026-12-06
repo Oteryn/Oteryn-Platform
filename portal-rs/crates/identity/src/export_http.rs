@@ -1,8 +1,8 @@
 //! Browser adapter for personal-data exports.
 use crate::export::navigation::{self, SudoReturn};
 use crate::export::{
-    EXPORT_REAUTH_QUERY, ExportConfig, JournalExportSource, JournalRequest, PRODUCER_DEADLINE,
-    confirmation_access, export_account, journal_download, stream_download_until,
+    ExportConfig, JournalExportSource, JournalRequest, PRODUCER_DEADLINE, confirmation_access,
+    export_account, journal_download, stream_download_until,
 };
 use askama::Template;
 use axum::{
@@ -11,7 +11,6 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     middleware,
     response::{IntoResponse, Redirect, Response},
-    routing::get,
 };
 use oteryn_web::{
     Language,
@@ -29,6 +28,7 @@ struct ExportState {
     journal_enabled: bool,
     journal_preparations: Arc<Semaphore>,
     limiter: RateLimiter,
+    password_confirmation: bool,
 }
 
 pub(super) fn session_cookie(headers: &HeaderMap) -> Option<&str> {
@@ -44,6 +44,19 @@ pub(super) fn session_cookie(headers: &HeaderMap) -> Option<&str> {
         }
     }
     found
+}
+
+/// The owner can reach the download form or its mounted password confirmation.
+pub(super) async fn link_available(
+    pool: &PgPool,
+    headers: &HeaderMap,
+    account: sqlx::types::Uuid,
+    password_confirmation: bool,
+) -> bool {
+    let Some(session) = session_cookie(headers) else {
+        return false;
+    };
+    crate::export::browser_link_available(pool, session, account, password_confirmation).await
 }
 
 #[derive(Template)]
@@ -107,28 +120,10 @@ async fn confirmation(
             }),
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         },
-        Ok(false) if query.start && navigation::sudo_enabled() => {
+        Ok(false) if state.password_confirmation && (method == Method::GET || query.start) => {
             Redirect::to(&SudoReturn::Export.sudo_path(language.code())).into_response()
         }
-        Ok(false)
-            if method == Method::GET
-                && navigation::sudo_enabled()
-                && headers
-                    .get("sec-fetch-site")
-                    .is_some_and(|site| site == "same-origin")
-                && headers
-                    .get(header::ACCEPT)
-                    .and_then(|accept| accept.to_str().ok())
-                    .is_some_and(|accept| accept.contains("text/html"))
-                && browser.account_id().await.is_some() =>
-        {
-            Redirect::to(&format!(
-                "/{}/account/sudo?{EXPORT_REAUTH_QUERY}",
-                language.code()
-            ))
-            .into_response()
-        }
-        Ok(false) if navigation::sudo_enabled() => (
+        Ok(false) if state.password_confirmation => (
             StatusCode::FORBIDDEN,
             oteryn_web::render(&Confirmation {
                 language,
@@ -319,19 +314,28 @@ fn private_response(mut response: Response) -> Response {
     response
 }
 
-pub(super) fn router(pool: PgPool, config: ExportConfig) -> Router {
-    router_with_journal_flag(
+pub(super) fn configured_router(
+    pool: PgPool,
+    config: ExportConfig,
+    password_confirmation: bool,
+) -> Router {
+    router_with_options(
         pool,
         config,
+        password_confirmation,
         std::env::var("OTERYN_PLAYERDATA_JOURNAL_EXPORT_ENABLED").as_deref() == Ok("true"),
     )
 }
 
-pub(super) fn router_with_journal_flag(
+pub(super) fn router_with_options(
     pool: PgPool,
     config: ExportConfig,
+    password_confirmation: bool,
     journal_enabled: bool,
 ) -> Router {
+    if !config.enabled {
+        return Router::new();
+    }
     let mut sessions = SessionLayer::new(pool.clone());
     if let Ok(origin) = std::env::var("OTERYN_PUBLIC_ORIGIN") {
         sessions.csrf.trusted_origins.push(origin);
@@ -347,17 +351,18 @@ pub(super) fn router_with_journal_flag(
         pool,
         config,
         journal_enabled,
+        password_confirmation,
     };
     Router::new()
         .route(
             "/pl/account/privacy/export",
-            get(confirmation)
+            oteryn_web::html::get(confirmation)
                 .post(handler)
                 .layer(Extension(Language::Pl)),
         )
         .route(
             "/en/account/privacy/export",
-            get(confirmation)
+            oteryn_web::html::get(confirmation)
                 .post(handler)
                 .layer(Extension(Language::En)),
         )

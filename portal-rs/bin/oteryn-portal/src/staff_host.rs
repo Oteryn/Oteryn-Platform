@@ -2,12 +2,12 @@
 use axum::{
     Router,
     extract::{Request, State},
-    http::{Method, StatusCode},
+    http::{Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
 };
 use oteryn_admin::web::PanelConfig;
-use oteryn_web::{Language, chrome::Shell, csrf::CsrfConfig};
+use oteryn_web::{Language, chrome::Shell, csrf::CsrfConfig, staff_host::canonical_authority};
 use serde::Deserialize;
 
 #[derive(Clone)]
@@ -24,28 +24,29 @@ struct LoginQuery {
 pub(crate) fn configured(app: Router) -> Result<Router, Box<dyn std::error::Error>> {
     let config = PanelConfig::configured()?;
     let public = std::env::var("OTERYN_PUBLIC_ORIGIN").ok();
-    if shares_public_host(&config, public.as_deref()) {
-        // The panel on the public host is not a dedicated staff host.
-        return Ok(app);
-    }
-    Ok(layer(app, config))
+    Ok(layer(app, config, public.as_deref()))
 }
 
-fn shares_public_host(config: &PanelConfig, public_origin: Option<&str>) -> bool {
-    public_origin
-        .and_then(|origin| origin.split_once("://"))
-        .is_some_and(|(scheme, authority)| {
-            let authority = authority.trim_end_matches('/');
-            if scheme.eq_ignore_ascii_case("https") {
-                config.matches_authority(authority)
-            } else {
-                !config.host.is_empty() && authority.eq_ignore_ascii_case(&config.host)
-            }
-        })
+fn shares_public_host(host: &str, public_origin: Option<&str>) -> bool {
+    // Uri discards fragments when parsing, so reject those from the raw origin.
+    let Some(origin) = public_origin
+        .filter(|origin| !origin.contains('#'))
+        .and_then(|origin| origin.parse::<Uri>().ok())
+    else {
+        return false;
+    };
+    matches!(origin.scheme_str(), Some("https" | "http"))
+        && origin.path() == "/"
+        && origin.query().is_none()
+        && origin
+            .authority()
+            .and_then(|authority| canonical_authority(authority.as_str()))
+            .zip(canonical_authority(host))
+            .is_some_and(|(public, staff)| public == staff)
 }
 
-fn layer(app: Router, config: PanelConfig) -> Router {
-    if !config.admin_panel {
+fn layer(app: Router, config: PanelConfig, public_origin: Option<&str>) -> Router {
+    if !config.admin_panel || shares_public_host(&config.host, public_origin) {
         return app;
     }
     app.layer(middleware::from_fn_with_state(config, boundary))
@@ -123,6 +124,8 @@ fn auth_path(path: &str) -> bool {
             | "/mfa/enroll"
             | "/mfa/confirm"
             | "/mfa/devices"
+            | "/mfa/manage"
+            | "/mfa/replace/confirm"
             | "/forgot-password"
             | "/recovery-key"
     ) || under(path, "/reset-password")

@@ -424,12 +424,9 @@ async fn page(
     if !state.config.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let (prefix, lang) = match uri.path().split('/').nth(1) {
-        Some("en") => ("/en/guilds", "en"),
-        Some("pl") => ("/pl/guilds", "pl"),
-        _ => ("/guilds", oteryn_web::Language::negotiate(&headers).code()),
-    };
-    let labels = labels(lang == "en");
+    let en = oteryn_ui::browser_language(uri.path(), &headers) == "en";
+    let lang = if en { "en" } else { "pl" };
+    let labels = labels(en);
     let Ok(query) = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or("")) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -447,6 +444,13 @@ async fn page(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let search = search.trim().to_owned();
+    let prefix = if uri.path().starts_with("/en/") {
+        "/en/guilds"
+    } else if uri.path().starts_with("/pl/") {
+        "/pl/guilds"
+    } else {
+        "/guilds"
+    };
     let detail = uri.path() != prefix;
     let name = if detail {
         let Some(raw) = uri.path().strip_prefix(&format!("{prefix}/")) else {

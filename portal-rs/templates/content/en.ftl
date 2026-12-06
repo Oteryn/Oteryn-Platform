@@ -73,3 +73,5 @@ invalid-search = Enter up to 120 characters without control characters.
 invalid-page = Choose a valid result page.
 invalid-archive-query = Check the values in the form.
 archive-unavailable = The archive is currently unavailable.
+
+news-edit-conflict = The news entry changed after you opened the form. Reload and try again.

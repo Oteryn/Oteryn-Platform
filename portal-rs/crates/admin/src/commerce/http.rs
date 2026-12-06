@@ -1,5 +1,11 @@
-use super::*;
-use crate::web::{self, PanelConfig, StaffSession};
+use super::{
+    audit_change::{CommerceAudit, ValueDecision},
+    *,
+};
+use crate::{
+    staff_actions::{self, Action as StaffAction, Guard, StepUp},
+    web::{self, PanelConfig, StaffSession},
+};
 use askama::Template;
 use axum::{
     Extension, Form, Router,
@@ -12,8 +18,18 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use oteryn_payments::Amount;
+use oteryn_ui::Chrome;
+use oteryn_web::csrf::Verified;
 use oteryn_web::session::BrowserSession;
+use sqlx::Connection;
 use std::sync::Arc;
+
+pub(super) type StaffMutation = (
+    Extension<rbac::CheckContext>,
+    Extension<rbac::MutationAuthorization>,
+    Option<Extension<Verified>>,
+);
 
 /// The application injects trusted session and domain authority adapters here.
 pub fn router<I, A, E>(
@@ -50,6 +66,20 @@ where
 fn routes<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
     service: Arc<Commerce<A, E>>,
 ) -> Router {
+    let legacy_review = if service.flags.payments {
+        Router::new()
+            .route(
+                "/admin/commerce/reconcile",
+                get(panels::payments::review).post(panels::payments::record_review),
+            )
+            .with_state(service.pool.clone())
+            .route_layer(middleware::from_fn_with_state(
+                service.clone(),
+                require_review::<A, E>,
+            ))
+    } else {
+        Router::new()
+    };
     let mut router = Router::new();
     if service.flags.payments {
         router = router
@@ -79,10 +109,23 @@ fn routes<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
         .route("/admin/commerce/approvals/{id}", post(approve::<A, E>))
         .route("/admin/commerce/cancellations/{id}", post(cancel::<A, E>))
         .with_state(service.clone())
+        .merge(legacy_review)
         .route_layer(middleware::from_fn_with_state(
             service,
             authorize_panel::<A, E>,
         ))
+}
+
+async fn require_review<A: rbac::AccountStateReader, E: Effects>(
+    State(service): State<Arc<Commerce<A, E>>>,
+    Extension(context): Extension<rbac::CheckContext>,
+    request: HttpRequest,
+    next: Next,
+) -> Response {
+    match service.authorize(context, &Command::Reconcile).await {
+        Ok(()) => next.run(request).await,
+        Err(error) => failure(Locale::from_headers(request.headers()), error),
+    }
 }
 
 async fn authorize_panel<A: rbac::AccountStateReader, E: Effects>(
@@ -131,13 +174,19 @@ pub(super) fn configured_routes(
     flags: Flags,
     payments: Option<TestPaymentAdapter>,
 ) -> Router {
+    let effects = domain_effects(pool.clone(), flags, payments);
+    let native_refunds = effects.payments.coin_refunds.clone();
     let service = Arc::new(Commerce::new(
         pool.clone(),
-        web::PortalIdentity::configured(pool.clone()),
-        domain_effects(pool, flags, payments),
+        web::PortalIdentity::configured(pool),
+        effects,
         flags,
     ));
-    routes(service)
+    let router = routes(service);
+    match native_refunds.filter(|_| flags.enabled && flags.payments && flags.refunds) {
+        Some(policy) => router.layer(Extension(policy)),
+        None => router,
+    }
 }
 
 fn enabled(name: &str) -> bool {
@@ -199,8 +248,25 @@ struct Action {
     title: String,
     days: bool,
     amount: bool,
+
     request: Uuid,
 }
+const REFUND_REQUESTED: &str = "refund_requested";
+const REFUND_REASONS: (&[&str; 1], &[&str; 1]) = (&["refund_verified"], &["refund_withdrawn"]);
+const VALUE_REASONS: (&[&str; 1], &[&str; 1]) = (&["value_verified"], &["value_withdrawn"]);
+
+type DecisionReasons = (&'static [&'static str; 1], &'static [&'static str; 1]);
+
+fn decision_reasons(command: &Command) -> Option<DecisionReasons> {
+    match command {
+        Command::Refund | Command::RefundCoins { .. } => Some(REFUND_REASONS),
+        Command::Grant { .. } | Command::Adjust { .. } | Command::ReverseTransfer => {
+            Some(VALUE_REASONS)
+        }
+        _ => None,
+    }
+}
+
 struct Pending {
     id: Uuid,
     target: Uuid,
@@ -210,6 +276,8 @@ struct Pending {
     refund_amount: Option<String>,
     can_approve: bool,
     transfer_target: bool,
+    verify_reason: &'static str,
+    withdraw_reason: &'static str,
 }
 #[derive(Template)]
 #[template(path = "commerce/page.html", config = "src/commerce/askama.toml")]
@@ -351,7 +419,6 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
         ),
         ("unfreeze-outgoing", Command::UnfreezeOutgoing),
         ("reverse-transfer", Command::ReverseTransfer),
-        ("reconcile", Command::Reconcile),
         ("refund", Command::Refund),
         ("refund-coins", Command::RefundCoins { coins: 1 }),
     ] {
@@ -364,6 +431,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                 title: locale.text(key),
                 days: key == "grant",
                 amount: key == "adjust",
+
                 request: Uuid::now_v7(),
             }),
             Err(Error::Denied) => (),
@@ -419,6 +487,10 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                 } else {
                     locale.text(label_key)
                 };
+                let parsed: Command = serde_json::from_value(command.clone())
+                    .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+                let (&[verify_reason], &[withdraw_reason]) = decision_reasons(&parsed)
+                    .ok_or_else(|| sqlx::Error::Protocol("unexpected approval command".into()))?;
                 let review: Value = r.try_get("review")?;
                 let amount = review.get("amount").and_then(Value::as_i64);
                 let currency = review.get("currency").and_then(Value::as_str);
@@ -429,6 +501,9 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     command: label,
                     can_approve: r.try_get::<Uuid, _>("actor_id")? != context.account,
                     transfer_target: kind == "reverse_transfer",
+                    verify_reason,
+                    withdraw_reason,
+
                     adjustment_amount: amount.filter(|_| kind == "adjust"),
                     refund_amount: amount
                         .filter(|_| matches!(kind, "refund" | "refund_coins"))
@@ -491,9 +566,10 @@ struct Input {
     reason_code: Option<String>,
     wallet_account: Option<Uuid>,
 }
-async fn submit<A: rbac::AccountStateReader, E: Effects>(
+async fn submit<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
     State(s): State<Arc<Commerce<A, E>>>,
-    Extension(context): Extension<rbac::CheckContext>,
+    (Extension(context), Extension(authority), csrf): StaffMutation,
+    chrome: Option<Extension<Chrome>>,
     Path(action): Path<String>,
     headers: HeaderMap,
     form: Result<Form<Input>, FormRejection>,
@@ -523,18 +599,28 @@ async fn submit<A: rbac::AccountStateReader, E: Effects>(
     {
         return failure(locale, error);
     }
-    match s
-        .submit(
-            context,
-            Request {
-                request_id: form.request_id,
-                target: form.target,
-                reason: form.reason,
-                command,
-            },
-        )
-        .await
-    {
+    let request = Request {
+        request_id: form.request_id,
+        target: form.target,
+        reason: form.reason,
+        command,
+    };
+    if request.command == Command::Refund {
+        if let Err(error) = request.command.validate(s.flags) {
+            return failure(locale, error);
+        }
+        let chrome = decision_chrome(chrome, locale);
+        let guard = Guard {
+            actor: context,
+            authority: &authority,
+            csrf: csrf.map(|value| value.0),
+        };
+        return match request_refund(&s, guard, request).await {
+            Ok(()) => Redirect::to("/admin/commerce").into_response(),
+            Err(error) => error.response(&chrome),
+        };
+    }
+    match s.submit(context, request).await {
         Ok(_) => match form.wallet_account {
             Some(account) => {
                 Redirect::to(&format!("/admin/commerce/wallet?account={account}")).into_response()
@@ -544,52 +630,343 @@ async fn submit<A: rbac::AccountStateReader, E: Effects>(
         Err(e) => failure(locale, e),
     }
 }
-async fn approve<A: rbac::AccountStateReader, E: Effects>(
+
+async fn request_refund<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
+    service: &Arc<Commerce<A, E>>,
+    guard: Guard<'_>,
+    mut request: Request,
+) -> Result<(), staff_actions::Error> {
+    let reason = std::mem::take(&mut request.reason);
+    let actor = guard.actor;
+    let pool = &service.pool;
+    if !valid_id(request.request_id) || !valid_id(request.target) {
+        return Err(staff_actions::Error::Invalid);
+    }
+    service
+        .authorize(actor, &request.command)
+        .await
+        .map_err(approval_error)?;
+    let owner = payment_owner(
+        &mut *pool.acquire().await?,
+        &request.command,
+        request.target,
+    )
+    .await
+    .map_err(approval_error)?;
+    let service = service.clone();
+    staff_actions::run(
+        pool,
+        guard,
+        StaffAction {
+            permission: rbac::Permission::ReconcilePayments,
+            reason: &reason,
+            reason_codes: &[REFUND_REQUESTED],
+            step_up: StepUp::SessionMfa,
+        },
+        || {
+            if owner == actor.account {
+                return Err(staff_actions::Error::Forbidden);
+            }
+            Ok((vec![owner], request))
+        },
+        {
+            let service = service.clone();
+            move |conn, request| {
+                Box::pin(async move {
+                    let mut tx = conn.begin().await?;
+                    rbac::mutation_budget(&mut tx).await?;
+                    let hash = format!("{:x}", Sha256::digest(REFUND_REQUESTED.as_bytes()));
+                    let submission = service
+                        .submit_locked(&mut tx, actor, &request, &hash)
+                        .await
+                        .map_err(approval_error)?;
+                    let audit = match submission {
+                        Submission::Replay { .. } => None,
+                        Submission::Created { review, .. } => Some(
+                            CommerceAudit::RefundRequest {
+                                id: request.request_id,
+                                intent: request.target,
+                                amount: refund_amount(&review)?,
+                            }
+                            .into(),
+                        ),
+                    };
+                    tx.commit().await?;
+                    Ok(audit)
+                })
+            }
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct ApprovalForm {
+    #[serde(default)]
+    reason: String,
+}
+
+async fn approve<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
     State(s): State<Arc<Commerce<A, E>>>,
-    Extension(context): Extension<rbac::CheckContext>,
+    (Extension(context), Extension(authority), csrf): StaffMutation,
+    chrome: Option<Extension<Chrome>>,
     path: Result<Path<Uuid>, PathRejection>,
     headers: HeaderMap,
+    form: Result<Form<ApprovalForm>, FormRejection>,
 ) -> Response {
+    decide(
+        s,
+        Guard {
+            actor: context,
+            authority: &authority,
+            csrf: csrf.map(|value| value.0),
+        },
+        chrome,
+        path,
+        headers,
+        form,
+        false,
+    )
+    .await
+}
+
+async fn decide<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
+    service: Arc<Commerce<A, E>>,
+    guard: Guard<'_>,
+    chrome: Option<Extension<Chrome>>,
+    path: Result<Path<Uuid>, PathRejection>,
+    headers: HeaderMap,
+    form: Result<Form<ApprovalForm>, FormRejection>,
+    cancel: bool,
+) -> Response {
+    let context = guard.actor;
+    let locale = Locale::from_headers(&headers);
     let Ok(Path(id)) = path else {
-        return failure(Locale::from_headers(&headers), Error::Invalid);
+        return failure(locale, Error::Invalid);
     };
-    match s.approve(context, id).await {
-        Ok(_) => Redirect::to("/admin/commerce").into_response(),
-        Err(e) => failure(Locale::from_headers(&headers), e),
+    let target =
+        match async { approval_target(&mut *service.pool.acquire().await?, id).await }.await {
+            Ok(target) => target,
+            Err(error) => return failure(locale, error),
+        };
+    if let Err(error) = target.command.validate(service.flags) {
+        return failure(locale, error);
+    }
+    let Ok(Form(form)) = form else {
+        return failure(locale, Error::Invalid);
+    };
+    let chrome = decision_chrome(chrome, locale);
+    let Some((verify, withdraw)) = decision_reasons(&target.command) else {
+        return failure(locale, Error::Denied);
+    };
+    let reason_codes = if cancel { withdraw } else { verify };
+    let pool = service.pool.clone();
+    let result = staff_actions::run(
+        &pool,
+        guard,
+        StaffAction {
+            permission: target.command.permission(),
+            reason: &form.reason,
+            reason_codes,
+            step_up: StepUp::SessionMfa,
+        },
+        || {
+            let mut accounts = vec![target.original];
+            accounts.extend_from_slice(&target.target_accounts);
+            Ok((accounts, target))
+        },
+        move |conn, target| {
+            Box::pin(async move {
+                // Re-arm the outer transaction's deadline before the ledger's
+                // savepoint acquires additional domain locks.
+                let mut tx = conn.begin().await?;
+                rbac::mutation_budget(&mut tx).await?;
+                let proposer = target.original;
+                let audit = if cancel {
+                    service
+                        .cancel_locked(&mut tx, context, id, proposer, &target.target_accounts)
+                        .await
+                        .map_err(approval_error)?
+                        .map(|request| cancellation_audit(request, proposer))
+                        .transpose()?
+                } else {
+                    service
+                        .approve_locked(&mut tx, context, id, &target.target_accounts)
+                        .await
+                        .map_err(approval_error)?
+                        .map(|(proposer, request, hash, result)| {
+                            approval_audit(request, proposer, &hash, &result)
+                        })
+                        .transpose()?
+                };
+                tx.commit().await?;
+                Ok(audit.map(Into::into))
+            })
+        },
+    )
+    .await;
+    match result {
+        Ok(()) => Redirect::to("/admin/commerce").into_response(),
+        Err(error) => error.response(&chrome),
+    }
+}
+
+fn decision_chrome(chrome: Option<Extension<Chrome>>, locale: Locale) -> Chrome {
+    chrome.map(|value| value.0).unwrap_or_else(|| Chrome {
+        lang: locale.0.to_owned(),
+        ..Chrome::default()
+    })
+}
+
+fn refund_amount(result: &Value) -> Result<Amount, staff_actions::Error> {
+    let missing = staff_actions::Error::Unavailable;
+    let amount = Amount {
+        minor_units: result
+            .get("amount")
+            .and_then(Value::as_i64)
+            .ok_or(missing)?,
+        currency: result
+            .get("currency")
+            .and_then(Value::as_str)
+            .ok_or(staff_actions::Error::Unavailable)?
+            .to_owned(),
+    };
+    amount
+        .validate()
+        .map_err(|_| staff_actions::Error::Unavailable)?;
+    Ok(amount)
+}
+
+fn approval_audit(
+    request: Request,
+    proposer: Uuid,
+    reason_hash: &str,
+    result: &Value,
+) -> Result<CommerceAudit, staff_actions::Error> {
+    let Request {
+        request_id: id,
+        target,
+        command,
+        ..
+    } = request;
+    let read_id = |key: &str| {
+        result
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|value| value.parse().ok())
+            .ok_or(staff_actions::Error::Unavailable)
+    };
+    let change = match command {
+        Command::Refund | Command::RefundCoins { .. } => {
+            let partial = matches!(command, Command::RefundCoins { .. });
+            let coins = result.get("coins").and_then(Value::as_i64);
+            if partial && coins.is_none() {
+                return Err(staff_actions::Error::Unavailable);
+            }
+            return Ok(CommerceAudit::RefundApproval {
+                id,
+                intent: target,
+                proposer,
+                amount: refund_amount(result)?,
+                partial,
+                coins,
+                queued: result
+                    .get("queued")
+                    .and_then(Value::as_bool)
+                    .ok_or(staff_actions::Error::Unavailable)?,
+            });
+        }
+        Command::ReverseTransfer => ValueDecision::TransferReversalApproved {
+            ledger: read_id("operation")?,
+            reason_sha256: reason_hash.to_owned(),
+        },
+        Command::Adjust { amount } => ValueDecision::WalletApproved {
+            coins: amount,
+            ledger: read_id("operation")?,
+        },
+        Command::Grant { days } => ValueDecision::PremiumApproved {
+            days,
+            entitlement: read_id("entitlement")?,
+            revision: result
+                .get("revision")
+                .and_then(Value::as_i64)
+                .ok_or(staff_actions::Error::Unavailable)?,
+        },
+        _ => return Err(staff_actions::Error::Forbidden),
+    };
+    Ok(CommerceAudit::ValueDecision {
+        id,
+        target,
+        proposer,
+        change,
+    })
+}
+
+fn cancellation_audit(
+    request: Request,
+    proposer: Uuid,
+) -> Result<CommerceAudit, staff_actions::Error> {
+    let Request {
+        request_id: id,
+        target,
+        command,
+        ..
+    } = request;
+    let change = match command {
+        Command::Refund | Command::RefundCoins { .. } => {
+            return Ok(CommerceAudit::RefundCancellation {
+                id,
+                intent: target,
+                proposer,
+                coins: match command {
+                    Command::RefundCoins { coins } => Some(coins),
+                    _ => None,
+                },
+            });
+        }
+        Command::ReverseTransfer => ValueDecision::TransferReversalCancelled,
+        Command::Adjust { amount } => ValueDecision::WalletCancelled { coins: amount },
+        Command::Grant { days } => ValueDecision::PremiumCancelled { days },
+        _ => return Err(staff_actions::Error::Forbidden),
+    };
+    Ok(CommerceAudit::ValueDecision {
+        id,
+        target,
+        proposer,
+        change,
+    })
+}
+
+fn approval_error(error: Error) -> staff_actions::Error {
+    match error {
+        Error::Denied => staff_actions::Error::Forbidden,
+        Error::Invalid => staff_actions::Error::Invalid,
+        Error::Conflict => staff_actions::Error::Conflict,
+        Error::RefundPolicy(_) | Error::Disabled | Error::Unavailable | Error::Storage(_) => {
+            staff_actions::Error::Unavailable
+        }
     }
 }
 // Cancellation shares the approval authority and locking order, but never applies
 // a domain effect. A second authorized reviewer can retire obsolete intents even
 // after the original requester has lost authority.
 impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
-    async fn cancel(&self, context: rbac::CheckContext, id: Uuid) -> Result<(), Error> {
-        if !self.flags.enabled {
-            return Err(Error::Disabled);
-        }
-        if !valid_id(id) {
-            return Err(Error::Invalid);
-        }
-        let mut tx = self.pool.begin().await?;
-        crate::rbac::mutation_budget(&mut tx).await?;
-        let (original, target, saved): (Uuid, Uuid, Value) = sqlx::query_as(
-            "SELECT actor_id,target_id,command FROM commerce_operations WHERE id=$1 AND actor_id IS NOT NULL",
-        )
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::Invalid)?;
-        let saved: Command = serde_json::from_value(saved).map_err(|_| Error::Unavailable)?;
-        let mut participants = vec![context.account, original];
-        add_target_accounts(&mut tx, &saved, target, &mut participants).await?;
-        rbac::lock_accounts_and_mutation(&mut tx, &participants).await?;
-        let row = sqlx::query("SELECT command,requires_approval,result,approved_by FROM commerce_operations WHERE id=$1 FOR UPDATE")
-            .bind(id).fetch_one(&mut *tx).await?;
+    async fn cancel_locked(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        context: rbac::CheckContext,
+        id: Uuid,
+        original: Uuid,
+        target_accounts: &[Uuid],
+    ) -> Result<Option<Request>, Error> {
+        let row = sqlx::query("SELECT target_id,command,requires_approval,result,approved_by FROM commerce_operations WHERE id=$1 FOR UPDATE")
+            .bind(id).fetch_one(&mut **tx).await?;
         let command: Command =
             serde_json::from_value(row.try_get("command")?).map_err(|_| Error::Unavailable)?;
         command.validate(self.flags)?;
-        self.authorize_in(&mut tx, context, &command).await?;
+        self.authorize_in(tx, context, &command).await?;
         if original == context.account
-            || participants[2..].contains(&context.account)
+            || target_accounts.contains(&context.account)
             || !row.try_get::<bool, _>("requires_approval")?
         {
             return Err(Error::Denied);
@@ -601,44 +978,39 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
             {
                 return Err(Error::Conflict);
             }
-            tx.commit().await?;
-            return Ok(());
+            return Ok(None);
         }
-        complete(&mut tx, id, Some(context.account), cancelled).await?;
-        let request = Request {
+        complete(tx, id, Some(context.account), cancelled).await?;
+        Ok(Some(Request {
             request_id: id,
-            target,
+            target: row.try_get("target_id")?,
             reason: String::new(),
             command,
-        };
-        record(
-            &mut tx,
-            context.account,
-            &request,
-            "commerce.cancelled",
-            json!({"pending":true}),
-            json!({"requested_by":original,"pending":false,"status":"cancelled"}),
-        )
-        .await?;
-        self.authorize_in(&mut tx, context, &request.command)
-            .await?;
-        tx.commit().await?;
-        Ok(())
+        }))
     }
 }
-async fn cancel<A: rbac::AccountStateReader, E: Effects>(
-    State(s): State<Arc<Commerce<A, E>>>,
-    Extension(context): Extension<rbac::CheckContext>,
+async fn cancel<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
+    State(service): State<Arc<Commerce<A, E>>>,
+    (Extension(context), Extension(authority), csrf): StaffMutation,
+    chrome: Option<Extension<Chrome>>,
     path: Result<Path<Uuid>, PathRejection>,
     headers: HeaderMap,
+    form: Result<Form<ApprovalForm>, FormRejection>,
 ) -> Response {
-    let Ok(Path(id)) = path else {
-        return failure(Locale::from_headers(&headers), Error::Invalid);
-    };
-    match s.cancel(context, id).await {
-        Ok(()) => Redirect::to("/admin/commerce").into_response(),
-        Err(e) => failure(Locale::from_headers(&headers), e),
-    }
+    decide(
+        service,
+        Guard {
+            actor: context,
+            authority: &authority,
+            csrf: csrf.map(|value| value.0),
+        },
+        chrome,
+        path,
+        headers,
+        form,
+        true,
+    )
+    .await
 }
 pub(super) fn failure(locale: Locale, error: Error) -> Response {
     let (status, key) = match error {
@@ -661,13 +1033,93 @@ pub(super) fn failure(locale: Locale, error: Error) -> Response {
         _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
     // Only repository-owned Fluent resources are interpolated.
-    (status,axum::response::Html(format!("<!doctype html><html lang=\"{}\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><main><h1>{}</h1><a href=\"/admin/commerce\">{}</a></main></html>",locale.0,locale.text(key),locale.text("back")))).into_response()
+    let message = locale.text(key);
+    (
+        status,
+        axum::response::Html(format!(
+            "<!doctype html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{message}</title></head><body><main><h1>{message}</h1><a href=\"/admin/commerce\">{}</a></main></body></html>",
+            locale.0,
+            locale.text("back"),
+        )),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
 mod locale_tests {
     use super::*;
     use axum::http::{HeaderValue, header};
+
+    #[test]
+    fn native_coin_refunds_support_both_audited_decisions() -> Result<(), String> {
+        let request = Request {
+            request_id: Uuid::now_v7(),
+            target: Uuid::now_v7(),
+            reason: String::new(),
+            command: Command::RefundCoins { coins: 15 },
+        };
+        let proposer = Uuid::now_v7();
+        assert_eq!(
+            decision_reasons(&request.command),
+            Some((&["refund_verified"], &["refund_withdrawn"]))
+        );
+        let approval = approval_audit(
+            request.clone(),
+            proposer,
+            "",
+            &json!({"amount": 125, "currency": "PLN", "queued": true, "coins": 15}),
+        )
+        .map_err(|error| format!("native coin approval audit: {error:?}"))?;
+        let (event, payment, _, change) = approval.project();
+        assert_eq!((event, payment), ("commerce.approved", request.target));
+        assert_eq!(change["command"], "refund_coins");
+        assert_eq!(change["result"]["amount"], 125);
+        assert_eq!(change["result"]["coins"], 15);
+
+        let payment_id = request.target;
+        let cancellation = cancellation_audit(request, proposer)
+            .map_err(|error| format!("native coin cancellation audit: {error:?}"))?;
+        let (event, payment, _, change) = cancellation.project();
+        assert_eq!((event, payment), ("commerce.cancelled", payment_id));
+        assert_eq!(change["command"], "refund_coins");
+        assert_eq!(change["coins"], 15);
+        Ok(())
+    }
+
+    #[test]
+    fn wallet_reversal_unit_supports_both_audited_decisions() -> Result<(), String> {
+        let request = Request {
+            request_id: Uuid::now_v7(),
+            target: Uuid::now_v7(),
+            reason: String::new(),
+            command: Command::ReverseTransfer,
+        };
+        let proposer = Uuid::now_v7();
+        let ledger = Uuid::now_v7();
+        let digest = "a".repeat(64);
+        assert_eq!(decision_reasons(&request.command), Some(VALUE_REASONS));
+        let approval = approval_audit(
+            request.clone(),
+            proposer,
+            &digest,
+            &json!({"operation": ledger}),
+        )
+        .map_err(|error| format!("transfer reversal approval audit: {error:?}"))?;
+        let (event, transfer, _, change) = approval.project();
+        assert_eq!((event, transfer), ("commerce.approved", request.target));
+        assert_eq!(change["command"], "reverse_transfer");
+        assert_eq!(change["result"]["operation"], json!(ledger));
+        assert_eq!(change["result"]["reason_sha256"], digest);
+
+        let transfer_id = request.target;
+        let cancellation = cancellation_audit(request, proposer)
+            .map_err(|error| format!("transfer reversal cancellation audit: {error:?}"))?;
+        let (event, transfer, _, change) = cancellation.project();
+        assert_eq!((event, transfer), ("commerce.cancelled", transfer_id));
+        assert_eq!(change["command"], "reverse_transfer");
+        assert_eq!(change["result"]["status"], "cancelled");
+        Ok(())
+    }
 
     #[test]
     fn commerce_uses_the_selected_portal_language() {

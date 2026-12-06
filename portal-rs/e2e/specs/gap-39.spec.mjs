@@ -142,8 +142,8 @@ test('locale negotiation, fallback and refusal work independently of key parity'
   expect(archive.headers()['content-language']).toBe(lang);
   const legacy = await get('/stats/world', { 'accept-language': 'en' });
   expect(legacy.status()).toBe(200);
-  expect(legacy.headers()['content-language']).toBe('pl');
-  expect(await legacy.text()).toContain('href="/pl/"');
+  expect(legacy.headers()['content-language']).toBe('en');
+  expect(await legacy.text()).toContain('href="/en/"');
   const invalidArchive = await get('/news?lang=fr', { 'accept-language': lang });
   expect(invalidArchive.status()).toBe(400);
   expect(invalidArchive.headers().location).toBeUndefined();

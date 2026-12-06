@@ -1,5 +1,5 @@
 import { expect, test } from '../fixtures.mjs';
-import { password, seedPasswordRange } from '../helpers.mjs';
+import { seedPasswordRange } from '../helpers.mjs';
 import { messages } from '../public-depth-helpers.mjs';
 import { heading, openPage, quality, ui } from './checks.mjs';
 
@@ -13,7 +13,7 @@ const coldProjections = new Set([
 test('every local public header and footer destination renders without serious axe violations', async ({ page }, info) => {
   test.setTimeout(180_000);
   const lang = info.project.metadata.locale;
-  await seedPasswordRange(password());
+  await seedPasswordRange('signup');
   await openPage(page, lang, `/${lang}/`);
   const links = await page.locator('#portal-header a[href], footer a[href]').evaluateAll((anchors, lang) => {
     const localized = `/${lang}/`;

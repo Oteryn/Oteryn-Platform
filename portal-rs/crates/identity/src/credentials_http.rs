@@ -3,8 +3,8 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{OriginalUri, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
-    middleware::Next,
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -15,7 +15,7 @@ use oteryn_identity::{
     export::{EXPORT_REAUTH_QUERY, ExportConfig},
     mfa,
     native_devices::{self, Device, Revocation},
-    navigation::SudoReturn,
+    navigation::{GAME_ENFORCEMENT_CONFIRMATION, SudoReturn},
 };
 use oteryn_web::{
     Language,
@@ -68,30 +68,77 @@ impl oteryn_notify::AccountState for AccountState {
         })
     }
 }
-pub fn configured_router(pool: sqlx::PgPool, closure_intake: bool) -> Router {
-    let enabled = oteryn_identity::navigation::sudo_enabled();
-    // Security messages never use unsubscribe links. Keep the optional service
-    // unconfigured if its signing configuration cannot be constructed.
-    let Ok(unsubscribe) =
-        oteryn_notify::Unsubscribe::new(vec![0; 32], "https://localhost/unsubscribe".into())
-    else {
-        return Router::new();
+/// Build the public routes and report whether general password confirmation is available.
+pub fn configured_router(pool: sqlx::PgPool, closure_intake: bool) -> (Router, bool) {
+    let Some(mut service) = configured_service(pool) else {
+        return (Router::new(), false);
     };
-    let service = Credentials {
+    let credentials_enabled = oteryn_identity::navigation::sudo_enabled();
+    service.enabled = credentials_enabled;
+    (router(service, closure_intake), credentials_enabled)
+}
+
+fn configured_service(pool: sqlx::PgPool) -> Option<Credentials> {
+    // Security messages never use unsubscribe links.
+    let unsubscribe =
+        oteryn_notify::Unsubscribe::new(vec![0; 32], "https://localhost/unsubscribe".into())
+            .ok()?;
+    Some(Credentials {
         pool: pool.clone(),
-        enabled,
+        enabled: true,
         revoker: Arc::new(credentials::TransactionalRevoker),
         notifications: Arc::new(oteryn_notify::Notifications {
             pool: pool.clone(),
-            accounts: Arc::new(AccountState(Accounts { pool: pool.clone() })),
+            accounts: Arc::new(AccountState(Accounts { pool })),
             unsubscribe,
         }),
-    };
-    router(service, closure_intake)
+    })
 }
 
+#[path = "staff_confirmation_http.rs"]
+mod staff_confirmation_http;
+pub use staff_confirmation_http::{
+    enforcement_routes as enforcement_confirmation_routes, routes as staff_confirmation_routes,
+};
+
 #[derive(Clone, Copy)]
-struct ClosureIntake(bool);
+struct ClosureOnly {
+    intake_enabled: bool,
+}
+
+impl ClosureOnly {
+    async fn guard(
+        State((pool, closure)): State<(sqlx::PgPool, Self)>,
+        Extension(session): Extension<BrowserSession>,
+        request: Request,
+        next: Next,
+    ) -> Result<Response, StatusCode> {
+        let (return_to, _, _) = sudo_target(request.uri())?;
+        let account = session.account_id().await.ok_or(StatusCode::NOT_FOUND)?;
+        closure.authorize(&pool, return_to, account).await?;
+        Ok(next.run(request).await)
+    }
+
+    async fn authorize<'a>(
+        self,
+        db: impl sqlx::PgExecutor<'a>,
+        target: SudoReturn,
+        account: uuid::Uuid,
+    ) -> Result<(), StatusCode> {
+        if !matches!(target, SudoReturn::Closure) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if self.intake_enabled
+            || oteryn_identity::termination::pending_closure(db, account)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        {
+            Ok(())
+        } else {
+            Err(StatusCode::NOT_FOUND)
+        }
+    }
+}
 
 pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
     let mut sessions = SessionLayer::new(service.pool.clone());
@@ -99,34 +146,61 @@ pub(crate) fn router(service: Credentials, closure_intake: bool) -> Router {
         .ok()
         .into_iter()
         .collect();
-    let limiter = RateLimiter::new(service.pool.clone());
+    if let Ok(host) = std::env::var("OTERYN_ADMIN_HOST")
+        && let Some(authority) = oteryn_web::staff_host::canonical_authority(&host)
+    {
+        sessions
+            .csrf
+            .trusted_origins
+            .push(format!("https://{authority}"));
+    }
     let mut routes = Router::new();
     for prefix in ["", "/pl", "/en"] {
         routes = routes.route(&format!("{prefix}/account/sudo"), get(show_sudo).post(sudo));
-        if service.enabled {
-            routes = routes
-                .route(
-                    &format!("{prefix}/password/change"),
-                    get(show_password).post(change).put(change),
-                )
-                .route(&format!("{prefix}/account/security"), get(security_landing))
-                .route(
-                    &format!("{prefix}/account/security/native-devices"),
-                    get(native_devices_page).post(revoke_native_device).layer(
-                        tower_http::set_header::SetResponseHeaderLayer::overriding(
-                            header::CACHE_CONTROL,
-                            HeaderValue::from_static("no-store, private"),
-                        ),
-                    ),
-                );
+        if !service.enabled {
+            continue;
         }
+        routes = routes
+            .route(
+                &format!("{prefix}/password/change"),
+                oteryn_web::html::get(show_password)
+                    .post(change)
+                    .put(change),
+            )
+            .route(&format!("{prefix}/account/security"), get(security_landing))
+            .route(
+                &format!("{prefix}/account/security/native-devices"),
+                get(native_devices_page).post(revoke_native_device).layer(
+                    tower_http::set_header::SetResponseHeaderLayer::overriding(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store, private"),
+                    ),
+                ),
+            );
     }
-    let routes = routes
-        .layer(Extension(ClosureIntake(closure_intake)))
-        .route_layer(axum::middleware::from_fn_with_state(
+    if !service.enabled {
+        let closure = ClosureOnly {
+            intake_enabled: closure_intake,
+        };
+        routes = routes
+            .route_layer(middleware::from_fn_with_state(
+                (service.pool.clone(), closure),
+                ClosureOnly::guard,
+            ))
+            .layer(Extension(closure));
+    }
+    rate_limited(
+        routes.route_layer(axum::middleware::from_fn_with_state(
             sessions,
             session::middleware,
-        ))
+        )),
+        service,
+    )
+}
+
+fn rate_limited(routes: Router<Credentials>, service: Credentials) -> Router {
+    let limiter = RateLimiter::new(service.pool.clone());
+    let routes = routes
         .layer(axum::middleware::from_fn_with_state(
             limiter,
             oteryn_web::ratelimit::supply,
@@ -312,56 +386,45 @@ impl SudoQuery {
 
 async fn show_sudo(
     State(service): State<Credentials>,
-    Extension(intake): Extension<ClosureIntake>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, StatusCode> {
     let (return_to, _, before) = sudo_target(&uri)?;
     let Some(account) = session.account_id().await else {
-        return if service.enabled {
-            Ok(redirect("/login"))
-        } else {
-            Err(StatusCode::NOT_FOUND)
-        };
+        return Ok(redirect("/login"));
     };
-    if !service.enabled {
-        check_closure_sudo(&service.pool, return_to, intake, account).await?;
-    }
     let requires_totp = mfa::confirmed(&service.pool, account)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     page(lang, session, false, requires_totp, return_to, before).await
 }
 
-async fn check_closure_sudo<'a>(
-    db: impl sqlx::PgExecutor<'a>,
-    target: SudoReturn,
-    intake: ClosureIntake,
-    account: uuid::Uuid,
-) -> Result<(), StatusCode> {
-    if !matches!(target, SudoReturn::Closure) {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    if intake.0
-        || oteryn_identity::termination::pending_closure(db, account)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    {
-        Ok(())
-    } else {
-        Err(StatusCode::NOT_FOUND)
-    }
-}
-
 fn sudo_target(
     uri: &axum::http::Uri,
 ) -> Result<(SudoReturn, &'static str, Option<uuid::Uuid>), StatusCode> {
+    if uri
+        .path()
+        .strip_prefix("/en/")
+        .or_else(|| uri.path().strip_prefix("/pl/"))
+        == Some(GAME_ENFORCEMENT_CONFIRMATION)
+    {
+        return Ok((SudoReturn::StaffEnforcement, "", None));
+    }
+    if matches!(
+        uri.path(),
+        "/en/admin/roles/confirm" | "/pl/admin/roles/confirm"
+    ) {
+        return Ok((SudoReturn::StaffRoles, "", None));
+    }
     if ExportConfig::configured().enabled && uri.query() == Some(EXPORT_REAUTH_QUERY) {
         return Ok((SudoReturn::Export, "?continue=account-export", None));
     }
     let Query(query) =
         Query::<SudoQuery>::try_from_uri(uri).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if matches!(query.return_to, SudoReturn::Mfa) && !oteryn_identity::navigation::mfa_enabled() {
+        return Err(StatusCode::NOT_FOUND);
+    }
     Ok((query.return_to, query.return_to.query(), query.reference()?))
 }
 pub(crate) fn is_sanction_confirmation(uri: &axum::http::Uri) -> bool {
@@ -429,8 +492,11 @@ async fn change(
     State(service): State<Credentials>,
     Extension(session): Extension<BrowserSession>,
     Extension(limiter): Extension<RateLimiter>,
-    oteryn_web::ratelimit::ClientSource(peer): oteryn_web::ratelimit::ClientSource,
-    headers: HeaderMap,
+    (oteryn_web::ratelimit::ClientSource(peer), headers): (
+        oteryn_web::ratelimit::ClientSource,
+        HeaderMap,
+    ),
+    method: Method,
     Form(input): Form<Input>,
 ) -> Result<Response, StatusCode> {
     if let Err(response) = check(
@@ -445,7 +511,7 @@ async fn change(
         return Ok(*response);
     }
     let hash = session_hash(&headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    match service
+    let mut response = match service
         .change(
             &hash,
             PasswordChange {
@@ -467,13 +533,17 @@ async fn change(
             refuse(lang, &session, "password/change").await
         }
         Outcome::Unavailable => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }?;
+    if method == Method::PUT && response.status() == StatusCode::FOUND {
+        *response.status_mut() = StatusCode::SEE_OTHER;
     }
+    Ok(response)
 }
 async fn sudo(
-    (Extension(intake), Extension(lang)): (Extension<ClosureIntake>, Extension<Language>),
+    Extension(lang): Extension<Language>,
     State(service): State<Credentials>,
-    Extension(session): Extension<BrowserSession>,
-    Extension(limiter): Extension<RateLimiter>,
+    closure: Option<Extension<ClosureOnly>>,
+    (Extension(session), Extension(limiter)): (Extension<BrowserSession>, Extension<RateLimiter>),
     oteryn_web::ratelimit::ClientSource(peer): oteryn_web::ratelimit::ClientSource,
     parts: axum::http::request::Parts,
     Form(input): Form<SudoInput>,
@@ -503,7 +573,9 @@ async fn sudo(
         return Err(StatusCode::UNAUTHORIZED);
     };
     if !service.enabled {
-        check_closure_sudo(&mut *tx, return_to, intake, id).await?;
+        let Extension(closure) = closure.ok_or(StatusCode::NOT_FOUND)?;
+        // Recheck at the write boundary in case the pending closure changed.
+        closure.authorize(&mut *tx, return_to, id).await?;
     }
     if !service
         .verify_sudo(
@@ -519,7 +591,11 @@ async fn sudo(
         tx.rollback()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut path = format!("account/sudo{query}");
+        let mut path = match (return_to, query) {
+            (SudoReturn::StaffRoles, "") => "admin/roles/confirm".into(),
+            (SudoReturn::StaffEnforcement, _) => GAME_ENFORCEMENT_CONFIRMATION.into(),
+            _ => format!("account/sudo{query}"),
+        };
         if let Some(reference) = reference {
             let key = match return_to {
                 SudoReturn::SanctionReviews => "review",

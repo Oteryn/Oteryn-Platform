@@ -9,6 +9,7 @@ import { test as base, expect } from '../fixtures.mjs';
 import { uuid7 } from '../game-sim-helpers.mjs';
 import { login, pool, submit } from '../helpers.mjs';
 import { gameJson, gamePeer, nil, seededAccount, seededPlayer, sourceTime } from '../outbox-helpers.mjs';
+import { trustHarnessCa } from '../trust.mjs';
 
 const test = base.extend({
   creationHarness: async ({}, use, info) => {
@@ -44,6 +45,8 @@ const test = base.extend({
         PORTAL_E2E_BINARY: wrapper,
         PORTAL_E2E_OUT: output,
         PORTAL_E2E_KEEP_DATABASE: '0',
+        PORTAL_E2E_BROWSER_HTTPS_PORT: '',
+        PORTAL_E2E_GM_ENFORCE: '0',
         PORTAL_E2E_HTTP_PORT: String(port),
         PORTAL_E2E_INTERNAL_PORT: String(port + 1),
         PORTAL_E2E_ADMISSION_PORT: String(port + 2),
@@ -52,6 +55,8 @@ const test = base.extend({
         PORTAL_CHARACTER_COMMAND_SOURCE_AUTHORITY: flags.OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY,
         OTERYN_LCFA_ENABLED: 'true',
         OTERYN_LCFA_SOURCE_AUTHORITY: flags.OTERYN_CHARACTER_COMMAND_SOURCE_AUTHORITY,
+        OTERYN_ADMIN_PANEL: 'false',
+        OTERYN_ADMIN_CONSOLE: 'false',
       },
       stdio: ['ignore', 'pipe', 'inherit'],
     });
@@ -62,13 +67,16 @@ const test = base.extend({
         once(reports, 'line'),
         stopped.then(([code]) => { throw new Error('Creation harness exited before readiness (' + code + ')'); }),
       ]);
-      expect(JSON.parse(line).status).toBe('ready');
+      const setup = JSON.parse(line);
+      expect(setup.status).toBe('ready');
       const env = JSON.parse(await fs.readFile(path.join(output, 'secrets', 'env.json'), 'utf8'));
       const prior = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
       Object.assign(process.env, env);
+      const releaseCa = trustHarnessCa(setup.caFile);
       try {
         await use(env.PORTAL_E2E_ORIGIN);
       } finally {
+        releaseCa();
         for (const [key, value] of Object.entries(prior)) {
           if (value === undefined) delete process.env[key];
           else process.env[key] = value;

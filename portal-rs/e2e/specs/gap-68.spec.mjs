@@ -33,15 +33,21 @@ test('operator provisions a credential and starts the gateway', async ({ request
     expect(refused).toBe(true);
 
     await chmod(file, 0o400);
-    const reservation = createServer();
-    reservation.listen(0, '127.0.0.1');
-    await once(reservation, 'listening');
-    const port = reservation.address().port;
-    await new Promise((resolve, reject) => {
-      reservation.close(error => error ? reject(error) : resolve());
-    });
+    const reserve = async () => {
+      const reservation = createServer();
+      reservation.listen(0, '127.0.0.1');
+      await once(reservation, 'listening');
+      const { port } = reservation.address();
+      await new Promise((resolve, reject) => {
+        reservation.close(error => error ? reject(error) : resolve());
+      });
+      return port;
+    };
+    const port = await reserve();
+    // The local stack's gateway already holds the default release port.
+    const releasePort = await reserve();
     const gateway = spawn(binary, ['gateway'], {
-      env: { ...env, GATEWAY_LISTEN_ADDR: `127.0.0.1:${port}` },
+      env: { ...env, GATEWAY_LISTEN_ADDR: `127.0.0.1:${port}`, GATEWAY_RELEASE_PORT: String(releasePort) },
       stdio: 'ignore',
     });
     const exited = once(gateway, 'close');

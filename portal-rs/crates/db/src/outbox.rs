@@ -246,15 +246,30 @@ pub async fn finish(
     error: Option<&str>,
     permanent: bool,
 ) -> Result<bool, Error> {
-    Ok(sqlx::query(
-        "UPDATE outbox SET
+    sqlx::query_scalar(
+        "WITH finished AS (
+         UPDATE outbox SET
            state = CASE WHEN $3::text IS NULL THEN 'done'
                         WHEN $4 OR attempts >= max_attempts THEN 'dead' ELSE 'pending' END,
            run_after = CASE WHEN $3::text IS NULL THEN run_after ELSE
              now() + make_interval(secs => LEAST(3600.0, power(2.0, LEAST(attempts, 12))) * (0.5 + random() * 0.5)) END,
            leased_until = NULL, last_error = left($3, 2048), updated_at = now()
-         WHERE id = $1 AND attempts = $2 AND state = 'running' AND leased_until > now()",
-    ).bind(job.id).bind(job.attempts).bind(error).bind(permanent).execute(pool).await?.rows_affected() == 1)
+         WHERE id = $1 AND attempts = $2 AND state = 'running' AND leased_until > now()
+         RETURNING kind, schedule_slot, updated_at
+         ), recorded AS (
+           INSERT INTO outbox_schedule_success (kind, completed_at)
+           SELECT kind, updated_at FROM finished WHERE $3::text IS NULL AND schedule_slot IS NOT NULL
+           ON CONFLICT (kind) DO UPDATE
+           SET completed_at = greatest(outbox_schedule_success.completed_at, EXCLUDED.completed_at)
+         )
+         SELECT EXISTS(SELECT 1 FROM finished)",
+    )
+    .bind(job.id)
+    .bind(job.attempts)
+    .bind(error)
+    .bind(permanent)
+    .fetch_one(pool)
+    .await
 }
 
 /// Counts for metrics exporters, including zero values for empty states. No payloads or errors.
@@ -312,15 +327,19 @@ pub async fn schedule_with_deadline(
             .await?;
         // Delete the locked tuple locations directly so the delete itself also
         // stays bounded when the planner would favor a hash join on job IDs.
+        // The operations health page reads dead jobs by updated_at for seven days.
         sqlx::query(
             "WITH slot AS (
              SELECT floor(extract(epoch FROM statement_timestamp()) / $2)::bigint AS current_slot
          ), expired AS (
              SELECT ctid FROM outbox
              WHERE kind = $1 AND state IN ('done', 'dead') AND (schedule_slot IS NOT NULL OR payload = '{}'::jsonb)
+                 AND (CASE WHEN state = 'dead' THEN updated_at ELSE '-infinity'::timestamptz END)
+                     <= statement_timestamp() - interval '7 days'
                  AND coalesce(schedule_slot::numeric, substring(idempotency_key FROM '^schedule:([0-9]+)$')::numeric)
                      < (SELECT current_slot FROM slot)
-             ORDER BY coalesce(schedule_slot::numeric, substring(idempotency_key FROM '^schedule:([0-9]+)$')::numeric)
+             ORDER BY (CASE WHEN state = 'dead' THEN updated_at ELSE '-infinity'::timestamptz END),
+                      coalesce(schedule_slot::numeric, substring(idempotency_key FROM '^schedule:([0-9]+)$')::numeric)
              LIMIT 1000 FOR UPDATE SKIP LOCKED
          ), pruned AS (
              DELETE FROM outbox WHERE ctid = ANY(ARRAY(SELECT ctid FROM expired))
@@ -414,6 +433,9 @@ mod tests {
         )
         .execute(&pool)
         .await?;
+        query("UPDATE outbox SET updated_at = now() - interval '8 days' WHERE state = 'dead'")
+            .execute(&pool)
+            .await?;
         schedule(&pool, "recurring", 60).await?;
         let retained: Vec<String> = query_scalar(
             "SELECT kind||':'||idempotency_key FROM outbox

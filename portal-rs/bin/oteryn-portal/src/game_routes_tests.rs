@@ -860,6 +860,105 @@ fn enforcement_on(restore_notice: bool) -> Values {
     values
 }
 
+#[test]
+fn enforcement_expiry_requires_a_qualified_exchange() -> TestResult {
+    let mut values = enforcement_on(true);
+    values.insert(
+        "PORTAL_GAME_ENFORCEMENT_PROFILES".into(),
+        r#"["MUTE"]"#.into(),
+    );
+    values.extend(
+        [
+            ("OTERYN_INTERNAL_TLS_BIND", "127.0.0.1:0"),
+            ("OTERYN_INTERNAL_TLS_CERT_FILE", "test-cert.pem"),
+            ("OTERYN_INTERNAL_TLS_KEY_FILE", "test-key.pem"),
+            ("OTERYN_INTERNAL_TLS_CLIENT_CA_FILE", "test-ca.pem"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned())),
+    );
+    let wanted = enforcement::Profiles::parse(Some(r#"["MUTE"]"#))?;
+    let config = Configuration::new(values.clone())?;
+    assert_eq!(config.enforcement_expiry_profiles()?, wanted);
+    assert!(config.enforcement_browser_available());
+
+    let mut without_restore = values.clone();
+    without_restore.remove("PORTAL_GAME_RESTORE_NOTICE_ENABLED");
+    let config = Configuration::new(without_restore)?;
+    assert_eq!(config.enforcement_expiry_profiles()?, wanted);
+    assert!(config.enforcement_browser_available());
+
+    for (key, value) in [
+        ("OTERYN_ENV", "production"),
+        ("PORTAL_GAME_ENFORCEMENT_ENABLED", "false"),
+        ("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["BAN"]"#),
+        ("PORTAL_GAME_ENFORCEMENT_REQUESTS_PER_MINUTE", "0"),
+        ("PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY", "?"),
+        (RESTORE_IDENTITY, ENFORCEMENT_RESULTS),
+        (enforcement::READER_IDENTITY, ""),
+        (enforcement::RESULTS_IDENTITY, ""),
+    ] {
+        let mut invalid = values.clone();
+        invalid.insert(key.into(), value.into());
+        assert_eq!(
+            Configuration::new(invalid)?.enforcement_expiry_profiles()?,
+            enforcement::Profiles::default(),
+            "{key}"
+        );
+    }
+
+    let mut no_tls = values.clone();
+    no_tls.retain(|key, _| !key.starts_with("OTERYN_INTERNAL_TLS_"));
+    assert_eq!(
+        Configuration::new(no_tls)?.enforcement_expiry_profiles()?,
+        enforcement::Profiles::default()
+    );
+    values.remove("OTERYN_INTERNAL_TLS_BIND");
+    assert!(
+        Configuration::new(values)?
+            .enforcement_expiry_profiles()
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn staff_enforcement_profiles_survive_qualified_restore_notices() -> TestResult {
+    for env in ["testing", "preprod"] {
+        for restore in [true, false] {
+            let mut values = enforcement_on(restore);
+            values.insert("OTERYN_ENV".into(), env.into());
+            assert!(
+                Configuration::new(values)?.enforcement_browser_available(),
+                "{env}, restore={restore}"
+            );
+        }
+    }
+
+    for (key, value) in [
+        ("OTERYN_ENV", "production"),
+        ("PORTAL_GAME_ENFORCEMENT_ENABLED", "false"),
+        (
+            "PORTAL_GAME_RESTORE_NOTICE_SOURCE_AUTHORITY",
+            "invalid authority",
+        ),
+        (RESTORE_IDENTITY, ENFORCEMENT_RESULTS),
+    ] {
+        let mut values = enforcement_on(true);
+        values.insert(key.into(), value.into());
+        assert!(
+            !Configuration::new(values)?.enforcement_browser_available(),
+            "{key}"
+        );
+    }
+    let mut values = enforcement_on(true);
+    values.remove(RESTORE_IDENTITY);
+    assert!(
+        !Configuration::new(values)?.enforcement_browser_available(),
+        "missing restore identity"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn enforcement_routes_bind_their_two_identities_behind_their_flag() -> TestResult {
     let app = app_without_lcfa(&enforcement_on(false)).await?;
@@ -1007,7 +1106,6 @@ async fn global_registry_refuses_analytics_and_public_before_dispatch() -> TestR
         "OTERYN_ADMIN_ANALYTICS_PEER_SAN".into(),
         "game-admin-analytics".into(),
     );
-    values.insert(PUBLIC_IDENTITY.into(), "game-admin-analytics".into());
     let analytics = oteryn_admin::analytics::router(
         pool()?,
         oteryn_admin::analytics::Config {
@@ -1035,7 +1133,26 @@ async fn global_registry_refuses_analytics_and_public_before_dispatch() -> TestR
         StatusCode::BAD_REQUEST,
         "the independent analytics guard would accept this overlapping identity"
     );
+    let configuration = Configuration::new(values.clone())?;
+    assert!(configuration.identities_valid());
+    let app = build(pool()?, oteryn_core::Environment::Testing, configuration)
+        .await
+        .mount(analytics.clone());
+    let path = "/internal/v1/admin-analytics/page";
+    assert_eq!(
+        call(&app, "game-admin-analytics", path, "not json")
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&app, PUBLIC, path, "not json").await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    values.insert(PUBLIC_IDENTITY.into(), "game-admin-analytics".into());
     let configuration = Configuration::new(values)?;
+    assert!(!configuration.identities_valid());
     let app = build(pool()?, oteryn_core::Environment::Testing, configuration)
         .await
         .mount(analytics);

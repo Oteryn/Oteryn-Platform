@@ -4,6 +4,10 @@ import json
 import re
 import sys
 
+from mutation.generate import (
+    CONSTANT, DISCOVERY_STAFF, SUPPORT_PANEL, discovery_paths, registrations, section, support_bases,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 
 def canonical(path):
@@ -16,9 +20,11 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
     if 'tests' in file.parts or file.name == 'tests.rs' or re.search(r'(?:_tests?|_test_db)\.rs$', file.name):
         continue
     source = re.sub(r'#\[cfg\(test\)\]\s*(?:#\[[^\]\n]*\]\s*)*mod \w+;', '', file.read_text())
-    source = source.split('#[cfg(test)]\nmod tests {')[0]
+    source = re.sub(r'(?ms)^#\[cfg\(test\)\]\nmod \w+ \{.*?^\}',
+                    lambda match: '\n' * match[0].count('\n'), source)
+    source_path = file.relative_to(ROOT).as_posix()
     crate = file.relative_to(ROOT).parts[1]
-    if crate in {'gateway', 'internal-api'} or str(file.relative_to(ROOT)) in {'crates/admin/src/control/http.rs', 'crates/gameauth/src/health.rs', 'crates/store/src/purchase_http.rs', 'crates/store/src/delivery_http.rs', 'crates/gameauth/src/runtime.rs'}:
+    if crate in {'gateway', 'internal-api'} or str(file.relative_to(ROOT)) in {'crates/admin/src/control/http.rs', 'crates/gameauth/src/health.rs', 'crates/store/src/purchase_http.rs', 'crates/store/src/delivery_http.rs', 'crates/gameauth/src/runtime.rs', 'crates/support/src/sanctions/enforcement.rs'}:
         continue
     flag_source = source
     related_files = [file.parent/'config.rs', file.parent/'mod.rs', file.parent.parent/(file.parent.name+'.rs')]
@@ -29,21 +35,43 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
         if related.is_file() and related != file:
             flag_source += related.read_text()
     flags = sorted(set(re.findall(r'"((?:OTERYN|PORTAL|PANEL)_[A-Z_]+(?:ENABLED|READ|MFA|LOGIN|PASSKEYS|TICKETS|CONSOLE|PANEL|CREDENTIALS|SESSIONS|RECOVERY_KEYS|EMAIL_CHANGE|PASSWORD_RESET|PAYMENTS|PRESENT|INGEST))"', flag_source)))
-    constants = dict(re.findall(r'const (\w+): &str = "(/[^"]+)";', source))
-    # Resolve literal path constants before scanning method router expressions.
-    for name, value in constants.items():
-        source = re.sub(r'(\.route\(\s*)' + name + r'(?=,)',
-                        lambda match: match[1] + f'"{value}"', source)
-    matches = list(re.finditer(r'\.route\(\s*(?:&format!\()?"([^"\n]+)"', source))
+    localized_paths = dict(re.findall(
+        r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"(/[^"\n]+)"\s*;', source
+    ))
+    if source_path == SUPPORT_PANEL:
+        bases = support_bases(source)
+        ticket_flag = section(source, r'Area::Tickets => Some\("([^"]+)"\)')
+        constants = dict(CONSTANT.findall(source))
+        for position, expression, handler in registrations(source):
+            if expression == "base(area)":
+                selected = {"Tickets"} if "ticket_queue" in handler else bases.keys() - {"Tickets"}
+                paths = [path for area, path in bases.items() if area in selected]
+            elif expression == '&format!("{}/{{id}}", base(area))':
+                paths = [path + "/{id}" for path in bases.values()]
+            elif expression in constants:
+                paths = [constants[expression]]
+            else:
+                paths = [json.loads(expression)]
+            methods = ["GET", "POST"] if ".post(" in handler else ["GET"]
+            for path in paths:
+                rows[crate, path] = dict(
+                    route=path, crate=crate, methods=methods,
+                    flags=[ticket_flag] if path in {bases["Tickets"], bases["Tickets"] + "/{id}"} else [],
+                    sources=[f"{source_path}:{source.count(chr(10), 0, position) + 1}"],
+                )
+        continue
+    matches = list(re.finditer(r'\.route\(\s*(?:(?:&format!\()?"([^"\n]+)"|([A-Z][A-Z0-9_]*)\s*,)', source))
     # Routes whose path variable comes from a literal array in the same router.
     if re.search(r'\.route\(\s*(?:path|&format!\("\{path\}/data")', source):
+        explicit_literals = {m.start(1) for m in matches}
         for m in re.finditer(r'"(/(?:admin|console)[^"\s]*)"', source):
-            if source[max(0,m.start()-250):m.start()].find('href=') < 0:
+            if m.start(1) not in explicit_literals and source[max(0,m.start()-250):m.start()].find('href=') < 0:
                 matches.append(m)
     for m in matches:
-        path = m[1]
+        path = m[1] or localized_paths.get(m[2], '')
         if not path.startswith(('/', '{prefix}')) or path.startswith('/internal/'):
             continue
+        declared_path = path
         path = canonical(path)
         if crate == 'gameauth' and path == '/health':
             continue
@@ -72,19 +100,28 @@ for file in sorted((ROOT / 'crates').rglob('*.rs')):
                         tail = source[m.end():end]
                         break
         methods = sorted(set(x.upper() for x in re.findall(r'\b(get|post|put|delete|patch)(?:::[^\(]*?)?\(', tail))) or ['GET']
-        key = (crate, path)
-        row = rows.setdefault(key, dict(route=path, crate=crate, flags=flags, methods=[], sources=[]))
-        row['methods'] = sorted(set(row['methods'] + methods))
-        row['sources'].append(f'{file.relative_to(ROOT)}:{source[:m.start()].count(chr(10))+1}')
-        if '{prefix}' in m[1] and 'for prefix in ["",' in source:
-            alias=canonical(m[1].replace('{prefix}', ''))
-            rows.setdefault((crate,alias),dict(route=alias,crate=crate,flags=flags,methods=methods,sources=[f'{file.relative_to(ROOT)}:prefix alias']))
+        if tail.lstrip().startswith(', badge_routes'):
+            methods = ['GET', 'POST']
+        patterns = [declared_path]
+        if source_path == DISCOVERY_STAFF:
+            patterns = discovery_paths(source)
+        elif file.name == 'web.rs' and file.parent.name == 'families' and path.endswith('/{}'):
+            patterns = [declared_path.removesuffix('{}') + family
+                        for family in ('achievements', 'equipment', 'outfit')]
+        for pattern in patterns:
+            path = canonical(pattern)
+            row = rows.setdefault((crate, path), dict(route=path, crate=crate, flags=flags, methods=[], sources=[]))
+            row['methods'] = sorted(set(row['methods'] + methods))
+            row['sources'].append(f'{file.relative_to(ROOT)}:{source[:m.start()].count(chr(10))+1}')
+            if '{prefix}' in pattern and 'for prefix in ["",' in source:
+                alias = canonical(pattern.replace('{prefix}', ''))
+                rows.setdefault((crate,alias),dict(route=alias,crate=crate,flags=flags,methods=methods,sources=[f'{file.relative_to(ROOT)}:prefix alias']))
 
 # Literal-array routers and a nested admin control surface.
 extra = {
  'content': ['/{lang}/rules', '/{lang}/server-information', '/{lang}/legal/terms', '/{lang}/legal/privacy', '/{lang}/legal/cookies', '/{lang}/support/report-a-bug', '/{lang}/help', '/{lang}/support'],
  'gameauth': ['/api/v1/game-auth/device-sessions', '/api/v1/game-auth/device-sessions/native-characters', '/api/v1/game-auth/device-sessions/tickets', '/api/v1/game-auth/device-sessions/revoke', '/api/v1/game-auth/device-sessions/{*rest}'],
- 'admin': ['/admin/moderation/reports', '/admin/moderation/reports/{id}', '/admin/moderation/enforcement', '/admin/moderation/enforcement/{id}', '/admin/analytics', '/admin/analytics/creatures', '/admin/analytics/activity', '/admin/analytics/levels', '/admin/analytics/health', '/admin/analytics/economy'],
+ 'admin': ['/admin/analytics', '/admin/analytics/creatures', '/admin/analytics/activity', '/admin/analytics/levels', '/admin/analytics/health', '/admin/analytics/economy'],
 }
 for crate, paths in extra.items():
     for path in paths:
@@ -140,6 +177,11 @@ for row in rows.values():
         row['flags']=sorted(set(row['flags']+['OTERYN_ADMIN_PANEL']))
     if '/admin/analytics' in row['route']:
         row['flags']=sorted(set(row['flags']+['OTERYN_ADMIN_ANALYTICS_PRESENT']))
+    if row['crate']=='identity':
+        if row['route']=='/{lang}/account/profile':
+            row['flags']=sorted(set(row['flags']+['OTERYN_ACCOUNT_LOGIN']))
+        if row['route'].endswith('/mfa/native-devices'):
+            row['flags']=sorted(set(row['flags']+['OTERYN_PANEL_NATIVE_DEVICES_ENABLED']))
 for row in rows.values():
     if row['crate']=='bazaar' and row['route']=='/{lang}/bazaar/items/{id}/{action}':
         row['notApplicable']='Compatibility item action adapter is not mounted when the qualified Bazaar runtime is selected; current actions use account/bazaar listing bids and control endpoints (bazaar.spec.mjs). The absence is asserted as 404.'
@@ -164,7 +206,7 @@ if sys.argv[1:] == ['--player-matrix']:
 (ROOT/'e2e/inventory.json').write_text(json.dumps(result,indent=2)+'\n')
 lines=['# Portal coverage inventory','','Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all four projects. Unprefixed aliases are retained separately. Source locations identify the owning router; route methods are retained in inventory.json. This inventory is provisional until the executed matrix is reconciled.','','| Route | Module crate | Enabling flags | Actor | Spec + case | Result |','| --- | --- | --- | --- | --- | --- |']
 for row in result['routes']:
-    actor='staff' if re.search(r'/(admin|console)(/|$)',row['route']) else 'owner' if re.search(r'/(account|panel|support/tickets|support/reports)(/|$)',row['route']) else 'anonymous/player'
+    actor='staff' if re.search(r'/(admin|console)(/|$)',row['route']) else 'owner' if re.search(r'/(account|panel|support/(?:appeals|tickets|reports))(/|$)',row['route']) else 'anonymous/player'
     lines.append(f"| `{row['route']}` | {row['crate']} | {', '.join(row['flags']) or 'always mounted'} | {actor} | pending | NOT_RUN |")
 lines+=['','## Registry sections','','| Section | Route | Group | Module | Footer | Result |','| --- | --- | --- | --- | --- | --- |']
 for row in sections:

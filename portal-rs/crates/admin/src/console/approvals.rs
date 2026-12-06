@@ -19,7 +19,7 @@ pub struct Pending {
     pub target: String,
     pub expires_at: String,
     pub preview_digest: String,
-    pub preview: Option<Vec<String>>,
+    pub effects: Option<Vec<String>>,
 }
 pub(crate) async fn page<B: Backend>(
     State(state): State<Arc<Console<B>>>,
@@ -37,9 +37,10 @@ pub(crate) async fn page<B: Backend>(
         let mut lines = Vec::new();
         for row in rows.into_iter().take(100) {
             // The backend has already qualified this stored evidence for the reviewer and target.
-            let effects = row
-                .preview
-                .map_or_else(|| tr(lang, "unavailable"), |effects| effects.join(" · "));
+            let effects = row.effects.map_or_else(
+                || tr(lang, "effects-unavailable"),
+                |effects| effects.join(" · "),
+            );
             lines.push(format!(
                 "R4 · {} · {} · {} · {} · {} · {} · {}",
                 row.request_id,

@@ -766,7 +766,7 @@ function startupFailure(message) {
   return 1;
 }
 
-function publish(report) {
+function publish(report, ledgerDirectory) {
   // Assertion messages, attachments and stdout may contain generated credentials.
   // Send only test metadata and a fixed classification for each failure.
   function suites(input) {
@@ -785,8 +785,10 @@ function publish(report) {
       })),
     }));
   }
+  const ledgerFiles = fs.readdirSync(ledgerDirectory, {withFileTypes: true})
+    .filter(entry => entry.isFile() && entry.name.endsWith('.jsonl')).length;
   process.stdout.write(JSON.stringify({
-    stats: report.stats, suites: suites(report.suites),
+    stats: report.stats, suites: suites(report.suites), ledgerFiles,
     errors: report.errors.map(() => ({message: 'Playwright runner error'})),
   }));
 }
@@ -818,8 +820,12 @@ async function start() {
                   '--project=pl-1440', '--reporter=json'];
     if (process.argv[1]) args.push('--', process.argv[1]);
     fs.mkdirSync(authDirectory, {mode: 0o700});
+    // Workers import the recorder with the inherited environment. Keep ledger
+    // hits on the writable tmpfs, separate from Playwright's cleaned outputDir.
+    const ledgerDirectory = fs.mkdtempSync('/tmp/portal-ledger-');
     const child = spawn(process.execPath, args, {
-      env: {...process.env, PORTAL_E2E_AUTH_DIRECTORY: authDirectory},
+      env: {...process.env, PORTAL_E2E_AUTH_DIRECTORY: authDirectory,
+        PORTAL_E2E_LEDGER_HITS: ledgerDirectory},
       stdio: 'ignore',
     });
     const heartbeat = setInterval(keepStaffFixtureActive, 60_000);
@@ -830,7 +836,7 @@ async function start() {
       clearInterval(heartbeat);
     }
     if (fs.existsSync(reportFile) && fs.statSync(reportFile).size <= 16 * 1024 * 1024) {
-      publish(JSON.parse(fs.readFileSync(reportFile, 'utf8')));
+      publish(JSON.parse(fs.readFileSync(reportFile, 'utf8')), ledgerDirectory);
     }
     return code ?? 1;
   } finally {
@@ -858,6 +864,9 @@ def playwright_summary(result, sensitive):
     stats = report['stats']
     passed, failed, skipped = stats['expected'], stats['unexpected'] + stats['flaky'], stats['skipped']
     lines = [f'Playwright passed {passed}, failed {failed}, skipped {skipped}']
+    ledger_files = report.get('ledgerFiles')
+    if type(ledger_files) is int and ledger_files >= 0:
+        lines.append(f'Playwright ledger JSONL files: {ledger_files}')
 
     skipped_files = {}
 

@@ -19,6 +19,8 @@ test('i18n-parity for media library labels', () => {
     .flatMap(path => [...readFileSync(new URL(path, import.meta.url), 'utf8')
       .matchAll(/(?:text|label)\(\s*(?:&messages,\s*)?"(media-[\w-]+)"/g)]
       .map(([, key]) => key));
+  const uploadStatuses = readFileSync(new URL('../../crates/content/src/media.rs', import.meta.url), 'utf8');
+  used.push(...[...uploadStatuses.matchAll(/"(media-upload-[\w-]+)"/g)].map(([, key]) => key));
   expect([...new Set(used)].sort()).toEqual(english);
 });
 
@@ -93,7 +95,7 @@ test('reuse a library image in bilingual news and replace it before removal', as
     await asset.locator(`a[href="/admin/news?lang=${lang}&media_id=${originalId}"]`).click();
     await expect(page.locator('main a[href*="/edit?"]')).toHaveCount(7);
     await page.goBack();
-    const form = asset.locator('form[action$="/delete"]');
+    const form = asset.locator(`form[action="/admin/media/${originalId}/delete?lang=${lang}"]`);
     const csrf = await form.locator('[name=_csrf]').inputValue();
     const action = await form.getAttribute('action');
     expect((await page.request.post(action, {

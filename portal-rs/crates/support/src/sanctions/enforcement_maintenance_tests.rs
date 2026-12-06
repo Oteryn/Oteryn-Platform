@@ -583,6 +583,87 @@ async fn overdue_alarm_uses_current_restore_epoch_and_retires_on_replacement_rec
     db.cleanup().await
 }
 
+#[tokio::test]
+async fn overdue_restore_alarm_checks_exact_boundary_and_rejects_stale_receipts() -> TestResult {
+    use crate::enforcement_overdue::Scan;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new().await?.ok_or("PostgreSQL is required")?;
+    db.migrate_maintenance().await?;
+    db.finalize_alarm_windows().await?;
+    let missing = timed(Profile::Mute);
+    let replaced = timed(Profile::Mute);
+    let missing_stored = db.record(&missing).await?;
+    let replaced_stored = db.record(&replaced).await?;
+    let ingest = async |command: &Command, digest: &str, generation| {
+        let (receipt, body) = applied_receipt(command, digest, generation)?;
+        enforcement::ingest(&db.pool, &receipt, body.as_bytes()).await?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    ingest(&missing, &missing_stored.command_digest, 1).await?;
+    ingest(&replaced, &replaced_stored.command_digest, 1).await?;
+    let candidates: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM support_enforcement_result_candidates")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(candidates, 0);
+
+    let scan = Scan::new(db.pool.clone());
+    for (restored, generation) in [(1, 2), (2, 3)] {
+        let event = Uuid::now_v7();
+        let mut tx = db.pool.begin().await?;
+        sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+            .fetch_one(&mut *tx)
+            .await?;
+        let boundary = sqlx::query_scalar(
+            "INSERT INTO character_restore_notices(restore_event_id, notice_json, new_recovery_generation)
+             VALUES ($1, '{}', $2) RETURNING received_at + interval '5 minutes'",
+        )
+        .bind(event)
+        .bind(format!("{generation:020}"))
+        .fetch_one(&mut *tx)
+        .await?;
+        assert_eq!(
+            enforcement::reopen_in_tx(&mut tx, event, restored, generation).await?,
+            2
+        );
+        tx.commit().await?;
+
+        let (stale, body) = applied_receipt(
+            &missing,
+            &missing_stored.command_digest,
+            restored.try_into()?,
+        )?;
+        assert!(matches!(
+            enforcement::ingest(&db.pool, &stale, body.as_bytes()).await,
+            Err(enforcement::Error::Conflict)
+        ));
+        ingest(
+            &replaced,
+            &replaced_stored.command_digest,
+            generation.try_into()?,
+        )
+        .await?;
+        assert!(
+            scan.overdue_at(Some(boundary - Duration::microseconds(1)))
+                .await?
+                .is_empty()
+        );
+        assert_eq!(
+            scan.overdue_at(Some(boundary)).await?,
+            [missing.operation_id]
+        );
+        assert!(scan.overdue_at(Some(boundary)).await?.is_empty());
+    }
+    let alarms: Vec<String> = sqlx::query_scalar(
+        "SELECT target FROM audit_log WHERE action = 'support.enforcement_result_overdue'",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(alarms, vec![missing.operation_id.to_string(); 2]);
+    db.cleanup().await
+}
+
 fn applied_receipt(
     command: &Command,
     digest: &str,

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
-use std::future::Future;
+use std::{collections::BTreeMap, future::Future};
 use uuid::Uuid;
 
 pub mod fixed_sets;
@@ -29,6 +29,33 @@ pub enum Error {
     Database(#[from] sqlx::Error),
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+async fn card_names(
+    tx: &mut Transaction<'_, Postgres>,
+    lang: &str,
+    owner: Option<Uuid>,
+    ids: Option<&[Uuid]>,
+    limit: i64,
+) -> Result<BTreeMap<Uuid, String>> {
+    let rows = sqlx::query_as(
+        "SELECT c.id,c.definition->'name'->>$1 AS name FROM collection_cards c
+         JOIN world_active_version a ON a.version_id::text=c.definition->>'world_version'
+         JOIN world_entities e ON e.version_id=a.version_id AND e.kind=c.definition->>'kind'
+             AND e.key=c.definition->>'key' AND e.publishable
+         JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed
+         WHERE c.definition->'name'->>$1 IS NOT NULL
+         AND ($2::uuid IS NULL OR EXISTS(SELECT 1 FROM collection_pvp_purchases p
+                                       WHERE p.account_id=$2 AND p.cards ? c.id::text))
+         AND ($3::uuid[] IS NULL OR c.id=ANY($3)) ORDER BY c.id LIMIT $4",
+    )
+    .bind(lang)
+    .bind(owner)
+    .bind(ids)
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
 
 /// Authoritative T90 adapter. All writes use the caller's transaction.
 /// Decks must be owned, legal and pinned to a content version. Unknown state denies.
@@ -484,6 +511,11 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         }
         let mut tx = crate::browser::begin(&self.pool).await?;
         Self::active(&mut tx, organizer).await?;
+        if self.collection.catalogue_required()
+            && card_names(&mut tx, "en", None, None, 1).await?.is_empty()
+        {
+            return Err(Error::Unavailable);
+        }
         Self::creation_budget(&mut tx, organizer).await?;
         let id = Uuid::now_v7();
         sqlx::query(

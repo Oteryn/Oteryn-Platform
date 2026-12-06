@@ -19,6 +19,12 @@ impl Database {
     async fn with_connections(
         maximum: u32,
     ) -> std::result::Result<Option<Self>, Box<dyn std::error::Error + Send + Sync>> {
+        Self::with_migrator(maximum, &oteryn_db::MIGRATOR).await
+    }
+    async fn with_migrator(
+        maximum: u32,
+        migrator: &sqlx::migrate::Migrator,
+    ) -> std::result::Result<Option<Self>, Box<dyn std::error::Error + Send + Sync>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("Skipping PostgreSQL support test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -45,7 +51,7 @@ impl Database {
             })
             .connect(&url)
             .await?;
-        oteryn_db::migrate(&pool).await?;
+        migrator.run(&pool).await?;
         Ok(Some(Self {
             pool,
             admin,
@@ -107,6 +113,99 @@ async fn staff(pool: &PgPool, id: Uuid) -> Option<CheckContext> {
         mfa_verified: true,
         session_proof: crate::test_staff::proof(pool, id).await.ok(),
     })
+}
+
+#[tokio::test]
+async fn postgres_staff_metadata_migration_preserves_verified_history() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let before = sqlx::migrate::Migrator::with_migrations(
+        oteryn_db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < 20261202102500)
+            .cloned()
+            .collect(),
+    );
+    let db = Database::with_migrator(1, &before)
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let owner = db.account("en").await?;
+    let assignee = db.account("en").await?;
+    let ticket: Uuid = sqlx::query_scalar(
+        "INSERT INTO tickets(account_id,request_key,category,subject,lock_version)
+         VALUES ($1,$2,'account','Ticket with history',4) RETURNING id",
+    )
+    .bind(owner)
+    .bind(Uuid::now_v7())
+    .fetch_one(&db.pool)
+    .await?;
+    for (account, version) in [(owner, 2), (assignee, 4), (owner, 5)] {
+        sqlx::query(
+            "INSERT INTO audit_log(action,target,before,after,request_id)
+             VALUES ('support.ticket_assigned',$1,'null',$2,$3)",
+        )
+        .bind(ticket.to_string())
+        .bind(serde_json::json!({"assigned_to": account, "lock_version": version}))
+        .bind(Uuid::now_v7())
+        .execute(&db.pool)
+        .await?;
+    }
+    let sanction: Uuid = sqlx::query_scalar(
+        "INSERT INTO sanctions(account_id,category,status,public_reason,created_by,effective_at,expires_at)
+         VALUES ($1,'warning','active','Existing sanction',$2,now(),now()+interval '1 day') RETURNING id",
+    )
+    .bind(owner)
+    .bind(assignee)
+    .fetch_one(&db.pool)
+    .await?;
+    let mut reports = Vec::new();
+    for (reference, expected) in [
+        (owner.to_string(), Some(sanction)),
+        (assignee.to_string(), None),
+        ("Unresolved Player".into(), None),
+    ] {
+        let report: Uuid = sqlx::query_scalar(
+            "INSERT INTO player_reports(reporter_account_id,request_key,report_type,category,target_reference,status,public_outcome,lock_version)
+             VALUES ($1,$2,'player','conduct',$3,'actioned','Reviewed',2) RETURNING id",
+        )
+        .bind(assignee)
+        .bind(Uuid::now_v7())
+        .bind(reference)
+        .fetch_one(&db.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO audit_log(action,target,before,after,request_id)
+             VALUES ('support.report_sanction_linked',$1,'null',$2,$3)",
+        )
+        .bind(report.to_string())
+        .bind(serde_json::json!({"sanction_id": sanction, "lock_version": 2}))
+        .bind(Uuid::now_v7())
+        .execute(&db.pool)
+        .await?;
+        reports.push((report, expected));
+    }
+    oteryn_db::migrate(&db.pool).await?;
+    let row: (Option<Uuid>, i64) =
+        sqlx::query_as("SELECT assigned_to,lock_version FROM tickets WHERE id=$1")
+            .bind(ticket)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(row, (Some(assignee), 4));
+    for (report, expected) in reports {
+        let row: (Option<Uuid>, i64, Option<Uuid>) =
+            sqlx::query_as("SELECT sanction_id,lock_version,verified_target_account_id FROM player_reports WHERE id=$1")
+                .bind(report)
+                .fetch_one(&db.pool)
+                .await?;
+        assert_eq!(row, (expected, 2, expected.map(|_| owner)));
+    }
+    let historical_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log
+         WHERE action IN ('support.ticket_assigned','support.report_sanction_linked')",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(historical_events, 6);
+    db.finish().await
 }
 
 #[tokio::test]
@@ -361,6 +460,21 @@ async fn postgres_replies_status_ownership_and_internal_privacy() -> TestResult 
             .await,
         Err(Error::Conflict)
     ));
+    assert!(matches!(
+        t.change_direct(
+            owner,
+            None,
+            (ticket.id, 4),
+            Change::Reply {
+                body: "composed before resolution",
+                internal: false
+            },
+            (None, None)
+        )
+        .await,
+        Err(Error::StateConflict)
+    ));
+    assert_eq!(t.show(owner, false, ticket.id).await?.1.len(), 3);
     let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log")
         .fetch_one(&db.pool)
         .await?;
@@ -574,10 +688,159 @@ async fn postgres_player_routes_session_csrf_bad_input_and_success() -> TestResu
                 )))?,
         )
         .await?;
-    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        response.headers()[axum::http::header::LOCATION],
+        format!("/en/support/tickets/{}", ticket.id),
+    );
     assert_eq!(t.list(owner, false, 0).await?[0].status, "closed");
     db.finish().await
 }
+
+#[tokio::test]
+async fn postgres_player_reply_conflicts_render_localized_recovery() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let tickets = db.tickets(10)?;
+    let app = router(tickets.clone(), "http://localhost:3000").layer(
+        axum::middleware::from_fn_with_state(
+            oteryn_web::chrome::Shell {
+                registry: oteryn_ui::Registry::default(),
+                sessions: oteryn_web::session::SessionLayer::new(db.pool.clone()),
+            },
+            oteryn_web::chrome::middleware,
+        ),
+    );
+    let outsider = db.account("en").await?;
+    let (outsider_cookie, outsider_csrf) = db.cookie(outsider).await?;
+    let peer = ConnectInfo("127.0.0.1:3210".parse::<std::net::SocketAddr>()?);
+    for (language, stale_description, label, state_description) in [
+        (
+            "en",
+            "The form is out of date. Open the current page and try again.",
+            "Open current form",
+            "This action is unavailable in the current ticket state.",
+        ),
+        (
+            "pl",
+            "Formularz jest nieaktualny. Otwórz bieżącą stronę i spróbuj ponownie.",
+            "Otwórz aktualny formularz",
+            "Ta czynność jest niedostępna w obecnym stanie zgłoszenia.",
+        ),
+    ] {
+        let owner = db.account(language).await?;
+        let (cookie, csrf) = db.cookie(owner).await?;
+        let ticket = tickets
+            .create(owner, Uuid::now_v7(), "other", "Help", "Original message")
+            .await?;
+        // Advance the version while keeping the reply action available.
+        let closed = tickets
+            .change(
+                owner,
+                None,
+                ticket.id,
+                ticket.lock_version,
+                Change::Status("closed"),
+            )
+            .await?;
+        let current = tickets
+            .change(
+                owner,
+                None,
+                ticket.id,
+                closed.lock_version,
+                Change::Status("open"),
+            )
+            .await?;
+        let path = format!("/{language}/support/tickets/{}", ticket.id);
+        let reply = |cookie: &str, csrf: &str, version, body| {
+            Request::post(format!("{path}/reply"))
+                .header("cookie", cookie)
+                .header("origin", "http://localhost:3000")
+                .header("accept", "text/html")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .extension(peer)
+                .body(Body::from(format!(
+                    "_csrf={csrf}&lock_version={version}&body={body}"
+                )))
+        };
+        let response = app
+            .clone()
+            .oneshot(reply(
+                &outsider_cookie,
+                &outsider_csrf,
+                ticket.lock_version,
+                "Unauthorized",
+            )?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(!html.contains(&format!("href=\"{path}\"")));
+
+        let response = app
+            .clone()
+            .oneshot(reply(&cookie, &csrf, ticket.lock_version, "Stale")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(
+            html.contains(&format!("href=\"{path}\">{label}</a>")),
+            "missing named {language} recovery link"
+        );
+        assert!(
+            html.contains(stale_description),
+            "missing {language} stale-form explanation"
+        );
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(&path)
+                    .header("cookie", &cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(html.contains(&format!(
+            "name=\"lock_version\" value=\"{}\"",
+            current.lock_version
+        )));
+
+        let response = app
+            .clone()
+            .oneshot(reply(&cookie, &csrf, current.lock_version, "Recovered")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()["location"], path);
+        let response = app
+            .clone()
+            .oneshot(reply(&cookie, &csrf, current.lock_version + 1, "Blocked")?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let html = String::from_utf8(to_bytes(response.into_body(), 65536).await?.to_vec())?;
+        assert!(
+            html.contains(state_description),
+            "missing {language} ticket-state explanation"
+        );
+        assert!(!html.contains(stale_description));
+        assert!(!html.contains(&format!("href=\"{path}\"")));
+
+        let (saved, messages) = tickets.show(owner, false, ticket.id).await?;
+        assert_eq!(saved.lock_version, current.lock_version + 1);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| message.body.as_str())
+                .collect::<Vec<_>>(),
+            ["Original message", "Recovered"]
+        );
+    }
+    db.finish().await
+}
+
 #[test]
 fn all_user_text_is_localized_and_html_is_escaped() -> TestResult {
     for language in ["pl", "en"] {
@@ -714,14 +977,29 @@ async fn postgres_staff_routes_require_host_mfa_permission_and_csrf() -> TestRes
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
     for (body, expected) in [
-        ("body=answer&lock_version=1".into(), StatusCode::FORBIDDEN),
         (
-            format!("_csrf={csrf}&body=answer&lock_version=0"),
+            "body=answer&lock_version=1&reason=Reviewed".into(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            format!("_csrf={csrf}&body=answer&lock_version=0&reason=Reviewed"),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
             format!("_csrf={csrf}&body=answer&lock_version=1"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            format!("_csrf={csrf}&body=answer&lock_version=1&reason=Reviewed"),
             StatusCode::FOUND,
+        ),
+        (
+            format!("_csrf={csrf}&body=private+note&internal=1&lock_version=2&reason=Reviewed"),
+            StatusCode::FOUND,
+        ),
+        (
+            format!("_csrf={csrf}&body=stale&lock_version=1"),
+            StatusCode::CONFLICT,
         ),
     ] {
         let response = app
@@ -738,8 +1016,39 @@ async fn postgres_staff_routes_require_host_mfa_permission_and_csrf() -> TestRes
             )
             .await?;
         assert_eq!(response.status(), expected);
+        let conflict = response
+            .extensions()
+            .get::<oteryn_web::chrome::TicketConflict>();
+        if expected == StatusCode::CONFLICT {
+            assert!(matches!(
+                conflict,
+                Some(oteryn_web::chrome::TicketConflict::StaleVersion { recovery_path })
+                    if recovery_path == &path
+            ));
+        } else {
+            assert!(conflict.is_none());
+        }
     }
     assert_eq!(t.list(owner, false, 0).await?[0].status, "waiting_user");
+    let row: Vec<(String, bool, String)> = sqlx::query_as(
+        "SELECT a.action,m.internal,m.body FROM audit_log a JOIN ticket_messages m
+           ON m.id::text=a.after->>'message_id' AND m.ticket_id::text=a.target
+         WHERE a.target=$1 ORDER BY a.id",
+    )
+    .bind(ticket.id.to_string())
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        row,
+        [
+            ("support.ticket_replied".into(), false, "answer".into()),
+            (
+                "support.ticket_internal_note_added".into(),
+                true,
+                "private note".into()
+            ),
+        ]
+    );
     db.finish().await
 }
 
@@ -869,6 +1178,91 @@ async fn postgres_notification_transaction_with_exhausted_pool() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn postgres_localized_staff_reply_commits_for_suspended_owner() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::new()
+        .await?
+        .ok_or("PORTAL_TEST_DATABASE_URL required")?;
+    let owner = db.account("pl").await?;
+    let actor = db.account("en").await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='support'",
+    )
+    .bind(actor)
+    .execute(&db.pool)
+    .await?;
+    let tickets = db.tickets(10)?;
+    let ticket = tickets
+        .create(owner, Uuid::now_v7(), "other", "Help", "body")
+        .await?;
+    sqlx::query("INSERT INTO account_notification_prefs(account_id,category,email_enabled,portal_enabled) VALUES($1,'support',true,true)")
+        .bind(owner)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
+        .bind(owner)
+        .execute(&db.pool)
+        .await?;
+    let (cookie, csrf) = db.cookie(actor).await?;
+    let adapter = StaffAdapter {
+        mfa: true,
+        state: oteryn_admin::rbac::AccountState::Active,
+    };
+    let app = staff_router(
+        tickets.clone(),
+        oteryn_admin::web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        adapter.clone(),
+        adapter,
+    );
+    let response = app
+        .oneshot(
+            Request::post(format!("/en/admin/support/tickets/{}/reply", ticket.id))
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .extension(ConnectInfo(
+                    "127.0.0.1:3210".parse::<std::net::SocketAddr>()?,
+                ))
+                .body(Body::from(format!(
+                    "_csrf={csrf}&lock_version=1&reason=Reviewed+ticket&body=Answer&internal=false"
+                )))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response.headers()[axum::http::header::LOCATION],
+        format!("/en/admin/support/tickets/{}", ticket.id)
+    );
+    let (updated, messages) = tickets.show(actor, true, ticket.id).await?;
+    assert_eq!(updated.status, "waiting_user");
+    assert_eq!(updated.lock_version, 2);
+    assert!(updated.unread_reply);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].body, "Answer");
+    let notice: String = sqlx::query_scalar(
+        "SELECT body FROM notifications WHERE account_id=$1 AND category='support'",
+    )
+    .bind(owner)
+    .fetch_one(&db.pool)
+    .await?;
+    assert!(notice.contains("Pomoc odpowiedziała"));
+    let (emails, audits): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM email_outbox WHERE account_id=$1),
+                (SELECT count(*) FROM audit_log WHERE action='support.ticket_replied' AND target=$2)",
+    )
+    .bind(owner)
+    .bind(ticket.id.to_string())
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!((emails, audits), (1, 1));
+    db.finish().await
+}
+
 async fn staff_waiting_mutation_rechecks_authority(
     name: &str,
     method: &str,
@@ -928,7 +1322,9 @@ async fn staff_waiting_mutation_rechecks_authority(
         .extension(ConnectInfo(
             "127.0.0.1:3210".parse::<std::net::SocketAddr>()?,
         ))
-        .body(Body::from(format!("_csrf={csrf}&lock_version=1&{fields}")))?;
+        .body(Body::from(format!(
+            "_csrf={csrf}&lock_version=1&reason=Reviewed+ticket&{fields}"
+        )))?;
     let pending = tokio::spawn(async move { app.oneshot(request).await });
     // Observe the request waiting at the owner's account lock, after its
     // shared guard and pre-lock actor read have completed.
@@ -1251,6 +1647,25 @@ async fn postgres_read_acknowledgement_requires_displayed_reply() -> TestResult 
             .bind(id)
             .fetch_one(&db.pool)
     };
+    assert!(unread().await?);
+    let invalid = acknowledge("not-a-uuid").await?;
+    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        to_bytes(invalid.into_body(), 65536).await?.as_ref(),
+        b"The request could not be completed. Reload the ticket and try again.",
+    );
+    assert!(unread().await?);
+    let unsupported = router(tickets.clone(), "http://localhost:3000")
+        .oneshot(
+            Request::post(format!("/en/support/tickets/{id}/read"))
+                .header("cookie", &cookie)
+                .header("origin", "http://localhost:3000")
+                .header("x-csrf-token", &csrf)
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))?,
+        )
+        .await?;
+    assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert!(unread().await?);
     // Owner mutations establish no viewing boundary.
     tickets
@@ -1772,7 +2187,11 @@ async fn postgres_localized_staff_ticket_notification_uses_locked_recipient_poli
             )
         };
         assert_eq!(
-            post("reply", "lock_version=1&body=Public+reply").await?,
+            post(
+                "reply",
+                "lock_version=1&reason=Reviewed+ticket&body=Public+reply"
+            )
+            .await?,
             StatusCode::FOUND
         );
         assert_eq!(
@@ -1780,7 +2199,11 @@ async fn postgres_localized_staff_ticket_notification_uses_locked_recipient_poli
             StatusCode::CONFLICT
         );
         assert_eq!(
-            post("status", "lock_version=2&status=resolved").await?,
+            post(
+                "status",
+                "lock_version=2&reason=Resolved+ticket&status=resolved"
+            )
+            .await?,
             StatusCode::FOUND
         );
         let notices: Vec<String> =

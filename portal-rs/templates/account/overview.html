@@ -30,6 +30,8 @@
 {% endif %}
 <section class="op-stack" aria-labelledby="characters">
 <h2 id="characters">{{ characters_label }}</h2>
+<h3>{{ self.label("panel-characters-services") }}</h3>
+<dl>{% for action in lifecycle %}<dt>{{ action }}</dt><dd>{{ unavailable }}</dd>{% endfor %}</dl>
 <p role="status">{{ state }}</p>
 {% if let Some(stamp) = verified_through %}<p data-roster-verified>{{ verified_label }} <strong>{{ stamp }}</strong></p>{% endif %}
 {% if let Some(label) = empty %}<p>{{ label }}</p>{% endif %}

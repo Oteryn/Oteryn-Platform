@@ -1,6 +1,7 @@
 //! Production composition. One feature flag, real private Game-initiated exchange,
 //! browser sessions and a bounded worker; no test producer is linked here.
 mod browser;
+pub(crate) use browser::translated as browser_text;
 pub(crate) mod characters;
 mod config;
 mod funding;

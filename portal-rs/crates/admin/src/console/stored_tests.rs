@@ -45,18 +45,42 @@ fn signed_result(
     request: &signer::RequestEnvelope,
     value: Value,
 ) -> Result<signer::ResultEnvelope, Box<dyn std::error::Error>> {
+    signed_result_with_status(key, request, value, signer::Status::Succeeded)
+}
+
+fn signed_result_with_status(
+    key: &SigningKey,
+    request: &signer::RequestEnvelope,
+    value: Value,
+    status: signer::Status,
+) -> Result<signer::ResultEnvelope, Box<dyn std::error::Error>> {
     let mut result = signer::ResultEnvelope {
         request_id: request.request_id,
         admin_operation_id: request.admin_operation_id,
-        status: signer::Status::Succeeded,
-        error: None,
+        status,
+        error: (status == signer::Status::Rejected).then(|| signer::ResultError {
+            code: "ADM_FORBIDDEN".into(),
+            message: "AdmForbidden".into(),
+            retryable: false,
+        }),
         result: Json(value),
         dry_run_preview: None,
         game_ledger_id: None,
         audit_event_ids: vec![],
         effective_revision: None,
-        progress: None,
-        completed_at: Some(OffsetDateTime::now_utc().format(&Rfc3339)?),
+        progress: (status == signer::Status::InProgress).then(|| signer::Progress {
+            step: 1,
+            of: 2,
+            text: "Reading character".into(),
+        }),
+        completed_at: if matches!(
+            status,
+            signer::Status::Accepted | signer::Status::InProgress
+        ) {
+            None
+        } else {
+            Some(OffsetDateTime::now_utc().format(&Rfc3339)?)
+        },
         agent_id: "agent-a".into(),
         agent_build: "test-build".into(),
         signature: String::new(),
@@ -71,7 +95,17 @@ async fn answer(
     request: signer::RequestEnvelope,
     value: Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let result = signed_result(key, &request, value)?;
+    answer_with_status(internal, key, request, value, signer::Status::Succeeded).await
+}
+
+async fn answer_with_status(
+    internal: &Router,
+    key: &SigningKey,
+    request: signer::RequestEnvelope,
+    value: Value,
+    status: signer::Status,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let result = signed_result_with_status(key, &request, value, status)?;
     let schema: Value = serde_json::from_str(include_str!(
         "../control/fixtures/admin-control-v1/result.schema.json"
     ))?;
@@ -113,11 +147,18 @@ async fn browser_response(
 async fn poll(
     internal: &Router,
 ) -> Result<Vec<signer::RequestEnvelope>, Box<dyn std::error::Error>> {
+    poll_epoch(internal, 1).await
+}
+
+async fn poll_epoch(
+    internal: &Router,
+    epoch: i64,
+) -> Result<Vec<signer::RequestEnvelope>, Box<dyn std::error::Error>> {
     let response = internal
         .clone()
         .oneshot(agent_request(
             "channel",
-            json!({"agent_id":"agent-a","owner_epoch":1,"wait_seconds":0,"limit":32}),
+            json!({"agent_id":"agent-a","owner_epoch":epoch,"wait_seconds":0,"limit":32}),
         )?)
         .await?;
     assert_eq!(response.status(), StatusCode::OK);
@@ -211,15 +252,296 @@ async fn concurrent_identical_searches_share_pending_query(
     assert_eq!(submitted[0].operation, "player.search");
     Ok(())
 }
-async fn exercise_reads(
+async fn retry_refuses_a_second_live_agent(
+    reads: &Router,
     internal: &Router,
-    channel: StoredChannel,
-    pool: PgPool,
+    pool: &PgPool,
+    cookie: &str,
+    key: &SigningKey,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = "/admin/console/players?lang=en&character=ambiguous-agent-target";
+    browser_get(reads, cookie, path).await?;
+    let requests = poll(internal).await?;
+    assert_eq!(requests.len(), 1);
+    let request = requests.into_iter().next().ok_or_else(missing)?;
+    assert_eq!(request.operation, "player.character.get");
+    let id = request.request_id;
+    answer_with_status(
+        internal,
+        key,
+        request,
+        Value::Null,
+        signer::Status::Rejected,
+    )
+    .await?;
+    let html = browser_get(reads, cookie, path).await?;
+    assert!(html.contains("Query rejected"));
+    assert!(html.contains(&id.to_string()));
+    let csrf = html
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .ok_or_else(missing)?;
+
+    let late_path = "/admin/console/players?lang=en&character=late-result-target";
+    browser_get(reads, cookie, late_path).await?;
+    let pending = poll(internal).await?;
+    assert_eq!(pending.len(), 1);
+    let pending = pending.into_iter().next().ok_or_else(missing)?;
+    assert_eq!(pending.operation, "player.character.get");
+
+    let store = control::Store::new(pool.clone(), control::Config { enabled: true });
+    let mut registration = pool.begin().await?;
+    store
+        .register_agent_in(
+            &mut registration,
+            &control::AgentHello {
+                agent_id: "separate-scope".into(),
+                build: "test-build".into(),
+                catalog_digest: vec![2; 32],
+                advertised_operations: vec![control::AdvertisedOperation {
+                    operation: "world.list".into(),
+                    operation_version: 1,
+                    kind: control::Kind::Query,
+                }],
+                served_worlds: vec!["world-separate".into()],
+                served_nodes: vec![],
+                owner_epoch: 1,
+            },
+        )
+        .await?;
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *registration)
+        .await?;
+    let read = reads.clone().oneshot(
+        Request::get(late_path)
+            .header("sec-fetch-site", "same-origin")
+            .header("host", "staff.test")
+            .header("cookie", cookie)
+            .body(Body::empty())?,
+    );
+    tokio::pin!(read);
+    tokio::select! {
+        response = &mut read => {
+            return Err(std::io::Error::other(format!(
+                "dossier read must wait for the ownership fence, received {}", response?.status()
+            )).into());
+        }
+        barrier = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(blocker)
+                .fetch_one(pool)
+                .await?;
+                if waiting {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        }) => barrier??,
+    }
+    registration.commit().await?;
+    assert_eq!(read.await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    answer(
+        internal,
+        key,
+        pending,
+        json!({
+            "character_id":"late-result-target","world_id":"world-a","name":"Late result knight",
+            "level":42,"vocation":"knight","skills":[],"position":{"x":1,"y":2,"z":3},
+            "online":true,"premium":true,"guild":null,"house":null,"bank_balance":"123",
+            "last_logins":[],"sanctions":[]
+        }),
+    )
+    .await?;
+    let hidden = browser_get(reads, cookie, late_path).await?;
+    assert!(hidden.contains("Unavailable"));
+    assert!(!hidden.contains("Late result knight"));
+
+    let retry = reads.clone().oneshot(
+        Request::post("/admin/console/players/retry")
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&lang=en&operation=player.character.get&character=ambiguous-agent-target&request={id}"
+            )))?,
+    ).await?;
+    assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let unavailable = browser_get(reads, cookie, path).await?;
+    assert!(unavailable.contains("Unavailable"));
+    assert!(!unavailable.contains("Retry query"));
+    assert!(poll(internal).await?.is_empty());
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM admin_control_requests WHERE target->>'character_id'='ambiguous-agent-target'",
+    ).fetch_one(pool).await?;
+    assert_eq!(count, 1);
+    Ok(())
+}
+
+async fn expired_agent_owned_query_stays_pending(
+    reads: &Router,
+    internal: &Router,
+    pool: &PgPool,
+    cookie: &str,
+    key: &SigningKey,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = "/admin/console/players?lang=en&character=agent-owned";
+    browser_get(reads, cookie, path).await?;
+    let requests = poll(internal).await?;
+    assert_eq!(requests.len(), 1);
+    let request = requests.into_iter().next().ok_or_else(missing)?;
+    assert_eq!(request.operation, "player.character.get");
+    answer_with_status(
+        internal,
+        key,
+        request.clone(),
+        Value::Null,
+        signer::Status::Accepted,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE admin_control_requests SET issued_at=clock_timestamp()-interval '2 minutes',
+             expires_at=clock_timestamp()-interval '1 second' WHERE request_id=$1",
+    )
+    .bind(request.request_id)
+    .execute(pool)
+    .await?;
+    for status in [signer::Status::Accepted, signer::Status::InProgress] {
+        if status == signer::Status::InProgress {
+            answer_with_status(internal, key, request.clone(), Value::Null, status).await?;
+        }
+        let html = browser_get(reads, cookie, path).await?;
+        assert!(!html.contains("Query expired"));
+        assert!(!html.contains("Retry query"));
+        let csrf = html
+            .split("name=\"_csrf\" value=\"")
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .ok_or_else(missing)?;
+        let retry = reads.clone().oneshot(
+            Request::post("/admin/console/players/retry")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "_csrf={csrf}&operation=player.character.get&character=agent-owned&request={}&lang=en",
+                    request.request_id,
+                )))?,
+        ).await?;
+        assert_eq!(retry.status(), StatusCode::CONFLICT);
+        assert!(poll(internal).await?.is_empty());
+    }
+    answer_with_status(
+        internal,
+        key,
+        request,
+        Value::Null,
+        signer::Status::Cancelled,
+    )
+    .await?;
+    assert!(
+        browser_get(reads, cookie, path)
+            .await?
+            .contains("Query cancelled")
+    );
+    Ok(())
+}
+
+async fn admission_reuses_reconciled_dossier(
+    reads: &Router,
+    internal: &Router,
+    channel: &StoredChannel,
     actor: Uuid,
     cookie: &str,
-    agent_key: &SigningKey,
-    check_correlation: bool,
+    key: &SigningKey,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{Extension, extract::State, routing::get};
+    let path = "/admin/console/players?lang=en&character=completed-during-admission";
+    browser_get(reads, cookie, path).await?;
+    let requests = poll(internal).await?;
+    assert_eq!(requests.len(), 1);
+    let request = requests.into_iter().next().ok_or_else(missing)?;
+    assert_eq!(request.operation, "player.character.get");
+    let expected = request.request_id;
+    let operation = "player.character.get";
+    let routes = Router::new()
+        .route(
+            "/admit",
+            get(
+                async move |State(channel): State<StoredChannel>,
+                            Extension(actor): Extension<CheckContext>,
+                            Extension(session): Extension<BrowserSession>| {
+                    let agent = {
+                        let mut connection = channel.pool.acquire().await?;
+                        channel
+                            .store
+                            .sole_live_query_agent(&mut connection, operation)
+                            .await
+                            .map_err(|_| Error::Unavailable)?
+                            .ok_or(Error::Unavailable)?
+                    };
+                    let target =
+                        StoredChannel::target(&agent, None, Some("completed-during-admission"))?;
+                    channel
+                        .submit_query(
+                            actor,
+                            &session,
+                            &agent,
+                            QuerySpec {
+                                operation,
+                                permission: "game.player.read",
+                                target,
+                                params: json!({}),
+                                risk: control::RiskClass::R1,
+                                admission: QueryAdmission::Snapshot,
+                            },
+                        )
+                        .await
+                        .map(Extension)
+                },
+            ),
+        )
+        .with_state(channel.clone());
+    let app = web::guarded(
+        routes,
+        channel.pool.clone(),
+        web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        },
+        Browser(actor),
+        web::PortalIdentity::configured(channel.pool.clone()),
+        Permission::Access,
+    );
+    // The dossier was selected while delivered. Admission runs after the
+    // signed result has committed, as when a GET races reconciliation.
+    answer(internal, key, request, json!({
+        "character_id":"completed-during-admission","world_id":"world-a","name":"Reconciled Knight",
+        "level":42,"vocation":"knight","skills":[],"position":{"x":1,"y":2,"z":3},
+        "online":true,"premium":true,"guild":null,"house":null,"bank_balance":"0",
+        "last_logins":[],"sanctions":[]
+    })).await?;
+    let reply = app
+        .oneshot(
+            Request::get("/admit")
+                .header("host", "staff.test")
+                .header("cookie", cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.extensions().get::<Uuid>().copied(), Some(expected),);
+    assert!(poll(internal).await?.is_empty());
+    Ok(())
+}
+
+fn reads_router(pool: &PgPool, actor: Uuid, channel: &StoredChannel) -> Router {
     let backend = super::super::access::StoredMetadata::new(
         pool.clone(),
         super::super::access::Flags { console: true },
@@ -227,7 +549,7 @@ async fn exercise_reads(
         control::Config { enabled: true },
     )
     .with_channel(channel.clone());
-    let reads = super::super::access::router(
+    super::super::access::router(
         pool.clone(),
         super::super::access::Flags { console: true },
         web::PanelConfig {
@@ -237,7 +559,19 @@ async fn exercise_reads(
         Browser(actor),
         web::PortalIdentity::configured(pool.clone()),
         backend,
-    );
+    )
+}
+
+async fn exercise_reads(
+    internal: &Router,
+    channel: StoredChannel,
+    pool: PgPool,
+    actor: Uuid,
+    cookie: &str,
+    agent_key: &SigningKey,
+    check_correlation: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let reads = reads_router(&pool, actor, &channel);
     for path in ["/admin/console/audit", "/admin/console/access"] {
         reads
             .clone()
@@ -551,6 +885,10 @@ async fn exercise_reads(
     }
     browser_get(&reads, cookie, "/admin/console/approvals?lang=en").await?;
     multi_world_player_search(&reads, internal, cookie, &pool, agent_key).await?;
+    expired_agent_owned_query_stays_pending(&reads, internal, &pool, cookie, agent_key).await?;
+    admission_reuses_reconciled_dossier(&reads, internal, &channel, actor, cookie, agent_key)
+        .await?;
+    retry_refuses_a_second_live_agent(&reads, internal, &pool, cookie, agent_key).await?;
     Ok(())
 }
 async fn multi_world_player_search(
@@ -650,11 +988,21 @@ async fn multi_world_player_search(
     Ok(())
 }
 
-async fn stored_console_browser_query_verified_result_and_ownership(
-    check_lifecycle: bool,
-    check_correlation: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+struct StoredConsoleFixture {
+    root: PgPool,
+    schema: String,
+    pool: PgPool,
+    actor: Uuid,
+    agent_key: SigningKey,
+    channel: StoredChannel,
+    internal: Router,
+    app: Router,
+    cookie: String,
+    csrf: String,
+    advertised: Vec<Value>,
+}
+
+async fn stored_console_fixture() -> Result<StoredConsoleFixture, Box<dyn std::error::Error>> {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let root = PgPool::connect(&url).await?;
     let schema = format!("a2_console_{}", Uuid::now_v7().simple());
@@ -764,12 +1112,46 @@ async fn stored_console_browser_query_verified_result_and_ownership(
         .split("name=\"_csrf\" value=\"")
         .nth(1)
         .and_then(|s| s.split('"').next())
-        .ok_or_else(missing)?;
+        .ok_or_else(missing)?
+        .to_owned();
     let token_hash = Sha256::digest(b"test-mfa-grant").to_vec();
     sqlx::query("UPDATE web_sessions SET account_id=$1,data=jsonb_build_object('mfa_grant','test-mfa-grant')").bind(actor).execute(&pool).await?;
     sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at) VALUES($1,$2,$3,$4,'grant',now()+interval '1 hour')")
         .bind(token_hash).bind(actor).bind(Uuid::now_v7()).bind(vec![0_u8;32]).execute(&pool).await?;
     crate::test_staff::browser(&pool, actor, &cookie).await?;
+    Ok(StoredConsoleFixture {
+        root,
+        schema,
+        pool,
+        actor,
+        agent_key,
+        channel,
+        internal,
+        app,
+        cookie,
+        csrf,
+        advertised,
+    })
+}
+
+async fn stored_console_browser_query_verified_result_and_ownership(
+    check_lifecycle: bool,
+    check_correlation: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let StoredConsoleFixture {
+        root,
+        schema,
+        pool,
+        actor,
+        agent_key,
+        channel,
+        internal,
+        app,
+        cookie,
+        csrf,
+        ..
+    } = stored_console_fixture().await?;
     let response = crate::test_staff::race_account_before_fence(
         &pool,
         actor,
@@ -1011,16 +1393,20 @@ async fn stored_console_browser_query_verified_result_and_ownership(
                     .await?;
                 assert!(matches!(foreign.status, QueryStatus::Pending));
             }
-            for status in ["queued", "delivered", "accepted", "in_progress"] {
+            for (status, label) in [
+                ("queued", "Query expired"),
+                ("delivered", "Query expired"),
+                ("accepted", "Awaiting a stored result"),
+                ("in_progress", "In progress"),
+            ] {
                 sqlx::query("UPDATE admin_control_requests SET status=$1,expires_at=clock_timestamp()-interval '1 second' WHERE request_id=$2").bind(status).bind(request.request_id).execute(&pool).await?;
                 let path = format!(
                     "/console/{page}?agent=agent-a&lang=en&request={}",
                     request.request_id
                 );
                 assert!(
-                    browser_get(&app, &cookie, &path)
-                        .await?
-                        .contains("Query expired")
+                    browser_get(&app, &cookie, &path).await?.contains(label),
+                    "overdue {status} must display {label}"
                 );
             }
         }
@@ -1043,19 +1429,17 @@ async fn stored_console_browser_query_verified_result_and_ownership(
     sqlx::query("UPDATE admin_control_agents SET owner_epoch=2 WHERE agent_id='agent-a'")
         .execute(&pool)
         .await?;
-    assert!(
-        channel
-            .read(
-                actor,
-                "agent-a",
-                Operation::Worlds,
-                None,
-                Some(request.request_id)
-            )
-            .await?
-            .result
-            .is_none()
-    );
+    let old_epoch = channel
+        .read(
+            actor,
+            "agent-a",
+            Operation::Worlds,
+            None,
+            Some(request.request_id),
+        )
+        .await?;
+    assert!(old_epoch.result.is_none());
+    assert!(matches!(old_epoch.status, QueryStatus::Unavailable));
     sqlx::query("INSERT INTO admin_control_agents(agent_id, build, catalog_digest, advertised_operations, served_worlds, served_nodes, owner_epoch) SELECT 'agent-b',build,catalog_digest,advertised_operations,served_worlds,served_nodes,3 FROM admin_control_agents WHERE agent_id='agent-a'").execute(&pool).await?;
     sqlx::query("UPDATE admin_control_requests SET status='expired',issued_at=LEAST(issued_at,clock_timestamp()-interval '2 seconds'),expires_at=clock_timestamp()-interval '1 second' WHERE request_id=$1")
         .bind(request.request_id)
@@ -1153,6 +1537,127 @@ async fn stored_console_browser_query_verified_result_and_ownership(
 }
 
 #[tokio::test]
+async fn dossier_retry_replaces_superseded_delivery() -> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let StoredConsoleFixture {
+        root,
+        schema,
+        pool,
+        actor,
+        agent_key,
+        channel,
+        internal,
+        cookie,
+        csrf,
+        advertised,
+        ..
+    } = stored_console_fixture().await?;
+    let reads = reads_router(&pool, actor, &channel);
+    let path = "/admin/console/players?lang=en&character=epoch-target";
+    browser_get(&reads, &cookie, path).await?;
+    let mut requests = poll(&internal).await?;
+    assert_eq!(requests.len(), 1);
+    let old = requests.pop().ok_or_else(missing)?;
+    assert_eq!(old.operation, "player.character.get");
+
+    let post_retry = |fields: &str| {
+        Request::post("/admin/console/players/retry")
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "_csrf={csrf}&lang=en&operation=player.character.get&character=epoch-target&request={}{fields}",
+                old.request_id,
+            )))
+    };
+    for status in [signer::Status::Accepted, signer::Status::InProgress] {
+        answer_with_status(&internal, &agent_key, old.clone(), Value::Null, status).await?;
+        let html = browser_get(&reads, &cookie, path).await?;
+        assert!(!html.contains("/admin/console/players/retry"));
+        assert_eq!(
+            reads.clone().oneshot(post_retry("")?).await?.status(),
+            StatusCode::CONFLICT
+        );
+        assert!(poll(&internal).await?.is_empty());
+    }
+
+    let response = internal.clone().oneshot(agent_request("hello", json!({
+        "agent_id":"agent-a","build_revision":"test-build","catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),
+        "operations":advertised,"worlds":["world-a"],"nodes":[],"owner_epoch":2,
+        "clock":OffsetDateTime::now_utc().format(&Rfc3339)?
+    }))?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let dossier = json!({
+        "character_id":"epoch-target","world_id":"world-a","name":"Fresh Epoch Knight",
+        "level":42,"vocation":"knight","skills":[],"position":{"x":1,"y":2,"z":3},
+        "online":true,"premium":true,"guild":null,"house":null,"bank_balance":"123",
+        "last_logins":[],"sanctions":[]
+    });
+    let stale = signed_result(&agent_key, &old, dossier.clone())?;
+    let response = internal
+        .clone()
+        .oneshot(agent_request("results", serde_json::to_value(stale)?)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+    assert_eq!(body["error"]["code"], "ADM_AGENT_SUPERSEDED");
+
+    let html = browser_get(&reads, &cookie, path).await?;
+    assert!(html.contains("Query delivery was superseded"));
+    assert!(html.contains(&format!("name=\"request\" value=\"{}\"", old.request_id)));
+    assert!(html.contains("name=\"world\" value=\"world-a\""));
+    assert!(poll_epoch(&internal, 2).await?.is_empty());
+
+    for fields in ["&world=", "&world=world-b"] {
+        assert_eq!(
+            reads.clone().oneshot(post_retry(fields)?).await?.status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (first, second) = tokio::join!(
+        reads.clone().oneshot(post_retry("&world=world-a")?),
+        reads.clone().oneshot(post_retry("&world=world-a")?),
+    );
+    let (mut first, mut second) = (first?, second?);
+    if first.status() == StatusCode::CONFLICT {
+        std::mem::swap(&mut first, &mut second);
+    }
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+    let redirect = first.headers()["location"].to_str()?;
+    assert!(redirect.contains("world=world-a"));
+    assert!(redirect.contains("character=epoch-target"));
+    browser_get(&reads, &cookie, redirect).await?;
+    let mut requests = poll_epoch(&internal, 2).await?;
+    assert_eq!(requests.len(), 1);
+    let fresh = requests.pop().ok_or_else(missing)?;
+    assert_ne!(fresh.request_id, old.request_id);
+    assert_eq!(fresh.target.world_id.as_deref(), Some("world-a"));
+    assert_eq!(fresh.target.character_id.as_deref(), Some("epoch-target"));
+    answer(&internal, &agent_key, fresh, dossier).await?;
+    assert!(
+        browser_get(&reads, &cookie, redirect)
+            .await?
+            .contains("Fresh Epoch Knight")
+    );
+
+    let admissions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM admin_control_requests
+         WHERE actor=$1 AND operation='player.character.get' AND target->>'character_id'='epoch-target'",
+    )
+    .bind(actor)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(admissions, 2);
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a2_stored_console_browser_query_verified_result_and_ownership()
 -> Result<(), Box<dyn std::error::Error>> {
     let started = std::time::Instant::now();
@@ -1190,6 +1695,317 @@ async fn a3_stored_ledger_read_audit_references_source_query()
 
 #[tokio::test]
 async fn game_staff_access_respects_console_and_platform_permissions()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = PgPool::connect(&url).await?;
+    let schema = format!("game_staff_{}", Uuid::now_v7().simple());
+    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await?;
+    let search_path = schema.clone();
+    let pool = PgPoolOptions::new()
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(search_path)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    oteryn_db::migrate(&pool).await?;
+
+    let flags = access::Flags { console: true };
+    let control = control::Config { enabled: true };
+    control::Store::new(pool.clone(), control)
+        .register_agent(&control::AgentHello {
+            agent_id: "approval-agent".into(),
+            build: "test-build".into(),
+            catalog_digest: vec![1; 32],
+            advertised_operations: vec![control::AdvertisedOperation {
+                operation: "staff.ban".into(),
+                operation_version: 1,
+                kind: control::Kind::Command,
+            }],
+            served_worlds: vec![],
+            served_nodes: vec![],
+            owner_epoch: 1,
+        })
+        .await?;
+    let requester = Uuid::now_v7();
+    let normal = Uuid::now_v7();
+    let oversized = Uuid::now_v7();
+    let oversized_digest = "b".repeat(64);
+    // These rows represent successful dry runs whose preview evidence is already stored.
+    for (id, count, digest) in [
+        (normal, 1, "a".repeat(64)),
+        (oversized, 101, oversized_digest.clone()),
+    ] {
+        let effects: Vec<_> = (0..count)
+            .map(|index| json!({"aggregate":"sanction", "id":format!("{id}-{index}")}))
+            .collect();
+        sqlx::query(
+            "INSERT INTO admin_control_requests(request_id,admin_operation_id,operation,operation_version,kind,target,params,params_digest,dry_run,risk_class,actor,reason,approvals,issued_at,expires_at,nonce,signer_key_id,canonical_envelope,signature,status,agent_id,delivered_at)
+             VALUES($1,$2,'staff.ban',1,'command',$3,$4,$5,true,'R4',$6,'{}','[]',clock_timestamp(),clock_timestamp()+interval '1 minute',$7,'test',$8,$9,'succeeded','approval-agent',clock_timestamp())",
+        )
+        .bind(id)
+        .bind(Uuid::now_v7())
+        .bind(json!({"account_ref": Uuid::now_v7()}))
+        .bind(json!({"sanction_id":id, "sanction_revision":1, "evidence_refs":[], "expires_at":null}))
+        .bind(vec![1u8; 32])
+        .bind(requester)
+        .bind(vec![1u8; 16])
+        .bind(vec![1u8])
+        .bind(vec![1u8; 64])
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO admin_control_previews(id,requester,operation,permission,intent_digest,preview_digest,preview,reason)
+             VALUES($1,$2,'staff.ban','game.sanction.ban',$3,$4,$5,'{}')",
+        )
+        .bind(id)
+        .bind(requester)
+        .bind("c".repeat(64))
+        .bind(&digest)
+        .bind(json!({"digest":digest, "effects":effects}))
+        .execute(&pool)
+        .await?;
+    }
+    for (role, expected_console, expected_platform) in [
+        ("game_master_senior", StatusCode::OK, StatusCode::FORBIDDEN),
+        ("platform_admin", StatusCode::OK, StatusCode::OK),
+    ] {
+        let actor: Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,email_verified_at,locale) VALUES($1,'test-only','active',now(),'en') RETURNING id")
+            .bind(format!("{role}@example.test"))
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(
+            sqlx::query(
+                "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key=$2"
+            )
+            .bind(actor)
+            .bind(role)
+            .execute(&pool)
+            .await?
+            .rows_affected(),
+            1
+        );
+        let panel = web::PanelConfig {
+            admin_panel: true,
+            host: "staff.test".into(),
+        };
+        let accounts = web::PortalIdentity::configured(pool.clone());
+        let channel = StoredChannel {
+            pool: pool.clone(),
+            store: control::Store::new(pool.clone(), control),
+            signer: None,
+            bindings: vec![],
+        };
+        let backend = access::StoredMetadata::new(pool.clone(), flags, accounts.clone(), control)
+            .with_channel(channel.clone());
+        let app = web::guarded(
+            super::super::configured_routes(pool.clone(), true, channel),
+            pool.clone(),
+            panel.clone(),
+            Browser(actor),
+            accounts.clone(),
+            Permission::Access,
+        )
+        .merge(access::router(
+            pool.clone(),
+            flags,
+            panel.clone(),
+            Browser(actor),
+            accounts.clone(),
+            backend,
+        ))
+        .merge(web::router(pool.clone(), panel, Browser(actor), accounts));
+
+        for (path, expected) in [
+            (
+                "/console/dashboard",
+                if role == "platform_admin" {
+                    StatusCode::FORBIDDEN
+                } else {
+                    expected_console
+                },
+            ),
+            ("/admin/console/players", expected_console),
+            ("/admin/console/audit", expected_console),
+            ("/admin/roles", expected_platform),
+            ("/admin/console/access", expected_platform),
+            ("/admin/console/approvals", expected_platform),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header("host", "staff.test")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), expected, "{role} GET {path}");
+        }
+
+        let approvals = || {
+            Request::get("/admin/console/approvals?lang=en")
+                .header("host", "staff.test")
+                .body(Body::empty())
+        };
+        let response = app.clone().oneshot(approvals()?).await?;
+        assert_eq!(response.status(), expected_platform, "{role} GET approvals");
+        let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        assert!(!html.contains(&oversized.to_string()));
+        assert!(!html.contains(&oversized_digest));
+
+        if role != "platform_admin" {
+            continue;
+        }
+
+        let requester: Uuid = sqlx::query_scalar(
+            "SELECT id FROM accounts WHERE email='game_master_senior@example.test'",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let request_id = Uuid::now_v7();
+        let preview_digest = "ab".repeat(32);
+        let store = control::Store::new(pool.clone(), control);
+        let owner = control::AgentHello {
+            agent_id: "agent-a".into(),
+            build: "test-build".into(),
+            catalog_digest: vec![1; 32],
+            advertised_operations: vec![control::AdvertisedOperation {
+                operation: "staff.ban".into(),
+                operation_version: 1,
+                kind: control::Kind::Command,
+            }],
+            served_worlds: vec!["world-a".into()],
+            served_nodes: vec![],
+            owner_epoch: 1,
+        };
+        store.register_agent(&owner).await?;
+        // Seed the evidence left after a successful R4 dry run.
+        sqlx::query(
+            "INSERT INTO admin_control_requests
+                (request_id,admin_operation_id,operation,operation_version,kind,target,
+                 params,params_digest,dry_run,risk_class,actor,reason,approvals,issued_at,
+                 expires_at,nonce,signer_key_id,canonical_envelope,signature,status,agent_id,delivered_at)
+             VALUES ($1,$2,'staff.ban',1,'command',$3,'{}',$4,true,'R4',$5,$6,'[]',now(),
+                     now()+interval '5 minutes',$7,'test-key',$8,$9,'succeeded',$10,now())",
+        )
+        .bind(request_id)
+        .bind(Uuid::now_v7())
+        .bind(json!({"world_id": "world-a", "account_ref": Uuid::now_v7()}))
+        .bind(vec![0_u8; 32])
+        .bind(requester)
+        .bind(json!({"code": "SUPPORT", "text": "Reviewed report", "ticket_ref": "T-1"}))
+        .bind(vec![0_u8; 16])
+        .bind(vec![0_u8])
+        .bind(vec![0_u8; 64])
+        .bind(&owner.agent_id)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO admin_control_previews
+                (id,requester,operation,permission,intent_digest,preview_digest,preview,reason)
+             SELECT request_id,actor,operation,'game.sanction.ban',$2,$3,$4,reason
+             FROM admin_control_requests WHERE request_id=$1",
+        )
+        .bind(request_id)
+        .bind("cd".repeat(32))
+        .bind(&preview_digest)
+        .bind(json!({
+            "digest": "game-preview-digest",
+            "effects": [{
+                "aggregate": "sanction", "id": "test-permanent-ban",
+                "before_revision": "1", "after_revision": "2"
+            }]
+        }))
+        .execute(&pool)
+        .await?;
+
+        let path = "/admin/console/approvals?lang=en";
+        let request_label = request_id.to_string();
+        let effect = "sanction · test-permanent-ban · 1 → 2";
+        let denied = browser_get(&app, "", path).await?;
+        assert!(
+            !denied.contains(&request_label),
+            "reviewer lacks ban permission"
+        );
+        assert!(!denied.contains(&preview_digest));
+        assert!(!denied.contains(effect));
+
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
+            .bind(actor)
+            .execute(&pool)
+            .await?;
+        let response = app.clone().oneshot(approvals()?).await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "authorized GET approvals"
+        );
+        let qualified = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+        assert!(
+            qualified.contains(&request_label),
+            "qualified preview row missing"
+        );
+        assert!(
+            qualified.contains(&format!("{preview_digest} · {effect}")),
+            "qualified preview lacks its stored digest and effect"
+        );
+
+        assert!(qualified.contains(&format!("R4 · {normal} ·")));
+        assert!(qualified.contains(&format!("R4 · {oversized} ·")));
+        assert!(qualified.contains(&format!("{oversized_digest} · Effects unavailable")));
+        assert!(!qualified.contains(&format!("{oversized}-0")));
+
+        let disabled = access::StoredMetadata::new(
+            pool.clone(),
+            flags,
+            web::PortalIdentity::configured(pool.clone()),
+            control::Config::default(),
+        );
+        let reviewer = CheckContext {
+            mfa_verified: true,
+            ..CheckContext::new(actor)
+        };
+        assert!(
+            matches!(
+                access::Backend::approvals(&disabled, reviewer).await,
+                Ok(None)
+            ),
+            "disabled control must hide the preview"
+        );
+
+        store
+            .register_agent(&control::AgentHello {
+                agent_id: "agent-b".into(),
+                owner_epoch: 2,
+                ..owner
+            })
+            .await?;
+        let superseded = browser_get(&app, "", path).await?;
+        assert!(
+            !superseded.contains(&request_label),
+            "preview owner lost the target"
+        );
+        assert!(!superseded.contains(&preview_digest));
+        assert!(!superseded.contains(effect));
+    }
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn game_staff_navigation_and_approval_evidence_respect_permissions()
 -> Result<(), Box<dyn std::error::Error>> {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
@@ -1325,7 +2141,14 @@ async fn game_staff_access_respects_console_and_platform_permissions()
         .merge(web::router(pool.clone(), panel, Browser(actor), accounts));
 
         for (path, expected) in [
-            ("/console/dashboard", expected_console),
+            (
+                "/console/dashboard",
+                if role == "platform_admin" {
+                    StatusCode::FORBIDDEN
+                } else {
+                    expected_console
+                },
+            ),
             ("/admin/console/players", expected_console),
             ("/admin/console/audit", expected_console),
             ("/admin/roles", expected_platform),
@@ -1360,7 +2183,7 @@ async fn game_staff_access_respects_console_and_platform_permissions()
                 .bind(actor).execute(&pool).await?;
             let html = browser_get(&app, "", path).await?;
             assert!(html.contains(&digest) && html.contains("visible-effect"));
-            assert!(html.contains(&oversized_digest) && html.contains("Unavailable"));
+            assert!(html.contains(&format!("{oversized_digest} · Effects unavailable")));
             assert!(!html.contains("oversized-effect"));
 
             sqlx::query(

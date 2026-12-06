@@ -247,25 +247,28 @@ impl<A: Authority> League<A> {
     /// Read the projection using the store's clock. The existing route passes
     /// its request timestamp for compatibility with this signature.
     pub async fn read(&self, _request_time: u64) -> Result<Vec<Snapshot>> {
-        tokio::time::timeout(std::time::Duration::from_secs(3), self.read_inner())
-            .await
-            .map_err(|_| Error::Unavailable)?
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.read_inner(self.read_clock),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?
     }
-    async fn read_inner(&self) -> Result<Vec<Snapshot>> {
-        self.serving_policy()?;
+    async fn read_inner(&self, clock: impl FnOnce() -> Result<u64>) -> Result<Vec<Snapshot>> {
+        self.check_public_policy()?;
         let mut tx = begin_read(&self.pool).await?;
-        let (fence, watermarks, now) = self.serving_fence(&mut tx).await?;
+        let (fence, watermarks, now) = self.serving_fence_with_clock(&mut tx, clock).await?;
         let snapshots = self.read_decisions(&mut tx, fence, watermarks, now).await?;
         tx.commit().await?;
         Ok(snapshots)
     }
 
-    pub(super) fn serving_policy(&self) -> Result<()> {
+    pub(super) fn check_public_policy(&self) -> Result<()> {
+        if self.flags.invalid_policy || self.invalid_owner_policy {
+            return Err(Error::InvalidPolicy);
+        }
         if !self.flags.enabled || !self.flags.public {
             return Err(Error::Unavailable);
-        }
-        if self.invalid_owner_policy {
-            return Err(Error::InvalidPolicy);
         }
         if !self.flags.ready() {
             return Err(Error::MissingGameData);
@@ -277,8 +280,27 @@ impl<A: Authority> League<A> {
         &self,
         tx: &mut Transaction<'_, Postgres>,
     ) -> Result<(Fence, [u64; 2], u64)> {
-        self.serving_policy()?;
+        self.check_public_policy()?;
+        self.serving_fence_with_clock(tx, self.read_clock).await
+    }
 
+    #[cfg(test)]
+    pub(super) async fn read_with_clock(
+        &self,
+        deadline: tokio::time::Instant,
+        clock: impl FnOnce() -> Result<u64>,
+    ) -> Result<Vec<Snapshot>> {
+        oteryn_db::check_deadline(deadline)?;
+        tokio::time::timeout_at(deadline, self.read_inner(clock))
+            .await
+            .map_err(|_| Error::Unavailable)?
+    }
+
+    async fn serving_fence_with_clock(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        clock: impl FnOnce() -> Result<u64>,
+    ) -> Result<(Fence, [u64; 2], u64)> {
         #[cfg(test)]
         if let Some(timeout) = self.read_lock_timeout {
             sqlx::query("SELECT set_config('lock_timeout', $1, true)")
@@ -292,7 +314,7 @@ impl<A: Authority> League<A> {
         .execute(&mut **tx)
         .await?;
         // Check freshness at the time we can read the locked projection.
-        let now = (self.read_clock)()?;
+        let now = clock()?;
         let (fence, [events, seasons]) = self.authority.serving_fence(tx, now).await?;
         if !fence.valid(now) {
             return Err(Error::Unavailable);
