@@ -394,15 +394,6 @@ async fn run_configured(
             let origin = std::env::var("OTERYN_PUBLIC_ORIGIN")
                 .unwrap_or_else(|_| "http://localhost:3000".to_owned());
             let production = std::env::var("OTERYN_ENV").is_ok_and(|value| value == "production");
-            let mut seo = oteryn_web::seo::Seo::new(&origin, production)?;
-            seo.register(oteryn_web::seo::Entry {
-                pl: "/pl/".to_owned(),
-                en: "/en/".to_owned(),
-                lastmod: "2026-11-05".to_owned(),
-            })?;
-            // Legacy redirects are the site fallback (oteryn_web::router), so
-            // module routes on the same paths never overlap with them.
-            let app = app.merge(oteryn_web::seo::router(seo));
             let app = app.merge(oteryn_admin::console::configured_router(db.clone())?);
             let staff_confirmation = credentials_http::staff_confirmation_routes(db.clone());
             let app = if staff_confirmation.has_routes() {
@@ -513,7 +504,9 @@ async fn run_configured(
             let password_recovery = reset.has_routes();
             let app = app.merge(reset);
             let app = app.merge(passkeys_http::configured_router(db.clone())?);
+            let wiki_sitemap = wiki_entities.clone();
             let app = oteryn_wiki::entities::mount(app, wiki_entities);
+            let app = oteryn_web::redirects::with_wiki_entity_aliases(app);
             let app = app.merge(oteryn_support::tickets::configured_router(db.clone())?);
             let (credentials, password_confirmation) = credentials_http::configured_router(
                 db.clone(),
@@ -773,6 +766,45 @@ async fn run_configured(
             oteryn_web::entry_points::register(&mut navigation);
             let app = app.merge(oteryn_forum::router(db.clone(), &mut navigation)?);
             let app = app.merge(code_routes::configured(db.clone())?);
+            let mut seo = oteryn_web::seo::Seo::new(&origin, production)?;
+            seo.register_public(true, "")?;
+            let public = navigation.chrome("en", "/", oteryn_ui::Account::Anonymous);
+            // Content-backed links such as Rules are indexed through their published editions.
+            for section in [
+                "news",
+                "events",
+                "faq",
+                "today",
+                "wiki",
+                "creatures",
+                "calculators",
+                "wiki-places",
+                "worlds",
+                "online",
+                "rankings",
+                "guilds",
+                "houses",
+                "deaths",
+                "characters",
+                "world-stats",
+                "guild-stats",
+                "growth-rankings",
+                "compare",
+                "stats-readiness",
+                "downloads",
+                "start",
+            ] {
+                if let Some(route) = public
+                    .link(section)
+                    .and_then(|link| link.url.strip_prefix("/en/"))
+                {
+                    seo.register_public(true, route)?;
+                }
+            }
+            let app = app.merge(oteryn_web::seo::router_with_wiki(seo, move |page| {
+                let wiki = wiki_sitemap.clone();
+                async move { wiki.sitemap(page).await }
+            }));
             let app = app.layer(axum::middleware::from_fn_with_state(
                 oteryn_web::chrome::Shell {
                     registry: navigation.clone(),

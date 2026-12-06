@@ -34,6 +34,16 @@ fn route_kind(family: &str) -> &'static str {
         .unwrap_or_default()
 }
 
+#[derive(sqlx::FromRow)]
+struct SitemapDocument {
+    pl: Option<String>,
+    en: Option<String>,
+    lastmod: String,
+    route: Option<String>,
+    key: Option<String>,
+    total: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct EntityState {
     pool: PgPool,
@@ -72,6 +82,119 @@ impl EntityState {
     /// The selected native reader, including its configured readiness and source fence.
     pub fn catalog(&self) -> Option<&oteryn_world::catalog::CatalogStore> {
         self.catalog.as_ref()
+    }
+
+    /// Read article editions and visible entities from the same publication cut as the wiki.
+    pub async fn sitemap(
+        &self,
+        page: Option<u32>,
+    ) -> Result<oteryn_web::seo::EditorialSitemap, StatusCode> {
+        use oteryn_web::seo::{EditorialSitemap, MAX_SITEMAP_PAGES, SitemapPage, WIKI_PAGE_SIZE};
+
+        const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+        let selection = if self.enabled {
+            self.selection().await.ok()
+        } else {
+            None
+        };
+        let version = selection.as_ref().map(|(version, _)| *version);
+        let routes = selection.map_or_else(Vec::new, |(_, routes)| routes);
+        let kinds: Vec<_> = routes.iter().map(|route| world_kind(route)).collect();
+        let offset = i64::from(page.unwrap_or(1).saturating_sub(1)) * WIKI_PAGE_SIZE;
+        let mut tx = self.pool.begin().await.map_err(|_| UNAVAILABLE)?;
+        sqlx::query("SET LOCAL statement_timeout = '2s'")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        let records: Vec<SitemapDocument> =
+            sqlx::query_as(
+                "WITH documents AS (
+                    SELECT 0 AS source, g.id::text AS sort_key, '' AS sort_kind,
+                           max(r.slug) FILTER (WHERE r.locale='pl') AS pl,
+                           max(r.slug) FILTER (WHERE r.locale='en') AS en,
+                           greatest(g.updated_at,g.published_at) AS modified,
+                           NULL::text AS route, NULL::text AS key
+                    FROM wiki_guides g
+                    JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
+                    WHERE g.status='published' AND g.published_at<=statement_timestamp()
+                    GROUP BY g.id
+                    UNION ALL
+                    SELECT 1, e.key, e.kind, NULL, NULL,
+                           greatest(w.updated_at,v.updated_at), kinds.route, e.key
+                    FROM world_entities e
+                    JOIN world_versions w ON w.id=e.version_id
+                    JOIN world_visibility v ON v.kind=e.kind AND v.key=e.key AND v.allowed
+                    JOIN unnest($2::text[], $3::text[]) AS kinds(kind, route) ON kinds.kind=e.kind
+                    WHERE e.version_id=$1 AND e.publishable
+                      AND e.key NOT IN ('.','..') AND e.key !~ '[[:cntrl:]]'
+                      AND octet_length(e.key)<=$7
+                      AND (CASE WHEN $4 THEN EXISTS (
+                          SELECT FROM world_catalog_publication p JOIN world_catalog_versions cv USING(snapshot_id)
+                          WHERE p.singleton AND cv.version_id=e.version_id
+                      ) ELSE EXISTS (
+                          SELECT FROM world_active_version a WHERE a.singleton AND a.version_id=e.version_id
+                      ) END)
+                )
+                SELECT pl,en,to_char(modified AT TIME ZONE 'UTC','YYYY-MM-DD') AS lastmod,route,key,
+                       CASE WHEN $5=0 AND $8 THEN count(*) OVER () ELSE 0 END AS total
+                FROM documents ORDER BY source,sort_kind,sort_key COLLATE \"C\"
+                LIMIT $6 OFFSET $5",
+            )
+            .bind(version)
+            .bind(&kinds)
+            .bind(&routes)
+            .bind(self.catalog.is_some())
+            .bind(offset)
+            .bind(WIKI_PAGE_SIZE)
+            .bind(domain::WORLD_KEY_BYTES as i32)
+            .bind(page.is_none())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        tx.commit().await.map_err(|_| UNAVAILABLE)?;
+        if version.is_some() && self.active_version_id().await? != version {
+            return Err(UNAVAILABLE);
+        }
+        if let Some(first) = records.first()
+            && first.total > WIKI_PAGE_SIZE
+        {
+            let pages = (first.total + WIKI_PAGE_SIZE - 1) / WIKI_PAGE_SIZE;
+            if pages > MAX_SITEMAP_PAGES as i64 {
+                return Err(UNAVAILABLE);
+            }
+            return Ok(EditorialSitemap::Index(pages as usize));
+        }
+        let rows = records
+            .into_iter()
+            .map(
+                |SitemapDocument {
+                     pl,
+                     en,
+                     lastmod,
+                     route,
+                     key,
+                     ..
+                 }| {
+                    let (pl, en) = if let Some((route, key)) = route.zip(key) {
+                        let key = segment(&key);
+                        (
+                            Some(format!("/pl/wiki/{route}/{key}")),
+                            Some(format!("/en/wiki/{route}/{key}")),
+                        )
+                    } else {
+                        (
+                            pl.map(|slug| format!("/pl/wiki/articles/{slug}")),
+                            en.map(|slug| format!("/en/wiki/articles/{slug}")),
+                        )
+                    };
+                    SitemapPage { pl, en, lastmod }
+                },
+            )
+            .collect();
+        Ok(EditorialSitemap::Pages {
+            rows,
+            include_static: false,
+        })
     }
 
     async fn active_version_id(&self) -> Result<Option<uuid::Uuid>, StatusCode> {
