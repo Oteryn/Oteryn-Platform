@@ -581,3 +581,21 @@ fn adm2_player_receipt_binds_effect_identifiers() -> Result<(), serde_json::Erro
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn adm2_analytics_filter_instants_accept_equivalent_offsets() -> Result<(), serde_json::Error> {
+    let vector: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-v1/vectors/phase-2/analytics.query.top_wealth-valid.json"
+    ))?;
+    let params = &vector["request"]["params"];
+    let mut result = vector["result"].clone();
+    let from = params["from"].as_str().unwrap_or_default();
+    result["filters"]["from"] = serde_json::json!(from.replace('Z', "+00:00"));
+    assert_ne!(result["filters"]["from"], params["from"]);
+    assert!(analytics_filters_match(params, &result));
+    assert!(valid_operation_result("analytics.query", 1, params, &result));
+    result["filters"]["from"] = serde_json::json!("2026-11-05T11:01:00Z");
+    assert!(!analytics_filters_match(params, &result));
+    Ok(())
+}

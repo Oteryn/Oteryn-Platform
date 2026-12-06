@@ -150,7 +150,6 @@ async fn observe(
           AND r.status='succeeded' AND a.status='succeeded'
           AND r.params->>'query_id'=$1 AND a.payload->'result'->>'query_id'=$1
           AND a.payload->'result'->'context'->>'world_id'=r.target->>'world_id'
-          AND a.payload->'result'->'filters'=r.params
           AND ($2='' OR r.target->>'world_id'=$2) AND r.created_at >= $3
           AND a.received_at <= $4 AND ($1='top_wealth' OR r.params->>'grain'='day')
           AND EXISTS (SELECT 1 FROM audit_log l WHERE l.request_id=r.request_id
