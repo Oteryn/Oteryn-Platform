@@ -6487,7 +6487,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:629",
+          "source": "crates/admin/src/console/mod.rs:639",
           "handler": "submit::"
         }
       ]
@@ -6497,7 +6497,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:641",
+          "source": "crates/admin/src/console/mod.rs:651",
           "handler": "submit::"
         }
       ]
@@ -6637,7 +6637,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:637",
+          "source": "crates/admin/src/console/mod.rs:647",
           "handler": "submit::"
         }
       ]
@@ -6657,7 +6657,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:633",
+          "source": "crates/admin/src/console/mod.rs:643",
           "handler": "submit::"
         }
       ]
