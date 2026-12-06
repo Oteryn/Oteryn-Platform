@@ -1,6 +1,7 @@
 WITH history AS (
     SELECT i.id,i.requester AS actor,i.operation,i.target,
         CASE
+            WHEN rejection.actor IS NOT NULL THEN 'refused'
             WHEN q.status='succeeded' THEN 'succeeded'
             WHEN q.status IN ('failed','rejected') THEN 'refused'
             WHEN q.status='cancelled' THEN 'cancelled'
@@ -20,8 +21,12 @@ WITH history AS (
     FROM admin_control_command_intents i
     LEFT JOIN admin_control_requests q ON q.request_id=i.dispatched
     LEFT JOIN admin_control_scheduled_commands s ON s.intent_id=i.id
+    LEFT JOIN LATERAL (
+        SELECT actor FROM audit_log
+        WHERE request_id=i.id AND action='console.command.rejected'
+    ) rejection ON true
     WHERE i.reason IS NOT NULL AND i.operation=ANY($2)
-        AND (i.requester=$1 OR i.approved_by=$1 OR (s.approval->>'approver')::uuid=$1)
+        AND (i.requester=$1 OR i.approved_by=$1 OR (s.approval->>'approver')::uuid=$1 OR rejection.actor=$1)
         AND ($3='' OR i.operation=$3)
         AND ($4::uuid IS NULL OR i.requester=$4)
         AND ($5='' OR $5 IN (i.target->>'world_id',i.target->>'node_id',

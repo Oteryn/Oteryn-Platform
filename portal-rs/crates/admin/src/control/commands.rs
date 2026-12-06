@@ -350,7 +350,14 @@ impl Commands {
             let broadcast_params = parse_params(broadcast_op, raw)?;
             validate_target(broadcast_op, target, &broadcast_params)?;
             let broadcast = self
-                .preview_in(&mut tx, context, broadcast_op, target, &broadcast_params, None)
+                .preview_in(
+                    &mut tx,
+                    context,
+                    broadcast_op,
+                    target,
+                    &broadcast_params,
+                    None,
+                )
                 .await?;
             command_audit(
                 &mut tx,

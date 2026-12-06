@@ -10,7 +10,8 @@ use time::OffsetDateTime;
 mod evaluator;
 pub use evaluator::IntegrityEvaluation;
 
-pub(super) const ROOT: &str = "/console/integrity/rules";
+const ALERTS: &str = "/console/integrity/alerts";
+pub(super) const RULES: &str = "/console/integrity/rules";
 const READ: Permission = Permission::GameAnalyticsPlayer;
 const WRITE: Permission = Permission::ManageRoles;
 type Tx<'a> = Transaction<'a, Postgres>;
@@ -34,13 +35,13 @@ fn router(state: Integrity) -> Router {
         return Router::new();
     }
     Router::new()
-        .route(ROOT, get(rules).post(create))
+        .route(RULES, get(rules).post(create))
         .route("/console/integrity/rules/{id}", get(history).post(edit))
         .route(
             "/console/integrity/rules/{id}/{action}",
             axum::routing::post(lifecycle),
         )
-        .route("/console/integrity/alerts", get(alerts))
+        .route(ALERTS, get(alerts))
         .route("/console/integrity/alerts/{id}", axum::routing::post(ack))
         .layer(DefaultBodyLimit::max(8 * 1024))
         .with_state(state)
@@ -383,8 +384,8 @@ async fn insert_version(
 }
 
 fn redirect(language: &str, alerts: bool) -> Response {
-    let suffix = if alerts { "/alerts" } else { "" };
-    Redirect::to(&format!("{ROOT}{suffix}?lang={language}")).into_response()
+    let path = if alerts { ALERTS } else { RULES };
+    Redirect::to(&format!("{path}?lang={language}")).into_response()
 }
 
 async fn create(

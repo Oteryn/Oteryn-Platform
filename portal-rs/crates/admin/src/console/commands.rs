@@ -21,9 +21,15 @@ pub(super) fn routes(enabled: bool, pool: PgPool, channel: &StoredChannel) -> Ro
     super::character_actions::routes(&state).merge(
         Router::new()
             .merge(typed::routes())
-            .route(super::command_history::PATH, get(super::command_history::page))
+            .route(
+                super::command_history::PATH,
+                get(super::command_history::page),
+            )
             .route(ROOT, get(index).post(preview))
-            .route("/console/integrity/commands", get(typed_index).post(typed_preview))
+            .route(
+                "/console/integrity/commands",
+                get(typed_index).post(typed_preview),
+            )
             .route("/console/commands/{id}", get(detail).post(advance))
             .route("/console/commands/{id}/sudo", axum::routing::post(sudo))
             .layer(DefaultBodyLimit::max(256 * 1024))
@@ -206,9 +212,15 @@ async fn command_index(
             if op.name == "sanction.ban.account" {
                 Some("commands-platform-ban")
             } else if reason.is_none() {
-                let mut connection = state.pool.acquire().await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                (!Commands::offered(&mut connection, op, None).await.map_err(|e| status(&e.into()))?)
-                    .then_some("commands-agent-unavailable")
+                let mut connection = state
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                (!Commands::offered(&mut connection, op, None)
+                    .await
+                    .map_err(|e| status(&e.into()))?)
+                .then_some("commands-agent-unavailable")
             } else {
                 reason
             }
@@ -369,7 +381,9 @@ async fn submit_preview(
     params: String,
     lang: &'static str,
 ) -> CommandResponse {
-    let op = state.operation(&operation).map_err(|error| status(&error.into()))?;
+    let op = state
+        .operation(&operation)
+        .map_err(|error| status(&error.into()))?;
     if !can_access(&state.authorizer(), context, op).await {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -502,7 +516,12 @@ async fn render_detail(
     let pending = schedule
         .as_ref()
         .is_none_or(|s| s.state == "pending" && s.cancellable());
-    let can_confirm = enabled && pending && fresh && requester && intent.reason.is_none() && announcement.is_none();
+    let can_confirm = enabled
+        && pending
+        && fresh
+        && requester
+        && intent.reason.is_none()
+        && announcement.is_none();
     let mut scheduled_preview = None;
     if let Some(preview_id) = schedule.as_ref().and_then(|s| s.preview_id) {
         scheduled_preview = state
@@ -520,11 +539,19 @@ async fn render_detail(
             })
             .transpose()?;
     }
-    let can_approve = enabled && pending && announcement.is_none() && schedule.as_ref().map_or_else(
-        || intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc()),
-        |_| fresh && !requester && intent.dispatched.is_none()
-            && intent.reason.is_some() && scheduled_preview.is_some(),
-    );
+    let can_approve = enabled
+        && pending
+        && announcement.is_none()
+        && schedule.as_ref().map_or_else(
+            || intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc()),
+            |_| {
+                fresh
+                    && !requester
+                    && intent.dispatched.is_none()
+                    && intent.reason.is_some()
+                    && scheduled_preview.is_some()
+            },
+        );
     let mut result = None;
     let mut timed_out = false;
     let status_label = if let Some(request_id) = intent.dispatched {
@@ -605,12 +632,25 @@ async fn render_detail(
             )
         } else if op.name != "node.drain" && timed_out {
             "commands-history-timed-out".into()
-        } else if op.name != "node.drain" && request.status == control::Status::Expired && result.is_some() {
+        } else if op.name != "node.drain"
+            && request.status == control::Status::Expired
+            && result.is_some()
+        {
             receipt_status(request.status, true)
         } else if op.name == "node.drain" {
-            receipt_key(request.status.as_str(), request.expires_at <= time::OffsetDateTime::now_utc(), result.is_some(), refused)
+            receipt_key(
+                request.status.as_str(),
+                request.expires_at <= time::OffsetDateTime::now_utc(),
+                result.is_some(),
+                refused,
+            )
         } else {
-            receipt_status_key(request.status, request.expires_at <= time::OffsetDateTime::now_utc(), refused, result.is_some())
+            receipt_status_key(
+                request.status,
+                request.expires_at <= time::OffsetDateTime::now_utc(),
+                refused,
+                result.is_some(),
+            )
         };
         text(lang, &key)
     } else if let Some(s) = &schedule {

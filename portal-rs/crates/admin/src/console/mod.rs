@@ -12,12 +12,10 @@ mod locale;
 mod projection;
 mod sanctions;
 pub use remediation::Selection as RemediationSelection;
-mod command_history;
 mod capabilities;
 mod character_actions;
+mod command_history;
 mod commands;
-mod integrity;
-mod integrity_rules;
 pub use integrity_rules::IntegrityEvaluation;
 mod remediation;
 mod stored;
@@ -546,7 +544,7 @@ async fn landing<P: Permissions, C: Channel>(
         return Ok(Redirect::to("/console/integrity").into_response());
     }
     if links.is_empty() && s.enabled && integrity_rules::visible(&s.pool, context).await {
-        return Ok(Redirect::to(integrity_rules::ROOT).into_response());
+        return Ok(Redirect::to(integrity_rules::RULES).into_response());
     }
     let first = links.first().ok_or(Error::Denied)?;
     Ok(Redirect::to(&first.url).into_response())

@@ -411,6 +411,7 @@ fn adm2_ops_schedule_digest_binds_game_target_state_and_inputs() -> Result<(), E
         requester_evidence: None,
         approved_by: None,
         dispatched: None,
+        rejected_by: None,
     };
     let schedule = Schedule {
         due_at: OffsetDateTime::UNIX_EPOCH,

@@ -93,14 +93,14 @@ async fn adm2_integrity_off_routes_return_404() -> TestResult {
     });
     let id = Uuid::now_v7();
     for (method, path) in [
-        ("GET", ROOT.into()),
-        ("POST", ROOT.into()),
-        ("GET", format!("{ROOT}/rules/{id}")),
-        ("POST", format!("{ROOT}/rules/{id}")),
-        ("POST", format!("{ROOT}/rules/{id}/promote")),
-        ("POST", format!("{ROOT}/rules/{id}/archive")),
-        ("GET", format!("{ROOT}/alerts")),
-        ("POST", format!("{ROOT}/alerts/{id}")),
+        ("GET", RULES.into()),
+        ("POST", RULES.into()),
+        ("GET", format!("{RULES}/{id}")),
+        ("POST", format!("{RULES}/{id}")),
+        ("POST", format!("{RULES}/{id}/promote")),
+        ("POST", format!("{RULES}/{id}/archive")),
+        ("GET", ALERTS.into()),
+        ("POST", format!("{ALERTS}/{id}")),
     ] {
         let response = router
             .clone()
@@ -225,19 +225,19 @@ async fn exercise(pool: &PgPool) -> TestResult {
     let token = "e".repeat(64);
     let actor = staff(pool, &token, &["platform_admin", "game_analyst"]).await?;
     let app = app(pool, actor);
-    assert_eq!(request(&app, &token, ROOT, None).await?, StatusCode::OK);
+    assert_eq!(request(&app, &token, RULES, None).await?, StatusCode::OK);
     assert_eq!(
         request(
             &app,
             &token,
-            ROOT,
+            RULES,
             Some(&CONFIG.replace("threshold=1", "threshold=-1"))
         )
         .await?,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        request(&app, &token, ROOT, Some(CONFIG)).await?,
+        request(&app, &token, RULES, Some(CONFIG)).await?,
         StatusCode::SEE_OTHER
     );
     let rule: Uuid = sqlx::query_scalar(
@@ -245,7 +245,7 @@ async fn exercise(pool: &PgPool) -> TestResult {
     )
     .fetch_one(pool)
     .await?;
-    let detail = format!("{ROOT}/rules/{rule}");
+    let detail = format!("{RULES}/{rule}");
     let promote = format!("{detail}/promote");
     let archive = format!("{detail}/archive");
     assert_eq!(request(&app, &token, &detail, None).await?, StatusCode::OK);
@@ -283,7 +283,7 @@ async fn exercise(pool: &PgPool) -> TestResult {
         .fetch_one(pool).await?;
     assert_eq!(no_data, 3);
     assert_eq!(
-        request(&app, &token, &format!("{ROOT}/alerts/{shadow}"), Some("")).await?,
+        request(&app, &token, &format!("{ALERTS}/{shadow}"), Some("")).await?,
         StatusCode::CONFLICT
     );
     assert_eq!(
@@ -301,7 +301,7 @@ async fn exercise(pool: &PgPool) -> TestResult {
     let active: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM admin_integrity_evaluations WHERE rule_id=$1 AND mode='active' AND status='hit'")
         .bind(rule).fetch_all(pool).await?;
     assert_eq!(active.len(), 1);
-    let ack = format!("{ROOT}/alerts/{}", active[0]);
+    let ack = format!("{ALERTS}/{}", active[0]);
     assert_eq!(
         request(&app, &token, &ack, Some("")).await?,
         StatusCode::SEE_OTHER
@@ -310,10 +310,7 @@ async fn exercise(pool: &PgPool) -> TestResult {
         request(&app, &token, &ack, Some("")).await?,
         StatusCode::CONFLICT
     );
-    assert_eq!(
-        request(&app, &token, &format!("{ROOT}/alerts"), None).await?,
-        StatusCode::OK
-    );
+    assert_eq!(request(&app, &token, ALERTS, None).await?, StatusCode::OK);
     assert_eq!(
         request(&app, &token, &archive, Some("version=2")).await?,
         StatusCode::SEE_OTHER
@@ -349,11 +346,11 @@ async fn exercise(pool: &PgPool) -> TestResult {
         session::middleware,
     ));
     assert_eq!(
-        request(&viewer_app, &viewer_token, ROOT, None).await?,
+        request(&viewer_app, &viewer_token, RULES, None).await?,
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        request(&viewer_app, &viewer_token, ROOT, Some(CONFIG)).await?,
+        request(&viewer_app, &viewer_token, RULES, Some(CONFIG)).await?,
         StatusCode::FORBIDDEN
     );
     Ok(())
