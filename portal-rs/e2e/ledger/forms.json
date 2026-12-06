@@ -2949,7 +2949,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 26,
+    "line": 27,
     "action": "/admin/world",
     "method": "GET",
     "route_pattern": "/admin/world",
@@ -2957,22 +2957,6 @@
     "fields": [
       "compare",
       "page",
-      "version"
-    ],
-    "buttons": [
-      null
-    ]
-  },
-  {
-    "template": "templates/admin/world/index.html",
-    "line": 31,
-    "action": "/admin/world",
-    "method": "POST",
-    "route_pattern": "/admin/world",
-    "crate": "world",
-    "fields": [
-      "_csrf",
-      "action",
       "version"
     ],
     "buttons": [
@@ -2997,7 +2981,23 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 35,
+    "line": 33,
+    "action": "/admin/world",
+    "method": "POST",
+    "route_pattern": "/admin/world",
+    "crate": "world",
+    "fields": [
+      "_csrf",
+      "action",
+      "version"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/world/index.html",
+    "line": 36,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
@@ -3016,7 +3016,7 @@
   },
   {
     "template": "templates/admin/world/index.html",
-    "line": 38,
+    "line": 39,
     "action": "/admin/world",
     "method": "POST",
     "route_pattern": "/admin/world",
@@ -6148,7 +6148,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 3,
+    "line": 4,
     "action": "/{lang}/wiki/search",
     "method": "GET",
     "route_pattern": "/{lang}/wiki/search",
@@ -6162,7 +6162,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 6,
+    "line": 7,
     "action": "/wiki",
     "method": "GET",
     "route_pattern": "/wiki",
@@ -6177,7 +6177,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 6,
+    "line": 7,
     "action": "/wiki/search",
     "method": "GET",
     "route_pattern": "/wiki/search",
@@ -6192,7 +6192,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 6,
+    "line": 7,
     "action": "/{lang}/wiki",
     "method": "GET",
     "route_pattern": "/{lang}/wiki",
@@ -6207,7 +6207,7 @@
   },
   {
     "template": "templates/wiki/index.html",
-    "line": 6,
+    "line": 7,
     "action": "/{lang}/wiki/search",
     "method": "GET",
     "route_pattern": "/{lang}/wiki/search",
@@ -6222,7 +6222,7 @@
   },
   {
     "template": "templates/world/import.html",
-    "line": 24,
+    "line": 16,
     "action": "/admin/world/import",
     "method": "POST",
     "route_pattern": "/admin/world/import",
