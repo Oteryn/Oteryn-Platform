@@ -310,7 +310,7 @@ where
     let result = async {
         state.creation.eligible(account).await?;
         state.creation.limit(account, "read").await?;
-        state.creation.suggest().await
+        state.creation.suggest_for_account(account).await
     }
     .await;
     match result {
