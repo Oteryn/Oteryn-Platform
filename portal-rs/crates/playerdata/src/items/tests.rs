@@ -999,12 +999,16 @@ async fn pg_browser_owner_foreign_and_unknown_evidence() {
             assert!(html.contains("No matching items"));
         }
         if suffix == "?location=equipment&q=BACKPACK" {
-            assert!(html.contains("href=\"?q=BACKPACK&amp;location=equipment&amp;page=2\""));
+            assert!(
+                html.contains("href=\"?q=BACKPACK&amp;location=equipment&amp;prices=&amp;page=2\"")
+            );
             assert!(!html.contains("<option value=\"house\""));
         }
         if suffix.ends_with("page=2") {
             assert_eq!(html.matches("oteryn:content.item.backpack").count(), 1);
-            assert!(html.contains("href=\"?q=BACKPACK&amp;location=equipment&amp;page=1\""));
+            assert!(
+                html.contains("href=\"?q=BACKPACK&amp;location=equipment&amp;prices=&amp;page=1\"")
+            );
         }
     }
     for lang in ["en", "pl"] {

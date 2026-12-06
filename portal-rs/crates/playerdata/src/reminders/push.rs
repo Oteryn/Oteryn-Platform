@@ -41,17 +41,14 @@ fn enabled(flags: Flags) -> bool {
 
 /// The composition root supplies a transport only when reminder delivery is running.
 pub fn router(pool: PgPool, delivery: Option<&WebPushTransport>) -> Router {
-    let Some(delivery) = delivery else {
-        return std::env::var("OTERYN_PUBLIC_ORIGIN").map_or_else(
-            |_| Router::new(),
-            |origin| browser_router(pool, configured_flags(), &origin, None),
-        );
+    let Ok(Some(configured)) = WebPushTransport::configured() else {
+        return Router::new();
     };
     browser_router(
         pool,
         configured_flags(),
-        &delivery.contact,
-        Some(URL_SAFE_NO_PAD.encode(delivery.key.public_key())),
+        &configured.contact,
+        delivery.map(|transport| URL_SAFE_NO_PAD.encode(transport.key.public_key())),
     )
 }
 
