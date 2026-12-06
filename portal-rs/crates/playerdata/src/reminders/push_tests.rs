@@ -62,8 +62,8 @@ async fn account(pool: &PgPool, digit: char) -> Result<(Uuid, String, String)> {
     .bind(format!("{owner}@example.test"))
     .execute(pool)
     .await?;
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token)
-                 VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3)")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,user_agent_summary,csrf_token,authorization_generation)
+                 SELECT $1,id,now()+interval '1 hour',now()+interval '1 hour','test',$3,native_security_generation FROM accounts WHERE id=$2")
         .bind(Sha256::digest(cookie.as_bytes()).to_vec())
         .bind(owner)
         .bind(&csrf)

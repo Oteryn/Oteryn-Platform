@@ -424,7 +424,7 @@ async fn postgres_promotion_router_binds_session_actor_and_path_listing() -> Tes
         State(id): State<Uuid>,
         Extension(session): Extension<BrowserSession>,
     ) -> String {
-        session::rotate(&session, PrivilegeChange::Login(id))
+        session::rotate(&session, PrivilegeChange::AuthorizedLogin(id, 1))
             .await
             .unwrap();
         session.csrf_token().await.unwrap()

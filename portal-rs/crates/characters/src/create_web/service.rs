@@ -207,7 +207,12 @@ impl Creation {
         Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM reserved_names WHERE name=lower($1) AND expires_at>clock_timestamp())")
             .bind(name).fetch_one(conn).await?)
     }
-    pub async fn submit(&self, account: Uuid, input: Submission) -> Result<Uuid, Error> {
+    pub async fn submit(
+        &self,
+        account: Uuid,
+        session_hash: &[u8],
+        input: Submission,
+    ) -> Result<Uuid, Error> {
         let input = self.prepare(input)?;
         self.eligible(account).await?;
         let roster = self.current_roster(account).await;
@@ -220,6 +225,9 @@ impl Creation {
                 Some(roster.as_deref().unwrap_or_default()),
             )
             .await?;
+        if !oteryn_db::live_browser_session(&mut tx, account, session_hash).await? {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         result
     }

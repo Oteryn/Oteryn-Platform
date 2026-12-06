@@ -336,7 +336,10 @@ async fn buy<A: Authority, P: Payment, R: Rewards>(
     let Some(account) = session.account_id().await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match passes.buy(account, season, form.operation).await {
+    match passes
+        .buy_with_session(account, season, form.operation, Some(&session))
+        .await
+    {
         Ok(_) => Redirect::to(&format!("/{lang}/pass")).into_response(),
         Err(Error::Database(_) | Error::Unavailable) => {
             uncertain_purchase(&lang, StatusCode::SERVICE_UNAVAILABLE)
@@ -357,7 +360,7 @@ async fn claim<A: Authority, P: Payment, R: Rewards>(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     match passes
-        .claim(account, season, form.reward, form.operation)
+        .claim_with_session(account, season, form.reward, form.operation, Some(&session))
         .await
     {
         Ok(_) => Redirect::to(&format!("/{lang}/pass")).into_response(),
@@ -383,7 +386,10 @@ async fn sync_puzzles<A: Authority, P: Payment, R: Rewards>(
     let Some(account) = session.account_id().await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    match passes.sync_puzzles(account, season, form.challenge).await {
+    match passes
+        .sync_puzzles_with_session(account, season, form.challenge, Some(&session))
+        .await
+    {
         Ok(_) => Redirect::to(&format!("/{lang}/pass")).into_response(),
         Err(error) => refusal(lang, error),
     }

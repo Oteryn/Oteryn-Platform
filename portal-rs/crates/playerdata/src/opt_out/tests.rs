@@ -55,7 +55,7 @@ async fn login(layer: SessionLayer, account: Option<Uuid>) -> TestResult<(String
             get(
                 move |Extension(session): Extension<BrowserSession>| async move {
                     if let Some(account) = account {
-                        session::rotate(&session, PrivilegeChange::Login(account))
+                        session::rotate(&session, PrivilegeChange::AuthorizedLogin(account, 1))
                             .await
                             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
                     }

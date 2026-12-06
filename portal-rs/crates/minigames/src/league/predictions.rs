@@ -115,7 +115,17 @@ impl<A: Authority> League<A> {
         .map_err(|_| Error::Unavailable)?
     }
 
+    #[cfg(test)]
     pub(super) async fn predict(&self, account: Uuid, form: Form) -> Result<()> {
+        self.predict_with_session(account, form, None).await
+    }
+
+    pub(super) async fn predict_with_session(
+        &self,
+        account: Uuid,
+        form: Form,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<()> {
         let world = schema::id(&form.world)?;
         let event = schema::id(&form.event)?;
         schema::number(&form.epoch, false)?;
@@ -160,6 +170,11 @@ impl<A: Authority> League<A> {
             .await?;
             if inserted.rows_affected() != 1 {
                 return Err(Error::Conflict);
+            }
+            if let Some(session) = session
+                && !session.live_in(&mut tx).await?
+            {
+                return Err(Error::Denied);
             }
             tx.commit().await?;
             Ok(())

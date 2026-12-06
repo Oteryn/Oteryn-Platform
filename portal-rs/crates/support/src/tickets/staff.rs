@@ -429,14 +429,7 @@ impl Backend for StaffSupport {
                     _ => Change::Status(body),
                 };
                 let (ticket, before_status) = tickets
-                    .change_in(
-                        tx,
-                        (actor, Some(context)),
-                        (id, version),
-                        change,
-                        false,
-                        None,
-                    )
+                    .change_in(tx, (actor, Some(context)), (id, version), change, false)
                     .await
                     .map_err(ticket_error)?;
                 Ok((
