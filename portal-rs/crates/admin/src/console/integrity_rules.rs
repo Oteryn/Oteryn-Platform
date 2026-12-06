@@ -47,6 +47,14 @@ fn router(state: Integrity) -> Router {
         .with_state(state)
 }
 
+#[cfg(test)]
+pub(super) fn enabled_test_router(pool: PgPool) -> Router {
+    router(Integrity {
+        pool,
+        enabled: true,
+    })
+}
+
 fn control_enabled() -> bool {
     crate::control::Config::from_env().enabled
 }
@@ -93,6 +101,13 @@ impl Integrity {
             .await
             .map_err(denied)?;
         } else {
+            rbac::mutation_budget(&mut tx).await.map_err(unavailable)?;
+            // Take the account lock before check_in locks the actor's session and MFA rows.
+            sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR SHARE")
+                .bind(context.account)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
             auth.check_in(&mut tx, context, READ)
                 .await
                 .map_err(denied)?;
@@ -648,6 +663,30 @@ impl Alerts {
     fn label(&self, key: &str) -> String {
         text(self.lang, key)
     }
+}
+
+#[cfg(test)]
+pub(super) fn render_test_alert(id: Uuid, csrf: &str) -> Result<String, askama::Error> {
+    Alerts {
+        lang: "en",
+        alerts: vec![Evaluation {
+            id,
+            name: "Test rule".into(),
+            version: 1,
+            window_start: OffsetDateTime::UNIX_EPOCH,
+            mode: "active".into(),
+            status: "hit".into(),
+            hit_count: 1,
+            acknowledged_at: None,
+            evaluated_at: OffsetDateTime::UNIX_EPOCH,
+        }],
+        shadow: vec![],
+        observations: vec![],
+        can_write: false,
+        can_open_case: true,
+        csrf: csrf.into(),
+    }
+    .render()
 }
 
 async fn alerts(

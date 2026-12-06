@@ -413,6 +413,7 @@ integrity-active = Aktywna
 integrity-shadow = Obserwacja
 integrity-promotion-date = Aktywacja dostępna od
 integrity-alert-title = Alerty integralności
+integrity-originating-alert = Powiązany alert integralności
 integrity-window = Okno
 integrity-hits = Trafienia
 integrity-case-subject = Podmiot (account:UUID lub character:ID)

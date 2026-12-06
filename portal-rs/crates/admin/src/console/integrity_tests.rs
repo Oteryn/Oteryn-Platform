@@ -3,6 +3,56 @@ use axum::{body::Body, http::Request};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 
+fn rendered_alert_submission(
+    html: &str,
+) -> std::result::Result<String, Box<dyn std::error::Error>> {
+    let (_, form) = html
+        .split_once("method=\"post\" action=\"/console/integrity\">")
+        .ok_or("missing open-case form")?;
+    let (form, _) = form
+        .split_once("</form>")
+        .ok_or("unclosed open-case form")?;
+    let mut fields = Vec::new();
+    for control in form
+        .split('<')
+        .filter(|control| control.starts_with("input ") || control.starts_with("textarea "))
+    {
+        let (attributes, _) = control.split_once('>').ok_or("unclosed form control")?;
+        let (_, name) = attributes
+            .split_once(" name=\"")
+            .ok_or("unnamed form control")?;
+        let (name, _) = name.split_once('"').ok_or("unclosed field name")?;
+        let value = match name {
+            "subject" => "character:42",
+            "summary" => "Escalation",
+            _ => {
+                attributes
+                    .split_once(" value=\"")
+                    .and_then(|(_, value)| value.split_once('"'))
+                    .ok_or("missing field value")?
+                    .0
+            }
+        };
+        fields.push((name, value));
+    }
+    Ok(serde_urlencoded::to_string(fields)?)
+}
+
+#[test]
+fn adm2_integrity_rendered_alert_case_form_decodes()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let id = Uuid::now_v7();
+    let html = crate::console::integrity_rules::render_test_alert(id, "test")?;
+    let body = rendered_alert_submission(&html)?;
+    let form: Open = serde_urlencoded::from_str(&body)?;
+    assert_eq!(form._csrf, "test");
+    assert_eq!(form.alert_id, Some(id));
+    assert_eq!(form.subject, "character:42");
+    assert_eq!(form.summary, "Escalation");
+    assert_eq!(form.submission.get_version_num(), 7);
+    Ok(())
+}
+
 #[tokio::test]
 async fn adm2_integrity_either_flag_off_returns_404()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -272,6 +322,9 @@ async fn exercise_sensitive(pool: &PgPool) -> std::result::Result<(), Box<dyn st
         .clone()
         .router()
         .merge(access)
+        .merge(crate::console::integrity_rules::enabled_test_router(
+            pool.clone(),
+        ))
         .layer(axum::middleware::from_fn_with_state(
             session_layer,
             oteryn_web::session::middleware,
@@ -459,12 +512,37 @@ async fn postgres_active_alert_can_open_audited_case(
             .status(),
         StatusCode::NOT_FOUND
     );
-    let result = submit(app, cookie, ROOT, &form(active)).await?;
+    let alerts = app
+        .clone()
+        .oneshot(
+            Request::get("/console/integrity/alerts")
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(alerts.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(alerts.into_body(), 256 * 1024).await?;
+    let body = rendered_alert_submission(std::str::from_utf8(&html)?)?;
+    let result = app
+        .clone()
+        .oneshot(
+            Request::post(ROOT)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::ORIGIN, "https://staff.example.invalid")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::from(body))?,
+        )
+        .await?;
     assert_eq!(result.status(), StatusCode::SEE_OTHER);
     let case: Uuid = sqlx::query_scalar("SELECT id FROM admin_integrity_cases WHERE alert_id=$1")
         .bind(active)
         .fetch_one(pool)
         .await?;
+    assert_eq!(
+        result.headers()[header::LOCATION],
+        format!("{ROOT}/cases/{case}")
+    );
     let audited: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM audit_log WHERE action='console.integrity.case.opened'
          AND after->>'case_id'=$1 AND after->>'alert_id'=$2)",
@@ -700,6 +778,7 @@ fn adm2_integrity_native_forms_send_same_origin() -> std::result::Result<(), ask
         next: None,
     };
     let detail = CaseDetail {
+        lang: "en",
         case: Case {
             alert_id: None,
             id: Uuid::now_v7(),

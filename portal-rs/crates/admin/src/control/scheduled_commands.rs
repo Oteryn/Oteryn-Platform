@@ -199,6 +199,9 @@ impl Commands {
         {
             return Err(CommandError::Expired);
         }
+        if !generic_command(op) && world_preview(&mut **tx, id).await?.is_none() {
+            return Err(Error::Conflict.into());
+        }
         self.check_live_agent(tx, op, &intent.target.0).await?;
         match action {
             Action::Confirm(reason) => {
@@ -369,6 +372,9 @@ impl Commands {
             }
             Err(e) => return Err(e.into()),
         };
+        if !generic_command(op) && world_preview(&mut *tx, id).await?.is_none() {
+            return reconfirm(tx, &intent, "commands-schedule-changed").await;
+        }
         let evidence = &intent.requester_evidence.as_ref().ok_or(Error::Conflict)?.0;
         if !authorization_current(evidence.step_up_at.as_deref(), approval.approved_at, now)
             || !schedule_authorized_at(op.minimum, evidence, approval.approved_at, now)

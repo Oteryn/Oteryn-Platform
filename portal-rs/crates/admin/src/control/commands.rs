@@ -136,7 +136,7 @@ impl Commands {
     ) -> Result<(), CommandError> {
         if self.agent_bindings.is_some() || CHARACTER_ACTIONS.contains(&op.name) {
             ownership_lock(tx, true).await?;
-            let agents = self.store.agents_in(&mut **tx).await?;
+            let agents = self.store.current_channel_agents(&mut **tx).await?;
             if let Some(reason) = self.disabled_reason(op, &agents, Some(target)) {
                 return Err(CommandError::Unavailable(reason));
             }
@@ -268,18 +268,7 @@ impl Commands {
                                     .is_some()
                         })
                     })
-                    && !agents.iter().any(|other| {
-                        other.agent_id != agent.agent_id
-                            && other.owner_epoch >= agent.owner_epoch
-                            && (target
-                                .world_id
-                                .as_ref()
-                                .is_some_and(|id| other.served_worlds.contains(id))
-                                || target
-                                    .node_id
-                                    .as_ref()
-                                    .is_some_and(|id| other.served_nodes.contains(id)))
-                    })
+                    && catalog::current_channel_owner(agent, agents)
             })
         };
         let global_owner =
@@ -1261,18 +1250,11 @@ pub(crate) fn has_result_authority(
 }
 
 pub(crate) fn drain_owner<'a>(agents: &'a [Agent], node: &str) -> Option<&'a Agent> {
-    let mut owners = agents
+    let owner = agents
         .iter()
-        .filter(|agent| agent.served_nodes.iter().any(|id| id == node));
-    let owner = owners.by_ref().max_by_key(|agent| agent.owner_epoch)?;
-    if agents.iter().any(|agent| {
-        agent.agent_id != owner.agent_id
-            && agent.owner_epoch >= owner.owner_epoch
-            && agent.served_nodes.iter().any(|id| id == node)
-    }) {
-        return None;
-    }
-    (owner.connected
+        .filter(|agent| agent.served_nodes.iter().any(|id| id == node))
+        .max_by_key(|agent| agent.owner_epoch)?;
+    (catalog::current_channel_owner(owner, agents)
         && owner.advertised_operations.iter().any(|op| {
             op.operation == "node.drain"
                 && op.operation_version == catalog::PHASE2_VERSION

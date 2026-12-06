@@ -603,7 +603,7 @@ impl Store {
         };
         let owner = if catalog::global_alerts(&input.operation, &input.target) {
             ownership_lock(tx, true).await?;
-            let agents = self.agents_in(&mut **tx).await?;
+            let agents = self.current_channel_agents(&mut **tx).await?;
             Some(
                 catalog::global_alerts_owner(&agents, &input.operation, input.kind)
                     .ok_or(Error::Unavailable)?
@@ -865,7 +865,8 @@ impl Store {
                 catalog::phase2_operation(name).is_some_and(|op| op.kind == signer::Kind::Command)
             })
         {
-            // Keep role changes serialized with the final delivery decision.
+            // Keep scheduled grant rechecks serialized with delivery.
+            // Immediate commands use the grants verified at admission.
             crate::rbac::lock_mutation_for_read(&mut tx).await?;
         }
         ownership_lock(&mut tx, true).await?;
@@ -950,7 +951,11 @@ impl Store {
                             WHERE other.agent_id<>a.agent_id
                               AND other.last_seen_at BETWEEN clock_timestamp()-interval '30 seconds' AND clock_timestamp()
                               AND other.advertised_operations @> jsonb_build_array(jsonb_build_object(
-                                'operation',r.operation,'operation_version',r.operation_version,'kind',r.kind)))
+                                'operation',r.operation,'operation_version',r.operation_version,'kind',r.kind))
+                              AND NOT EXISTS (SELECT 1 FROM admin_control_agents newer
+                                WHERE newer.agent_id<>other.agent_id AND newer.owner_epoch>=other.owner_epoch
+                                  AND (newer.served_worlds && other.served_worlds
+                                    OR newer.served_nodes && other.served_nodes)))
                     )
                 )
                 AND ((r.target->>'world_id') IS NULL OR r.target->>'world_id'=ANY(a.served_worlds))

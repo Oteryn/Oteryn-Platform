@@ -712,6 +712,7 @@
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "submission",
         "alert_id",
         "subject",
         "summary"
@@ -721,7 +722,7 @@
       ]
     },
     {
-      "source": "templates/admin/integrity_alerts.html:29",
+      "source": "templates/admin/integrity_alerts.html:30",
       "ordinal": 1,
       "action": "/console/integrity/alerts/{{ alert.id }}?lang={{ lang }}",
       "actionVariants": [],

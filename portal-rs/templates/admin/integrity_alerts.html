@@ -17,6 +17,7 @@
     {% if can_open_case %}
     <form class="op-stack" method="post" action="/console/integrity">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
       <input type="hidden" name="alert_id" value="{{ alert.id }}">
       <label>{{ self.label("integrity-case-subject") }} <input class="op-input" name="subject" required></label>
       <label>{{ self.label("integrity-case-summary") }} <textarea class="op-input" name="summary" required maxlength="2000"></textarea></label>

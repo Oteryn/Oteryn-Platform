@@ -133,7 +133,8 @@ struct Detail {
     can_confirm: bool,
     can_approve: bool,
     needs_sudo: bool,
-    needs_totp: bool,
+    totp_field: bool,
+    has_fresh_totp: bool,
     confirmation_target: Option<String>,
     decision_digest: Option<String>,
     confirm_token: String,
@@ -153,6 +154,12 @@ struct Detail {
     related: Option<(Uuid, &'static str)>,
     announcement: Option<&'static str>,
     acknowledgement: Option<String>,
+}
+
+impl Detail {
+    fn needs_totp(&self) -> bool {
+        (self.can_confirm || self.can_approve) && self.totp_field && !self.has_fresh_totp
+    }
 }
 
 impl Index {
@@ -768,8 +775,8 @@ async fn render_detail(
     } else {
         text(lang, "commands-preview")
     };
-    let needs_totp = control::commands::requires_approval(op);
-    let needs_sudo = if can_confirm || can_approve {
+    let totp_field = control::commands::requires_approval(op);
+    let (needs_sudo, has_fresh_totp) = if can_confirm || can_approve {
         let proof = context.session_proof.ok_or(StatusCode::FORBIDDEN)?;
         let mut connection = state
             .pool
@@ -781,23 +788,23 @@ async fn render_detail(
             AND sudo_until<=clock_timestamp()+interval '15 minutes')")
             .bind(proof.session_hash.as_slice()).bind(context.account).fetch_one(&mut *connection)
             .await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        !recent_password
-            || (needs_totp
-                && control::commands::recent_totp(
-                    &mut connection,
-                    context.account,
-                    &proof.session_hash,
-                    Some(id),
-                )
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                .is_none()
-                && control::commands::command_totp(&mut *connection, context, id)
+        let has_fresh_totp = totp_field
+            && (control::commands::recent_totp(
+                &mut connection,
+                context.account,
+                &proof.session_hash,
+                Some(id),
+            )
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .is_some()
+                || control::commands::command_totp(&mut *connection, context, id)
                     .await
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                    .is_none())
+                    .is_some());
+        (!recent_password, has_fresh_totp)
     } else {
-        false
+        (false, false)
     };
     view_audit(
         &state.pool,
@@ -807,7 +814,7 @@ async fn render_detail(
     )
     .await?;
     let confirmation_target =
-        (can_confirm && (needs_totp || schedule.is_some())).then(|| intent.confirmation_target());
+        (can_confirm && (totp_field || schedule.is_some())).then(|| intent.confirmation_target());
     let decision_digest = if confirmation_target.is_some() {
         Some(
             intent
@@ -817,8 +824,7 @@ async fn render_detail(
     } else {
         approval_digest
     };
-    let acknowledgement = ((control::commands::requires_approval(op) || schedule.is_some())
-        && (can_confirm || can_approve))
+    let acknowledgement = ((totp_field || schedule.is_some()) && (can_confirm || can_approve))
         .then(|| acknowledgement(&intent, schedule.as_ref(), can_approve))
         .transpose()?;
     let mut response = oteryn_web::render(&Detail {
@@ -835,7 +841,8 @@ async fn render_detail(
         acknowledgement,
         can_approve,
         needs_sudo,
-        needs_totp,
+        totp_field,
+        has_fresh_totp,
         confirmation_target,
         decision_digest,
         confirm_token: intent
@@ -870,7 +877,7 @@ async fn render_detail(
                 !(matches!(error, CommandError::Announcement) && announcement.is_some())
             })
             .map(|error| {
-                if needs_totp && matches!(error, CommandError::Sudo) {
+                if totp_field && !has_fresh_totp && matches!(error, CommandError::Sudo) {
                     "commands-totp-confirm"
                 } else {
                     error_key(error)
@@ -1483,11 +1490,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn adm2_ops_receipt_without_game_result_renders_unavailable() -> Result<(), askama::Error> {
-        let receipt = Detail {
+    fn restart_receipt() -> Detail {
+        Detail {
             confirm_target: None,
-            needs_totp: false,
+            totp_field: true,
+            has_fresh_totp: false,
             lang: "en",
             id: Uuid::now_v7(),
             op: "world.restart",
@@ -1518,7 +1525,60 @@ mod tests {
             timed_out: false,
             related: None,
             announcement: None,
-        };
+        }
+    }
+
+    #[test]
+    fn adm2_receipt_approves_after_fresh_step_up() -> Result<(), askama::Error> {
+        let mut receipt = restart_receipt();
+        receipt.can_approve = true;
+        receipt.has_fresh_totp = true;
+        let html = receipt.render()?;
+        assert!(html.contains("name=\"action\" value=\"approve\""));
+        assert!(html.contains("name=\"action\" value=\"reject\""));
+        assert!(!html.contains("/admin/control/step-up"));
+        Ok(())
+    }
+
+    #[test]
+    fn adm2_receipt_confirms_after_fresh_step_up() -> Result<(), askama::Error> {
+        let mut receipt = restart_receipt();
+        receipt.can_confirm = true;
+        receipt.has_fresh_totp = true;
+        let html = receipt.render()?;
+        assert!(html.contains("name=\"action\" value=\"confirm\""));
+        assert!(!html.contains("/admin/control/step-up"));
+        Ok(())
+    }
+
+    #[test]
+    fn adm2_receipt_prompts_when_step_up_is_missing() -> Result<(), askama::Error> {
+        let mut receipt = restart_receipt();
+        receipt.can_approve = true;
+        receipt.needs_sudo = true;
+        let html = receipt.render()?;
+        assert!(html.contains("/admin/control/step-up"));
+        assert!(!html.contains("name=\"action\" value=\"approve\""));
+        Ok(())
+    }
+
+    #[test]
+    fn adm2_receipt_sudo_includes_totp_after_step_up() -> Result<(), askama::Error> {
+        let mut receipt = restart_receipt();
+        receipt.can_approve = true;
+        receipt.has_fresh_totp = true;
+        receipt.needs_sudo = true;
+        let html = receipt.render()?;
+        assert!(html.contains("name=\"password\""));
+        assert!(html.contains("name=\"totp\""));
+        assert!(!html.contains("/admin/control/step-up"));
+        assert!(!html.contains("name=\"action\" value=\"approve\""));
+        Ok(())
+    }
+
+    #[test]
+    fn adm2_ops_receipt_without_game_result_renders_unavailable() -> Result<(), askama::Error> {
+        let receipt = restart_receipt();
         let html = receipt.render()?;
         assert!(html.contains("Timed out, outcome unknown"));
         assert!(html.contains("<p>Unavailable</p>"));

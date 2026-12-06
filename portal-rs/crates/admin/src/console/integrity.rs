@@ -229,7 +229,7 @@ async fn finish_mutation(
     Ok(redirect(location))
 }
 
-fn submission_id() -> Uuid {
+pub(super) fn submission_id() -> Uuid {
     Uuid::now_v7()
 }
 
@@ -443,6 +443,7 @@ struct CaseDetail {
     entries: Vec<Entry>,
     next: Option<Uuid>,
     csrf: String,
+    lang: &'static str,
 }
 
 impl CaseDetail {
@@ -456,6 +457,7 @@ async fn case(
     Extension(actor): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     Path(id): Path<Uuid>,
+    headers: HeaderMap,
     Query(history): Query<History>,
 ) -> Result<Response> {
     let mut tx = state.transaction(actor, MANAGE, &[]).await?;
@@ -487,6 +489,7 @@ async fn case(
         entries,
         next,
         csrf: csrf(&session).await?,
+        lang: oteryn_web::negotiate(&headers).code(),
     };
     audit(
         &mut tx,

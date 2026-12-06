@@ -2468,6 +2468,7 @@
       "_csrf",
       "alert_id",
       "subject",
+      "submission",
       "summary"
     ],
     "buttons": [
@@ -2476,7 +2477,7 @@
   },
   {
     "template": "templates/admin/integrity_alerts.html",
-    "line": 29,
+    "line": 30,
     "action": "/console/integrity/alerts/{id}",
     "method": "POST",
     "route_pattern": "/console/integrity/alerts/{id}",

@@ -176,6 +176,47 @@ async fn adm2_command_generic_state_cannot_supply_its_own_revision()
 }
 
 #[test]
+fn adm2_command_owner_is_fenced_by_overlap_outside_the_target() -> Result<(), Error> {
+    let op = definitions()
+        .find(|op| op.name == "world.restart")
+        .ok_or(Error::NotFound)?;
+    let old_owner = Agent {
+        agent_id: "old-owner".into(),
+        build: "fixture".into(),
+        catalog_digest: vec![],
+        advertised_operations: Json(vec![AdvertisedOperation {
+            operation: op.name.into(),
+            operation_version: catalog::PHASE2_VERSION,
+            kind: Kind::Command,
+        }]),
+        served_worlds: vec!["world-a".into(), "world-b".into()],
+        served_nodes: vec![],
+        owner_epoch: 1,
+        last_seen_at: OffsetDateTime::now_utc(),
+        connected: true,
+    };
+    let new_owner = Agent {
+        agent_id: "new-owner".into(),
+        served_worlds: vec!["world-b".into()],
+        owner_epoch: 2,
+        ..old_owner.clone()
+    };
+    assert!(Commands::owner_available(
+        op,
+        std::slice::from_ref(&old_owner),
+        Some(&target()),
+        None
+    ));
+    assert!(!Commands::owner_available(
+        op,
+        &[old_owner, new_owner],
+        Some(&target()),
+        None
+    ));
+    Ok(())
+}
+
+#[test]
 fn adm2_command_owner_requires_current_result_key() -> Result<(), Box<dyn std::error::Error>> {
     let op = definitions()
         .find(|op| op.name == "world.restart")

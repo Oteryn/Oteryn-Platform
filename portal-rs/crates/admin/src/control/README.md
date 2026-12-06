@@ -204,6 +204,7 @@ To roll back ADM2 console exposure, disable `OTERYN_ADMIN_CONSOLE`. Disable
 Phase-2 channel delivery by clearing `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS`
 before rolling back code that handles those requests. Keep the applied SQLx
 migration records and the admission, receipt, schedule, and integrity history.
-If a later approved data-removal migration is needed, remove dependent integrity
-evaluations before rule versions and cases, and remove schedules before their
+If a later approved data-removal migration is needed, delete cases that reference
+integrity evaluations or clear their `alert_id` before removing the evaluations.
+Remove evaluations before rule versions, and remove schedules before their
 referenced command intents and requests.

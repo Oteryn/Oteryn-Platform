@@ -327,13 +327,29 @@ pub(crate) fn global_alerts(operation: &str, target: &super::Target) -> bool {
         && target.account_ref.is_none()
 }
 
+pub(super) fn current_channel_owner(agent: &super::Agent, agents: &[super::Agent]) -> bool {
+    agent.connected
+        && !agents.iter().any(|other| {
+            other.agent_id != agent.agent_id
+                && other.owner_epoch >= agent.owner_epoch
+                && (agent
+                    .served_worlds
+                    .iter()
+                    .any(|id| other.served_worlds.contains(id))
+                    || agent
+                        .served_nodes
+                        .iter()
+                        .any(|id| other.served_nodes.contains(id)))
+        })
+}
+
 pub(crate) fn global_alerts_owner<'a>(
     agents: &'a [super::Agent],
     operation: &str,
     kind: super::Kind,
 ) -> Option<&'a super::Agent> {
     let mut matches = agents.iter().filter(|agent| {
-        agent.connected
+        current_channel_owner(agent, agents)
             && agent.advertised_operations.iter().any(|entry| {
                 entry.operation == operation
                     && entry.operation_version == PHASE2_VERSION

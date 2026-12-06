@@ -42,14 +42,10 @@ impl StoredChannel {
         if !self.phase2_enabled(operation) || self.signer.is_none() {
             return Ok(vec![]);
         }
-        Ok(self
-            .store
+        self.store
             .current_channel_agents(&self.pool)
             .await
-            .map_err(|_| Error::Unavailable)?
-            .into_iter()
-            .filter(|agent| self.phase2_agent_ready(agent, operation))
-            .collect())
+            .map_err(|_| Error::Unavailable)
     }
 
     pub(in crate::console) async fn phase2_targets(
@@ -58,10 +54,16 @@ impl StoredChannel {
     ) -> Result<Vec<control::Target>, Error> {
         let agents = self.phase2_agents(operation).await?;
         let mut targets = Vec::new();
-        if operation == "ops.alerts.list" && agents.len() == 1 {
+        if operation == "ops.alerts.list"
+            && control::catalog::global_alerts_owner(&agents, operation, control::Kind::Query)
+                .is_some_and(|owner| self.phase2_agent_ready(owner, operation))
+        {
             targets.push(control::Target::default());
         }
-        for agent in agents {
+        for agent in agents
+            .into_iter()
+            .filter(|agent| self.phase2_agent_ready(agent, operation))
+        {
             targets.extend(agent.served_worlds.into_iter().map(|id| control::Target {
                 world_id: Some(id),
                 ..control::Target::default()
@@ -88,9 +90,9 @@ impl StoredChannel {
         target: &control::Target,
     ) -> Result<control::Agent, Error> {
         if control::catalog::global_alerts(operation, target) {
-            let agents = self.store.agents().await.map_err(|_| Error::Unavailable)?;
+            let agents = self.phase2_agents(operation).await?;
             return control::catalog::global_alerts_owner(&agents, operation, control::Kind::Query)
-                .filter(|owner| self.has_result_authority(owner))
+                .filter(|owner| self.phase2_agent_ready(owner, operation))
                 .cloned()
                 .ok_or(Error::Unavailable);
         }
@@ -110,6 +112,7 @@ impl StoredChannel {
             .phase2_agents(operation)
             .await?
             .into_iter()
+            .filter(|agent| self.phase2_agent_ready(agent, operation))
             .filter(|agent| {
                 selector.is_none_or(|(id, node)| {
                     if node {

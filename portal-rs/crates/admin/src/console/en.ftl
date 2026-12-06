@@ -411,6 +411,7 @@ integrity-active = Active
 integrity-shadow = Shadow
 integrity-promotion-date = Activation available from
 integrity-alert-title = Integrity alerts
+integrity-originating-alert = Originating integrity alert
 integrity-window = Window
 integrity-hits = Hits
 integrity-case-subject = Subject (account:UUID or character:ID)

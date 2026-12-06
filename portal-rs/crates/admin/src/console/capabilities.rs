@@ -59,7 +59,7 @@ async fn page(
     let store = &commands.store;
     let lang = locale::select(query.lang.as_deref(), &headers).ok_or(StatusCode::BAD_REQUEST)?;
     let agents = store
-        .agents()
+        .current_channel_agents(&commands.pool)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let bindings = commands.agent_bindings();
