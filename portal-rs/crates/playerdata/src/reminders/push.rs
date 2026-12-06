@@ -424,6 +424,10 @@ impl Source<'_> {
     }
 }
 
+// The outer worker cancels delivery at 30 seconds. Leave time for an
+// in-flight claim and its existing five-second provider request to finish.
+const CLAIM_WINDOW: Duration = Duration::from_secs(15);
+
 /// A bounded worker tick for the Bazaar deadline source.
 pub async fn dispatch_due(
     reminders: &Reminders,
@@ -435,12 +439,17 @@ pub async fn dispatch_due(
         return Ok(());
     }
 
+    let claim_deadline = tokio::time::Instant::now() + CLAIM_WINDOW;
     // Drain existing jobs even if producing another batch fails.
     let scheduled = reminders.schedule_bazaar(Channel::WebPush).await;
     if !source.current()? {
         return scheduled.map(|_| ());
     }
-    let failures = drain_tick(|| deliver_one(reminders, source, transport)).await;
+    let failures = drain_tick(
+        || deliver_one(reminders, source, transport),
+        || tokio::time::Instant::now() < claim_deadline,
+    )
+    .await;
     if failures > 0 {
         tracing::warn!(failures, "journal push jobs failed");
     }
@@ -449,25 +458,28 @@ pub async fn dispatch_due(
 }
 
 // Four independent claim loops share the same deadline-ordered, SKIP LOCKED queue.
-async fn drain_tick<F>(attempt: impl Fn() -> F) -> usize
+async fn drain_tick<F>(attempt: impl Fn() -> F, can_claim: impl Fn() -> bool) -> usize
 where
     F: Future<Output = Result<Option<bool>>>,
 {
     let (first, second, third, fourth) = tokio::join!(
-        drain_batch(&attempt),
-        drain_batch(&attempt),
-        drain_batch(&attempt),
-        drain_batch(&attempt),
+        drain_batch(&attempt, &can_claim),
+        drain_batch(&attempt, &can_claim),
+        drain_batch(&attempt, &can_claim),
+        drain_batch(&attempt, &can_claim),
     );
     first + second + third + fourth
 }
 
-async fn drain_batch<F>(attempt: &impl Fn() -> F) -> usize
+async fn drain_batch<F>(attempt: &impl Fn() -> F, can_claim: &impl Fn() -> bool) -> usize
 where
     F: Future<Output = Result<Option<bool>>>,
 {
     let mut failures = 0;
     for _ in 0..16 {
+        if !can_claim() {
+            break;
+        }
         match attempt().await {
             Ok(None) => break,
             Ok(Some(_)) => {}

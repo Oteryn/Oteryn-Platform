@@ -892,22 +892,44 @@ async fn push_tick_has_burst_capacity_and_continues_after_errors() {
     let attempts = AtomicUsize::new(0);
     let delivered = AtomicUsize::new(0);
     for tick in 0..5 {
-        let failures = drain_tick(|| async {
-            let claim = attempts.fetch_add(1, Ordering::SeqCst);
-            tokio::task::yield_now().await;
-            match claim {
-                0..=2 => Err(denied()),
-                3..=302 => {
-                    delivered.fetch_add(1, Ordering::SeqCst);
-                    Ok(Some(true))
+        let failures = drain_tick(
+            || async {
+                let claim = attempts.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                match claim {
+                    0..=2 => Err(denied()),
+                    3..=302 => {
+                        delivered.fetch_add(1, Ordering::SeqCst);
+                        Ok(Some(true))
+                    }
+                    _ => Ok(None),
                 }
-                _ => Ok(None),
-            }
-        })
+            },
+            || true,
+        )
         .await;
         assert_eq!(failures, if tick == 0 { 3 } else { 0 });
     }
     assert_eq!(delivered.load(Ordering::SeqCst), 300);
+}
+
+#[tokio::test]
+async fn push_tick_finishes_in_flight_claims_after_admission_closes() {
+    let started = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
+    let failures = drain_tick(
+        || async {
+            started.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            completed.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(true))
+        },
+        || started.load(Ordering::SeqCst) < 4,
+    )
+    .await;
+    assert_eq!(failures, 0);
+    assert_eq!(started.load(Ordering::SeqCst), 4);
+    assert_eq!(completed.load(Ordering::SeqCst), 4);
 }
 
 fn bazaar_reminders(pool: &PgPool) -> Reminders {
