@@ -57,6 +57,54 @@
 <a class="op-link" href="{{ self.path() }}">{{ self.text("back") }}</a>
 {% endif %}
 
+{% if valuation_enabled %}
+<form class="op-card op-stack" method="get" action="{{ self.path() }}">
+  <h3>{{ self.text("character-valuation") }}</h3>
+  <p>{{ self.text("character-valuation-description") }}</p>
+  <label>{{ self.text("valuation-world") }}
+    <select class="op-input" name="valuation_world" required>
+      <option value="">{{ self.text("valuation-select-world") }}</option>
+      {% for world in worlds %}
+      <option value="{{ world.id }}"{% if search.valuation_world.as_ref() == Some(world.id) %} selected{% endif %}>{{ world.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>{{ self.text("valuation-vocation") }}
+    <select class="op-input" name="valuation_vocation">
+      {% for id in [1_i16, 2_i16, 3_i16, 4_i16, 5_i16, 6_i16] %}
+      <option value="{{ id }}"{% if search.valuation_vocation.as_ref() == Some(id) %} selected{% endif %}>{{ self.vocation(id) }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>{{ self.text("valuation-level-band") }}
+    <select class="op-input" name="valuation_band" required>
+      <option value="">{{ self.text("valuation-select-band") }}</option>
+      {% for (centre, low, high) in self.valuation_bands() %}
+      <option value="{{ centre }}"{% if search.valuation_band.as_ref() == Some(centre) %} selected{% endif %}>{{ low }}–{{ high }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>{{ self.text("currency") }}
+    <select class="op-input" name="valuation_currency">
+      {% for key in ["coins", "gold"] %}
+      <option value="{{ key }}"{% if search.valuation_currency.as_deref() == Some(*key) %} selected{% endif %}>{{ self.text(key) }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button class="op-button" type="submit">{{ self.text("valuation-estimate") }}</button>
+</form>
+{% if let Some((currency, prices)) = valuation_result %}
+  {% if let Some(prices) = prices %}
+  <dl class="op-card" data-character-valuation>
+    <dt>{{ self.text("median") }}</dt><dd>{{ prices[0] }} {{ self.text(currency) }}</dd>
+    <dt>{{ self.text("valuation-bounds") }}</dt><dd>{{ prices[1] }}–{{ prices[2] }} {{ self.text(currency) }}</dd>
+  </dl>
+  {% else %}
+  <p data-character-valuation-insufficient>{{ self.text("valuation-insufficient") }}</p>
+  {% endif %}
+{% endif %}
+{% endif %}
+
 <section class="op-stack" aria-labelledby="sales-heading">
   <h2 id="sales-heading">{{ self.text("sales") }}</h2>
   {% for sale in sales %}
@@ -157,8 +205,10 @@
   {% else %}
   <p>{{ self.text("too-few-sales") }}</p>
   {% endfor %}
+  {% if !valuation_enabled %}
   <h3>{{ self.text("game-stats") }}</h3>
   <p>{{ self.text("game-unavailable") }}</p>
+  {% endif %}
 </section>
 {% endif %}
 {% endif %}

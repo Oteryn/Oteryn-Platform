@@ -1,5 +1,6 @@
 //! Browser reads and account preferences for settled Platform sales.
 mod store;
+mod valuation;
 
 use askama::Template;
 use axum::{
@@ -14,7 +15,7 @@ use oteryn_web::{
     ratelimit::{self, ClientSource, Keys, NamedPolicy, RateLimiter},
     session::{BrowserSession, SessionLayer},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -38,7 +39,7 @@ pub fn router(pool: PgPool, origin: &str) -> Router {
         .with_state(pool)
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Search {
     #[serde(flatten)]
@@ -47,6 +48,10 @@ struct Search {
     left: Option<Uuid>,
     right: Option<Uuid>,
     page: u16,
+    valuation_world: Option<Uuid>,
+    valuation_vocation: Option<i16>,
+    valuation_band: Option<i32>,
+    valuation_currency: Option<String>,
 }
 
 impl Search {
@@ -79,6 +84,9 @@ struct History<'a> {
     sales: Vec<Sale>,
     prices: Vec<Price>,
     account: Account,
+    valuation_enabled: bool,
+    worlds: Vec<valuation::World>,
+    valuation_result: Option<(&'static str, Option<Vec<String>>)>,
     message: &'static str,
     previous: Option<String>,
     next: Option<String>,
@@ -94,10 +102,21 @@ impl<'a> History<'a> {
             sales: vec![],
             prices: vec![],
             account: Account::default(),
+            valuation_enabled: false,
+            worlds: vec![],
+            valuation_result: None,
             message: "",
             previous: None,
             next: None,
         }
+    }
+
+    fn valuation_bands(&self) -> impl Iterator<Item = (i32, i32, i32)> {
+        valuation::bands()
+    }
+
+    fn vocation(&self, id: &i16) -> String {
+        self.text(&format!("valuation-vocation-{id}"))
     }
 
     fn text(&self, key: &str) -> String {
@@ -295,6 +314,20 @@ async fn load(
         page.prices = store::prices(&mut tx).await?;
     }
     tx.commit().await?;
+    if !page.own && std::env::var("OTERYN_BAZAAR_ENABLED").as_deref() == Ok("true") {
+        page.valuation_enabled = true;
+        page.worlds = valuation::worlds(pool).await?;
+        if let Some(cohort) = search.cohort()? {
+            if !page.worlds.iter().any(|world| world.id == cohort.world) {
+                return Err(Error::InvalidInput);
+            }
+            let day = time::OffsetDateTime::now_utc().date();
+            page.valuation_result = Some((
+                cohort.currency(),
+                valuation::daily(pool, &cohort, day).await?,
+            ));
+        }
+    }
     page.sales = sales;
     page.search = search;
     Ok(())

@@ -1,15 +1,13 @@
 //! Anonymous statistics over approved projections (G-7 revision 2, §§1 and 9).
 //!
-//! T59/T60 are not present in the contract base. `StatsSource` is their narrow read seam;
-//! no production adapter or route is installed. It must read settlement completion,
-//! current privacy authorization and recovery fences atomically, never raw snapshots or bids.
-//! No game commands, outbox dispatch, money mutations or retained caches are needed here.
-//!
-//! Provisional calculation bounds: at most 90 days and 10,000 observations, five
-//! samples per published cohort, similarity within ten percent of target level.
-//! These are conservative implementation choices, not an accepted public privacy
-//! policy. Production adapters must remain unavailable until that policy (including
-//! permitted cohorts and protection against differencing queries) is approved.
+//! Owner-approved character valuation policy (2026-12-06): completed auctions
+//! grouped by world, vocation, currency and a fixed, disjoint ±10% level band.
+//! Each UTC day uses the 90 days ending at UTC midnight. At least five sales
+//! are required. The rounded median and quartile bounds (two significant digits)
+//! or the insufficient-sample state are cached for that UTC day. Callers cannot
+//! change the level range, time window or inclusion of individual sales.
+//! The Bazaar flag gates the history adapter. The other projection-based
+//! statistics below have no production adapter.
 
 use crate::{Currency, Error};
 use std::{
@@ -19,9 +17,45 @@ use std::{
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
 
-/// Conservative suppression pending acceptance of G-7's public aggregation policy.
 const MIN_SAMPLES: usize = 5;
 const MAX_ROWS: usize = 10_000;
+
+// Consecutive integer bands never overlap. Levels in gaps are ineligible.
+pub(crate) const LEVEL_BANDS: &[i32] = &[
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 14, 18, 23, 29, 36, 45, 56, 70, 86, 106, 130, 160, 196, 240,
+    294, 360, 441, 540, 661, 809, 990, 1211, 1481, 1811, 2215, 2708, 3310, 4046, 4946,
+];
+
+pub(crate) fn band_bounds(centre: i32) -> Result<(i32, i32), Error> {
+    if LEVEL_BANDS.binary_search(&centre).is_err() {
+        return Err(Error::InvalidInput);
+    }
+    Ok(((centre * 9 + 9) / 10, centre * 11 / 10))
+}
+
+pub(crate) fn character_valuation(mut prices: Vec<i64>) -> Option<[String; 3]> {
+    if prices.len() < MIN_SAMPLES {
+        return None;
+    }
+    prices.sort_unstable();
+    let last = prices.len() - 1;
+    let median_twice = i128::from(prices[last / 2]) + i128::from(prices[prices.len() / 2]);
+    Some([
+        round_price(median_twice),
+        round_price(2 * i128::from(prices[last / 4])),
+        round_price(2 * i128::from(prices[last - last / 4])),
+    ])
+}
+
+fn round_price(twice: i128) -> String {
+    if twice < 20 && twice % 2 == 1 {
+        return format!("{}.5", twice / 2);
+    }
+    let digits = (twice / 2).ilog10();
+    let step = 10_i128.pow(digits.saturating_sub(1));
+    // Round the exact half-unit median once, with ties rounded up.
+    ((twice + step) / (2 * step) * step).to_string()
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatsFlags {
@@ -360,9 +394,8 @@ impl<S: StatsSource> BazaarStats<S> {
         Ok(result)
     }
 
-    /// Conservative similarity: same world/vocation and level within ten percent.
-    /// No skill/item premium is invented. Returned estimate is a cohort median,
-    /// not a guaranteed selling price. Missing approved character denies.
+    /// Projection-only analysis using a relative level comparison.
+    /// Public history valuations use the fixed bands and daily cache above.
     pub async fn estimate_character(
         &self,
         listing: Uuid,
