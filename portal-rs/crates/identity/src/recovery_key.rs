@@ -340,7 +340,7 @@ async fn key_digest<'e>(
     .await
 }
 
-fn validate_current(current: &str) -> Result<(), Error> {
+pub(crate) fn validate_current(current: &str) -> Result<(), Error> {
     if current.is_empty() || current.len() > 1024 {
         Err(Error::InvalidInput)
     } else {
@@ -405,7 +405,7 @@ impl Argon2Slot {
         Ok(Self(Arc::new(permit)))
     }
 
-    async fn run<T: Send + 'static>(
+    pub(crate) async fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, Error> {
@@ -471,11 +471,21 @@ pub async fn revoke_authorizations(
     conn: &mut PgConnection,
     id: AccountId,
 ) -> Result<(), sqlx::Error> {
-    for statement in [
-        "UPDATE account_password_resets SET used_at=coalesce(used_at,clock_timestamp()),updated_at=clock_timestamp(),
+    sqlx::query("UPDATE account_password_resets SET used_at=coalesce(used_at,clock_timestamp()),updated_at=clock_timestamp(),
             key_reissue_grant_hash=NULL,key_reissue_key_hash=NULL,key_reissue_expires_at=NULL,
             key_reissue_email=NULL,key_reissue_backup_verified_at=NULL
-         WHERE account_id=$1 AND (used_at IS NULL OR key_reissue_grant_hash IS NOT NULL)",
+         WHERE account_id=$1 AND (used_at IS NULL OR key_reissue_grant_hash IS NOT NULL)")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    revoke_sessions(conn, id).await
+}
+
+pub(crate) async fn revoke_sessions(
+    conn: &mut PgConnection,
+    id: AccountId,
+) -> Result<(), sqlx::Error> {
+    for statement in [
         "UPDATE oauth_authorization_codes SET revoked_at=now(),updated_at=now() WHERE account_id=$1 AND revoked_at IS NULL",
         "UPDATE oauth_token_families SET revoked_at=now(),updated_at=now() WHERE account_id=$1 AND revoked_at IS NULL",
         "UPDATE device_sessions SET revoked_at=coalesce(revoked_at,floor(extract(epoch FROM clock_timestamp()))::bigint),updated_at=now() WHERE account_id=$1",
