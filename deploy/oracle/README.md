@@ -888,8 +888,8 @@ signals and can report a full Oracle outage while the observer remains up.
    `docker compose -f deploy/oracle/monitoring.compose.yml logs discord`.
 
 Before activation, run `python3 deploy/oracle/monitoring/test_monitoring.py`
-with the pinned Prometheus and `promtool` version from the observer Compose file,
-plus `alertmanager`, `amtool`,
+with PyYAML installed and the pinned Prometheus and `promtool` version from the
+observer Compose file, plus `alertmanager`, `amtool`,
 `blackbox_exporter`, `caddy` and `openssl` on PATH. In the disposable observer drill,
 confirm firing and recovery, suppression of duplicate notifications,
 missing database and SMTP signals, and paging after the test origin is

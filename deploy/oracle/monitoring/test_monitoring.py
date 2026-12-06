@@ -1,4 +1,4 @@
-"""Run with the pinned monitoring tools and Caddy on PATH."""
+"""Run with PyYAML installed and the pinned monitoring tools and Caddy on PATH."""
 from contextlib import ExitStack, contextmanager, redirect_stderr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -247,7 +247,7 @@ class OperationalAlertRules(unittest.TestCase):
             ([('up{job="oracle_disk",instance="oracle"}', '1x7')], {'job': 'oracle_disk', 'instance': 'oracle'}),
         ]:
             expected = {
-                'exp_labels': {**labels, 'severity': 'critical', 'service': 'disk'},
+                'exp_labels': {**labels, 'severity': 'warning', 'service': 'disk'},
                 'exp_annotations': {
                     'summary': 'Oracle filesystem telemetry is missing or its private scrape is failing.',
                     'runbook_url': ('https://github.com/Oteryn/Oteryn-Platform/blob/main/'
@@ -276,6 +276,56 @@ class OperationalAlertRules(unittest.TestCase):
 
 
 class Monitoring(unittest.TestCase):
+    def test_discord_receiver_accepts_every_configured_rule(self):
+        import yaml
+
+        config = yaml.safe_load((HERE / 'prometheus.yml').read_text())
+        rules = {}
+        for pattern in config['rule_files']:
+            files = sorted(HERE.glob(pattern))
+            self.assertTrue(files, pattern)
+            for path in files:
+                for group in yaml.safe_load(path.read_text())['groups']:
+                    for rule in group['rules']:
+                        if 'alert' in rule:
+                            rules[rule['alert']] = rule
+
+        with server(discord.Receiver) as receiver, \
+             patch.object(discord, 'webhook_path', return_value='/api/webhooks/123/synthetic'), \
+             patch.object(discord.http.client, 'HTTPSConnection') as connect:
+            connect.return_value.getresponse.return_value.status = 204
+
+            def alert(rule_name, status):
+                rule = rules[rule_name]
+                return {'status': status, 'labels': rule['labels'], 'annotations': rule['annotations']}
+
+            def expect_delivery(alerts, expected):
+                connect.reset_mock()
+                body = json.dumps({'alerts': alerts}).encode()
+                self.assertEqual(request(receiver, '/notify', body=body)[0], 204)
+                connect.return_value.request.assert_called_once()
+                sent = json.loads(connect.return_value.request.call_args.args[2])
+                self.assertEqual(sent['content'].splitlines(), sorted(expected))
+                self.assertEqual(sent['allowed_mentions'], {'parse': []})
+
+            def line(alert):
+                labels = alert['labels']
+                return f"[{alert['status']} / {labels['severity']}] {labels['service']} — {alert['annotations']['summary']}"
+
+            for status in ('firing', 'resolved'):
+                for name in rules:
+                    with self.subTest(rule=name, status=status):
+                        valid = alert(name, status)
+                        expect_delivery([valid], [line(valid)])
+
+                valid = [alert(name, status) for name in
+                         ('PortalUnavailable', 'PortalDatabaseUnavailable', 'PortalPaymentWebhookFailures')]
+                for bad in (None, {'status': status},
+                            {**valid[0], 'labels': {'severity': 'critical', 'service': 'unknown'}},
+                            {**valid[0], 'annotations': {'summary': 'x' * 161}}):
+                    with self.subTest(status=status, invalid_alert=bad):
+                        expect_delivery([valid[0], bad, *valid[1:]], [line(item) for item in valid])
+
     def test_discord_receiver_validates_input_and_redacts_delivery_failures(self):
         alert = {'status': 'firing', 'labels': {'severity': 'critical', 'service': 'worker',
                                               'instance': 'discard-private-host'},
@@ -298,7 +348,8 @@ class Monitoring(unittest.TestCase):
                     'content': '[firing / critical] worker — Worker stalled.',
                     'allowed_mentions': {'parse': []},
                 })
-                for bad in (b'{}', b'{"alerts":[]}', b'x' * (discord.MAX_BODY + 1)):
+                for bad in (b'{}', b'{"alerts":[]}', b'{"alerts":[null]}', b'{"alerts":{}}',
+                            b'x' * (discord.MAX_BODY + 1)):
                     self.assertEqual(request(receiver, '/notify', body=bad)[0], 400)
                 self.assertEqual(request(receiver, '/elsewhere', body=body)[0], 404)
                 self.assertEqual(connect.call_count, 1)

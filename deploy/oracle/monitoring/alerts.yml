@@ -85,7 +85,7 @@ groups:
               and node_filesystem_size_bytes{job="oracle_disk"} > 0))
         for: 2m
         labels:
-          severity: critical
+          severity: warning
           service: disk
         annotations:
           summary: Oracle filesystem telemetry is missing or its private scrape is failing.
