@@ -1009,12 +1009,15 @@ impl oteryn_db::outbox::Cleanup for MfaCleanup {
 }
 
 /// Authoritative non-secret enrollment fact for account security assessment.
-pub async fn confirmed(pool: &PgPool, id: AccountId) -> Result<bool, sqlx::Error> {
+pub async fn confirmed<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: AccountId,
+) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM account_mfa_totp WHERE account_id=$1 AND confirmed)",
     )
     .bind(id)
-    .fetch_one(pool)
+    .fetch_one(db)
     .await
 }
 

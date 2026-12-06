@@ -1,6 +1,6 @@
 //! Credential changes serialize on the account row. Authentication adapters must apply
 //! CSRF and rate limits before calling this API; no account ID is accepted from a form.
-use crate::{AccountId, password};
+use crate::{AccountId, mfa, password};
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction, types::time::OffsetDateTime};
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -142,6 +142,30 @@ impl Credentials {
         tx.commit().await?;
         Ok(Outcome::Changed)
     }
+    /// Verify sudo factors under the account lock held by `authenticated`.
+    /// The caller commits TOTP consumption together with session rotation.
+    pub async fn verify_sudo(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        account: AccountId,
+        current_password: String,
+        password_hash: String,
+        totp: Option<&str>,
+    ) -> Result<bool, sqlx::Error> {
+        if !verify(current_password, password_hash).await? {
+            return Ok(false);
+        }
+        if !mfa::confirmed(&mut **tx, account).await? {
+            return Ok(true);
+        }
+        let Some(code) = totp else {
+            return Ok(false);
+        };
+        mfa::Mfa::configured(self.pool.clone())?
+            .verify_totp_in_connection(tx, account, code)
+            .await
+    }
+
     /// Returns the authenticated account only for a live, recently confirmed session.
     pub async fn require_sudo(
         &self,
@@ -163,7 +187,7 @@ pub async fn sudo_account<'e>(
             .bind(session_hash).fetch_optional(db).await
 }
 
-/// Record the successful password confirmation inside the session rotation transaction.
+/// Record the successful sudo confirmation inside the session rotation transaction.
 pub async fn record_sudo_confirmation(
     tx: &mut Transaction<'_, Postgres>,
     account: AccountId,

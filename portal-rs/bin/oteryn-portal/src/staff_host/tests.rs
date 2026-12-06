@@ -295,8 +295,9 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?
         .ok_or("enrollment")?;
     let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?
-        .generate(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let code = totp.generate(now.saturating_sub(30));
     let codes = mfa
         .confirm(account, "test password", &code)
         .await?
@@ -365,7 +366,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?;
     assert_eq!(admin.status(), StatusCode::OK);
     staff_links_use_public_origin(&app, pool, account, &cookie).await?;
-    let cookie = postgres_staff_sanction_confirmation(&app, pool, account, cookie).await?;
+    let cookie = postgres_staff_sanction_confirmation(&app, pool, account, cookie, &totp).await?;
     let admin = app
         .clone()
         .oneshot(
@@ -546,6 +547,7 @@ async fn postgres_staff_sanction_confirmation(
     pool: &PgPool,
     account: uuid::Uuid,
     mut cookie: String,
+    totp: &totp_rs::TOTP,
 ) -> TestResult<String> {
     let (target, report): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
         "WITH subject AS (
@@ -578,6 +580,7 @@ async fn postgres_staff_sanction_confirmation(
             .body(Body::from(body))
     };
     let mut review = None;
+    let mut previous_code = None;
     for lang in ["en", "pl"] {
         let path = "/admin/console/sanctions";
         let detail = match review {
@@ -596,14 +599,26 @@ async fn postgres_staff_sanction_confirmation(
         assert_eq!(page.status(), StatusCode::OK);
         let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
         let csrf = csrf_token(&html)?;
-        let data = |password| {
-            serde_urlencoded::to_string([("_csrf", csrf), ("current_password", password)])
+        assert!(html.contains("name=\"totp\""));
+        let data = |password, code| {
+            let mut fields = vec![("_csrf", csrf), ("current_password", password)];
+            if let Some(code) = code {
+                fields.push(("totp", code));
+            }
+            serde_urlencoded::to_string(fields)
         };
-        let refused = app
-            .clone()
-            .oneshot(post(&confirmation, &cookie, data("wrong")?)?)
-            .await?;
-        assert_eq!(refused.headers()[header::LOCATION], confirmation);
+        for (password, code) in [
+            ("wrong", None),
+            ("test password", previous_code.as_deref()),
+            ("test password", Some("invalid")),
+        ] {
+            let refused = app
+                .clone()
+                .oneshot(post(&confirmation, &cookie, data(password, code)?)?)
+                .await?;
+            assert_eq!(refused.headers()[header::LOCATION], confirmation);
+            assert!(refused.headers().get(header::SET_COOKIE).is_none());
+        }
         for denied in [
             "/en/account/sudo?return_to=export",
             "/en/account/sudo?return_to=sanction-reviews&review=invalid",
@@ -613,10 +628,17 @@ async fn postgres_staff_sanction_confirmation(
                 StatusCode::NOT_FOUND
             );
         }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let code = totp.generate(now + if previous_code.is_some() { 30 } else { 0 });
         let confirmed = app
             .clone()
-            .oneshot(post(&confirmation, &cookie, data("test password")?)?)
+            .oneshot(post(
+                &confirmation,
+                &cookie,
+                data("test password", Some(&code))?,
+            )?)
             .await?;
+        previous_code = Some(code);
         assert_eq!(confirmed.status(), StatusCode::FOUND);
         assert_eq!(confirmed.headers()[header::LOCATION], detail);
         let rotated = session_cookie(&confirmed)?;

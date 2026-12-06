@@ -90,9 +90,9 @@ export async function seededAccount(lang) {
 
 export async function seededMfaAccount(lang) {
  const account = await seededAccount(lang);
- const {recoveryCodes} = await seed('account-mfa', {accountId: account.id, password: account.password});
+ const {recoveryCodes, totpSecret} = await seed('account-mfa', {accountId: account.id, password: account.password});
  expect(recoveryCodes.length, 'MFA seed issued the recovery codes').toBe(8);
- return {...account, recoveryCode: recoveryCodes[0]};
+ return {...account, recoveryCode: recoveryCodes[0], totpSecret};
 }
 
 async function postSessionForm(page, route, fields) {
@@ -124,9 +124,12 @@ export async function seededLogin(page, lang, account) {
 }
 
 export async function seededSudo(page, lang, account) {
- const result = await postSessionForm(page, `/${lang}/account/sudo`, {
-   current_password: account.password,
- });
+ const fields = {current_password: account.password};
+ if (account.totpSecret) {
+   const totp = new OTPAuth.TOTP({secret: account.totpSecret, algorithm: 'SHA1', digits: 6, period: 30});
+   fields.totp = totp.generate();
+ }
+ const result = await postSessionForm(page, `/${lang}/account/sudo`, fields);
  expect(result.status()).toBe(302);
  expect(result.headers().location).toBe(`/${lang}/account/security`);
 }
