@@ -714,6 +714,7 @@
         "_csrf",
         "submission",
         "alert_id",
+        "lang",
         "subject",
         "summary"
       ],
@@ -722,7 +723,7 @@
       ]
     },
     {
-      "source": "templates/admin/integrity_alerts.html:30",
+      "source": "templates/admin/integrity_alerts.html:31",
       "ordinal": 1,
       "action": "/console/integrity/alerts/{{ alert.id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -6344,7 +6345,7 @@
       "route": "/console/commands",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:28",
+          "source": "crates/admin/src/console/commands.rs:26",
           "handler": "preview"
         }
       ]
@@ -6364,7 +6365,7 @@
       "route": "/console/commands/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:33",
+          "source": "crates/admin/src/console/commands.rs:31",
           "handler": "advance"
         }
       ]
@@ -6374,7 +6375,7 @@
       "route": "/console/commands/{id}/sudo",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:34",
+          "source": "crates/admin/src/console/commands.rs:32",
           "handler": "sudo"
         }
       ]
@@ -6434,7 +6435,7 @@
       "route": "/console/integrity/commands",
       "sources": [
         {
-          "source": "crates/admin/src/console/commands.rs:29",
+          "source": "crates/admin/src/console/commands.rs:27",
           "handler": "typed_preview"
         }
       ]

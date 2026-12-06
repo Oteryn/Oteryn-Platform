@@ -76,14 +76,6 @@ impl StoredChannel {
         Ok(targets)
     }
 
-    pub(in crate::console) async fn global_alerts_ready(&self) -> bool {
-        self.signer.is_some()
-            && self
-                .phase2_owner("ops.alerts.list", &control::Target::default())
-                .await
-                .is_ok()
-    }
-
     async fn phase2_owner(
         &self,
         operation: &str,

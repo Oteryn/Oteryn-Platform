@@ -2044,7 +2044,7 @@
     "line": 12,
     "action": "/console/commands/history",
     "method": "GET",
-    "route_pattern": "/console/commands/{id}",
+    "route_pattern": "/console/commands/history",
     "crate": "admin",
     "fields": [
       "actor",
@@ -2467,6 +2467,7 @@
     "fields": [
       "_csrf",
       "alert_id",
+      "lang",
       "subject",
       "submission",
       "summary"
@@ -2477,7 +2478,7 @@
   },
   {
     "template": "templates/admin/integrity_alerts.html",
-    "line": 30,
+    "line": 31,
     "action": "/console/integrity/alerts/{id}",
     "method": "POST",
     "route_pattern": "/console/integrity/alerts/{id}",

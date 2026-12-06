@@ -386,6 +386,8 @@ struct Open {
     subject: String,
     summary: String,
     alert_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lang: Option<String>,
 }
 
 async fn open(
@@ -394,6 +396,13 @@ async fn open(
     Extension(_): Extension<oteryn_web::csrf::Verified>,
     Form(form): Form<Open>,
 ) -> Result<Response> {
+    if form
+        .lang
+        .as_deref()
+        .is_some_and(|locale| !matches!(locale, "en" | "pl"))
+    {
+        return Err(INVALID);
+    }
     let mut tx = state.transaction(actor, MANAGE, &[]).await?;
     if let Some(response) = replay(&mut tx, actor, form.submission, ROOT, &form).await? {
         return Ok(response);
@@ -422,15 +431,12 @@ async fn open(
         ),
     )
     .await?;
-    finish_mutation(
-        tx,
-        actor,
-        form.submission,
-        ROOT,
-        &form,
-        &format!("{ROOT}/cases/{id}"),
-    )
-    .await
+    let mut location = format!("{ROOT}/cases/{id}");
+    if let Some(locale) = &form.lang {
+        location.push_str("?lang=");
+        location.push_str(locale);
+    }
+    finish_mutation(tx, actor, form.submission, ROOT, &form, &location).await
 }
 
 #[derive(Template)]
@@ -489,7 +495,14 @@ async fn case(
         entries,
         next,
         csrf: csrf(&session).await?,
-        lang: oteryn_web::negotiate(&headers).code(),
+        lang: lang(
+            &headers,
+            None,
+            &Selection {
+                lang: history.lang,
+                ..Selection::default()
+            },
+        ),
     };
     audit(
         &mut tx,
@@ -675,6 +688,7 @@ struct Watchlist {
 #[derive(Deserialize)]
 struct History {
     before: Option<Uuid>,
+    lang: Option<String>,
 }
 
 async fn watchlist(

@@ -464,22 +464,36 @@ async fn write_admin_agent_metrics(
     {
         return Ok(());
     }
-    let agents: Vec<(String, f64)> = sqlx::query_as(
-        "SELECT agent_id,
-                extract(epoch FROM statement_timestamp() - last_seen_at)::float8
-         FROM admin_control_agents WHERE isfinite(last_seen_at)
-         ORDER BY agent_id LIMIT 1024",
+    let threshold = admin_agent_lost_after_seconds();
+    // Use the same scrape snapshot and timestamp for the aggregate and per-agent signals.
+    let (lost, unreported, ids, ages): (i64, i64, Vec<String>, Vec<f64>) = sqlx::query_as(
+        "WITH reported AS (
+             SELECT agent_id,
+                    extract(epoch FROM statement_timestamp() - last_seen_at)::float8 AS age
+             FROM admin_control_agents WHERE isfinite(last_seen_at)
+             ORDER BY agent_id LIMIT 1024
+         )
+         SELECT count(*), count(*) FILTER (WHERE reported.agent_id IS NULL),
+                ARRAY(SELECT agent_id FROM reported ORDER BY agent_id),
+                ARRAY(SELECT age FROM reported ORDER BY agent_id)
+         FROM admin_control_agents AS agent LEFT JOIN reported USING (agent_id)
+         WHERE agent.last_seen_at <= statement_timestamp() - make_interval(secs => $1)
+            OR agent.last_seen_at > statement_timestamp()",
     )
-    .fetch_all(&mut **tx)
+    .bind(f64::from(threshold))
+    .fetch_one(&mut **tx)
     .await?;
     let _ = writeln!(
         output,
-        "# TYPE portal_admin_agent_contact_age_seconds gauge\n\
+        "# TYPE portal_admin_control_agents_lost gauge\n\
+         portal_admin_control_agents_lost {lost}\n\
+         # TYPE portal_admin_control_agents_lost_unreported gauge\n\
+         portal_admin_control_agents_lost_unreported {unreported}\n\
+         # TYPE portal_admin_agent_contact_age_seconds gauge\n\
          # TYPE portal_admin_agent_lost_after_seconds gauge\n\
-         portal_admin_agent_lost_after_seconds {}",
-        admin_agent_lost_after_seconds(),
+         portal_admin_agent_lost_after_seconds {threshold}",
     );
-    for (agent, age) in agents {
+    for (agent, age) in ids.into_iter().zip(ages) {
         let _ = writeln!(
             output,
             "portal_admin_agent_contact_age_seconds{{agent_id=\"{}\"}} {age}",
@@ -506,22 +520,6 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
         )
         .fetch_one(&mut *tx)
         .await?;
-    let agent_lost = if std::env::var("PORTAL_ADMIN_CONTROL_ENABLED").as_deref() == Ok("true")
-        && std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true")
-    {
-        Some(
-            sqlx::query_scalar::<_, i64>(
-                "SELECT count(*) FROM admin_control_agents
-             WHERE last_seen_at <= statement_timestamp() - make_interval(secs => $1)
-                OR last_seen_at > statement_timestamp()",
-            )
-            .bind(f64::from(admin_agent_lost_after_seconds()))
-            .fetch_one(&mut *tx)
-            .await?,
-        )
-    } else {
-        None
-    };
     let mut agents = String::new();
     write_admin_agent_metrics(&mut tx, &mut agents).await?;
     tx.commit().await?;
@@ -542,12 +540,6 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
          # TYPE portal_mail_outbox_backlog gauge\nportal_mail_outbox_backlog {mail}",
         pending + running,
     );
-    if let Some(count) = agent_lost {
-        let _ = writeln!(
-            output,
-            "# TYPE portal_admin_control_agents_lost gauge\nportal_admin_control_agents_lost {count}"
-        );
-    }
     output.push_str(&agents);
     Ok(output)
 }

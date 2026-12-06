@@ -890,6 +890,13 @@ missing database and SMTP signals, and paging after the test origin is
 stopped. On the installed observer, confirm the owner receives a controlled
 test notification in the intended Discord channel.
 
+`PortalAdminAgentLost` fires per agent when contact age reaches
+`PORTAL_ADMIN_CONTROL_AGENT_LOST_AFTER_SECONDS` (default 30 seconds) or is
+negative. `PortalAdminControlAgentLost` covers lost agents omitted from the
+bounded per-agent metrics, even when the same scrape also reports fresh and
+stale agents. For older exporters, the aggregate count is used when the
+target exports only the aggregate signal.
+
 ### Rust application deployment
 
 The retained `/opt/oteryn-oracle` composition below (`public-platform.compose.yml`)

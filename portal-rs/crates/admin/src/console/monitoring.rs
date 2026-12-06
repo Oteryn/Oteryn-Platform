@@ -452,16 +452,12 @@ async fn page<P: Permissions>(
                             ),
                         )),
                         None if report == Report::Alerts => {
-                            Some(("global".to_owned(), text(language, "report-alerts")))
+                            Some(("global".to_owned(), text(language, "report-global-alerts")))
                         }
                         _ => None,
                     }
                 })
                 .collect();
-        }
-        if report == Report::Alerts && console.channel.global_alerts_ready().await {
-            page.targets
-                .insert(0, ("global".into(), text(language, "report-global-alerts")));
         }
         if !page.targets.is_empty() {
             let session = session.ok_or_else(|| Error::Denied.into_response())?;

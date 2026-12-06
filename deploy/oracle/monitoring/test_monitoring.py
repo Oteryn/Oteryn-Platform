@@ -326,6 +326,60 @@ tests:
 
 
 class AlertRuleTest(unittest.TestCase):
+    def test_admin_control_agent_lost_falls_back_for_unreported_agents(self):
+        with TemporaryDirectory() as directory:
+            case = Path(directory) / 'agent-lost-mixed.yml'
+            case.write_text(f"""\
+rule_files:
+  - {HERE / 'alerts.yml'}
+evaluation_interval: 10s
+tests:
+  - interval: 10s
+    input_series:
+      - series: 'portal_admin_agent_contact_age_seconds{{job="portal",instance="staff",agent_id="fresh"}}'
+        values: '30+0x3'
+      - series: 'portal_admin_agent_contact_age_seconds{{job="portal",instance="staff",agent_id="stale"}}'
+        values: '40 50 60 70'
+      - series: 'portal_admin_agent_lost_after_seconds{{job="portal",instance="staff"}}'
+        values: '40+0x3'
+      - series: 'portal_admin_control_agents_lost{{job="portal",instance="staff"}}'
+        values: '1 2 2 1'
+      - series: 'portal_admin_control_agents_lost_unreported{{job="portal",instance="staff"}}'
+        values: '0 0 1 0'
+    alert_rule_test:
+      - eval_time: 0s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+      - eval_time: 10s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+      - eval_time: 20s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts:
+          - exp_labels:
+              job: portal
+              instance: staff
+              severity: warning
+              service: admin-control
+            exp_annotations:
+              summary: A registered Game admin control agent has lost contact.
+      - eval_time: 20s
+        alertname: PortalAdminAgentLost
+        exp_alerts:
+          - exp_labels:
+              job: portal
+              instance: staff
+              agent_id: stale
+              severity: warning
+              service: portal
+            exp_annotations:
+              summary: Game admin agent stale has lost contact or reported an invalid contact time.
+      - eval_time: 30s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+""")
+            subprocess.run(['promtool', 'test', 'rules', case], check=True)
+
     def test_admin_agent_lost_fires_at_configured_threshold_and_resolves_on_contact(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

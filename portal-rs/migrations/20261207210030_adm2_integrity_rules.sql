@@ -34,6 +34,8 @@ CREATE INDEX IF NOT EXISTS admin_integrity_alerts_idx
 
 ALTER TABLE admin_integrity_cases ADD COLUMN IF NOT EXISTS alert_id uuid
     REFERENCES admin_integrity_evaluations(id);
+CREATE INDEX IF NOT EXISTS admin_integrity_cases_alert_idx
+    ON admin_integrity_cases (alert_id);
 
 WITH templates(id, kind, name, threshold, window_days) AS (VALUES
     ('0193e000-0000-7000-8000-000000002301'::uuid, 'item_supply', 'Daily item supply increase', 50, 1),

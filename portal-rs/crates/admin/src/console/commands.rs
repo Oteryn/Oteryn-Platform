@@ -12,6 +12,7 @@ mod typed;
 
 type CommandResponse = Result<Response, StatusCode>;
 const ROOT: &str = "/console/commands";
+pub(super) const HISTORY: &str = "/console/commands/history";
 
 pub(super) fn routes(enabled: bool, channel: &StoredChannel) -> Router {
     if !enabled || channel.store.enabled().is_err() {
@@ -21,10 +22,7 @@ pub(super) fn routes(enabled: bool, channel: &StoredChannel) -> Router {
     super::character_actions::routes(&state).merge(
         Router::new()
             .merge(typed::routes())
-            .route(
-                super::command_history::PATH,
-                get(super::command_history::page),
-            )
+            .route(HISTORY, get(super::command_history::page))
             .route(ROOT, get(index).post(preview))
             .route(
                 "/console/integrity/commands",

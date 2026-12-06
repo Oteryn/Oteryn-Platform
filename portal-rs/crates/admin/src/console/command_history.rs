@@ -1,8 +1,6 @@
 use super::*;
 use crate::control::commands::Commands;
 
-pub(super) const PATH: &str = "/console/commands/history";
-
 #[derive(Deserialize)]
 pub(super) struct Filters {
     lang: Option<String>,

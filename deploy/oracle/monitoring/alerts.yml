@@ -48,13 +48,13 @@ groups:
 
       - alert: PortalAdminControlAgentLost
         expr: |
-          portal_admin_control_agents_lost{job="portal"} > on (job, instance) (
-            count by (job, instance) (
-              portal_admin_agent_contact_age_seconds{job="portal"} >= on (job, instance) group_left
-                portal_admin_agent_lost_after_seconds{job="portal"}
-              or portal_admin_agent_contact_age_seconds{job="portal"} < 0
+          portal_admin_control_agents_lost_unreported{job="portal"} > 0
+          or (
+            portal_admin_control_agents_lost{job="portal"} > 0
+            unless on (job, instance) (
+              portal_admin_control_agents_lost_unreported{job="portal"}
+              or portal_admin_agent_contact_age_seconds{job="portal"}
             )
-            or on (job, instance) (0 * portal_admin_control_agents_lost{job="portal"})
           )
         labels:
           severity: warning

@@ -2214,7 +2214,7 @@ async fn adm2_ops_history_requires_both_flags() -> Result<(), Box<dyn std::error
         };
         let router = super::super::configured_routes(pool.clone(), console, channel);
         let response = router
-            .oneshot(Request::get(super::super::command_history::PATH).body(Body::empty())?)
+            .oneshot(Request::get(super::super::commands::HISTORY).body(Body::empty())?)
             .await?;
         assert!(matches!(
             response.status(),

@@ -494,7 +494,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
 pub(crate) fn command_view_test_routes(service: crate::control::commands::Commands) -> Router {
     capabilities::routes(true, service.clone()).merge(
         Router::new()
-            .route(command_history::PATH, get(command_history::page))
+            .route(commands::HISTORY, get(command_history::page))
             .with_state(service),
     )
 }

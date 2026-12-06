@@ -50,5 +50,5 @@
   <li>{{ entry.created_at }} · {{ entry.actor }} ·
   {% if entry.kind == "note" %}{{ entry.value }}{% else %}<a href="{{ entry.link() }}">{{ entry.kind }} · {{ entry.value }}</a>{% endif %}</li>
 {% else %}<li>No entries</li>{% endfor %}</ul>
-{% if let Some(next) = next %}<a rel="next" href="?before={{ next }}">Older entries</a>{% endif %}
+{% if let Some(next) = next %}<a rel="next" href="?before={{ next }}&amp;lang={{ lang }}">Older entries</a>{% endif %}
 {% endblock %}

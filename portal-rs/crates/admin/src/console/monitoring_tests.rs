@@ -428,6 +428,7 @@ async fn postgres_report_unscoped_alert_delivery_view_audit_and_handover() -> Te
         let html = std::str::from_utf8(&html)?;
         assert!(html.contains("name=\"continuation\""));
         assert!(html.contains(">Partial<"));
+        assert_eq!(html.matches("<option value=\"global\">").count(), 1);
     }
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE action='console.viewed'

@@ -47,6 +47,7 @@ fn adm2_integrity_rendered_alert_case_form_decodes()
     let form: Open = serde_urlencoded::from_str(&body)?;
     assert_eq!(form._csrf, "test");
     assert_eq!(form.alert_id, Some(id));
+    assert_eq!(form.lang.as_deref(), Some("en"));
     assert_eq!(form.subject, "character:42");
     assert_eq!(form.summary, "Escalation");
     assert_eq!(form.submission.get_version_num(), 7);
@@ -515,7 +516,7 @@ async fn postgres_active_alert_can_open_audited_case(
     let alerts = app
         .clone()
         .oneshot(
-            Request::get("/console/integrity/alerts")
+            Request::get("/console/integrity/alerts?lang=en")
                 .header(header::COOKIE, cookie)
                 .body(Body::empty())?,
         )
@@ -539,10 +540,20 @@ async fn postgres_active_alert_can_open_audited_case(
         .bind(active)
         .fetch_one(pool)
         .await?;
-    assert_eq!(
-        result.headers()[header::LOCATION],
-        format!("{ROOT}/cases/{case}")
-    );
+    let location = format!("{ROOT}/cases/{case}?lang=en");
+    assert_eq!(result.headers()[header::LOCATION], location);
+    let detail = app
+        .clone()
+        .oneshot(
+            Request::get(location)
+                .header(header::COOKIE, cookie)
+                .header(header::ACCEPT_LANGUAGE, "pl")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(detail.status(), StatusCode::OK);
+    let html = axum::body::to_bytes(detail.into_body(), 256 * 1024).await?;
+    assert!(std::str::from_utf8(&html)?.contains("Originating integrity alert"));
     let audited: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM audit_log WHERE action='console.integrity.case.opened'
          AND after->>'case_id'=$1 AND after->>'alert_id'=$2)",
