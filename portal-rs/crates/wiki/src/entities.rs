@@ -9,9 +9,10 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::get,
 };
-use oteryn_world::{Entity, WorldOptions, WorldStore};
+use oteryn_world::{Entity, WorldOptions, WorldStore, sprites::public as sprites};
 use serde::Deserialize;
 use sqlx::PgPool;
+use std::{collections::HashMap, path::PathBuf};
 
 use crate::{
     domain::{self, ENTITY_KINDS as KINDS},
@@ -40,6 +41,7 @@ pub struct EntityState {
     enabled: bool,
     catalog: Option<oteryn_world::catalog::CatalogStore>,
     delivery: bool,
+    static_dir: PathBuf,
 }
 impl EntityState {
     pub fn new(pool: PgPool, enabled: bool) -> Self {
@@ -49,6 +51,7 @@ impl EntityState {
             enabled,
             catalog: None,
             delivery: false,
+            static_dir: sprites::configured_static_dir(),
         }
     }
     pub fn configured(pool: PgPool, ready: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
@@ -135,6 +138,46 @@ impl EntityState {
                 .get_entity(kind, key)
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE),
+        }
+    }
+
+    async fn thumbnails(&self, version: uuid::Uuid, rows: &mut [Row]) {
+        // Reviewed sprite mappings are part of the WorldStore publication.
+        if self.catalog.is_some() {
+            return;
+        }
+        let Ok(Some(report)) = self.world.import_report(version).await else {
+            return;
+        };
+        if report.status != oteryn_world::VersionStatus::Ready {
+            return;
+        }
+        for kind in ["Item", "Creature", "NPC"] {
+            let Some((family, _)) = sprites::mapping_family(kind) else {
+                continue;
+            };
+            let keys: Vec<_> = rows
+                .iter()
+                .filter(|r| r.kind == kind)
+                .map(|r| r.key.as_str())
+                .collect();
+            if keys.is_empty() {
+                continue;
+            }
+            let mappings = self
+                .world
+                .get_entities(family, &keys)
+                .await
+                .unwrap_or_default();
+            let urls = sprites::entity_urls(
+                &self.static_dir,
+                &report.source_commit,
+                version,
+                kind,
+                &mappings,
+            )
+            .await;
+            apply_thumbnails(rows, kind, &urls);
         }
     }
 
@@ -371,6 +414,9 @@ fn name(entity: &Entity, lang: &str) -> String {
     entity.key.clone()
 }
 struct Row {
+    kind: String,
+    key: String,
+    thumbnail: Option<String>,
     title: String,
     href: String,
     category: String,
@@ -378,6 +424,9 @@ struct Row {
 }
 fn row(entity: &Entity, lang: &str) -> Row {
     Row {
+        kind: entity.kind.clone(),
+        key: entity.key.clone(),
+        thumbnail: None,
         title: name(entity, lang),
         href: format!(
             "/{lang}/wiki/{}/{}",
@@ -388,6 +437,18 @@ fn row(entity: &Entity, lang: &str) -> Row {
         classification: scalar(body(entity), "classification").into(),
     }
 }
+fn apply_thumbnails(rows: &mut [Row], kind: &str, urls: &HashMap<String, String>) {
+    for row in rows.iter_mut().filter(|row| row.kind == kind) {
+        row.thumbnail = urls.get(&row.key).cloned();
+    }
+}
+
+impl Row {
+    fn has_sprite_family(&self) -> bool {
+        sprites::mapping_family(&self.kind).is_some()
+    }
+}
+
 #[derive(Template)]
 #[template(path = "wiki/entities_list.html", config = "wiki_askama.toml")]
 struct Listing {
@@ -530,7 +591,10 @@ async fn listing(
     } else {
         0
     };
-    let rows = rows.into_iter().skip(start).take(PAGE_SIZE).collect();
+    let mut rows: Vec<_> = rows.into_iter().skip(start).take(PAGE_SIZE).collect();
+    if let Some(active) = version.filter(|_| rows.iter().any(Row::has_sprite_family)) {
+        state.thumbnails(active, &mut rows).await;
+    }
     let repo = PublicRepository::new(state.pool.clone());
     let scope = version
         .filter(|_| filtered)
@@ -565,7 +629,9 @@ async fn listing(
     } else {
         false
     };
-    if filtered && state.active_version_id().await.ok().flatten() != version {
+    if (filtered || rows.iter().any(|row| row.thumbnail.is_some()))
+        && state.active_version_id().await.ok().flatten() != version
+    {
         return error(StatusCode::SERVICE_UNAVAILABLE, lang);
     }
     let next = if more_guides { number + 1 } else { next };
@@ -756,6 +822,7 @@ async fn dispatch_listing(
 #[derive(Template)]
 #[template(path = "wiki/entity.html", config = "wiki_askama.toml")]
 struct Detail {
+    entity: Row,
     delivery_link: Option<String>,
     lang: &'static str,
     title: String,
@@ -858,17 +925,24 @@ async fn detail(
         Ok(_) | Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     };
     let delivery_link = state.delivery_link(lang, kind, &entity).await;
-    // Recheck after editorial and delivery I/O so a world switch or visibility denial cannot mix versions.
+    let mut card = row(&entity, lang);
+    if card.has_sprite_family() {
+        state
+            .thumbnails(entity.version_id, std::slice::from_mut(&mut card))
+            .await;
+    }
+    // Recheck after editorial, thumbnail and delivery I/O so a world switch or visibility denial cannot mix versions.
     match state.get_entity(world_kind(kind), key).await {
         Ok(Some(current)) if current.version_id == entity.version_id => {}
         Ok(None) => return error(StatusCode::NOT_FOUND, lang),
         _ => return error(StatusCode::SERVICE_UNAVAILABLE, lang),
     }
     render(Detail {
+        title: card.title.clone(),
+        entity: card,
         route: format!("/wiki/{kind}/{}", segment(key)),
         suffix: "",
         lang,
-        title: name(&entity, lang),
         kind: kind.into(),
         key: key.into(),
         version: entity.version_id.to_string(),

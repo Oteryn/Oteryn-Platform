@@ -4,6 +4,7 @@
   if (!view) return;
   const data = JSON.parse(view.dataset.map);
   const wikiNpcs = new Set(data.wiki_npcs);
+  const npcThumbnails = new Map(Object.entries(data.npc_thumbnails ?? {}));
   const lang = document.documentElement.lang;
   const atlasPath = `/${lang}/atlas`;
   const pathCoordinates = location.pathname.split('/').length === 6;
@@ -59,8 +60,28 @@
       markersShown = markers.checked;
     }
     if (markers.checked) for (const marker of data.markers.filter(mk => mk.floor === z)) {
-      ctx.fillStyle = '#ffdc78'; ctx.beginPath();
-      ctx.arc((marker.x-m.bounds.min_x)/scale-left,(marker.y-m.bounds.min_y)/scale-top,6,0,2*Math.PI); ctx.fill();
+      const mx = (marker.x - m.bounds.min_x) / scale - left;
+      const my = (marker.y - m.bounds.min_y) / scale - top;
+      if (mx >= -16 && mx <= canvas.width + 16 && my >= -16 && my <= canvas.height + 16) {
+        const url = npcThumbnails.get(marker.entity_key);
+        if (url && !cache.has(url)) {
+          const image = new Image();
+          cache.set(url, image);
+          image.onload = draw;
+          image.onerror = () => { cache.set(url, null); draw(); };
+          image.src = url;
+        }
+        const image = cache.get(url);
+        if (image?.complete && image.naturalWidth) {
+          const scale = 32 / Math.max(image.naturalWidth, image.naturalHeight);
+          const width = image.naturalWidth * scale;
+          const height = image.naturalHeight * scale;
+          ctx.drawImage(image, mx - width / 2, my - height / 2, width, height);
+        } else {
+          ctx.fillStyle = '#ffdc78'; ctx.beginPath();
+          ctx.arc(mx, my, 6, 0, 2 * Math.PI); ctx.fill();
+        }
+      }
       if (updateMarkerList) {
         const li = document.createElement('li');
         const label = `${marker.entity_key} (${marker.x}, ${marker.y}, ${marker.floor})`;

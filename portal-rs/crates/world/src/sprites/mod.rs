@@ -3,6 +3,7 @@
 //! Creatures use the first standing group, phase zero, south, no addons/mount or tint.
 //! Colour masks are omitted, matching the game base-outfit reader. Activation is separate.
 mod proto;
+pub mod public;
 mod sheets;
 use image::{ExtendedColorType, RgbaImage, codecs::webp::WebPEncoder, imageops};
 use prost::Message;

@@ -1468,3 +1468,43 @@ async fn legacy_article_slug_reaches_the_site_fallback_with_or_without_catalogue
     db.close().await;
     Ok(())
 }
+
+#[test]
+fn t42_thumbnail_entity_card_renders_image_or_unavailable() -> Result<(), askama::Error> {
+    let entity = Entity {
+        version_id: Uuid::now_v7(),
+        kind: "Item".into(),
+        key: "lantern".into(),
+        data: json!({"name": "Lantern"}),
+    };
+    let mut page = Listing {
+        lang: "en",
+        filters: Filters::default(),
+        rows: vec![row(&entity, "en")],
+        guides: Vec::new(),
+        version: Some(entity.version_id.to_string()),
+        kinds: vec!["items"],
+        missing_kinds: Vec::new(),
+        partial: false,
+        suffix: String::new(),
+        next: 0,
+        title: "Items".into(),
+        route: "/wiki/items".into(),
+        per_type: true,
+    };
+    let url = "/static/world-sprites/validated-lantern.webp";
+    apply_thumbnails(
+        &mut page.rows,
+        "Item",
+        &HashMap::from([(entity.key, url.into())]),
+    );
+    let present = page.render()?;
+    assert!(present.contains(&format!("<img src=\"{url}\"")));
+    assert!(!present.contains(&t("en", "unavailable")));
+
+    apply_thumbnails(&mut page.rows, "Item", &HashMap::new());
+    let missing = page.render()?;
+    assert!(missing.contains(&t("en", "unavailable")));
+    assert!(!missing.contains("<img"));
+    Ok(())
+}
