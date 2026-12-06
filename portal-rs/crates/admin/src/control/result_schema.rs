@@ -250,7 +250,7 @@ pub(crate) fn analytics_filters_match(params: &Value, result: &Value) -> bool {
         })
 }
 
-pub(super) fn valid_operation_result(
+pub(crate) fn valid_operation_result(
     operation: &str,
     version: i32,
     params: &Value,
@@ -598,7 +598,12 @@ fn adm2_analytics_filter_instants_accept_equivalent_offsets() -> Result<(), serd
     result["filters"]["from"] = serde_json::json!(from.replace('Z', "+00:00"));
     assert_ne!(result["filters"]["from"], params["from"]);
     assert!(analytics_filters_match(params, &result));
-    assert!(valid_operation_result("analytics.query", 1, params, &result));
+    assert!(valid_operation_result(
+        "analytics.query",
+        1,
+        params,
+        &result
+    ));
     result["filters"]["from"] = serde_json::json!("2026-11-05T11:01:00Z");
     assert!(!analytics_filters_match(params, &result));
     Ok(())

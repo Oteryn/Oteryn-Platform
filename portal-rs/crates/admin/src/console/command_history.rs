@@ -102,6 +102,17 @@ pub(super) async fn page(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let mut rows: Vec<Row> = sqlx::query_as(include_str!("command_history.sql"))
+        .bind(context.account)
+        .bind(operations)
+        .bind(&operation)
+        .bind(actor_id)
+        .bind(&target)
+        .bind(&state)
+        .bind(filters.before)
+        .fetch_all(&commands.pool)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let next = if rows.len() > 50 {
         rows.truncate(50);
         let last = rows.last().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
