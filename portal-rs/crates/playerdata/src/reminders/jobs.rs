@@ -70,7 +70,7 @@ pub(super) async fn current_bazaar_push(
         .bind(listing)
         .execute(&mut **tx)
         .await?;
-    current_bazaar(tx, listing, intent.owner, ends_at_us).await
+    current_bazaar(tx, listing, intent.owner, ends_at_us, Channel::WebPush).await
 }
 
 #[derive(Template)]
@@ -109,7 +109,7 @@ impl Reminders {
                ON p.account_id=l.owner AND p.kind='bazaar' AND p.channel=$3
              LEFT JOIN pd_journal_push_subscriptions s ON s.account_id=l.owner AND $3='web_push'
              CROSS JOIN LATERAL (SELECT (extract(epoch FROM l.ends_at)*1000000)::bigint AS ends_at_us) source
-             WHERE l.state='active' AND l.kind='item' AND l.form='auction' AND l.currency='coins'
+             WHERE l.state='active' AND l.form='auction' AND (l.kind='item' AND l.currency='coins' OR $3='web_push' AND l.currency='gold')
                AND l.ends_at > statement_timestamp()
                AND l.ends_at <= statement_timestamp() + make_interval(secs=>$1)
                AND a.status='active' AND a.email_verified_at IS NOT NULL
@@ -122,7 +122,7 @@ impl Reminders {
                    SELECT 1 FROM bazaar_authority_assets asset
                    WHERE asset.listing_id=l.id AND (asset.cancel_requested OR asset.refusal_code IS NOT NULL)
                )
-               AND NOT bazaar_item_restricted(l.id,l.price)
+               AND (l.kind<>'item' OR NOT bazaar_item_restricted(l.id,l.price))
                AND NOT EXISTS (
                    SELECT 1 FROM pd_scoped_reminders r
                    WHERE r.account_id=l.owner AND r.kind='bazaar' AND r.channel=$3
@@ -258,7 +258,14 @@ impl Reminders {
         .bind(task.consent_revision)
         .fetch_optional(&mut *tx)
         .await?;
-        let current = current_bazaar(&mut tx, task.listing, owner, task.ends_at_us).await?;
+        let current = current_bazaar(
+            &mut tx,
+            task.listing,
+            owner,
+            task.ends_at_us,
+            Channel::Email,
+        )
+        .await?;
         let email = if let Some((recipient, locale)) = recipient.filter(|_| current) {
             let text = message(&locale, Kind::Bazaar)?;
             Some(Email {
@@ -298,25 +305,27 @@ async fn current_bazaar(
     listing: Uuid,
     owner: Uuid,
     ends_at_us: i64,
+    channel: Channel,
 ) -> Result<bool> {
     let ends_at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ends_at_us) * 1000)?;
     let current = sqlx::query_scalar(
             "SELECT EXISTS (
                  SELECT 1 FROM bazaar_listings l
                  WHERE l.id=$1 AND l.owner=$2 AND l.state='active'
-                   AND l.kind='item' AND l.form='auction' AND l.currency='coins'
+                   AND l.form='auction' AND (l.kind='item' AND l.currency='coins' OR $4='web_push' AND l.currency='gold')
                    AND l.ends_at=$3 AND l.ends_at>clock_timestamp()
                    AND NOT EXISTS (SELECT 1 FROM bazaar_moderation_holds h WHERE h.listing_id=l.id)
                    AND NOT EXISTS (
                        SELECT 1 FROM bazaar_authority_assets asset
                        WHERE asset.listing_id=l.id AND (asset.cancel_requested OR asset.refusal_code IS NOT NULL)
                    )
-                   AND NOT bazaar_item_restricted(l.id,l.price)
+                   AND (l.kind<>'item' OR NOT bazaar_item_restricted(l.id,l.price))
              )",
         )
         .bind(listing)
         .bind(owner)
         .bind(ends_at)
+        .bind(channel.key())
         .fetch_one(&mut **tx)
         .await?;
     Ok(current)

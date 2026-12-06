@@ -508,6 +508,7 @@ async fn deliver_one(
     };
     match transport.send(&subscription, job.intent_id).await? {
         SendOutcome::Sent => Ok(Some(true)),
+        SendOutcome::Rejected => Ok(Some(false)),
         SendOutcome::Retryable => {
             if let Some(seconds) = retry_delay_seconds(job.attempts) {
                 sqlx::query(
@@ -539,6 +540,7 @@ pub enum SendOutcome {
     Sent,
     Expired,
     Retryable,
+    Rejected,
 }
 
 #[async_trait::async_trait]
@@ -623,7 +625,7 @@ fn provider_outcome(status: StatusCode) -> Result<SendOutcome> {
         status if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
             Ok(SendOutcome::Retryable)
         }
-        _ => Err("journal push transport failed".into()),
+        _ => Ok(SendOutcome::Rejected),
     }
 }
 

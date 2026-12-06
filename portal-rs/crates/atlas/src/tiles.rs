@@ -85,13 +85,13 @@ pub struct Manifest {
     pub tiles: Vec<Tile>,
 }
 
-/// On-disk floor manifest. Older builds omitted the markers field.
+/// On-disk floor manifest. Only explicitly approved release placements are public.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FloorManifest {
     #[serde(flatten)]
     pub tiles: Manifest,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub markers: Vec<NpcMarker>,
+    pub published_markers: Vec<NpcMarker>,
 }
 
 #[derive(Debug)]
@@ -141,8 +141,8 @@ fn invalid(message: &str) -> io::Error {
 
 /// Build a new version under the private Atlas root. The placement input is a JSON
 /// array of npc-placements records from the same pinned release as the minimap.
-/// The caller is responsible for supplying inputs from that commit. The live
-/// viewer still uses its approved world snapshot for public marker visibility.
+/// The release operator marks reviewed public records with `"publishable": true`.
+/// The viewer requires the same active commit and a public NPC target.
 pub async fn build_release(
     config: TilePipeline,
     input: &Path,
@@ -220,9 +220,20 @@ fn read_placements(path: &Path) -> Result<Vec<NpcMarker>> {
                     !marker.entity_key.trim().is_empty()
                         && !marker.entity_key.chars().any(char::is_control)
                 })
+                .map(|marker| {
+                    (
+                        record
+                            .get("publishable")
+                            .and_then(serde_json::Value::as_bool),
+                        marker,
+                    )
+                })
                 .ok_or_else(|| invalid(&format!("invalid placement at array index {index}")))
         })
-        .collect::<io::Result<Vec<_>>>()?;
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(|(publishable, marker)| (publishable == Some(true)).then_some(marker))
+        .collect::<Vec<_>>();
     markers.sort_unstable_by(|a, b| {
         (a.floor, a.x, a.y, &a.entity_key).cmp(&(b.floor, b.x, b.y, &b.entity_key))
     });
@@ -384,7 +395,7 @@ fn render(
             .collect();
         let floor_manifest = FloorManifest {
             tiles: manifest,
-            markers,
+            published_markers: markers,
         };
         write_changed(
             &directory.join("manifest.json"),
@@ -555,7 +566,10 @@ mod release_tests {
         )?;
         fs::write(
             &placements,
-            br#"[{"declaration":{"npc":"keeper","cell":{"x":100,"y":200,"floor":7}}}]"#,
+            br#"[
+                {"publishable":true,"declaration":{"npc":"keeper","cell":{"x":100,"y":200,"floor":7}}},
+                {"declaration":{"npc":"keeper","cell":{"x":101,"y":200,"floor":7}}}
+            ]"#,
         )?;
 
         let report = build_release(ENABLED, &input, &placements, &output, VERSION).await?;
@@ -566,7 +580,7 @@ mod release_tests {
         assert_eq!(manifest.tiles.levels.len(), 2);
         assert_eq!(manifest.tiles.tiles.len(), 3);
         assert_eq!(
-            manifest.markers,
+            manifest.published_markers,
             vec![NpcMarker {
                 entity_key: "keeper".into(),
                 x: 100,

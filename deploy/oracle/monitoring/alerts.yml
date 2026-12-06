@@ -57,7 +57,7 @@ groups:
           runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#alert-and-telemetry-triage
 
       - alert: PortalNativeAdmissionRateLimited
-        expr: portal_native_admission_rate_limited{job="portal"} == 1
+        expr: increase(portal_native_admission_refusals_total{job="portal"}[2m]) > 0
         for: 2m
         labels:
           severity: warning
@@ -77,7 +77,12 @@ groups:
           runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#read-status-and-isolate
 
       - alert: PortalPaymentWebhookFailures
-        expr: sum(increase(portal_http_requests_total{job="portal",route="/api/v1/payments/provider-webhook",status_class="5xx"}[10m])) > 2
+        # During startup the entire counter fits in the alert window, including
+        # deliveries that arrived before Prometheus collected its first sample.
+        expr: |
+          sum(increase(portal_payment_webhook_failures_total{job="portal"}[10m])) > 2
+          or sum(portal_payment_webhook_failures_total{job="portal"}
+            and on(job, instance) (portal_process_uptime_seconds{job="portal"} < 600)) > 2
         for: 2m
         labels:
           severity: critical
@@ -87,7 +92,7 @@ groups:
           runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/PAYMENTS_SECURITY_FOUNDATION.md
 
       - alert: PortalContentImportFailed
-        expr: portal_content_import_failures_last_hour{job="portal"} > 0
+        expr: (portal_content_import_failures_last_hour{job="portal"} > 0) or (portal_content_import_attempt_failed_last_hour{job="portal"} > 0)
         for: 2m
         labels:
           severity: warning

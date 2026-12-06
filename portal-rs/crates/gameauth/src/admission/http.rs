@@ -18,7 +18,10 @@ use sqlx::PgPool;
 use std::{
     io::{self, Read},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use subtle::{Choice, ConstantTimeEq};
 
@@ -114,6 +117,21 @@ pub struct AdmissionConfig {
     /// §19.4 recovery issuance; `None` keeps `native-recoveries` unavailable.
     pub recovery: Option<RecoveryIssuer>,
 }
+static BUDGET_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+impl AdmissionConfig {
+    /// Shared issuer budget refusals served by this process.
+    pub fn budget_refusals() -> u64 {
+        BUDGET_REFUSALS.load(Ordering::Relaxed)
+    }
+}
+
+fn record_budget_refusal(error: &Error) {
+    if matches!(error, Error::RateLimited) {
+        BUDGET_REFUSALS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 impl Default for AdmissionConfig {
     fn default() -> Self {
         Self {
@@ -252,6 +270,7 @@ async fn handle(State(app): State<App>, request: Request) -> Response {
     .await
     .unwrap_or(Err(Error::Unavailable))
     {
+        record_budget_refusal(&error);
         return refusal_for(error, attempt.as_deref(), protocol, &[]);
     }
     let decoded = match AdmissionRequest::decode_with(&raw, app.config.protocol3.is_some()) {
@@ -337,6 +356,7 @@ async fn recovery_front(
     .await
     .unwrap_or(Err(Error::Unavailable))
     {
+        record_budget_refusal(&error);
         return Err(Box::new(recovery_refusal(
             error.into(),
             attempt.as_deref(),
@@ -431,6 +451,17 @@ mod tests {
     use super::*;
     use axum::{body::Body, routing::get};
     use tower::ServiceExt;
+
+    #[test]
+    fn admission_counter_records_only_budget_refusals() {
+        let before = AdmissionConfig::budget_refusals();
+        record_budget_refusal(&Error::Unavailable);
+        assert_eq!(AdmissionConfig::budget_refusals(), before);
+        for _ in 0..3 {
+            record_budget_refusal(&Error::RateLimited);
+        }
+        assert_eq!(AdmissionConfig::budget_refusals(), before + 3);
+    }
 
     #[tokio::test]
     async fn release_routes_require_the_admission_credential() -> Result<(), axum::http::Error> {

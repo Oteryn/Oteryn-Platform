@@ -91,6 +91,9 @@ impl ViewPrices {
         revision: &str,
         selection: &Selection,
     ) -> Option<Quote> {
+        if let Selection::Custom { unit_gold } = selection {
+            return self.custom_quote(*unit_gold);
+        }
         let (version, commit, item) = self.item(db, key, None, Some(revision)).await?;
         self.resolve(
             db,

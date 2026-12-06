@@ -303,7 +303,7 @@ async fn render_page(
     }
     let mut manifests = Vec::new();
     for floor in 0..=u8::MAX {
-        if let Some(m) = manifest(&v.directory, &version, floor).await {
+        if let Some(m) = read_manifest(&v.directory, &version, floor).await {
             manifests.push(m);
         }
     }
@@ -312,10 +312,11 @@ async fn render_page(
     }
     let Some(m) = manifests
         .iter()
+        .map(|m| &m.tiles)
         .find(|m| m.floor == coords.z.unwrap_or(7))
         .or_else(|| {
             if coords.z.is_none() {
-                manifests.first()
+                manifests.first().map(|m| &m.tiles)
             } else {
                 None
             }
@@ -346,23 +347,8 @@ async fn render_page(
         .filter(|entity| entity.kind == "NPC")
         .map(|entity| (entity.key.as_str(), entity))
         .collect();
-    let mut markers: Vec<_> = entities
-        .iter()
-        .filter(|entity| entity.kind == "npc-placements")
-        .filter_map(|entity| placement_marker(&entity.data))
-        .filter(|marker| {
-            npcs.contains_key(marker.entity_key.as_str())
-                && manifests
-                    .iter()
-                    .any(|m| m.floor == marker.floor && contains(&m.bounds, marker.x, marker.y))
-        })
-        .collect();
-    let cell_order = |a: &NpcMarker, b: &NpcMarker| {
-        (&a.entity_key, a.floor, a.x, a.y).cmp(&(&b.entity_key, b.floor, b.x, b.y))
-    };
-    markers.sort_unstable_by(cell_order);
-    markers.dedup_by(|a, b| cell_order(a, b).is_eq());
-    let hits = rank_markers(query, lang, &markers, &npcs);
+    let mut markers = marker_candidates(&manifests, &entities, &npcs);
+    let manifests = manifests.into_iter().map(|m| m.tiles).collect();
     let wiki_npcs = if let Some(Extension(wiki)) = wiki {
         let keys: HashSet<_> = markers
             .iter()
@@ -373,6 +359,12 @@ async fn render_page(
     } else {
         HashSet::new()
     };
+    // The pinned map import can omit NPC definitions. A release marker may
+    // also use the same staff-approved NPC target that the public Wiki serves.
+    markers.retain(|marker| {
+        npcs.contains_key(marker.entity_key.as_str()) || wiki_npcs.contains(&marker.entity_key)
+    });
+    let hits = rank_markers(query, lang, &markers, &npcs);
     let npc_thumbnails = if let Some((family, _)) = sprites::mapping_family("NPC")
         && !markers.is_empty()
     {
@@ -469,6 +461,38 @@ async fn render_page(
     Ok(response)
 }
 
+fn marker_candidates(
+    manifests: &[FloorManifest],
+    entities: &[Entity],
+    npcs: &HashMap<&str, &Entity>,
+) -> Vec<NpcMarker> {
+    let mut markers: Vec<_> = entities
+        .iter()
+        .filter(|entity| entity.kind == "npc-placements")
+        .filter_map(|entity| placement_marker(&entity.data))
+        .filter(|marker| npcs.contains_key(marker.entity_key.as_str()))
+        .chain(manifests.iter().flat_map(|m| {
+            m.published_markers
+                .iter()
+                .filter(|marker| {
+                    marker.floor == m.tiles.floor && contains(&m.tiles.bounds, marker.x, marker.y)
+                })
+                .cloned()
+        }))
+        .filter(|marker| {
+            manifests.iter().any(|m| {
+                m.tiles.floor == marker.floor && contains(&m.tiles.bounds, marker.x, marker.y)
+            })
+        })
+        .collect();
+    let cell_order = |a: &NpcMarker, b: &NpcMarker| {
+        (&a.entity_key, a.floor, a.x, a.y).cmp(&(&b.entity_key, b.floor, b.x, b.y))
+    };
+    markers.sort_unstable_by(cell_order);
+    markers.dedup_by(|a, b| cell_order(a, b).is_eq());
+    markers
+}
+
 #[derive(Deserialize)]
 struct TileQuery {
     publication: Option<Uuid>,
@@ -552,8 +576,9 @@ fn rank_markers(
     let mut ranked: Vec<_> = markers
         .iter()
         .filter_map(|marker| {
-            let npc = npcs.get(marker.entity_key.as_str())?;
-            let name = npc_name(npc, lang);
+            let name = npcs
+                .get(marker.entity_key.as_str())
+                .map_or(marker.entity_key.as_str(), |npc| npc_name(npc, lang));
             let rank = score(name).max(score(&marker.entity_key));
             (rank > 0).then_some((rank, name, marker))
         })

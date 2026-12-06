@@ -183,3 +183,33 @@ async fn matched_routes_record_errors_and_panics_and_export_metrics() -> TestRes
     );
     db.close().await
 }
+
+#[tokio::test]
+async fn operation_metrics_have_zero_baselines_and_count_only_classified_failures() -> TestResult {
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unused")?;
+    let telemetry = Telemetry::new(pool, None);
+    let scrape = || {
+        let mut output = String::new();
+        telemetry.write_http_metrics(&mut output);
+        output
+    };
+    assert!(scrape().contains("portal_payment_webhook_failures_total 0\n"));
+    let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    telemetry.measure_operation(&response);
+    assert!(scrape().contains("portal_payment_webhook_failures_total 0\n"));
+
+    response
+        .extensions_mut()
+        .insert(OperationFailure::PaymentWebhook);
+    for _ in 0..3 {
+        telemetry.measure_operation(&response);
+    }
+    assert!(scrape().contains("portal_payment_webhook_failures_total 3\n"));
+    assert!(scrape().contains("portal_content_import_attempt_failed_last_hour 0\n"));
+    response
+        .extensions_mut()
+        .insert(OperationFailure::ContentImport);
+    telemetry.measure_operation(&response);
+    assert!(scrape().contains("portal_content_import_attempt_failed_last_hour 1\n"));
+    Ok(())
+}

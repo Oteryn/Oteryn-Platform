@@ -603,6 +603,37 @@ async fn postgres_market_evidence_freshness_binding_and_flags() -> TestResult {
     db.close().await
 }
 
+#[tokio::test]
+async fn postgres_inventory_custom_price_without_public_catalogue_match() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let mut conn = db.pool.acquire().await?;
+    for world_enabled in [true, false] {
+        let sources = view::ViewPrices {
+            world_enabled,
+            bazaar_enabled: false,
+            custom: "Player-entered price".into(),
+            npc: String::new(),
+            bazaar: String::new(),
+        };
+        let quote = sources
+            .inventory(
+                &mut conn,
+                Uuid::now_v7(),
+                "item:ruby",
+                "missing-revision",
+                &Selection::Custom { unit_gold: 12 },
+            )
+            .await
+            .ok_or("missing player quote")?;
+        assert_eq!(quote.unit_gold, 12);
+        assert_eq!(quote.provenance, "Player-entered price");
+    }
+    drop(conn);
+    db.close().await
+}
+
 #[test]
 fn qualified_price_provenance() -> TestResult {
     use time::{Date, Month};

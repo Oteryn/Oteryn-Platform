@@ -51,6 +51,13 @@ impl ErrorOrigin {
     }
 }
 
+/// An authorized operation failed independently of any database transaction.
+#[derive(Clone, Copy, Debug)]
+pub enum OperationFailure {
+    PaymentWebhook,
+    ContentImport,
+}
+
 #[derive(Default)]
 struct RouteStats {
     classes: BTreeMap<u16, u64>,
@@ -65,6 +72,8 @@ struct Telemetry {
     started: Instant,
     active: AtomicUsize,
     missed_records: AtomicUsize,
+    webhook_failures: AtomicUsize,
+    last_import_failure: Mutex<Option<Instant>>,
     record_slots: Semaphore,
     outbox_snapshot: AsyncMutex<Option<(Instant, String)>>,
     routes: Mutex<BTreeMap<String, RouteStats>>,
@@ -81,6 +90,8 @@ impl Telemetry {
             started: Instant::now(),
             active: AtomicUsize::new(0),
             missed_records: AtomicUsize::new(0),
+            webhook_failures: AtomicUsize::new(0),
+            last_import_failure: Mutex::new(None),
             record_slots: Semaphore::new(record_slots as usize),
             outbox_snapshot: AsyncMutex::new(None),
             routes: Mutex::new(BTreeMap::new()),
@@ -98,7 +109,36 @@ impl Telemetry {
         }
     }
 
+    fn measure_operation(&self, response: &Response) {
+        match response.extensions().get::<OperationFailure>() {
+            Some(OperationFailure::PaymentWebhook) => {
+                self.webhook_failures.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(OperationFailure::ContentImport) => {
+                *self
+                    .last_import_failure
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            }
+            None => {}
+        }
+    }
+
     fn write_http_metrics(&self, output: &mut String) {
+        let recent_import_failure = self
+            .last_import_failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(3600));
+        let _ = writeln!(
+            output,
+            "# TYPE portal_payment_webhook_failures_total counter\nportal_payment_webhook_failures_total {}\n\
+             # TYPE portal_content_import_attempt_failed_last_hour gauge\nportal_content_import_attempt_failed_last_hour {}\n\
+             # TYPE portal_native_admission_refusals_total counter\nportal_native_admission_refusals_total {}",
+            self.webhook_failures.load(Ordering::Relaxed),
+            u8::from(recent_import_failure),
+            oteryn_gameauth::admission::AdmissionConfig::budget_refusals(),
+        );
         let routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
         let _ = writeln!(output, "# TYPE portal_http_requests_total counter");
         for (route, stats) in routes.iter() {
@@ -288,6 +328,7 @@ async fn track(
         .or_else(|| deferred.as_ref().and_then(|deferred| deferred.0.get()))
         .map_or("<unmatched>", MatchedPath::as_str);
     let status = response.status();
+    telemetry.measure_operation(&response);
     if status.is_server_error() {
         let (kind, frame) = if let Some(frame) = panic_frame {
             ("panic".to_owned(), frame)
@@ -472,22 +513,6 @@ async fn storage_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
     )
     .fetch_one(&mut *tx)
     .await?;
-    let admission_limited = if let Some(limit) = native_admission_limit() {
-        // The private issuer is outside the web router. Its shared budget
-        // records requests refused after the limit, without user identifiers.
-        let hash = Sha256::digest(b"native-admission-gateway");
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM native_admission_budgets
-             WHERE credential_hash = $1 AND requests > $2
-             AND window_start > statement_timestamp() - interval '60 seconds')",
-        )
-        .bind(&hash[..])
-        .bind(i64::from(limit))
-        .fetch_one(&mut *tx)
-        .await?
-    } else {
-        false
-    };
     tx.commit().await?;
 
     let mut output = String::from("# TYPE portal_worker_jobs gauge\n");
@@ -510,22 +535,10 @@ async fn storage_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
         output,
         "# TYPE portal_character_command_oldest_pending_age_seconds gauge\n\
          portal_character_command_oldest_pending_age_seconds {command_age}\n\
-         # TYPE portal_native_admission_rate_limited gauge\n\
-         portal_native_admission_rate_limited {}\n\
          # TYPE portal_content_import_failures_last_hour gauge\n\
          portal_content_import_failures_last_hour {content_failures}",
-        u8::from(admission_limited),
     );
     Ok(output)
-}
-
-fn native_admission_limit() -> Option<u32> {
-    if std::env::var("PORTAL_NATIVE_ADMISSIONS_ENABLED").as_deref() != Ok("true") {
-        return None;
-    }
-    let limit = std::env::var("PORTAL_NATIVE_ADMISSION_REQUESTS_PER_MINUTE")
-        .map_or(120, |value| value.parse().unwrap_or(0));
-    (1..=600).contains(&limit).then_some(limit)
 }
 
 #[cfg(test)]
