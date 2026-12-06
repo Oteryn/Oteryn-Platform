@@ -28,7 +28,7 @@
     {% for field in fields %}
     <label>{{ field.path }}
       {% if field.options.is_empty() %}
-      <input class="op-input" type="{{ field.kind }}" name="param.{{ field.path }}"{% if field.required && !field.nullable %} required{% endif %}>
+      <input class="op-input" type="{{ field.kind }}" name="param.{{ field.path }}"{% if field.required && !field.nullable && !field.allows_empty %} required{% endif %}>
       {% else %}
       <select class="op-input" name="param.{{ field.path }}"{% if field.required && !field.nullable %} required{% endif %}>
         <option value=""></option>

@@ -191,6 +191,10 @@ fn adm2_live_worlds_receipt_rows_preserve_state_and_unavailable_metrics() -> Res
         }),
     )?;
     assert_eq!(worlds[0].title, "world-a · Test World");
+    assert_eq!(
+        worlds[0].href.as_deref(),
+        Some("/en/admin/console/worlds/world-a/ops")
+    );
     assert!(worlds[0].fields.iter().any(|(_, value)| value == "OPEN"));
     assert!(
         worlds[0]
@@ -276,4 +280,53 @@ fn adm2_live_worlds_channel_controls_are_disabled_in_both_languages() -> Result<
         assert!(html.contains(&reason));
     }
     Ok(())
+}
+
+#[test]
+fn adm2_live_worlds_marks_fallback_topology_partial() -> Result<(), StatusCode> {
+    let selection = Selection::default();
+    assert_eq!(
+        topology_status(Operation::Nodes, &json!({"nodes": []})),
+        "game-result-partial"
+    );
+    assert_eq!(
+        topology_status(Operation::Worlds, &json!({"worlds":[{"channels":[]}]})),
+        "game-result-partial"
+    );
+    let nodes = json!({"nodes": [{
+        "node_id": "node-a", "host": "example.invalid", "ready": true, "build": "",
+        "uptime_seconds": 0, "cpu_percent": 0.0, "memory_bytes": "", "worlds": []
+    }]});
+    assert_eq!(
+        topology_status(Operation::Nodes, &nodes),
+        "game-result-partial"
+    );
+    let rows = rows("en", &selection, "agent-a", Operation::Nodes, &nodes)?;
+    for key in ["build", "cpu", "memory"] {
+        assert!(
+            rows[0]
+                .fields
+                .contains(&(text("en", key), text("en", "unavailable")))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn adm2_live_worlds_node_only_binding_uses_node_scope() {
+    let agent = control::Agent {
+        agent_id: "node-owner".into(),
+        build: String::new(),
+        catalog_digest: vec![],
+        advertised_operations: sqlx::types::Json(vec![]),
+        served_worlds: vec![],
+        served_nodes: vec!["node-a".into()],
+        owner_epoch: 1,
+        last_seen_at: OffsetDateTime::UNIX_EPOCH,
+        connected: true,
+    };
+    assert!(read_scope(&agent, "node.get", Some("node-a"), false));
+    assert!(read_scope(&agent, "node.list", None, false));
+    assert!(!read_scope(&agent, "node.get", Some("node-b"), false));
+    assert!(!read_scope(&agent, "world.list", None, false));
 }

@@ -816,6 +816,22 @@ async fn render<P: Permissions, C: Channel>(
         } else {
             None
         };
+        if view.as_ref().is_some_and(|view| view.result.is_some())
+            && matches!(
+                op,
+                Operation::Worlds | Operation::World | Operation::Nodes | Operation::Node
+            )
+        {
+            commands::audit_view_with_data(
+                &s.pool,
+                context,
+                "console.topology.viewed",
+                op.name(),
+                serde_json::json!({"agent": q.agent, "target": q.target, "request_id": q.request}),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
         let section = game_section(language, context.account, &q, *op, view, SystemTime::now());
         sections.push(section);
     }
@@ -930,7 +946,7 @@ async fn render<P: Permissions, C: Channel>(
         note: text(language, "note"),
         csrf,
         agent: q.agent.unwrap_or_default(),
-        world_ops: (op == Operation::Worlds
+        world_ops: (op == Operation::World
             && q.target.is_some()
             && crate::control::Config::from_env().enabled)
             .then(|| text(language, "world-ops-title")),

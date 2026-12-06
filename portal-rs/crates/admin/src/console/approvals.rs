@@ -1,10 +1,7 @@
 //! Command approval inbox and read-only pending R4 preview review.
 use super::access::{Backend, Console, Error, Locale, Page, tr};
 use crate::{
-    control::{
-        commands::{self, Commands},
-        signer::RiskClass,
-    },
+    control::commands::{self, Commands},
     rbac::{CheckContext, Permission},
 };
 use axum::{
@@ -42,7 +39,7 @@ async fn inbox(
 ) -> Result<Option<Inbox>, Error> {
     let auth = commands.authorizer();
     let mut operations = std::collections::HashSet::new();
-    for op in commands::definitions().filter(|op| op.minimum == RiskClass::R3) {
+    for op in commands::definitions().filter(|op| commands::requires_approval(op)) {
         if commands.operation(op.name).is_ok()
             && super::commands::can_access(&auth, actor, op).await
         {
@@ -57,22 +54,30 @@ async fn inbox(
         .pending(actor.account)
         .await
         .map_err(|_| Error::Unavailable)?;
-    let mut connection = commands.pool.acquire().await?;
     for intent in pending {
-        if !operations.contains(intent.operation.as_str())
-            || !intent.pending_for(
-                actor.account,
-                RiskClass::R3,
-                time::OffsetDateTime::now_utc(),
-            )
-        {
+        if !operations.contains(intent.operation.as_str()) {
             continue;
         }
         let op = commands
             .operation(&intent.operation)
             .map_err(|_| Error::Unavailable)?;
+        let eligible = match commands
+            .schedule(intent.id)
+            .await
+            .map_err(|_| Error::Unavailable)?
+        {
+            Some(schedule) => commands
+                .reviewable_schedule(&intent, &schedule)
+                .await
+                .map_err(|_| Error::Unavailable)?,
+            None => intent.pending_for(actor.account, op.minimum, time::OffsetDateTime::now_utc()),
+        };
+        if !eligible {
+            continue;
+        }
+        let mut connection = commands.pool.acquire().await?;
         let mut requester_authorized = true;
-        for permission in commands::permissions(op).map_err(|_| Error::Unavailable)? {
+        for permission in commands::workflow_permissions(op).map_err(|_| Error::Unavailable)? {
             match auth
                 .check_subject_in(&mut connection, intent.requester, permission)
                 .await
@@ -97,6 +102,17 @@ async fn inbox(
                 ),
             ));
         }
+    }
+    if !entries.is_empty() {
+        super::commands::audit_view_with_data(
+            &commands.pool,
+            actor,
+            "console.command.inbox_viewed",
+            "commands/approvals",
+            serde_json::json!({"intents": entries.iter().map(|(id, _)| id).collect::<Vec<_>>() }),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
     }
     Ok(Some(Inbox {
         heading: super::text(lang, "commands-inbox-heading"),

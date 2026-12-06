@@ -62,6 +62,10 @@
   {% else if can_approve %}
   <form method="post" action="/console/commands/{{ id }}?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
+    {% if let Some(preview) = drain_preview_id %}
+    <input type="hidden" name="reviewed_intent" value="{{ id }}">
+    <input type="hidden" name="reviewed_preview" value="{{ preview }}">
+    {% endif %}
     <button class="op-button" name="action" value="approve">{% if is_scheduled %}{{ self.label("commands-schedule-approve") }}{% else %}{{ self.label("commands-approve") }}{% endif %}</button>
     {% if !is_scheduled %}<button class="op-button" name="action" value="reject">{{ self.label("commands-reject") }}</button>{% endif %}
   </form>

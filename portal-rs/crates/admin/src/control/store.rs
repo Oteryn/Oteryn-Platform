@@ -823,6 +823,16 @@ impl Store {
         }
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
+        // Staff authorization precedes ownership and request locks on the
+        // scheduler and on the final channel claim.
+        if scope.is_some()
+            && self
+                .phase2
+                .operation("node.drain", super::catalog::PHASE2_VERSION)
+                .is_some()
+        {
+            crate::rbac::lock_mutation(&mut tx).await?;
+        }
         ownership_lock(&mut tx, true).await?;
         let available: Option<String> = sqlx::query_scalar(
             "SELECT agent_id FROM admin_control_agents
@@ -877,7 +887,7 @@ impl Store {
                          AND admission.action='console.query.admitted' AND admission.target<>a.agent_id))
                     OR (
                         NOT (r.kind='query' AND r.operation=ANY($4))
-                        AND (r.kind<>'query' OR NOT (r.operation=ANY($5))
+                        AND (r.kind<>'query' OR r.operation IN ('node.get', 'node.list') OR NOT (r.operation=ANY($5))
                              OR cardinality(a.served_worlds)>0)
                         AND (r.target->>'world_id' IS NOT NULL OR r.target->>'node_id' IS NOT NULL)
                     )
@@ -914,7 +924,31 @@ impl Store {
         .fetch_all(&mut *tx)
         .await?;
         // The delivery epoch binds later results to this delivery session.
-        for request in &requests {
+        let mut delivered = Vec::with_capacity(requests.len());
+        for request in requests {
+            if request.operation == "node.drain"
+                && !request.dry_run
+                && !super::commands::scheduled_drain_delivery_allowed(&mut tx, &self.pool, &request)
+                    .await?
+            {
+                sqlx::query(
+                    "UPDATE admin_control_requests SET status='cancelled', agent_id=NULL,
+                             delivered_at=NULL,updated_at=clock_timestamp() WHERE request_id=$1",
+                )
+                .bind(request.request_id)
+                .execute(&mut *tx)
+                .await?;
+                audit(
+                    &mut tx,
+                    request.request_id,
+                    None,
+                    Some(Status::Queued),
+                    Status::Cancelled,
+                    None,
+                )
+                .await?;
+                continue;
+            }
             audit(
                 &mut tx,
                 request.request_id,
@@ -924,9 +958,10 @@ impl Store {
                 Some(epoch),
             )
             .await?;
+            delivered.push(request);
         }
         tx.commit().await?;
-        Ok(requests)
+        Ok(delivered)
     }
 
     fn validate_result(&self, input: &NewResult, epoch: i64) -> Result<(), Error> {

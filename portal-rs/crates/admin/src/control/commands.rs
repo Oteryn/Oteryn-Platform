@@ -11,6 +11,7 @@ use uuid::Uuid;
 #[path = "scheduled_commands.rs"]
 mod scheduled;
 pub(crate) use scheduled::Schedule;
+pub(super) use scheduled::scheduled_drain_delivery_allowed;
 
 async fn load_intent<'e>(
     executor: impl sqlx::PgExecutor<'e>,
@@ -71,6 +72,7 @@ pub(crate) struct Commands {
     enabled: bool,
     console_admission: bool,
     require_live_agent: bool,
+    drain_bindings: Vec<crate::control_http::AgentBinding>,
 }
 
 impl Commands {
@@ -87,6 +89,7 @@ impl Commands {
             enabled,
             console_admission: false,
             require_live_agent: false,
+            drain_bindings: crate::control_http::configured_bindings().unwrap_or_default(),
         }
     }
 
@@ -217,8 +220,11 @@ impl Commands {
         if self.signer.is_none() {
             return Some("commands-signer-unavailable");
         }
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let offered = |agent: &super::Agent| {
             agent.connected
+                && (op.name != "node.drain"
+                    || has_result_authority(&self.drain_bindings, agent, now))
                 && agent.advertised_operations.iter().any(|entry| {
                     entry.operation == op.name
                         && entry.operation_version == catalog::PHASE2_VERSION
@@ -281,14 +287,7 @@ impl Commands {
     }
 
     pub fn authorizer(&self) -> rbac::Authorizer<web::PortalIdentity> {
-        rbac::Authorizer::new(
-            self.pool.clone(),
-            web::PortalIdentity::configured(self.pool.clone()),
-        )
-        .with_game_flags(rbac::GamePermissionFlags {
-            enabled: true,
-            deploy: false,
-        })
+        command_authorizer(&self.pool)
     }
 
     pub async fn preview(
@@ -405,7 +404,14 @@ impl Commands {
         due_at: Option<OffsetDateTime>,
     ) -> Result<Uuid, CommandError> {
         let id = Uuid::now_v7();
-        rbac::authorize_mutation(tx, &[], &self.authorizer(), context, &permissions(op)?).await?;
+        rbac::authorize_mutation(
+            tx,
+            &[],
+            &self.authorizer(),
+            context,
+            &workflow_permissions(op)?,
+        )
+        .await?;
         self.require_drain_owner(tx, op, target).await?;
         self.check_live_agent(tx, op, target).await?;
         self.require_offer(tx, op, target).await?;
@@ -469,7 +475,8 @@ impl Commands {
              AND i.dispatched IS NULL AND i.created_at>clock_timestamp()-interval '15 minutes'
              AND NOT EXISTS (SELECT 1 FROM audit_log WHERE request_id=i.id
                              AND action='console.command.rejected')
-             AND NOT EXISTS (SELECT 1 FROM admin_control_scheduled_commands WHERE intent_id=i.id)
+             AND (i.operation='node.drain' OR NOT EXISTS (
+                 SELECT 1 FROM admin_control_scheduled_commands WHERE intent_id=i.id))
              ORDER BY i.created_at, i.id",
         )
         .bind(viewer)
@@ -493,7 +500,7 @@ impl Commands {
         } else {
             self.operation(&saved.operation)?
         };
-        let permissions = permissions(op)?;
+        let permissions = workflow_permissions(op)?;
         let auth = self.authorizer();
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
@@ -541,6 +548,8 @@ impl Commands {
         if intent.created_at + Duration::minutes(15) <= now {
             return Err(CommandError::Expired);
         }
+        self.require_drain_owner(&mut tx, op, &intent.target.0)
+            .await?;
         self.check_live_agent(&mut tx, op, &intent.target.0).await?;
         let approval = match action {
             Action::Confirm(reason) => {
@@ -600,7 +609,7 @@ impl Commands {
                 if rejecting { None } else { Some(approval) }
             }
         };
-        if op.minimum < signer::RiskClass::R3 || approval.is_some() {
+        if !requires_approval(op) || approval.is_some() {
             self.dispatch(&mut tx, &intent, op, approval, intent.id)
                 .await?;
         }
@@ -618,7 +627,15 @@ impl Commands {
             let node = target.node_id.as_deref().ok_or(Error::InvalidInput)?;
             ownership_lock(tx, true).await?;
             let agents = self.store.agents_in(&mut **tx).await?;
-            drain_owner(&agents, node).ok_or(Error::Unavailable)?;
+            let owner = drain_owner(&agents, node).ok_or(Error::Unavailable)?;
+            if target
+                .world_id
+                .as_ref()
+                .is_some_and(|world| !owner.served_worlds.contains(world))
+                || self.disabled_reason(op, &agents, Some(target)).is_some()
+            {
+                return Err(Error::Unavailable);
+            }
         }
         Ok(())
     }
@@ -640,6 +657,14 @@ impl Commands {
             .clone();
         let reason = intent.reason.as_ref().ok_or(Error::Conflict)?.0.clone();
         let dry_run = id != intent.id;
+        if !dry_run
+            && op.name == "node.drain"
+            && approval
+                .as_ref()
+                .is_none_or(|a| a.approver == intent.requester)
+        {
+            return Err(Error::SelfApproval.into());
+        }
         let approved_by = approval.as_ref().map(|a| a.approver);
         let approvals: Vec<_> = approval.into_iter().collect();
         let wire_approvals = approvals
@@ -850,16 +875,19 @@ pub(crate) enum Action {
 
 impl Intent {
     pub fn pending_for(&self, account: Uuid, risk: signer::RiskClass, now: OffsetDateTime) -> bool {
-        risk == signer::RiskClass::R3
+        (risk == signer::RiskClass::R3 || self.operation == "node.drain")
             && self.requester != account
             && self.reason.is_some()
             && self.dispatched.is_none()
             && self.rejected_by.is_none()
             && self.created_at + Duration::minutes(15) > now
-            && self
-                .requester_evidence
-                .as_ref()
-                .is_some_and(|actor| fresh_step(actor.step_up_at.as_deref(), now))
+            && self.has_fresh_step(now)
+    }
+
+    fn has_fresh_step(&self, now: OffsetDateTime) -> bool {
+        self.requester_evidence
+            .as_ref()
+            .is_some_and(|actor| fresh_step(actor.step_up_at.as_deref(), now))
     }
 
     fn replayed(
@@ -879,7 +907,8 @@ impl Intent {
                 Err(Error::SelfApproval)
             }
             Action::Approve | Action::Reject
-                if risk != signer::RiskClass::R3 || self.reason.is_none() =>
+                if (risk != signer::RiskClass::R3 && self.operation != "node.drain")
+                    || self.reason.is_none() =>
             {
                 Err(Error::NotFound)
             }
@@ -905,6 +934,18 @@ pub(crate) fn offers_character_action(agent: &Agent, op: &catalog::GameOperation
         advertised.operation == op.name
             && advertised.operation_version == catalog::PHASE2_VERSION
             && advertised.kind == Kind::Command
+    })
+}
+
+pub(crate) fn has_result_authority(
+    bindings: &[crate::control_http::AgentBinding],
+    agent: &Agent,
+    now: i64,
+) -> bool {
+    bindings.iter().any(|binding| {
+        binding.agent_id == agent.agent_id
+            && binding.allows_agent_scope(agent)
+            && binding.current_result_key(now).is_some()
     })
 }
 
@@ -934,6 +975,26 @@ pub(crate) fn permissions(op: &catalog::GameOperation) -> Result<[Permission; 2]
         Permission::Access,
         op.permission.parse().map_err(|_| Error::InvalidInput)?,
     ])
+}
+
+fn command_authorizer(pool: &PgPool) -> rbac::Authorizer<web::PortalIdentity> {
+    rbac::Authorizer::new(pool.clone(), web::PortalIdentity::configured(pool.clone()))
+        .with_game_flags(rbac::GamePermissionFlags {
+            enabled: true,
+            deploy: false,
+        })
+}
+
+pub(crate) fn workflow_permissions(op: &catalog::GameOperation) -> Result<Vec<Permission>, Error> {
+    let mut scopes = Vec::from(permissions(op)?);
+    if op.name == "node.drain" {
+        scopes.push(Permission::GameNodeRead);
+    }
+    Ok(scopes)
+}
+
+pub(crate) fn requires_approval(op: &catalog::GameOperation) -> bool {
+    op.minimum == signer::RiskClass::R3 || op.name == "node.drain"
 }
 
 pub(crate) fn definitions() -> impl Iterator<Item = &'static catalog::GameOperation> {
@@ -1119,6 +1180,23 @@ pub(super) async fn refuse_invalid_result(
     .await?;
     if !console_command {
         return Ok(false);
+    }
+    if request.operation == "node.drain" {
+        audit::append(
+            tx,
+            audit::Entry {
+                context: audit::AuditContext {
+                    actor: None,
+                    request_id: request.request_id,
+                },
+                action: "console.command.result_refused",
+                target: &request.request_id.to_string(),
+                before: json!({"status": request.status}),
+                after: json!({"status": request.status, "agent": result.agent_id}),
+            },
+        )
+        .await?;
+        return Ok(true);
     }
     if request.status.permits(Status::Failed)
         || (request.status == Status::Expired

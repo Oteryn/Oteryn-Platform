@@ -129,6 +129,16 @@ pub(super) async fn page(
     } else {
         None
     };
+    if !rows.is_empty() {
+        super::commands::audit_view_with_data(
+            &commands.pool,
+            context,
+            "console.command.history_viewed",
+            "commands/history",
+            serde_json::json!({"intents": rows.iter().map(|row| row.id).collect::<Vec<_>>() }),
+        )
+        .await?;
+    }
     Ok(oteryn_web::render(&History {
         lang: language,
         operation,

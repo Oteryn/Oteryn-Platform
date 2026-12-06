@@ -16,6 +16,7 @@ struct Field {
     options: Vec<String>,
     required: bool,
     nullable: bool,
+    allows_empty: bool,
 }
 
 fn fields(schema: &str) -> Result<BTreeMap<String, Field>, StatusCode> {
@@ -93,6 +94,7 @@ fn collect(
         options: Vec::new(),
         required,
         nullable,
+        allows_empty: kind == "text" && schema["minLength"].as_u64() == Some(0),
     });
     field.options.extend(options);
     field.options.sort_unstable();
@@ -130,7 +132,7 @@ fn params(schema: &str, form: BTreeMap<String, String>) -> Result<String, Status
     for (path, field) in fields {
         let Some(input) = form
             .get(&format!("param.{path}"))
-            .filter(|input| !input.is_empty())
+            .filter(|input| !input.is_empty() || field.required && field.allows_empty)
         else {
             if field.required && (field.nullable || field.kind == "null") {
                 set(&mut result, &path, Value::Null)?;
@@ -279,6 +281,18 @@ async fn preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adm2_typed_motd_preserves_empty_text() -> Result<(), StatusCode> {
+        let op = control::commands::definitions()
+            .find(|op| op.name == "world.motd.set")
+            .ok_or(StatusCode::NOT_FOUND)?;
+        assert_eq!(
+            params(op.params_schema, [("param.text".into(), "".into())].into())?,
+            r#"{"text":""}"#,
+        );
+        Ok(())
+    }
 
     #[test]
     fn adm2_integrity_typed_fields_cover_catalog() {

@@ -61,10 +61,15 @@ pub(super) async fn can_access(
     context: CheckContext,
     op: &control::catalog::GameOperation,
 ) -> bool {
-    let Ok([access, command]) = control::commands::permissions(op) else {
+    let Ok(permissions) = control::commands::workflow_permissions(op) else {
         return false;
     };
-    auth.check(context, access).await.is_ok() && auth.check(context, command).await.is_ok()
+    for permission in permissions {
+        if auth.check(context, permission).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Deserialize)]
@@ -99,6 +104,7 @@ struct Choice {
     config = "src/console/templates/askama.toml"
 )]
 struct Index {
+    worlds_visible: bool,
     lang: &'static str,
     choices: Vec<Choice>,
     operation: Option<&'static control::catalog::GameOperation>,
@@ -132,6 +138,7 @@ struct Detail {
     due_at: Option<String>,
     schedule_issue: Option<String>,
     scheduled_preview: Option<String>,
+    drain_preview_id: Option<Uuid>,
     can_cancel: bool,
     is_scheduled: bool,
     timed_out: bool,
@@ -261,6 +268,8 @@ async fn command_index(
         Vec::new()
     };
     Ok(oteryn_web::render(&Index {
+        worlds_visible: auth.check(context, Permission::GameWorldRead).await.is_ok()
+            || auth.check(context, Permission::GameNodeRead).await.is_ok(),
         lang: language,
         choices,
         operation,
@@ -299,29 +308,13 @@ async fn preview(
         account_ref: nonempty(form.account_ref),
     };
     let lang = query.language(&headers);
-    let result = match nonempty(form.due_at) {
-        None => {
+    let result = match schedule_time(form.due_at) {
+        Ok(due) => {
             state
-                .preview(context, &form.operation, target, &form.params)
+                .preview_with_schedule(context, &form.operation, target, &form.params, due)
                 .await
         }
-        Some(stamp) => match time::OffsetDateTime::parse(
-            &stamp,
-            &time::format_description::well_known::Rfc3339,
-        ) {
-            Ok(due) if due.offset() == time::UtcOffset::UTC => {
-                state
-                    .preview_with_schedule(
-                        context,
-                        &form.operation,
-                        target,
-                        &form.params,
-                        Some(due),
-                    )
-                    .await
-            }
-            _ => Err(control::Error::InvalidInput.into()),
-        },
+        Err(error) => Err(error),
     };
     match result {
         Ok(id) => Ok(receipt_redirect(id, lang)),
@@ -360,10 +353,12 @@ async fn typed_preview(
         character_id: nonempty(fields.remove("character_id")),
         account_ref: nonempty(fields.remove("account_ref")),
     };
-    let schema = super::typed_command::fields(op.params_schema)?;
-    let params = super::typed_command::parameters(&schema, fields)?;
     let lang = query.language(&headers);
-    match state.preview(context, &operation, target, &params).await {
+    let (params, due) = typed_params(op, fields)?;
+    match state
+        .preview_with_schedule(context, &operation, target, &params, due)
+        .await
+    {
         Ok(id) => Ok(receipt_redirect(id, lang)),
         Err(error) => Ok(locale::error_page(
             lang,
@@ -371,6 +366,26 @@ async fn typed_preview(
             text(lang, error_key(&error)),
         )),
     }
+}
+
+fn typed_params(
+    op: &control::catalog::GameOperation,
+    mut fields: std::collections::BTreeMap<String, String>,
+) -> Result<(String, Option<time::OffsetDateTime>), StatusCode> {
+    let due = schedule_time(fields.remove("due_at")).map_err(|error| status(&error))?;
+    let schema = super::typed_command::fields(op.params_schema)?;
+    Ok((super::typed_command::parameters(&schema, fields)?, due))
+}
+
+fn schedule_time(value: Option<String>) -> Result<Option<time::OffsetDateTime>, CommandError> {
+    nonempty(value)
+        .map(|value| {
+            time::OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339)
+                .ok()
+                .filter(|stamp| stamp.offset() == time::UtcOffset::UTC)
+                .ok_or_else(|| control::Error::InvalidInput.into())
+        })
+        .transpose()
 }
 
 async fn submit_preview(
@@ -399,8 +414,26 @@ async fn view_audit(
     action: &str,
     target: &str,
 ) -> Result<(), StatusCode> {
-    let mut tx = state
-        .pool
+    audit_view(&state.pool, context, action, target).await
+}
+
+pub(super) async fn audit_view(
+    pool: &PgPool,
+    context: CheckContext,
+    action: &str,
+    target: &str,
+) -> Result<(), StatusCode> {
+    audit_view_with_data(pool, context, action, target, serde_json::Value::Null).await
+}
+
+pub(super) async fn audit_view_with_data(
+    pool: &PgPool,
+    context: CheckContext,
+    action: &str,
+    target: &str,
+    data: serde_json::Value,
+) -> Result<(), StatusCode> {
+    let mut tx = pool
         .begin()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -413,7 +446,7 @@ async fn view_audit(
         action,
         target,
         serde_json::Value::Null,
-        serde_json::Value::Null,
+        data,
     )
     .await?;
     tx.commit()
@@ -449,12 +482,22 @@ async fn access(
             .as_ref()
             .and_then(|s| s.approval.as_ref())
             .is_some_and(|a| a.approver == context.account);
-    let awaiting_approval = schedule.as_ref().map_or(
-        intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc()),
-        Schedule::awaiting_approval,
-    );
-    if !(related || awaiting_approval) || !can_access(&state.authorizer(), context, op).await {
+    if !can_access(&state.authorizer(), context, op).await {
         return Err(StatusCode::NOT_FOUND);
+    }
+    if !related {
+        let awaiting_approval = match &schedule {
+            Some(schedule) => state
+                .reviewable_schedule(&intent, schedule)
+                .await
+                .map_err(|error| status(&error))?,
+            None => {
+                intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc())
+            }
+        };
+        if !awaiting_approval {
+            return Err(StatusCode::NOT_FOUND);
+        }
     }
     Ok((intent, op, schedule))
 }
@@ -526,7 +569,14 @@ async fn render_detail(
         && intent.reason.is_none()
         && announcement.is_none();
     let mut scheduled_preview = None;
+    let mut preview_unavailable = false;
     if let Some(preview_id) = schedule.as_ref().and_then(|s| s.preview_id) {
+        let request = state
+            .store
+            .get(preview_id)
+            .await
+            .map_err(|error| status(&error.into()))?
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         scheduled_preview = state
             .store
             .results(preview_id, 1)
@@ -541,23 +591,31 @@ async fn render_detail(
                 }))
             })
             .transpose()?;
-    }
-    let can_approve = enabled
-        && pending
-        && announcement.is_none()
-        && schedule.as_ref().map_or_else(
-            || intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc()),
-            |_| {
-                fresh
-                    && !requester
-                    && intent.dispatched.is_none()
-                    && intent.reason.is_some()
-                    && scheduled_preview.is_some()
-            },
+        preview_unavailable = initial_preview_unavailable(
+            request.status,
+            request.expires_at <= time::OffsetDateTime::now_utc(),
+            scheduled_preview.is_some(),
         );
+    }
+    let eligible_approval = if requester || !enabled || !pending {
+        false
+    } else if let Some(schedule) = &schedule {
+        state
+            .reviewable_schedule(&intent, schedule)
+            .await
+            .map_err(|error| status(&error))?
+    } else {
+        intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc())
+    };
+    let can_approve = eligible_approval && announcement.is_none();
     let mut result = None;
     let mut timed_out = false;
-    let status_label = if let Some(request_id) = intent.dispatched {
+    let status_label = if schedule
+        .as_ref()
+        .is_some_and(|s| s.state == "needs-reconfirmation")
+    {
+        text(lang, "commands-history-needs-reconfirmation")
+    } else if let Some(request_id) = intent.dispatched {
         let request = state
             .store
             .get(request_id)
@@ -573,7 +631,7 @@ async fn render_detail(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut result_status = None;
-        if !refused {
+        if !refused || op.name == "node.drain" {
             result = state
                 .store
                 .results(request_id, 1)
@@ -592,6 +650,17 @@ async fn render_detail(
                 })
                 .transpose()?;
         }
+        let refused = refused
+            && (op.name != "node.drain"
+                || !matches!(
+                    result_status,
+                    Some(
+                        control::Status::Succeeded
+                            | control::Status::Failed
+                            | control::Status::Rejected
+                            | control::Status::Cancelled
+                    )
+                ));
         let outcome_unknown = link.is_some()
             && (request.status == control::Status::Expired
                 || (request.status == control::Status::Succeeded && result.is_none())
@@ -621,7 +690,10 @@ async fn render_detail(
             && (request.status == control::Status::Expired && result.is_none()
                 || matches!(
                     request.status,
-                    control::Status::Queued | control::Status::Delivered
+                    control::Status::Queued
+                        | control::Status::Delivered
+                        | control::Status::Accepted
+                        | control::Status::InProgress
                 ) && request.expires_at <= time::OffsetDateTime::now_utc());
         let key = if refused {
             "commands-result-refused".into()
@@ -645,7 +717,7 @@ async fn render_detail(
                 request.status.as_str(),
                 request.expires_at <= time::OffsetDateTime::now_utc(),
                 result.is_some(),
-                refused,
+                refused && result.is_none(),
             )
         } else {
             receipt_status_key(
@@ -662,6 +734,8 @@ async fn render_detail(
                 "commands-status-expired"
             } else if intent.reason.is_none() {
                 "commands-preview"
+            } else if preview_unavailable {
+                "commands-schedule-preview-unavailable"
             } else if scheduled_preview.is_none() {
                 "commands-schedule-awaiting-preview"
             } else {
@@ -722,6 +796,10 @@ async fn render_detail(
             .and_then(|s| s.issue.as_ref())
             .map(|key| text(lang, key)),
         scheduled_preview,
+        drain_preview_id: schedule
+            .as_ref()
+            .filter(|_| op.name == "node.drain")
+            .and_then(|s| s.preview_id),
         can_cancel: requester && schedule.as_ref().is_some_and(Schedule::cancellable),
         is_scheduled: schedule.is_some(),
         timed_out,
@@ -768,6 +846,13 @@ fn dispatched_status(
         || "commands-outcome-unknown".into(),
         |status| format!("commands-status-{}", status.as_str().replace('_', "-")),
     )
+}
+
+fn initial_preview_unavailable(status: control::Status, expired: bool, has_preview: bool) -> bool {
+    use control::Status::*;
+    expired
+        || matches!(status, Failed | Rejected | Cancelled | Expired)
+        || (status == Succeeded && !has_preview)
 }
 
 fn receipt_key(status: &str, timed_out: bool, has_receipt: bool, refused: bool) -> String {
@@ -820,6 +905,8 @@ enum Advance {
     },
     Approve {
         _csrf: String,
+        reviewed_intent: Option<Uuid>,
+        reviewed_preview: Option<Uuid>,
     },
     Cancel {
         _csrf: String,
@@ -827,6 +914,15 @@ enum Advance {
     Reject {
         _csrf: String,
     },
+}
+
+fn reviewed_drain_preview(
+    intent: Uuid,
+    preview: Option<Uuid>,
+    reviewed_intent: Option<Uuid>,
+    reviewed_preview: Option<Uuid>,
+) -> bool {
+    reviewed_intent == Some(intent) && preview.is_some() && reviewed_preview == preview
 }
 
 async fn advance(
@@ -838,6 +934,18 @@ async fn advance(
     Form(form): Form<Advance>,
 ) -> CommandResponse {
     let lang = query.language(&headers);
+    let (_, op, schedule) = access(&state, context, id).await?;
+    if let Advance::Approve {
+        reviewed_intent,
+        reviewed_preview,
+        ..
+    } = &form
+        && op.name == "node.drain"
+        && let Some(schedule) = &schedule
+        && !reviewed_drain_preview(id, schedule.preview_id, *reviewed_intent, *reviewed_preview)
+    {
+        return Err(StatusCode::CONFLICT);
+    }
     let action = match form {
         Advance::Confirm {
             code,
@@ -853,7 +961,6 @@ async fn advance(
         Advance::Cancel { .. } => Action::Cancel,
         Advance::Reject { .. } => Action::Reject,
     };
-    access(&state, context, id).await?;
     match state.advance(context, id, action).await {
         Ok(receipt) => Ok(receipt_redirect(receipt, lang)),
         Err(error) => render_detail(state, context, session, id, lang, Some(error)).await,
@@ -903,7 +1010,7 @@ async fn sudo(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let authority = state.authorizer();
-    let scopes = control::commands::permissions(op).map_err(|e| status(&e.into()))?;
+    let scopes = control::commands::workflow_permissions(op).map_err(|e| status(&e.into()))?;
     rbac::authorize_mutation(&mut tx, &[], &authority, context, &scopes)
         .await
         .map_err(|e| status(&e.into()))?;
@@ -988,6 +1095,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adm2_drain_typed_schedule_separates_metadata() -> Result<(), StatusCode> {
+        let op = control::commands::definitions()
+            .find(|op| op.name == "node.drain")
+            .ok_or(StatusCode::NOT_FOUND)?;
+        for value in ["", "2030-12-06T12:00:00Z"] {
+            let (params, due) = typed_params(op, [("due_at".into(), value.into())].into())?;
+            assert_eq!(params, "{}");
+            assert_eq!(due.is_some(), !value.is_empty());
+        }
+        assert!(typed_params(op, [("due_at".into(), "invalid".into())].into()).is_err());
+        assert!(typed_params(op, [("unexpected".into(), "value".into())].into()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn adm2_drain_preview_acknowledgment_and_terminal_failure() {
+        let id = Uuid::now_v7();
+        let preview = Uuid::now_v7();
+        assert!(reviewed_drain_preview(
+            id,
+            Some(preview),
+            Some(id),
+            Some(preview)
+        ));
+        assert!(!reviewed_drain_preview(
+            id,
+            Some(preview),
+            Some(Uuid::now_v7()),
+            Some(preview)
+        ));
+        assert!(!reviewed_drain_preview(
+            id,
+            Some(preview),
+            Some(id),
+            Some(Uuid::now_v7())
+        ));
+        assert!(!reviewed_drain_preview(id, Some(preview), Some(id), None));
+        for status in [
+            control::Status::Failed,
+            control::Status::Rejected,
+            control::Status::Cancelled,
+        ] {
+            assert!(initial_preview_unavailable(status, false, false));
+        }
+        assert!(initial_preview_unavailable(
+            control::Status::Accepted,
+            true,
+            false
+        ));
+        assert!(initial_preview_unavailable(
+            control::Status::Succeeded,
+            false,
+            false
+        ));
+        assert!(!initial_preview_unavailable(
+            control::Status::Accepted,
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn adm2_integrity_typed_motd_preserves_empty_text() -> Result<(), StatusCode> {
+        let op = control::commands::definitions()
+            .find(|op| op.name == "world.motd.set")
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let (params, _) = typed_params(op, [("param.text".into(), "".into())].into())?;
+        assert_eq!(params, r#"{"text":""}"#);
+        assert_eq!(typed_params(op, Default::default())?.0, "{}");
+        Ok(())
+    }
+
+    #[test]
     fn adm2_ops_receipt_without_game_result_renders_unavailable() -> Result<(), askama::Error> {
         let receipt = Detail {
             lang: "en",
@@ -1008,6 +1188,7 @@ mod tests {
             due_at: None,
             schedule_issue: None,
             scheduled_preview: None,
+            drain_preview_id: None,
             can_cancel: false,
             is_scheduled: false,
             timed_out: false,

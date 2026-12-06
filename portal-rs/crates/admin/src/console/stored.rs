@@ -27,6 +27,22 @@ struct QuerySpec<'a> {
     admission: QueryAdmission,
 }
 
+fn read_scope(agent: &control::Agent, operation: &str, target: Option<&str>, global: bool) -> bool {
+    let contains = |ids: &[String], id: &str| ids.iter().any(|value| value == id);
+    match operation {
+        "node.get" => target.is_some_and(|id| contains(&agent.served_nodes, id)),
+        "node.list" if target.is_none() => {
+            !agent.served_worlds.is_empty() || !agent.served_nodes.is_empty()
+        }
+        _ => {
+            (global || !agent.served_worlds.is_empty())
+                && target.is_none_or(|id| {
+                    contains(&agent.served_worlds, id) || contains(&agent.served_nodes, id)
+                })
+        }
+    }
+}
+
 enum QueryAdmission {
     Snapshot,
     Retry(Uuid),
@@ -110,18 +126,12 @@ impl StoredChannel {
             .into_iter()
             .filter(|a| {
                 a.connected
-                    && (global || !a.served_worlds.is_empty())
+                    && read_scope(a, operation, target, global)
                     && agent.is_none_or(|id| a.agent_id == id)
                     && a.advertised_operations.iter().any(|op| {
                         op.operation == operation
                             && op.operation_version == 1
                             && op.kind == control::Kind::Query
-                    })
-                    && target.is_none_or(|id| {
-                        a.served_worlds
-                            .iter()
-                            .chain(&a.served_nodes)
-                            .any(|v| v == id)
                     })
             });
         let owner = candidates.next().ok_or(Error::Unavailable)?;
