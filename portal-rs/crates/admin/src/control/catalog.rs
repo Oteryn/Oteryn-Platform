@@ -262,7 +262,7 @@ macro_rules! economy_queries {
 
 /// The phase and wire version are independent. The pinned phase-2 vectors
 /// all use wire version 1.
-pub(super) const PHASE2_VERSION: i32 = 1;
+pub(crate) const PHASE2_VERSION: i32 = 1;
 
 pub(super) fn phase2_operation(name: &str) -> Option<&'static GameOperation> {
     GAME_OPERATIONS

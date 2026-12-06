@@ -195,6 +195,7 @@ impl Commands {
                 )
                 .await?;
             }
+            Action::Reject => return Err(Error::NotFound.into()),
             Action::Cancel => return Err(Error::Conflict.into()),
         }
         Ok(())
@@ -239,7 +240,7 @@ impl Commands {
         let mut tx = self.pool.begin().await?;
         rbac::lock_accounts_and_mutation(&mut tx, &[requester, approver]).await?;
         let mut intent: Intent =
-            sqlx::query_as("SELECT * FROM admin_control_command_intents WHERE id=$1 FOR UPDATE")
+            sqlx::query_as("SELECT i.*, NULL::uuid AS rejected_by FROM admin_control_command_intents i WHERE id=$1 FOR UPDATE")
                 .bind(id)
                 .fetch_one(&mut *tx)
                 .await?;

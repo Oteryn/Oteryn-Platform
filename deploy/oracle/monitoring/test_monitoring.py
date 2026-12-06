@@ -130,6 +130,36 @@ class SmtpFixture(socketserver.StreamRequestHandler):
 
 
 class Monitoring(unittest.TestCase):
+    def test_admin_control_agent_lost_fires_and_resolves(self):
+        with TemporaryDirectory() as temporary:
+            case = Path(temporary) / 'agent-lost.yml'
+            case.write_text(f"""rule_files:
+  - {HERE / 'alerts.yml'}
+evaluation_interval: 10s
+tests:
+  - interval: 10s
+    input_series:
+      - series: 'portal_admin_control_agents_lost{{job="portal"}}'
+        values: '0 0 0 1 1 0'
+    alert_rule_test:
+      - eval_time: 20s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts:
+          - exp_labels:
+              job: portal
+              severity: warning
+              service: admin-control
+            exp_annotations:
+              summary: A registered Game admin control agent has lost contact.
+      - eval_time: 50s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+""")
+            subprocess.run(['promtool', 'test', 'rules', case], check=True, capture_output=True)
+
     def test_discord_receiver_validates_input_and_redacts_delivery_failures(self):
         alert = {'status': 'firing', 'labels': {'severity': 'critical', 'service': 'worker',
                                               'instance': 'discard-private-host'},

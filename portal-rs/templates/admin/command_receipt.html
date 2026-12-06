@@ -35,6 +35,9 @@
     {% if let Some(result) = result %}
     <h2>{{ self.label("commands-result") }}</h2>
     <pre>{{ result }}</pre>
+    {% else %}
+    <h2>{{ self.label("commands-result") }}</h2>
+    <p>{{ self.label("unavailable") }}</p>
     {% endif %}
   </section>
   {% if needs_sudo %}
@@ -55,8 +58,8 @@
   {% else if can_approve %}
   <form method="post" action="/console/commands/{{ id }}?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
-    <input type="hidden" name="action" value="approve">
-    <button class="op-button">{% if is_scheduled %}{{ self.label("commands-schedule-approve") }}{% else %}{{ self.label("commands-approve") }}{% endif %}</button>
+    <button class="op-button" name="action" value="approve">{% if is_scheduled %}{{ self.label("commands-schedule-approve") }}{% else %}{{ self.label("commands-approve") }}{% endif %}</button>
+    {% if !is_scheduled %}<button class="op-button" name="action" value="reject">{{ self.label("commands-reject") }}</button>{% endif %}
   </form>
   {% endif %}
   {% if can_cancel %}

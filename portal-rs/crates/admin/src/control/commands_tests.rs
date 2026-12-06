@@ -467,3 +467,67 @@ async fn record_schedule_preview(
         .await?;
     Ok(())
 }
+
+#[test]
+fn adm2_ops_inbox_requires_a_distinct_viewer_and_live_undecided_confirmation() -> Result<(), Error>
+{
+    let now = OffsetDateTime::now_utc();
+    let requester = Uuid::now_v7();
+    let reviewer = Uuid::now_v7();
+    let mut intent = Intent {
+        id: Uuid::now_v7(),
+        requester,
+        operation: "world.restart".into(),
+        target: Json(Target {
+            world_id: Some("world-a".into()),
+            ..Target::default()
+        }),
+        params: json!({}),
+        created_at: now,
+        reason: Some(Json(signer::Reason {
+            code: "MAINTENANCE".into(),
+            text: "Restart".into(),
+            ticket_ref: None,
+        })),
+        requester_evidence: Some(Json(signer::Actor {
+            admin_id: requester.to_string(),
+            roles: vec![],
+            permission: "game.world.restart".into(),
+            mfa_at: stamp(now)?,
+            step_up_at: Some(stamp(now)?),
+            ip_hash: String::new(),
+            session_ref: String::new(),
+        })),
+        approved_by: None,
+        dispatched: None,
+        rejected_by: None,
+    };
+    let risk = signer::RiskClass::R3;
+    assert!(intent.pending_for(reviewer, risk, now));
+    assert!(!intent.pending_for(requester, risk, now));
+    assert!(!intent.pending_for(reviewer, signer::RiskClass::R2, now));
+    assert!(!intent.pending_for(reviewer, risk, now + Duration::minutes(5)));
+    assert!(matches!(
+        intent.replayed(requester, risk, &Action::Approve),
+        Err(Error::SelfApproval)
+    ));
+    assert!(matches!(
+        intent.replayed(requester, risk, &Action::Reject),
+        Err(Error::SelfApproval)
+    ));
+
+    intent.rejected_by = Some(reviewer);
+    assert!(!intent.pending_for(reviewer, risk, now));
+    assert!(intent.replayed(reviewer, risk, &Action::Reject)?);
+    assert!(matches!(
+        intent.replayed(reviewer, risk, &Action::Approve),
+        Err(Error::Conflict)
+    ));
+    intent.rejected_by = None;
+    intent.dispatched = Some(intent.id);
+    assert!(!intent.pending_for(reviewer, risk, now));
+    intent.dispatched = None;
+    intent.reason = None;
+    assert!(!intent.pending_for(reviewer, risk, now));
+    Ok(())
+}

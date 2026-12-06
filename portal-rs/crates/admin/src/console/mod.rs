@@ -13,6 +13,7 @@ mod projection;
 mod sanctions;
 pub use remediation::Selection as RemediationSelection;
 mod command_history;
+mod capabilities;
 mod commands;
 mod remediation;
 mod stored;
@@ -452,6 +453,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
     let commands = commands::routes(enabled, pool.clone(), &channel);
+    let capabilities = capabilities::routes(enabled, channel.store.clone());
     let reports = monitoring::routes(Console {
         enabled,
         permissions: PgPermissions {
@@ -472,6 +474,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     })
     .merge(commands)
     .merge(reports)
+    .merge(capabilities)
 }
 async fn navigation<P: Permissions>(
     permissions: &P,

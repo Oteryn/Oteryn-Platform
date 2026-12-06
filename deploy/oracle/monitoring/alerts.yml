@@ -45,3 +45,11 @@ groups:
           service: smtp
         annotations:
           summary: No successful TLS probe for the configured SMTP submission service.
+
+      - alert: PortalAdminControlAgentLost
+        expr: portal_admin_control_agents_lost{job="portal"} > 0
+        labels:
+          severity: warning
+          service: admin-control
+        annotations:
+          summary: A registered Game admin control agent has lost contact.

@@ -271,14 +271,13 @@ async fn access(
     let schedule = state.schedule(id).await.map_err(|e| status(&e))?;
     let related = intent.requester == context.account
         || intent.approved_by == Some(context.account)
+        || intent.rejected_by == Some(context.account)
         || schedule
             .as_ref()
             .and_then(|s| s.approval.as_ref())
             .is_some_and(|a| a.approver == context.account);
     let awaiting_approval = schedule.as_ref().map_or(
-        op.minimum == signer::RiskClass::R3
-            && intent.reason.is_some()
-            && intent.dispatched.is_none(),
+        intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc()),
         Schedule::awaiting_approval,
     );
     if !(related || awaiting_approval) || !can_access(&state.authorizer(), context, op).await {
@@ -331,13 +330,11 @@ async fn render_detail(
             })
             .transpose()?;
     }
-    let can_approve = enabled
-        && pending
-        && fresh
-        && !requester
-        && intent.dispatched.is_none()
-        && intent.reason.is_some()
-        && (schedule.is_none() || scheduled_preview.is_some());
+    let can_approve = enabled && pending && schedule.as_ref().map_or_else(
+        || intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc()),
+        |_| fresh && !requester && intent.dispatched.is_none()
+            && intent.reason.is_some() && scheduled_preview.is_some(),
+    );
     let mut result = None;
     let mut timed_out = false;
     let status_label = if let Some(request_id) = intent.dispatched {
@@ -384,10 +381,7 @@ async fn render_detail(
         } else if refused {
             "commands-result-refused".into()
         } else {
-            format!(
-                "commands-status-{}",
-                request.status.as_str().replace('_', "-")
-            )
+            receipt_status(request.status, result.is_some())
         };
         text(lang, &key)
     } else if let Some(s) = &schedule {
@@ -409,6 +403,8 @@ async fn render_detail(
             }
         };
         text(lang, key)
+    } else if intent.rejected_by.is_some() {
+        text(lang, "commands-status-rejected")
     } else if !fresh {
         text(lang, "commands-status-expired")
     } else if intent.reason.is_some() {
@@ -458,6 +454,14 @@ async fn render_detail(
     Ok(response)
 }
 
+fn receipt_status(status: control::Status, has_result: bool) -> String {
+    if status == control::Status::Expired && !has_result {
+        "commands-timeout-unknown".into()
+    } else {
+        format!("commands-status-{}", status.as_str().replace('_', "-"))
+    }
+}
+
 fn pretty(value: &impl serde::Serialize) -> Result<String, StatusCode> {
     serde_json::to_string_pretty(value).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
@@ -475,6 +479,9 @@ enum Advance {
         _csrf: String,
     },
     Cancel {
+        _csrf: String,
+    },
+    Reject {
         _csrf: String,
     },
 }
@@ -501,6 +508,7 @@ async fn advance(
         }),
         Advance::Approve { .. } => Action::Approve,
         Advance::Cancel { .. } => Action::Cancel,
+        Advance::Reject { .. } => Action::Reject,
     };
     match state.advance(context, id, action).await {
         Ok(receipt) => Ok(receipt_redirect(receipt, lang)),
@@ -530,6 +538,7 @@ async fn sudo(
         .as_ref()
         .is_some_and(|s| !s.cancellable() || s.state != "pending")
         || intent.dispatched.is_some()
+        || intent.rejected_by.is_some()
         || (intent.requester == context.account && intent.reason.is_some())
     {
         return Err(StatusCode::CONFLICT);
@@ -629,6 +638,35 @@ fn error_key(error: &CommandError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adm2_ops_receipt_without_game_result_renders_unavailable() -> Result<(), askama::Error> {
+        let receipt = Detail {
+            lang: "en",
+            id: Uuid::now_v7(),
+            op: "world.restart",
+            effect: String::new(),
+            risk: "R3".into(),
+            target: "world-a".into(),
+            params: "{}".into(),
+            reason: None,
+            can_confirm: false,
+            can_approve: false,
+            needs_sudo: false,
+            status: text("en", &receipt_status(control::Status::Expired, false)),
+            result: None,
+            csrf: String::new(),
+            message: None,
+        };
+        let html = receipt.render()?;
+        assert!(html.contains("Timed out, outcome unknown"));
+        assert!(html.contains("<p>Unavailable</p>"));
+        assert_eq!(
+            receipt_status(control::Status::Expired, true),
+            "commands-status-expired"
+        );
+        Ok(())
+    }
 
     #[test]
     fn adm2_commands_browser_confirmation_and_approval_forms_decode()

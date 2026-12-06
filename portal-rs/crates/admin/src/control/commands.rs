@@ -12,6 +12,20 @@ use uuid::Uuid;
 mod scheduled;
 pub(crate) use scheduled::Schedule;
 
+async fn load_intent<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<Intent>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT i.*, (SELECT actor FROM audit_log
+         WHERE request_id=i.id AND action='console.command.rejected') AS rejected_by
+         FROM admin_control_command_intents i WHERE i.id=$1",
+    )
+    .bind(id)
+    .fetch_optional(executor)
+    .await
+}
+
 type Tx<'a> = Transaction<'a, Postgres>;
 
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +56,7 @@ pub(crate) struct Intent {
     requester_evidence: Option<Json<signer::Actor>>,
     pub approved_by: Option<Uuid>,
     pub dispatched: Option<Uuid>,
+    pub rejected_by: Option<Uuid>,
 }
 
 #[derive(Clone)]
@@ -155,11 +170,23 @@ impl Commands {
 
     pub async fn intent(&self, id: Uuid) -> Result<Intent, Error> {
         self.enabled()?;
-        sqlx::query_as("SELECT * FROM admin_control_command_intents WHERE id=$1")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or(Error::NotFound)
+        load_intent(&self.pool, id).await?.ok_or(Error::NotFound)
+    }
+
+    pub async fn pending(&self, viewer: Uuid) -> Result<Vec<Intent>, Error> {
+        self.enabled()?;
+        Ok(sqlx::query_as(
+            "SELECT i.*, NULL::uuid AS rejected_by FROM admin_control_command_intents i
+             WHERE i.requester<>$1 AND i.reason IS NOT NULL
+             AND i.dispatched IS NULL AND i.created_at>clock_timestamp()-interval '15 minutes'
+             AND NOT EXISTS (SELECT 1 FROM audit_log WHERE request_id=i.id
+                             AND action='console.command.rejected')
+             AND NOT EXISTS (SELECT 1 FROM admin_control_scheduled_commands WHERE intent_id=i.id)
+             ORDER BY i.created_at, i.id",
+        )
+        .bind(viewer)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// Approval uses the same scope as submission. Serializing under the row
@@ -183,11 +210,11 @@ impl Commands {
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         rbac::authorize_mutation(&mut tx, &[saved.requester], &auth, context, &permissions).await?;
-        let mut intent: Intent =
-            sqlx::query_as("SELECT * FROM admin_control_command_intents WHERE id=$1 FOR UPDATE")
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
+        sqlx::query("SELECT id FROM admin_control_command_intents WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut intent: Intent = load_intent(&mut *tx, id).await?.ok_or(Error::NotFound)?;
         if let Some(schedule) = Self::schedule_in(&mut tx, id).await? {
             self.advance_schedule(&mut tx, context, intent, op, schedule, action)
                 .await?;
@@ -228,7 +255,7 @@ impl Commands {
                 None
             }
             Action::Cancel => return Err(Error::NotFound.into()),
-            Action::Approve => {
+            Action::Approve | Action::Reject => {
                 for scope in permissions {
                     auth.check_subject_in(&mut tx, intent.requester, scope)
                         .await?;
@@ -238,24 +265,33 @@ impl Commands {
                     return Err(CommandError::Expired);
                 }
                 let preview = digest(&(op.name, &intent.target.0, &intent.params, &intent.reason))?;
+                let rejecting = matches!(action, Action::Reject);
                 let approval = Approval {
                     approval_id: Uuid::now_v7(),
                     approver: context.account,
                     approved_at: now,
                     preview_digest: preview,
-                    decision: Decision::Approved,
+                    decision: if rejecting {
+                        Decision::Rejected
+                    } else {
+                        Decision::Approved
+                    },
                 };
                 command_audit(
                     &mut tx,
                     id,
                     context.account,
-                    "console.command.approved",
+                    if rejecting {
+                        "console.command.rejected"
+                    } else {
+                        "console.command.approved"
+                    },
                     json!({
                         "approval": approval, "actor": actor,
                     }),
                 )
                 .await?;
-                Some(approval)
+                if rejecting { None } else { Some(approval) }
             }
         };
         if op.minimum < signer::RiskClass::R3 || approval.is_some() {
@@ -390,9 +426,23 @@ pub(crate) enum Action {
     Confirm(signer::Reason),
     Approve,
     Cancel,
+    Reject,
 }
 
 impl Intent {
+    pub fn pending_for(&self, account: Uuid, risk: signer::RiskClass, now: OffsetDateTime) -> bool {
+        risk == signer::RiskClass::R3
+            && self.requester != account
+            && self.reason.is_some()
+            && self.dispatched.is_none()
+            && self.rejected_by.is_none()
+            && self.created_at + Duration::minutes(15) > now
+            && self
+                .requester_evidence
+                .as_ref()
+                .is_some_and(|actor| fresh_step(actor.step_up_at.as_deref(), now))
+    }
+
     fn replayed(
         &self,
         account: Uuid,
@@ -406,10 +456,20 @@ impl Intent {
                 Some(saved) if &saved.0 != reason => Err(Error::Conflict),
                 saved => Ok(saved.is_some()),
             },
-            Action::Approve if self.requester == account => Err(Error::SelfApproval),
-            Action::Approve if risk != signer::RiskClass::R3 || self.reason.is_none() => {
+            Action::Approve | Action::Reject if self.requester == account => {
+                Err(Error::SelfApproval)
+            }
+            Action::Approve | Action::Reject
+                if risk != signer::RiskClass::R3 || self.reason.is_none() =>
+            {
                 Err(Error::NotFound)
             }
+            Action::Reject if self.approved_by.is_some() => Err(Error::Conflict),
+            Action::Reject => match self.rejected_by {
+                Some(rejected) if rejected != account => Err(Error::Conflict),
+                rejected => Ok(rejected.is_some()),
+            },
+            Action::Approve if self.rejected_by.is_some() => Err(Error::Conflict),
             Action::Approve => match self.approved_by {
                 Some(approved) if approved != account => Err(Error::Conflict),
                 approved => Ok(approved.is_some()),

@@ -463,6 +463,21 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
         )
         .fetch_one(&mut *tx)
         .await?;
+    let agent_lost = if std::env::var("PORTAL_ADMIN_CONTROL_ENABLED").as_deref() == Ok("true")
+        && std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true")
+    {
+        Some(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM admin_control_agents
+             WHERE last_seen_at <= statement_timestamp() - interval '30 seconds'
+                OR last_seen_at > statement_timestamp()",
+            )
+            .fetch_one(&mut *tx)
+            .await?,
+        )
+    } else {
+        None
+    };
     tx.commit().await?;
 
     let mut output = String::from("# TYPE portal_worker_jobs gauge\n");
@@ -481,6 +496,12 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
          # TYPE portal_mail_outbox_backlog gauge\nportal_mail_outbox_backlog {mail}",
         pending + running,
     );
+    if let Some(count) = agent_lost {
+        let _ = writeln!(
+            output,
+            "# TYPE portal_admin_control_agents_lost gauge\nportal_admin_control_agents_lost {count}"
+        );
+    }
     Ok(output)
 }
 

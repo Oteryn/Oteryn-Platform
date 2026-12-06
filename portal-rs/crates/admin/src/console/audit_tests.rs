@@ -395,3 +395,22 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
     }
     cleanup(pool, root, schema).await
 }
+
+#[test]
+fn adm2_ops_history_labels_expiry_without_an_outcome() {
+    let mut event = Event {
+        id: Uuid::now_v7(),
+        request_id: Uuid::now_v7(),
+        admin: String::new(),
+        action: "admin.control.transition".into(),
+        operation: "world.restart".into(),
+        target: Some("world-a".into()),
+        created_at: OffsetDateTime::now_utc(),
+        before: serde_json::json!({"status": "delivered"}),
+        after: serde_json::json!({"status": "expired"}),
+        timed_out_without_result: true,
+    };
+    assert!(event.details("en").contains("Timed out, outcome unknown"));
+    event.timed_out_without_result = false;
+    assert!(!event.details("en").contains("Timed out, outcome unknown"));
+}

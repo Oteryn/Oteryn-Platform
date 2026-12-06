@@ -105,7 +105,7 @@ impl Phase2Allowlist {
         }
     }
 
-    pub(super) fn operation(
+    pub(crate) fn operation(
         &self,
         name: &str,
         version: i32,
@@ -308,7 +308,7 @@ impl Store {
         self
     }
 
-    pub(super) fn phase2(&self) -> &Phase2Allowlist {
+    pub(crate) fn phase2(&self) -> &Phase2Allowlist {
         &self.phase2
     }
     pub(crate) fn enabled(&self) -> Result<(), Error> {

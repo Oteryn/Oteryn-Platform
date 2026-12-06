@@ -12,6 +12,10 @@
     <a href="/console/commands?lang=pl" lang="pl">Polski</a>
     <a href="/console/commands?lang=en" lang="en">English</a>
   </nav>
+  <nav class="op-row">
+    <a href="/{{ lang }}/admin/console/approvals">{{ self.label("commands-inbox-heading") }}</a>
+    <a href="/admin/console/capabilities?lang={{ lang }}">{{ self.label("capabilities-title") }}</a>
+  </nav>
   <h1>{{ self.label("commands-title") }}</h1>
   <ul>{% for choice in choices %}
     <li>{% if choice.enabled %}<a href="/console/commands?lang={{ lang }}&amp;operation={{ choice.name }}">{{ choice.name }}</a>{% else %}{{ choice.name }} · {{ self.label("commands-disabled") }}{% endif %} · {{ choice.risk }}</li>
