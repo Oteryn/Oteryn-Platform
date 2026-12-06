@@ -147,6 +147,13 @@ test('activity reports recorded delivery refusal and the latest cancellation req
       [coins, refusal],
     );
     await db.query('UPDATE bazaar_authority_assets SET refusal_code=$2 WHERE listing_id=$1', [gold, refusal]);
+    // Hold this listing before setting the flag so reconciliation cannot complete the cancellation.
+    // Keep the hold older than the request so the panel must use the cancellation timestamp.
+    await db.query(
+      `INSERT INTO bazaar_moderation_holds(listing_id,revision,actor,reason,created_at,updated_at)
+       VALUES ($1,1,$2,'Fixture moderation hold','2026-01-01','2026-01-01')`,
+      [cancelled, seller.id],
+    );
     await db.query('UPDATE bazaar_authority_assets SET cancel_requested=true WHERE listing_id=$1', [cancelled]);
     await db.query(
       `INSERT INTO bazaar_settlements(id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,idempotency_key)
