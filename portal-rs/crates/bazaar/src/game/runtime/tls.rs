@@ -36,7 +36,7 @@ impl Runtime {
                 .add(cert.map_err(|_| Error::Unavailable)?)
                 .map_err(|_| Error::Unavailable)?;
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
             provider.clone(),

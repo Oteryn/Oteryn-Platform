@@ -97,7 +97,7 @@ impl IssuerClient {
         // Pin the provider: other crates in the workspace enable a second rustls
         // backend, so the process-wide default cannot be inferred.
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(|error| error.to_string())?
