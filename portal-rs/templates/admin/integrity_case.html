@@ -19,11 +19,13 @@
 <h2>Open</h2>
 <form class="op-row" method="post">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
   <label>Assignee UUID <input name="assignee" required></label>
   <button class="op-button" name="action" value="assign">Assign</button>
 </form>
 <form class="op-stack" method="post">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
   <label>Entry type <select name="kind">
     <option value="note">Note</option>
     <option value="character">Character ID</option>
@@ -37,6 +39,7 @@
 </form>
 <form class="op-stack" method="post">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
   <label>Outcome <textarea name="outcome" required maxlength="2000"></textarea></label>
   <button class="op-button" name="action" value="close">Close case</button>
 </form>
@@ -46,4 +49,5 @@
   <li>{{ entry.created_at }} · {{ entry.actor }} ·
   {% if entry.kind == "note" %}{{ entry.value }}{% else %}<a href="{{ entry.link() }}">{{ entry.kind }} · {{ entry.value }}</a>{% endif %}</li>
 {% else %}<li>No entries</li>{% endfor %}</ul>
+{% if let Some(next) = next %}<a rel="next" href="?before={{ next }}">Older entries</a>{% endif %}
 {% endblock %}

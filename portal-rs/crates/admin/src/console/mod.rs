@@ -455,6 +455,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         Permission::Access,
     )?;
     crate::control::commands::Commands::new(pool, channel.store, channel.signer, enabled)
+        .with_live_agent_requirement()
         .start_scheduler();
     Ok(router.route_layer(axum::middleware::from_fn(locale::response_language)))
 }
@@ -930,7 +931,7 @@ async fn render<P: Permissions, C: Channel>(
         note: text(language, "note"),
         csrf,
         agent: q.agent.unwrap_or_default(),
-        world_ops: (op == Operation::Worlds
+        world_ops: (op == Operation::World
             && q.target.is_some()
             && crate::control::Config::from_env().enabled)
             .then(|| text(language, "world-ops-title")),

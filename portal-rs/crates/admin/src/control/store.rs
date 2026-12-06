@@ -823,6 +823,13 @@ impl Store {
         }
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
+        if scope.is_some() && !self.phase2.0.is_empty() {
+            // Role writers take this fence exclusively before the ownership lock.
+            sqlx::query("SELECT pg_advisory_xact_lock_shared(71010)")
+                .execute(&mut *tx)
+                .await?;
+            crate::rbac::mutation_budget(&mut tx).await?;
+        }
         ownership_lock(&mut tx, true).await?;
         let available: Option<String> = sqlx::query_scalar(
             "SELECT agent_id FROM admin_control_agents
@@ -914,7 +921,22 @@ impl Store {
         .fetch_all(&mut *tx)
         .await?;
         // The delivery epoch binds later results to this delivery session.
-        for request in &requests {
+        let mut delivered = Vec::with_capacity(requests.len());
+        for request in requests {
+            if request.kind == Kind::Command
+                && !super::commands::qualify_scheduled_delivery(&mut tx, &request).await?
+            {
+                audit(
+                    &mut tx,
+                    request.request_id,
+                    None,
+                    Some(Status::Queued),
+                    Status::Cancelled,
+                    None,
+                )
+                .await?;
+                continue;
+            }
             audit(
                 &mut tx,
                 request.request_id,
@@ -924,9 +946,10 @@ impl Store {
                 Some(epoch),
             )
             .await?;
+            delivered.push(request);
         }
         tx.commit().await?;
-        Ok(requests)
+        Ok(delivered)
     }
 
     fn validate_result(&self, input: &NewResult, epoch: i64) -> Result<(), Error> {

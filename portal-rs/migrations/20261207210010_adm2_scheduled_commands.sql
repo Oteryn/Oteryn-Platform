@@ -5,6 +5,7 @@ CREATE TABLE admin_control_scheduled_commands (
     preview_id uuid UNIQUE REFERENCES admin_control_requests(request_id),
     recheck_id uuid UNIQUE REFERENCES admin_control_requests(request_id),
     approval jsonb,
+    authorization_expires_at timestamptz,
     state text NOT NULL DEFAULT 'pending' CHECK (state IN
         ('pending', 'scheduled', 'executed', 'cancelled', 'needs-reconfirmation')),
     issue text,

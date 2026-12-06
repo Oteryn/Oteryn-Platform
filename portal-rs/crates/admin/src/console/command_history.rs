@@ -129,6 +129,14 @@ pub(super) async fn page(
     } else {
         None
     };
+    super::access::audit_view(
+        &commands.pool,
+        context,
+        "console.command.history_viewed",
+        PATH,
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(oteryn_web::render(&History {
         lang: language,
         operation,

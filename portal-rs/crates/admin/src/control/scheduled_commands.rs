@@ -8,6 +8,7 @@ pub(crate) struct Schedule {
     pub preview_id: Option<Uuid>,
     recheck_id: Option<Uuid>,
     pub approval: Option<Json<Approval>>,
+    authorization_expires_at: Option<OffsetDateTime>,
     pub state: String,
     pub issue: Option<String>,
 }
@@ -56,6 +57,17 @@ impl Commands {
             .bind(id)
             .fetch_optional(&self.pool)
             .await?)
+    }
+
+    pub(super) async fn schedule_has_preview(
+        &self,
+        schedule: &Schedule,
+    ) -> Result<bool, CommandError> {
+        let Some(id) = schedule.preview_id else {
+            return Ok(false);
+        };
+        let mut tx = self.pool.begin().await?;
+        Ok(preview_receipt(&mut tx, id).await?.is_some())
     }
 
     pub(super) async fn schedule_in(
@@ -139,7 +151,7 @@ impl Commands {
                         Err(Error::Conflict.into())
                     };
                 }
-                validate_reason(&reason, &intent.params)?;
+                validate_reason(&reason)?;
                 let actor = actor_evidence(tx, context, op).await?;
                 let preview_id = Uuid::now_v7();
                 sqlx::query("UPDATE admin_control_command_intents SET reason=$2,requester_evidence=$3 WHERE id=$1")
@@ -165,7 +177,7 @@ impl Commands {
             }
             Action::Approve => {
                 let auth = self.authorizer();
-                for scope in permissions(op)? {
+                for scope in required_permissions(op)? {
                     auth.check_subject_in(tx, intent.requester, scope).await?;
                 }
                 let original = &intent.requester_evidence.as_ref().ok_or(Error::Conflict)?.0;
@@ -173,6 +185,12 @@ impl Commands {
                     return Err(CommandError::Expired);
                 }
                 let actor = actor_evidence(tx, context, op).await?;
+                self.check_live_agent(tx, op, &intent.target.0).await?;
+                let deadline = step_deadline(original.step_up_at.as_deref())
+                    .zip(step_deadline(actor.step_up_at.as_deref()))
+                    .map(|(requester, approver)| requester.min(approver))
+                    .filter(|deadline| schedule.due_at < *deadline)
+                    .ok_or(CommandError::Expired)?;
                 ownership_lock(tx, true).await?;
                 let receipt = preview_receipt(tx, schedule.preview_id.ok_or(Error::Conflict)?)
                     .await?
@@ -184,8 +202,8 @@ impl Commands {
                     preview_digest: preview_digest(&intent, &schedule, &receipt)?,
                     decision: Decision::Approved,
                 };
-                sqlx::query("UPDATE admin_control_scheduled_commands SET approval=$2,state='scheduled' WHERE intent_id=$1")
-                    .bind(id).bind(Json(&approval)).execute(&mut **tx).await?;
+                sqlx::query("UPDATE admin_control_scheduled_commands SET approval=$2,authorization_expires_at=$3,state='scheduled' WHERE intent_id=$1")
+                    .bind(id).bind(Json(&approval)).bind(deadline).execute(&mut **tx).await?;
                 command_audit(
                     tx,
                     id,
@@ -231,6 +249,13 @@ impl Commands {
         for (id, requester, approver) in rows {
             if let Err(error) = self.run_due(id, requester, approver).await {
                 tracing::warn!(%id, %error, "scheduled admin command check failed");
+                if let Err(error) = sqlx::query(
+                    "UPDATE admin_control_scheduled_commands
+                     SET next_check_at=clock_timestamp()+interval '5 seconds',issue='commands-agent-unavailable'
+                     WHERE intent_id=$1 AND state='scheduled' AND next_check_at<=clock_timestamp()",
+                ).bind(id).execute(&self.pool).await {
+                    tracing::warn!(%id, %error, "admin command retry could not be deferred");
+                }
             }
         }
         Ok(())
@@ -238,6 +263,7 @@ impl Commands {
 
     async fn run_due(&self, id: Uuid, requester: Uuid, approver: Uuid) -> Result<(), CommandError> {
         let mut tx = self.pool.begin().await?;
+        rbac::mutation_budget(&mut tx).await?;
         rbac::lock_accounts_and_mutation(&mut tx, &[requester, approver]).await?;
         let mut intent: Intent =
             sqlx::query_as("SELECT i.*, NULL::uuid AS rejected_by FROM admin_control_command_intents i WHERE id=$1 FOR UPDATE")
@@ -247,8 +273,15 @@ impl Commands {
         let schedule = Self::schedule_in(&mut tx, id)
             .await?
             .ok_or(Error::NotFound)?;
-        if schedule.state != "scheduled" || db_now(&mut tx).await? < schedule.due_at {
+        let now = db_now(&mut tx).await?;
+        if schedule.state != "scheduled" || now < schedule.due_at {
             return Ok(());
+        }
+        if schedule
+            .authorization_expires_at
+            .is_none_or(|deadline| now >= deadline)
+        {
+            return reconfirm(tx, &intent, "commands-schedule-authority-expired").await;
         }
         let approval = schedule.approval.as_ref().ok_or(Error::Conflict)?.0.clone();
         if approval.approver != approver || requester == approver || intent.requester != requester {
@@ -263,7 +296,7 @@ impl Commands {
         };
         let auth = self.authorizer();
         for account in [approver, requester] {
-            for scope in permissions(op)? {
+            for scope in required_permissions(op)? {
                 match auth.check_subject_in(&mut tx, account, scope).await {
                     Ok(()) => (),
                     Err(rbac::Error::Denied) => {
@@ -273,10 +306,21 @@ impl Commands {
                 }
             }
         }
+        match self.check_live_agent(&mut tx, op, &intent.target.0).await {
+            Ok(()) => (),
+            Err(CommandError::Unavailable(reason)) => return reconfirm(tx, &intent, reason).await,
+            Err(error) => return Err(error),
+        }
         let Some(recheck) = schedule.recheck_id else {
             let recheck = Uuid::now_v7();
-            self.dispatch(&mut tx, &intent, op, None, recheck).await?;
-            sqlx::query("UPDATE admin_control_scheduled_commands SET recheck_id=$2,next_check_at=clock_timestamp()+interval '2 seconds' WHERE intent_id=$1")
+            match self.dispatch(&mut tx, &intent, op, None, recheck).await {
+                Ok(()) => (),
+                Err(CommandError::Store(Error::Unavailable)) => {
+                    return reconfirm(tx, &intent, "commands-agent-unavailable").await;
+                }
+                Err(error) => return Err(error),
+            }
+            sqlx::query("UPDATE admin_control_scheduled_commands SET recheck_id=$2,next_check_at=clock_timestamp()+interval '2 seconds',issue=NULL WHERE intent_id=$1")
                 .bind(id).bind(recheck).execute(&mut *tx).await?;
             tx.commit().await?;
             return Ok(());
@@ -290,7 +334,7 @@ impl Commands {
             // so an agent that fences execution can verify its own preview.
             intent.params["preview_digest"] = receipt.preview["digest"].clone();
             self.dispatch(&mut tx, &intent, op, Some(approval), id).await?;
-            sqlx::query("UPDATE admin_control_scheduled_commands SET state='executed' WHERE intent_id=$1")
+            sqlx::query("UPDATE admin_control_scheduled_commands SET state='executed',issue=NULL WHERE intent_id=$1")
                 .bind(id).execute(&mut *tx).await?;
             command_audit(&mut tx,id,requester,"console.command.schedule_dispatched",json!({"recheck_id":recheck,"agent_id":receipt.agent_id,"owner_epoch":receipt.owner_epoch.to_string()})).await?;
         } else if sqlx::query_scalar::<_, bool>(
@@ -306,6 +350,12 @@ impl Commands {
         tx.commit().await?;
         Ok(())
     }
+}
+
+fn step_deadline(proof: Option<&str>) -> Option<OffsetDateTime> {
+    proof
+        .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok())
+        .and_then(|at| at.checked_add(Duration::minutes(5)))
 }
 
 async fn db_now(tx: &mut Tx<'_>) -> Result<OffsetDateTime, sqlx::Error> {
@@ -418,6 +468,7 @@ fn adm2_ops_schedule_digest_binds_game_target_state_and_inputs() -> Result<(), E
         preview_id: None,
         recheck_id: None,
         approval: None,
+        authorization_expires_at: None,
         state: "pending".into(),
         issue: None,
     };
@@ -432,7 +483,20 @@ fn adm2_ops_schedule_digest_binds_game_target_state_and_inputs() -> Result<(), E
     receipt.revision = Some("11".into());
     assert_ne!(approved, preview_digest(&intent, &schedule, &receipt)?);
     receipt.revision = Some("10".into());
+    intent.target.0.world_id = Some("world-b".into());
+    assert_ne!(approved, preview_digest(&intent, &schedule, &receipt)?);
+    intent.target.0.world_id = Some("world-a".into());
     intent.params["countdown_seconds"] = json!(60);
     assert_ne!(approved, preview_digest(&intent, &schedule, &receipt)?);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn adm2_schedule_step_deadline_is_bounded_by_original_proof() {
+    let at = OffsetDateTime::UNIX_EPOCH;
+    let proof = "1970-01-01T00:00:00Z";
+    assert_eq!(step_deadline(Some(proof)), Some(at + Duration::minutes(5)));
+    assert_eq!(step_deadline(Some("invalid")), None);
+    assert_eq!(step_deadline(None), None);
 }

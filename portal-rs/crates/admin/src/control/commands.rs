@@ -69,7 +69,6 @@ pub(crate) struct Commands {
     pub store: Store,
     pub signer: Option<(std::sync::Arc<signer::KeyRing>, String)>,
     enabled: bool,
-    console_admission: bool,
     require_live_agent: bool,
 }
 
@@ -85,14 +84,8 @@ impl Commands {
             store,
             signer,
             enabled,
-            console_admission: false,
             require_live_agent: false,
         }
-    }
-
-    pub(crate) fn with_console_admission(mut self) -> Self {
-        self.console_admission = true;
-        self
     }
 
     pub(crate) fn with_live_agent_requirement(mut self) -> Self {
@@ -163,43 +156,12 @@ impl Commands {
         }
         let bindings =
             crate::control_http::configured_bindings().map_err(|_| Error::Unavailable)?;
-        Ok(bindings
-            .iter()
-            .any(|binding| {
-                binding.agent_id == owner.agent_id
-                    && binding.allows_agent_scope(&owner)
-                    && binding
-                        .current_result_key(OffsetDateTime::now_utc().unix_timestamp())
-                        .is_some()
-            })
-            .then_some(owner))
-    }
-
-    pub(crate) async fn offered(
-        connection: &mut sqlx::PgConnection,
-        op: &catalog::GameOperation,
-        target: Option<&Target>,
-    ) -> Result<bool, Error> {
-        let world = target.and_then(|target| target.world_id.as_deref());
-        let node = target.and_then(|target| target.node_id.as_deref());
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM admin_control_agents a
-                WHERE a.last_seen_at > clock_timestamp()-interval '30 seconds'
-                  AND a.last_seen_at <= clock_timestamp()
-                  AND a.advertised_operations @> $1
-                  AND ($2::text IS NULL OR $2=ANY(a.served_worlds))
-                  AND ($3::text IS NULL OR $3=ANY(a.served_nodes))
-                  AND NOT EXISTS (SELECT 1 FROM admin_control_agents b
-                    WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch
-                      AND (CASE WHEN $2 IS NULL AND $3 IS NULL
-                        THEN a.served_worlds && b.served_worlds OR a.served_nodes && b.served_nodes
-                        ELSE $2=ANY(b.served_worlds) OR $3=ANY(b.served_nodes) END)))",
+        Ok(binding_is_live(
+            &bindings,
+            &owner,
+            OffsetDateTime::now_utc().unix_timestamp(),
         )
-        .bind(json!([{"operation":op.name,"operation_version":catalog::PHASE2_VERSION,"kind":"command"}]))
-        .bind(world)
-        .bind(node)
-        .fetch_one(connection)
-        .await?)
+        .then_some(owner))
     }
 
     pub(crate) fn disabled_reason(
@@ -217,8 +179,20 @@ impl Commands {
         if self.signer.is_none() {
             return Some("commands-signer-unavailable");
         }
+        let bindings = if self.require_live_agent {
+            match crate::control_http::configured_bindings() {
+                Ok(bindings) => Some(bindings),
+                Err(_) => return Some("commands-agent-unavailable"),
+            }
+        } else {
+            None
+        };
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let offered = |agent: &super::Agent| {
             agent.connected
+                && bindings
+                    .as_ref()
+                    .is_none_or(|bindings| binding_is_live(bindings, agent, now))
                 && agent.advertised_operations.iter().any(|entry| {
                     entry.operation == op.name
                         && entry.operation_version == catalog::PHASE2_VERSION
@@ -311,7 +285,7 @@ impl Commands {
         due_at: Option<OffsetDateTime>,
     ) -> Result<Uuid, CommandError> {
         let op = self.operation(operation)?;
-        if due_at.is_some() && op.name.starts_with("sanction.") {
+        if op.name == "world.state.set" || due_at.is_some() && op.name.starts_with("sanction.") {
             return Err(Error::Disabled.into());
         }
         let params = parse_params(op, raw)?;
@@ -336,6 +310,13 @@ impl Commands {
         let op = self.operation(operation)?;
         let params = parse_params(op, raw)?;
         validate_target(op, target, &params)?;
+        if op.name == "world.state.set"
+            && params["expected_revision"]
+                .as_str()
+                .is_none_or(str::is_empty)
+        {
+            return Err(Error::InvalidInput.into());
+        }
         let world = target.world_id.as_deref().ok_or(Error::InvalidInput)?;
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
@@ -405,10 +386,35 @@ impl Commands {
         due_at: Option<OffsetDateTime>,
     ) -> Result<Uuid, CommandError> {
         let id = Uuid::now_v7();
-        rbac::authorize_mutation(tx, &[], &self.authorizer(), context, &permissions(op)?).await?;
+        rbac::authorize_mutation(
+            tx,
+            &[],
+            &self.authorizer(),
+            context,
+            &required_permissions(op)?,
+        )
+        .await?;
+        if let Some(operation_id) = params.get("operation_id").and_then(Value::as_str) {
+            let saved: Option<(Uuid, Uuid, String, Json<Target>, Value)> = sqlx::query_as(
+                "SELECT id,requester,operation,target,params FROM admin_control_command_intents
+                 WHERE params->>'operation_id'=$1 ORDER BY created_at,id LIMIT 1",
+            )
+            .bind(operation_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            if let Some((id, requester, operation, saved_target, saved_params)) = saved {
+                if requester == context.account
+                    && operation == op.name
+                    && &saved_target.0 == target
+                    && &saved_params == params
+                {
+                    return Ok(id);
+                }
+                return Err(Error::Conflict.into());
+            }
+        }
         self.require_drain_owner(tx, op, target).await?;
         self.check_live_agent(tx, op, target).await?;
-        self.require_offer(tx, op, target).await?;
         sqlx::query(
             "INSERT INTO admin_control_command_intents (id,requester,operation,target,params)
             VALUES ($1,$2,$3,$4,$5)",
@@ -437,25 +443,6 @@ impl Commands {
         Ok(id)
     }
 
-    async fn require_offer(
-        &self,
-        tx: &mut Tx<'_>,
-        op: &catalog::GameOperation,
-        target: &Target,
-    ) -> Result<(), Error> {
-        if op.name == "sanction.ban.account" {
-            return Err(Error::Disabled);
-        }
-        if !self.console_admission {
-            return Ok(());
-        }
-        super::store::ownership_lock(tx, true).await?;
-        if self.signer.is_none() || !Self::offered(tx, op, Some(target)).await? {
-            return Err(Error::Conflict);
-        }
-        Ok(())
-    }
-
     pub async fn intent(&self, id: Uuid) -> Result<Intent, Error> {
         self.enabled()?;
         load_intent(&self.pool, id).await?.ok_or(Error::NotFound)
@@ -469,12 +456,36 @@ impl Commands {
              AND i.dispatched IS NULL AND i.created_at>clock_timestamp()-interval '15 minutes'
              AND NOT EXISTS (SELECT 1 FROM audit_log WHERE request_id=i.id
                              AND action='console.command.rejected')
-             AND NOT EXISTS (SELECT 1 FROM admin_control_scheduled_commands WHERE intent_id=i.id)
+             AND NOT EXISTS (
+                 SELECT 1 FROM admin_control_scheduled_commands s WHERE s.intent_id=i.id
+                 AND (s.state<>'pending' OR s.preview_id IS NULL OR s.due_at<=clock_timestamp())
+             )
              ORDER BY i.created_at, i.id",
         )
         .bind(viewer)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    pub(crate) async fn reviewable(
+        &self,
+        intent: &Intent,
+        op: &catalog::GameOperation,
+        viewer: Uuid,
+    ) -> Result<bool, CommandError> {
+        let now = OffsetDateTime::now_utc();
+        let Some(schedule) = self.schedule(intent.id).await? else {
+            return Ok(intent.pending_for(viewer, op.minimum, now));
+        };
+        Ok(viewer != intent.requester
+            && intent.reason.is_some()
+            && intent.created_at + Duration::minutes(15) > now
+            && intent
+                .requester_evidence
+                .as_ref()
+                .is_some_and(|proof| fresh_step(proof.step_up_at.as_deref(), now))
+            && schedule.awaiting_approval()
+            && self.schedule_has_preview(&schedule).await?)
     }
 
     /// Approval uses the same scope as submission. Serializing under the row
@@ -493,7 +504,7 @@ impl Commands {
         } else {
             self.operation(&saved.operation)?
         };
-        let permissions = permissions(op)?;
+        let permissions = required_permissions(op)?;
         let auth = self.authorizer();
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
@@ -503,6 +514,9 @@ impl Commands {
             .fetch_one(&mut *tx)
             .await?;
         let mut intent: Intent = load_intent(&mut *tx, id).await?.ok_or(Error::NotFound)?;
+        if !matches!(action, Action::Cancel) {
+            parse_params(op, &intent.params.to_string())?;
+        }
         if let Some(schedule) = Self::schedule_in(&mut tx, id).await? {
             self.advance_schedule(&mut tx, context, intent, op, schedule, action)
                 .await?;
@@ -513,7 +527,11 @@ impl Commands {
             tx.commit().await?;
             return Ok(id);
         }
-        if let Some(link) = world_preview(&mut *tx, id).await? {
+        let link = world_preview(&mut *tx, id).await?;
+        if op.name == "world.state.set" && link.is_none() {
+            return Err(Error::Conflict.into());
+        }
+        if let Some(link) = link {
             if let Some(broadcast) = link.broadcast
                 && announcement_status(&mut *tx, broadcast).await? != AnnouncementStatus::Succeeded
             {
@@ -529,9 +547,8 @@ impl Commands {
                 return Err(Error::Unavailable.into());
             }
         }
-        self.require_offer(&mut tx, op, &intent.target.0).await?;
         if let Action::Confirm(reason) = &action {
-            validate_reason(reason, &intent.params)?;
+            validate_reason(reason)?;
         }
         let actor = actor_evidence(&mut tx, context, op).await?;
         let now: OffsetDateTime =
@@ -652,6 +669,7 @@ impl Commands {
                 })
             })
             .collect::<Result<_, Error>>()?;
+        self.check_live_agent(tx, op, &intent.target.0).await?;
         self.require_drain_owner(tx, op, &intent.target.0).await?;
         let Target {
             world_id,
@@ -849,6 +867,23 @@ pub(crate) enum Action {
 }
 
 impl Intent {
+    pub(crate) fn acknowledgement(
+        &self,
+        preview: Option<Uuid>,
+        review: bool,
+    ) -> Result<String, Error> {
+        let payload = canonical::encode_wire(&(
+            self.id,
+            &self.operation,
+            &self.target.0,
+            &self.params,
+            preview,
+            review,
+        ))
+        .map_err(|_| Error::InvalidInput)?;
+        Ok(format!("{:x}", Sha256::digest(payload)))
+    }
+
     pub fn pending_for(&self, account: Uuid, risk: signer::RiskClass, now: OffsetDateTime) -> bool {
         risk == signer::RiskClass::R3
             && self.requester != account
@@ -929,6 +964,31 @@ pub(crate) fn drain_owner<'a>(agents: &'a [Agent], node: &str) -> Option<&'a Age
     .then_some(owner)
 }
 
+fn binding_is_live(
+    bindings: &[crate::control_http::AgentBinding],
+    agent: &Agent,
+    now: i64,
+) -> bool {
+    bindings.iter().any(|binding| {
+        binding.agent_id == agent.agent_id
+            && binding.allows_agent_scope(agent)
+            && binding.current_result_key(now).is_some()
+    })
+}
+
+pub(crate) fn required_permissions(op: &catalog::GameOperation) -> Result<Vec<Permission>, Error> {
+    let mut scopes = permissions(op)?.to_vec();
+    if let Some(read) = match op.name {
+        name if CHARACTER_ACTIONS.contains(&name) => Some(Permission::GamePlayerRead),
+        "node.drain" => Some(Permission::GameNodeRead),
+        "world.state.set" => Some(Permission::GameWorldRead),
+        _ => None,
+    } {
+        scopes.push(read);
+    }
+    Ok(scopes)
+}
+
 pub(crate) fn permissions(op: &catalog::GameOperation) -> Result<[Permission; 2], Error> {
     Ok([
         Permission::Access,
@@ -949,7 +1009,24 @@ pub(crate) fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Val
         return Err(Error::InvalidInput);
     }
     let canonical::Json(params) = serde_json::from_str(raw).map_err(|_| Error::InvalidInput)?;
+    if op.name == "sanction.revoke" && params["profile"] == "ban_account" {
+        return Err(Error::Disabled);
+    }
     if !result_schema::valid_phase2_params(op.name, &params)
+        || op.name == "player.kick"
+            && params["expected_session_generation"]
+                .as_str()
+                .is_none_or(|generation| generation.parse::<u64>().is_err())
+        || op.name.starts_with("sanction.")
+            && ["effective_at_ms", "prior_decision_revision"]
+                .into_iter()
+                .zip(["expires_at_ms", "decision_revision"])
+                .any(|(earlier, later)| {
+                    params[earlier]
+                        .as_u64()
+                        .zip(params[later].as_u64())
+                        .is_some_and(|(earlier, later)| earlier >= later)
+                })
         || params.get("preview_digest").is_some_and(|v| !v.is_null())
         || params.get("operation_id").is_some_and(|v| {
             v.as_str()
@@ -971,6 +1048,10 @@ pub(crate) fn validate_target(
     let node = target.node_id.is_some();
     let character = target.character_id.is_some();
     let account = target.account_ref.is_some();
+    if op.name == "ops.alerts.ack" && !world && !node {
+        // The Platform queue has no authority to choose a global command owner.
+        return Err(Error::Disabled);
+    }
     let valid = match op.name {
         "node.drain" => node && !character && !account,
         "ops.alerts.ack" => (world || node) && !character && !account,
@@ -981,8 +1062,9 @@ pub(crate) fn validate_target(
         "sanction.mute" | "sanction.unmute" => {
             world
                 && character
-                && account
-                && params.get("account_id").and_then(Value::as_str) == target.account_ref.as_deref()
+                && (!account
+                    || params.get("account_id").and_then(Value::as_str)
+                        == target.account_ref.as_deref())
                 && params.get("character_id").and_then(Value::as_str)
                     == target.character_id.as_deref()
         }
@@ -995,7 +1077,7 @@ pub(crate) fn validate_target(
     Ok(())
 }
 
-fn validate_reason(reason: &signer::Reason, params: &Value) -> Result<(), Error> {
+fn validate_reason(reason: &signer::Reason) -> Result<(), Error> {
     if reason.code.is_empty()
         || reason.code.len() > 64
         || !reason
@@ -1007,11 +1089,6 @@ fn validate_reason(reason: &signer::Reason, params: &Value) -> Result<(), Error>
         || reason.text.chars().any(char::is_control)
         || reason.ticket_ref.as_ref().is_some_and(|v| {
             v.trim().is_empty() || v.len() > 128 || v.chars().any(char::is_control)
-        })
-        || params.get("reason_code").is_some_and(|v| {
-            v.as_str() != Some(&reason.code)
-                && v.as_u64()
-                    .is_none_or(|code| code.to_string() != reason.code)
         })
     {
         return Err(Error::InvalidInput);
@@ -1044,7 +1121,22 @@ async fn actor_evidence(
     .bind(proof.grant_hash.as_slice())
     .fetch_optional(&mut **tx)
     .await?;
-    let (mfa_at, ip, step_up_at) = evidence.ok_or(CommandError::Sudo)?;
+    let (mfa_at, ip, password_at) = evidence.ok_or(CommandError::Sudo)?;
+    let step_up_at = if op.minimum == signer::RiskClass::R3 {
+        let step: Option<Json<controls::StepUp>> =
+            sqlx::query_scalar("SELECT data->$2 FROM web_sessions WHERE id_hash=$1")
+                .bind(proof.session_hash.as_slice())
+                .bind(controls::STEP_UP_NAME)
+                .fetch_one(&mut **tx)
+                .await?;
+        let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut **tx)
+            .await?;
+        step.and_then(|step| current_totp_step(step.0, context.account, now))
+            .ok_or(CommandError::Sudo)?
+    } else {
+        password_at
+    };
     let roles = sqlx::query_scalar("SELECT r.key FROM roles r JOIN account_roles a ON a.role_id=r.id WHERE a.account_id=$1 ORDER BY r.key")
         .bind(context.account).fetch_all(&mut **tx).await?;
     Ok(signer::Actor {
@@ -1056,6 +1148,15 @@ async fn actor_evidence(
         ip_hash: format!("{:x}", Sha256::digest(ip.as_bytes())),
         session_ref: format!("{:x}", Sha256::digest(proof.session_hash)),
     })
+}
+
+pub(crate) fn current_totp_step(
+    proof: controls::StepUp,
+    account: Uuid,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    let at = OffsetDateTime::from_unix_timestamp(proof.step_up_at).ok()?;
+    (proof.account == account && at <= now && now - at < Duration::minutes(5)).then_some(at)
 }
 
 fn fresh_step(stamp: Option<&str>, now: OffsetDateTime) -> bool {
@@ -1099,13 +1200,86 @@ async fn command_audit(
     Ok(())
 }
 
+/// Recheck an approved schedule while the claim owns the RBAC and delivery fences.
+pub(super) async fn qualify_scheduled_delivery(
+    tx: &mut Tx<'_>,
+    request: &Request,
+) -> Result<bool, Error> {
+    let schedule: Option<(Option<Uuid>, bool)> = sqlx::query_as(
+        "SELECT (approval->>'approver')::uuid,
+                COALESCE(authorization_expires_at>clock_timestamp() AND state='executed',false)
+         FROM admin_control_scheduled_commands WHERE intent_id=$1",
+    )
+    .bind(request.request_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((approver, current)) = schedule else {
+        return Ok(true);
+    };
+    let mut reason = "commands-schedule-authority-expired";
+    if let Some(approver) = approver.filter(|approver| current && *approver != request.actor) {
+        let op = definitions()
+            .find(|op| op.name == request.operation)
+            .ok_or(Error::NotFound)?;
+        // Read account state under the role fence without acquiring account row
+        // locks in reverse order. A concurrent role writer must finish after claim.
+        let active: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM accounts WHERE id=ANY($1)
+             AND status='active' AND email_verified_at IS NOT NULL",
+        )
+        .bind([request.actor, approver].as_slice())
+        .fetch_one(&mut **tx)
+        .await?;
+        let mut permitted = active == 2;
+        for account in [request.actor, approver] {
+            for scope in required_permissions(op)? {
+                match rbac::Authorizer::<web::PortalIdentity>::check_permission(tx, account, scope)
+                    .await
+                {
+                    Ok(()) => (),
+                    Err(rbac::Error::Denied) => permitted = false,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        if permitted {
+            return Ok(true);
+        }
+        reason = "commands-schedule-scope";
+    }
+    sqlx::query(
+        "UPDATE admin_control_requests SET status='cancelled',agent_id=NULL,
+        delivered_at=NULL,updated_at=clock_timestamp() WHERE request_id=$1",
+    )
+    .bind(request.request_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE admin_control_scheduled_commands SET state='needs-reconfirmation',issue=$2
+        WHERE intent_id=$1",
+    )
+    .bind(request.request_id)
+    .bind(reason)
+    .execute(&mut **tx)
+    .await?;
+    command_audit(
+        tx,
+        request.request_id,
+        request.actor,
+        "console.command.schedule_blocked",
+        json!({"reason":reason}),
+    )
+    .await?;
+    Ok(false)
+}
+
 /// Called after signature, assignment and epoch verification. Only an invalid
-/// success payload for this exact command enters the local refusal state.
+/// success payload for this exact command is audited for later reconciliation.
 pub(super) async fn refuse_invalid_result(
     tx: &mut Tx<'_>,
     request: &Request,
     result: &signer::ResultEnvelope,
-    now: OffsetDateTime,
+    _now: OffsetDateTime,
 ) -> Result<bool, Error> {
     if !invalid_success(request, result) {
         return Ok(false);
@@ -1120,48 +1294,20 @@ pub(super) async fn refuse_invalid_result(
     if !console_command {
         return Ok(false);
     }
-    if request.status.permits(Status::Failed)
-        || (request.status == Status::Expired
-            && request.delivered_at.is_some()
-            && result
-                .completed_at
-                .as_deref()
-                .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
-                .is_some_and(|at| {
-                    at <= now
-                        && at < request.expires_at
-                        && result_schema::completed_after_issuance(request, at)
-                })
-            && !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM admin_control_results
-                WHERE request_id=$1 AND status='expired')",
-            )
-            .bind(request.request_id)
-            .fetch_one(&mut **tx)
-            .await?)
-    {
-        sqlx::query(
-            "UPDATE admin_control_requests SET status='failed',updated_at=clock_timestamp()
-            WHERE request_id=$1",
-        )
-        .bind(request.request_id)
-        .execute(&mut **tx)
-        .await?;
-        audit::append(
-            tx,
-            audit::Entry {
-                context: audit::AuditContext {
-                    actor: None,
-                    request_id: request.request_id,
-                },
-                action: "console.command.result_refused",
-                target: &request.request_id.to_string(),
-                before: json!({"status": request.status}),
-                after: json!({"status": Status::Failed, "agent": result.agent_id}),
+    audit::append(
+        tx,
+        audit::Entry {
+            context: audit::AuditContext {
+                actor: None,
+                request_id: request.request_id,
             },
-        )
-        .await?;
-    }
+            action: "console.command.result_refused",
+            target: &request.request_id.to_string(),
+            before: json!({"status": request.status}),
+            after: json!({"agent": result.agent_id}),
+        },
+    )
+    .await?;
     Ok(true)
 }
 

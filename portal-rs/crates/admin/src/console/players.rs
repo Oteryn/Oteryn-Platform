@@ -56,6 +56,14 @@ impl Serialize for Input {
     }
 }
 
+pub(super) fn valid_character_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 impl Input {
     pub fn validate(&self) -> Result<(), Error> {
         language(self.lang.as_deref())?;
@@ -82,12 +90,10 @@ impl Input {
         {
             return Err(Error::BadInput);
         }
-        if let Some(id) = &self.character
-            && (id.is_empty()
-                || id.len() > 80
-                || !id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        if self
+            .character
+            .as_deref()
+            .is_some_and(|id| !valid_character_id(id))
         {
             return Err(Error::BadInput);
         }
@@ -552,11 +558,11 @@ pub(crate) async fn page<B: Backend>(
         .get_or_insert_with(|| oteryn_web::negotiate(&headers).code().to_owned());
     let character = input.character.clone();
     let mut page = view(&scoped, actor, input).await?;
-    if let Some(character) = character
-        && super::integrity::watch_badge(&state.pool, actor, &format!("character:{character}"))
-            .await
-    {
-        page.watchlisted = Some(super::text(lang, "integrity-watchlisted"));
+    if let Some(character) = character {
+        page.watchlisted =
+            super::integrity::watch_badge(&state.pool, actor, &format!("character:{character}"))
+                .await
+                .label(lang);
     }
     if state
         .check(actor, super::approvals::PERMISSION.as_str())

@@ -13,6 +13,7 @@ pub(super) struct Field {
     pub options: Vec<String>,
     pub required: bool,
     pub nullable: bool,
+    pub accepts_empty: bool,
 }
 
 pub(super) fn fields(schema: &str) -> Result<Vec<Field>> {
@@ -91,7 +92,9 @@ fn collect(
         options: Vec::new(),
         required,
         nullable: false,
+        accepts_empty: false,
     });
+    field.accepts_empty |= required && kind == "string" && schema["minLength"] == 0;
     field.nullable |= kind == "null"
         || field_type
             .as_array()
@@ -110,9 +113,9 @@ fn collect(
 pub(super) fn parameters(fields: &[Field], mut input: BTreeMap<String, String>) -> Result<String> {
     let mut params = Map::new();
     for field in fields {
-        let raw = input
-            .remove(&format!("param.{}", field.name))
-            .unwrap_or_default();
+        let submitted = input.remove(&format!("param.{}", field.name));
+        let preserve_empty = submitted.is_some() && field.accepts_empty;
+        let raw = submitted.unwrap_or_default();
         let explicit_null = input.remove(&format!("null.{}", field.name));
         if explicit_null
             .as_deref()
@@ -120,7 +123,11 @@ pub(super) fn parameters(fields: &[Field], mut input: BTreeMap<String, String>) 
         {
             return Err(INVALID);
         }
-        if raw.is_empty() && explicit_null.is_none() && !(field.kind == "null" && field.required) {
+        if raw.is_empty()
+            && explicit_null.is_none()
+            && !preserve_empty
+            && !(field.kind == "null" && field.required)
+        {
             continue; // The existing validator checks all schema requirements.
         }
         let value = match (field.kind.as_str(), explicit_null.is_some()) {
@@ -205,4 +212,22 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn adm2_integrity_typed_motd_can_be_cleared() -> Result<()> {
+    let op = crate::control::commands::definitions()
+        .find(|op| op.name == "world.motd.set")
+        .ok_or(SCHEMA)?;
+    let fields = fields(op.params_schema)?;
+    assert_eq!(
+        parameters(
+            &fields,
+            BTreeMap::from([("param.text".into(), String::new())])
+        )?,
+        r#"{"text":""}"#
+    );
+    assert_eq!(parameters(&fields, BTreeMap::new())?, "{}");
+    Ok(())
 }

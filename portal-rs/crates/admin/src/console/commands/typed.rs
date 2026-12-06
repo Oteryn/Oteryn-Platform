@@ -16,6 +16,7 @@ struct Field {
     options: Vec<String>,
     required: bool,
     nullable: bool,
+    accepts_empty: bool,
 }
 
 fn fields(schema: &str) -> Result<BTreeMap<String, Field>, StatusCode> {
@@ -93,6 +94,7 @@ fn collect(
         options: Vec::new(),
         required,
         nullable,
+        accepts_empty: required && kind == "text" && schema["minLength"] == 0,
     });
     field.options.extend(options);
     field.options.sort_unstable();
@@ -130,7 +132,7 @@ fn params(schema: &str, form: BTreeMap<String, String>) -> Result<String, Status
     for (path, field) in fields {
         let Some(input) = form
             .get(&format!("param.{path}"))
-            .filter(|input| !input.is_empty())
+            .filter(|input| !input.is_empty() || field.accepts_empty)
         else {
             if field.required && (field.nullable || field.kind == "null") {
                 set(&mut result, &path, Value::Null)?;
@@ -313,4 +315,21 @@ mod tests {
         assert_eq!(decoded.len(), 2);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn adm2_commands_typed_motd_can_be_cleared() -> Result<(), StatusCode> {
+    let op = control::commands::definitions()
+        .find(|op| op.name == "world.motd.set")
+        .ok_or(StatusCode::NOT_FOUND)?;
+    assert_eq!(
+        params(
+            op.params_schema,
+            BTreeMap::from([("param.text".into(), String::new())])
+        )?,
+        r#"{"text":""}"#
+    );
+    assert_eq!(params(op.params_schema, BTreeMap::new())?, "{}");
+    Ok(())
 }

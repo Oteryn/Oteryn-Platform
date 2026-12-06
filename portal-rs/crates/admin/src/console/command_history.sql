@@ -2,14 +2,17 @@ WITH history AS (
     SELECT i.id,i.requester AS actor,i.operation,i.target,
         CASE
             WHEN rejection.actor IS NOT NULL THEN 'refused'
-            WHEN q.status='succeeded' THEN 'succeeded'
+            WHEN q.status='succeeded' THEN CASE WHEN EXISTS (
+                SELECT 1 FROM admin_control_results r
+                WHERE r.request_id=q.request_id AND r.status='succeeded'
+            ) THEN 'succeeded' ELSE 'timed-out' END
             WHEN q.status IN ('failed','rejected') THEN 'refused'
             WHEN q.status='cancelled' THEN 'cancelled'
             WHEN q.status='expired' AND EXISTS (
                 SELECT 1 FROM admin_control_results r
                 WHERE r.request_id=q.request_id AND r.status='expired'
             ) THEN 'expired'
-            WHEN q.status='expired' OR (q.status IN ('queued','delivered') AND q.expires_at<=clock_timestamp())
+            WHEN q.status='expired' OR (q.status IN ('queued','delivered','accepted','in_progress') AND q.expires_at<=clock_timestamp())
                 THEN 'timed-out'
             WHEN q.status='queued' THEN 'queued'
             WHEN q.status IN ('delivered','accepted','in_progress') THEN 'sent'

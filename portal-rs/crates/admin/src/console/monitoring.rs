@@ -470,7 +470,15 @@ async fn page<P: Permissions>(
                     value,
                     completed,
                 }) if report.matches_params(&params) => {
-                    page.apply_result(report, &params, &value, completed)
+                    page.apply_result(report, &params, &value, completed);
+                    super::access::audit_view(
+                        &console.pool,
+                        actor,
+                        "console.report.viewed",
+                        &format!("{}:{id}", report.id()),
+                    )
+                    .await
+                    .map_err(|_| Error::Unavailable.into_response())?;
                 }
                 Ok(Phase2Result::Succeeded { .. }) => page.state = "report-refused",
             }
