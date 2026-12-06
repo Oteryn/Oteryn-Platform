@@ -1066,6 +1066,21 @@
       ]
     },
     {
+      "source": "templates/admin/node_telemetry.html:41",
+      "ordinal": 1,
+      "action": "/console/monitoring/nodes",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "node",
+        "metric"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/operational_mail.html:47",
       "ordinal": 1,
       "action": "/admin/operational-mail/{{ campaign.id }}",
@@ -6385,7 +6400,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:565",
+          "source": "crates/admin/src/console/mod.rs:575",
           "handler": "submit::"
         }
       ]
@@ -6395,7 +6410,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:577",
+          "source": "crates/admin/src/console/mod.rs:587",
           "handler": "submit::"
         }
       ]
@@ -6492,10 +6507,20 @@
     },
     {
       "method": "POST",
+      "route": "/console/monitoring/nodes",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/node_telemetry.rs:122",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:573",
+          "source": "crates/admin/src/console/mod.rs:583",
           "handler": "submit::"
         }
       ]
@@ -6515,7 +6540,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:569",
+          "source": "crates/admin/src/console/mod.rs:579",
           "handler": "submit::"
         }
       ]

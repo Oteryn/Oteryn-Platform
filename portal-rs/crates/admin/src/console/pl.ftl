@@ -436,3 +436,10 @@ integrity-login-volume = Udane logowania do Platformy (liczba w oknie)
 integrity-last-checked = Ostatnio sprawdzono
 commands-schedule-delivery-refused = Uprawnienia wygasły lub zostały cofnięte przed dostarczeniem polecenia.
 commands-totp = Potwierdź kodem z aplikacji uwierzytelniającej
+
+adm3-a-title = Telemetria węzłów
+adm3-a-resources = Zasoby
+adm3-a-topology = Topologia węzła
+adm3-a-drain = Otwórz podgląd wygaszania węzła
+adm3-a-select-node = Wybierz węzeł
+adm3-a-series = Próbki metryki

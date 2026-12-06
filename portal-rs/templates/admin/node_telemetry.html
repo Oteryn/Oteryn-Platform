@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.tr("adm3-a-title") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme op-stack">
+<a class="op-button op-button--secondary" href="#content">{{ self.tr("skip") }}</a>
+<header class="op-panel">
+  {% let panel_links = nav %}
+  {% let panel_label = self.tr("report-console") %}
+  {% let panel_name = "gm" %}
+  {% include "components/panel-navigation.html" %}
+</header>
+<main id="content" tabindex="-1" class="op-panel op-stack">
+  <h1>{{ self.tr("adm3-a-title") }}</h1>
+  {% if !nodes.is_empty() %}
+  <nav class="op-row" aria-label="{{ self.tr("adm3-a-select-node") }}">
+    {% for link in nodes %}
+    <a class="op-button op-button--secondary" href="{{ link.url }}"{% if let Some(selected) = node %}{% if selected.as_str() == link.label.as_str() %} aria-current="page"{% endif %}{% endif %}>{{ link.label }}</a>
+    {% endfor %}
+  </nav>
+  {% endif %}
+  {% if let Some(node_id) = node %}
+  <section class="op-card op-stack">
+    <h2>{{ node_id }} · {{ self.tr("adm3-a-resources") }}</h2>
+    <dl>
+      {% for (label, value) in fields %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}
+      <dt>{{ self.tr("report-last-update") }}</dt>
+      <dd>{% if let Some(stamp) = updated %}<time datetime="{{ stamp }}">{{ stamp }}</time>{% else %}{{ self.tr("unknown") }}{% endif %}</dd>
+    </dl>
+    <div class="op-row">
+      {% if let Some(url) = topology %}<a href="{{ url }}">{{ self.tr("adm3-a-topology") }}</a>{% endif %}
+      {% if let Some(url) = drain %}<a href="{{ url }}">{{ self.tr("adm3-a-drain") }}</a>{% endif %}
+    </div>
+  </section>
+  {% if let Some(token) = csrf %}
+  <form class="op-card op-stack" method="post" action="/console/monitoring/nodes">
+    <input type="hidden" name="_csrf" value="{{ token }}">
+    <input type="hidden" name="lang" value="{{ lang }}">
+    <input type="hidden" name="node" value="{{ node_id }}">
+    <div class="op-field">
+      <label for="metric">{{ self.tr("report-field-metric") }}</label>
+      <select id="metric" class="op-input" name="metric">
+        {% for name in self.metrics() %}<option value="{{ name }}">{{ self.metric_label(name) }}</option>{% endfor %}
+      </select>
+    </div>
+    <button class="op-button">{{ self.tr("query") }}</button>
+  </form>
+  {% endif %}
+  <section class="op-card op-stack">
+    <h2 id="samples">{{ self.tr("adm3-a-series") }}</h2>
+    <p role="status">{{ self.tr(state) }}</p>
+    {% if let Some(url) = poll %}<a href="{{ url }}">{{ self.tr("poll") }}</a>{% endif %}
+    {% if let Some(name) = metric %}
+    <div class="op-table-wrap" role="region" aria-labelledby="samples" tabindex="0">
+      <table class="op-table">
+        <caption>{{ self.metric_label(name) }}</caption>
+        <thead><tr><th scope="col">{{ self.tr("report-field-at") }}</th><th scope="col">{{ self.tr("report-field-value") }}</th></tr></thead>
+        <tbody>
+          {% for point in points %}
+          <tr><td><time datetime="{{ point.at }}">{{ point.at }}</time></td><td>{% if let Some(value) = point.value %}{{ value }}{% else %}{{ self.tr("unavailable") }}{% endif %}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </section>
+  {% else %}
+  <p role="status">{% if nodes.is_empty() %}{{ self.tr("unavailable") }}{% else %}{{ self.tr("adm3-a-select-node") }}{% endif %}</p>
+  {% endif %}
+</main>
+</body>
+</html>

@@ -2886,6 +2886,23 @@
     ]
   },
   {
+    "template": "templates/admin/node_telemetry.html",
+    "line": 41,
+    "action": "/console/monitoring/nodes",
+    "method": "POST",
+    "route_pattern": "/console/monitoring/nodes",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "lang",
+      "metric",
+      "node"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/operational_mail.html",
     "line": 47,
     "action": "/admin/operational-mail/{id}",

@@ -473,6 +473,15 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
         channel: channel.clone(),
         pool: pool.clone(),
     });
+    let node_telemetry = node_telemetry::routes(Console {
+        enabled,
+        permissions: PgPermissions {
+            pool: pool.clone(),
+            accounts: web::PortalIdentity::configured(pool.clone()),
+        },
+        channel: channel.clone(),
+        pool: pool.clone(),
+    });
     routes(Console {
         enabled,
         permissions: PgPermissions {
@@ -486,6 +495,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     .merge(commands)
     .merge(live_worlds)
     .merge(reports)
+    .merge(node_telemetry)
     .merge(capabilities)
     .merge(world_ops)
     .merge(rules)
@@ -946,6 +956,9 @@ async fn render<P: Permissions, C: Channel>(
         }
     }
     let mut nav = navigation(&s.permissions, context, language).await;
+    if let Some(link) = node_telemetry::link(&s.permissions, context, language).await {
+        nav.push(link);
+    }
     if crate::control::Config::from_env().enabled
         && (s
             .permissions
@@ -1200,3 +1213,5 @@ async fn submit<P: Permissions, C: Channel>(
 mod tests;
 
 pub mod enforcement;
+
+mod node_telemetry;
