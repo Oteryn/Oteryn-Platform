@@ -434,3 +434,9 @@ integrity-login-volume = Platform successful logins (count per window)
 integrity-last-checked = Last checked
 commands-schedule-delivery-refused = Authorization expired or was revoked before delivery.
 commands-totp = Verify with an authenticator code
+
+adm3-b-title = Diagnostic logs
+adm3-b-tail = Fetch latest logs
+adm3-b-never = Never verified
+adm3-b-search = Search these results
+adm3-b-no-matches = No matching lines.

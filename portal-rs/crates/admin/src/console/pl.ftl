@@ -436,3 +436,9 @@ integrity-login-volume = Udane logowania do Platformy (liczba w oknie)
 integrity-last-checked = Ostatnio sprawdzono
 commands-schedule-delivery-refused = Uprawnienia wygasły lub zostały cofnięte przed dostarczeniem polecenia.
 commands-totp = Potwierdź kodem z aplikacji uwierzytelniającej
+
+adm3-b-title = Dzienniki diagnostyczne
+adm3-b-tail = Pobierz najnowsze wpisy
+adm3-b-never = Brak zweryfikowanych aktualizacji
+adm3-b-search = Szukaj w tych wynikach
+adm3-b-no-matches = Brak pasujących wpisów.
