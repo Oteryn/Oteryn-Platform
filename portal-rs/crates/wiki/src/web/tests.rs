@@ -2122,7 +2122,10 @@ async fn postgres_wiki_reserves_fixed_legacy_aliases_for_new_editions() {
     let db = Database::open().await.expect("disposable PostgreSQL");
     let repo = db.repo();
     let actor = db.context();
-    for slug in ["search"].into_iter().chain(domain::ENTITY_KINDS) {
+    for slug in ["search", "calculators", "places"]
+        .into_iter()
+        .chain(domain::ENTITY_KINDS)
+    {
         let mut articles = input();
         articles[0].slug = slug.into();
         assert!(matches!(

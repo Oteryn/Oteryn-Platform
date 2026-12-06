@@ -564,7 +564,9 @@ async fn reserve(
 ) -> Result<(), Error> {
     slug_lock(tx).await?;
     for value in input {
-        if value.slug == "search" || domain::ENTITY_KINDS.contains(&value.slug.as_str()) {
+        if matches!(value.slug.as_str(), "search" | "calculators" | "places")
+            || domain::ENTITY_KINDS.contains(&value.slug.as_str())
+        {
             // Fixed routes own these aliases. Preserve editions that already used
             // the slug, including when staff restore a historical revision.
             let historical: bool = sqlx::query_scalar(
