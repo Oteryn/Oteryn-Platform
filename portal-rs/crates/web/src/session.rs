@@ -268,7 +268,7 @@ impl BrowserSession {
             .map(|r| r.csrf.clone())
             .ok_or(sqlx::Error::RowNotFound)
     }
-    pub(crate) async fn existing_csrf_token(&self) -> Option<String> {
+    pub async fn existing_csrf_token(&self) -> Option<String> {
         self.inner
             .lock()
             .await
