@@ -8,6 +8,7 @@
 <body class="op-theme">
 <main class="op-panel op-stack">
   <nav class="op-row"><a href="/admin">{{ self.label("commands-staff") }}</a>
+    <a href="/console/commands/history?lang={{ lang }}">{{ self.label("commands-history") }}</a>
     <a href="/console/commands?lang=pl" lang="pl">Polski</a>
     <a href="/console/commands?lang=en" lang="en">English</a>
   </nav>
@@ -30,6 +31,7 @@
       </fieldset>
       <label>{{ self.label("commands-params") }} <textarea class="op-input" name="params" maxlength="65536" rows="6" required>{}</textarea></label>
       <details><summary>{{ self.label("commands-schema") }}</summary><pre>{{ schema }}</pre></details>
+      <label>{{ self.label("commands-schedule-time") }} <input class="op-input" name="due_at" maxlength="35" placeholder="YYYY-MM-DDTHH:MM:SSZ"></label>
       <button class="op-button">{{ self.label("commands-preview") }}</button>
     </form>
   </section>

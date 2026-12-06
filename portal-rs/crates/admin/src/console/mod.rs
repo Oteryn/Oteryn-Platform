@@ -12,6 +12,7 @@ mod locale;
 mod projection;
 mod sanctions;
 pub use remediation::Selection as RemediationSelection;
+mod command_history;
 mod commands;
 mod remediation;
 mod stored;
@@ -439,16 +440,15 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     if !enabled {
         return Ok(Router::new());
     }
-    web::configured_guard(
-        configured_routes(
-            pool.clone(),
-            enabled,
-            StoredChannel::configured(pool.clone())?,
-        ),
-        pool,
+    let channel = StoredChannel::configured(pool.clone())?;
+    let router = web::configured_guard(
+        configured_routes(pool.clone(), enabled, channel.clone()),
+        pool.clone(),
         Permission::Access,
-    )
-    .map(|router| router.route_layer(axum::middleware::from_fn(locale::response_language)))
+    )?;
+    crate::control::commands::Commands::new(pool, channel.store, channel.signer, enabled)
+        .start_scheduler();
+    Ok(router.route_layer(axum::middleware::from_fn(locale::response_language)))
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
     let commands = commands::routes(enabled, pool.clone(), &channel);

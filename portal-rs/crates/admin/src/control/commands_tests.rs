@@ -83,7 +83,11 @@ async fn postgres_phase2_staff_command_workflow() -> Result<(), Box<dyn std::err
         })
         .connect(&std::env::var("PORTAL_TEST_DATABASE_URL")?)
         .await?;
-    let result = exercise(&pool).await;
+    let result = async {
+        exercise(&pool).await?;
+        exercise_schedules(&pool).await
+    }
+    .await;
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
@@ -257,5 +261,209 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         Status::Failed
     );
     assert!(store.results(id, 1).await?.is_empty());
+    let timed_out = service
+        .preview(
+            requester,
+            "world.restart",
+            target(),
+            r#"{"countdown_seconds":30}"#,
+        )
+        .await?;
+    service.advance(requester, timed_out, reason()).await?;
+    service
+        .advance(approver, timed_out, Action::Approve)
+        .await?;
+    sqlx::query(
+        "UPDATE admin_control_requests SET issued_at=clock_timestamp()-interval '61 seconds',
+        expires_at=clock_timestamp()-interval '1 second' WHERE request_id=$1",
+    )
+    .bind(timed_out)
+    .execute(pool)
+    .await?;
+    let history: Vec<(Uuid, Uuid, String, Value, String)> =
+        sqlx::query_as(include_str!("../console/command_history.sql"))
+            .bind(requester.account)
+            .bind(vec!["world.restart"])
+            .bind("world.restart")
+            .bind(Some(requester.account))
+            .bind("world-a")
+            .bind("timed-out")
+            .bind(None::<Uuid>)
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].0, timed_out);
+    assert_eq!(history[0].4, "timed-out");
+    // Replaying the confirmation uses the initial request identity and does
+    // not extend its lifetime or claim a new effect.
+    assert_eq!(
+        service.advance(requester, timed_out, reason()).await?,
+        timed_out
+    );
+    assert!(
+        store
+            .get(timed_out)
+            .await?
+            .ok_or(Error::NotFound)?
+            .expires_at
+            < OffsetDateTime::now_utc()
+    );
+    Ok(())
+}
+
+async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    let requester = staff(pool, 3, true).await?;
+    let approver = staff(pool, 4, true).await?;
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let validity = signer::Validity {
+        not_before: now - 60,
+        not_after: now + 3600,
+    };
+    let mut keys = signer::KeyRing::new(true);
+    keys.add(signer::AdminKey::new(
+        "scheduled-test".into(),
+        ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+        validity,
+    )?)?;
+    let store = Store::new(pool.clone(), Config { enabled: true })
+        .with_phase2_allowlist(Phase2Allowlist::new(vec!["world.restart".into()])?);
+    let service = Commands::new(
+        pool.clone(),
+        store.clone(),
+        Some((std::sync::Arc::new(keys), "scheduled-test".into())),
+        true,
+    );
+    let due = OffsetDateTime::now_utc() + Duration::seconds(8);
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let id = service
+            .preview_with_schedule(
+                requester,
+                "world.restart",
+                target(),
+                r#"{"countdown_seconds":30}"#,
+                Some(due),
+            )
+            .await?;
+        service.advance(requester, id, reason()).await?;
+        let preview = service
+            .schedule(id)
+            .await?
+            .and_then(|s| s.preview_id)
+            .ok_or(Error::NotFound)?;
+        record_schedule_preview(&store, preview, validity, "10").await?;
+        service.advance(approver, id, Action::Approve).await?;
+        ids.push(id);
+    }
+    let [unchanged, changed, cancelled, revoked] = ids.try_into().map_err(|_| Error::Conflict)?;
+    service
+        .advance(requester, cancelled, Action::Cancel)
+        .await?;
+    tokio::time::sleep(
+        std::time::Duration::try_from(due - OffsetDateTime::now_utc()).unwrap_or_default()
+            + std::time::Duration::from_secs(1),
+    )
+    .await;
+    service.tick().await?;
+    for (id, revision) in [(unchanged, "10"), (changed, "11"), (revoked, "10")] {
+        let recheck: Uuid = sqlx::query_scalar(
+            "SELECT recheck_id FROM admin_control_scheduled_commands WHERE intent_id=$1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        record_schedule_preview(&store, recheck, validity, revision).await?;
+    }
+    // Process the unchanged and changed previews before revoking the approver.
+    // Park the fourth schedule through this tick without changing its approved due time.
+    sqlx::query("UPDATE admin_control_scheduled_commands SET next_check_at=clock_timestamp()+interval '1 hour' WHERE intent_id=$1")
+        .bind(revoked).execute(pool).await?;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    service.tick().await?;
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(approver.account)
+        .execute(pool)
+        .await?;
+    sqlx::query("UPDATE admin_control_scheduled_commands SET next_check_at=clock_timestamp() WHERE intent_id=$1")
+        .bind(revoked).execute(pool).await?;
+    service.tick().await?;
+    assert_eq!(
+        service
+            .schedule(unchanged)
+            .await?
+            .ok_or(Error::NotFound)?
+            .state,
+        "executed"
+    );
+    let request = store.get(unchanged).await?.ok_or(Error::NotFound)?;
+    assert!(!request.dry_run);
+    assert_eq!(request.params["preview_digest"], "preview-digest");
+    for (id, state, issue) in [
+        (
+            changed,
+            "needs-reconfirmation",
+            Some("commands-schedule-changed"),
+        ),
+        (
+            revoked,
+            "needs-reconfirmation",
+            Some("commands-schedule-scope"),
+        ),
+        (cancelled, "cancelled", None),
+    ] {
+        let schedule = service.schedule(id).await?.ok_or(Error::NotFound)?;
+        assert_eq!(schedule.state, state);
+        assert_eq!(schedule.issue.as_deref(), issue);
+        assert!(store.get(id).await?.is_none());
+    }
+    let cancelled_recheck: Option<Uuid> = sqlx::query_scalar(
+        "SELECT recheck_id FROM admin_control_scheduled_commands WHERE intent_id=$1",
+    )
+    .bind(cancelled)
+    .fetch_one(pool)
+    .await?;
+    assert!(cancelled_recheck.is_none());
+    Ok(())
+}
+
+async fn record_schedule_preview(
+    store: &Store,
+    id: Uuid,
+    validity: signer::Validity,
+    revision: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    store.heartbeat("worker", 1).await?;
+    let requests = store
+        .claim_channel(
+            "worker",
+            1,
+            32,
+            ChannelDelivery {
+                worlds: &["world-a".into()],
+                nodes: &[],
+                validity,
+            },
+        )
+        .await?;
+    if let Some(request) = requests.iter().find(|r| r.request_id == id) {
+        assert!(request.dry_run);
+    } else {
+        let request = store.get(id).await?.ok_or(Error::NotFound)?;
+        assert!(request.dry_run && request.status == Status::Delivered);
+    }
+    store
+        .record_result(
+            &NewResult {
+                request_id: id,
+                agent_id: "worker".into(),
+                status: Status::Succeeded,
+                game_ledger_id: None,
+                error_code: None,
+                payload: json!({"dry_run_preview": {"digest":"preview-digest","effects":[]},
+            "effective_revision": revision, "completed_at": stamp(OffsetDateTime::now_utc())?}),
+            },
+            1,
+        )
+        .await?;
     Ok(())
 }

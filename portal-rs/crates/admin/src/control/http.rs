@@ -546,6 +546,12 @@ async fn results(
     if !phase2 && !result_schema::valid_receipt(&request, &e, &payload, now) {
         return Err(HttpError::invalid());
     }
+    if phase2
+        && request.dry_run
+        && !result_schema::valid_operation_receipt(&request, &e, &payload, now)
+    {
+        return Err(HttpError::invalid());
+    }
     if phase2 && super::commands::refuse_invalid_result(&mut tx, &request, &e, now).await? {
         tx.commit().await?;
         return Err(HttpError::invalid());
