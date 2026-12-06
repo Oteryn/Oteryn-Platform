@@ -114,6 +114,10 @@ impl Commands {
         self
     }
 
+    pub(crate) fn agent_bindings(&self) -> &[crate::control_http::AgentBinding] {
+        self.agent_bindings.as_deref().unwrap_or_default()
+    }
+
     #[cfg(test)]
     pub(crate) fn with_live_agent_requirement(self) -> Self {
         self.with_agent_bindings(crate::control_http::configured_bindings().unwrap_or_default())

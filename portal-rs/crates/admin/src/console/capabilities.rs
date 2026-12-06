@@ -62,8 +62,7 @@ async fn page(
         .agents()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let bindings =
-        crate::control_http::configured_bindings().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let bindings = commands.agent_bindings();
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let rows = catalog::GAME_OPERATIONS
         .iter()
@@ -73,12 +72,7 @@ async fn page(
             let registered = agents
                 .iter()
                 .filter(|agent| {
-                    agent.connected
-                        && bindings.iter().any(|binding| {
-                            binding.agent_id == agent.agent_id
-                                && binding.allows_agent_scope(agent)
-                                && binding.current_result_key(now).is_some()
-                        })
+                    agent.connected && control::commands::has_result_authority(bindings, agent, now)
                 })
                 .any(|agent| {
                     agent.advertised_operations.iter().any(|entry| {

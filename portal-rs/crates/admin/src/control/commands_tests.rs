@@ -845,14 +845,17 @@ async fn exercise_command_views(
     use tower::ServiceExt;
 
     let paths = ["/admin/console/capabilities", "/console/commands/history"];
-    let routes = crate::console::command_view_test_routes(service.clone());
+    let routes = crate::console::command_view_test_routes(
+        service.clone().with_agent_bindings(vec![test_binding()?]),
+    );
     for path in paths {
         for _ in 0..2 {
             let mut request = HttpRequest::get(path).body(Body::empty())?;
             request.extensions_mut().insert(operator);
             assert_eq!(
                 routes.clone().oneshot(request).await?.status(),
-                StatusCode::OK
+                StatusCode::OK,
+                "{path}"
             );
         }
     }
