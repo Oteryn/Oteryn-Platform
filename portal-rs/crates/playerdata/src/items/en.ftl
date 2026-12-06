@@ -62,7 +62,7 @@ items-next = Next page
 items-previous = Previous page
 items-history-empty = No committed events in the covered interval.
 items-price-choices = Unit price sources
-items-price-help = Enter one choice per line. For example, loot item:ruby=100 sets a player price, loot item:ruby=npc:merchant|service:trade selects an NPC offer, and loot item:ruby=bazaar uses settled gold sales.
+items-price-help = Enter up to 40 choices, one per line. For example, loot item:ruby=100 sets a player price, loot item:ruby=npc:merchant|service:trade selects an NPC offer, and loot item:ruby=bazaar uses settled gold sales.
 items-player-price = Player-entered price
 items-npc-price = NPC offer
 items-bazaar-price = Settled Bazaar gold-sale median (samples · UTC cutoff)

@@ -1,6 +1,9 @@
 //! Request-local valuations over already-authorized journal reads.
 use super::{GOLD_CEILING, Item, Purpose, Selection, gold, npc};
-use crate::hunts::{Error, Quote, key};
+use crate::{
+    hunts::{Error, Quote, key},
+    items::model::definition_key,
+};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use std::collections::BTreeMap;
@@ -18,7 +21,21 @@ pub(crate) struct ViewPrices {
 }
 
 pub(crate) fn parse(raw: &str) -> Result<Selections, Error> {
-    if raw.len() > 4096 || raw.lines().count() > 40 {
+    parse_with_item_key(raw, key)
+}
+
+pub(crate) fn parse_inventory(raw: &str) -> Result<Selections, Error> {
+    parse_with_item_key(raw, |item| definition_key(item).is_ok())
+}
+
+fn parse_with_item_key(raw: &str, item_key: fn(&str) -> bool) -> Result<Selections, Error> {
+    const MAX_LINES: usize = 40;
+    const MAX_BYTES: usize = 4096;
+    // Form submission adds one CR per textarea newline.
+    if raw.len() > MAX_BYTES + MAX_LINES
+        || raw.lines().count() > MAX_LINES
+        || raw.len() - raw.matches("\r\n").count() > MAX_BYTES
+    {
         return Err(Error::Invalid);
     }
     let mut prices = BTreeMap::new();
@@ -47,7 +64,7 @@ pub(crate) fn parse(raw: &str) -> Result<Selections, Error> {
             }
             Selection::Custom { unit_gold: gold }
         };
-        if !key(item)
+        if !item_key(item)
             || prices
                 .insert((supplies, item.to_owned()), selection)
                 .is_some()
@@ -226,6 +243,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prices_accept_browser_line_endings_at_the_limit() -> Result<(), Error> {
+        let lines: Vec<_> = (0..40).map(|n| format!("loot item:{n:088}=12")).collect();
+        let lf = lines.join("\n");
+        let crlf = lines.join("\r\n");
+        assert_eq!(lf.len(), 4079);
+        assert!(crlf.len() > 4096);
+        assert_eq!(parse(&crlf)?, parse(&lf)?);
+        assert_eq!(parse(&lf)?.len(), 40);
+        assert_eq!(parse(&format!("{crlf}{}", " ".repeat(17)))?.len(), 40);
+        assert_eq!(
+            parse(&format!("{crlf}{}", " ".repeat(18))),
+            Err(Error::Invalid)
+        );
+        assert_eq!(parse(&format!("{lf}\nloot x:a=1")), Err(Error::Invalid));
+        assert_eq!(
+            parse(&format!("{lf}{}", " ".repeat(18))),
+            Err(Error::Invalid)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn prices_distinguish_sources_and_check_bounds() -> Result<(), Error> {
         let prices = parse(
             "loot item:ruby=12\nsupply item:ruby=15\nloot item:ore=bazaar\nsupply item:ore=npc:merchant|service:trade",
@@ -251,6 +290,7 @@ mod tests {
             "loot item:ruby=1000000000000",
             "loot item:ruby=1\nloot item:ruby=2",
             "unknown item:ruby=1",
+            "loot ruby=1",
             "loot item:ruby=npc:merchant|broken",
         ] {
             assert_eq!(parse(malformed), Err(Error::Invalid));

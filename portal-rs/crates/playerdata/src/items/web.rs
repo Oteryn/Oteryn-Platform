@@ -1,5 +1,5 @@
 use super::{model::*, store::*};
-use crate::pricing::view::{ViewPrices, parse};
+use crate::pricing::view::{ViewPrices, parse_inventory};
 use askama::Template;
 use axum::{
     Extension, Router,
@@ -345,7 +345,7 @@ async fn items(
         selected: search.location == location,
     })
     .collect::<Vec<_>>();
-    let choices = match parse(&search.prices) {
+    let choices = match parse_inventory(&search.prices) {
         Ok(choices) if choices.keys().all(|(supplies, _)| !supplies) => choices,
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
@@ -606,5 +606,27 @@ fn event_view(locale: Locale, record: Record) -> EventView {
             .unwrap_or_default(),
         kind,
         details,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inventory_prices_accept_definition_keys_from_snapshots() {
+        for item in ["backpack", "item:tibia:backpack", &"x".repeat(512)] {
+            assert!(
+                parse_inventory(&format!("loot {item}=23")).is_ok(),
+                "{item}"
+            );
+        }
+        for item in ["", "bad&key", "bad key", &"x".repeat(513)] {
+            assert!(
+                parse_inventory(&format!("loot {item}=23")).is_err(),
+                "{item}"
+            );
+        }
+        assert!(parse_inventory("loot backpack=bad&key|service:trade").is_err());
     }
 }
