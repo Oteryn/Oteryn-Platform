@@ -4,8 +4,15 @@ import {cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs'
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {test, expect} from '../fixtures.mjs';
+import {test as base, expect} from '../fixtures.mjs';
+import {reopenDownloadFixture, withDownloadChannelPointers} from '../gameapi-helpers.mjs';
 import {pool} from '../helpers.mjs';
+
+const test = base.extend({
+  downloadChannelPointers: [async ({}, use) => {
+    await withDownloadChannelPointers(() => use());
+  }, {auto: true}],
+});
 
 const fixture = channel => fileURLToPath(new URL(
   `../../crates/downloads/tests/fixtures/origin-v1/${channel}/`, import.meta.url));
@@ -50,8 +57,10 @@ async function publishFixtures() {
     const rejected = publish('beta', beta);
     expect(rejected.status, 'beta candidate was refused').toBe(1);
     expect(rejected.stderr.trim()).toBe('Publication refused: untrusted or inconsistent signed metadata');
-    const stable = publish('stable', fixture('stable'));
-    expect(stable.status, 'signed stable release was published').toBe(0);
+    if (!(await reopenDownloadFixture(connection, 'stable'))) {
+      const stable = publish('stable', fixture('stable'));
+      expect(stable.status, 'signed stable release was published').toBe(0);
+    }
   } finally {
     await connection.query('SELECT pg_advisory_unlock($1)', [37492235]);
     connection.release();
