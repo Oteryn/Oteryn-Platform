@@ -48,7 +48,9 @@ and serving are responsibilities of the importer and static-file publisher. Outp
 roots are trusted worker-owned directories. No database, SQL macros or credentials
 are required by this pipeline.
 
-Public Wiki and Atlas read approved mappings from the selected world publication.
+Public Wiki and Atlas resolve these approved mappings through the legacy world
+publication. Native catalogue entities currently render without these thumbnails.
+Atlas may also resolve a thumbnail through a matching approved legacy record.
 Publish each mapping under the entity's exact key in the corresponding family
 (`Item.Sprite`, `Creature.Sprite`, or `NPC.Sprite`). The mapping carries
 `appearance_id` and `manifest_sha256`. NPCs use the creature outfit format.

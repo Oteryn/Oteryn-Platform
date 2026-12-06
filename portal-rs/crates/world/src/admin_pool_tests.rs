@@ -145,6 +145,7 @@ async fn world_two_queued_mutations_complete_with_two_connections() -> TestResul
         pool: db.pool.clone(),
         auth: Arc::new(Authorizer::new(db.pool.clone(), Active)),
         enabled: true,
+        pinned_directory: None,
     });
     let mut blocker = db.root.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(71010)")
@@ -226,6 +227,7 @@ async fn world_refuses_revoked_prerequisite_with_action_retained() -> TestResult
         pool: db.pool.clone(),
         auth: Arc::new(auth.clone()),
         enabled: true,
+        pinned_directory: None,
     };
     let mut blocker = db.root.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(71010)")
@@ -279,6 +281,7 @@ async fn publication_wait_does_not_hold_global_authorization_fence() -> TestResu
         pool: db.pool.clone(),
         auth: Arc::new(Authorizer::new(db.pool.clone(), Active)),
         enabled: true,
+        pinned_directory: None,
     };
     let manager = CheckContext {
         account: Uuid::now_v7(),
@@ -315,6 +318,7 @@ async fn publication_wait_does_not_hold_global_authorization_fence() -> TestResu
             pool: panel.pool.clone(),
             auth: panel.auth.clone(),
             enabled: true,
+            pinned_directory: None,
         };
         let actor = db.actor;
         let revoker = panel.auth.clone();
@@ -480,6 +484,7 @@ async fn postgres_a3_world_fence_deadline_releases_publication_pointers() -> Tes
         pool: db.pool.clone(),
         auth: Arc::new(Authorizer::new(db.pool.clone(), Active)),
         enabled: true,
+        pinned_directory: None,
     };
     let mut blocker = db.root.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(71010)")

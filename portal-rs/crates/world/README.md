@@ -95,9 +95,19 @@ category. Atlas needs a Game-side atlas export; Today needs an accepted producer
 See [wiki capability requirements](CATALOG_WIKI_REQUIREMENTS.md) and the pinned
 [SOURCE note](tests/fixtures/catalog-669d5af5/SOURCE.md).
 
+## Staff import
+
+With `OTERYN_WORLD_ADMIN=true`, set `OTERYN_WORLD_PINNED_DIRECTORY` to a
+read-only, provenance-verified export of the pinned Game revision. Staff with
+catalog view and import permissions can validate and stage it from
+`/admin/world`. Ready versions and failed validation reports appear in import
+history. Repeated successful submissions for the same pin reuse the first
+staff-staged version. Activation requires a separate permission and, when the
+Atlas viewer is mounted with world data enabled, matching Atlas artifacts.
+
 ## Historical directory-parser API
 
-T14 provides a trusted Rust service API, with no HTTP routes or UI. Construct
+T14 also provides a trusted Rust service API. Construct
 `WorldStore` with a PostgreSQL pool and `WorldOptions`; its default options disable
 every operation. Callers must authorize import, rollback, report access and
 allow/deny operations before invoking this service. Apply the workspace migrations
@@ -120,8 +130,9 @@ key field (or nested JSON pointer), records-array pointer and schema scope:
 Every JSON file under `content/` must match exactly one mapping or an explicit
 exact exclusion. Overlapping mappings, mapped/excluded conflicts, unmatched
 mappings, empty imports, duplicate kind/key pairs and invalid keys fail closed.
-Non-JSON assets are outside this importer. Files are limited to 16 MiB and imports
-to 100,000 records. Content symlinks are refused. Schemas and their references must
+Non-JSON assets are outside this importer. Each JSON file is limited to 16 MiB.
+Imports are limited to 10,000 JSON paths, 256 MiB of mapped content and
+100,000 records. Content symlinks are refused. Schemas and their references must
 resolve within the supplied `tools/content-schema/` directory. URI aliases map
 source schema identifiers to local schema files; network retrieval is disabled.
 

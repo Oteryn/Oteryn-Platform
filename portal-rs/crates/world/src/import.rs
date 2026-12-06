@@ -20,6 +20,8 @@ pub(crate) fn pinned_game_config() -> Result<ImportConfig, serde_json::Error> {
 }
 
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CONTENT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CONTENT_FILES: usize = 10_000;
 const MAX_RECORDS: usize = 100_000;
 
 #[derive(Debug)]
@@ -77,14 +79,23 @@ fn issue(
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
+    let mut remaining = MAX_FILE_BYTES;
+    read_json_with_budget(path, &mut remaining)
+}
+
+fn read_json_with_budget(path: &Path, remaining: &mut u64) -> Result<Value, String> {
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
+    file.take(MAX_FILE_BYTES.min(*remaining) + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err("JSON file exceeds 16 MiB".to_owned());
     }
+    if bytes.len() as u64 > *remaining {
+        return Err("import exceeds the 256 MiB content budget".to_owned());
+    }
+    *remaining -= bytes.len() as u64;
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
@@ -118,6 +129,9 @@ fn collect_json(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<(),
         if ty.is_dir() {
             collect_json(root, &path, files)?;
         } else if ty.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+            if files.len() == MAX_CONTENT_FILES {
+                return Err(issue("content", "", "import exceeds 10,000 JSON files"));
+            }
             files.push(path);
         }
     }
@@ -294,6 +308,7 @@ fn validate_inner(root: PathBuf, config: ImportConfig) -> Result<Vec<Document>, 
     files.sort();
     let mut documents = Vec::new();
     let mut key_sources = HashMap::new();
+    let mut remaining = MAX_CONTENT_BYTES;
     for path in files {
         let file = path
             .strip_prefix(&root)
@@ -327,7 +342,8 @@ fn validate_inner(root: PathBuf, config: ImportConfig) -> Result<Vec<Document>, 
             .next()
             .ok_or_else(|| issue(&file, "", "missing mapping"))?;
         mapping.matched = true;
-        let value = read_json(&path).map_err(|e| issue(&file, "", e))?;
+        let value =
+            read_json_with_budget(&path, &mut remaining).map_err(|e| issue(&file, "", e))?;
         if matches!(mapping.mapping.schema_scope, SchemaScope::Document)
             && let Err(e) = mapping.validator.validate(&value)
         {
@@ -453,6 +469,22 @@ mod tests {
                 fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn content_limits_bound_total_bytes_and_paths() {
+        let root = fixture("valid");
+        let content = root.join("content");
+        let file = content.join("synthetic/entries.json");
+        let mut remaining = fs::metadata(&file).unwrap().len();
+        assert!(read_json_with_budget(&file, &mut remaining).is_ok());
+        assert_eq!(remaining, 0);
+        assert!(read_json_with_budget(&file, &mut remaining).is_err());
+
+        let mut files = vec![PathBuf::new(); MAX_CONTENT_FILES];
+        let issue = collect_json(&root, &content, &mut files).unwrap_err();
+        assert_eq!(files.len(), MAX_CONTENT_FILES);
+        assert!(issue.message.contains("10,000 JSON files"));
     }
 
     #[test]

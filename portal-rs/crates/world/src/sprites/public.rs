@@ -1,5 +1,5 @@
 //! Validated reader for immutable, publicly released sprite manifests.
-use super::{Kind, Manifest, Request};
+use super::{Kind, MANIFEST_BYTES, Manifest, Request};
 use crate::Entity;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -56,7 +56,7 @@ impl Catalog {
         }
         let relative = format!("world-sprites/{commit}/{manifest_hash}");
         let directory = static_dir.join(&relative);
-        let bytes = read(&directory.join("manifest.json"), 8 * 1024 * 1024).await?;
+        let bytes = read(&directory.join("manifest.json"), MANIFEST_BYTES).await?;
         if format!("{:x}", Sha256::digest(&bytes)) != manifest_hash {
             return None;
         }

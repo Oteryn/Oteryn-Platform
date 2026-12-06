@@ -72,6 +72,42 @@ pub fn configured_viewer_mounted() -> bool {
     )
 }
 
+/// Gate legacy staff activation with the same artifact lookup as the viewer.
+pub fn guard_world_activation(router: Router) -> Router {
+    let directory = configured_directory();
+    let flags = crate::config::Flags::configured();
+    if !viewer_mounted(flags.viewer, &directory) || !flags.world {
+        return router;
+    }
+    let check: oteryn_world::admin::AtlasReleaseCheck = Arc::new(move |revision| {
+        let directory = directory.clone();
+        Box::pin(async move { release_available(&directory, &revision).await })
+    });
+    router.layer(Extension(check))
+}
+
+async fn release_available(directory: &FsPath, revision: &str) -> bool {
+    // The viewer opens floor 7 when available and otherwise opens the first floor.
+    for floor in std::iter::once(7).chain((0..=u8::MAX).filter(|floor| *floor != 7)) {
+        let Some(manifest) = read_manifest(directory, revision, floor).await else {
+            continue;
+        };
+        let m = manifest.tiles;
+        let Ok((x, y, zoom)) = Coordinates::default().resolve(&m) else {
+            return false;
+        };
+        let column = (x - m.bounds.min_x) / m.tile_size;
+        let row = (y - m.bounds.min_y) / m.tile_size;
+        let path = format!("{zoom}/{column}/{row}.webp");
+        let Some(tile) = m.tiles.iter().find(|tile| tile.path == path) else {
+            return false;
+        };
+        let target = directory.join(revision).join(floor.to_string()).join(path);
+        return read_tile(&target, &tile.sha256).await.is_some();
+    }
+    false
+}
+
 fn viewer_mounted(enabled: bool, directory: &FsPath) -> bool {
     enabled && !directory.as_os_str().is_empty()
 }
@@ -663,3 +699,12 @@ fn translate(lang: &str, key: &str) -> String {
 #[cfg(test)]
 #[path = "web_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn activation_requires_matching_atlas_release() {
+    let directory =
+        FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../test-support/staging-atlas");
+    assert!(release_available(&directory, &"a".repeat(40)).await);
+    assert!(!release_available(&directory, &"b".repeat(40)).await);
+}

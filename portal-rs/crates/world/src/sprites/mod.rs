@@ -119,6 +119,8 @@ fn plain_file(name: &str) -> bool {
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+const MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
+
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, Error> {
     let file = fs::File::open(path)?;
     if !file.metadata()?.is_file() {
@@ -413,10 +415,13 @@ pub fn generate(
         thumbnails,
     };
     let bytes = serde_json::to_vec_pretty(&manifest)?;
+    if bytes.len() as u64 > MANIFEST_BYTES {
+        return Err(invalid("sprite manifest exceeds 8 MiB"));
+    }
     let directory = parent.join(digest(&bytes));
     write_new(&stage.path().join("manifest.json"), &bytes)?;
     let verify = || -> Result<(), Error> {
-        if read_bounded(&directory.join("manifest.json"), 64 * 1024 * 1024)? != bytes {
+        if read_bounded(&directory.join("manifest.json"), MANIFEST_BYTES)? != bytes {
             return Err(invalid("existing manifest mismatch"));
         }
         for thumbnail in &manifest.thumbnails {

@@ -235,14 +235,32 @@ impl WorldStore {
         Ok(())
     }
 
+    pub(crate) async fn record_staff_import_failure(
+        pool: &PgPool,
+        id: Uuid,
+        source_commit: &str,
+        issues: &[ImportIssue],
+    ) -> Result<(), WorldError> {
+        sqlx::query(
+            "INSERT INTO world_versions (id, source_commit, status, errors)
+             VALUES ($1, $2, 'failed', $3) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(source_commit)
+        .bind(sqlx::types::Json(issues))
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
     /// Write a ready version inside the staff caller's authorized audit transaction.
     pub(crate) async fn stage_directory(
         tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
         source_commit: &str,
         documents: &[Document],
     ) -> Result<ImportReport, WorldError> {
         validate_source_commit(source_commit)?;
-        let id = Uuid::now_v7();
         sqlx::query("INSERT INTO world_versions (id, source_commit) VALUES ($1, $2)")
             .bind(id)
             .bind(source_commit)

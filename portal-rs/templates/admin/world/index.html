@@ -22,6 +22,7 @@
 {% endfor %}
 </section>
 <h2>{{ labels.imports }}</h2>
+{% if let Some(label) = import_link %}<a href="/admin/world/import">{{ label }}</a>{% endif %}
 <p>{{ labels.active }}: {% if active.is_empty() %}{{ labels.unavailable }}{% else %}<code>{{ active }}</code>{% endif %}</p><p>{{ labels.limit }}</p>
 {% if !versions.is_empty() %}<form class="op-stack" method="get" action="/admin/world">
 <label class="op-stack">{{ labels.version }} <select class="op-input" name="version" required>{% for v in versions %}<option value="{{ v.id }}"{% if v.id.to_string() == selected %} selected{% endif %}>{{ v.id }} · {{ self.import_status(v.status) }}</option>{% endfor %}</select></label>
