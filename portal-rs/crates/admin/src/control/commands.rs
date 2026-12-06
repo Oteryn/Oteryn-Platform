@@ -174,7 +174,7 @@ impl Commands {
             return Err(Error::Disabled.into());
         }
         let params = parse_params(op, raw)?;
-        validate_target(op, &target, &params, due_at)?;
+        validate_target(op, &target, &params)?;
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         let id = self
@@ -194,7 +194,7 @@ impl Commands {
     ) -> Result<Uuid, CommandError> {
         let op = self.operation(operation)?;
         let params = parse_params(op, raw)?;
-        validate_target(op, target, &params, None)?;
+        validate_target(op, target, &params)?;
         let world = target.world_id.as_deref().ok_or(Error::InvalidInput)?;
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
@@ -207,7 +207,7 @@ impl Commands {
             }
             let broadcast_op = self.operation("world.broadcast")?;
             let broadcast_params = parse_params(broadcast_op, raw)?;
-            validate_target(broadcast_op, target, &broadcast_params, None)?;
+            validate_target(broadcast_op, target, &broadcast_params)?;
             let broadcast = self
                 .preview_in(&mut tx, context, broadcast_op, target, &broadcast_params, None)
                 .await?;
@@ -258,6 +258,7 @@ impl Commands {
     ) -> Result<Uuid, CommandError> {
         let id = Uuid::now_v7();
         rbac::authorize_mutation(tx, &[], &self.authorizer(), context, &permissions(op)?).await?;
+        self.require_drain_owner(tx, op, target).await?;
         sqlx::query(
             "INSERT INTO admin_control_command_intents (id,requester,operation,target,params)
             VALUES ($1,$2,$3,$4,$5)",
@@ -436,6 +437,21 @@ impl Commands {
         Ok(id)
     }
 
+    async fn require_drain_owner(
+        &self,
+        tx: &mut Tx<'_>,
+        op: &catalog::GameOperation,
+        target: &Target,
+    ) -> Result<(), Error> {
+        if op.name == "node.drain" {
+            let node = target.node_id.as_deref().ok_or(Error::InvalidInput)?;
+            ownership_lock(tx, true).await?;
+            let agents = self.store.agents_in(&mut **tx).await?;
+            drain_owner(&agents, node).ok_or(Error::Unavailable)?;
+        }
+        Ok(())
+    }
+
     async fn dispatch(
         &self,
         tx: &mut Tx<'_>,
@@ -465,6 +481,7 @@ impl Commands {
                 })
             })
             .collect::<Result<_, Error>>()?;
+        self.require_drain_owner(tx, op, &intent.target.0).await?;
         let Target {
             world_id,
             node_id,
@@ -718,6 +735,27 @@ pub(crate) fn offers_character_action(agent: &Agent, op: &catalog::GameOperation
             && advertised.operation_version == catalog::PHASE2_VERSION
             && advertised.kind == Kind::Command
     })
+}
+
+pub(crate) fn drain_owner<'a>(agents: &'a [Agent], node: &str) -> Option<&'a Agent> {
+    let mut owners = agents
+        .iter()
+        .filter(|agent| agent.served_nodes.iter().any(|id| id == node));
+    let owner = owners.by_ref().max_by_key(|agent| agent.owner_epoch)?;
+    if agents.iter().any(|agent| {
+        agent.agent_id != owner.agent_id
+            && agent.owner_epoch >= owner.owner_epoch
+            && agent.served_nodes.iter().any(|id| id == node)
+    }) {
+        return None;
+    }
+    (owner.connected
+        && owner.advertised_operations.iter().any(|op| {
+            op.operation == "node.drain"
+                && op.operation_version == catalog::PHASE2_VERSION
+                && op.kind == Kind::Command
+        }))
+    .then_some(owner)
 }
 
 pub(crate) fn permissions(op: &catalog::GameOperation) -> Result<[Permission; 2], Error> {

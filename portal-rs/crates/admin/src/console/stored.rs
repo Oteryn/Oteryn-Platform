@@ -983,3 +983,6 @@ pub(super) struct SnapshotAdmission<'a> {
     pub session: Option<&'a BrowserSession>,
     pub retry: Option<Uuid>,
 }
+
+#[path = "live_worlds.rs"]
+pub(super) mod live_worlds;
