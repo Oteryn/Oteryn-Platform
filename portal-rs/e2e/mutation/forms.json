@@ -2885,6 +2885,18 @@
       ]
     },
     {
+      "source": "templates/world/import.html:24",
+      "ordinal": 1,
+      "action": "/admin/world/import",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "crates/admin/src/bazaar.rs:297",
       "ordinal": 1,
       "action": "",
@@ -4819,7 +4831,7 @@
       "route": "/{lang}/account/journal/reminders",
       "sources": [
         {
-          "source": "crates/playerdata/src/reminders/push.rs:69",
+          "source": "crates/playerdata/src/reminders/push.rs:72",
           "handler": "revoke"
         }
       ]
@@ -5739,7 +5751,7 @@
       "route": "/admin/world",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:118",
+          "source": "crates/world/src/admin.rs:119",
           "handler": "change::"
         }
       ]
@@ -5789,8 +5801,18 @@
       "route": "/admin/world/catalog/authorize",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:120",
+          "source": "crates/world/src/admin.rs:135",
           "handler": "authorize_candidate::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/world/import",
+      "sources": [
+        {
+          "source": "crates/world/src/admin.rs:126",
+          "handler": "stage_import::"
         }
       ]
     },
@@ -6183,7 +6205,7 @@
       "route": "/{lang}/account/bazaar/history",
       "sources": [
         {
-          "source": "crates/bazaar/src/history/mod.rs:29",
+          "source": "crates/bazaar/src/history/mod.rs:30",
           "handler": "mutate"
         }
       ]
@@ -6305,7 +6327,7 @@
       "route": "/{lang}/account/hunts/{id}/share",
       "sources": [
         {
-          "source": "crates/playerdata/src/hunts_web.rs:62",
+          "source": "crates/playerdata/src/hunts_web.rs:66",
           "handler": "share"
         }
       ]
@@ -6335,7 +6357,7 @@
       "route": "/{lang}/account/journal/reminders",
       "sources": [
         {
-          "source": "crates/playerdata/src/reminders/push.rs:69",
+          "source": "crates/playerdata/src/reminders/push.rs:72",
           "handler": "subscribe"
         }
       ]

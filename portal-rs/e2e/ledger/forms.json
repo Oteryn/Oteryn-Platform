@@ -5322,6 +5322,7 @@
     "crate": "playerdata",
     "fields": [
       "location",
+      "prices",
       "q"
     ],
     "buttons": [
@@ -6111,7 +6112,7 @@
   },
   {
     "template": "templates/wiki/entities_list.html",
-    "line": 19,
+    "line": 27,
     "action": "/wiki/{kind}",
     "method": "GET",
     "route_pattern": "/wiki/{kind}",
@@ -6129,7 +6130,7 @@
   },
   {
     "template": "templates/wiki/entities_list.html",
-    "line": 19,
+    "line": 27,
     "action": "/{lang}/wiki/{kind}",
     "method": "GET",
     "route_pattern": "/{lang}/wiki/{kind}",
@@ -6214,6 +6215,20 @@
     "fields": [
       "page",
       "q"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/world/import.html",
+    "line": 24,
+    "action": "/admin/world/import",
+    "method": "POST",
+    "route_pattern": "/admin/world/import",
+    "crate": "world",
+    "fields": [
+      "_csrf"
     ],
     "buttons": [
       null
