@@ -4,6 +4,7 @@
 <h1>{{ case.subject }}</h1>
 <p>Case {{ case.id }}</p>
 <p>{{ case.summary }}</p>
+{% if let Some(alert) = case.alert_id %}<p>Originating integrity alert {{ alert }}</p>{% endif %}
 <p>Assignee {% if let Some(assignee) = case.assignee %}{{ assignee }}{% else %}Unassigned{% endif %}</p>
 {% if let Some(account) = self.account() %}
 <p><a href="/admin/players/{{ account }}">Platform account and sanctions</a> ·

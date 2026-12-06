@@ -136,6 +136,9 @@ struct Detail {
     needs_totp: bool,
     confirmation_target: Option<String>,
     decision_digest: Option<String>,
+    confirm_token: String,
+    approve_token: String,
+    reject_token: String,
     status: String,
     result: Option<String>,
     csrf: String,
@@ -778,7 +781,7 @@ async fn render_detail(
     } else {
         text(lang, "commands-preview")
     };
-    let needs_totp = op.minimum >= signer::RiskClass::R3;
+    let needs_totp = control::commands::requires_approval(op);
     let needs_sudo = if can_confirm || can_approve {
         let proof = context.session_proof.ok_or(StatusCode::FORBIDDEN)?;
         let mut connection = state
@@ -833,7 +836,7 @@ async fn render_detail(
         risk: format!("{:?}", op.minimum),
         target: pretty(&intent.target.0)?,
         params: pretty(&intent.params)?,
-        reason: intent.reason.map(|reason| reason.0),
+        reason: intent.reason.as_ref().map(|reason| reason.0.clone()),
         can_confirm,
         acknowledgement,
         can_approve,
@@ -841,6 +844,15 @@ async fn render_detail(
         needs_totp,
         confirmation_target,
         decision_digest,
+        confirm_token: intent
+            .decision_token("confirm", schedule.as_ref())
+            .map_err(|e| status(&e.into()))?,
+        approve_token: intent
+            .decision_token("approve", schedule.as_ref())
+            .map_err(|e| status(&e.into()))?,
+        reject_token: intent
+            .decision_token("reject", schedule.as_ref())
+            .map_err(|e| status(&e.into()))?,
         status: status_label,
         result,
         csrf: csrf(&session).await?,
@@ -863,7 +875,13 @@ async fn render_detail(
             .filter(|error| {
                 !(matches!(error, CommandError::Announcement) && announcement.is_some())
             })
-            .map(error_key)
+            .map(|error| {
+                if requires_totp && matches!(error, CommandError::Sudo) {
+                    "commands-totp-confirm"
+                } else {
+                    error_key(error)
+                }
+            })
             .or(disabled)
             .map(|key| text(lang, key)),
         related,
@@ -1015,6 +1033,7 @@ fn pretty(value: &impl serde::Serialize) -> Result<String, StatusCode> {
 enum Advance {
     Confirm {
         _csrf: String,
+        binding: Option<String>,
         code: String,
         reason: String,
         ticket_ref: Option<String>,
@@ -1028,6 +1047,10 @@ enum Advance {
         review_digest: Option<String>,
         reviewed_intent: Option<Uuid>,
         reviewed_preview: Option<Uuid>,
+        binding: Option<String>,
+        approve_binding: Option<String>,
+        #[serde(rename = "reject_binding")]
+        _reject_binding: Option<String>,
     },
     Cancel {
         _csrf: String,
@@ -1036,6 +1059,10 @@ enum Advance {
         _csrf: String,
         review_digest: Option<String>,
         acknowledge: Option<String>,
+        binding: Option<String>,
+        reject_binding: Option<String>,
+        #[serde(rename = "approve_binding")]
+        _approve_binding: Option<String>,
     },
 }
 
@@ -1046,6 +1073,7 @@ fn reviewed_drain_preview(
     reviewed_preview: Option<Uuid>,
 ) -> bool {
     reviewed_intent == Some(intent) && preview.is_some() && reviewed_preview == preview
+}
 
 fn valid_acknowledgement(
     intent: &Intent,
@@ -1100,6 +1128,7 @@ async fn advance(
             ticket_ref,
             target_confirmation,
             review_digest,
+            binding,
             ..
         } => (
             Action::Confirm(signer::Reason {
@@ -1108,21 +1137,24 @@ async fn advance(
                 ticket_ref: nonempty(ticket_ref),
             }),
             Review {
+                binding,
                 target: target_confirmation,
                 digest: review_digest,
             },
         ),
-        Advance::Approve { review_digest, .. } => (
+        Advance::Approve { review_digest, binding, approve_binding, .. } => (
             Action::Approve,
             Review {
+                binding: binding.or(approve_binding),
                 target: None,
                 digest: review_digest,
             },
         ),
         Advance::Cancel { .. } => (Action::Cancel, Review::default()),
-        Advance::Reject { review_digest, .. } => (
+        Advance::Reject { review_digest, binding, reject_binding, .. } => (
             Action::Reject,
             Review {
+                binding: binding.or(reject_binding),
                 target: None,
                 digest: review_digest,
             },
@@ -1182,11 +1214,11 @@ async fn sudo(
     rbac::authorize_mutation(&mut tx, &[], &authority, context, &scopes)
         .await
         .map_err(|e| status(&e.into()))?;
+    let lang = query.language(&headers);
     let (account, hash) = oteryn_identity::credentials::authenticated(&mut tx, &proof.session_hash)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
-    let lang = query.language(&headers);
     if account != context.account
         || !oteryn_identity::credentials::verify(form.password, hash)
             .await
@@ -1197,7 +1229,7 @@ async fn sudo(
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         return render_detail(state, context, session, id, lang, Some(CommandError::Sudo)).await;
     }
-    let requires_totp = op.minimum >= signer::RiskClass::R3;
+    let requires_totp = control::commands::requires_approval(op);
     if requires_totp {
         let mfa = oteryn_identity::mfa::Mfa::configured(state.pool.clone())
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -1233,7 +1265,7 @@ async fn sudo(
             action: "console.command.sudo_confirmed",
             target: &id.to_string(),
             before: serde_json::Value::Null,
-            after: serde_json::json!({"totp_verified":totp_verified}),
+            after: serde_json::json!({"totp_verified":requires_totp}),
         },
     )
     .await
@@ -1390,6 +1422,9 @@ mod tests {
             needs_totp: false,
             confirmation_target: None,
             decision_digest: None,
+            confirm_token: String::new(),
+            approve_token: String::new(),
+            reject_token: String::new(),
             status: text("en", &receipt_status(control::Status::Expired, false)),
             result: None,
             csrf: String::new(),

@@ -98,6 +98,7 @@ fn collect(
         nullable,
         accepts_empty: required && kind == "text" && schema["minLength"] == 0,
     });
+    field.accepts_empty |= kind == "text" && schema["minLength"].as_u64() == Some(0);
     field.options.extend(options);
     field.options.sort_unstable();
     field.options.dedup();
@@ -297,6 +298,45 @@ mod tests {
             params(op.params_schema, [("param.text".into(), "".into())].into())?,
             r#"{"text":""}"#,
         );
+}
+
+#[cfg(test)]
+    fn adm2_typed_forms_submit_empty_motd() -> Result<(), Box<dyn std::error::Error>> {
+        let op = control::commands::definitions()
+            .find(|op| op.name == "world.motd.set")
+            .ok_or("missing MOTD operation")?;
+        let form = BTreeMap::from([("param.text".into(), String::new())]);
+        let standalone_fields = fields(op.params_schema).map_err(|status| status.to_string())?;
+        let alias_fields = super::super::typed_command::fields(op.params_schema)
+            .map_err(|status| status.to_string())?;
+        let alias = Index {
+            lang: "en",
+            choices: Vec::new(),
+            operation: Some(op),
+            schema: op.params_schema.into(),
+            typed: true,
+            fields: alias_fields,
+            csrf: "fixture".into(),
+        };
+        let standalone = Page {
+            lang: "en",
+            choices: Vec::new(),
+            operation: Some(op.name),
+            fields: standalone_fields.into_values().collect(),
+            csrf: "fixture".into(),
+        };
+        for html in [alias.render()?, standalone.render()?] {
+            assert!(!html.contains(r#"name="due_at""#));
+            assert!(html.contains(r#"name="param.text">"#));
+        }
+        let decoded = [
+            params(op.params_schema, form.clone()).map_err(|status| status.to_string())?,
+            super::super::typed_command::parameters(&alias.fields, form)
+                .map_err(|status| status.to_string())?,
+        ];
+        for json in decoded {
+            assert_eq!(serde_json::from_str::<Value>(&json)?["text"], "");
+        }
         Ok(())
     }
 

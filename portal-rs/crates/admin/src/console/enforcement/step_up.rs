@@ -38,8 +38,15 @@ pub async fn appeal_step_up_current(
     connection: &mut PgConnection,
     context: crate::rbac::CheckContext,
 ) -> Result<bool, sqlx::Error> {
+    Ok(current_timestamp(connection, context).await?.is_some())
+}
+
+pub(crate) async fn current_timestamp(
+    connection: &mut PgConnection,
+    context: crate::rbac::CheckContext,
+) -> Result<Option<i64>, sqlx::Error> {
     let Some(binding) = context.session_proof else {
-        return Ok(false);
+        return Ok(None);
     };
     let proof: Option<sqlx::types::Json<super::StepUp>> = sqlx::query_scalar(
         "SELECT data->($3::text) FROM web_sessions WHERE id_hash=$1 AND account_id=$2
@@ -51,7 +58,17 @@ pub async fn appeal_step_up_current(
     .fetch_optional(&mut *connection)
     .await?
     .flatten();
-    proof_current(connection, proof.map(|proof| proof.0), context.account).await
+    if proof_current(
+        connection,
+        proof.as_ref().map(|proof| proof.0),
+        context.account,
+    )
+    .await?
+    {
+        Ok(proof.map(|proof| proof.step_up_at))
+    } else {
+        Ok(None)
+    }
 }
 
 async fn proof_current(

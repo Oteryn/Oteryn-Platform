@@ -28,6 +28,9 @@ fn adm2_integrity_validates_create_and_edit_input() -> TestResult {
         ("threshold=1", "threshold=NaN"),
         ("threshold=1", "threshold=-1"),
         ("min_level=&max_level=", "min_level=100&max_level=99"),
+        ("world=", "world=world-a"),
+        ("vocation=", "vocation=knight"),
+        ("kind=login_volume", "kind=market_price"),
     ] {
         let edit: Edit = serde_urlencoded::from_str(&form.replace(search, invalid))?;
         assert!(matches!(edit.config(), Err(StatusCode::BAD_REQUEST)));
@@ -75,6 +78,7 @@ fn adm2_integrity_only_active_hits_are_visible_alerts() {
         status: "hit".into(),
         hit_count: 1,
         acknowledged_at: None,
+        evaluated_at: OffsetDateTime::UNIX_EPOCH,
     };
     assert!(!evaluation.is_alert());
     evaluation.mode = "active".into();
@@ -82,6 +86,53 @@ fn adm2_integrity_only_active_hits_are_visible_alerts() {
     evaluation.status = "no_data".into();
     evaluation.hit_count = 0;
     assert!(!evaluation.is_alert());
+}
+
+#[test]
+fn adm2_integrity_alert_renders_case_form_for_the_active_hit() -> TestResult {
+    let id = Uuid::now_v7();
+    let mut view = Alerts {
+        lang: "en",
+        alerts: vec![Evaluation {
+            id,
+            name: "Fixture".into(),
+            version: 1,
+            window_start: OffsetDateTime::UNIX_EPOCH,
+            mode: "active".into(),
+            status: "hit".into(),
+            hit_count: 1,
+            acknowledged_at: None,
+            evaluated_at: OffsetDateTime::UNIX_EPOCH,
+        }],
+        shadow: Vec::new(),
+        observations: Vec::new(),
+        can_write: true,
+        can_open_case: true,
+        csrf: "fixture".into(),
+    };
+    let html = view.render()?;
+    assert!(html.contains(r#"method="post" action="/console/integrity""#));
+    assert!(html.contains(&format!(r#"name="alert_id" value="{id}""#)));
+    view.lang = "pl";
+    assert!(view.render()?.contains("Otwórz sprawę"));
+    view.can_open_case = false;
+    assert!(!view.render()?.contains(r#"name="alert_id""#));
+    let rules = Rules {
+        lang: "pl",
+        rules: Vec::new(),
+        history: false,
+        create_id: Uuid::now_v7(),
+        can_write: true,
+        csrf: "fixture".into(),
+        kinds: KINDS,
+        now: OffsetDateTime::UNIX_EPOCH,
+    };
+    assert!(
+        rules
+            .render()?
+            .contains("Utwórz regułę w trybie obserwacji")
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -226,20 +277,23 @@ async fn exercise(pool: &PgPool) -> TestResult {
     let actor = staff(pool, &token, &["platform_admin", "game_analyst"]).await?;
     let app = app(pool, actor);
     assert_eq!(request(&app, &token, RULES, None).await?, StatusCode::OK);
+    let create = format!("{CONFIG}&create_id={}", Uuid::now_v7());
     assert_eq!(
         request(
             &app,
             &token,
             RULES,
-            Some(&CONFIG.replace("threshold=1", "threshold=-1"))
+            Some(&create.replace("threshold=1", "threshold=-1"))
         )
         .await?,
         StatusCode::BAD_REQUEST
     );
-    assert_eq!(
-        request(&app, &token, RULES, Some(CONFIG)).await?,
-        StatusCode::SEE_OTHER
-    );
+    for _ in 0..2 {
+        assert_eq!(
+            request(&app, &token, RULES, Some(&create)).await?,
+            StatusCode::SEE_OTHER
+        );
+    }
     let rule: Uuid = sqlx::query_scalar(
         "SELECT rule_id FROM admin_integrity_rule_versions WHERE config->>'kind'='login_volume'",
     )
@@ -281,6 +335,11 @@ async fn exercise(pool: &PgPool) -> TestResult {
     assert_eq!(count, 0);
     let no_data: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_integrity_evaluations WHERE mode='shadow' AND status='no_data' AND hit_count=0")
         .fetch_one(pool).await?;
+    let commands_issued: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM admin_control_requests WHERE kind='command'")
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(commands_issued, 0);
     assert_eq!(no_data, 3);
     assert_eq!(
         request(&app, &token, &format!("{ALERTS}/{shadow}"), Some("")).await?,
@@ -353,5 +412,36 @@ async fn exercise(pool: &PgPool) -> TestResult {
         request(&viewer_app, &viewer_token, RULES, Some(CONFIG)).await?,
         StatusCode::FORBIDDEN
     );
+    postgres_command_list_views_are_audited(pool, actor).await?;
+    Ok(())
+}
+
+async fn postgres_command_list_views_are_audited(pool: &PgPool, actor: CheckContext) -> TestResult {
+    use crate::control::{self, commands::Commands};
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_operator'")
+        .bind(actor.account).execute(pool).await?;
+    let store = control::Store::new(pool.clone(), control::Config { enabled: true });
+    let commands = Commands::new(pool.clone(), store, None, true);
+    let app = Router::new()
+        .route(
+            "/console/commands/history",
+            get(super::super::command_history::page),
+        )
+        .with_state(commands)
+        .layer(Extension(actor));
+    for _ in 0..2 {
+        let response = app
+            .clone()
+            .oneshot(Request::get("/console/commands/history?lang=en").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='console.command.history_viewed'",
+    )
+    .bind(actor.account)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(events, 2);
     Ok(())
 }

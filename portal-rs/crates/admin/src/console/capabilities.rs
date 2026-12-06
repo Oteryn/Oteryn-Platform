@@ -62,7 +62,8 @@ async fn page(
         .agents()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let bindings = crate::control_http::configured_bindings().unwrap_or_default();
+    let bindings =
+        crate::control_http::configured_bindings().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let rows = catalog::GAME_OPERATIONS
         .iter()

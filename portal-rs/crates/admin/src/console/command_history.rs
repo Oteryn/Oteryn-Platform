@@ -113,6 +113,13 @@ pub(super) async fn page(
         .fetch_all(&commands.pool)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    super::commands::view_audit(
+        &commands,
+        context,
+        "console.command.history_viewed",
+        "command-history",
+    )
+    .await?;
     let next = if rows.len() > 50 {
         rows.truncate(50);
         let last = rows.last().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;

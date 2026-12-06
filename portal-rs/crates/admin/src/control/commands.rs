@@ -152,7 +152,7 @@ impl Commands {
             .filter(|op| {
                 op.kind == signer::Kind::Command
                     && op.minimum <= signer::RiskClass::R3
-                    && op.name != "sanction.ban.account"
+                    && panel_operation_supported(op.name)
                     && (!self.console_admission || !op.name.starts_with("sanction."))
             })
             .ok_or(Error::Disabled)
@@ -207,6 +207,9 @@ impl Commands {
     ) -> Option<&'static str> {
         if op.name == "sanction.ban.account" {
             return Some("commands-platform-account");
+        }
+        if op.name == "ops.alerts.ack" {
+            return Some("commands-agent-unavailable");
         }
         if self.operation(op.name).is_err() {
             return Some("commands-not-allowlisted");
@@ -289,8 +292,7 @@ impl Commands {
                     (target.world_id.is_some() || target.node_id.is_some()) && owner_offers(target)
                 }
             },
-        );
-        (!available).then_some("commands-agent-unavailable")
+        )
     }
 
     pub fn authorizer(&self) -> rbac::Authorizer<web::PortalIdentity> {
@@ -350,6 +352,13 @@ impl Commands {
             return Err(Error::InvalidInput.into());
         }
         let world = target.world_id.as_deref().ok_or(Error::InvalidInput)?;
+        if op.name == "world.state.set"
+            && params["expected_revision"]
+                .as_str()
+                .is_none_or(str::is_empty)
+        {
+            return Err(Error::InvalidInput.into());
+        }
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         let id = self
@@ -553,6 +562,13 @@ impl Commands {
             parse_params(op, &intent.params.to_string())?;
         }
         let schedule = Self::schedule_in(&mut tx, id).await?;
+        if self.console_admission && !matches!(action, Action::Cancel)
+            && (requires_approval(op) || schedule.is_some())
+            && review.binding.as_deref()
+                != Some(intent.decision_token(action.verb(), schedule.as_ref())?.as_str())
+        {
+            return Err(Error::Conflict.into());
+        }
         if matches!(action, Action::Confirm(_))
             && (op.minimum >= signer::RiskClass::R3 || schedule.is_some())
         {
@@ -590,6 +606,8 @@ impl Commands {
             if world_agent(&mut *tx, world, op).await?.is_none() {
                 return Err(Error::Unavailable.into());
             }
+        } else if op.name == "world.state.set" {
+            return Err(Error::InvalidInput.into());
         }
         self.check_live_agent(&mut tx, op, &intent.target.0).await?;
         if let Action::Confirm(reason) = &action {
@@ -762,6 +780,7 @@ impl Commands {
                 })
             })
             .collect::<Result<_, Error>>()?;
+        validate_target(op, &intent.target.0, &intent.params)?;
         self.check_live_agent(tx, op, &intent.target.0).await?;
         self.require_drain_owner(tx, op, &intent.target.0).await?;
         self.check_live_agent(tx, op, &intent.target.0).await?;
@@ -964,6 +983,7 @@ pub(crate) enum Action {
 pub(crate) struct Review {
     pub target: Option<String>,
     pub digest: Option<String>,
+    pub binding: Option<String>,
 }
 
 fn digest_hex(bytes: &[u8]) -> String {
@@ -976,6 +996,17 @@ impl Review {
             return Err(Error::Conflict);
         }
         Ok(())
+    }
+}
+
+impl Action {
+    fn verb(&self) -> &'static str {
+        match self {
+            Self::Confirm(_) => "confirm",
+            Self::Approve => "approve",
+            Self::Reject => "reject",
+            Self::Cancel => "cancel",
+        }
     }
 }
 
@@ -1025,6 +1056,27 @@ impl Intent {
         ))
         .map_err(|_| Error::InvalidInput)?;
         Ok(format!("{:x}", Sha256::digest(payload)))
+    }
+
+    pub(crate) fn decision_token(
+        &self,
+        verb: &str,
+        schedule: Option<&Schedule>,
+    ) -> Result<String, Error> {
+        let review = verb != "confirm";
+        let data = (
+            self.id,
+            verb,
+            &self.operation,
+            &self.target.0,
+            &self.params,
+            review.then_some(&self.reason),
+            schedule.map(|s| (s.due_at, if review { s.preview_id } else { None })),
+        );
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(canonical::encode_wire(&data).map_err(|_| Error::InvalidInput)?)
+        ))
     }
 
     pub fn pending_for(&self, account: Uuid, risk: signer::RiskClass, now: OffsetDateTime) -> bool {
@@ -1180,6 +1232,10 @@ pub(crate) fn requires_approval(op: &catalog::GameOperation) -> bool {
     op.minimum == signer::RiskClass::R3 || op.name == "node.drain"
 }
 
+pub(crate) fn panel_operation_supported(name: &str) -> bool {
+    name != "sanction.ban.account"
+}
+
 pub(crate) fn definitions() -> impl Iterator<Item = &'static catalog::GameOperation> {
     catalog::GAME_OPERATIONS.iter().filter(|op| {
         op.phase == 2
@@ -1197,11 +1253,8 @@ pub(crate) fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Val
         return Err(Error::Disabled);
     }
     if !result_schema::valid_phase2_params(op.name, &params)
-        || (op.name == "player.kick"
-            && params["expected_session_generation"]
-                .as_str()
-                .is_none_or(|generation| generation.parse::<u64>().is_err()))
-        || (op.name.starts_with("sanction.") && !valid_sanction_sequence(&params))
+        || (op.name == "player.kick" && !valid_session_generation(&params))
+        || !valid_sanction_revisions_and_expiry(&params)
         || params.get("preview_digest").is_some_and(|v| !v.is_null())
         || params.get("operation_id").is_some_and(|v| {
             v.as_str()
@@ -1214,7 +1267,14 @@ pub(crate) fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Val
     Ok(params)
 }
 
-fn valid_sanction_sequence(params: &Value) -> bool {
+fn valid_session_generation(params: &Value) -> bool {
+    params["expected_session_generation"]
+        .as_str()
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_some_and(|generation| generation > 0)
+}
+
+fn valid_sanction_revisions_and_expiry(params: &Value) -> bool {
     let ordered = |before: &str, after: &str| {
         params[before]
             .as_u64()
@@ -1244,13 +1304,14 @@ pub(crate) fn validate_target(
         "sanction.mute" | "sanction.unmute" => {
             world
                 && character
-                && (!account
-                    || params.get("account_id").and_then(Value::as_str)
-                        == target.account_ref.as_deref())
+                && target
+                    .account_ref
+                    .as_deref()
+                    .is_none_or(|id| params.get("account_id").and_then(Value::as_str) == Some(id))
                 && params.get("character_id").and_then(Value::as_str)
                     == target.character_id.as_deref()
         }
-        "sanction.revoke" => world && character && !account,
+        "sanction.revoke" => world && character && !account && params["profile"] == "ban_character",
         "sanction.notation.add" => world && (account || character),
         _ => world && !node && !character && !account,
     };
@@ -1325,19 +1386,22 @@ async fn actor_evidence(
     op: &catalog::GameOperation,
 ) -> Result<signer::Actor, CommandError> {
     let proof = context.session_proof.ok_or(CommandError::Denied)?;
-    if oteryn_identity::credentials::sudo_account(&mut **tx, &proof.session_hash).await?
-        != Some(context.account)
-    {
+    if oteryn_identity::credentials::sudo_account(tx, &proof.session_hash).await? != Some(context.account) {
         return Err(CommandError::Sudo);
     }
-    let evidence: Option<(OffsetDateTime, String, OffsetDateTime)> = sqlx::query_as(
+    let totp_time = if requires_approval(op) {
+        Some(recent_totp(tx, context.account, &proof.session_hash).await?.ok_or(CommandError::Sudo)?)
+    } else {
+        None
+    };
+    let evidence: Option<(OffsetDateTime, String, Option<OffsetDateTime>)> = sqlx::query_as(
         "SELECT t.created_at,COALESCE(s.ip::text,''),s.sudo_until - interval '15 minutes'
          FROM web_sessions s JOIN account_mfa_tokens t ON t.account_id=s.account_id
          WHERE s.id_hash=$1 AND s.account_id=$2 AND t.token_hash=$3 AND t.purpose='grant'
          AND t.created_at<=clock_timestamp() AND t.expires_at>clock_timestamp()
          AND least(s.idle_expires_at,s.absolute_expires_at)>clock_timestamp()
-         AND s.sudo_until>clock_timestamp()+interval '10 minutes'
-         AND s.sudo_until<=clock_timestamp()+interval '15 minutes' FOR SHARE OF s,t",
+         AND (s.sudo_until>clock_timestamp()+interval '10 minutes'
+         AND s.sudo_until<=clock_timestamp()+interval '15 minutes') FOR SHARE OF s,t",
     )
     .bind(proof.session_hash.as_slice())
     .bind(context.account)
@@ -1345,12 +1409,9 @@ async fn actor_evidence(
     .fetch_optional(&mut **tx)
     .await?;
     let (mfa_at, ip, sudo_at) = evidence.ok_or(CommandError::Sudo)?;
-    let step_up_at = if op.minimum >= signer::RiskClass::R3 {
-        recent_totp(tx, context.account, &proof.session_hash)
-            .await?
-            .ok_or(CommandError::Sudo)?
-    } else {
-        sudo_at
+    let step_up_at = match totp_time {
+        Some(at) => at,
+        None => sudo_at.ok_or(CommandError::Sudo)?,
     };
     let roles = sqlx::query_scalar("SELECT r.key FROM roles r JOIN account_roles a ON a.role_id=r.id WHERE a.account_id=$1 ORDER BY r.key")
         .bind(context.account).fetch_all(&mut **tx).await?;

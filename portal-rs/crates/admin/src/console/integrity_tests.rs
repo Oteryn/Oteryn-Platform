@@ -279,6 +279,7 @@ async fn exercise_sensitive(pool: &PgPool) -> std::result::Result<(), Box<dyn st
         .layer(Extension(context));
     let cookie = format!("{}={session_id}", oteryn_web::session::COOKIE_NAME);
     exercise_mutations(pool, &app, &cookie, actor, account).await?;
+    postgres_active_alert_can_open_audited_case(pool, &app, &cookie, role).await?;
     let request = || {
         Request::builder()
             .uri(format!("{ROOT}/accounts/{account}"))
@@ -416,6 +417,63 @@ async fn exercise_sensitive(pool: &PgPool) -> std::result::Result<(), Box<dyn st
             StatusCode::FORBIDDEN
         );
     }
+    Ok(())
+}
+
+async fn postgres_active_alert_can_open_audited_case(
+    pool: &PgPool,
+    app: &Router,
+    cookie: &str,
+    role: Uuid,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let rule: Uuid = sqlx::query_scalar("SELECT id FROM admin_integrity_rules ORDER BY id LIMIT 1")
+        .fetch_one(pool)
+        .await?;
+    let mut ids = Vec::new();
+    for mode in ["shadow", "active"] {
+        let alert: Uuid = sqlx::query_scalar(
+            "INSERT INTO admin_integrity_evaluations(rule_id,version,window_start,mode,status,hit_count)
+             VALUES($1,1,clock_timestamp(),$2,'hit',1) RETURNING id",
+        ).bind(rule).bind(mode).fetch_one(pool).await?;
+        ids.push(alert);
+    }
+    let [shadow, active] = <[Uuid; 2]>::try_from(ids).map_err(|_| "two evaluations required")?;
+    let form = |id| format!("subject=character%3A42&summary=Escalation&alert_id={id}");
+    assert_eq!(
+        submit(app, cookie, ROOT, &form(active)).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission) VALUES($1,'game.analytics.player')",
+    )
+    .bind(role)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        submit(app, cookie, ROOT, &form(shadow)).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        submit(app, cookie, ROOT, &form(Uuid::now_v7()))
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let result = submit(app, cookie, ROOT, &form(active)).await?;
+    assert_eq!(result.status(), StatusCode::SEE_OTHER);
+    let case: Uuid = sqlx::query_scalar("SELECT id FROM admin_integrity_cases WHERE alert_id=$1")
+        .bind(active)
+        .fetch_one(pool)
+        .await?;
+    let audited: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM audit_log WHERE action='console.integrity.case.opened'
+         AND after->>'case_id'=$1 AND after->>'alert_id'=$2)",
+    )
+    .bind(case.to_string())
+    .bind(active.to_string())
+    .fetch_one(pool)
+    .await?;
+    assert!(audited);
     Ok(())
 }
 

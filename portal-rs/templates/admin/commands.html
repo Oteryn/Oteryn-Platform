@@ -67,7 +67,7 @@
       <label>{{ self.label("commands-params") }} <textarea class="op-input" name="params" maxlength="65536" rows="6" required>{}</textarea></label>
       {% endif %}
       <details><summary>{{ self.label("commands-schema") }}</summary><pre>{{ schema }}</pre></details>
-      <label>{{ self.label("commands-schedule-time") }} <input class="op-input" name="due_at" maxlength="35" placeholder="YYYY-MM-DDTHH:MM:SSZ"></label>
+      {% if !typed %}<label>{{ self.label("commands-schedule-time") }} <input class="op-input" name="due_at" maxlength="35" placeholder="YYYY-MM-DDTHH:MM:SSZ"></label>{% endif %}
       <button class="op-button">{{ self.label("commands-preview") }}</button>
     </form>
   </section>

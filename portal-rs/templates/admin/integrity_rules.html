@@ -2,68 +2,65 @@
 <html lang="{{ lang }}">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Integrity rules · Oteryn</title>
+  <title>{{ self.label("integrity-rule-title") }} · Oteryn</title>
   <link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css">
 </head>
 <body class="op-theme">
 <main class="op-panel op-stack">
   <nav class="op-row">
-    <a href="/admin">Staff console</a>
-    <a href="/console/integrity/rules?lang={{ lang }}">Rules</a>
-    <a href="/console/integrity/alerts?lang={{ lang }}">Alerts</a>
-    <a href="/console/commands/typed?lang={{ lang }}">Command form</a>
+    <a href="/admin">{{ self.label("commands-staff") }}</a>
+    <a href="/console/integrity/rules?lang={{ lang }}">{{ self.label("integrity-rules") }}</a>
+    <a href="/console/integrity/alerts?lang={{ lang }}">{{ self.label("integrity-alerts") }}</a>
+    <a href="/console/commands/typed?lang={{ lang }}">{{ self.label("commands-typed") }}</a>
   </nav>
-  <h1>{% if history %}Rule history{% else %}Integrity rules{% endif %}</h1>
-  <p>New versions start in shadow mode. World, vocation and level filters require matching source data.</p>
+  <h1>{% if history %}{{ self.label("integrity-rule-history") }}{% else %}{{ self.label("integrity-rule-title") }}{% endif %}</h1>
+  <p>{{ self.label("integrity-mode-info") }}</p>
   {% if can_write && !history %}
   <section class="op-card op-stack">
-    <h2>Create rule</h2>
+    <h2>{{ self.label("integrity-create") }}</h2>
     <form class="op-stack" method="post" action="/console/integrity/rules?lang={{ lang }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <label>Name <input class="op-input" name="name" maxlength="128" required></label>
-      <label>Measure <select class="op-input" name="kind">{% for kind in kinds %}<option value="{{ kind.id() }}">{{ kind.label() }}</option>{% endfor %}</select></label>
-      <label>Threshold <input class="op-input" type="number" name="threshold" step="any" min="0" required></label>
-      <label>Window (days) <input class="op-input" type="number" name="window_days" min="1" max="14" value="1" required></label>
-      <label>World ID <input class="op-input" name="world" maxlength="256"></label>
-      <label>Vocation <input class="op-input" name="vocation" maxlength="96"></label>
-      <label>Minimum level <input class="op-input" type="number" name="min_level" min="1"></label>
-      <label>Maximum level <input class="op-input" type="number" name="max_level" min="1"></label>
-      <label>Shadow period (days) <input class="op-input" type="number" name="shadow_days" min="7" max="14" value="7" required></label>
-      <button class="op-button">Create shadow rule</button>
+      <input type="hidden" name="create_id" value="{{ create_id }}">
+      <label>{{ self.label("integrity-name") }} <input class="op-input" name="name" maxlength="128" required></label>
+      <label>{{ self.label("integrity-measure") }} <select class="op-input" name="kind">{% for kind in kinds %}<option value="{{ kind.id() }}">{{ self.label(kind.label()) }}</option>{% endfor %}</select></label>
+      <label>{{ self.label("integrity-threshold") }} <input class="op-input" type="number" name="threshold" step="any" min="0" required></label>
+      <label>{{ self.label("integrity-window-days") }} <input class="op-input" type="number" name="window_days" min="1" max="14" value="7" required></label>
+      <label>{{ self.label("integrity-world") }} <input class="op-input" name="world" maxlength="256"></label>
+      <label>{{ self.label("integrity-shadow-days") }} <input class="op-input" type="number" name="shadow_days" min="7" max="14" value="7" required></label>
+      <button class="op-button">{{ self.label("integrity-create-shadow") }}</button>
     </form>
   </section>
   {% endif %}
   {% for rule in rules %}
   <section class="op-card op-stack">
     <h2>{{ rule.config.0.name }}</h2>
-    <p>Version {{ rule.version }} · {{ rule.status() }}</p>
-    <p>{{ rule.config.0.kind.label() }} &gt; {{ rule.config.0.threshold }} · {{ rule.config.0.window_days }}-day window</p>
-    <p>World: {{ rule.config.0.world }} · Vocation: {{ rule.config.0.vocation }} · Levels: {{ rule.config.0.min_level }}–{{ rule.config.0.max_level }}</p>
-    {% if rule.promoted_at.is_none() && rule.editable() %}<p>Promotion available from {{ rule.shadow_until() }}.</p>{% endif %}
-    {% if !history %}<a href="/console/integrity/rules/{{ rule.rule_id }}?lang={{ lang }}">Version history</a>{% endif %}
+    <p>{{ self.label("integrity-version") }} {{ rule.version }} · {{ self.label(rule.status()) }}</p>
+    <p>{{ self.label(rule.config.0.kind.label()) }} &gt; {{ rule.config.0.threshold }} · {{ self.label("integrity-window-days") }} {{ rule.config.0.window_days }}</p>
+    <p>{{ self.label("integrity-world") }} {{ rule.config.0.world }} · {{ self.label("integrity-vocation") }} {{ rule.config.0.vocation }} · {{ self.label("integrity-levels") }} {{ rule.config.0.min_level }}–{{ rule.config.0.max_level }}</p>
+    {% if rule.promoted_at.is_none() && rule.editable() %}<p>{{ self.label("integrity-promotion-date") }} {{ rule.shadow_until() }}.</p>{% endif %}
+    {% if !history %}<a href="/console/integrity/rules/{{ rule.rule_id }}?lang={{ lang }}">{{ self.label("integrity-rule-history-link") }}</a>{% endif %}
     {% if can_write && !history && rule.editable() %}
     <details>
-      <summary>Edit rule</summary>
+      <summary>{{ self.label("integrity-edit") }}</summary>
       <form class="op-stack" method="post" action="/console/integrity/rules/{{ rule.rule_id }}?lang={{ lang }}">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <input type="hidden" name="version" value="{{ rule.version }}">
         <input type="hidden" name="kind" value="{{ rule.config.0.kind.id() }}">
-        <label>Name <input class="op-input" name="name" maxlength="128" value="{{ rule.config.0.name }}" required></label>
-        <label>Threshold <input class="op-input" type="number" name="threshold" step="any" min="0" value="{{ rule.config.0.threshold }}" required></label>
-        <label>Window (days) <input class="op-input" type="number" name="window_days" min="1" max="14" value="{{ rule.config.0.window_days }}" required></label>
-        <label>World ID <input class="op-input" name="world" maxlength="256" value="{{ rule.config.0.world }}"></label>
-        <label>Vocation <input class="op-input" name="vocation" maxlength="96" value="{{ rule.config.0.vocation }}"></label>
-        <label>Minimum level <input class="op-input" type="number" name="min_level" min="1" value="{{ rule.config.0.min_level }}"></label>
-        <label>Maximum level <input class="op-input" type="number" name="max_level" min="1" value="{{ rule.config.0.max_level }}"></label>
-        <label>Shadow period (days) <input class="op-input" type="number" name="shadow_days" min="7" max="14" value="{{ rule.shadow_days }}" required></label>
-        <button class="op-button">Save new shadow version</button>
+        <label>{{ self.label("integrity-name") }} <input class="op-input" name="name" maxlength="128" value="{{ rule.config.0.name }}" required></label>
+        <label>{{ self.label("integrity-threshold") }} <input class="op-input" type="number" name="threshold" step="any" min="0" value="{{ rule.config.0.threshold }}" required></label>
+        <label>{{ self.label("integrity-window-days") }} <input class="op-input" type="number" name="window_days" min="1" max="14" value="{{ rule.config.0.window_days }}" required></label>
+        {% if rule.config.0.kind.id() != "login_volume" %}
+        <label>{{ self.label("integrity-world") }} <input class="op-input" name="world" maxlength="256" value="{{ rule.config.0.world }}"></label>
+        {% else %}<input type="hidden" name="world" value="">{% endif %}
+        <label>{{ self.label("integrity-shadow-days") }} <input class="op-input" type="number" name="shadow_days" min="7" max="14" value="{{ rule.shadow_days }}" required></label>
+        <button class="op-button">{{ self.label("integrity-save") }}</button>
       </form>
     </details>
     <form class="op-row" method="post" action="/console/integrity/rules/{{ rule.rule_id }}?lang={{ lang }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <input type="hidden" name="version" value="{{ rule.version }}">
-      {% if rule.promotable(*now) %}<button class="op-button" formaction="/console/integrity/rules/{{ rule.rule_id }}/promote?lang={{ lang }}">Promote</button>{% endif %}
-      <button class="op-button" formaction="/console/integrity/rules/{{ rule.rule_id }}/archive?lang={{ lang }}">Archive</button>
+      {% if rule.promotable(*now) %}<button class="op-button" formaction="/console/integrity/rules/{{ rule.rule_id }}/promote?lang={{ lang }}">{{ self.label("integrity-promote") }}</button>{% endif %}
+      <button class="op-button" formaction="/console/integrity/rules/{{ rule.rule_id }}/archive?lang={{ lang }}">{{ self.label("integrity-archive") }}</button>
     </form>
     {% endif %}
   </section>

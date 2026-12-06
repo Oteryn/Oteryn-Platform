@@ -47,9 +47,14 @@
   {% if needs_sudo %}
   <form class="op-card op-stack" method="post" action="/console/commands/{{ id }}/sudo?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
+    {% if requires_totp %}
+    <label>{{ self.label("commands-totp-code") }} <input class="op-input" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required></label>
+    <button class="op-button">{{ self.label("commands-totp-confirm") }}</button>
+    {% else %}
     <label>{{ self.label("commands-password") }} <input class="op-input" type="password" name="password" autocomplete="current-password" maxlength="1024" required></label>
     {% if needs_totp %}<label>{{ self.label("commands-totp") }} <input class="op-input" name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></label>{% endif %}
     <button class="op-button">{{ self.label("commands-sudo") }}</button>
+    {% endif %}
   </form>
   {% else if can_confirm %}
   <form class="op-card op-stack" method="post" action="/console/commands/{{ id }}?lang={{ lang }}">
@@ -61,6 +66,7 @@
     {% endif %}
     {% if let Some(digest) = decision_digest %}<input type="hidden" name="review_digest" value="{{ digest }}">{% endif %}
     {% if let Some(value) = acknowledgement %}<label><input type="checkbox" name="acknowledge" value="{{ value }}" required> {{ self.label("commands-target-checked") }}</label>{% endif %}
+    <input type="hidden" name="binding" value="{{ confirm_token }}">
     <label>{{ self.label("commands-reason-code") }} <input class="op-input" name="code" maxlength="64" pattern="[A-Z0-9_]+" required></label>
     <label>{{ self.label("commands-reason") }} <input class="op-input" name="reason" maxlength="2000" required></label>
     <label>{{ self.label("commands-ticket") }} <input class="op-input" name="ticket_ref" maxlength="128"></label>
@@ -75,9 +81,18 @@
     <input type="hidden" name="reviewed_intent" value="{{ id }}">
     <input type="hidden" name="reviewed_preview" value="{{ preview }}">
     {% endif %}
+    <input type="hidden" name="approve_binding" value="{{ approve_token }}">
+    <input type="hidden" name="reject_binding" value="{{ reject_token }}">
     <button class="op-button" name="action" value="approve">{% if is_scheduled %}{{ self.label("commands-schedule-approve") }}{% else %}{{ self.label("commands-approve") }}{% endif %}</button>
     {% if !is_scheduled %}<button class="op-button" name="action" value="reject" formnovalidate>{{ self.label("commands-reject") }}</button>{% endif %}
   </form>
+  {% if !is_scheduled %}
+  <form method="post" action="/console/commands/{{ id }}?lang={{ lang }}">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="action" value="reject">
+    <button class="op-button" name="binding" value="{{ reject_token }}">{{ self.label("commands-reject") }}</button>
+  </form>
+  {% endif %}
   {% endif %}
   {% if can_cancel %}
   <form method="post" action="/console/commands/{{ id }}?lang={{ lang }}">

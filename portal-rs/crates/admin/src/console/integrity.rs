@@ -10,7 +10,7 @@ use sqlx::PgConnection;
 use time::OffsetDateTime;
 
 const ROOT: &str = "/console/integrity";
-const MANAGE: Permission = Permission::AdminIntegrityManage;
+pub(super) const MANAGE: Permission = Permission::AdminIntegrityManage;
 const SENSITIVE: Permission = Permission::AdminIntegritySensitive;
 const INVALID: StatusCode = StatusCode::BAD_REQUEST;
 const MISSING: StatusCode = StatusCode::NOT_FOUND;
@@ -257,6 +257,7 @@ struct Case {
     summary: String,
     assignee: Option<Uuid>,
     outcome: Option<String>,
+    alert_id: Option<Uuid>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -329,7 +330,7 @@ async fn cases(
         .map(subject)
         .transpose()?;
     let mut rows: Vec<Case> = sqlx::query_as(
-        "SELECT id,subject,summary,assignee,outcome FROM admin_integrity_cases
+        "SELECT id,subject,summary,assignee,outcome,alert_id FROM admin_integrity_cases
         WHERE ($1::boolean IS NULL OR (closed_at IS NOT NULL)=$1)
         AND ($2::uuid IS NULL OR assignee=$2) AND ($3::text IS NULL OR subject=$3)
         AND ($4::uuid IS NULL OR id<$4) ORDER BY id DESC LIMIT 201",
@@ -384,6 +385,7 @@ struct Open {
     submission: Uuid,
     subject: String,
     summary: String,
+    alert_id: Option<Uuid>,
 }
 
 async fn open(
@@ -397,11 +399,15 @@ async fn open(
         return Ok(response);
     }
     let subject = subject(&form.subject)?;
+    if let Some(alert_id) = form.alert_id {
+        super::integrity_rules::authorize_case_alert(&state.pool, &mut tx, actor, alert_id).await?;
+    }
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO admin_integrity_cases(subject,summary) VALUES($1,$2) RETURNING id",
+        "INSERT INTO admin_integrity_cases(subject,summary,alert_id) VALUES($1,$2,$3) RETURNING id",
     )
     .bind(&subject)
     .bind(bounded(&form.summary)?)
+    .bind(form.alert_id)
     .fetch_one(&mut *tx)
     .await
     .map_err(storage)?;
@@ -410,7 +416,10 @@ async fn open(
         actor,
         "console.integrity.case.opened",
         &subject,
-        json!({"case_id":id}),
+        form.alert_id.map_or_else(
+            || json!({"case_id":id}),
+            |alert_id| json!({"case_id":id,"alert_id":alert_id}),
+        ),
     )
     .await?;
     finish_mutation(
@@ -451,7 +460,7 @@ async fn case(
 ) -> Result<Response> {
     let mut tx = state.transaction(actor, MANAGE, &[]).await?;
     let case: Case = sqlx::query_as(
-        "SELECT id,subject,summary,assignee,outcome FROM admin_integrity_cases WHERE id=$1",
+        "SELECT id,subject,summary,assignee,outcome,alert_id FROM admin_integrity_cases WHERE id=$1",
     )
     .bind(id)
     .fetch_optional(&mut *tx)

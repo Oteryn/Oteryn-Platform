@@ -55,28 +55,37 @@ pub(super) async fn evaluate(pool: &PgPool) -> Result<(), sqlx::Error> {
     )
     .fetch_all(pool)
     .await?;
+    let mut first_error = None;
     for id in ids {
-        let mut tx = pool.begin().await?;
-        sqlx::query("SET LOCAL statement_timeout = '5s'")
-            .execute(&mut *tx)
-            .await?;
-        let Some(rule) = lock_rule(&mut tx, id).await?.filter(Rule::editable) else {
-            continue;
-        };
-        let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
-            .fetch_one(&mut *tx)
-            .await?;
-        let start = window_start(now, rule.config.0.window_days);
-        let mode = if rule.promoted_at.is_some() {
-            "active"
-        } else {
-            "shadow"
-        };
-        let eligible_from = start.max(rule.promoted_at.unwrap_or(rule.created_at));
-        let outcome = observe(&mut tx, &rule.config.0, start, eligible_from, now).await?;
-        record(&mut tx, &rule, start, mode, &outcome).await?;
-        tx.commit().await?;
+        if let Err(error) = evaluate_rule(pool, id).await {
+            tracing::warn!(rule_id = %id, %error, "integrity rule evaluation failed");
+            first_error.get_or_insert(error);
+        }
     }
+    first_error.map_or(Ok(()), Err)
+}
+
+async fn evaluate_rule(pool: &PgPool, id: Uuid) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
+    let Some(rule) = lock_rule(&mut tx, id).await?.filter(Rule::editable) else {
+        return Ok(());
+    };
+    let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let start = window_start(now, rule.config.0.window_days);
+    let mode = if rule.promoted_at.is_some() {
+        "active"
+    } else {
+        "shadow"
+    };
+    let eligible_from = start.max(rule.promoted_at.unwrap_or(rule.created_at));
+    let outcome = observe(&mut tx, &rule.config.0, start, eligible_from, now).await?;
+    record(&mut tx, &rule, start, mode, &outcome).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -92,10 +101,13 @@ async fn record(
         "INSERT INTO admin_integrity_evaluations(rule_id,version,window_start,mode,status,hit_count)
          VALUES ($1,$2,$3,$4,$5,$6)
          ON CONFLICT (rule_id,version,window_start,mode) DO UPDATE
-         SET status=EXCLUDED.status, hit_count=EXCLUDED.hit_count
-         WHERE (admin_integrity_evaluations.status <> 'hit'
-                AND (EXCLUDED.status <> 'no_data' OR admin_integrity_evaluations.status = 'no_data'))
-            OR (EXCLUDED.mode = 'shadow' AND EXCLUDED.hit_count > admin_integrity_evaluations.hit_count)")
+         SET evaluated_at=EXCLUDED.evaluated_at,
+             status=CASE WHEN admin_integrity_evaluations.status='hit' OR EXCLUDED.status='no_data'
+                        THEN admin_integrity_evaluations.status ELSE EXCLUDED.status END,
+             hit_count=CASE WHEN EXCLUDED.mode='shadow'
+                        THEN greatest(admin_integrity_evaluations.hit_count, EXCLUDED.hit_count)
+                        WHEN admin_integrity_evaluations.status='hit'
+                        THEN admin_integrity_evaluations.hit_count ELSE EXCLUDED.hit_count END")
         .bind(rule.rule_id).bind(rule.version).bind(start).bind(mode).bind(status).bind(count)
         .execute(&mut **tx).await?;
     Ok(())
@@ -108,8 +120,7 @@ async fn observe(
     eligible_from: OffsetDateTime,
     now: OffsetDateTime,
 ) -> Result<Outcome, sqlx::Error> {
-    // The pinned analytics responses do not project vocation or level.
-    if !config.vocation.is_empty() || !config.min_level.is_empty() || !config.max_level.is_empty() {
+    if !config.supported_scope() {
         return Ok(Outcome::NoData);
     }
     let query_id = match config.kind {
@@ -117,9 +128,6 @@ async fn observe(
         Kind::MarketPrice => "market_price_series",
         Kind::Wealth => "top_wealth",
         Kind::LoginVolume => {
-            if !config.world.is_empty() {
-                return Ok(Outcome::NoData);
-            }
             let count: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM security_events
                  WHERE kind='login_succeeded' AND created_at >= $1 AND created_at <= $2",
@@ -142,6 +150,7 @@ async fn observe(
           AND r.status='succeeded' AND a.status='succeeded'
           AND r.params->>'query_id'=$1 AND a.payload->'result'->>'query_id'=$1
           AND a.payload->'result'->'context'->>'world_id'=r.target->>'world_id'
+          AND a.payload->'result'->'filters'=r.params
           AND ($2='' OR r.target->>'world_id'=$2) AND r.created_at >= $3
           AND a.received_at <= $4 AND ($1='top_wealth' OR r.params->>'grain'='day')
           AND EXISTS (SELECT 1 FROM audit_log l WHERE l.request_id=r.request_id
@@ -308,7 +317,7 @@ fn deviation(values: &Series, at: OffsetDateTime, days: i32, current: u64) -> Op
         / prior.len() as f64)
         .sqrt();
     if sigma == 0.0 {
-        return (mean == 0.0).then_some(0.0);
+        return Some(if mean == 0.0 { 0.0 } else { f64::INFINITY });
     }
     Some(mean.abs() / sigma)
 }
@@ -339,6 +348,19 @@ mod tests {
             "filters": {"from":"2026-12-01T00:00:00Z", "to":"2026-12-04T00:00:00Z"},
             "rows": rows,
         })
+    }
+
+    #[test]
+    fn adm2_integrity_flat_market_baseline_distinguishes_change_from_no_data() {
+        let at = OffsetDateTime::UNIX_EPOCH;
+        let baseline = Series::from([
+            (at - Duration::days(2), Some(100)),
+            (at - Duration::days(1), Some(100)),
+        ]);
+        assert_eq!(deviation(&baseline, at, 2, 100), Some(0.0));
+        assert_eq!(deviation(&baseline, at, 2, 101), Some(f64::INFINITY));
+        assert_eq!(deviation(&baseline, at, 2, 99), Some(f64::INFINITY));
+        assert_eq!(deviation(&baseline, at, 1, 100), None);
     }
 
     #[test]

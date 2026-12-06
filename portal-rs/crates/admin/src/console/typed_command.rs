@@ -106,6 +106,7 @@ fn collect(
     } else if kind != "null" && field.kind != kind {
         return Err(SCHEMA);
     }
+    field.accepts_empty |= kind == "string" && schema["minLength"].as_u64() == Some(0);
     field.options.extend(options);
     field.options.sort();
     field.options.dedup();

@@ -23,6 +23,7 @@ impl Schedule {
             && self.due_at > now
             && intent.created_at + Duration::minutes(15) > now
             && intent.has_fresh_step(now)
+            && self.approval.is_none()
     }
 
     pub fn cancellable(&self) -> bool {
@@ -364,7 +365,8 @@ impl Commands {
             Err(e) => return Err(e.into()),
         };
         let evidence = &intent.requester_evidence.as_ref().ok_or(Error::Conflict)?.0;
-        if !schedule_authorized(&intent, &approval, now) || !fresh_phase2_authorization(
+        if !schedule_authorized_at(op.minimum, evidence, approval.approved_at, now)
+            || !schedule_authorized(&intent, &approval, now) || !fresh_phase2_authorization(
             op.minimum,
             evidence,
             std::slice::from_ref(&approval),
@@ -588,6 +590,17 @@ pub(super) fn schedule_authorized(
             .requester_evidence
             .as_ref()
             .is_some_and(|actor| fresh_step(actor.step_up_at.as_deref(), now))
+}
+
+pub(super) fn schedule_authorized_at(
+    risk: signer::RiskClass,
+    requester: &signer::Actor,
+    approved_at: OffsetDateTime,
+    at: OffsetDateTime,
+) -> bool {
+    approved_at <= at
+        && at - approved_at < Duration::minutes(15)
+        && (risk < signer::RiskClass::R3 || fresh_step(requester.step_up_at.as_deref(), at))
 }
 
 async fn db_now(tx: &mut Tx<'_>) -> Result<OffsetDateTime, sqlx::Error> {
@@ -837,5 +850,31 @@ fn adm2_drain_schedule_does_not_reuse_expired_authority() -> Result<(), Error> {
     ));
     approval.approved_at = now - Duration::minutes(5);
     assert!(!schedule_authorization_current(&intent, &approval, now));
+    Ok(())
+}
+
+#[test]
+fn adm2_command_schedule_authorization_expires_at_the_earliest_bound() -> Result<(), Error> {
+    let approved_at =
+        OffsetDateTime::from_unix_timestamp(1_700_000_000).map_err(|_| Error::InvalidInput)?;
+    let actor = signer::Actor {
+        admin_id: Uuid::now_v7().to_string(),
+        roles: Vec::new(),
+        permission: String::new(),
+        mfa_at: stamp(approved_at)?,
+        step_up_at: Some(stamp(approved_at - Duration::minutes(1))?),
+        ip_hash: String::new(),
+        session_ref: String::new(),
+    };
+    for (risk, offset) in [(signer::RiskClass::R2, 15), (signer::RiskClass::R3, 4)] {
+        let deadline = approved_at + Duration::minutes(offset);
+        assert!(schedule_authorized_at(
+            risk,
+            &actor,
+            approved_at,
+            deadline - Duration::seconds(1)
+        ));
+        assert!(!schedule_authorized_at(risk, &actor, approved_at, deadline));
+    }
     Ok(())
 }

@@ -134,6 +134,11 @@ impl StoredChannel {
         target: control::Target,
         params: Value,
     ) -> Result<Uuid, Error> {
+        // The Phase 2 alert list has an empty wire target. This browser query
+        // flow needs a world/node target to select and fence the owner.
+        if !control::commands::panel_operation_supported(operation) {
+            return Err(Error::Unavailable);
+        }
         let definition = self
             .store
             .phase2_query(operation, 1)
