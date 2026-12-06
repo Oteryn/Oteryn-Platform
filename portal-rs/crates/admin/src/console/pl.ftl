@@ -359,4 +359,12 @@ live-worlds-no-signer = Podpisywanie poleceń jest niedostępne.
 live-worlds-channel-contract = Wymagany kontrakt Game. Otwieranie i zamykanie kanałów będzie dostępne, gdy Game zdefiniuje i obsłuży te działania.
 live-worlds-open-channel = Otwórz kanał
 live-worlds-close-channel = Zamknij kanał
-commands-outcome-unknown = Wynik nieznany
+
+integrity-title = Sprawy integralności
+integrity-watchlisted = Na liście obserwowanych
+commands-typed-form = Formularz polecenia z polami
+commands-json-form = Formularz polecenia JSON
+commands-platform-ban = Blokady kont są obsługiwane przez Platformę
+commands-not-allowlisted = Operacja jest poza skonfigurowaną listą dozwolonych operacji
+commands-signer-unavailable = Podpisywanie poleceń jest niedostępne
+commands-agent-unavailable = Żaden połączony właściciel nie oferuje tej operacji

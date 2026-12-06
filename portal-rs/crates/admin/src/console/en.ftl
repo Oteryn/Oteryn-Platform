@@ -357,4 +357,12 @@ live-worlds-no-signer = The command signer is unavailable.
 live-worlds-channel-contract = Requires Game contract. Opening and closing channels will be available once Game defines and supports those actions.
 live-worlds-open-channel = Open channel
 live-worlds-close-channel = Close channel
-commands-outcome-unknown = Outcome unknown
+
+integrity-title = Integrity cases
+integrity-watchlisted = Watchlisted
+commands-typed-form = Typed command form
+commands-json-form = JSON command form
+commands-platform-ban = Account bans are managed in Platform
+commands-not-allowlisted = Operation is not in the configured allowlist
+commands-signer-unavailable = Command signing is unavailable
+commands-agent-unavailable = No connected owner advertises this operation

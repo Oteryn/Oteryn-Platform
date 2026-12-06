@@ -1,0 +1,463 @@
+use super::*;
+use axum::{body::Body, http::Request};
+use sqlx::postgres::PgPoolOptions;
+use tower::ServiceExt;
+
+#[tokio::test]
+async fn adm2_integrity_either_flag_off_returns_404()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let id = Uuid::now_v7();
+    for (console, control) in [(false, false), (true, false), (false, true)] {
+        let app = Integrity {
+            pool: pool.clone(),
+            console,
+            control,
+        }
+        .router();
+        for (method, path) in [
+            ("GET", ROOT.to_owned()),
+            ("POST", ROOT.to_owned()),
+            ("GET", format!("{ROOT}/cases/{id}")),
+            ("POST", format!("{ROOT}/cases/{id}")),
+            ("GET", format!("{ROOT}/watchlist")),
+            ("POST", format!("{ROOT}/watchlist")),
+            ("POST", format!("{ROOT}/watchlist/{id}")),
+            ("GET", format!("{ROOT}/accounts/{id}")),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), MISSING);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn adm2_integrity_masks_both_values_until_a_case_is_open() -> std::result::Result<(), askama::Error>
+{
+    let mut view = Sensitive {
+        account: Uuid::now_v7(),
+        case_id: None,
+        rows: vec![Login {
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            ip: Some("192.0.2.1".into()),
+            device: Some("<device>".into()),
+        }],
+    };
+    let masked = view.render()?;
+    assert_eq!(masked.matches("Masked").count(), 2);
+    assert!(!masked.contains("192.0.2.1"));
+    assert!(!masked.contains("device&#62;"));
+    view.case_id = Some(Uuid::now_v7());
+    let unmasked = view.render()?;
+    assert!(unmasked.contains("192.0.2.1"));
+    assert!(unmasked.contains("&#60;device&#62;"));
+    Ok(())
+}
+
+#[test]
+fn adm2_integrity_watch_requires_reason_and_expiry_and_stops_matching() {
+    let payload = "_csrf=test&subject=character:42";
+    assert!(serde_urlencoded::from_str::<AddWatch>(&format!("{payload}&reason=Review")).is_err());
+    assert!(serde_urlencoded::from_str::<AddWatch>(&format!("{payload}&days=1")).is_err());
+    assert_eq!(watch_term(" Review ", "90"), Ok(("Review".into(), 90)));
+    for (reason, days) in [
+        ("", "1"),
+        (" \n", "1"),
+        ("review", ""),
+        ("review", "0"),
+        ("review", "91"),
+    ] {
+        assert_eq!(watch_term(reason, days), Err(INVALID));
+    }
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let expiry = now + time::Duration::seconds(1);
+    assert!(active(expiry, false, now));
+    assert!(!active(expiry, true, now));
+    assert!(!active(expiry, false, expiry));
+    assert!(!active(expiry, false, expiry + time::Duration::seconds(1)));
+}
+
+#[test]
+fn adm2_integrity_case_and_watch_mutation_forms_are_closed()
+-> std::result::Result<(), serde_urlencoded::de::Error> {
+    let id = Uuid::now_v7();
+    let form: Open =
+        serde_urlencoded::from_str("_csrf=test&subject=character%3A42&summary=Review")?;
+    assert_eq!(subject(&form.subject), Ok("character:42".into()));
+    assert_eq!(bounded(&form.summary), Ok("Review"));
+    assert!(serde_urlencoded::from_str::<Open>("_csrf=test&summary=Review").is_err());
+    assert_eq!(subject("world:42"), Err(INVALID));
+    assert_eq!(subject("account:42"), Err(INVALID));
+    assert!(matches!(
+        serde_urlencoded::from_str::<CaseChange>(&format!("_csrf=test&action=assign&assignee={id}"))?,
+        CaseChange::Assign { assignee, .. } if assignee == id
+    ));
+    assert!(
+        serde_urlencoded::from_str::<CaseChange>("_csrf=test&action=assign&assignee=no").is_err()
+    );
+    assert!(matches!(
+        serde_urlencoded::from_str::<CaseChange>("_csrf=test&action=entry&kind=note&value=Review")?,
+        CaseChange::Entry { kind, value, .. } if evidence(&kind, &value) == Ok("Review".into())
+    ));
+    assert_eq!(
+        evidence("analytics", "https://example.invalid"),
+        Err(INVALID)
+    );
+    assert_eq!(evidence("character", "<img>"), Err(INVALID));
+    assert_eq!(evidence("receipt", &id.to_string()), Ok(id.to_string()));
+    assert!(matches!(
+        serde_urlencoded::from_str::<CaseChange>("_csrf=test&action=close&outcome=Resolved")?,
+        CaseChange::Close { outcome, .. } if bounded(&outcome) == Ok("Resolved")
+    ));
+    assert_eq!(bounded(" "), Err(INVALID));
+    assert_eq!(require_open(false), Ok(()));
+    assert_eq!(require_open(true), Err(CONFLICT));
+    assert!(matches!(
+        serde_urlencoded::from_str::<WatchChange>("_csrf=test&action=renew&reason=Review&days=30")?,
+        WatchChange::Renew { reason, days, .. } if watch_term(&reason, &days) == Ok(("Review".into(), 30))
+    ));
+    assert!(
+        serde_urlencoded::from_str::<WatchChange>("_csrf=test&action=renew&reason=Review").is_err()
+    );
+    assert!(matches!(
+        serde_urlencoded::from_str::<WatchChange>("_csrf=test&action=end&reason=Resolved")?,
+        WatchChange::End { reason, .. } if bounded(&reason) == Ok("Resolved")
+    ));
+    assert!(serde_urlencoded::from_str::<WatchChange>("_csrf=test&action=end").is_err());
+    Ok(())
+}
+
+// Requires the repository's isolated test database. The light filter runs the
+// request, validation and rendering tests above without a database.
+#[tokio::test]
+async fn postgres_integrity_permissions_views_and_mutations_are_audited()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = PgPool::connect(&url).await?;
+    let schema = format!("integrity_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await?;
+    let search_path = schema.clone();
+    let pool = PgPoolOptions::new()
+        .after_connect(move |connection, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(search_path)
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    let result = exercise_sensitive(&pool).await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    result
+}
+
+async fn exercise_sensitive(pool: &PgPool) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+
+    oteryn_db::migrate(pool).await?;
+    let actor = Uuid::now_v7();
+    let account = Uuid::now_v7();
+    for id in [actor, account] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,email_verified_at,locale)
+            VALUES($1,$2,'test-only','active',clock_timestamp(),'en')",
+        )
+        .bind(id)
+        .bind(format!("{id}@example.invalid"))
+        .execute(pool)
+        .await?;
+    }
+    let role: Uuid =
+        sqlx::query_scalar("INSERT INTO roles(key) VALUES('integrity_test') RETURNING id")
+            .fetch_one(pool)
+            .await?;
+    sqlx::query(
+        "INSERT INTO role_permissions(role_id,permission) VALUES($1,'admin.access'),($1,$2)",
+    )
+    .bind(role)
+    .bind(MANAGE.as_str())
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES($1,$2)")
+        .bind(actor)
+        .bind(role)
+        .execute(pool)
+        .await?;
+
+    let session_id = "b".repeat(64);
+    let session_hash: [u8; 32] = Sha256::digest(session_id.as_bytes()).into();
+    let grant = "integrity-test-grant";
+    let grant_hash: [u8; 32] = Sha256::digest(grant.as_bytes()).into();
+    sqlx::query("WITH m AS (INSERT INTO account_mfa_totp(account_id,secret,confirmed) VALUES($1,$2,true) RETURNING generation)
+         INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+         SELECT $3,$1,generation,sha256(convert_to('test-only','UTF8')),'grant',clock_timestamp()+interval '1 hour' FROM m")
+        .bind(actor).bind([0u8; 32].as_slice()).bind(grant_hash.as_slice()).execute(pool).await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,data,authorization_generation)
+         SELECT $2,id,'integrity-test',repeat('a',64),clock_timestamp()+interval '1 hour',clock_timestamp()+interval '1 hour',
+          jsonb_build_object('mfa_grant',$3::text),native_security_generation FROM accounts WHERE id=$1")
+        .bind(actor).bind(session_hash.as_slice()).bind(grant).execute(pool).await?;
+    sqlx::query("INSERT INTO security_events(account_id,kind,ip,device) VALUES($1,'login_succeeded','192.0.2.1','sample browser')")
+        .bind(account).execute(pool).await?;
+    let context = CheckContext {
+        account: actor,
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: Some(rbac::SessionProof {
+            session_hash,
+            grant_hash,
+        }),
+    };
+    let app = Integrity {
+        pool: pool.clone(),
+        console: true,
+        control: true,
+    }
+    .router()
+    .layer(axum::middleware::from_fn_with_state(
+        oteryn_web::session::SessionLayer::new(pool.clone()),
+        oteryn_web::session::middleware,
+    ))
+    .layer(Extension(context));
+    let cookie = format!("{}={session_id}", oteryn_web::session::COOKIE_NAME);
+    exercise_mutations(pool, &app, &cookie, actor, account).await?;
+    let request = || {
+        Request::builder()
+            .uri(format!("{ROOT}/accounts/{account}"))
+            .body(Body::empty())
+    };
+    assert_eq!(
+        app.clone().oneshot(request()?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,$2)")
+        .bind(role)
+        .bind(SENSITIVE.as_str())
+        .execute(pool)
+        .await?;
+    let target = format!("account:{account}");
+    for open in [false, true] {
+        let case_id: Option<Uuid> = if open {
+            Some(sqlx::query_scalar("INSERT INTO admin_integrity_cases(subject,summary) VALUES($1,'Review') RETURNING id")
+                .bind(&target).fetch_one(pool).await?)
+        } else {
+            None
+        };
+        let response = app.clone().oneshot(request()?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let body = axum::body::to_bytes(response.into_body(), 50_000).await?;
+        let body = std::str::from_utf8(&body)?;
+        assert_eq!(body.contains("192.0.2.1"), open);
+        assert_eq!(body.contains("sample browser"), open);
+        let audit_rows: Vec<(Uuid, Value)> = sqlx::query_as(
+            "SELECT actor,after FROM audit_log
+            WHERE target=$1 AND action='console.integrity.sensitive.viewed' ORDER BY id",
+        )
+        .bind(&target)
+        .fetch_all(pool)
+        .await?;
+        assert_eq!(audit_rows.len(), if open { 2 } else { 1 });
+        assert_eq!(
+            audit_rows.last(),
+            Some(&(actor, json!({"case_id":case_id,"unmasked":open})))
+        );
+    }
+    Ok(())
+}
+
+async fn submit(
+    app: &Router,
+    cookie: &str,
+    path: &str,
+    form: &str,
+) -> std::result::Result<Response, Box<dyn std::error::Error>> {
+    Ok(app
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header(header::COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header("x-csrf-token", "a".repeat(64))
+                .body(Body::from(format!("_csrf={}&{form}", "a".repeat(64))))?,
+        )
+        .await?)
+}
+
+async fn exercise_mutations(
+    pool: &PgPool,
+    app: &Router,
+    cookie: &str,
+    actor: Uuid,
+    account: Uuid,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let subject = format!("account:{account}");
+    let watchlist_path = format!("{ROOT}/watchlist");
+    assert_eq!(
+        submit(app, cookie, ROOT, "subject=note%3A42&summary=Review")
+            .await?
+            .status(),
+        INVALID
+    );
+    let response = submit(
+        app,
+        cookie,
+        ROOT,
+        &format!("subject=account%3A{account}&summary=Review"),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let case: Uuid = sqlx::query_scalar("SELECT id FROM admin_integrity_cases WHERE subject=$1")
+        .bind(&subject)
+        .fetch_one(pool)
+        .await?;
+    let case_path = format!("{ROOT}/cases/{case}");
+    for (form, expected) in [
+        (format!("action=assign&assignee={account}"), INVALID),
+        (
+            format!("action=assign&assignee={actor}"),
+            StatusCode::SEE_OTHER,
+        ),
+        ("action=entry&kind=note&value=".into(), INVALID),
+        (
+            "action=entry&kind=note&value=Checked+history".into(),
+            StatusCode::SEE_OTHER,
+        ),
+        ("action=close&outcome=".into(), INVALID),
+        (
+            "action=close&outcome=Resolved".into(),
+            StatusCode::SEE_OTHER,
+        ),
+        ("action=close&outcome=Again".into(), CONFLICT),
+    ] {
+        assert_eq!(
+            submit(app, cookie, &case_path, &form).await?.status(),
+            expected
+        );
+    }
+    for (form, expected) in [
+        (
+            format!("subject=account%3A{account}&days=1&reason="),
+            INVALID,
+        ),
+        (
+            format!("subject=account%3A{account}&reason=Review"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            format!("subject=account%3A{account}&days=1&reason=Review"),
+            StatusCode::SEE_OTHER,
+        ),
+    ] {
+        assert_eq!(
+            submit(app, cookie, &watchlist_path, &form).await?.status(),
+            expected
+        );
+    }
+    let watch: Uuid =
+        sqlx::query_scalar("SELECT id FROM admin_integrity_watchlist WHERE subject=$1")
+            .bind(&subject)
+            .fetch_one(pool)
+            .await?;
+    let watch_path = format!("{watchlist_path}/{watch}");
+    assert_eq!(
+        submit(
+            app,
+            cookie,
+            &watch_path,
+            "action=renew&days=90&reason=Review"
+        )
+        .await?
+        .status(),
+        CONFLICT
+    );
+    assert_eq!(
+        submit(
+            app,
+            cookie,
+            &watch_path,
+            "action=renew&days=90&reason=New+evidence"
+        )
+        .await?
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    let renewed: Uuid =
+        sqlx::query_scalar("SELECT id FROM admin_integrity_watchlist WHERE renewed_from=$1")
+            .bind(watch)
+            .fetch_one(pool)
+            .await?;
+    let renewed_path = format!("{watchlist_path}/{renewed}");
+    assert_eq!(
+        submit(app, cookie, &renewed_path, "action=end&reason=")
+            .await?
+            .status(),
+        INVALID
+    );
+    assert_eq!(
+        submit(app, cookie, &renewed_path, "action=end&reason=Resolved")
+            .await?
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        submit(app, cookie, &renewed_path, "action=end&reason=Resolved")
+            .await?
+            .status(),
+        CONFLICT
+    );
+
+    for path in [ROOT, &case_path, &watchlist_path] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(path)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let actions: Vec<String> = sqlx::query_scalar("SELECT action FROM audit_log WHERE actor=$1 AND action LIKE 'console.integrity.%' ORDER BY id")
+        .bind(actor).fetch_all(pool).await?;
+    assert_eq!(
+        actions,
+        [
+            "console.integrity.case.opened",
+            "console.integrity.case.assigned",
+            "console.integrity.case.entry_added",
+            "console.integrity.case.closed",
+            "console.integrity.watch.added",
+            "console.integrity.watch.renewed",
+            "console.integrity.watch.ended",
+            "console.integrity.cases.viewed",
+            "console.integrity.case.viewed",
+            "console.integrity.watchlist.viewed",
+        ]
+    );
+    Ok(())
+}

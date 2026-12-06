@@ -20,10 +20,11 @@ pub(super) fn routes(enabled: bool, pool: PgPool, channel: &StoredChannel) -> Ro
         Router::new()
             .route(super::command_history::PATH, get(super::command_history::page))
             .route(ROOT, get(index).post(preview))
+            .route("/console/integrity/commands", get(typed_index).post(typed_preview))
             .route("/console/commands/{id}", get(detail).post(advance))
             .route("/console/commands/{id}/sudo", axum::routing::post(sudo))
             .layer(DefaultBodyLimit::max(256 * 1024))
-            .with_state(state),
+            .with_state(state.with_console_admission()),
     )
 }
 
@@ -80,6 +81,7 @@ struct Choice {
     name: &'static str,
     risk: String,
     enabled: bool,
+    reason: &'static str,
 }
 
 #[derive(Template)]
@@ -92,6 +94,8 @@ struct Index {
     choices: Vec<Choice>,
     operation: Option<&'static control::catalog::GameOperation>,
     schema: String,
+    typed: bool,
+    fields: Vec<super::typed_command::Field>,
     csrf: String,
 }
 
@@ -127,6 +131,14 @@ struct Detail {
 }
 
 impl Index {
+    fn route(&self) -> &'static str {
+        if self.typed {
+            "/console/integrity/commands"
+        } else {
+            ROOT
+        }
+    }
+
     fn label(&self, key: &str) -> String {
         text(self.lang, key)
     }
@@ -151,6 +163,27 @@ async fn index(
     headers: HeaderMap,
     Query(query): Query<Selection>,
 ) -> CommandResponse {
+    command_index(state, context, session, headers, query, false).await
+}
+
+async fn typed_index(
+    State(state): State<Commands>,
+    Extension(context): Extension<CheckContext>,
+    Extension(session): Extension<BrowserSession>,
+    headers: HeaderMap,
+    Query(query): Query<Selection>,
+) -> CommandResponse {
+    command_index(state, context, session, headers, query, true).await
+}
+
+async fn command_index(
+    state: Commands,
+    context: CheckContext,
+    session: BrowserSession,
+    headers: HeaderMap,
+    query: Selection,
+    typed: bool,
+) -> CommandResponse {
     state.enabled().map_err(|_| StatusCode::NOT_FOUND)?;
     let language = query.language(&headers);
     let auth = state.authorizer();
@@ -160,7 +193,28 @@ async fn index(
         if !can_access(&auth, context, op).await {
             continue;
         }
-        let enabled = state.operation(op.name).is_ok();
+        let reason = if op.name == "sanction.ban.account" {
+            "commands-platform-ban"
+        } else if state.operation(op.name).is_err() {
+            "commands-not-allowlisted"
+        } else if state.signer.is_none() {
+            "commands-signer-unavailable"
+        } else {
+            let mut connection = state
+                .pool
+                .acquire()
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            if Commands::offered(&mut connection, op, None)
+                .await
+                .map_err(|e| status(&e.into()))?
+            {
+                ""
+            } else {
+                "commands-agent-unavailable"
+            }
+        };
+        let enabled = reason.is_empty();
         if enabled && query.operation.as_deref() == Some(op.name) {
             operation = Some(op);
         }
@@ -168,17 +222,25 @@ async fn index(
             name: op.name,
             risk: format!("{:?}", op.minimum),
             enabled,
+            reason,
         });
     }
     if choices.is_empty() {
         return Err(StatusCode::FORBIDDEN);
     }
     let schema = operation.map_or_else(String::new, |op| op.params_schema.to_owned());
+    let fields = if typed && operation.is_some() {
+        super::typed_command::fields(&schema)?
+    } else {
+        Vec::new()
+    };
     Ok(oteryn_web::render(&Index {
         lang: language,
         choices,
         operation,
         schema,
+        typed,
+        fields,
         csrf: csrf(&session).await?,
     }))
 }
@@ -243,6 +305,46 @@ async fn preview(
 
 pub(super) fn preview_error(lang: &'static str, error: &CommandError) -> Response {
     locale::error_page(lang, status(error), text(lang, error_key(error)))
+}
+
+async fn typed_preview(
+    State(state): State<Commands>,
+    Extension(context): Extension<CheckContext>,
+    Extension(_csrf): Extension<oteryn_web::csrf::Verified>,
+    headers: HeaderMap,
+    Query(query): Query<Selection>,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> CommandResponse {
+    state.enabled().map_err(|_| StatusCode::NOT_FOUND)?;
+    let mut fields = std::collections::BTreeMap::new();
+    for (key, value) in pairs {
+        if fields.insert(key, value).is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    fields.remove("_csrf").ok_or(StatusCode::BAD_REQUEST)?;
+    let operation = fields.remove("operation").ok_or(StatusCode::BAD_REQUEST)?;
+    let op = state.operation(&operation).map_err(|e| status(&e.into()))?;
+    if !can_access(&state.authorizer(), context, op).await {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let target = control::Target {
+        world_id: nonempty(fields.remove("world_id")),
+        node_id: nonempty(fields.remove("node_id")),
+        character_id: nonempty(fields.remove("character_id")),
+        account_ref: nonempty(fields.remove("account_ref")),
+    };
+    let schema = super::typed_command::fields(op.params_schema)?;
+    let params = super::typed_command::parameters(&schema, fields)?;
+    let lang = query.language(&headers);
+    match state.preview(context, &operation, target, &params).await {
+        Ok(id) => Ok(receipt_redirect(id, lang)),
+        Err(error) => Ok(locale::error_page(
+            lang,
+            status(&error),
+            text(lang, error_key(&error)),
+        )),
+    }
 }
 
 fn nonempty(value: Option<String>) -> Option<String> {
@@ -434,23 +536,12 @@ async fn render_detail(
                 result_status,
                 request.expires_at <= time::OffsetDateTime::now_utc(),
             )
-        } else if op.name == "node.drain"
-            && (request.status == control::Status::Expired
-            || (matches!(
-                request.status,
-                control::Status::Queued
-                    | control::Status::Delivered
-                    | control::Status::Accepted
-                    | control::Status::InProgress
-            ) && request.expires_at <= time::OffsetDateTime::now_utc())
-            || (request.status == control::Status::Succeeded && result.is_none()))
-        {
-            "commands-outcome-unknown".into()
-            )
-        } else if timed_out {
+        } else if op.name != "node.drain" && timed_out {
             "commands-history-timed-out".into()
+        } else if op.name != "node.drain" && request.status == control::Status::Expired && result.is_some() {
+            receipt_status(request.status, true)
         } else {
-            receipt_status(request.status, result.is_some())
+            receipt_key(request.status.as_str(), request.expires_at <= time::OffsetDateTime::now_utc(), result.is_some(), refused)
         };
         text(lang, &key)
     } else if let Some(s) = &schedule {
@@ -556,6 +647,19 @@ fn dispatched_status(
         || "commands-outcome-unknown".into(),
         |status| format!("commands-status-{}", status.as_str().replace('_', "-")),
     )
+}
+
+fn receipt_key(status: &str, timed_out: bool, has_receipt: bool, refused: bool) -> String {
+    if refused {
+        return "commands-result-refused".into();
+    }
+    if status == "expired"
+        || (timed_out && matches!(status, "queued" | "delivered" | "accepted" | "in_progress"))
+        || (status == "succeeded" && !has_receipt)
+    {
+        return "commands-outcome-unknown".into();
+    }
+    format!("commands-status-{}", status.replace('_', "-"))
 }
 
 fn pretty(value: &impl serde::Serialize) -> Result<String, StatusCode> {
@@ -811,6 +915,28 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn adm2_integrity_timeout_and_missing_receipt_never_show_success() {
+        for status in ["queued", "delivered", "accepted", "in_progress", "expired"] {
+            assert_eq!(
+                receipt_key(status, true, false, false),
+                "commands-outcome-unknown"
+            );
+        }
+        assert_eq!(
+            receipt_key("succeeded", false, false, false),
+            "commands-outcome-unknown"
+        );
+        assert_eq!(
+            receipt_key("succeeded", true, true, false),
+            "commands-status-succeeded"
+        );
+        assert_eq!(
+            receipt_key("failed", true, false, true),
+            "commands-result-refused"
+        );
     }
 
     #[test]

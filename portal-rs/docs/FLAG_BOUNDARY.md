@@ -241,3 +241,11 @@ sandbox keeps precedence in testing and preprod. The Stripe webhook uses
 flag and file-based signing secret. See [Stripe setup](payments-stripe.md).
 
 The localized character actions route (`GP:/{lang}/admin/console/characters/{world_id}/{character_id}`) requires both `OTERYN_ADMIN_CONSOLE` and `PORTAL_ADMIN_CONTROL_ENABLED`. Kick, message and teleport also require their exact entry in `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS`, a current world agent advertising the pinned operation, and staff authorization.
+
+### ADM2 integrity cases
+
+Both `PORTAL_ADMIN_CONTROL_ENABLED` and `OTERYN_ADMIN_CONSOLE` must be enabled.
+`admin.integrity.manage` grants case and watchlist access.
+`admin.integrity.sensitive` separately grants audited account login history.
+IP and device values remain masked until an open case names that account.
+The migration adds permission keys without granting either permission.
