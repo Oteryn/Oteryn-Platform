@@ -164,7 +164,15 @@ async fn adm3_alert_list_outage_preserves_last_update() -> TestResult {
     assert_eq!(ready.state, "fresh");
     assert!(ready.list.is_some());
 
-    for loss in [Err(Error::Unavailable), Ok(Phase2Result::Unavailable)] {
+    let stale = Ok(receipt(
+        Target::default(),
+        now - time::Duration::minutes(1),
+    )?);
+    for loss in [
+        Err(Error::Unavailable),
+        Ok(Phase2Result::Unavailable),
+        stale,
+    ] {
         let feed = Feed::from_result(loss, Some(stamp.clone()), now);
         assert_eq!(feed.state, "unavailable");
         assert_eq!(feed.updated.as_deref(), Some(stamp.as_str()));

@@ -210,6 +210,7 @@ async fn last_update(pool: &PgPool, actor: Uuid, request: Uuid) -> Result<Option
          JOIN admin_control_requests previous ON previous.actor=selected.actor
             AND previous.operation=selected.operation AND previous.target=selected.target
             AND previous.kind='query' AND previous.operation_version=1 AND NOT previous.dry_run
+            AND previous.created_at<=selected.created_at
          JOIN admin_control_results receipt ON receipt.request_id=previous.request_id
             AND receipt.agent_id=previous.agent_id AND receipt.status='succeeded'
          WHERE selected.request_id=$1 AND selected.actor=$2 AND selected.operation=$3
@@ -226,6 +227,21 @@ async fn last_update(pool: &PgPool, actor: Uuid, request: Uuid) -> Result<Option
     .fetch_one(pool)
     .await?;
     Ok(received.and_then(|stamp| stamp.format(&Rfc3339).ok()))
+}
+
+async fn latest_request(pool: &PgPool, actor: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT r.request_id FROM admin_control_requests r
+         WHERE r.actor=$1 AND r.operation=$2 AND r.operation_version=1
+            AND r.kind='query' AND NOT r.dry_run
+            AND EXISTS (SELECT 1 FROM audit_log a WHERE a.request_id=r.request_id
+                AND a.actor=r.actor AND a.action='console.query.admitted')
+         ORDER BY r.created_at DESC, r.request_id DESC LIMIT 1",
+    )
+    .bind(actor)
+    .bind(LIST)
+    .fetch_optional(pool)
+    .await
 }
 
 async fn page<P: Permissions>(
@@ -264,7 +280,16 @@ async fn page<P: Permissions>(
     let mut selected = String::new();
     let mut can_ack = false;
     let mut feed = Feed::from_result(Err(Error::Unavailable), None, OffsetDateTime::now_utc());
-    if let Some(request) = query.request {
+    let request = match query.request {
+        None if console.channel.phase2_enabled(LIST) => {
+            latest_request(&console.pool, actor.account)
+                .await
+                .ok()
+                .flatten()
+        }
+        request => request,
+    };
+    if let Some(request) = request {
         let result = console
             .channel
             .phase2_result(actor.account, LIST, request)
@@ -306,7 +331,7 @@ async fn page<P: Permissions>(
         nav: navigation(&console.permissions, actor, language).await,
         scopes,
         csrf,
-        request: query.request,
+        request,
         selected,
         feed,
         can_ack,
@@ -400,7 +425,10 @@ async fn ack<P: Permissions>(
     let op = control::commands::definitions()
         .find(|op| op.name == ACK)
         .ok_or_else(|| Error::Unavailable.into_response())?;
-    if csrf.is_none() {
+    let csrf_valid = csrf
+        .zip(actor.session_proof)
+        .is_some_and(|(proof, session)| proof.matches_session(&session.session_hash));
+    if !csrf_valid {
         return Err(Error::Denied.into_response());
     }
     authorize_ack(&console.permissions, actor, op)
