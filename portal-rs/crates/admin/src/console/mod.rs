@@ -340,6 +340,7 @@ pub struct CachedResult {
     pub operation: Operation,
     pub target: Option<String>,
     pub observed_at: SystemTime,
+    pub partial: bool,
     pub revision: String,
     pub records: Vec<Record>,
 }
@@ -637,6 +638,7 @@ struct Section {
     title: String,
     source: String,
     freshness: String,
+    observed_at: Option<String>,
     state: String,
     revision: String,
     records: Vec<DisplayRecord>,
@@ -658,6 +660,7 @@ struct Page {
     sections: Vec<Section>,
     source_label: String,
     freshness_label: String,
+    observed_at_label: String,
     revision_label: String,
     agent_label: String,
     target_label: String,
@@ -672,6 +675,85 @@ struct Page {
     path: String,
     poll: String,
 }
+fn game_section(
+    language: &str,
+    actor: Uuid,
+    q: &Selection,
+    op: Operation,
+    view: Option<AgentView>,
+    now: SystemTime,
+) -> Section {
+    let mut section = Section {
+        title: text(language, op.title()),
+        source: text(language, "game-source"),
+        freshness: text(language, "unavailable"),
+        observed_at: None,
+        state: text(language, "unavailable"),
+        revision: String::new(),
+        records: vec![],
+        operation: op.name(),
+        can_query: false,
+    };
+    if let Some(agent) = q.agent.as_deref()
+        && let Some(view) = view
+        && connected(&view, op, now)
+    {
+        section.can_query = true;
+        section.state = text(language, view.status.key());
+        if matches!(view.status, QueryStatus::Succeeded)
+            && let Some(result) = view.result
+            && result.owner_epoch == view.owner_epoch
+            && result.request_id.get_version_num() == 7
+            && result.actor == actor
+            && result.agent == agent
+            && result.operation == op
+            && result.target == q.target
+            && q.request.is_none_or(|id| id == result.request_id)
+            && let Ok(age) = now.duration_since(result.observed_at)
+        {
+            section.freshness = locale::seconds_ago(language, age.as_secs());
+            section.observed_at = time::OffsetDateTime::from(result.observed_at)
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok();
+            section.state = text(
+                language,
+                if result.partial {
+                    "game-result-partial"
+                } else if age < Duration::from_secs(60) {
+                    "fresh"
+                } else {
+                    "stale"
+                },
+            );
+            section.revision = result.revision;
+            section.records = result
+                .records
+                .into_iter()
+                .take(200)
+                .map(|r| DisplayRecord {
+                    name: match r.name {
+                        RecordName::Text(name) => name,
+                        RecordName::Label(key) => text(language, key),
+                    },
+                    fields: r
+                        .fields
+                        .into_iter()
+                        .take(32)
+                        .map(|f| {
+                            let value = match f.value {
+                                FieldValue::Text(value) => value,
+                                FieldValue::Label(key) => text(language, key),
+                            };
+                            (text(language, f.label.key()), value)
+                        })
+                        .collect(),
+                })
+                .collect();
+        }
+    }
+    section
+}
+
 async fn render<P: Permissions, C: Channel>(
     s: Arc<Console<P, C>>,
     context: CheckContext,
@@ -702,71 +784,15 @@ async fn render<P: Permissions, C: Channel>(
     }
     let mut sections = Vec::new();
     for op in operations {
-        let mut section = Section {
-            title: text(language, op.title()),
-            source: text(language, "game-source"),
-            freshness: text(language, "unknown"),
-            state: text(language, "unavailable"),
-            revision: String::new(),
-            records: vec![],
-            operation: op.name(),
-            can_query: false,
-        };
-        if let Some(agent) = &q.agent
-            && let Ok(view) = s
-                .channel
+        let view = if let Some(agent) = &q.agent {
+            s.channel
                 .read(context.account, agent, *op, q.target.as_deref(), q.request)
                 .await
-            && connected(&view, *op, SystemTime::now())
-        {
-            section.can_query = true;
-            section.state = text(language, view.status.key());
-            if matches!(view.status, QueryStatus::Succeeded)
-                && let Some(result) = view.result
-                && result.owner_epoch == view.owner_epoch
-                && result.request_id.get_version_num() == 7
-                && result.actor == context.account
-                && result.agent == *agent
-                && result.operation == *op
-                && result.target == q.target
-                && q.request.is_none_or(|id| id == result.request_id)
-                && let Ok(age) = SystemTime::now().duration_since(result.observed_at)
-            {
-                section.freshness = locale::seconds_ago(language, age.as_secs());
-                section.state = text(
-                    language,
-                    if age < Duration::from_secs(60) {
-                        "fresh"
-                    } else {
-                        "stale"
-                    },
-                );
-                section.revision = result.revision;
-                section.records = result
-                    .records
-                    .into_iter()
-                    .take(200)
-                    .map(|r| DisplayRecord {
-                        name: match r.name {
-                            RecordName::Text(name) => name,
-                            RecordName::Label(key) => text(language, key),
-                        },
-                        fields: r
-                            .fields
-                            .into_iter()
-                            .take(32)
-                            .map(|f| {
-                                let value = match f.value {
-                                    FieldValue::Text(value) => value,
-                                    FieldValue::Label(key) => text(language, key),
-                                };
-                                (text(language, f.label.key()), value)
-                            })
-                            .collect(),
-                    })
-                    .collect();
-            }
-        }
+                .ok()
+        } else {
+            None
+        };
+        let section = game_section(language, context.account, &q, *op, view, SystemTime::now());
         sections.push(section);
     }
     if operations.contains(&Operation::Overview) {
@@ -843,6 +869,7 @@ async fn render<P: Permissions, C: Channel>(
         sections,
         source_label: text(language, "source"),
         freshness_label: text(language, "freshness"),
+        observed_at_label: text(language, "game-observed-at"),
         revision_label: text(language, "revision"),
         agent_label: text(language, "agent"),
         target_label: text(language, "target"),

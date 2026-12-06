@@ -243,3 +243,9 @@ report-value-partial = Partial
 report-value-unknown = Unknown
 report-field-from = Range start (UTC)
 report-field-to = Range end (UTC)
+
+game-observed-at = Observed at
+game-result-partial = Partial
+agent-last-contact = Last contact
+agent-contact-current = Connected
+agent-contact-lost = Lost

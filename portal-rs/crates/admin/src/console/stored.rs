@@ -806,7 +806,7 @@ impl StoredChannel {
                     }
                     return Ok(Some((
                         request.request_id,
-                        result.completed_at.unwrap_or_default(),
+                        result.completed_at.ok_or(Error::Unavailable)?,
                         result.result.0,
                     )));
                 }
@@ -927,6 +927,11 @@ impl Channel for StoredChannel {
         {
             let records = super::projection::records(operation, &result.result.0)
                 .map_err(|_| Error::Unavailable)?;
+            let observed_at = result
+                .completed_at
+                .as_deref()
+                .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
+                .ok_or(Error::Unavailable)?;
             view.status = QueryStatus::Succeeded;
             view.result = Some(CachedResult {
                 owner_epoch: view.owner_epoch,
@@ -935,8 +940,8 @@ impl Channel for StoredChannel {
                 agent: agent.into(),
                 operation,
                 target: target.map(str::to_owned),
-                observed_at: SystemTime::UNIX_EPOCH
-                    + Duration::from_secs(request.issued_at.unix_timestamp().max(0) as u64),
+                observed_at: observed_at.into(),
+                partial: super::projection::partial(operation, &result.result.0),
                 revision: result.effective_revision.unwrap_or_default(),
                 records,
             });

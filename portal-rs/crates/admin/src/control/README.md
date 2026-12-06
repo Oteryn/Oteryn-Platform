@@ -172,3 +172,12 @@ operation, parameters, scope, result owner and signature before presentation.
 New result transitions also record the completing owner’s epoch. Only
 bounded, named presentation fields reach templates. Ambiguous targets refuse;
 list operations need an unambiguous served node or world when none was selected.
+
+## Agent connectivity
+
+The Access console and private portal metrics use the persisted Platform
+contact time. Hello and heartbeat refresh it, as do authenticated channel polls
+and rollups. `PORTAL_ADMIN_CONTROL_AGENT_LOST_AFTER_SECONDS` accepts positive
+whole seconds and defaults to 30 when unset or invalid. This threshold is for
+operator visibility. The transport's ownership lease and admission checks
+continue to use their existing rules.

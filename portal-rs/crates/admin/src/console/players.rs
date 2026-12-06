@@ -326,7 +326,7 @@ pub(crate) async fn view<B: Backend>(
         page.source = format!(
             "{} · {} · {}",
             tr(lang, "game-source"),
-            snapshot.observed_at,
+            super::access::game_observation(lang, &snapshot.observed_at, snapshot.has_next_page),
             snapshot.request_id
         );
         if !dossier
@@ -397,7 +397,7 @@ pub(crate) async fn view<B: Backend>(
                 .await?;
                 let next_page = input.next_page(&snapshot, "player.inventory.get")?;
                 let stash = snapshot.stash_balances;
-                page.paged_section(
+                page.game_section(
                     "inventory",
                     snapshot.inventory.map(|rows| {
                         rows.into_iter()
@@ -418,6 +418,7 @@ pub(crate) async fn view<B: Backend>(
                             .collect()
                     }),
                     next_page,
+                    Some((&snapshot.observed_at, snapshot.has_next_page)),
                 );
             }
             Ok(_) => page.section("inventory", None),
@@ -450,15 +451,19 @@ pub(crate) async fn view<B: Backend>(
                 )
                 .await?;
                 let next_page = input.next_page(&snapshot, "sanction.list")?;
-                Some((snapshot.sanctions, next_page))
+                Some((
+                    snapshot.sanctions,
+                    next_page,
+                    Some((snapshot.observed_at, snapshot.has_next_page)),
+                ))
             } else {
                 None
             }
         } else {
             None
         };
-        let (sanctions, next_page) = sanctions.unwrap_or_default();
-        page.paged_section(
+        let (sanctions, next_page, observation) = sanctions.unwrap_or_default();
+        page.game_section(
             "sanctions",
             sanctions.map(|rows| {
                 rows.into_iter()
@@ -489,6 +494,9 @@ pub(crate) async fn view<B: Backend>(
                     .collect()
             }),
             next_page,
+            observation
+                .as_ref()
+                .map(|(timestamp, partial)| (timestamp.as_str(), *partial)),
         );
     } else {
         for title in ["characters", "inventory", "sanctions"] {

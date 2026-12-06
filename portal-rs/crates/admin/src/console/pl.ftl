@@ -245,3 +245,9 @@ report-value-partial = Częściowe
 report-value-unknown = Nieznana
 report-field-from = Początek zakresu (UTC)
 report-field-to = Koniec zakresu (UTC)
+
+game-observed-at = Czas obserwacji
+game-result-partial = Częściowe
+agent-last-contact = Ostatni kontakt
+agent-contact-current = Połączony
+agent-contact-lost = Utracono połączenie

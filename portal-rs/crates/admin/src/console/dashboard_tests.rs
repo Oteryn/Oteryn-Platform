@@ -78,6 +78,7 @@ impl Channel for Fixture {
                 vec![(op, 1)]
             },
             result: Some(CachedResult {
+                partial: false,
                 owner_epoch: if self.mode == 6 { 2 } else { 1 },
                 request_id: request.unwrap_or_else(Uuid::now_v7),
                 actor: if self.mode == 4 {
@@ -586,4 +587,38 @@ async fn postgres_binding_alerts_require_the_dedicated_permission() {
     assert!(!denied.contains(&alarm.to_string()));
     assert!(!denied.contains("Requests awaiting a receipt"));
     db.close().await;
+}
+
+#[tokio::test]
+async fn game_freshness_uses_observed_time_and_marks_partial_or_unavailable() {
+    let actor = Uuid::now_v7();
+    let operation = Operation::Database;
+    let selection = Selection {
+        agent: Some("agent-a".into()),
+        ..Selection::default()
+    };
+    let Ok(mut view) = fixture(0)
+        .read(actor, "agent-a", operation, None, None)
+        .await
+    else {
+        panic!("fixture should return a view");
+    };
+    let Some(result) = view.result.as_mut() else {
+        panic!("fixture should return a result");
+    };
+    result.partial = true;
+    let now = view.last_contact;
+    result.observed_at = now - Duration::from_secs(2);
+    let partial = game_section("en", actor, &selection, operation, Some(view.clone()), now);
+    assert_eq!(partial.state, "Partial");
+    assert_eq!(partial.freshness, locale::seconds_ago("en", 2));
+    assert!(partial.observed_at.is_some());
+    assert_eq!(partial.records.len(), 1);
+
+    view.result = None;
+    let missing = game_section("en", actor, &selection, operation, Some(view), now);
+    assert_eq!(missing.state, "Unavailable");
+    assert_eq!(missing.freshness, "Unavailable");
+    assert!(missing.observed_at.is_none());
+    assert!(missing.records.is_empty());
 }

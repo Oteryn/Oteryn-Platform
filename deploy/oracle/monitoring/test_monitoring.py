@@ -295,6 +295,44 @@ class Monitoring(unittest.TestCase):
             self.assertTrue(all(message['allowed_mentions'] == {'parse': []} for message in sent))
 
 
+class AlertRuleTest(unittest.TestCase):
+    def test_admin_agent_lost_fires_at_configured_threshold_and_resolves_on_contact(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(HERE / 'alerts.yml', root / 'alerts.yml')
+            case = root / 'agent-lost.yml'
+            case.write_text("""\
+rule_files: [alerts.yml]
+evaluation_interval: 10s
+tests:
+  - interval: 10s
+    input_series:
+      - series: 'portal_admin_agent_contact_age_seconds{job="portal",instance="staff",agent_id="world-a"}'
+        values: '0 10 20 30 40 0'
+      - series: 'portal_admin_agent_lost_after_seconds{job="portal",instance="staff"}'
+        values: '40+0x5'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: PortalAdminAgentLost
+        exp_alerts: []
+      - eval_time: 40s
+        alertname: PortalAdminAgentLost
+        exp_alerts:
+          - exp_labels:
+              job: portal
+              instance: staff
+              agent_id: world-a
+              severity: warning
+              service: portal
+            exp_annotations:
+              summary: Game admin agent world-a exceeded its contact timeout.
+      - eval_time: 50s
+        alertname: PortalAdminAgentLost
+        exp_alerts: []
+""")
+            subprocess.run(['promtool', 'test', 'rules', case], cwd=root, check=True)
+
+
 if __name__ == '__main__':
     missing = [tool for tool in ('prometheus', 'promtool', 'alertmanager', 'amtool', 'blackbox_exporter', 'caddy', 'openssl')
                if shutil.which(tool) is None]

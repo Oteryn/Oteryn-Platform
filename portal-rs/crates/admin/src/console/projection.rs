@@ -81,6 +81,13 @@ fn node(v: &Value) -> Result<Record, Error> {
         ],
     })
 }
+pub(super) fn partial(operation: Operation, value: &Value) -> bool {
+    (operation == Operation::Overview && value["db_available"].as_bool() == Some(false))
+        || value
+            .get("next_cursor")
+            .is_some_and(|cursor| !cursor.is_null())
+}
+
 pub(super) fn records(operation: Operation, v: &Value) -> Result<Vec<Record>, Error> {
     match operation {
         Operation::Worlds => array(v, "worlds")?.iter().map(world).collect(),
@@ -122,7 +129,14 @@ pub(super) fn records(operation: Operation, v: &Value) -> Result<Vec<Record>, Er
                 ("replication_lag_seconds", L::Lag),
                 ("bloat_estimate_bytes", L::Bloat),
             ] {
-                if let Some(value) = v.get(key).filter(|v| !v.is_null()) {
+                if let Some(value) = v.get(key) {
+                    if value.is_null() {
+                        fields.push(Field {
+                            label,
+                            value: FieldValue::Label("unavailable"),
+                        });
+                        continue;
+                    }
                     let value = if let Some(text) = value.as_str() {
                         text.to_owned()
                     } else if value.is_number() {
@@ -259,8 +273,10 @@ pub(super) fn snapshot(
         inventory: None,
         stash_balances: vec![],
         sanctions: None,
-        has_next_page: matches!(operation, "player.inventory.get" | "sanction.list")
-            && v.get("next_cursor").is_some_and(Value::is_string),
+        has_next_page: matches!(
+            operation,
+            "player.search" | "player.inventory.get" | "sanction.list"
+        ) && v.get("next_cursor").is_some_and(Value::is_string),
     };
     match operation {
         "player.search" => {
