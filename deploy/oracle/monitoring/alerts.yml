@@ -53,3 +53,11 @@ groups:
           service: admin-control
         annotations:
           summary: A registered Game admin control agent has lost contact.
+
+      - alert: PortalAdminAgentLost
+        expr: portal_admin_agent_contact_age_seconds{job="portal"} >= on (job, instance) group_left portal_admin_agent_lost_after_seconds{job="portal"}
+        labels:
+          severity: warning
+          service: portal
+        annotations:
+          summary: Game admin agent {{ $labels.agent_id }} exceeded its contact timeout.

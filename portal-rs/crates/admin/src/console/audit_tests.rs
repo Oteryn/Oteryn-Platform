@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    console::access::{AccessSnapshot, Flags, PendingBackend, Policy, router},
+    console::access::{AccessSnapshot, Flags, PendingBackend, router},
     rbac::{AccountState, AccountStateReader, AccountStateUnavailable},
     web::{PanelConfig, StaffIdentity, StaffSession},
 };
@@ -81,6 +81,8 @@ impl Backend for BackendFixture {
         assert!(self.game, "Game ledger called without game.audit.read");
         Ok(Some(LedgerSnapshot {
             query_id: self.request,
+            observed_at: "2026-11-25T00:00:00Z".into(),
+            partial: false,
             rows: vec![LedgerRow {
                 request_id: self.request,
                 ledger_id: "verified-ledger-row".into(),
@@ -97,7 +99,10 @@ impl Backend for BackendFixture {
         PendingBackend.access().await
     }
 
-    async fn policy(&self, actor: CheckContext) -> Result<Option<Vec<Policy>>, Error> {
+    async fn policy(
+        &self,
+        actor: CheckContext,
+    ) -> Result<Option<crate::console::access::PolicySnapshot>, Error> {
         PendingBackend.policy(actor).await
     }
 

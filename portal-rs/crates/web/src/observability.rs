@@ -446,6 +446,49 @@ async fn database_metrics(pool: &PgPool) -> String {
     output
 }
 
+/// Operator visibility threshold. Transport ownership keeps its own lease.
+pub fn admin_agent_lost_after_seconds() -> u32 {
+    std::env::var("PORTAL_ADMIN_CONTROL_AGENT_LOST_AFTER_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(30)
+}
+
+async fn write_admin_agent_metrics(
+    tx: &mut Transaction<'_, Postgres>,
+    output: &mut String,
+) -> Result<(), sqlx::Error> {
+    if std::env::var("PORTAL_ADMIN_CONTROL_ENABLED").as_deref() != Ok("true")
+        || std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() != Ok("true")
+    {
+        return Ok(());
+    }
+    let agents: Vec<(String, f64)> = sqlx::query_as(
+        "SELECT agent_id,
+                GREATEST(0, extract(epoch FROM statement_timestamp() - last_seen_at))::float8
+         FROM admin_control_agents WHERE isfinite(last_seen_at)
+         ORDER BY agent_id LIMIT 1024",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let _ = writeln!(
+        output,
+        "# TYPE portal_admin_agent_contact_age_seconds gauge\n\
+         # TYPE portal_admin_agent_lost_after_seconds gauge\n\
+         portal_admin_agent_lost_after_seconds {}",
+        admin_agent_lost_after_seconds(),
+    );
+    for (agent, age) in agents {
+        let _ = writeln!(
+            output,
+            "portal_admin_agent_contact_age_seconds{{agent_id=\"{}\"}} {age}",
+            escape_label(&agent),
+        );
+    }
+    Ok(())
+}
+
 async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
     let mut tx = telemetry_transaction(pool).await?;
     let (pending, running, done, dead, oldest, mail): (i64, i64, i64, i64, f64, i64) =
@@ -478,6 +521,8 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
     } else {
         None
     };
+    let mut agents = String::new();
+    write_admin_agent_metrics(&mut tx, &mut agents).await?;
     tx.commit().await?;
 
     let mut output = String::from("# TYPE portal_worker_jobs gauge\n");
@@ -502,6 +547,7 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
             "# TYPE portal_admin_control_agents_lost gauge\nportal_admin_control_agents_lost {count}"
         );
     }
+    output.push_str(&agents);
     Ok(output)
 }
 

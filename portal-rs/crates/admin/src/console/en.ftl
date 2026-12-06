@@ -289,3 +289,9 @@ capabilities-no = No
 capabilities-enabled = Enabled
 capabilities-disabled = Disabled by config
 capabilities-not-offered = Not offered by agent
+
+game-observed-at = Observed at
+game-result-partial = Partial
+agent-last-contact = Last contact
+agent-contact-current = Connected
+agent-contact-lost = Lost

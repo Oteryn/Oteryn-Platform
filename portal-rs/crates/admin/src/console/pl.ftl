@@ -291,3 +291,9 @@ capabilities-no = Nie
 capabilities-enabled = Włączona
 capabilities-disabled = Wyłączona w konfiguracji
 capabilities-not-offered = Niedostępna u agenta
+
+game-observed-at = Czas obserwacji
+game-result-partial = Częściowe
+agent-last-contact = Ostatni kontakt
+agent-contact-current = Połączony
+agent-contact-lost = Utracono połączenie

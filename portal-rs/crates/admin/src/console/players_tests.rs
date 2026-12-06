@@ -28,6 +28,7 @@ fn audit_template_escapes_before_and_after_cells() -> Result<(), askama::Error> 
             }],
         }]),
         None,
+        None,
     );
     let html = page.render()?;
     assert!(html.contains("<td>&#60;b&#62;before&#60;/b&#62;</td>"));
@@ -80,6 +81,8 @@ impl Backend for Fake {
             .as_ref()
             .map(|snapshot| super::super::audit::LedgerSnapshot {
                 query_id: snapshot.request_id,
+                observed_at: snapshot.observed_at.clone(),
+                partial: false,
                 rows: vec![super::super::audit::LedgerRow {
                     request_id: snapshot.request_id,
                     ledger_id: "test-ledger".into(),
@@ -97,19 +100,26 @@ impl Backend for Fake {
             agents: Some(vec![AgentStatus {
                 agent_id: "test-agent".into(),
                 result_authority: true,
+                lost: false,
                 operations: vec![],
                 observed_at: "2026-11-05T19:00:00Z".into(),
             }]),
         })
     }
-    async fn policy(&self, _: CheckContext) -> Result<Option<Vec<Policy>>, Error> {
-        Ok(self.advertised.then(|| {
-            vec![Policy {
-                operation: "world.retire".into(),
-                minimum_risk: "R4".into(),
-                permission: "game.world.admin".into(),
-            }]
-        }))
+    async fn policy(
+        &self,
+        _: CheckContext,
+    ) -> Result<Option<super::super::access::PolicySnapshot>, Error> {
+        Ok(self
+            .advertised
+            .then(|| super::super::access::PolicySnapshot {
+                observed_at: "2026-11-05T19:00:00Z".into(),
+                rows: vec![Policy {
+                    operation: "world.retire".into(),
+                    minimum_risk: "R4".into(),
+                    permission: "game.world.admin".into(),
+                }],
+            }))
     }
     async fn approvals(
         &self,
@@ -631,17 +641,33 @@ async fn postgres_http_four_pages_filters_host_and_read_only()
     assert_eq!(agents.len(), 1);
     assert_eq!(agents[0].operations, vec!["player.search@1 (query)"]);
     assert!(!agents[0].result_authority);
-    sqlx::query("UPDATE admin_control_agents SET last_seen_at=clock_timestamp()-interval '31 seconds' WHERE agent_id='console-test-agent'").execute(&db.pool).await?;
+    assert!(!agents[0].lost);
+    let timeout = oteryn_web::observability::admin_agent_lost_after_seconds().max(30);
+    sqlx::query("UPDATE admin_control_agents SET last_seen_at=clock_timestamp()-make_interval(secs => $1) WHERE agent_id='console-test-agent'")
+        .bind(f64::from(timeout) + 1.0)
+        .execute(&db.pool)
+        .await?;
     assert!(!metadata.advertised("player.search").await);
-    assert!(
-        metadata
-            .access()
-            .await
-            .map_err(|e| format!("{e:?}"))?
-            .agents
-            .unwrap()
-            .is_empty()
-    );
+    let agents = metadata
+        .access()
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .agents
+        .unwrap();
+    assert_eq!(agents.len(), 1);
+    assert!(agents[0].lost);
+    assert!(!agents[0].observed_at.is_empty());
+    assert!(!agents[0].result_authority);
+
+    store.heartbeat("console-test-agent", 1).await?;
+    let agents = metadata
+        .access()
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .agents
+        .unwrap();
+    assert_eq!(agents.len(), 1);
+    assert!(!agents[0].lost);
     let refused = super::super::access::router(
         db.pool.clone(),
         Flags { console: true },

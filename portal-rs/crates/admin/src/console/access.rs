@@ -74,6 +74,7 @@ pub struct AgentStatus {
     pub operations: Vec<String>,
     pub observed_at: String,
     pub result_authority: bool,
+    pub lost: bool,
 }
 #[derive(Debug, Clone, Default)]
 pub struct AccessSnapshot {
@@ -85,6 +86,20 @@ pub struct Policy {
     pub operation: String,
     pub minimum_risk: String,
     pub permission: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PolicySnapshot {
+    pub observed_at: String,
+    pub rows: Vec<Policy>,
+}
+
+fn contact_lost(
+    last_contact: time::OffsetDateTime,
+    now: time::OffsetDateTime,
+    threshold: u32,
+) -> bool {
+    now - last_contact >= time::Duration::seconds(i64::from(threshold))
 }
 
 /// Trusted bridge to the channel, permission and approval services.
@@ -150,7 +165,7 @@ pub trait Backend: Clone + Send + Sync + 'static {
     fn policy(
         &self,
         actor: CheckContext,
-    ) -> impl Future<Output = Result<Option<Vec<Policy>>, Error>> + Send;
+    ) -> impl Future<Output = Result<Option<PolicySnapshot>, Error>> + Send;
     /// Return pending previews qualified for the reviewer and their current target owner.
     fn approvals(
         &self,
@@ -184,7 +199,7 @@ impl Backend for PendingBackend {
     async fn access(&self) -> Result<AccessSnapshot, Error> {
         Ok(AccessSnapshot::default())
     }
-    async fn policy(&self, _: CheckContext) -> Result<Option<Vec<Policy>>, Error> {
+    async fn policy(&self, _: CheckContext) -> Result<Option<PolicySnapshot>, Error> {
         Ok(None)
     }
     async fn approvals(
@@ -379,7 +394,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
             "from":timestamp(day - time::Duration::days(30))?,
             "to":timestamp(day + time::Duration::days(1))?
         });
-        let Some((query_id, _, value)) = channel
+        let Some((query_id, observed_at, value)) = channel
             .snapshot(
                 actor,
                 super::stored::SnapshotAdmission {
@@ -398,6 +413,10 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         };
         Ok(Some(super::audit::LedgerSnapshot {
             query_id,
+            observed_at,
+            partial: value
+                .get("next_cursor")
+                .is_some_and(|cursor| !cursor.is_null()),
             rows: super::projection::ledger(&value)?,
         }))
     }
@@ -408,19 +427,25 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
             Err(crate::control::Error::Disabled) => return Ok(AccessSnapshot::default()),
             Err(_) => return Err(Error::Unavailable),
         };
+        let now = time::OffsetDateTime::now_utc();
+        let threshold = oteryn_web::observability::admin_agent_lost_after_seconds();
         Ok(AccessSnapshot {
             signers: None,
             agents: Some(
                 agents
                     .into_iter()
-                    .filter(|agent| agent.connected)
                     .map(|agent| AgentStatus {
-                        result_authority: self
-                            .channel
-                            .as_ref()
-                            .is_some_and(|channel| channel.has_result_authority(&agent)),
+                        result_authority: agent.connected
+                            && self
+                                .channel
+                                .as_ref()
+                                .is_some_and(|channel| channel.has_result_authority(&agent)),
+                        lost: contact_lost(agent.last_seen_at, now, threshold),
                         agent_id: agent.agent_id,
-                        observed_at: agent.last_seen_at.to_string(),
+                        observed_at: agent
+                            .last_seen_at
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .unwrap_or_default(),
                         operations: agent
                             .advertised_operations
                             .iter()
@@ -438,14 +463,14 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
             ),
         })
     }
-    async fn policy(&self, actor: CheckContext) -> Result<Option<Vec<Policy>>, Error> {
+    async fn policy(&self, actor: CheckContext) -> Result<Option<PolicySnapshot>, Error> {
         if !self.permitted(actor, "game.ops.read").await {
             return Err(Error::Denied);
         }
         let Some(channel) = &self.channel else {
             return Err(Error::Unavailable);
         };
-        let Some((_, _, value)) = channel
+        let Some((_, observed_at, value)) = channel
             .snapshot(
                 actor,
                 super::stored::SnapshotAdmission {
@@ -462,7 +487,10 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         else {
             return Ok(None);
         };
-        Ok(Some(super::projection::policy(&value)?))
+        Ok(Some(PolicySnapshot {
+            observed_at,
+            rows: super::projection::policy(&value)?,
+        }))
     }
 
     async fn approvals(
@@ -709,6 +737,7 @@ pub(crate) struct Section {
     pub title: String,
     pub lines: Vec<SectionLine>,
     pub next_query: Option<String>,
+    pub game_observation: Option<String>,
 }
 
 #[derive(Debug)]
@@ -769,13 +798,27 @@ impl Page {
     }
 
     pub fn section(&mut self, title: &str, lines: Option<Vec<String>>) {
-        self.paged_section(title, lines, None);
+        self.text_section(title, lines, None, None);
     }
-    pub fn paged_section(
+
+    pub(super) fn game_section(
         &mut self,
         title: &str,
         lines: Option<Vec<String>>,
         next_query: Option<String>,
+        observation: Option<(&str, bool)>,
+    ) {
+        let observation =
+            observation.map(|(timestamp, partial)| game_observation(self.lang, timestamp, partial));
+        self.text_section(title, lines, next_query, observation);
+    }
+
+    fn text_section(
+        &mut self,
+        title: &str,
+        lines: Option<Vec<String>>,
+        next_query: Option<String>,
+        observation: Option<String>,
     ) {
         let lines = lines.map(|lines| {
             lines
@@ -786,13 +829,14 @@ impl Page {
                 })
                 .collect()
         });
-        self.section_with_query(title, lines, next_query);
+        self.section_with_query(title, lines, next_query, observation);
     }
     pub(super) fn section_with_query(
         &mut self,
         title: &str,
         lines: Option<Vec<SectionLine>>,
         next_query: Option<String>,
+        game_observation: Option<String>,
     ) {
         self.sections.push(Section {
             title: tr(self.lang, title),
@@ -811,6 +855,7 @@ impl Page {
                 }],
             },
             next_query,
+            game_observation,
         });
     }
     pub fn response(self) -> Result<Response, Error> {
@@ -833,6 +878,18 @@ impl Page {
             .into_response())
     }
 }
+pub(super) fn game_observation(lang: &str, timestamp: &str, partial: bool) -> String {
+    let label = super::text(lang, "game-observed-at");
+    if partial {
+        format!(
+            "{} · {label} {timestamp}",
+            super::text(lang, "game-result-partial")
+        )
+    } else {
+        format!("{label} {timestamp}")
+    }
+}
+
 fn role_permission_label(lang: &str, permission: &str) -> String {
     let key = match permission.parse() {
         Ok(Permission::EditPlayerEmail) => "permission-edit-player-email",
@@ -917,8 +974,17 @@ pub(crate) async fn page<B: Backend>(
                 .into_iter()
                 .map(|a| {
                     format!(
-                        "{} · {} · {}",
+                        "{} · {} · {} {} · {}",
                         a.agent_id,
+                        super::text(
+                            lang,
+                            if a.lost {
+                                "agent-contact-lost"
+                            } else {
+                                "agent-contact-current"
+                            }
+                        ),
+                        super::text(lang, "agent-last-contact"),
                         a.observed_at,
                         a.operations.join(", ")
                     )
@@ -934,13 +1000,48 @@ pub(crate) async fn page<B: Backend>(
     } else {
         None
     };
-    page.section(
+    page.game_section(
         "policy",
-        policy.map(|rows| {
-            rows.into_iter()
+        policy.as_ref().map(|snapshot| {
+            snapshot
+                .rows
+                .iter()
                 .map(|p| format!("{} · {} · {}", p.operation, p.minimum_risk, p.permission))
                 .collect()
         }),
+        None,
+        policy
+            .as_ref()
+            .map(|snapshot| (snapshot.observed_at.as_str(), false)),
     );
     page.response()
+}
+
+#[cfg(test)]
+#[test]
+fn agent_contact_crosses_threshold_and_recovers() {
+    let first = time::OffsetDateTime::UNIX_EPOCH;
+    let now = first + time::Duration::seconds(40);
+    assert!(!contact_lost(first, now, 41));
+    assert!(contact_lost(first, now, 40));
+    assert!(!contact_lost(now, now, 40));
+}
+
+#[cfg(test)]
+#[test]
+fn game_freshness_renders_unavailable_for_missing_snapshot() -> Result<(), askama::Error> {
+    let mut page = Page::new("en", "players");
+    let observed_at = "2026-12-06T09:00:01Z";
+    page.game_section("inventory", None, None, None);
+    page.game_section(
+        "sanctions",
+        Some(Vec::new()),
+        None,
+        Some((observed_at, true)),
+    );
+    let html = page.render()?;
+    assert!(html.contains("<p>Unavailable</p>"));
+    assert!(html.contains(&format!("Partial · Observed at {observed_at}")));
+    assert!(!html.contains("<p>0</p>"));
+    Ok(())
 }

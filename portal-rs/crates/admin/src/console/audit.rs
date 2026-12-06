@@ -84,6 +84,8 @@ impl Filter {
 #[derive(Debug, Clone)]
 pub struct LedgerSnapshot {
     pub query_id: Uuid,
+    pub observed_at: String,
+    pub partial: bool,
     pub rows: Vec<LedgerRow>,
 }
 #[derive(Debug, Clone)]
@@ -673,12 +675,12 @@ pub(crate) async fn page<B: Backend>(
         .await?;
     }
     let ledger_scope = ledger.as_ref().map(|_| tr(lang, "audit-game-page-scope"));
-    page.section(
+    page.game_section(
         "game-source",
-        ledger.map(|snapshot| {
+        ledger.as_ref().map(|snapshot| {
             snapshot
                 .rows
-                .into_iter()
+                .iter()
                 .filter(|r| {
                     filter.request_id.is_none_or(|id| id == r.request_id)
                         && filter.admin.is_none_or(|id| id.to_string() == r.admin)
@@ -706,6 +708,10 @@ pub(crate) async fn page<B: Backend>(
                 })
                 .collect()
         }),
+        None,
+        ledger
+            .as_ref()
+            .map(|snapshot| (snapshot.observed_at.as_str(), snapshot.partial)),
     );
     page.source = tr(
         lang,
