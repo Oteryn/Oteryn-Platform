@@ -17,9 +17,11 @@ mod remediation;
 mod stored;
 pub use stored::StoredChannel;
 mod alerts;
+mod analytics;
 mod character_creation;
 mod dashboard;
 mod database;
+mod monitoring;
 mod nodes;
 mod worlds;
 
@@ -163,6 +165,14 @@ impl IntoResponse for Error {
 }
 /// Narrow permission interface pending P2A. The permission is always selected by a route.
 pub trait Permissions: Send + Sync + 'static {
+    fn check_report(
+        &self,
+        _context: CheckContext,
+        _permission: Permission,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        std::future::ready(Err(Error::Denied))
+    }
+
     fn navigation(&self, context: CheckContext) -> impl Future<Output = Result<(), Error>> + Send {
         self.check(context, Operation::Overview)
     }
@@ -179,6 +189,27 @@ pub struct PgPermissions<A> {
     pub accounts: A,
 }
 impl<A: AccountStateReader + 'static> Permissions for PgPermissions<A> {
+    async fn check_report(
+        &self,
+        context: CheckContext,
+        permission: Permission,
+    ) -> Result<(), Error> {
+        let auth = rbac::Authorizer::new(
+            self.pool.clone(),
+            web::PortalIdentity::configured(self.pool.clone()),
+        )
+        .with_game_flags(rbac::GamePermissionFlags {
+            enabled: true,
+            deploy: false,
+        });
+        auth.check(context, permission)
+            .await
+            .map_err(|error| match error {
+                rbac::Error::Storage(error) => Error::Storage(error),
+                _ => Error::Denied,
+            })
+    }
+
     async fn navigation(&self, context: CheckContext) -> Result<(), Error> {
         if !context.require_staff_mfa
             || !context.mfa_verified
@@ -421,6 +452,15 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
     let commands = commands::routes(enabled, pool.clone(), &channel);
+    let reports = monitoring::routes(Console {
+        enabled,
+        permissions: PgPermissions {
+            pool: pool.clone(),
+            accounts: web::PortalIdentity::configured(pool.clone()),
+        },
+        channel: channel.clone(),
+        pool: pool.clone(),
+    });
     routes(Console {
         enabled,
         permissions: PgPermissions {
@@ -431,6 +471,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
         pool,
     })
     .merge(commands)
+    .merge(reports)
 }
 async fn navigation<P: Permissions>(
     permissions: &P,
@@ -470,6 +511,17 @@ async fn landing<P: Permissions, C: Channel>(
         lang(&headers, chrome.as_deref(), &q),
     )
     .await;
+    if links.is_empty()
+        && let Some(report) = monitoring::links(
+            &s.permissions,
+            context,
+            lang(&headers, chrome.as_deref(), &q),
+        )
+        .await
+        .first()
+    {
+        return Ok(Redirect::to(&report.url).into_response());
+    }
     let first = links.first().ok_or(Error::Denied)?;
     Ok(Redirect::to(&first.url).into_response())
 }
@@ -743,6 +795,16 @@ async fn render<P: Permissions, C: Channel>(
         nav.push(panels::Link {
             url: format!("/console/commands?lang={language}"),
             label: text(language, "commands-title"),
+        });
+    }
+    if let Some(link) = monitoring::links(&s.permissions, context, language)
+        .await
+        .into_iter()
+        .next()
+    {
+        nav.push(panels::Link {
+            label: text(language, "report-navigation"),
+            ..link
         });
     }
     if s.permissions

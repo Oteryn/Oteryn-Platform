@@ -436,7 +436,8 @@ impl Store {
         Ok(request)
     }
 
-    pub(super) async fn enqueue_phase2_in(
+    /// Enqueue inside the caller's admission transaction and mutation budget.
+    pub(crate) async fn enqueue_phase2_in(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         envelope: signer::RequestEnvelope,
@@ -447,6 +448,41 @@ impl Store {
         let version = self.validate_phase2_intent(&envelope, &approvals)?;
         self.sign_phase2_in(tx, envelope, approvals, keys, key_id, version)
             .await
+    }
+
+    pub(crate) fn phase2_query(
+        &self,
+        name: &str,
+        version: i32,
+    ) -> Option<&'static catalog::GameOperation> {
+        self.enabled().ok()?;
+        self.phase2
+            .operation(name, version)
+            .filter(|op| op.kind == signer::Kind::Query)
+    }
+
+    pub(crate) fn valid_phase2_query(&self, name: &str, version: i32, params: &Value) -> bool {
+        self.phase2_query(name, version).is_some()
+            && result_schema::valid_phase2_params(name, params)
+    }
+
+    pub(crate) async fn valid_phase2_query_receipt(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        request: &Request,
+        result: &signer::ResultEnvelope,
+        payload: &Value,
+        now: OffsetDateTime,
+    ) -> Result<bool, Error> {
+        Ok(request.kind == Kind::Query
+            && !request.dry_run
+            && self.valid_phase2_query(
+                &request.operation,
+                request.operation_version,
+                &request.params,
+            )
+            && result_schema::valid_operation_receipt(request, result, payload, now)
+            && phase2_signed(connection, request.request_id).await?)
     }
 
     fn validate_phase2_intent(
@@ -1334,9 +1370,9 @@ pub(super) async fn delivery_epoch(
 }
 
 pub(super) async fn phase2_signed(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    connection: &mut sqlx::PgConnection,
     id: Uuid,
 ) -> Result<bool, Error> {
     Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1 AND action='admin.control.phase2.signed')")
-        .bind(id).fetch_one(&mut **tx).await?)
+        .bind(id).fetch_one(connection).await?)
 }

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme op-stack">
+<a class="op-button op-button--secondary" href="#content">{{ self.tr("skip") }}</a>
+<header class="op-panel op-stack">
+  {% let panel_links = nav %}
+  {% let panel_label = self.tr("report-console") %}
+  {% let panel_name = "gm" %}
+  {% include "components/panel-navigation.html" %}
+  <nav class="op-row" aria-label="{{ self.tr("language") }}">
+    <a href="{{ path }}?lang=pl" lang="pl" hreflang="pl">Polski</a>
+    <a href="{{ path }}?lang=en" lang="en" hreflang="en">English</a>
+  </nav>
+</header>
+<main id="content" tabindex="-1" class="op-panel op-stack">
+  <nav class="op-row" aria-label="{{ self.tr("report-navigation") }}">
+    {% for link in reports %}
+      <a class="op-button op-button--secondary" href="{{ link.url }}"{% if link.label == title %} aria-current="page"{% endif %}>{{ link.label }}</a>
+    {% endfor %}
+  </nav>
+  <h1>{{ title }}</h1>
+  {% if alerts %}<p>{{ self.tr("report-alerts-read-only") }}</p>{% endif %}
+  {% if !targets.is_empty() %}
+  <form class="op-card op-stack" method="post" action="{{ path }}?lang={{ lang }}">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="lang" value="{{ lang }}">
+    <div class="op-field">
+      <label for="target">{{ self.tr("report-target") }}</label>
+      <select id="target" class="op-input" name="target" required>
+        <option value="" selected disabled>{{ self.tr("report-select-target") }}</option>
+        {% for (value, label) in targets %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
+      </select>
+    </div>
+    {% if !ranges.is_empty() %}
+    <div class="op-field">
+      <label for="range">{{ self.tr("report-range") }}</label>
+      <select id="range" class="op-input" name="range">
+        {% for range in ranges %}<option value="{{ range }}">{{ self.choice(range) }}</option>{% endfor %}
+      </select>
+    </div>
+    {% endif %}
+    {% for filter in filters %}
+    <div class="op-field">
+      <label for="{{ filter }}">{{ self.field(filter) }}</label>
+      {% if *filter == "metric" %}
+        <select id="{{ filter }}" class="op-input" name="{{ filter }}">
+          {% for metric in self.metrics() %}<option value="{{ metric }}">{{ self.choice(metric) }}</option>{% endfor %}
+        </select>
+      {% else if *filter == "level" %}
+        <select id="{{ filter }}" class="op-input" name="{{ filter }}">
+          <option value="">{{ self.tr("report-all-levels") }}</option>
+          {% for level in self.levels() %}<option value="{{ level }}">{{ self.choice(level) }}</option>{% endfor %}
+        </select>
+      {% else if *filter == "limit" %}
+        <input id="{{ filter }}" class="op-input" name="{{ filter }}" type="number" min="1" max="100" value="{% if ranges.is_empty() || !alerts && ranges.len() == 3 %}25{% else %}100{% endif %}" required>
+      {% else if *filter == "item_type_id" %}
+        <input id="{{ filter }}" class="op-input" name="{{ filter }}" type="number" min="0" max="4294967295"{% if price %} required{% endif %}>
+      {% else %}
+        <input id="{{ filter }}" class="op-input" name="{{ filter }}" maxlength="128">
+      {% endif %}
+    </div>
+    {% endfor %}
+    <button class="op-button">{{ self.tr("query") }}</button>
+  </form>
+  {% endif %}
+  <section class="op-card op-stack">
+    <h2 id="report-result">{{ self.tr("report-result") }}</h2>
+    <p role="status">{{ self.tr(state) }}</p>
+    <dl>
+      <dt>{{ self.tr("report-last-update") }}</dt>
+      <dd>{% match last_update %}{% when Some with (stamp) %}<time datetime="{{ stamp }}">{{ stamp }}</time>{% when None %}{{ self.tr("unknown") }}{% endmatch %}</dd>
+      {% if let Some(result) = table %}
+        {% for (label, value) in result.details %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}
+      {% endif %}
+    </dl>
+    {% if let Some(url) = poll %}<a class="op-button op-button--secondary" href="{{ url }}">{{ self.tr("poll") }}</a>{% endif %}
+    {% if let Some(result) = table %}
+      {% if result.rows.is_empty() %}
+        <p>{{ self.tr("report-empty") }}</p>
+      {% else %}
+        {% if result.truncated %}<p>{{ self.tr("report-truncated") }}</p>{% endif %}
+        <div class="op-table-wrap" role="region" aria-labelledby="report-result" tabindex="0">
+          <table class="op-table" aria-label="{{ title }}">
+            <thead><tr>{% for column in result.columns %}<th scope="col">{{ column }}</th>{% endfor %}</tr></thead>
+            <tbody>{% for row in result.rows %}<tr>{% for value in row %}<td>{{ value }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+          </table>
+        </div>
+      {% endif %}
+    {% endif %}
+  </section>
+</main>
+</body>
+</html>

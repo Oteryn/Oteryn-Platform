@@ -6,6 +6,11 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+#[path = "monitoring_store.rs"]
+mod monitoring_store;
+
+const PHASE2_RESULT_RETENTION: time::Duration = time::Duration::minutes(15);
+
 #[derive(Debug, Clone)]
 pub struct StoredChannel {
     pool: PgPool,
@@ -66,6 +71,10 @@ impl StoredChannel {
             bindings,
         })
     }
+    pub(super) fn phase2_enabled(&self, operation: &str) -> bool {
+        self.store.phase2_query(operation, 1).is_some()
+    }
+
     pub(super) fn agent_binding(
         &self,
         agent: &control::Agent,
@@ -415,45 +424,55 @@ impl StoredChannel {
             signer_key_id: key_id.clone(),
             signature: String::new(),
         };
-        ring.sign(&mut envelope, key_id, now.unix_timestamp())
-            .map_err(|_| Error::Unavailable)?;
+        let phase2 = self.phase2_enabled(operation);
+        if !phase2 {
+            ring.sign(&mut envelope, key_id, now.unix_timestamp())
+                .map_err(|_| Error::Unavailable)?;
+        }
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_control_requests WHERE actor=$1 AND kind='query' AND status IN ('queued','delivered','accepted','in_progress') AND expires_at>clock_timestamp()")
             .bind(actor.account).fetch_one(&mut *tx).await?;
         if count >= 4 {
             return Err(Error::Unavailable);
         }
-        self.store
-            .enqueue_in(
-                &mut tx,
-                &control::NewRequest {
-                    request_id,
-                    admin_operation_id: request_id,
-                    operation: operation.into(),
-                    operation_version: 1,
-                    kind: control::Kind::Query,
-                    target,
-                    params,
-                    params_digest: signer::params_digest(&envelope.params)
-                        .map_err(|_| Error::Unavailable)?
-                        .to_vec(),
-                    dry_run: false,
-                    risk_class: risk,
-                    actor: actor.account,
-                    reason: json!({}),
-                    approvals: vec![],
-                    issued_at: now,
-                    expires_at: expires,
-                    nonce: request_id.as_bytes().to_vec(),
-                    signer_key_id: key_id.clone(),
-                    canonical_envelope: signer::adm_x1_signing_bytes(&envelope)
-                        .map_err(|_| Error::Unavailable)?,
-                    signature: URL_SAFE_NO_PAD
-                        .decode(&envelope.signature)
-                        .map_err(|_| Error::Unavailable)?,
-                },
-            )
-            .await
-            .map_err(|_| Error::Unavailable)?;
+        if phase2 {
+            self.store
+                .enqueue_phase2_in(&mut tx, envelope, vec![], ring, key_id)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        } else {
+            self.store
+                .enqueue_in(
+                    &mut tx,
+                    &control::NewRequest {
+                        request_id,
+                        admin_operation_id: request_id,
+                        operation: operation.into(),
+                        operation_version: 1,
+                        kind: control::Kind::Query,
+                        target,
+                        params,
+                        params_digest: signer::params_digest(&envelope.params)
+                            .map_err(|_| Error::Unavailable)?
+                            .to_vec(),
+                        dry_run: false,
+                        risk_class: risk,
+                        actor: actor.account,
+                        reason: json!({}),
+                        approvals: vec![],
+                        issued_at: now,
+                        expires_at: expires,
+                        nonce: request_id.as_bytes().to_vec(),
+                        signer_key_id: key_id.clone(),
+                        canonical_envelope: signer::adm_x1_signing_bytes(&envelope)
+                            .map_err(|_| Error::Unavailable)?,
+                        signature: URL_SAFE_NO_PAD
+                            .decode(&envelope.signature)
+                            .map_err(|_| Error::Unavailable)?,
+                    },
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        }
         crate::audit::append(
             &mut tx,
             crate::audit::Entry {
@@ -558,7 +577,18 @@ impl StoredChannel {
         request: &control::Request,
     ) -> Result<Option<signer::ResultEnvelope>, Error> {
         let now = OffsetDateTime::now_utc();
-        if request.expires_at <= now || request.agent_id.as_deref() != Some(&agent.agent_id) {
+        let phase2 = self
+            .store
+            .phase2_query(&request.operation, request.operation_version)
+            .is_some();
+        // Successful phase-2 snapshots can still be displayed after the dispatch
+        // deadline. The receipt must have completed before that deadline.
+        let display_until = if phase2 && request.status == control::Status::Succeeded {
+            request.expires_at + PHASE2_RESULT_RETENTION
+        } else {
+            request.expires_at
+        };
+        if display_until <= now || request.agent_id.as_deref() != Some(&agent.agent_id) {
             return Ok(None);
         }
         let rows = self
@@ -586,9 +616,19 @@ impl StoredChannel {
         if result.agent_id != agent.agent_id
             || control::Status::from(result.status) != request.status
             || signer::verify_result(&result, &key, validity, now.unix_timestamp()).is_err()
-            || !control::result_schema::valid_receipt(request, &result, &row.payload, now)
-            || !bounded_json(&result.result.0, 0)
         {
+            return Ok(None);
+        }
+        let valid = if phase2 {
+            self.store
+                .valid_phase2_query_receipt(&mut *connection, request, &result, &row.payload, now)
+                .await
+                .map_err(|_| Error::Unavailable)?
+        } else {
+            control::result_schema::valid_receipt(request, &result, &row.payload, now)
+                && bounded_json(&result.result.0, 0)
+        };
+        if !valid {
             return Ok(None);
         }
         let current_delivery: bool = sqlx::query_scalar(
