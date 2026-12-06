@@ -93,7 +93,7 @@ impl EntityState {
 
         const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
         let selection = if self.enabled {
-            self.selection().await.ok()
+            self.selected_publication().await?
         } else {
             None
         };
@@ -106,20 +106,36 @@ impl EntityState {
             .execute(&mut *tx)
             .await
             .map_err(|_| UNAVAILABLE)?;
+        // Include landing pages in the same count and locale snapshot as guide editions.
         let records: Vec<SitemapDocument> =
             sqlx::query_as(
-                "WITH documents AS (
-                    SELECT 0 AS source, g.id::text AS sort_key, '' AS sort_kind,
-                           max(r.slug) FILTER (WHERE r.locale='pl') AS pl,
-                           max(r.slug) FILTER (WHERE r.locale='en') AS en,
+                "WITH guides AS (
+                    SELECT 1 AS source, g.id::text AS sort_key, '' AS sort_kind,
+                           '/pl/wiki/articles/' || max(r.slug) FILTER (WHERE r.locale='pl') AS pl,
+                           '/en/wiki/articles/' || max(r.slug) FILTER (WHERE r.locale='en') AS en,
                            greatest(g.updated_at,g.published_at) AS modified,
                            NULL::text AS route, NULL::text AS key
                     FROM wiki_guides g
                     JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
                     WHERE g.status='published' AND g.published_at<=statement_timestamp()
                     GROUP BY g.id
+                ), documents AS (
+                    SELECT 0 AS source, '' AS sort_key, '' AS sort_kind,
+                           CASE WHEN NOT $9 OR $1::uuid IS NOT NULL OR EXISTS (
+                               SELECT FROM guides WHERE pl IS NOT NULL
+                           ) THEN '/pl/wiki' END AS pl,
+                           CASE WHEN NOT $9 OR $1::uuid IS NOT NULL OR EXISTS (
+                               SELECT FROM guides WHERE en IS NOT NULL
+                           ) THEN '/en/wiki' END AS en,
+                           NULL::timestamptz AS modified, NULL::text AS route, NULL::text AS key
                     UNION ALL
-                    SELECT 1, e.key, e.kind, NULL, NULL,
+                    SELECT 0, 'creatures', '', '/pl/wiki/creatures', '/en/wiki/creatures',
+                           NULL, NULL, NULL
+                    WHERE 'creatures'=ANY($3::text[])
+                    UNION ALL
+                    SELECT * FROM guides
+                    UNION ALL
+                    SELECT 2, e.key, e.kind, NULL, NULL,
                            greatest(w.updated_at,v.updated_at), kinds.route, e.key
                     FROM world_entities e
                     JOIN world_versions w ON w.id=e.version_id
@@ -135,9 +151,10 @@ impl EntityState {
                           SELECT FROM world_active_version a WHERE a.singleton AND a.version_id=e.version_id
                       ) END)
                 )
-                SELECT pl,en,to_char(modified AT TIME ZONE 'UTC','YYYY-MM-DD') AS lastmod,route,key,
+                SELECT pl,en,coalesce(to_char(modified AT TIME ZONE 'UTC','YYYY-MM-DD'), '') AS lastmod,route,key,
                        CASE WHEN $5=0 AND $8 THEN count(*) OVER () ELSE 0 END AS total
-                FROM documents ORDER BY source,sort_kind,sort_key COLLATE \"C\"
+                FROM documents WHERE pl IS NOT NULL OR en IS NOT NULL OR route IS NOT NULL
+                ORDER BY source,sort_kind,sort_key COLLATE \"C\"
                 LIMIT $6 OFFSET $5",
             )
             .bind(version)
@@ -148,11 +165,12 @@ impl EntityState {
             .bind(WIKI_PAGE_SIZE)
             .bind(domain::WORLD_KEY_BYTES as i32)
             .bind(page.is_none())
+            .bind(self.enabled)
             .fetch_all(&mut *tx)
             .await
             .map_err(|_| UNAVAILABLE)?;
         tx.commit().await.map_err(|_| UNAVAILABLE)?;
-        if version.is_some() && self.active_version_id().await? != version {
+        if self.enabled && self.active_version_id().await? != version {
             return Err(UNAVAILABLE);
         }
         if let Some(first) = records.first()
@@ -182,10 +200,7 @@ impl EntityState {
                             Some(format!("/en/wiki/{route}/{key}")),
                         )
                     } else {
-                        (
-                            pl.map(|slug| format!("/pl/wiki/articles/{slug}")),
-                            en.map(|slug| format!("/en/wiki/articles/{slug}")),
-                        )
+                        (pl, en)
                     };
                     SitemapPage { pl, en, lastmod }
                 },
@@ -212,24 +227,33 @@ impl EntityState {
         }
     }
     async fn selection(&self) -> Result<(uuid::Uuid, Vec<&'static str>), StatusCode> {
-        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        self.selected_publication()
+            .await?
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    async fn selected_publication(
+        &self,
+    ) -> Result<Option<(uuid::Uuid, Vec<&'static str>)>, StatusCode> {
         if let Some(catalog) = &self.catalog {
-            return catalog
+            if catalog.unconfigured() {
+                return Ok(None);
+            }
+            return Ok(catalog
                 .active_kinds()
                 .await
-                .map_err(|_| unavailable)?
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
                 .map(|(version, kinds)| {
                     let supported = KINDS
                         .into_iter()
                         .filter(|kind| kinds.contains(&world_kind(kind)));
                     (version, supported.collect())
-                })
-                .ok_or(unavailable);
+                }));
         }
-        self.active_version_id()
+        Ok(self
+            .active_version_id()
             .await?
-            .map(|version| (version, KINDS.to_vec()))
-            .ok_or(unavailable)
+            .map(|version| (version, KINDS.to_vec())))
     }
 
     async fn list_by_kind(

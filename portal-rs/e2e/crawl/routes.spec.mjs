@@ -383,6 +383,18 @@ test('a cold atlas read without browser decoration is uncacheable', async ({ req
   expect(response.headers()['cache-control']?.split(',').map(value => value.trim()) ?? []).toContain('no-store');
 });
 
+const wikiLandings = ['en', 'pl'].flatMap(locale =>
+  [`/${locale}/wiki`, `/${locale}/wiki/creatures`]);
+
+test('sitemap omits cold wiki landing pages', async ({ request }) => {
+  const sitemap = await request.get('/sitemap.xml');
+  expect(sitemap.status()).toBe(200);
+  const xml = await sitemap.text();
+  for (const path of wikiLandings) {
+    expect(xml).not.toContain(`${path}</loc>`);
+  }
+});
+
 test('sitemap publishes localized editorial editions and the article alias redirects', async ({ request }) => {
   const fixture = `crawl-sitemap-${crypto.randomUUID()}`;
   await query(`
@@ -399,29 +411,49 @@ test('sitemap publishes localized editorial editions and the article alias redir
     VALUES ($1,'Crawl news','News text',now(),'Wiadomość','Treść',now(),now()),
            ($2,'Draft news','Draft text',NULL,NULL,NULL,NULL,NULL)
   `, [fixture, `${fixture}-draft`]);
-  await query(`
-    WITH guide AS (
-      INSERT INTO wiki_guides(id,status,published_at) VALUES(uuidv7(),'published',now()) RETURNING id
-    )
-    INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
-    SELECT uuidv7(),id,1,locale,'Crawl guide',$1,'','Guide text',uuidv7(),''
-    FROM guide CROSS JOIN (VALUES ('en'), ('pl')) AS locales(locale)
-  `, [fixture]);
+  try {
+    await query(`
+      WITH guide AS (
+        INSERT INTO wiki_guides(id,status,published_at) VALUES(uuidv7(),'published',now()) RETURNING id
+      )
+      INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+      SELECT uuidv7(),id,1,locale,'Crawl guide',$1,'','Guide text',uuidv7(),''
+      FROM guide CROSS JOIN (VALUES ('en'), ('pl')) AS locales(locale)
+    `, [fixture]);
 
-  const sitemap = await request.get('/sitemap.xml');
-  expect(sitemap.status()).toBe(200);
-  const xml = await sitemap.text();
-  for (const section of ['news', 'pages', 'wiki/articles']) {
-    for (const locale of ['en', 'pl']) {
-      const path = `/${locale}/${section}/${fixture}`;
-      expect(xml).toContain(`${path}</loc>`);
-      expect(xml).toMatch(new RegExp(`hreflang="${locale}" href="[^"]+${path}"`));
+    const sitemap = await request.get('/sitemap.xml');
+    expect(sitemap.status()).toBe(200);
+    const xml = await sitemap.text();
+    for (const section of ['news', 'pages', 'wiki/articles']) {
+      for (const locale of ['en', 'pl']) {
+        const path = `/${locale}/${section}/${fixture}`;
+        expect(xml).toContain(`${path}</loc>`);
+        expect(xml).toMatch(new RegExp(`hreflang="${locale}" href="[^"]+${path}"`));
+      }
     }
+    for (const locale of ['en', 'pl']) {
+      expect(xml).toContain(`/${locale}/wiki</loc>`);
+      expect(xml).not.toContain(`/${locale}/wiki/creatures</loc>`);
+    }
+    expect(xml).not.toContain(`${fixture}-draft`);
+    const alias = await request.get(`/wiki/${fixture}`, {
+      maxRedirects: 0, headers: { 'Accept-Language': 'pl' },
+    });
+    expect(alias.status()).toBe(301);
+    expect(alias.headers().location).toBe(`/pl/wiki/articles/${fixture}`);
+  } finally {
+    // Wiki revisions are append-only. Withdraw only this test's guide.
+    await query(`
+      UPDATE wiki_guides SET status='archived',published_at=NULL
+      WHERE id IN (SELECT guide_id FROM wiki_revisions WHERE slug=$1)
+    `, [fixture]);
   }
-  expect(xml).not.toContain(`${fixture}-draft`);
-  const alias = await request.get(`/wiki/${fixture}`, {
-    maxRedirects: 0, headers: { 'Accept-Language': 'pl' },
-  });
-  expect(alias.status()).toBe(301);
-  expect(alias.headers().location).toBe(`/pl/wiki/articles/${fixture}`);
+
+  const restored = await request.get('/sitemap.xml');
+  expect(restored.status()).toBe(200);
+  const restoredXml = await restored.text();
+  for (const path of wikiLandings) {
+    expect(restoredXml).not.toContain(`${path}</loc>`);
+  }
+  expect(restoredXml).not.toContain(`/wiki/articles/${fixture}</loc>`);
 });

@@ -1,4 +1,5 @@
 {% extends "wiki/layout.html" %}
+{% block canonical %}<link rel="canonical" href="{{ canonical }}">{% endblock %}
 {% block content %}<h1>{{ self.t("wiki") }}</h1>
 <form class="op-stack" method="get" action="/{{ lang }}/wiki/search"><div class="op-field"><label for="q">{{ self.t("query") }}</label><input class="op-input" id="q" name="q" maxlength="80" value="{{ query }}"></div><button class="op-button" type="submit">{{ self.t("search") }}</button></form>
 {% for row in rows %}<article class="op-card"><h2><a href="/{{ lang }}/wiki/articles/{{ row.slug }}">{{ row.title }}</a></h2><p>{{ row.summary }}</p></article>{% endfor %}

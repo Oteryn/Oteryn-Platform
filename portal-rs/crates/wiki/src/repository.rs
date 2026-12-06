@@ -564,6 +564,21 @@ async fn reserve(
 ) -> Result<(), Error> {
     slug_lock(tx).await?;
     for value in input {
+        if value.slug == "search" || domain::ENTITY_KINDS.contains(&value.slug.as_str()) {
+            // Fixed routes own these aliases. Preserve editions that already used
+            // the slug, including when staff restore a historical revision.
+            let historical: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM wiki_revisions WHERE guide_id=$1 AND locale=$2 AND slug=$3)",
+            )
+            .bind(id)
+            .bind(&value.locale)
+            .bind(&value.slug)
+            .fetch_one(&mut **tx)
+            .await?;
+            if !historical {
+                return Err(Error::Conflict);
+            }
+        }
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wiki_revisions WHERE locale=$1 AND slug=$2 AND ($3::uuid IS NULL OR guide_id<>$3))").bind(&value.locale).bind(&value.slug).bind(id).fetch_one(&mut **tx).await?;
         if exists {
             return Err(Error::Conflict);

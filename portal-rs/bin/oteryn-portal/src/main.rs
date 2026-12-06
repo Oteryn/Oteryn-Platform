@@ -776,14 +776,12 @@ async fn run_configured(
             let mut seo = oteryn_web::seo::Seo::new(&origin, production)?;
             seo.register_public(true, "")?;
             let public = navigation.chrome("en", "/", oteryn_ui::Account::Anonymous);
-            // Content-backed links such as Rules are indexed through their published editions.
+            // Content-backed routes such as Rules and Wiki are indexed by their publication readers.
             for section in [
                 "news",
                 "events",
                 "faq",
                 "today",
-                "wiki",
-                "creatures",
                 "calculators",
                 "wiki-places",
                 "worlds",
