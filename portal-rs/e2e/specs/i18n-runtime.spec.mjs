@@ -6,7 +6,7 @@ import * as OTPAuth from 'otpauth';
 import { login, pool, seedPasswordRange, submit, waitForWikiBudget } from '../helpers.mjs';
 import { loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
 import { seedPlayer, signInPlayer, withFreshCommercePortal } from '../commerce-helpers.mjs';
-import { publishFixturePortfolio, uuid7 } from '../game-sim-helpers.mjs';
+import { publishEmptyFixturePortfolio, publishFixturePortfolio, uuid7 } from '../game-sim-helpers.mjs';
 import { staffLogin } from '../staff-login.mjs';
 
 const platformDownloadRoute = '/{lang}/download/{platform}';
@@ -315,6 +315,9 @@ test('configured promotion stays unavailable and collection fixtures preserve co
   const warm = await warmPlayerContext.newPage();
   try {
     const coldAccount = await signInPlayer(cold, locale);
+    expect(await query(
+      'SELECT account_id FROM account_character_snapshots WHERE account_id=$1', [coldAccount.id],
+    )).toEqual([]);
     const { id: character, account, world, epoch, revision } = await publishWarmPortfolio(warm, locale);
     // The existing-character fixture supplies the accepted custody cut as part of publication.
     expect(await query(
@@ -340,7 +343,7 @@ test('configured promotion stays unavailable and collection fixtures preserve co
         await assertLocale(warm, locale, `${route} (unknown character)`);
       }
     }
-    await publishFixturePortfolio(coldAccount.id);
+    await publishEmptyFixturePortfolio(coldAccount.id);
     for (const { route } of collectionRoutes) {
       const foreign = targetFor(route.replace('{character}', character), locale);
       expect((await cold.goto(foreign)).status(), `${route} (available roster, foreign character)`).toBe(403);

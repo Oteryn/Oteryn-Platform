@@ -2,6 +2,8 @@ import {test, expect} from '../fixtures.mjs';
 import {csrfRejected, pool, submit} from '../helpers.mjs';
 import {post, privatePage, refusesAnonymous, seedPlayer, signIn, strings, switchPlayer} from '../account-helpers.mjs';
 
+import {publishEmptyFixturePortfolio} from '../game-sim-helpers.mjs';
+
 const absent = '019a541b-a000-7000-8000-000000000001';
 
 async function seedPuzzles(page, target, catalog) {
@@ -169,11 +171,14 @@ test('collection keeps the Game-dependent selector unavailable and validates dec
   const main = page.locator('main');
   const catalog = `crates/minigames/src/collection/${lang}.ftl`;
   await refusesAnonymous(page, target, 303, `/${lang}/login`);
-  await signIn(page, lang, seedPlayer(lang));
+  const player = seedPlayer(lang);
+  await signIn(page, lang, player);
   await privatePage(page, target);
   await strings(main, catalog, ['title', 'unavailable']);
   await expect(main.locator('form')).toHaveCount(0);
-  // Unknown and foreign character IDs share one refusal; its page still states the collection is unavailable.
+  await privatePage(page, `${target}/${absent}`, 503);
+  await publishEmptyFixturePortfolio(player.id);
+  // A current empty roster excludes the requested character.
   await privatePage(page, `${target}/${absent}`, 403);
   await strings(main, catalog, ['unavailable']);
   await main.getByRole('link').click();

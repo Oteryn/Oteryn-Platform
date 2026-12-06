@@ -250,6 +250,11 @@ test('unavailable Game-backed browser actions refuse writes without durable effe
     const visitor = await anonymous.newPage();
     const stranger = await seededPlayer(other, lang);
     const accounts = [owner.id, stranger.id];
+    // These fresh accounts deliberately have no LCFA snapshot, even if the shared feed is live.
+    expect(await query(
+      'SELECT account_id FROM account_character_snapshots WHERE account_id=ANY($1::uuid[])',
+      [accounts],
+    )).toEqual([]);
     const csrf = async actor => {
       expect((await actor.goto(`/${lang}/account/privacy`)).status()).toBe(200);
       return (await prepare(actor, formSelector, {})).fields._csrf;

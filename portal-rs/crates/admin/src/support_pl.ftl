@@ -131,3 +131,16 @@ game-request = Ostatnie żądanie do gry
 
 map-publication = Publikacja mapy
 game-confirmed = Decyzja potwierdzona przez grę
+
+report-category-harassment = Nękanie
+report-category-cheating = Oszustwo
+report-category-name = Nazwa
+report-category-conduct = Zachowanie
+report-category-other = Inne
+report-category-illegal_content = Nielegalna treść
+report-category-privacy = Prywatność
+report-category-spam = Spam
+report-category-misinformation = Dezinformacja
+report-category-description = Opis
+report-category-impersonation = Podszywanie się
+report-category-map-error = Błąd mapy

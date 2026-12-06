@@ -91,14 +91,22 @@ export async function publishFixturePortfolio(account, character = uuid7(), worl
  const [{ id }] = world ? [{ id: world }] : await query(
   "SELECT id FROM world_status WHERE name='Local Bazaar World'",
  );
+ const { name } = await publishPortfolio({account_id: account, character_id: character, world_id: id});
+ return { character, world: id, name };
+}
+
+export async function publishEmptyFixturePortfolio(account) {
+ await publishPortfolio({account_id: account});
+}
+
+async function publishPortfolio(input) {
  const response = await fetch(new URL('/portfolio', process.env.PORTAL_E2E_GAME_CLOSURE_CONTROL_URL), {
   method: 'POST',
   headers: {'content-type': 'application/json'},
-  body: JSON.stringify({account_id: account, character_id: character, world_id: id}),
+  body: JSON.stringify(input),
  });
  expect(response.status, 'ownership fixture is published').toBe(200);
- const { name } = await response.json();
- return { character, world: id, name };
+ return response.json();
 }
 
 export async function removeItemRestrictionFixture(id) {

@@ -3602,6 +3602,45 @@ async fn collection_evidence_requires_current_ownership_and_valid_character_id()
         Err(Error::Invalid)
     ));
 
+    let uncustodied = Uuid::now_v7();
+    db.character(BUYER, &uncustodied.to_string(), WORLD).await;
+    assert!(matches!(
+        read(other, uncustodied).await,
+        Err(Error::Unavailable)
+    ));
+
+    db.exec(
+        "DELETE FROM account_character_snapshots WHERE account_id=$1::uuid",
+        &[BUYER],
+    )
+    .await;
+    assert!(matches!(read(other, character).await, Err(Error::Unavailable)));
+    assert!(matches!(
+        read(other, Uuid::now_v7()).await,
+        Err(Error::Unavailable)
+    ));
+    // None of the IDs can be classified without a current account snapshot.
+    assert!(matches!(
+        read(other, uncustodied).await,
+        Err(Error::Unavailable)
+    ));
+
+    db.exec("UPDATE account_character_feed SET complete_through=0", &[])
+        .await;
+    assert!(matches!(
+        read(owner, Uuid::now_v7()).await,
+        Err(Error::Unavailable)
+    ));
+    assert!(matches!(
+        read(owner, character).await,
+        Err(Error::Unavailable)
+    ));
+    db.exec(
+        "UPDATE account_character_feed SET complete_through=observed_at",
+        &[],
+    )
+    .await;
+
     db.pending_transfer(CHARACTER).await;
     assert!(matches!(
         read(owner, character).await,

@@ -664,8 +664,10 @@ async fn require_listed_collection_character(
     actor: Uuid,
     character: Uuid,
 ) -> Result<(), Error> {
-    // With a current roster under the feed lock, absence proves denial.
-    // A listed character still requires a qualified custody cut.
+    // G-11 (accepted rev. 4), §7: "A valid source empty baseline is distinct from unavailable."
+    // Collection's HTTP contract assigns 403 to refusals and 503 to unavailable sources.
+    // Both callers prove the roster current under the feed lock before treating absence as
+    // denial. A listed character still requires its independent custody cut (G-11 §8).
     let listed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM account_characters WHERE account_id=$1 AND character_id=$2)",
     )

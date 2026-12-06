@@ -46,6 +46,9 @@ test('Atlas reports appear in staff moderation and return decisions to their rep
     const staffDetail = new URL(staff.url()).pathname;
     const id = staffDetail.split('/').at(-1);
     await expect(staff.locator('main')).toContainText(report.text);
+    await expect(staff.locator('main').getByText(lang === 'pl' ? 'Błąd mapy' : 'Map error', {
+      exact: true,
+    })).toBeVisible();
     const moderation = 'form:has(input[value=moderate])';
     const statusOptions = staff.locator(`${moderation} select[name=status] option`);
     expect(await statusOptions.evaluateAll(options => options.map(option => option.value))).toEqual([

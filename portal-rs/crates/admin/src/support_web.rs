@@ -869,7 +869,7 @@ async fn render_record(
         body.push_str(&format!(
             "<dl><dt>{}</dt><dd>{}</dd>",
             text(lang, "category"),
-            escape(&report.category),
+            escape(&text(lang, &format!("report-category-{}", report.category))),
         ));
         if let Some(publication) = report.map_publication {
             body.push_str(&format!(
