@@ -12,17 +12,15 @@ type CommandResponse = Result<Response, StatusCode>;
 const ROOT: &str = "/console/commands";
 
 pub(super) fn routes(enabled: bool, pool: PgPool, channel: &StoredChannel) -> Router {
-    Router::new()
-        .route(ROOT, get(index).post(preview))
-        .route("/console/commands/{id}", get(detail).post(advance))
-        .route("/console/commands/{id}/sudo", axum::routing::post(sudo))
-        .layer(DefaultBodyLimit::max(256 * 1024))
-        .with_state(Commands::new(
-            pool,
-            channel.store.clone(),
-            channel.signer.clone(),
-            enabled,
-        ))
+    let state = Commands::new(pool, channel.store.clone(), channel.signer.clone(), enabled);
+    super::character_actions::routes(&state).merge(
+        Router::new()
+            .route(ROOT, get(index).post(preview))
+            .route("/console/commands/{id}", get(detail).post(advance))
+            .route("/console/commands/{id}/sudo", axum::routing::post(sudo))
+            .layer(DefaultBodyLimit::max(256 * 1024))
+            .with_state(state),
+    )
 }
 
 pub(super) async fn visible(pool: &PgPool, context: CheckContext) -> bool {
@@ -44,7 +42,7 @@ pub(super) async fn visible(pool: &PgPool, context: CheckContext) -> bool {
     false
 }
 
-async fn can_access(
+pub(super) async fn can_access(
     auth: &rbac::Authorizer<web::PortalIdentity>,
     context: CheckContext,
     op: &control::catalog::GameOperation,
@@ -127,7 +125,7 @@ impl Detail {
     }
 }
 
-async fn csrf(session: &BrowserSession) -> Result<String, StatusCode> {
+pub(super) async fn csrf(session: &BrowserSession) -> Result<String, StatusCode> {
     session
         .csrf_token()
         .await
@@ -277,6 +275,7 @@ async fn render_detail(
         .fetch_one(&state.pool)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut receipt_status = None;
         if !refused {
             result = state
                 .store
@@ -286,6 +285,7 @@ async fn render_detail(
                 .into_iter()
                 .next()
                 .map(|row| {
+                    receipt_status = Some(row.status);
                     pretty(&serde_json::json!({
                         "result": row.payload.get("result"),
                         "progress": row.payload.get("progress"),
@@ -297,6 +297,12 @@ async fn render_detail(
         }
         let key = if refused {
             "commands-result-refused".into()
+        } else if control::commands::CHARACTER_ACTIONS.contains(&op.name) {
+            dispatched_status(
+                request.status,
+                receipt_status,
+                request.expires_at <= time::OffsetDateTime::now_utc(),
+            )
         } else {
             format!(
                 "commands-status-{}",
@@ -342,6 +348,26 @@ async fn render_detail(
         *response.status_mut() = status(&error);
     }
     Ok(response)
+}
+
+fn dispatched_status(
+    status: control::Status,
+    receipt: Option<control::Status>,
+    past_expiry: bool,
+) -> String {
+    use control::Status::*;
+    let displayed = match receipt {
+        Some(Succeeded | Failed | Rejected | Cancelled) => receipt,
+        Some(Expired) => None,
+        _ if past_expiry || status == Expired => None,
+        Some(Accepted | InProgress) => receipt,
+        _ if status == Queued || status == Delivered => Some(status),
+        _ => None,
+    };
+    displayed.map_or_else(
+        || "commands-outcome-unknown".into(),
+        |status| format!("commands-status-{}", status.as_str().replace('_', "-")),
+    )
 }
 
 fn pretty(value: &impl serde::Serialize) -> Result<String, StatusCode> {
@@ -475,11 +501,11 @@ async fn sudo(
     Ok(receipt_redirect(id, lang))
 }
 
-fn receipt_redirect(id: Uuid, lang: &str) -> Response {
+pub(super) fn receipt_redirect(id: Uuid, lang: &str) -> Response {
     Redirect::to(&format!("{ROOT}/{id}?lang={lang}")).into_response()
 }
 
-fn status(error: &CommandError) -> StatusCode {
+pub(super) fn status(error: &CommandError) -> StatusCode {
     use control::Error as C;
     match error {
         CommandError::Store(C::Disabled | C::NotFound) => StatusCode::NOT_FOUND,
@@ -493,7 +519,7 @@ fn status(error: &CommandError) -> StatusCode {
     }
 }
 
-fn error_key(error: &CommandError) -> &'static str {
+pub(super) fn error_key(error: &CommandError) -> &'static str {
     match error {
         CommandError::Sudo => "commands-sudo-required",
         CommandError::Expired => "commands-status-expired",
@@ -507,6 +533,27 @@ fn error_key(error: &CommandError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adm2_character_actions_timeout_requires_receipt_for_success() {
+        use control::Status::*;
+        for (status, receipt) in [
+            (Expired, None),
+            (Delivered, None),
+            (InProgress, Some(InProgress)),
+            (Succeeded, None),
+            (Expired, Some(Expired)),
+        ] {
+            assert_eq!(
+                dispatched_status(status, receipt, true),
+                "commands-outcome-unknown"
+            );
+        }
+        assert_eq!(
+            dispatched_status(Succeeded, Some(Succeeded), true),
+            "commands-status-succeeded"
+        );
+    }
 
     #[test]
     fn adm2_commands_browser_confirmation_and_approval_forms_decode()

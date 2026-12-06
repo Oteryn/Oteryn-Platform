@@ -79,6 +79,45 @@ impl Commands {
             .ok_or(Error::Disabled)
     }
 
+    pub(crate) async fn character_agent<'e>(
+        &self,
+        executor: impl sqlx::PgExecutor<'e>,
+        world: &str,
+    ) -> Result<Option<Agent>, Error> {
+        let mut owners = sqlx::query_as::<_, Agent>(
+            "SELECT *, (last_seen_at>clock_timestamp()-interval '30 seconds'
+                AND last_seen_at<=clock_timestamp()) AS connected
+             FROM admin_control_agents WHERE $1=ANY(served_worlds)
+             ORDER BY owner_epoch DESC LIMIT 2",
+        )
+        .bind(world)
+        .fetch_all(executor)
+        .await?
+        .into_iter();
+        let Some(owner) = owners.next() else {
+            return Ok(None);
+        };
+        if !owner.connected
+            || owners
+                .next()
+                .is_some_and(|other| other.owner_epoch == owner.owner_epoch)
+        {
+            return Ok(None);
+        }
+        let bindings =
+            crate::control_http::configured_bindings().map_err(|_| Error::Unavailable)?;
+        Ok(bindings
+            .iter()
+            .any(|binding| {
+                binding.agent_id == owner.agent_id
+                    && binding.allows_agent_scope(&owner)
+                    && binding
+                        .current_result_key(OffsetDateTime::now_utc().unix_timestamp())
+                        .is_some()
+            })
+            .then_some(owner))
+    }
+
     pub fn authorizer(&self) -> rbac::Authorizer<web::PortalIdentity> {
         rbac::Authorizer::new(
             self.pool.clone(),
@@ -267,6 +306,17 @@ impl Commands {
             .transpose()
             .map_err(|_| Error::InvalidInput)?
             .unwrap_or(id);
+        if CHARACTER_ACTIONS.contains(&op.name) {
+            ownership_lock(tx, true).await?;
+            let world = world_id.as_deref().ok_or(Error::InvalidInput)?;
+            let owner = self.character_agent(&mut **tx, world).await?;
+            if !owner
+                .as_ref()
+                .is_some_and(|agent| offers_character_action(agent, op))
+            {
+                return Err(Error::Unavailable.into());
+            }
+        }
         let envelope = signer::RequestEnvelope {
             contract: "oteryn.admin-control.v1".into(),
             request_id: id,
@@ -367,6 +417,17 @@ impl Intent {
     }
 }
 
+pub(crate) const CHARACTER_ACTIONS: [&str; 3] =
+    ["player.kick", "player.message", "player.teleport"];
+
+pub(crate) fn offers_character_action(agent: &Agent, op: &catalog::GameOperation) -> bool {
+    agent.advertised_operations.iter().any(|advertised| {
+        advertised.operation == op.name
+            && advertised.operation_version == catalog::PHASE2_VERSION
+            && advertised.kind == Kind::Command
+    })
+}
+
 pub(crate) fn permissions(op: &catalog::GameOperation) -> Result<[Permission; 2], Error> {
     Ok([
         Permission::Access,
@@ -382,7 +443,7 @@ pub(crate) fn definitions() -> impl Iterator<Item = &'static catalog::GameOperat
     })
 }
 
-fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Value, Error> {
+pub(crate) fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Value, Error> {
     if raw.len() > 65_536 || !canonical::valid_object(raw.as_bytes(), 32) {
         return Err(Error::InvalidInput);
     }
@@ -400,7 +461,7 @@ fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Value, Error> 
     Ok(params)
 }
 
-fn validate_target(
+pub(crate) fn validate_target(
     op: &catalog::GameOperation,
     target: &Target,
     params: &Value,

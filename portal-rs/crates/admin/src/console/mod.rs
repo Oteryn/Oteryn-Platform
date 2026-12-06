@@ -12,6 +12,7 @@ mod locale;
 mod projection;
 mod sanctions;
 pub use remediation::Selection as RemediationSelection;
+mod character_actions;
 mod commands;
 mod remediation;
 mod stored;
