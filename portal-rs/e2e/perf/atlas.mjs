@@ -1,11 +1,131 @@
-import { chromium } from '@playwright/test';
+import { execFile } from 'node:child_process';
+import { X509Certificate } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { budgets } from './evaluate.mjs';
 
-export async function measureAtlas(origin, { coldTrials, frames }) {
+const exec = promisify(execFile);
+
+// Chromium on Linux uses the NSS shared database for locally trusted roots.
+export async function atlasBrowserEnv(caFile, directory) {
+  if (!caFile) return process.env;
+  if (process.platform !== 'linux') throw new Error('Atlas private CA requires Linux Chromium');
+  const pem = await readFile(caFile, 'utf8');
+  const certificates = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
+  if (!certificates?.length) throw new Error('Atlas CA file contains no certificates');
+  const db = join(directory, '.pki', 'nssdb');
+  await mkdir(db, { recursive: true, mode: 0o700 });
+  await exec('certutil', ['-N', '-d', `sql:${db}`, '--empty-password']);
+  for (const [index, pem] of certificates.entries()) {
+    if (!new X509Certificate(pem).ca) throw new Error('Atlas CA file contains a non-CA certificate');
+    const file = join(directory, `ca-${index}.pem`);
+    await writeFile(file, pem, { mode: 0o600 });
+    await exec('certutil', ['-A', '-d', `sql:${db}`, '-n', `atlas-ca-${index}`, '-t', 'C,,', '-i', file]);
+  }
+  return { ...process.env, HOME: directory, XDG_DATA_HOME: join(directory, '.local', 'share') };
+}
+
+const frameMark = 'atlas-perf-frame';
+const redrawnFrameMark = 'atlas-perf-redrawn-frame';
+
+export function frameWork(events, minimum) {
+  const marks = events.filter(event => event.cat === 'blink.user_timing' &&
+    (event.name === frameMark || event.name === redrawnFrameMark))
+    .sort((a, b) => a.ts - b.ts);
+  if (marks.length <= minimum) throw new Error('Incomplete Atlas frame trace');
+  const { pid, tid } = marks[0];
+  const tasks = events.filter(event => event.pid === pid && event.tid === tid &&
+    event.name === 'RunTask' && event.ph === 'X').sort((a, b) => a.ts - b.ts);
+  if (!tasks.length) throw new Error('Missing Atlas main-thread tasks');
+  let first = 0;
+  const samples = [];
+  for (let index = 1; index < marks.length; index++) {
+    const { ts: end, name } = marks[index];
+    // Include every input frame and any later frame with an asynchronous redraw.
+    if (index > minimum && name !== redrawnFrameMark) continue;
+    const start = marks[index - 1].ts;
+    while (first < tasks.length && tasks[first].ts + tasks[first].dur <= start) first++;
+    let work = 0;
+    let covered = start;
+    for (let i = first; i < tasks.length && tasks[i].ts < end; i++) {
+      const task = tasks[i];
+      const until = Math.min(end, task.ts + task.dur);
+      work += Math.max(0, until - Math.max(covered, task.ts));
+      covered = Math.max(covered, until);
+    }
+    samples.push(work / 1000);
+  }
+  return samples;
+}
+
+async function measurePan(page, cdp, frames) {
+  const events = [];
+  cdp.on('Tracing.dataCollected', ({ value }) => {
+    for (const event of value) events.push(event);
+  });
+  const completed = new Promise(resolve => cdp.once('Tracing.tracingComplete', resolve));
+  await cdp.send('Tracing.start', { categories: 'devtools.timeline,disabled-by-default-devtools.timeline,blink.user_timing' });
+  try {
+    await page.evaluate(async ({ frames, frameMark, redrawnFrameMark }) => {
+      const { atlasPerf } = window;
+      const view = document.getElementById('atlas');
+      const { manifests, floor, x, y } = JSON.parse(view.dataset.map);
+      const { bounds } = manifests.find(m => m.floor === floor);
+      const controls = [
+        document.getElementById(x - bounds.min_x > bounds.max_x - x ? 'west' : 'east'),
+        document.getElementById(y - bounds.min_y > bounds.max_y - y ? 'north' : 'south'),
+      ];
+      atlasPerf.tilesBeforePan = atlasPerf.drawnTiles.size;
+      atlasPerf.sampling = true;
+      await new Promise((resolve, reject) => {
+        let frame = 0;
+        function sample() {
+          performance.mark(atlasPerf.redrawn ? redrawnFrameMark : frameMark);
+          atlasPerf.redrawn = false;
+          if (frame < frames) {
+            const previousDraws = atlasPerf.tileDraws;
+            controls[frame % controls.length].click();
+            if (atlasPerf.tileDraws === previousDraws) {
+              reject(new Error('Pan did not draw a tile'));
+              return;
+            }
+          }
+          if (++frame === frames + 1) resolve();
+          if (atlasPerf.sampling) requestAnimationFrame(sample);
+        }
+        requestAnimationFrame(sample);
+      });
+    }, { frames, frameMark, redrawnFrameMark });
+    // Tile loads and their redraws may outlive the last pan input.
+    await page.waitForFunction(() => {
+      const perf = window.atlasPerf;
+      return perf.pendingImages === 0 && perf.drawnTiles.size > perf.tilesBeforePan;
+    }, undefined, { timeout: 30_000 });
+    await page.evaluate(async () => {
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+      window.atlasPerf.sampling = false;
+    });
+  } finally {
+    await cdp.send('Tracing.end');
+    await completed;
+  }
+  return frameWork(events, frames);
+}
+
+export async function measureAtlas({ origin, caFile }, { coldTrials, frames }) {
   const firstFrames = [];
   const cpuFrames = [];
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH });
+  const { chromium } = await import('@playwright/test');
+  const directory = caFile && await mkdtemp(join(tmpdir(), 'atlas-perf-'));
+  let browser;
   try {
+    browser = await chromium.launch({
+      executablePath: process.env.CHROMIUM_PATH,
+      env: await atlasBrowserEnv(caFile, directory),
+    });
     for (let trial = 0; trial < coldTrials; trial++) {
       const context = await browser.newContext({
         viewport: { width: 1280, height: 720 },
@@ -24,12 +144,34 @@ export async function measureAtlas(origin, { coldTrials, frames }) {
         });
         await page.addInitScript(() => {
           const drawImage = CanvasRenderingContext2D.prototype.drawImage;
-          window.atlasPerf = { tileDraws: 0, firstFrame: null };
+          window.atlasPerf = { drawnTiles: new Set(), tileDraws: 0, firstFrame: null, pendingImages: 0 };
+          const fillRect = CanvasRenderingContext2D.prototype.fillRect;
+          CanvasRenderingContext2D.prototype.fillRect = function (...args) {
+            if (window.atlasPerf.sampling && this.canvas.closest('#atlas')) window.atlasPerf.redrawn = true;
+            return fillRect.apply(this, args);
+          };
+          const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+          Object.defineProperty(HTMLImageElement.prototype, 'src', {
+            ...src,
+            set(value) {
+              window.atlasPerf.pendingImages++;
+              const complete = () => {
+                this.removeEventListener('load', complete);
+                this.removeEventListener('error', complete);
+                window.atlasPerf.pendingImages--;
+              };
+              this.addEventListener('load', complete);
+              this.addEventListener('error', complete);
+              src.set.call(this, value);
+            },
+          });
           CanvasRenderingContext2D.prototype.drawImage = function (image, ...args) {
             const result = drawImage.call(this, image, ...args);
             if (this.canvas.closest('#atlas') && image instanceof HTMLImageElement &&
                 new URL(image.currentSrc || image.src).pathname.startsWith('/atlas/tiles/')) {
-              if (++window.atlasPerf.tileDraws === 1) {
+              const first = ++window.atlasPerf.tileDraws === 1;
+              window.atlasPerf.drawnTiles.add(image.currentSrc || image.src);
+              if (first) {
                 // An intervening rendering opportunity follows the first tile draw.
                 requestAnimationFrame(() => requestAnimationFrame((now) => {
                   window.atlasPerf.firstFrame = now;
@@ -43,23 +185,11 @@ export async function measureAtlas(origin, { coldTrials, frames }) {
         if (response?.status() !== 200 || response.request().redirectedFrom()) {
           throw new Error('Atlas overview did not return HTTP 200 directly');
         }
-        await page.waitForFunction(() => Number.isFinite(window.atlasPerf?.firstFrame), { timeout: 30_000 });
+        await page.waitForFunction(() => Number.isFinite(window.atlasPerf?.firstFrame), undefined, { timeout: 30_000 });
         firstFrames.push(await page.evaluate(() => window.atlasPerf.firstFrame));
         if (trial === coldTrials - 1) {
           await page.waitForLoadState('networkidle', { timeout: 30_000 });
-          cpuFrames.push(...await page.evaluate(async (count) => {
-            const samples = [];
-            const buttons = ['east', 'west', 'north', 'south'].map((id) => document.getElementById(id));
-            for (let i = 0; i < count; i++) {
-              await new Promise(requestAnimationFrame);
-              const previous = window.atlasPerf.tileDraws;
-              const started = performance.now();
-              buttons[i % buttons.length].click();
-              samples.push(performance.now() - started);
-              if (window.atlasPerf.tileDraws === previous) throw new Error('Pan did not draw a tile');
-            }
-            return samples;
-          }, frames));
+          cpuFrames.push(...await measurePan(page, cdp, frames));
         }
       } finally {
         await context.close();
@@ -67,6 +197,10 @@ export async function measureAtlas(origin, { coldTrials, frames }) {
     }
     return { firstFrames, cpuFrames, chromium: browser.version() };
   } finally {
-    await browser.close();
+    try {
+      await browser?.close();
+    } finally {
+      if (directory) await rm(directory, { recursive: true, force: true });
+    }
   }
 }

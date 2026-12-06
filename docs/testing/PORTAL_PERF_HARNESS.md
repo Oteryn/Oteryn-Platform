@@ -17,7 +17,7 @@ Create a private JSON run file outside the checkout. Use absolute paths for fixt
 | Run file key | Value |
 | --- | --- |
 | `fixtureRevision`, `goRevision`, `referenceMachine`, `contentChange` | Non-sensitive identifiers referring to the recorded staging inputs and reference machine. |
-| `public` | HTTP target object with bare `origin` and optional `caFile`. Used for localized home, worlds, loot calculator and Atlas. |
+| `public` | HTTP target object with bare `origin` and optional `caFile`. Used for localized home, worlds, loot calculator and Atlas. Atlas private CA runs require Linux Chromium and NSS `certutil` (the `libnss3-tools` package on Debian/Ubuntu). Supply PEM CA certificates. Chromium imports them into a temporary trust database and validates HTTPS normally. |
 | `internal` | Object with `target` (bare HTTPS `origin`, `caFile`, `certFile`, `keyFile`) and `routes` (array of route objects). |
 | `gateway` | Object with `target`, `goTarget` (HTTP target objects) and `routes` (matched protocol-2 login scenarios, supplied once and used on both gateways). |
 | `publicRps`, `toolsRps`, `expectedInternalRps`, `gatewayRps` | Positive aggregate rates in requests/s. Each group runs separately. |
@@ -37,7 +37,7 @@ The command creates a new output directory with `report.json` and `report.md`. I
 ## Measurement details
 
 - HTTP timings use a monotonic clock from dispatch until the full body is received. Each group warms up each route five times, then dispatches at the scheduled open-loop rate with keep-alive connections and a 10-second request deadline. Latency does not control the next dispatch. A missed dispatch schedule, saturated generator, rate-limit response, or unexpected response fails the run. Compare per-route percentiles so a fast route cannot mask a slow one.
-- Cold Atlas uses a fresh Chromium context per trial with browser cache disabled and download shaped to 50 Mbit/s. The probe waits for the overview canvas to draw a real Atlas tile, then records the second animation-frame timestamp relative to navigation start so there was an intervening opportunity to paint. This is a cold browser-cache measurement. CPU frame samples time the synchronous pan handler and canvas drawing calls from one pan per animation frame after initial tile loading. Each sample must draw an Atlas tile. The CPU measurement excludes compositor and GPU execution.
+- Cold Atlas uses a fresh Chromium context per trial with browser cache disabled and download shaped to 50 Mbit/s. The probe waits for the overview canvas to draw a real Atlas tile, then records the second animation-frame timestamp relative to navigation start so there was an intervening opportunity to paint. This is a cold browser-cache measurement. CPU frame samples sum Chromium main-thread task time between animation frames during a pan across uncached tiles, including later frames with image-triggered redraws. The pan must draw a newly loaded Atlas tile. Samples include asynchronous redraw and main-thread rendering work and exclude compositor and GPU execution.
 - The incremental build measures wall-clock time from spawning the build command through successful exit. The warm-state preparation time is excluded. Each cold first frame and incremental build trial must satisfy its absolute budget, so these gates use the maximum while also reporting both percentiles.
 - Percentiles use nearest rank (`ceil(p × sample count)`). Absolute thresholds are strict. The Go comparison permits equality and uses the measured Go p99 for each matching scenario.
 

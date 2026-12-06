@@ -27,6 +27,24 @@ async fn flag_off_hides_route() -> TestResult {
     Ok(())
 }
 
+struct PublishedWikiNpc;
+
+impl WikiLinks for PublishedWikiNpc {
+    fn visible_keys<'a>(
+        &'a self,
+        kind: &'a str,
+        keys: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = HashSet<String>> + Send + 'a>> {
+        Box::pin(async move {
+            assert_eq!(kind, "npcs");
+            keys.iter()
+                .filter(|key| **key == "catalog-npc")
+                .map(|key| (*key).to_owned())
+                .collect()
+        })
+    }
+}
+
 #[tokio::test]
 async fn postgres_viewer_routes() -> TestResult {
     let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
@@ -153,7 +171,30 @@ async fn postgres_viewer_routes() -> TestResult {
             sha256: format!("{:x}", Sha256::digest(bytes)),
         }],
     };
-    std::fs::write(target.join("manifest.json"), serde_json::to_vec(&m)?)?;
+    let manifest = FloorManifest {
+        tiles: m,
+        published_markers: vec![
+            NpcMarker {
+                entity_key: "public-npc".into(),
+                x: 108,
+                y: 200,
+                floor: 7,
+            },
+            NpcMarker {
+                entity_key: "catalog-npc".into(),
+                x: 110,
+                y: 200,
+                floor: 7,
+            },
+            NpcMarker {
+                entity_key: "hidden-npc".into(),
+                x: 109,
+                y: 200,
+                floor: 7,
+            },
+        ],
+    };
+    std::fs::write(target.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
     for lang in ["pl", "en"] {
         let r = app
             .clone()
@@ -176,8 +217,20 @@ async fn postgres_viewer_routes() -> TestResult {
         assert!(body.contains(&translate(lang, "controls")));
         assert!(body.contains(&translate(lang, "position")));
         assert!(body.contains("public-npc"));
+        assert!(body.contains("&#34;entity_key&#34;:&#34;public-npc&#34;,&#34;x&#34;:108"));
+        assert!(!body.contains("&#34;x&#34;:109"));
         assert!(!body.contains("hidden-npc"));
     }
+    let wiki: Arc<dyn WikiLinks> = Arc::new(PublishedWikiNpc);
+    let response = app
+        .clone()
+        .layer(Extension(wiki))
+        .oneshot(Request::get("/en/atlas?q=catalog-npc").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+    assert!(body.contains("&#34;entity_key&#34;:&#34;catalog-npc&#34;,&#34;x&#34;:110"));
+    assert!(!body.contains("hidden-npc"));
     let wiki_enabled = app.clone().layer(Extension(WikiEntityLinks(true)));
     for path in ["/en/atlas", "/pl/atlas/7/100/200"] {
         let response = wiki_enabled

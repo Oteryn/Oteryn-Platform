@@ -145,7 +145,8 @@ class OperationalAlertRules(unittest.TestCase):
              'A character command has been waiting for a Game receipt for more than 15 minutes.',
              triage),
             ('PortalNativeAdmissionRateLimited', 'warning', 'native-admission', {'job': 'portal'},
-             [('portal_native_admission_rate_limited' + portal, '0 1x2 0')],
+             [('portal_native_admission_refusals_total' + portal, '0 60 120 180 180x3'),
+              ('portal_native_admission_rate_limited' + portal, '0x6')],
              '3m', '4m', 'Native requests are repeatedly exceeding the shared issuer budget.', triage),
             ('PortalDiskSpaceLow', 'critical', 'disk',
              {'job': 'oracle_disk', 'fstype': 'ext4', 'mountpoint': '/'},
@@ -156,12 +157,17 @@ class OperationalAlertRules(unittest.TestCase):
              '6m', '7m', 'An Oracle filesystem has less than 10% space available.',
              'docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#read-status-and-isolate'),
             ('PortalPaymentWebhookFailures', 'critical', 'payments', {},
-             [('portal_http_requests_total' + webhook, '0+1x5 5x15'),
+             [('portal_payment_webhook_failures_total' + portal, '0+1x5 5x15'),
+              ('portal_http_requests_total' + webhook, '0+1x5 5x15'),
               ('portal_http_requests_total' + webhook.replace('5xx', '4xx'), '0+10x21')],
              '5m', '20m', 'The payment provider webhook is returning repeated server errors.',
              'docs/operations/PAYMENTS_SECURITY_FOUNDATION.md'),
             ('PortalContentImportFailed', 'warning', 'content', {'job': 'portal'},
              [('portal_content_import_failures_last_hour' + portal, '0 1x2 0')],
+             '3m', '4m', 'A world content validation or publication failed within the last hour.',
+             triage),
+            ('PortalContentImportFailed', 'warning', 'content', {'job': 'portal'},
+             [('portal_content_import_attempt_failed_last_hour' + portal, '0 1x2 0')],
              '3m', '4m', 'A world content validation or publication failed within the last hour.',
              triage),
             ('PortalCdnAssetUnavailable', 'warning', 'cdn', {'job': 'probe_http'},
@@ -187,6 +193,28 @@ class OperationalAlertRules(unittest.TestCase):
                 'alert_rule_test': [
                     {'eval_time': at, 'alertname': alert, 'exp_alerts': alerts}
                     for at, alerts in [('0m', []), (pending, []), (firing, [expected]), (recovered, [])]
+                ],
+            })
+
+        webhook_alert = 'PortalPaymentWebhookFailures'
+        expected_webhook = next(
+            test['alert_rule_test'][2]['exp_alerts']
+            for test in tests if test['alert_rule_test'][0]['alertname'] == webhook_alert
+        )
+        for initial_count, expected in [(3, expected_webhook), (0, [])]:
+            tests.append({
+                'interval': '1m',
+                'input_series': [
+                    {'series': 'portal_payment_webhook_failures_total' + portal,
+                     'values': f'{initial_count}x12'},
+                    {'series': 'portal_http_requests_total' + webhook,
+                     'values': '3+3x12'},
+                    {'series': 'portal_process_uptime_seconds' + portal,
+                     'values': '30+60x12'},
+                ],
+                'alert_rule_test': [
+                    {'eval_time': at, 'alertname': webhook_alert, 'exp_alerts': alerts}
+                    for at, alerts in [('1m', []), ('2m', expected), ('10m', [])]
                 ],
             })
 

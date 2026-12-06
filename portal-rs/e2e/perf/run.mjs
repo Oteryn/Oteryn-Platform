@@ -152,7 +152,7 @@ async function main() {
 
   try {
     const { measureAtlas } = await import('./atlas.mjs');
-    const atlas = await measureAtlas(config.public.origin, config);
+    const atlas = await measureAtlas(config.public, config);
     report.runner.chromium = atlas.chromium;
     record('atlas-first-frame', 'overview-en', atlas.firstFrames);
     record('atlas-cpu-frame', 'pan-en', atlas.cpuFrames);

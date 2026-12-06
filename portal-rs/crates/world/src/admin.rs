@@ -234,25 +234,35 @@ async fn stage_import<A: AccountStateReader + 'static>(
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     let page = prepare_import_page(&s, context, session, &headers).await?;
-    let config = import::pinned_game_config().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let result = validate_and_stage(&s, context, root, config).await?;
+    let result = match import::pinned_game_config() {
+        Ok(config) => validate_and_stage(&s, context, root, config).await,
+        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+    };
     Ok(render_import_result(page, result))
 }
 
 fn render_import_result(
     mut page: ImportPage,
-    result: Result<ImportReport, Vec<ImportIssue>>,
+    result: Result<Result<ImportReport, Vec<ImportIssue>>, StatusCode>,
 ) -> Response {
-    match result {
-        Ok(report) => {
+    let mut response = match result {
+        Ok(Ok(report)) => {
             page.staged = Some(report);
             oteryn_web::render(&page)
         }
-        Err(issues) => {
+        Ok(Err(issues)) => {
             page.issues = issues;
             oteryn_web::render_form_refusal(StatusCode::UNPROCESSABLE_ENTITY, &page)
         }
+        Err(status) => status.into_response(),
+    };
+    if response.status() == StatusCode::UNPROCESSABLE_ENTITY || response.status().is_server_error()
+    {
+        response
+            .extensions_mut()
+            .insert(oteryn_web::observability::OperationFailure::ContentImport);
     }
+    response
 }
 
 async fn validate_and_stage<A: AccountStateReader>(
@@ -1311,7 +1321,13 @@ mod pinned_import_tests {
         let result = validate_and_stage(&panel(pool), actor(), fixture("invalid"), config())
             .await
             .map_err(|status| format!("unexpected import status {status}"))?;
-        let response = render_import_result(ImportPage::new("en", String::new()), result);
+        let response = render_import_result(ImportPage::new("en", String::new()), Ok(result));
+        assert!(matches!(
+            response
+                .extensions()
+                .get::<oteryn_web::observability::OperationFailure>(),
+            Some(oteryn_web::observability::OperationFailure::ContentImport)
+        ));
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
         let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await?;
         let html = std::str::from_utf8(&body)?;
@@ -1320,6 +1336,21 @@ mod pinned_import_tests {
         assert!(html.contains("/payload/0/weight"));
         assert!(!html.contains("/admin/world?version="));
         Ok(())
+    }
+
+    #[test]
+    fn staging_error_marks_import_attempt_failed() {
+        let response = render_import_result(
+            ImportPage::new("en", String::new()),
+            Err(StatusCode::SERVICE_UNAVAILABLE),
+        );
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(matches!(
+            response
+                .extensions()
+                .get::<oteryn_web::observability::OperationFailure>(),
+            Some(oteryn_web::observability::OperationFailure::ContentImport)
+        ));
     }
 
     #[tokio::test]

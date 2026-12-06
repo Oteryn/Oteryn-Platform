@@ -430,6 +430,15 @@ fn vapid_authorization_is_a_verifiable_es256_jwt_for_the_endpoint_origin() -> Re
 }
 
 #[test]
+fn push_terminal_provider_rejection_is_a_delivery_outcome() -> Result<()> {
+    assert!(matches!(
+        provider_outcome(StatusCode::FORBIDDEN)?,
+        SendOutcome::Rejected
+    ));
+    Ok(())
+}
+
+#[test]
 fn push_retry_policy() -> Result<()> {
     for status in [StatusCode::NOT_FOUND, StatusCode::GONE] {
         assert!(matches!(provider_outcome(status)?, SendOutcome::Expired));
@@ -583,5 +592,49 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
     dispatch_due(&reminders, &sender).await?;
     dispatch_due(&reminders, &sender).await?;
     assert_eq!(sender.capture.0.lock().map_err(|_| denied())?.len(), 4);
+
+    // A terminal rejection must leave the next job in the same worker tick deliverable.
+    let (other, other_cookie, other_csrf) = account(pool, 'e').await?;
+    let other_endpoint = "https://fcm.googleapis.com/fcm/send/bazaar-gold";
+    assert_eq!(
+        request(
+            &app,
+            "POST",
+            &other_cookie,
+            &other_csrf,
+            ORIGIN,
+            subscription(other_endpoint)
+        )
+        .await?,
+        StatusCode::NO_CONTENT
+    );
+    let gold_listings: Vec<Uuid> = sqlx::query_scalar(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+         VALUES(uuidv7(),$1,'item','auction','gold',100,false,'active',clock_timestamp()+interval '3 minutes'),
+               (uuidv7(),$2,'character','auction','gold',100,false,'active',clock_timestamp()+interval '4 minutes')
+         RETURNING id",
+    )
+    .bind(owner)
+    .bind(other)
+    .fetch_all(pool)
+    .await?;
+    sender
+        .responses
+        .lock()
+        .map_err(|_| denied())?
+        .extend([StatusCode::FORBIDDEN, StatusCode::CREATED]);
+    dispatch_due(&reminders, &sender).await?;
+    let sent = sender.capture.0.lock().map_err(|_| denied())?.clone();
+    assert_eq!(sent.len(), 6);
+    assert_eq!(sent[4].0, endpoint);
+    assert_eq!(sent[5].0, other_endpoint);
+    for ((_, reference), listing) in sent[4..].iter().zip(gold_listings) {
+        let entity: String =
+            sqlx::query_scalar("SELECT entity_key FROM pd_scoped_reminders WHERE id=$1")
+                .bind(reference)
+                .fetch_one(pool)
+                .await?;
+        assert!(entity.starts_with(&format!("bazaar/{listing}/")));
+    }
     Ok(())
 }
