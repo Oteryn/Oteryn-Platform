@@ -150,6 +150,8 @@ struct Action {
 struct Page {
     lang: &'static str,
     audit_label: Option<String>,
+    watchlisted: Option<String>,
+    sensitive_history: bool,
     title: String,
     search: String,
     query_label: String,
@@ -268,6 +270,8 @@ impl Page {
     fn new(lang: &'static str) -> Self {
         Self {
             audit_label: None,
+            watchlisted: None,
+            sensitive_history: false,
             lang,
             title: text(lang, "title"),
             search: text(lang, "search"),
@@ -412,6 +416,10 @@ async fn detail<A: AccountStateReader, I: Accounts>(
         }
         Err(e) => return Err(e),
     };
+    if crate::console::integrity::watch_badge(&s.pool, context, &format!("account:{id}")).await {
+        page.watchlisted = Some(crate::console::text(page.lang, "integrity-watchlisted"));
+    }
+    page.sensitive_history = crate::console::integrity::sensitive_visible(&s.pool, context).await;
     page.characters_search = s.flags.characters;
     page.edit_fields = s
         .editable_fields(context, id)

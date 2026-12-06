@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>{% block title %}{% endblock %} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav class="op-row" aria-label="Integrity">
+    <a href="/console">Console</a>
+    <a href="/console/integrity">Cases</a>
+    <a href="/console/integrity/watchlist">Watchlist</a>
+  </nav>
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>

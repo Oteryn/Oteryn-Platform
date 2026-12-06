@@ -46,6 +46,7 @@ pub(crate) struct Commands {
     pub store: Store,
     pub signer: Option<(std::sync::Arc<signer::KeyRing>, String)>,
     enabled: bool,
+    console_admission: bool,
 }
 
 impl Commands {
@@ -60,7 +61,13 @@ impl Commands {
             store,
             signer,
             enabled,
+            console_admission: false,
         }
+    }
+
+    pub(crate) fn with_console_admission(mut self) -> Self {
+        self.console_admission = true;
+        self
     }
 
     pub fn enabled(&self) -> Result<(), Error> {
@@ -77,6 +84,33 @@ impl Commands {
             .operation(name, catalog::PHASE2_VERSION)
             .filter(|op| op.kind == signer::Kind::Command && op.minimum <= signer::RiskClass::R3)
             .ok_or(Error::Disabled)
+    }
+
+    pub(crate) async fn offered(
+        connection: &mut sqlx::PgConnection,
+        op: &catalog::GameOperation,
+        target: Option<&Target>,
+    ) -> Result<bool, Error> {
+        let world = target.and_then(|target| target.world_id.as_deref());
+        let node = target.and_then(|target| target.node_id.as_deref());
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM admin_control_agents a
+                WHERE a.last_seen_at > clock_timestamp()-interval '30 seconds'
+                  AND a.last_seen_at <= clock_timestamp()
+                  AND a.advertised_operations @> $1
+                  AND ($2::text IS NULL OR $2=ANY(a.served_worlds))
+                  AND ($3::text IS NULL OR $3=ANY(a.served_nodes))
+                  AND NOT EXISTS (SELECT 1 FROM admin_control_agents b
+                    WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch
+                      AND (CASE WHEN $2 IS NULL AND $3 IS NULL
+                        THEN a.served_worlds && b.served_worlds OR a.served_nodes && b.served_nodes
+                        ELSE $2=ANY(b.served_worlds) OR $3=ANY(b.served_nodes) END)))",
+        )
+        .bind(json!([{"operation":op.name,"operation_version":catalog::PHASE2_VERSION,"kind":"command"}]))
+        .bind(world)
+        .bind(node)
+        .fetch_one(connection)
+        .await?)
     }
 
     pub fn authorizer(&self) -> rbac::Authorizer<web::PortalIdentity> {
@@ -105,6 +139,7 @@ impl Commands {
         rbac::mutation_budget(&mut tx).await?;
         rbac::authorize_mutation(&mut tx, &[], &self.authorizer(), context, &permissions(op)?)
             .await?;
+        self.require_offer(&mut tx, op, &target).await?;
         sqlx::query(
             "INSERT INTO admin_control_command_intents (id,requester,operation,target,params)
             VALUES ($1,$2,$3,$4,$5)",
@@ -129,6 +164,25 @@ impl Commands {
         .await?;
         tx.commit().await?;
         Ok(id)
+    }
+
+    async fn require_offer(
+        &self,
+        tx: &mut Tx<'_>,
+        op: &catalog::GameOperation,
+        target: &Target,
+    ) -> Result<(), Error> {
+        if op.name == "sanction.ban.account" {
+            return Err(Error::Disabled);
+        }
+        if !self.console_admission {
+            return Ok(());
+        }
+        super::store::ownership_lock(tx, true).await?;
+        if self.signer.is_none() || !Self::offered(tx, op, Some(target)).await? {
+            return Err(Error::Conflict);
+        }
+        Ok(())
     }
 
     pub async fn intent(&self, id: Uuid) -> Result<Intent, Error> {
@@ -164,6 +218,7 @@ impl Commands {
             tx.commit().await?;
             return Ok(id);
         }
+        self.require_offer(&mut tx, op, &intent.target.0).await?;
         if let Action::Confirm(reason) = &action {
             validate_reason(reason, &intent.params)?;
         }

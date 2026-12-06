@@ -11,6 +11,8 @@ pub enum Permission {
     StatusIncidentUpdate,
     StatusIncidentResolve,
     StatusMaintenanceSchedule,
+    AdminIntegrityManage,
+    AdminIntegritySensitive,
     AdminAnalyticsView,
     AdminAnalyticsExport,
     ViewPortalErrors,
@@ -156,6 +158,8 @@ impl Permission {
         Self::StatusIncidentUpdate,
         Self::StatusIncidentResolve,
         Self::StatusMaintenanceSchedule,
+        Self::AdminIntegrityManage,
+        Self::AdminIntegritySensitive,
         Self::AdminAnalyticsView,
         Self::AdminAnalyticsExport,
         Self::ViewPortalErrors,
@@ -282,6 +286,8 @@ impl Permission {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::AdminIntegrityManage => "admin.integrity.manage",
+            Self::AdminIntegritySensitive => "admin.integrity.sensitive",
             Self::AdminAnalyticsView => "admin.analytics.view",
             Self::AdminAnalyticsExport => "admin.analytics.export",
             Self::ViewRateLimits => "admin.rate_limits.view",

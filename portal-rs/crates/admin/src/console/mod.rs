@@ -15,12 +15,14 @@ pub use remediation::Selection as RemediationSelection;
 mod commands;
 mod remediation;
 mod stored;
+mod typed_command;
 pub use stored::StoredChannel;
 mod alerts;
 mod analytics;
 mod character_creation;
 mod dashboard;
 mod database;
+pub(crate) mod integrity;
 mod monitoring;
 mod nodes;
 mod worlds;
@@ -451,6 +453,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     .map(|router| router.route_layer(axum::middleware::from_fn(locale::response_language)))
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
+    let integrity = integrity::routes(pool.clone(), enabled);
     let commands = commands::routes(enabled, pool.clone(), &channel);
     let reports = monitoring::routes(Console {
         enabled,
@@ -470,6 +473,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
         channel,
         pool,
     })
+    .merge(integrity)
     .merge(commands)
     .merge(reports)
 }
@@ -521,6 +525,9 @@ async fn landing<P: Permissions, C: Channel>(
         .first()
     {
         return Ok(Redirect::to(&report.url).into_response());
+    }
+    if links.is_empty() && integrity::visible(&s.pool, context, s.enabled).await {
+        return Ok(Redirect::to("/console/integrity").into_response());
     }
     let first = links.first().ok_or(Error::Denied)?;
     Ok(Redirect::to(&first.url).into_response())
@@ -791,6 +798,12 @@ async fn render<P: Permissions, C: Channel>(
         }
     }
     let mut nav = navigation(&s.permissions, context, language).await;
+    if integrity::visible(&s.pool, context, s.enabled).await {
+        nav.push(panels::Link {
+            url: "/console/integrity".to_owned(),
+            label: text(language, "integrity-title"),
+        });
+    }
     if commands::visible(&s.pool, context).await {
         nav.push(panels::Link {
             url: format!("/console/commands?lang={language}"),

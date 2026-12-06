@@ -46,6 +46,10 @@
 {% if let Some(id) = edit_target %}<p><a href="/admin/players/{{ id }}">{{ self.t("edit-return") }}</a></p>{% endif %}
 <ul>{% for row in accounts %}<li><a href="/admin/players/{{ row.id }}">{{ row.id }}</a></li>{% endfor %}</ul>
 {% if let Some(row) = account %}
+{% if let Some(label) = watchlisted %}<p class="op-badge">{{ label }}</p>{% endif %}
+{% if sensitive_history %}
+<a href="/console/integrity/accounts/{{ row.id }}">{% if lang == "pl" %}Chroniona historia logowań{% else %}Restricted login history{% endif %}</a>
+{% endif %}
 {% if let Some(label) = audit_label %}<a class="op-link" href="/admin/console/audit?lang={{ lang }}">{{ label }}</a>{% endif %}
 <section class="op-stack"><h2>{{ row.id }}</h2><dl><dt>{{ status }}</dt><dd>{{ row.status }}</dd><dt>{{ locale }}</dt><dd>{{ row.locale }}</dd><dt>{{ verified }}</dt><dd>{% if row.email_verified %}{{ yes }}{% else %}{{ no }}{% endif %}</dd></dl></section>
 {% if !edit_fields.is_empty() %}

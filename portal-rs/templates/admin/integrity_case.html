@@ -1,0 +1,49 @@
+{% extends "admin/integrity_layout.html" %}
+{% block title %}Integrity case{% endblock %}
+{% block content %}
+<h1>{{ case.subject }}</h1>
+<p>Case {{ case.id }}</p>
+<p>{{ case.summary }}</p>
+<p>Assignee {% if let Some(assignee) = case.assignee %}{{ assignee }}{% else %}Unassigned{% endif %}</p>
+{% if let Some(account) = self.account() %}
+<p><a href="/admin/players/{{ account }}">Platform account and sanctions</a> ·
+<a href="/console/integrity/accounts/{{ account }}">Restricted login history</a></p>
+{% else %}
+<p><a href="/admin/console/sanctions">Game sanction reviews</a> ·
+<a href="/admin/console/enforcement">Game character enforcement</a></p>
+{% endif %}
+{% if let Some(outcome) = case.outcome %}
+<h2>Closed</h2>
+<p>{{ outcome }}</p>
+{% else %}
+<h2>Open</h2>
+<form class="op-row" method="post">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <label>Assignee UUID <input name="assignee" required></label>
+  <button class="op-button" name="action" value="assign">Assign</button>
+</form>
+<form class="op-stack" method="post">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <label>Entry type <select name="kind">
+    <option value="note">Note</option>
+    <option value="character">Character ID</option>
+    <option value="account">Account UUID</option>
+    <option value="world">World ID</option>
+    <option value="receipt">Command receipt ID</option>
+    <option value="analytics">Analytics query link</option>
+  </select></label>
+  <label>Note, reference or link <textarea name="value" required maxlength="2000"></textarea></label>
+  <button class="op-button" name="action" value="entry">Add entry</button>
+</form>
+<form class="op-stack" method="post">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <label>Outcome <textarea name="outcome" required maxlength="2000"></textarea></label>
+  <button class="op-button" name="action" value="close">Close case</button>
+</form>
+{% endif %}
+<h2>Notes and evidence</h2>
+<ul>{% for entry in entries %}
+  <li>{{ entry.created_at }} · {{ entry.actor }} ·
+  {% if entry.kind == "note" %}{{ entry.value }}{% else %}<a href="{{ entry.link() }}">{{ entry.kind }} · {{ entry.value }}</a>{% endif %}</li>
+{% else %}<li>No entries</li>{% endfor %}</ul>
+{% endblock %}

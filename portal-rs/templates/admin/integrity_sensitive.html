@@ -1,0 +1,17 @@
+{% extends "admin/integrity_layout.html" %}
+{% block title %}Restricted login history{% endblock %}
+{% block content %}
+<h1>Restricted login history</h1>
+<p>Account <a href="/admin/players/{{ account }}">{{ account }}</a></p>
+{% if let Some(id) = case_id %}
+<p>Open <a href="/console/integrity/cases/{{ id }}">case {{ id }}</a></p>
+{% else %}<p>Open an integrity case for this account to reveal IP and device values.</p>{% endif %}
+<table>
+<thead><tr><th scope="col">Login time</th><th scope="col">IP</th><th scope="col">Device</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr><td>{{ row.created_at }}</td><td>{{ self.display(row.ip.as_deref()) }}</td><td>{{ self.display(row.device.as_deref()) }}</td></tr>
+{% else %}<tr><td colspan="3">No login history</td></tr>{% endfor %}
+</tbody>
+</table>
+{% endblock %}

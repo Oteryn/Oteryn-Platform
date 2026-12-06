@@ -235,3 +235,11 @@ HTTPS origin, and the PLN package catalogue are valid. An enabled native
 sandbox keeps precedence in testing and preprod. The Stripe webhook uses
 `Stripe-Signature` on the same path as the sandbox webhook and has its own
 flag and file-based signing secret. See [Stripe setup](payments-stripe.md).
+
+### ADM2 integrity cases
+
+Both `PORTAL_ADMIN_CONTROL_ENABLED` and `OTERYN_ADMIN_CONSOLE` must be enabled.
+`admin.integrity.manage` grants case and watchlist access.
+`admin.integrity.sensitive` separately grants audited account login history.
+IP and device values remain masked until an open case names that account.
+The migration adds permission keys without granting either permission.

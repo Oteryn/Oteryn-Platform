@@ -527,7 +527,14 @@ pub(crate) async fn page<B: Backend>(
     input
         .lang
         .get_or_insert_with(|| oteryn_web::negotiate(&headers).code().to_owned());
+    let character = input.character.clone();
     let mut page = view(&scoped, actor, input).await?;
+    if let Some(character) = character
+        && super::integrity::watch_badge(&state.pool, actor, &format!("character:{character}"))
+            .await
+    {
+        page.watchlisted = Some(super::text(lang, "integrity-watchlisted"));
+    }
     if state
         .check(actor, super::approvals::PERMISSION.as_str())
         .await

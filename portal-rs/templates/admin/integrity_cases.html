@@ -1,0 +1,30 @@
+{% extends "admin/integrity_layout.html" %}
+{% block title %}Integrity cases{% endblock %}
+{% block content %}
+<h1>Integrity cases</h1>
+<form class="op-row" method="get">
+  <label>State <select name="state">
+    <option value="">Any</option>
+    <option value="open"{% if filters.state.as_deref() == Some("open") %} selected{% endif %}>Open</option>
+    <option value="closed"{% if filters.state.as_deref() == Some("closed") %} selected{% endif %}>Closed</option>
+  </select></label>
+  <label>Assignee UUID <input name="assignee" value="{{ filters.assignee.as_deref().unwrap_or_default() }}"></label>
+  <label>Subject <input name="subject" value="{{ filters.subject.as_deref().unwrap_or_default() }}"></label>
+  <button class="op-button">Filter</button>
+</form>
+<ul>
+{% for row in rows %}
+  <li><a href="/console/integrity/cases/{{ row.id }}">{{ row.subject }} · {{ row.summary }}</a>
+    · {% if row.outcome.is_some() %}Closed{% else %}Open{% endif %}
+    {% if let Some(assignee) = row.assignee %} · {{ assignee }}{% endif %}</li>
+{% else %}<li>No matching cases</li>{% endfor %}
+</ul>
+{% if let Some(next) = next %}<a rel="next" href="?{{ next }}">Older cases</a>{% endif %}
+<h2>Open a case</h2>
+<form class="op-stack" method="post">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <label>Subject (account:UUID or character:ID) <input name="subject" required maxlength="138"></label>
+  <label>Summary <textarea name="summary" required maxlength="2000"></textarea></label>
+  <button class="op-button">Open case</button>
+</form>
+{% endblock %}

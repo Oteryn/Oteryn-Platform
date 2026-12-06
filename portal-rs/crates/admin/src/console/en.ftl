@@ -243,3 +243,13 @@ report-value-partial = Partial
 report-value-unknown = Unknown
 report-field-from = Range start (UTC)
 report-field-to = Range end (UTC)
+
+integrity-title = Integrity cases
+integrity-watchlisted = Watchlisted
+commands-typed-form = Typed command form
+commands-json-form = JSON command form
+commands-platform-ban = Account bans are managed in Platform
+commands-not-allowlisted = Operation is not in the configured allowlist
+commands-signer-unavailable = Command signing is unavailable
+commands-agent-unavailable = No connected owner advertises this operation
+commands-outcome-unknown = Outcome unknown
