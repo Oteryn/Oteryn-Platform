@@ -13,7 +13,7 @@ export const key = prefix => `${prefix}-${randomUUID()}`;
 export const stamp = minutes => new Date(Date.now() + minutes * 60_000).toISOString();
 export const localized = (lang, pl, en) => lang === 'pl' ? pl : en;
 
-export function binary(args, overrides = {}) {
+export function binary(args, overrides = {}, { includeStderr = false } = {}) {
  const executable = process.env.PORTAL_E2E_BINARY ||
    resolve(process.env.CARGO_TARGET_DIR || '../target', 'debug/oteryn-portal');
  const env = fixtureDatabaseEnv(undefined, overrides);
@@ -24,7 +24,8 @@ export function binary(args, overrides = {}) {
  } catch (error) {
   if (typeof error.status !== 'number') throw new Error('Could not run the local portal binary');
   const refusal = String(error.stderr).match(/^Publication refused: ([^\r\n]+)$/m)?.[1];
-  return { status: error.status, refusal };
+  const stderr = String(error.stderr).trim().replace(/postgres(?:ql)?:\/\/[^\s"']+/g, '[database URL redacted]');
+  return { status: error.status, refusal, ...(includeStderr && { stderr }) };
  }
 }
 

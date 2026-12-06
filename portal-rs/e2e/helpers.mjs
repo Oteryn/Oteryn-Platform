@@ -205,6 +205,24 @@ export async function logout(page,lang) {
  await ended;
  await page.waitForLoadState();
 }
+// Character directory reads return a definitive 404 once a fresh watermark
+// covers an unknown subject. Cold-projection tests need the watermark to expire.
+export async function waitForColdPublicProfiles() {
+  const db = pool();
+  try {
+    await expect.poll(async () => {
+      const { rows: [{ fresh }] } = await db.query(`SELECT EXISTS (
+        SELECT 1 FROM public_snapshots w JOIN public_projection_state s ON s.id=1 AND w.epoch=s.highest_epoch
+        WHERE w.family='character_profile' AND w.is_watermark AND w.subject=''
+          AND w.watermark BETWEEN floor(extract(epoch FROM statement_timestamp()))::bigint-29
+                              AND floor(extract(epoch FROM statement_timestamp()))::bigint+1
+      ) AS fresh`);
+      return fresh;
+    }, {timeout: 35_000, intervals: [1000]}).toBe(false);
+  } finally {
+    await db.end();
+  }
+}
 // Wiki entities and the portal search share the 30/minute WikiSearch policy.
 export async function waitForWikiBudget(target, needed=1, connectionString) {
   const path = new URL(target, 'https://localhost').pathname;

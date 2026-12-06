@@ -1,6 +1,6 @@
 import {uuid7} from '../game-sim-helpers.mjs';
 import {test, expect} from '../fixtures.mjs';
-import {waitForWikiBudget} from '../helpers.mjs';
+import {waitForColdPublicProfiles, waitForWikiBudget} from '../helpers.mjs';
 import {query} from '../staff-rbac-helpers.mjs';
 
 test('character search submits the name to the public profile lookup', async ({page}, info) => {
@@ -80,6 +80,7 @@ test('character history and comparison submit date filters and refuse cold proje
   const character = uuid7();
   const characterPath = `/${lang}/stats/characters/${character}/experience`;
   const comparePath = `/${lang}/stats/compare`;
+  await waitForColdPublicProfiles();
   for (const [path, initialStatus] of [[characterPath, 503], [comparePath, 200]]) {
     expect((await page.goto(path)).status()).toBe(initialStatus);
     const form = page.locator('main form[method=get]');

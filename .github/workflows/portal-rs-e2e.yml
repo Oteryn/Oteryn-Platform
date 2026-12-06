@@ -223,7 +223,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           node run.mjs "$PORTAL_E2E_SCRATCH/env.json" test --project="$PROJECT" --list --reporter=json > "$PORTAL_E2E_SCRATCH/full-list.json"
-          test_list="$PORTAL_E2E_SCRATCH/shard-files.txt"
+          test_list="$PORTAL_E2E_SCRATCH/shard-tests.txt"
           node shard-plan.mjs "$PROJECT" "$SHARD" < "$PORTAL_E2E_SCRATCH/full-list.json" > "$test_list"
           listed="$(node run.mjs "$PORTAL_E2E_SCRATCH/env.json" test --project="$PROJECT" --test-list "$test_list" --list | grep -oE '^Total: [0-9]+' | grep -oE '[0-9]+' || true)"
           echo "tests listed: $listed"

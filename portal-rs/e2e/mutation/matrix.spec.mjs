@@ -5891,7 +5891,7 @@ test('Bazaar report admits healthy foreign players while promotion refuses unava
     expect((await sendForm(page, complaint.url, { ...complaint.fields, _csrf: sellerToken })).status()).toBe(403);
     expect(await effects()).toEqual(baseline);
     const foreignComplaint = {
-      ...complaint.fields, id: randomUUID(), _csrf: unrelated.csrf,
+      ...complaint.fields, id: uuid7(), _csrf: unrelated.csrf,
     };
     expect((await sendForm(unrelated.screen, complaint.url, foreignComplaint)).status()).toBe(303);
     const foreignReported = {
@@ -5915,11 +5915,17 @@ test('Bazaar report admits healthy foreign players while promotion refuses unava
     expect((await sendForm(buyer.screen, complaint.url, complaint.fields)).status()).toBe(303);
     expect(await effects()).toEqual(reported);
 
-    expect((await page.goto(`/${lang}/account/bazaar/${lot.id}/promote`)).status()).toBe(200);
-    await expect(page.locator('main h2')).toHaveText(lang === 'pl' ? 'Wyróżnij ofertę' : 'Feature listing');
-    const promotion = await prepare(page, formSelector);
-    expect(promotion.fields.fee_revision).toBe(fee.fields.id);
-    expect(promotion.fields.amount).toBe('19');
+    const promotionUrl = new URL(`/${lang}/account/bazaar/${lot.id}/promote`, page.url()).href;
+    // The configured ledger cannot settle a promotion, so the owner must
+    // receive a refusal even when the listing has a current fee revision.
+    expect((await page.goto(promotionUrl)).status()).toBe(403);
+    await expect(page.locator('main form')).toHaveCount(0);
+    await expect(page.locator('main')).toContainText(lang === 'pl'
+      ? 'Nie masz uprawnień do wyświetlenia tej strony.' : 'You do not have permission to view this page.');
+    const promotion = {
+      url: promotionUrl,
+      fields: { _csrf: sellerToken, id: uuid7(), fee_revision: fee.fields.id, amount: '19' },
+    };
     await rejected({ page, ...promotion, snapshot: effects, baseline: reported });
     for (const { screen, csrf } of [buyer, unrelated]) {
       expect((await sendForm(screen, promotion.url, { ...promotion.fields, _csrf: csrf })).status()).toBe(403);
@@ -5931,11 +5937,9 @@ test('Bazaar report admits healthy foreign players while promotion refuses unava
       { name: 'wrong fee identifier type', patch: { fee_revision: 'text' } },
       { name: 'promotion identifier below the v7 boundary', patch: { id: '00000000-0000-0000-0000-000000000000' } },
     ] });
-    await submit(page, formSelector);
-    await expect(page.locator('main')).toContainText(lang === 'pl'
-      ? 'Nie masz uprawnień do wyświetlenia tej strony.' : 'You do not have permission to view this page.');
-    expect(await effects()).toEqual(reported);
     expect((await sendForm(page, promotion.url, promotion.fields)).status()).toBe(403);
+    expect(await effects()).toEqual(reported);
+    expect((await sendForm(page, promotion.url, promotion.fields)).status(), 'replaying a refused promotion').toBe(403);
     expect(await effects()).toEqual(reported);
     expect(await fees()).toEqual(revised);
   } finally {

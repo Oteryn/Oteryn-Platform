@@ -5,6 +5,7 @@ import { readFileSync, readdirSync, cpSync, mkdtempSync, rmSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reopenDownloadFixture, unpublishDownloads } from '../gameapi-helpers.mjs';
 import {
  test, expect, binary, editPath, key, labels, link, locales, localized as t,
  mainForm, refuse, request, send, stamp, submitForm, title, visit,
@@ -173,36 +174,49 @@ test('downloads CLI restricts publication and anonymous origin serves signed byt
   await request(anonymous.page, `${base}/metadata/9.root.json`, 'GET', 404);
   await request(anonymous.page, '/updates/invalid/policy-v1.json', 'GET', 400);
   const previous = await anonymous.page.request.get(policyUrl);
-  // The four browser projects share one disposable origin. An immutable signed
-  // fixture can open a given channel only once.
-  if (previous.status() === 404) {
-   const published = binary(command(admin.accountId), env);
-   expect(published.status, 'platform_admin publishes signed fixture').toBe(0);
-   expect(published.stdout).toMatch(/^Published [a-f0-9-]+/);
-  } else {
-   expect(previous.status()).toBe(200);
-   expect(await previous.body()).toEqual(policy);
-  }
-  expect(binary(command(admin.accountId), env)).toEqual({
-   status: 1, refusal: 'publication would replay or rewrite trusted history',
-  });
-  const files = readdirSync(`${dir}metadata`);
-  const mutable = 'no-store, no-transform';
-  const immutable = 'public, max-age=31536000, immutable, no-transform';
-  const checks = [
-   [policyUrl, policy, mutable],
-   [`${base}/targets/${hash}.channels/${channel}/policy-v1.json`, policy, immutable],
-  ];
-  for (const name of files) {
-   const bytes = readFileSync(`${dir}metadata/${name}`);
-   checks.push([`${base}/metadata/${name}`, bytes, name === 'timestamp.json' ? mutable : immutable]);
-   if (name.startsWith('1.')) checks.push([`${base}/metadata/${name.slice(2)}`, bytes, mutable]);
-  }
-  for (const [path, bytes, cache] of checks) {
-   const response = await request(anonymous.page, path, 'GET', 200);
-   expect(response.headers()['cache-control']).toBe(cache);
-   expect(response.headers()['content-type']).toBe('application/json');
-   expect(await response.body()).toEqual(bytes);
+  const wasClosed = previous.status() === 404;
+  try {
+   if (wasClosed) {
+    const db = pool();
+    let reopened;
+    try {
+     reopened = await reopenDownloadFixture(db, channel);
+    } finally {
+     await db.end();
+    }
+    if (!reopened) {
+     const published = binary(command(admin.accountId), env, { includeStderr: true });
+     expect(published.status, `platform_admin publishes signed fixture: ${published.stderr ?? ''}`).toBe(0);
+     expect(published.stdout).toMatch(/^Published [a-f0-9-]+/);
+    }
+   } else {
+    expect(previous.status()).toBe(200);
+    expect(await previous.body()).toEqual(policy);
+   }
+   expect(binary(command(admin.accountId), env)).toEqual({
+    status: 1, refusal: 'publication would replay or rewrite trusted history',
+   });
+   const files = readdirSync(`${dir}metadata`);
+   const mutable = 'no-store, no-transform';
+   const immutable = 'public, max-age=31536000, immutable, no-transform';
+   const checks = [
+    [policyUrl, policy, mutable],
+    [`${base}/targets/${hash}.channels/${channel}/policy-v1.json`, policy, immutable],
+   ];
+   for (const name of files) {
+    const bytes = readFileSync(`${dir}metadata/${name}`);
+    checks.push([`${base}/metadata/${name}`, bytes, name === 'timestamp.json' ? mutable : immutable]);
+    if (name.startsWith('1.')) checks.push([`${base}/metadata/${name.slice(2)}`, bytes, mutable]);
+   }
+   for (const [path, bytes, cache] of checks) {
+    const response = await request(anonymous.page, path, 'GET', 200);
+    expect(response.headers()['cache-control']).toBe(cache);
+    expect(response.headers()['content-type']).toBe('application/json');
+    expect(await response.body()).toEqual(bytes);
+   }
+  } finally {
+   // Later specs share the stable release but require beta to start unpublished.
+   if (channel === 'beta' && wasClosed) await unpublishDownloads([channel]);
   }
  }
 });

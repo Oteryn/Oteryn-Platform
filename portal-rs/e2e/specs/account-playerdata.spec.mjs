@@ -117,8 +117,14 @@ test('hunt owner filters, clears, opens, and compares sessions while sharing sta
   const compare = main.locator(`form[action="${target}/compare"]`);
   await compare.locator('[name=first]').selectOption(ids.first);
   await compare.locator('[name=second]').selectOption(ids.second);
-  await compare.getByRole('button').click();
-  await expect(page).toHaveURL(`${target}/compare?first=${ids.first}&second=${ids.second}`);
+  const comparison = `${target}/compare?first=${ids.first}&second=${ids.second}`;
+  const [response] = await Promise.all([
+    page.waitForResponse(response => response.request().isNavigationRequest() &&
+      new URL(response.url()).pathname === `${target}/compare`),
+    compare.getByRole('button').click(),
+  ]);
+  expect(response.status()).toBe(200);
+  await expect(page).toHaveURL(comparison);
   await expect(main.locator('article')).toHaveCount(2);
   await expect(main.locator('article').filter({hasText: ids.second}).locator('dd').filter({hasText: /^7200$/})).toHaveCount(1);
 

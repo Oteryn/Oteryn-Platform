@@ -3684,7 +3684,36 @@ async fn hunt_journal_reads_only_the_complete_owner_prefix() {
         .replace("1793836830", &(end - 30).to_string());
     assert_eq!(publish_segment(&app, &drop).await, StatusCode::OK);
     assert_eq!(publish_segment(&app, &segment).await, StatusCode::OK);
-    let hunts = read(account).await.unwrap();
+    let mut heartbeat = db.pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *heartbeat)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE account_character_feed SET complete_through=complete_through WHERE id=1")
+        .execute(&mut *heartbeat)
+        .await
+        .unwrap();
+    let pending_read = tokio::spawn(read(account));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the hunt read did not reach the ownership feed lock");
+    heartbeat.commit().await.unwrap();
+    let hunts = pending_read.await.unwrap().unwrap();
     let [hunt] = hunts.as_slice() else {
         panic!("one completed hunt expected")
     };

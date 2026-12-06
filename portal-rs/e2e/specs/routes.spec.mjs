@@ -1,6 +1,6 @@
 import {test,expect} from '../fixtures.mjs';
 import {routeRows as rows, routeCase} from '../matrix.mjs';
-import {register,login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
+import {login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
 import {actor, listing, publishFixturePortfolio} from '../game-sim-helpers.mjs';
 import {query, seededAccount, seededStaff} from '../staff-rbac-helpers.mjs';
@@ -21,7 +21,7 @@ async function verify(row, page, browser, info) {
  const playerRoute=row.actor==='player'||row.actor==='owner';
  const account=row.actor==='staff'||gmRoute
    ? await seededStaff(page, lang, gmRoute ? row.actor : 'platform_admin')
-   : playerRoute ? await register(page,lang) : undefined;
+   : playerRoute ? await seededAccount(lang) : undefined;
  if(playerRoute) await login(page,lang,account);
  const disabled=row.disabled && process.env[row.disabled.flag]==='false';
  const expectedStatus=disabled ? row.disabled.status : row.status;

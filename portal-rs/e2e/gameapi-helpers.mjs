@@ -56,15 +56,7 @@ export async function publishDownloads() {
     );
     expect(grants.rowCount).toBe(1);
     for (const channel of missing) {
-      // A channel closed by unpublishDownloads keeps its immutable release; the CLI
-      // refuses to replay it, so reopen the pointer to the stored fixture release.
-      const reopened = await db.query(
-        `UPDATE client_channels c SET active_publication_id=(
-           SELECT r.id FROM client_releases r WHERE r.channel_id=c.id AND r.release_id='rel-a'
-           ORDER BY r.policy_revision DESC LIMIT 1)
-         WHERE c.name=$1 AND EXISTS (SELECT 1 FROM client_releases r WHERE r.channel_id=c.id AND r.release_id='rel-a')
-         RETURNING c.id`, [channel]);
-      if (reopened.rowCount > 0) continue;
+      if (await reopenDownloadFixture(db, channel)) continue;
       const dir = path.join(portal, 'crates/downloads/tests/fixtures/origin-v1', channel);
       binary(['downloads-publish', '--channel', channel, '--actor', publisher.accountId, '--dir', dir], {
         [`OTERYN_DOWNLOADS_ROOT_${channel.toUpperCase()}`]: path.join(dir, 'metadata/1.root.json'),
@@ -74,6 +66,18 @@ export async function publishDownloads() {
   } finally {
     await db.end();
   }
+}
+
+// Closing a channel preserves immutable publication history. Reactivate the
+// stored fixture so a subsequent browser test does not replay signed versions.
+export async function reopenDownloadFixture(db, channel) {
+  const reopened = await db.query(
+    `UPDATE client_channels c SET active_publication_id=(
+       SELECT r.id FROM client_releases r WHERE r.channel_id=c.id AND r.release_id='rel-a'
+       ORDER BY r.policy_revision DESC LIMIT 1)
+     WHERE c.name=$1 AND c.active_publication_id IS NULL
+       AND EXISTS (SELECT 1 FROM client_releases r WHERE r.channel_id=c.id AND r.release_id='rel-a')`, [channel]);
+  return reopened.rowCount === 1;
 }
 
 // Closes channels a test opened so later specs sharing the fixture database see

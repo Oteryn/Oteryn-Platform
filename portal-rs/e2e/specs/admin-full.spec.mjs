@@ -50,8 +50,10 @@ async function roleDenialCount(actor) {
   return count;
 }
 
-test.beforeAll(async ({ browser }, info) => {
-  test.setTimeout(120_000);
+test.beforeEach(async ({ browser }, info) => {
+  // Keep the manager within one worker, but bind bootstrap failures to the
+  // current test so Playwright can still run the rest of the file.
+  if (manager) return;
   const lang = info.project.metadata.locale;
   const context = await adminContext(browser, info);
   const page = await context.newPage();
@@ -71,10 +73,13 @@ test.beforeAll(async ({ browser }, info) => {
 
 test.afterAll(async () => {
   if (!manager) return;
-  await manager.context.close();
-  await query('DELETE FROM account_roles WHERE account_id=ANY($1::uuid[])', [
-    [manager.id, ...matrixActorIds],
-  ]);
+  try {
+    await manager.context.close();
+  } finally {
+    await query('DELETE FROM account_roles WHERE account_id=ANY($1::uuid[])', [
+      [manager.id, ...matrixActorIds],
+    ]);
+  }
 });
 
 test('roles page labels, validation, self-grant and last administrator protection', async ({ page }, info) => {
@@ -544,7 +549,16 @@ test('analytics navigation, range filters and data endpoints fail closed', async
   ] : [
     'Overview', 'Creatures / bosses', 'Hourly activity', 'Level distribution', 'Feed health', 'Economy',
   ];
-  const world = '019b0760-0000-7000-8000-000000000001';
+  // A fresh synthetic world has no source data. Earlier analytics coverage
+  // can leave a baseline for the authority, which is shared across worlds.
+  const [{ world, baseline }] = await query(`
+    SELECT uuidv7() AS world, EXISTS (
+      SELECT 1 FROM admin_analytics.fence f
+      JOIN admin_analytics.generations g ON g.id=f.active_generation
+        AND g.authority=f.authority AND g.epoch=f.epoch AND g.accepted_at IS NOT NULL
+      WHERE f.authority=$1 AND f.privacy_floor=$2
+    ) AS baseline`, [process.env.OTERYN_ADMIN_ANALYTICS_AUTHORITY, process.env.OTERYN_ADMIN_ANALYTICS_PRIVACY]);
+  const healthState = baseline ? 'missing_watermark' : 'missing_baseline';
   await staff.goto('/admin/analytics');
   for (const [index, suffix] of analyticsPages.entries()) {
     const path = `/admin/analytics${suffix}`;
@@ -581,7 +595,7 @@ test('analytics navigation, range filters and data endpoints fail closed', async
       await staff.locator('main nav').getByRole('link', { name: labels[index], exact: true }).click();
       await staff.goto(filtered.url());
     } else if (suffix === '/health') {
-      await expect(staff.locator('[data-state=missing_baseline]')).toHaveCount(11);
+      await expect(staff.locator(`[data-state=${healthState}]`)).toHaveCount(11);
     } else await expect(cold).toHaveText(polish
       ? 'Niedostępne — wymagana zaakceptowana baza synchronizacji i aktualne dane'
       : 'Unavailable — accepted resync baseline and fresh evidence required');
@@ -602,7 +616,7 @@ test('analytics navigation, range filters and data endpoints fail closed', async
     } else if (suffix === '/health') {
       expect(body.state).toBe('unavailable');
       expect(body.feeds).toHaveLength(11);
-      expect(body.feeds.every(feed => feed.state === 'missing_baseline')).toBe(true);
+      expect(body.feeds.every(feed => feed.state === healthState)).toBe(true);
     } else {
       expect(body).toEqual({ state: 'unavailable', cells: [] });
     }

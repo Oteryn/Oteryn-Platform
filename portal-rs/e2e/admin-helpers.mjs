@@ -65,6 +65,9 @@ export async function roleAction(page, operation, fields, status) {
     const [response] = await Promise.all([
       screen.waitForResponse(response =>
         response.request().method() === 'POST' && new URL(response.url()).pathname === '/admin/roles'),
+      // The POST response can precede the error document and its resources.
+      // Keep the throwaway tab alive until the navigation has finished loading.
+      ...(screen === page ? [] : [screen.waitForEvent('load')]),
       button.click(),
     ]);
     expect(response.status(), `${operation} submission`).toBe(status);

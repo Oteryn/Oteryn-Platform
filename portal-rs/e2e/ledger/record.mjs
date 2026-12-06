@@ -169,7 +169,14 @@ async function attribute(hit, headers) {
   }
 }
 
-function start(url, method, headers) {
+function captureActor(hit, headers) {
+  if (!hit?.local) return;
+  hit.actor = attribute(hit, headers).catch(() => {
+    hit.missingHeaders = true;
+  });
+}
+
+function start(url, method) {
   const attempt = currentAttempt();
   if (!attempt) return null;
   const { info } = attempt;
@@ -190,12 +197,6 @@ function start(url, method, headers) {
     retry: info.retry,
   };
   const hit = { attempt, row, local };
-  if (local) {
-    hit.actor = attribute(hit, headers).catch(() => {
-      // Chromium may drop header data for requests that never received a response.
-      hit.missingHeaders = true;
-    });
-  }
   attempt.hits.push(hit);
   return hit;
 }
@@ -212,7 +213,9 @@ export async function flushRecorder(info) {
   await Promise.all(attempt.pages);
   await Promise.all(attempt.hits.flatMap(hit => [hit.actor, hit.form]));
   for (const hit of attempt.hits) {
-    if (hit.row.status !== null && hit.missingHeaders) attempt.errors.add('request header capture');
+    if (hit.local && hit.row.status !== null && (!hit.actor || hit.missingHeaders)) {
+      attempt.errors.add('request header capture');
+    }
   }
   const capture = info.config.metadata.ledger;
   if (capture) {
@@ -239,7 +242,9 @@ export function installRecorder() {
     implementation.on('request', event => {
       const { url, method, headers } = event;
       const credentials = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]));
-      apiRequests.set(event, start(url, method, credentials));
+      const hit = start(url, method);
+      captureActor(hit, credentials);
+      apiRequests.set(event, hit);
     });
     implementation.on('requestfinished', event => {
       const hit = apiRequests.get(event.requestEvent);
@@ -282,18 +287,18 @@ export function installRecorder() {
         attempt?.pages.push(forms);
       });
       context.on('request', request => {
-        const headers = request.allHeaders().catch(() => {
-          // Attach a rejection handler immediately, including on external requests.
-          return null;
-        });
-        browserRequests.set(request, start(request.url(), request.method(), headers));
+        browserRequests.set(request, start(request.url(), request.method()));
       });
       context.on('response', response => {
         const request = response.request();
         const hit = browserRequests.get(request);
         if (!hit) return;
         hit.row.status = response.status();
-        if (!hit.local || !request.isNavigationRequest() || request.redirectedFrom()) return;
+        if (!hit.local) return;
+        // Chromium can leave raw headers pending for a preload abandoned on
+        // navigation. Start attribution once a response can become evidence.
+        captureActor(hit, request.allHeaders());
+        if (!request.isNavigationRequest() || request.redirectedFrom()) return;
         hit.form = (async () => {
           // Chromium document IDs are CDP loader IDs. Only the original
           // navigation shares both the submitted destination and method.

@@ -4,7 +4,8 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import * as OTPAuth from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
-import { login, pool, register, seedPasswordRange, submit, waitForWikiBudget } from '../helpers.mjs';
+import { escapeRegex } from '../regex.mjs';
+import { login, pool, register, seedPasswordRange, submit, waitForColdPublicProfiles, waitForWikiBudget } from '../helpers.mjs';
 import { catalogCommand, importGameCatalog, uuid7 } from '../staff-commerce-helpers.mjs';
 import { actor as bazaarActor, listing, publishFixturePortfolio } from '../game-sim-helpers.mjs';
 import { action, isolatedAdmin, loginWithRecoveryCode, player, query, seedAccount, seededAccount, unique } from '../staff-rbac-helpers.mjs';
@@ -601,6 +602,7 @@ const resources = new Map([
   ['/static/css/support-tickets.css', 'text/css'],
   ['/static/status/status.css', 'text/css'],
 ]);
+const packagePath = /^\/download\/(stable|beta)\/([a-z0-9][a-z0-9.-]*)\/(windows|macos|linux)\/(x86_64|arm64|x86)$/u;
 const playerJson = new Set(['/account/journal/reports/notes/export', '/account/journal/reports/weekly-note/export', '/atlas/places/participation', '/atlas/private-markers']);
 
 function routeContract(target, inventoryStatus, actor, locale) {
@@ -658,6 +660,13 @@ function routeContract(target, inventoryStatus, actor, locale) {
     if (route === '/email-change/recover') pathname = `/${lang}/account/security/email`;
     if (route === '/account/security') pathname = `/${lang}/password/change`;
     if (route === '/account/privacy/export') pathname = `/${lang}/account/sudo`;
+  }
+  const packageMatch = packagePath.exec(route);
+  if (packageMatch) {
+    const [, channel, build, platform, architecture] = packageMatch;
+    const target = `https://downloads.oteryn.com/updates/${channel}/targets/channels/${channel}/releases/${build}/${platform}/${architecture}/`;
+    return { status: 307, pathname, mediaType: '', document: false,
+      packageLocation: new RegExp(`^${escapeRegex(target)}[a-f0-9]{64}\\.client\\.zip$`) };
   }
   if (fragments.has(route)) return { status, pathname, document: false };
   if (route === '/status/notices') return { status: 204, pathname, mediaType: '', document: false };
@@ -1409,15 +1418,7 @@ for (const { actor, group } of crawls) {
           await publishFixturePortfolio(owner.id);
         }
         if (url.pathname === `/${locale}/stats/characters/${missingSampleId}/experience` && status === 503) {
-          await expect.poll(async () => {
-            const [projection] = await query(`SELECT EXISTS (
-              SELECT 1 FROM public_snapshots w JOIN public_projection_state s ON s.id=1 AND w.epoch=s.highest_epoch
-              WHERE w.family='character_profile' AND w.is_watermark AND w.subject=''
-                AND w.watermark BETWEEN floor(extract(epoch FROM statement_timestamp()))::bigint-29
-                                    AND floor(extract(epoch FROM statement_timestamp()))::bigint+1
-            ) AS fresh`);
-            return projection.fresh;
-          }, {timeout: 35_000, intervals: [1000]}).toBe(false);
+          await waitForColdPublicProfiles();
         }
         const missingOwnedProfile = actor === 'player' && missingProfiles.includes(url.pathname);
         if (accountOverview || missingOwnedProfile) {
@@ -1468,7 +1469,9 @@ for (const { actor, group } of crawls) {
           expect(missing.status()).toBe(422);
           url.searchParams.set('request_id', uuid7());
         }
-        const probe = await page.request.get(url.href, { headers });
+        const probe = await page.request.get(url.href, {
+          headers, ...(contract.packageLocation && { maxRedirects: 0 }),
+        });
         if (missingOwnedProfile) {
           expect(probe.status(), target).toBe(404);
           expect(new URL(probe.url()).pathname, target).toBe(url.pathname);
@@ -1479,6 +1482,10 @@ for (const { actor, group } of crawls) {
         await assertRouteResponse(probe, url.pathname, contract);
         probed.push(url.pathname);
         if (!contract.document) {
+          if (contract.packageLocation) {
+            expect(probe.headers().location).toMatch(contract.packageLocation);
+            expect(probe.headers()['cache-control']).toBe('no-store');
+          }
           if (url.pathname === '/oauth/authorize') {
             expect(probe.headers()['cache-control']).toBe('no-store');
             expect(await probe.json()).toEqual({
