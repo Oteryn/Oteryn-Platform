@@ -130,6 +130,7 @@ struct Detail {
     params: String,
     reason: Option<signer::Reason>,
     can_confirm: bool,
+    acknowledgement: Option<String>,
     can_approve: bool,
     needs_sudo: bool,
     needs_totp: bool,
@@ -215,7 +216,7 @@ async fn command_index(
         .agents()
         .await
         .map_err(|error| status(&error.into()))?;
-    for op in control::commands::definitions() {
+    for op in control::commands::definitions().filter(|op| !op.name.starts_with("sanction.")) {
         if !can_access(&auth, context, op).await {
             continue;
         }
@@ -376,10 +377,17 @@ async fn typed_preview(
 
 fn typed_preview_params(
     op: &control::catalog::GameOperation,
+    fields: std::collections::BTreeMap<String, String>,
+) -> Result<(String, Option<time::OffsetDateTime>), StatusCode> {
+    typed_schedule_params(op.params_schema, fields)
+}
+
+fn typed_schedule_params(
+    schema: &str,
     mut fields: std::collections::BTreeMap<String, String>,
 ) -> Result<(String, Option<time::OffsetDateTime>), StatusCode> {
     let due = preview_due_at(fields.remove("due_at")).map_err(|e| status(&e))?;
-    let schema = super::typed_command::fields(op.params_schema)?;
+    let schema = super::typed_command::fields(schema)?;
     Ok((super::typed_command::parameters(&schema, fields)?, due))
 }
 
@@ -650,6 +658,7 @@ async fn render_detail(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut result_status = None;
+        let mut message_not_delivered = false;
         result = state
             .store
             .results(request_id, 1)
@@ -659,6 +668,7 @@ async fn render_detail(
             .next()
             .map(|row| {
                 result_status = Some(row.status);
+                message_not_delivered = player_message_not_delivered(op.name, row.status, &row.payload);
                 pretty(&serde_json::json!({
                     "result": row.payload.get("result"),
                     "progress": row.payload.get("progress"),
@@ -704,6 +714,8 @@ async fn render_detail(
                 ) && request.expires_at <= time::OffsetDateTime::now_utc());
         let key = if refused {
             "commands-result-refused".into()
+        } else if message_not_delivered {
+            "commands-message-not-delivered".into()
         } else if result_status == Some(control::Status::Expired) {
             receipt_status(request.status, true)
         } else if outcome_unknown {
@@ -810,7 +822,7 @@ async fn render_detail(
     } else {
         approval_digest
     };
-    let acknowledgement = (op.minimum >= signer::RiskClass::R3 && (can_confirm || can_approve))
+    let acknowledgement = ((control::commands::requires_approval(op) || schedule.is_some()) && (can_confirm || can_approve))
         .then(|| acknowledgement(&intent, schedule.as_ref(), can_approve))
         .transpose()?;
     let mut response = oteryn_web::render(&Detail {
@@ -823,6 +835,7 @@ async fn render_detail(
         params: pretty(&intent.params)?,
         reason: intent.reason.map(|reason| reason.0),
         can_confirm,
+        acknowledgement,
         can_approve,
         needs_sudo,
         needs_totp,
@@ -877,7 +890,7 @@ fn preview_problem(
     now: time::OffsetDateTime,
 ) -> Option<&'static str> {
     use control::Status::*;
-    if !preview_failed(status, expires_at, now) {
+    if !preview_refused(status, expires_at <= now) || !preview_failed(status, expires_at, now) {
         return None;
     }
     match status {
@@ -887,6 +900,21 @@ fn preview_problem(
         _ if expires_at <= now => Some("commands-status-expired"),
         _ => None,
     }
+}
+
+fn preview_refused(status: control::Status, past_expiry: bool) -> bool {
+    use control::Status::*;
+    matches!(status, Succeeded | Failed | Rejected | Cancelled | Expired) || past_expiry
+}
+
+fn player_message_not_delivered(
+    operation: &str,
+    status: control::Status,
+    payload: &serde_json::Value,
+) -> bool {
+    operation == "player.message"
+        && status == control::Status::Succeeded
+        && payload["result"]["delivered"].as_bool() == Some(false)
 }
 
 fn dispatched_status(
@@ -1018,6 +1046,17 @@ fn reviewed_drain_preview(
     reviewed_preview: Option<Uuid>,
 ) -> bool {
     reviewed_intent == Some(intent) && preview.is_some() && reviewed_preview == preview
+
+fn valid_acknowledgement(
+    intent: &Intent,
+    preview: Option<Uuid>,
+    review: bool,
+    provided: Option<&str>,
+) -> Result<bool, StatusCode> {
+    let expected = intent
+        .acknowledgement(preview, review)
+        .map_err(|e| status(&e.into()))?;
+    Ok(provided == Some(expected.as_str()))
 }
 
 async fn advance(
@@ -1037,10 +1076,9 @@ async fn advance(
         }
         Advance::Cancel { .. } => None,
     };
-    if op.minimum >= signer::RiskClass::R3
+    if (control::commands::requires_approval(op) || schedule.is_some())
         && let Some((supplied, review)) = confirmation
-        && supplied.as_deref()
-            != Some(acknowledgement(&intent, schedule.as_ref(), review)?.as_str())
+        && !valid_acknowledgement(&intent, schedule.as_ref().filter(|_| review).and_then(|s| s.preview_id), review, supplied.as_deref())?
     {
         return Ok(preview_error(lang, &control::Error::InvalidInput.into()));
     }
@@ -1267,12 +1305,12 @@ mod tests {
             .find(|op| op.name == "node.drain")
             .ok_or(StatusCode::NOT_FOUND)?;
         for value in ["", "2030-12-06T12:00:00Z"] {
-            let (params, due) = typed_params(op, [("due_at".into(), value.into())].into())?;
+            let (params, due) = typed_preview_params(op, [("due_at".into(), value.into())].into())?;
             assert_eq!(params, "{}");
             assert_eq!(due.is_some(), !value.is_empty());
         }
-        assert!(typed_params(op, [("due_at".into(), "invalid".into())].into()).is_err());
-        assert!(typed_params(op, [("unexpected".into(), "value".into())].into()).is_err());
+        assert!(typed_preview_params(op, [("due_at".into(), "invalid".into())].into()).is_err());
+        assert!(typed_preview_params(op, [("unexpected".into(), "value".into())].into()).is_err());
         Ok(())
     }
 
@@ -1328,9 +1366,9 @@ mod tests {
         let op = control::commands::definitions()
             .find(|op| op.name == "world.motd.set")
             .ok_or(StatusCode::NOT_FOUND)?;
-        let (params, _) = typed_params(op, [("param.text".into(), "".into())].into())?;
+        let (params, _) = typed_preview_params(op, [("param.text".into(), "".into())].into())?;
         assert_eq!(params, r#"{"text":""}"#);
-        assert_eq!(typed_params(op, Default::default())?.0, "{}");
+        assert_eq!(typed_preview_params(op, Default::default())?.0, "{}");
         Ok(())
     }
 
@@ -1346,6 +1384,7 @@ mod tests {
             params: "{}".into(),
             reason: None,
             can_confirm: false,
+            acknowledgement: None,
             can_approve: false,
             needs_sudo: false,
             needs_totp: false,
@@ -1374,6 +1413,51 @@ mod tests {
             "commands-status-expired"
         );
         Ok(())
+    }
+
+    #[test]
+    fn adm2_player_integrity_typed_form_decodes_schedule_metadata() -> Result<(), StatusCode> {
+        let op = control::commands::definitions()
+            .find(|op| op.name == "player.message")
+            .ok_or(StatusCode::NOT_FOUND)?;
+        for (form, scheduled) in [
+            ("param.text=Please+contact+staff&due_at=", false),
+            (
+                "param.text=Please+contact+staff&due_at=2026-12-06T22%3A00%3A00Z",
+                true,
+            ),
+        ] {
+            let fields = serde_urlencoded::from_str(form).map_err(|_| StatusCode::BAD_REQUEST)?;
+            let (params, due) = typed_schedule_params(op.params_schema, fields)?;
+            assert_eq!(params, r#"{"text":"Please contact staff"}"#);
+            assert_eq!(due.is_some(), scheduled);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adm2_player_message_receipt_reports_non_delivery() {
+        let payload = serde_json::json!({"result":{"delivered":false}});
+        assert!(player_message_not_delivered(
+            "player.message",
+            control::Status::Succeeded,
+            &payload
+        ));
+        assert!(!player_message_not_delivered(
+            "player.message",
+            control::Status::Succeeded,
+            &serde_json::json!({"result":{"delivered":true}})
+        ));
+    }
+
+    #[test]
+    fn adm2_player_schedule_preview_reports_terminal_refusals() {
+        use control::Status::*;
+        for status in [Failed, Rejected, Cancelled, Expired] {
+            assert!(preview_refused(status, false));
+        }
+        assert!(preview_refused(Delivered, true));
+        assert!(!preview_refused(Delivered, false));
     }
 
     #[test]

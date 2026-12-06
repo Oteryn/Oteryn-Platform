@@ -65,6 +65,10 @@ pub(super) fn query_form<'a>(operation: &str, params: &'a Value) -> Option<&'a s
 pub(super) fn valid_phase2_params(operation: &str, params: &Value) -> bool {
     let form = query_form(operation, params);
     (operation != "analytics.query" || form.is_some())
+        && (operation != "player.kick"
+            || params["expected_session_generation"]
+                .as_str()
+                .is_some_and(|generation| generation.parse::<u64>().is_ok()))
         && PARAMS.as_ref().is_some_and(|schemas| {
             schemas
                 .get(&(operation, None))
@@ -512,5 +516,67 @@ fn adm2_receipt_checks_echoed_analytics_filters() -> Result<(), serde_json::Erro
         params,
         &result
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn adm2_player_receipt_binds_effect_identifiers() -> Result<(), serde_json::Error> {
+    let params = json!({"expected_session_generation":"15"});
+    assert!(valid_operation_result(
+        "player.kick",
+        1,
+        &params,
+        &json!({"fenced_session_generation":"15"})
+    ));
+    assert!(!valid_operation_result(
+        "player.kick",
+        1,
+        &params,
+        &json!({"fenced_session_generation":"16"})
+    ));
+    for (operation, fixture) in [
+        (
+            "sanction.ban.character",
+            include_str!(
+                "fixtures/admin-control-v1/vectors/phase-2/sanction.ban.character-valid.json"
+            ),
+        ),
+        (
+            "sanction.mute",
+            include_str!("fixtures/admin-control-v1/vectors/phase-2/sanction.mute-valid.json"),
+        ),
+        (
+            "sanction.unmute",
+            include_str!("fixtures/admin-control-v1/vectors/phase-2/sanction.unmute-valid.json"),
+        ),
+        (
+            "sanction.revoke",
+            include_str!("fixtures/admin-control-v1/vectors/phase-2/sanction.revoke-valid.json"),
+        ),
+    ] {
+        let fixture: Value = serde_json::from_str(fixture)?;
+        let params = &fixture["request"]["params"];
+        let result = &fixture["result"];
+        assert!(valid_operation_result(operation, 1, params, result));
+        for (field, different) in [
+            (
+                "operation_id",
+                json!("019a5620-0000-7000-8001-000000002000"),
+            ),
+            (
+                "sanction_stream_id",
+                json!("019a5620-0000-7000-8001-000000002001"),
+            ),
+            ("decision_revision", json!(42)),
+        ] {
+            let mut mismatched = result.clone();
+            mismatched[field] = different;
+            assert!(valid_success(operation, 1, &mismatched));
+            assert!(
+                !valid_operation_result(operation, 1, params, &mismatched),
+                "{operation} {field}"
+            );
+        }
+    }
     Ok(())
 }

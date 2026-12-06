@@ -19,6 +19,7 @@ const STATES: &[&str] = &[
     "queued",
     "sent",
     "succeeded",
+    "not-delivered",
     "refused",
     "expired",
     "timed-out",

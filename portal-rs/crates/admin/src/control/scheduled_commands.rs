@@ -364,7 +364,7 @@ impl Commands {
             Err(e) => return Err(e.into()),
         };
         let evidence = &intent.requester_evidence.as_ref().ok_or(Error::Conflict)?.0;
-        if !fresh_phase2_authorization(
+        if !schedule_authorized(&intent, &approval, now) || !fresh_phase2_authorization(
             op.minimum,
             evidence,
             std::slice::from_ref(&approval),
@@ -567,13 +567,27 @@ fn step_deadline(proof: Option<&str>) -> Option<OffsetDateTime> {
 }
 
 fn schedule_authorization_current(
+}
+
+fn schedule_owner_unavailable(error: &CommandError) -> bool {
+    matches!(
+        error,
+        CommandError::Unavailable(_) | CommandError::Store(Error::Unavailable)
+    )
+}
+
+pub(super) fn schedule_authorized(
     intent: &Intent,
     approval: &Approval,
     now: OffsetDateTime,
 ) -> bool {
-    intent.has_fresh_step(now)
-        && approval.approved_at <= now
-        && now - approval.approved_at < Duration::minutes(5)
+    approval.approved_at <= now
+        && approval.approver != intent.requester
+        && now - approval.approved_at < Duration::minutes(30)
+        && intent
+            .requester_evidence
+            .as_ref()
+            .is_some_and(|actor| fresh_step(actor.step_up_at.as_deref(), now))
 }
 
 async fn db_now(tx: &mut Tx<'_>) -> Result<OffsetDateTime, sqlx::Error> {

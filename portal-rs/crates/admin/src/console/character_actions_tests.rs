@@ -157,8 +157,8 @@ async fn adm2_character_actions_post_denies_viewer_without_operation_permission(
     // A dossier viewer has admin access and permission to read players.
     let viewer = [Permission::Access, Permission::GamePlayerRead];
     for op in operations() {
-        let [_, command] = control::commands::permissions(op)?;
-        assert_eq!(command, Permission::GamePlayerModerate);
+        let scopes = control::commands::permissions(op)?;
+        assert!(scopes.contains(&Permission::GamePlayerModerate));
         let check = |permission| {
             std::future::ready(if viewer.contains(&permission) {
                 Ok(())
@@ -241,6 +241,67 @@ fn adm2_character_actions_localized_navigation_and_schema_controls() -> TestResu
         assert!(html.contains("value=\"temple\""));
         assert!(html.contains("value=\"coordinates\""));
         assert!(!html.contains("preview_digest"));
+        assert!(!html.contains("/admin/moderation/enforcement/create"));
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn postgres_character_actions_repeated_views_append_distinct_audit_events() -> TestResult {
+    use oteryn_web::session::{SessionLayer, middleware};
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
+    let root = sqlx::PgPool::connect(&url).await?;
+    let schema = format!("adm2_character_views_{}", Uuid::now_v7().simple());
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+        .execute(&root)
+        .await?;
+    let search_path = schema.clone();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .after_connect(move |conn, _| {
+            let search_path = search_path.clone();
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('search_path',$1,false)")
+                    .bind(search_path)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await?;
+    let result: TestResult = async {
+        oteryn_db::migrate(&pool).await?;
+        let account: Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,email_verified_at,locale)
+             VALUES($1,'fixture','active',clock_timestamp(),'en') RETURNING id")
+            .bind(format!("{}@example.invalid", Uuid::now_v7())).fetch_one(&pool).await?;
+        sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_support'")
+            .bind(account).execute(&pool).await?;
+        let store = control::Store::new(pool.clone(), control::Config { enabled: true });
+        let app = routes(&Commands::new(pool.clone(), store, None, true))
+            .layer(Extension(CheckContext {
+                account,
+                require_staff_mfa: false,
+                mfa_verified: false,
+                session_proof: None,
+            }))
+            .layer(axum::middleware::from_fn_with_state(SessionLayer::new(pool.clone()), middleware));
+        for _ in 0..2 {
+            let response = app.clone().oneshot(Request::builder()
+                .uri("/en/admin/console/characters/world-a/character-a").body(Body::empty())?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let views: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT request_id) FROM audit_log WHERE actor=$1
+             AND action='console.character_actions.viewed' AND target='world-a/character-a'")
+            .bind(account).fetch_one(&pool).await?;
+        assert_eq!(views, 2);
+        Ok(())
+    }.await;
+    pool.close().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    result
 }

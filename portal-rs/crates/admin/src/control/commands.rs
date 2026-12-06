@@ -86,6 +86,7 @@ pub(crate) struct Commands {
     enabled: bool,
     agent_bindings: Option<Vec<crate::control_http::AgentBinding>>,
     drain_bindings: Vec<crate::control_http::AgentBinding>,
+    console_admission: bool,
 }
 
 impl Commands {
@@ -101,6 +102,7 @@ impl Commands {
             signer,
             enabled,
             agent_bindings: None,
+            console_admission: false,
             drain_bindings: crate::control_http::configured_bindings().unwrap_or_default(),
         }
     }
@@ -113,13 +115,18 @@ impl Commands {
         self
     }
 
+    pub(crate) fn with_console_admission(mut self) -> Self {
+        self.console_admission = true;
+        self
+    }
+
     async fn check_live_agent(
         &self,
         tx: &mut Tx<'_>,
         op: &catalog::GameOperation,
         target: &Target,
     ) -> Result<(), CommandError> {
-        if self.agent_bindings.is_some() {
+        if self.agent_bindings.is_some() || CHARACTER_ACTIONS.contains(&op.name) {
             ownership_lock(tx, true).await?;
             let agents = self.store.agents_in(&mut **tx).await?;
             if let Some(reason) = self.disabled_reason(op, &agents, Some(target)) {
@@ -138,6 +145,7 @@ impl Commands {
 
     pub fn operation(&self, name: &str) -> Result<&'static catalog::GameOperation, Error> {
         self.enabled()?;
+        // Browser sanctions use Support's journal, including revocation.
         self.store
             .phase2()
             .operation(name, catalog::PHASE2_VERSION)
@@ -145,6 +153,7 @@ impl Commands {
                 op.kind == signer::Kind::Command
                     && op.minimum <= signer::RiskClass::R3
                     && op.name != "sanction.ban.account"
+                    && (!self.console_admission || !op.name.starts_with("sanction."))
             })
             .ok_or(Error::Disabled)
     }
@@ -582,6 +591,7 @@ impl Commands {
                 return Err(Error::Unavailable.into());
             }
         }
+        self.check_live_agent(&mut tx, op, &intent.target.0).await?;
         if let Action::Confirm(reason) = &action {
             validate_reason(op, reason, &intent.params)?;
         }
@@ -1018,8 +1028,12 @@ impl Intent {
     }
 
     pub fn pending_for(&self, account: Uuid, risk: signer::RiskClass, now: OffsetDateTime) -> bool {
-        (risk == signer::RiskClass::R3 || self.operation == "node.drain")
-            && self.requester != account
+        (risk >= signer::RiskClass::R3 || self.operation == "node.drain")
+            && self.ready_for_review(account, now)
+    }
+
+    pub(crate) fn ready_for_review(&self, account: Uuid, now: OffsetDateTime) -> bool {
+        self.requester != account
             && self.reason.is_some()
             && self.dispatched.is_none()
             && self.rejected_by.is_none()
@@ -1142,7 +1156,11 @@ pub(crate) fn permissions(op: &catalog::GameOperation) -> Result<[Permission; 2]
     Ok([
         Permission::Access,
         op.permission.parse().map_err(|_| Error::InvalidInput)?,
-    ])
+    ];
+    if CHARACTER_ACTIONS.contains(&op.name) {
+        scopes.push(Permission::GamePlayerRead);
+    }
+    Ok(scopes)
 }
 
 /// This command needs the verified world revision collected by the world wizard.
@@ -1183,7 +1201,6 @@ pub(crate) fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Val
             && params["expected_session_generation"]
                 .as_str()
                 .is_none_or(|generation| generation.parse::<u64>().is_err()))
-        || (op.name == "sanction.revoke" && params["profile"] == "ban_account")
         || (op.name.starts_with("sanction.") && !valid_sanction_sequence(&params))
         || params.get("preview_digest").is_some_and(|v| !v.is_null())
         || params.get("operation_id").is_some_and(|v| {

@@ -321,7 +321,7 @@ async fn page(
         &state.pool,
         actor,
         "console.character_actions.viewed",
-        character,
+        &format!("{world}/{character}"),
     )
     .await?;
     let mut response = oteryn_web::render(&Page {
@@ -406,9 +406,8 @@ async fn authorize_preview<F: Future<Output = Result<(), rbac::Error>>>(
     op: &GameOperation,
     check: impl Fn(Permission) -> F,
 ) -> Result<(), StatusCode> {
-    let [access, command] =
-        control::commands::permissions(op).map_err(|e| commands::status(&e.into()))?;
-    for permission in [access, Permission::GamePlayerRead, command] {
+    let scopes = control::commands::permissions(op).map_err(|e| commands::status(&e.into()))?;
+    for permission in scopes {
         check(permission)
             .await
             .map_err(|e| commands::status(&e.into()))?;

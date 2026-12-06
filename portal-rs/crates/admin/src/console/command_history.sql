@@ -2,6 +2,8 @@ WITH history AS (
     SELECT i.id,i.requester AS actor,i.operation,i.target,
         CASE
             WHEN rejection.actor IS NOT NULL THEN 'refused'
+            WHEN q.status='succeeded' AND i.operation='player.message' AND terminal.status='succeeded'
+                AND terminal.payload #> '{result,delivered}' = 'false'::jsonb THEN 'not-delivered'
             WHEN q.status='succeeded' AND terminal.status='succeeded' THEN 'succeeded'
             WHEN q.status='succeeded' THEN 'refused'
             WHEN q.status IN ('failed','rejected') THEN 'refused'

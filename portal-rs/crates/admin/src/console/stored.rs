@@ -57,6 +57,7 @@ impl StoredChannel {
             enabled,
         )
         .with_agent_bindings(self.bindings.clone())
+        .with_console_admission()
     }
 
     pub fn configured(pool: PgPool) -> Result<Self, Box<dyn std::error::Error>> {

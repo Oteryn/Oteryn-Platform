@@ -12,6 +12,7 @@ pub(super) struct Field {
     pub kind: String,
     pub options: Vec<String>,
     pub required: bool,
+    pub accepts_empty: bool,
     pub nullable: bool,
     pub accepts_empty: bool,
 }
@@ -91,6 +92,7 @@ fn collect(
         kind: kind.to_owned(),
         options: Vec::new(),
         required,
+        accepts_empty: false,
         nullable: false,
         accepts_empty: false,
     });
@@ -132,8 +134,10 @@ pub(super) fn parameters(fields: &[Field], mut input: BTreeMap<String, String>) 
         }
         let value = match (field.kind.as_str(), explicit_null.is_some()) {
             (_, true) => Value::Null,
-            ("string", false) if field.options.is_empty() || field.options.contains(&raw) => {
-                Value::String(raw)
+            ("string", false)
+                if field.options.is_empty() || field.options.iter().any(|option| option == raw) =>
+            {
+                Value::String(raw.to_owned())
             }
             ("integer", false) => raw
                 .parse::<i64>()

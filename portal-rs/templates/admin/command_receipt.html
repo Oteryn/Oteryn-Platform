@@ -76,7 +76,7 @@
     <input type="hidden" name="reviewed_preview" value="{{ preview }}">
     {% endif %}
     <button class="op-button" name="action" value="approve">{% if is_scheduled %}{{ self.label("commands-schedule-approve") }}{% else %}{{ self.label("commands-approve") }}{% endif %}</button>
-    {% if !is_scheduled %}<button class="op-button" name="action" value="reject">{{ self.label("commands-reject") }}</button>{% endif %}
+    {% if !is_scheduled %}<button class="op-button" name="action" value="reject" formnovalidate>{{ self.label("commands-reject") }}</button>{% endif %}
   </form>
   {% endif %}
   {% if can_cancel %}

@@ -375,9 +375,12 @@ integrity-rules-title = Reguły integralności
 commands-typed = Formularz polecenia
 commands-platform-account = Blokady kont są zarządzane w Platformie
 
-commands-schedule-authorization-expired = Uprawnienie wygasło przed wykonaniem.
 commands-confirm-target = Wpisz identyfikator celu
 report-global-alerts = Wszystkie alerty
 commands-target-checked = Sprawdzono cel i jego podgląd
 commands-schedule-authority-expired = Zatwierdzenie lub dodatkowe uwierzytelnienie wygasło. Sprawdź i zatwierdź nowy podgląd.
 commands-totp = Sześciocyfrowy kod z aplikacji uwierzytelniającej
+commands-message-not-delivered = Wiadomość nie została dostarczona
+commands-acknowledge-target = Potwierdzam wyświetlony cel i operację
+commands-schedule-authorization-expired = Uprawnienie wygasło lub zostało cofnięte przed dostarczeniem polecenia.
+commands-history-not-delivered = Wiadomość nie została dostarczona
