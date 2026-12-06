@@ -7,6 +7,25 @@ use axum::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
+#[test]
+fn device_tls_supports_x25519_mlkem768() {
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let config = server_config(
+        vec![cert.der().clone()],
+        PrivateKeyDer::Pkcs8(key_pair.serialize_der().into()),
+    )
+    .unwrap();
+
+    assert!(
+        config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .any(|group| group.name() == rustls::NamedGroup::X25519MLKEM768)
+    );
+}
+
 pub(crate) struct Harness {
     pub address: SocketAddr,
     connector: tokio_rustls::TlsConnector,
@@ -29,7 +48,7 @@ impl Harness {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert.der().clone()).unwrap();
         let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
