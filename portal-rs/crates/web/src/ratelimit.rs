@@ -1,6 +1,6 @@
 //! PostgreSQL fixed-window limiter. Routes opt in with `RateLimit<Policy>` and
 //! an `Extension<RateLimiter>`. Identity routes supply `Keys` from verified state.
-//! Login checks both IdentityLogin (normalized email + IP) and IdentityLoginSource.
+//! Login uses an email-only budget alongside its existing email/IP and source budgets.
 use crate::Language;
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Request},
@@ -24,6 +24,7 @@ use std::{
 enum Scope {
     Source,
     EmailSource,
+    Email,
     AccountSource,
     Account,
     TokenSource,
@@ -56,6 +57,7 @@ policies! {
     PublicGameData, "public-game-data", 120, 60, Source;
     IdentityRegistration, "identity-registration", 5, 60, Source;
     IdentityLogin, "identity-login", 5, 60, EmailSource;
+    IdentityLoginIdentity, "identity-login-identity", 10, 60, Email;
     IdentityLoginSource, "identity-login-source", 20, 60, Source;
     IdentityPasswordRecovery, "identity-password-recovery", 3, 60, EmailSource;
     IdentityPasswordRecoverySource, "identity-password-recovery-source", 10, 60, Source;
@@ -140,7 +142,9 @@ impl Keys {
         }
         part(&mut digest, policy.name());
         match policy.scope() {
-            Scope::EmailSource => part(&mut digest, &required(&self.email)?.trim().to_lowercase()),
+            Scope::Email | Scope::EmailSource => {
+                part(&mut digest, &required(&self.email)?.trim().to_lowercase())
+            }
             Scope::Account | Scope::AccountSource => part(&mut digest, required(&self.account)?),
             Scope::TokenSource => part(&mut digest, required(&self.token)?),
             Scope::Pending | Scope::PendingSource => {
@@ -154,7 +158,7 @@ impl Keys {
         }
         if !matches!(
             policy.scope(),
-            Scope::Account | Scope::Pending | Scope::Credential
+            Scope::Email | Scope::Account | Scope::Pending | Scope::Credential
         ) {
             part(&mut digest, &self.source.to_string());
         }
@@ -254,26 +258,27 @@ impl RateLimiter {
         ) {
             check(self, NamedPolicy::IdentityAnonymousSource, keys).await?;
         }
-        let source = match policy {
+        let companion = match policy {
+            NamedPolicy::IdentityLogin => NamedPolicy::IdentityLoginIdentity,
             NamedPolicy::IdentityDataExport => NamedPolicy::IdentityDataExportSource,
             NamedPolicy::CharacterProfileUpdate => NamedPolicy::CharacterProfileUpdateSource,
             _ => return check(self, policy, keys).await,
         };
-        self.check_pair(policy, source, keys).await
+        self.check_pair(policy, companion, keys).await
     }
 
     async fn check_pair(
         &self,
-        account: NamedPolicy,
-        source: NamedPolicy,
+        primary: NamedPolicy,
+        companion: NamedPolicy,
         keys: &[Keys],
     ) -> Result<(), Denial> {
-        let mut account_hashes = hashes(account, keys)?;
-        let mut source_hashes = hashes(source, keys)?;
+        let mut primary_hashes = hashes(primary, keys)?;
+        let mut companion_hashes = hashes(companion, keys)?;
         // Lock rows in the same order for concurrent batches.
-        account_hashes.sort_unstable();
-        source_hashes.sort_unstable();
-        let failure = |_| self.unavailable(account);
+        primary_hashes.sort_unstable();
+        companion_hashes.sort_unstable();
+        let failure = |_| self.unavailable(primary);
         let mut tx = self.pool.begin().await.map_err(failure)?;
         // Both budgets use the same database instant, including at rollover.
         let epoch: f64 = sqlx::query_scalar(
@@ -282,7 +287,7 @@ impl RateLimiter {
         .fetch_one(&mut *tx)
         .await
         .map_err(failure)?;
-        for (policy, hashes) in [(account, account_hashes), (source, source_hashes)] {
+        for (policy, hashes) in [(primary, primary_hashes), (companion, companion_hashes)] {
             for hash in hashes {
                 let (count, retry_after) = charge(&mut *tx, policy, hash, Some(epoch))
                     .await
@@ -566,6 +571,56 @@ mod proxy_configuration_tests {
         for value in ["127.0.0.1,", "192.0.2.0/24", "proxy", "1.2.3.999"] {
             assert!(TrustedProxies::parse(value).is_err());
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod password_work_budget_tests {
+    use super::*;
+
+    #[test]
+    fn password_work_budget_key_is_normalized_and_source_independent() -> Result<(), Denial> {
+        let mut first = Keys::source(IpAddr::from([192, 0, 2, 1]));
+        first.email = Some(" Person@Example.invalid ".into());
+        let mut second = Keys::source(IpAddr::from([192, 0, 2, 2]));
+        second.email = Some("person@example.invalid".into());
+
+        let policy = NamedPolicy::IdentityLoginIdentity;
+        let key = first.hash(policy)?;
+        assert_eq!(key, second.hash(policy)?);
+        assert_ne!(
+            first.hash(NamedPolicy::IdentityLogin)?,
+            second.hash(NamedPolicy::IdentityLogin)?
+        );
+
+        second.email = Some("other@example.invalid".into());
+        assert_ne!(key, second.hash(policy)?);
+        Ok(())
+    }
+
+    #[test]
+    fn password_work_budget_key_refuses_missing_or_blank_identity() {
+        let mut keys = Keys::source(IpAddr::from([192, 0, 2, 1]));
+        let policy = NamedPolicy::IdentityLoginIdentity;
+        assert_eq!(keys.hash(policy), Err(Denial::BadInput));
+
+        keys.email = Some(" ".into());
+        assert_eq!(keys.hash(policy), Err(Denial::BadInput));
+    }
+
+    #[tokio::test]
+    async fn password_work_budget_refuses_when_state_is_unavailable() -> Result<(), sqlx::Error> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        pool.close().await;
+        let limiter = RateLimiter::new(pool);
+        let mut keys = Keys::source(IpAddr::from([192, 0, 2, 1]));
+        keys.email = Some("person@example.invalid".into());
+
+        assert_eq!(
+            limiter.check(NamedPolicy::IdentityLogin, &[keys]).await,
+            Err(Denial::Unavailable)
+        );
         Ok(())
     }
 }
