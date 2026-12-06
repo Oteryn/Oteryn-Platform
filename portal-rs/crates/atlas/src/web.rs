@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::tiles::{Bounds, Manifest, NpcMarker};
+use crate::tiles::{Bounds, FloorManifest, Manifest, NpcMarker};
 use askama::Template;
 use axum::{
     Extension, Router,
@@ -148,6 +148,14 @@ pub(crate) async fn active_world(world: &WorldStore) -> Result<(Uuid, String), S
     Ok((id, report.source_commit))
 }
 pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Option<Manifest> {
+    Some(read_manifest(directory, version, floor).await?.tiles)
+}
+
+pub(crate) async fn read_manifest(
+    directory: &FsPath,
+    version: &str,
+    floor: u8,
+) -> Option<FloorManifest> {
     const MAX_BYTES: u64 = 8 * 1024 * 1024;
     let file = File::open(
         directory
@@ -165,7 +173,8 @@ pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Op
     if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
-    let m: Manifest = serde_json::from_slice(&bytes).ok()?;
+    let manifest: FloorManifest = serde_json::from_slice(&bytes).ok()?;
+    let m = &manifest.tiles;
     (m.format_version == 1
         && m.world_version == version
         && m.floor == floor
@@ -173,7 +182,7 @@ pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Op
         && m.bounds.max_x > m.bounds.min_x
         && m.bounds.max_y > m.bounds.min_y
         && !m.levels.is_empty())
-    .then_some(m)
+    .then_some(manifest)
 }
 
 #[derive(Serialize)]
@@ -465,17 +474,15 @@ async fn tile(
         .iter()
         .find(|t| t.path == path)
         .ok_or(StatusCode::NOT_FOUND)?;
-    let bytes = tokio::fs::read(
-        v.directory
+    let bytes = read_tile(
+        &v.directory
             .join(&version)
             .join(floor.to_string())
             .join(path),
+        &t.sha256,
     )
     .await
-    .map_err(|_| StatusCode::NOT_FOUND)?;
-    if format!("{:x}", Sha256::digest(&bytes)) != t.sha256 {
-        return Err(StatusCode::NOT_FOUND);
-    }
+    .ok_or(StatusCode::NOT_FOUND)?;
     if active_world(&v.world).await? != (id, version) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -488,6 +495,11 @@ async fn tile(
         bytes,
     )
         .into_response())
+}
+
+pub(crate) async fn read_tile(path: &FsPath, sha256: &str) -> Option<Vec<u8>> {
+    let bytes = tokio::fs::read(path).await.ok()?;
+    (format!("{:x}", Sha256::digest(&bytes)) == sha256).then_some(bytes)
 }
 
 fn rank_markers(
@@ -564,7 +576,7 @@ fn npc_name<'a>(npc: &'a Entity, lang: &str) -> &'a str {
 
 // SOURCE: Oteryn/Oteryn-Game @857f15f376907c592bb28d854fccff18a15cdf87,
 // content/world/npc-placements/placements-00000-00032.json (declaration shape).
-fn placement_marker(data: &serde_json::Value) -> Option<NpcMarker> {
+pub(crate) fn placement_marker(data: &serde_json::Value) -> Option<NpcMarker> {
     let declaration = data.get("declaration")?;
     let cell = declaration.get("cell")?;
     Some(NpcMarker {
