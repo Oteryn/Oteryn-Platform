@@ -157,7 +157,10 @@ async fn drain_link<P: Permissions>(
     lang: &str,
 ) -> Option<String> {
     let owner = intents::drain_owner(agents, node)?;
-    if owner.agent_id != selected.agent_id || owner.owner_epoch != selected.owner_epoch {
+    if op.name != DRAIN
+        || owner.agent_id != selected.agent_id
+        || owner.owner_epoch != selected.owner_epoch
+    {
         return None;
     }
     for permission in intents::permissions(op).ok()? {
@@ -170,13 +173,25 @@ fn resources(
     lang: &str,
     record: Option<&Record>,
     topology_at: Option<OffsetDateTime>,
+    last_verified: Option<OffsetDateTime>,
     series: Option<(&str, &[Point], OffsetDateTime)>,
 ) -> (Vec<(String, String)>, Option<String>) {
     let updated = topology_at
         .into_iter()
         .chain(series.map(|(_, _, at)| at))
+        .chain(last_verified)
         .max()
         .and_then(|at| at.format(&Rfc3339).ok());
+    let topology_value = |key| {
+        record?
+            .fields
+            .iter()
+            .find(|field| field.label.key() == key)
+            .and_then(|field| match &field.value {
+                FieldValue::Text(value) if !value.is_empty() => Some(value.as_str()),
+                _ => None,
+            })
+    };
     let fields = [
         ("cpu_percent", "cpu"),
         ("memory_bytes", "memory"),
@@ -190,20 +205,16 @@ fn resources(
                 .max_by_key(|point| OffsetDateTime::parse(&point.at, &Rfc3339).ok())
                 .and_then(|point| point.value.clone())
         } else {
-            record
-                .and_then(|record| {
-                    record
-                        .fields
-                        .iter()
-                        .find(|field| field.label.key() == label)
+            topology_value(label)
+                .filter(|value| {
+                    label != "cpu"
+                        || value.parse::<f64>().ok() != Some(0.0)
+                        || (topology_value("memory").is_some() && topology_value("build").is_some())
                 })
-                .and_then(|field| match &field.value {
-                    FieldValue::Text(value) if !value.is_empty() => Some(value.clone()),
-                    _ => None,
-                })
+                .map(str::to_owned)
         };
         (
-            text(lang, label),
+            text(lang, &format!("report-value-{}", metric.replace('_', "-"))),
             value.unwrap_or_else(|| text(lang, "unavailable")),
         )
     })
@@ -318,72 +329,114 @@ async fn page<P: Permissions>(
                     .iter()
                     .any(|record| matches!(&record.name, RecordName::Text(id) if id == node))
             {
-                record_console_view(
+                record_observation(
                     &console.pool,
                     actor,
                     result.request_id,
-                    "adm3-a-topology",
-                    json!(node_target(node)),
+                    node,
+                    result.observed_at.into(),
                 )
-                .await
-                .map_err(|_| Error::Unavailable)?;
+                .await?;
                 topology = Some(result);
             }
         }
 
-        let mut series_at = None;
-        if let Some(id) = selection.request {
+        let series_at = if let Some(id) = selection.request
+            && console
+                .channel
+                .store
+                .get(id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|request| {
+                    request.actor == actor.account
+                        && request.operation == SERIES
+                        && request.target.0 == node_target(node)
+                }) {
             page.poll = Some(selection_url(lang, node, Some(id))?);
-            match console
+            let receipt = console
                 .channel
                 .phase2_result(actor.account, SERIES, id)
-                .await
-            {
-                Ok(Phase2Result::Pending) => page.state = "pending",
-                Ok(Phase2Result::Succeeded {
-                    target,
-                    params,
-                    value,
-                    completed,
-                }) => {
-                    if let Some((metric, points)) = scoped_series(node, &target, &params, &value) {
-                        record_console_view(
-                            &console.pool,
-                            actor,
-                            id,
-                            "adm3-a-series",
-                            json!(target),
-                        )
-                        .await
-                        .map_err(|_| Error::Unavailable)?;
-                        page.state = if points.iter().any(|point| point.value.is_some()) {
-                            if OffsetDateTime::now_utc() - completed < time::Duration::minutes(1) {
-                                "fresh"
-                            } else {
-                                "stale"
-                            }
-                        } else {
-                            "unavailable"
-                        };
-                        page.metric = Some(metric.to_owned());
-                        page.points = points;
-                        series_at = Some(completed);
-                    }
-                }
-                Ok(Phase2Result::Unavailable | Phase2Result::Refused) | Err(_) => {}
+                .await;
+            if matches!(receipt, Ok(Phase2Result::Pending)) {
+                page.state = "pending";
             }
-        }
+            if let Ok(Phase2Result::Succeeded {
+                target,
+                params,
+                value,
+                completed,
+            }) = receipt
+                && let Some((metric, points)) = scoped_series(node, &target, &params, &value)
+            {
+                record_observation(&console.pool, actor, id, node, completed).await?;
+                if points.iter().any(|point| point.value.is_some()) {
+                    page.state =
+                        if OffsetDateTime::now_utc() - completed < time::Duration::minutes(1) {
+                            "fresh"
+                        } else {
+                            "stale"
+                        };
+                }
+                page.metric = Some(metric.to_owned());
+                page.points = points;
+                Some(completed)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let last_verified = last_verified(&console.pool, actor, node).await;
 
         (page.fields, page.updated) = resources(
             lang,
             topology.as_ref().and_then(|result| result.records.first()),
             topology.as_ref().map(|result| result.observed_at.into()),
+            last_verified,
             series_at
                 .zip(page.metric.as_deref())
                 .map(|(at, metric)| (metric, page.points.as_slice(), at)),
         );
     }
     Ok(oteryn_web::render(&page))
+}
+
+// Retain only the timestamp of a previously verified observation. Current owner
+// and receipt checks still gate all values and actions.
+const OBSERVATION: &str = "adm3-a-node-observation";
+
+async fn record_observation(
+    pool: &PgPool,
+    actor: CheckContext,
+    request: Uuid,
+    node: &str,
+    verified_at: OffsetDateTime,
+) -> Result<(), Error> {
+    record_console_view(
+        pool,
+        actor,
+        request,
+        OBSERVATION,
+        json!({"node": node, "verified_at": verified_at.unix_timestamp()}),
+    )
+    .await
+    .map_err(|_| Error::Unavailable)
+}
+
+async fn last_verified(pool: &PgPool, actor: CheckContext, node: &str) -> Option<OffsetDateTime> {
+    let stamp: Option<i64> = sqlx::query_scalar(
+        "SELECT max((after->>'verified_at')::bigint) FROM audit_log
+         WHERE actor=$1 AND action='console.viewed' AND target=$2 AND after->>'node'=$3",
+    )
+    .bind(actor.account)
+    .bind(OBSERVATION)
+    .bind(node)
+    .fetch_one(pool)
+    .await
+    .ok()?;
+    stamp.and_then(|stamp| OffsetDateTime::from_unix_timestamp(stamp).ok())
 }
 
 fn scoped_series<'a>(

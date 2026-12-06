@@ -33,8 +33,8 @@
       <dd>{% if let Some(stamp) = updated %}<time datetime="{{ stamp }}">{{ stamp }}</time>{% else %}{{ self.tr("unknown") }}{% endif %}</dd>
     </dl>
     <div class="op-row">
-      {% if let Some(url) = topology %}<a href="{{ url }}">{{ self.tr("adm3-a-topology") }}</a>{% endif %}
-      {% if let Some(url) = drain %}<a href="{{ url }}">{{ self.tr("adm3-a-drain") }}</a>{% endif %}
+      {% if let Some(url) = drain %}<a href="{{ url }}">{{ self.tr("adm3-a-drain") }}</a>
+      {% else if let Some(url) = topology %}<a href="{{ url }}">{{ self.tr("adm3-a-topology") }}</a>{% endif %}
     </div>
   </section>
   {% if let Some(token) = csrf %}
