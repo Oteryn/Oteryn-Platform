@@ -18,7 +18,7 @@ use axum::{
     routing::get,
 };
 use fluent_bundle::{FluentBundle, FluentResource};
-use oteryn_world::{Entity, WorldOptions, WorldStore};
+use oteryn_world::{Entity, WorldOptions, WorldStore, sprites::public as sprites};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{fs::File, io::AsyncReadExt};
@@ -191,6 +191,7 @@ struct MapData {
     wiki_entities: bool,
     manifests: Vec<Manifest>,
     markers: Vec<NpcMarker>,
+    npc_thumbnails: HashMap<String, String>,
     wiki_npcs: HashSet<String>,
     x: u32,
     y: u32,
@@ -372,6 +373,29 @@ async fn render_page(
     } else {
         HashSet::new()
     };
+    let npc_thumbnails = if let Some((family, _)) = sprites::mapping_family("NPC")
+        && !markers.is_empty()
+    {
+        let keys: HashSet<_> = markers
+            .iter()
+            .map(|marker| marker.entity_key.as_str())
+            .collect();
+        let mappings = v
+            .world
+            .get_entities(family, &keys.into_iter().collect::<Vec<_>>())
+            .await
+            .unwrap_or_default();
+        sprites::entity_urls(
+            &sprites::configured_static_dir(),
+            &version,
+            id,
+            "NPC",
+            &mappings,
+        )
+        .await
+    } else {
+        HashMap::new()
+    };
     if active_world(&v.world).await.ok() != Some((id, version)) {
         return unavailable(lang);
     }
@@ -380,6 +404,7 @@ async fn render_page(
         wiki_entities: wiki_enabled.is_some_and(|Extension(links)| links.0),
         manifests,
         markers,
+        npc_thumbnails,
         wiki_npcs,
         x,
         y,

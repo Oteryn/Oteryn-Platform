@@ -47,3 +47,12 @@ artifacts are refused; a changed input produces a different manifest hash. Activ
 and serving are responsibilities of the importer and static-file publisher. Output
 roots are trusted worker-owned directories. No database, SQL macros or credentials
 are required by this pipeline.
+
+Public Wiki and Atlas read approved mappings from the selected world publication.
+Publish each mapping under the entity's exact key in the corresponding family
+(`Item.Sprite`, `Creature.Sprite`, or `NPC.Sprite`). The mapping carries
+`appearance_id` and `manifest_sha256`. NPCs use the creature outfit format.
+Publish the generated directory under `OTERYN_STATIC_DIR/world-sprites/` and
+rotate the mappings with the publication. Consumers resolve the canonical
+thumbnail and verify both digests before emitting a URL. Wiki uses its entity
+flag, and Atlas uses its viewer and world flags.

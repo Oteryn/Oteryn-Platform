@@ -1,0 +1,5 @@
+{% if let Some(url) = card.thumbnail %}
+<img src="{{ url }}" alt="" width="32" height="32" loading="lazy">
+{% else if card.has_sprite_family() %}
+<p>{{ self.t("unavailable") }}</p>
+{% endif %}
