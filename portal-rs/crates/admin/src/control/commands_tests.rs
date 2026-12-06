@@ -236,7 +236,6 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
     assert_eq!(batch.len(), 1);
-    let delivered = &batch[0];
     let invalid = signer::ResultEnvelope {
         request_id: id,
         admin_operation_id: id,
@@ -253,14 +252,26 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
         agent_build: agent.build,
         signature: String::new(),
     };
-    let mut tx = pool.begin().await?;
-    assert!(refuse_invalid_result(&mut tx, delivered, &invalid, OffsetDateTime::now_utc()).await?);
-    tx.commit().await?;
+    assert_eq!(
+        submit_worker_result(pool, invalid.clone()).await?,
+        axum::http::StatusCode::BAD_REQUEST
+    );
     assert_eq!(
         store.get(id).await?.ok_or(Error::NotFound)?.status,
-        Status::Failed
+        Status::Delivered
     );
     assert!(store.results(id, 1).await?.is_empty());
+    let mut corrected = invalid;
+    corrected.result = canonical::Json(json!({"state":"open","restarted_node_ids":[],
+        "save_receipt":{"save_receipt_id":"save-1","saved_at":stamp(OffsetDateTime::now_utc())?}}));
+    assert_eq!(
+        submit_worker_result(pool, corrected).await?,
+        axum::http::StatusCode::OK
+    );
+    assert_eq!(
+        store.get(id).await?.ok_or(Error::NotFound)?.status,
+        Status::Succeeded
+    );
     let timed_out = service
         .preview(
             requester,
@@ -294,6 +305,26 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].0, timed_out);
     assert_eq!(history[0].4, "timed-out");
+    sqlx::query(
+        "UPDATE admin_control_requests SET status='accepted',agent_id='worker',
+        delivered_at=issued_at WHERE request_id=$1",
+    )
+    .bind(timed_out)
+    .execute(pool)
+    .await?;
+    let accepted_history: Vec<(Uuid, Uuid, String, Value, String)> =
+        sqlx::query_as(include_str!("../console/command_history.sql"))
+            .bind(requester.account)
+            .bind(vec!["world.restart"])
+            .bind("world.restart")
+            .bind(Some(requester.account))
+            .bind("world-a")
+            .bind("timed-out")
+            .bind(None::<Uuid>)
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(accepted_history.len(), 1);
+    assert_eq!(accepted_history[0].0, timed_out);
     // Replaying the confirmation uses the initial request identity and does
     // not extend its lifetime or claim a new effect.
     assert_eq!(
@@ -335,7 +366,7 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     );
     let due = OffsetDateTime::now_utc() + Duration::seconds(8);
     let mut ids = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..5 {
         let id = service
             .preview_with_schedule(
                 requester,
@@ -351,11 +382,21 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
             .await?
             .and_then(|s| s.preview_id)
             .ok_or(Error::NotFound)?;
-        record_schedule_preview(&store, preview, validity, "10").await?;
+        record_schedule_preview(pool, &store, preview, validity, "10").await?;
         service.advance(approver, id, Action::Approve).await?;
         ids.push(id);
     }
-    let [unchanged, changed, cancelled, revoked] = ids.try_into().map_err(|_| Error::Conflict)?;
+    let [unchanged, changed, cancelled, revoked, expired] =
+        ids.try_into().map_err(|_| Error::Conflict)?;
+    sqlx::query(
+        "UPDATE admin_control_scheduled_commands SET
+        approval=jsonb_set(approval,'{approved_at}',to_jsonb($2::text))
+        WHERE intent_id=$1",
+    )
+    .bind(expired)
+    .bind(stamp(OffsetDateTime::now_utc() - Duration::minutes(5))?)
+    .execute(pool)
+    .await?;
     service
         .advance(requester, cancelled, Action::Cancel)
         .await?;
@@ -365,6 +406,20 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     )
     .await;
     service.tick().await?;
+    let expired_schedule = service.schedule(expired).await?.ok_or(Error::NotFound)?;
+    assert_eq!(expired_schedule.state, "needs-reconfirmation");
+    assert_eq!(
+        expired_schedule.issue.as_deref(),
+        Some("commands-status-expired")
+    );
+    assert!(store.get(expired).await?.is_none());
+    let expired_recheck: Option<Uuid> = sqlx::query_scalar(
+        "SELECT recheck_id FROM admin_control_scheduled_commands WHERE intent_id=$1",
+    )
+    .bind(expired)
+    .fetch_one(pool)
+    .await?;
+    assert!(expired_recheck.is_none());
     for (id, revision) in [(unchanged, "10"), (changed, "11"), (revoked, "10")] {
         let recheck: Uuid = sqlx::query_scalar(
             "SELECT recheck_id FROM admin_control_scheduled_commands WHERE intent_id=$1",
@@ -372,7 +427,7 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
         .bind(id)
         .fetch_one(pool)
         .await?;
-        record_schedule_preview(&store, recheck, validity, revision).await?;
+        record_schedule_preview(pool, &store, recheck, validity, revision).await?;
     }
     // Process the unchanged and changed previews before revoking the approver.
     // Park the fourth schedule through this tick without changing its approved due time.
@@ -398,6 +453,23 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     let request = store.get(unchanged).await?.ok_or(Error::NotFound)?;
     assert!(!request.dry_run);
     assert_eq!(request.params["preview_digest"], "preview-digest");
+    let after_revocation = store
+        .claim_channel(
+            "worker",
+            1,
+            32,
+            ChannelDelivery {
+                worlds: &["world-a".into()],
+                nodes: &[],
+                validity,
+            },
+        )
+        .await?;
+    assert!(
+        !after_revocation
+            .iter()
+            .any(|request| request.request_id == unchanged)
+    );
     for (id, state, issue) in [
         (
             changed,
@@ -427,6 +499,7 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
 }
 
 async fn record_schedule_preview(
+    pool: &PgPool,
     store: &Store,
     id: Uuid,
     validity: signer::Validity,
@@ -451,21 +524,75 @@ async fn record_schedule_preview(
         let request = store.get(id).await?.ok_or(Error::NotFound)?;
         assert!(request.dry_run && request.status == Status::Delivered);
     }
-    store
-        .record_result(
-            &NewResult {
-                request_id: id,
-                agent_id: "worker".into(),
-                status: Status::Succeeded,
-                game_ledger_id: None,
-                error_code: None,
-                payload: json!({"dry_run_preview": {"digest":"preview-digest","effects":[]},
-            "effective_revision": revision, "completed_at": stamp(OffsetDateTime::now_utc())?}),
-            },
-            1,
-        )
-        .await?;
+    let receipt = signer::ResultEnvelope {
+        request_id: id,
+        admin_operation_id: id,
+        status: signer::Status::Succeeded,
+        error: None,
+        result: canonical::Json(Value::Null),
+        dry_run_preview: Some(canonical::Json(
+            json!({"digest":"preview-digest","effects":[]}),
+        )),
+        game_ledger_id: None,
+        audit_event_ids: vec![],
+        effective_revision: Some(revision.into()),
+        progress: None,
+        completed_at: Some(stamp(OffsetDateTime::now_utc())?),
+        agent_id: "worker".into(),
+        agent_build: "phase2".into(),
+        signature: String::new(),
+    };
+    assert_eq!(
+        submit_worker_result(pool, receipt).await?,
+        axum::http::StatusCode::OK
+    );
     Ok(())
+}
+
+async fn submit_worker_result(
+    pool: &PgPool,
+    mut receipt: signer::ResultEnvelope,
+) -> Result<axum::http::StatusCode, Box<dyn std::error::Error>> {
+    use crate::control_http::{AgentBinding, VerifiedAgent, router_with_phase2};
+    use axum::{body::Body, http::Request};
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ed25519_dalek::Signer;
+    use oteryn_internal_api::guard::{Identity, VerifiedClient};
+    use tower::ServiceExt;
+
+    let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+    receipt.signature = URL_SAFE_NO_PAD.encode(
+        key.sign(&signer::adm_x1_signing_bytes(&receipt)?)
+            .to_bytes(),
+    );
+    let identity = Identity::san("urn:test:worker")?;
+    let validity = signer::Validity {
+        not_before: 0,
+        not_after: i64::MAX,
+    };
+    let app = router_with_phase2(
+        pool.clone(),
+        true,
+        vec![AgentBinding {
+            agent_id: "worker".into(),
+            identity: identity.clone(),
+            allowed_worlds: vec!["world-a".into()],
+            allowed_nodes: vec![],
+            result_key: Some((key.verifying_key(), validity)),
+        }],
+        Phase2Allowlist::new(vec!["world.restart".into()])?,
+    )?;
+    let mut request = Request::post("/internal/v1/admin-control/results")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&receipt)?))?;
+    request.extensions_mut().insert(
+        VerifiedAgent::from_verified_certificate_cn("oteryn-admin-agent/worker")
+            .map_err(|_| Error::InvalidInput)?,
+    );
+    request
+        .extensions_mut()
+        .insert(VerifiedClient::from_verified_tls13_http11(identity));
+    Ok(app.oneshot(request).await?.status())
 }
 
 #[test]

@@ -209,10 +209,25 @@ pub(super) fn valid_operation_result(
     result: &Value,
 ) -> bool {
     if operation != "analytics.query" {
-        return valid_success(operation, version, result);
+        let echoed: &[&str] = match operation {
+            "world.state.set" => &["state"],
+            "world.motd.set" => &["text"],
+            "ops.alerts.ack" => &["alert_id"],
+            "sanction.ban.account"
+            | "sanction.ban.character"
+            | "sanction.mute"
+            | "sanction.unmute"
+            | "sanction.revoke" => &["operation_id", "sanction_stream_id", "decision_revision"],
+            _ => &[],
+        };
+        return valid_success(operation, version, result)
+            && echoed
+                .iter()
+                .all(|field| params.get(field) == result.get(field));
     }
     query_form(operation, params).is_some_and(|form| {
         result.get("query_id").and_then(Value::as_str) == Some(form)
+            && result.get("filters") == Some(params)
             && valid_payload(operation, version, Some(form), result)
     })
 }

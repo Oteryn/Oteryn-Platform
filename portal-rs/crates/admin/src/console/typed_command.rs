@@ -13,6 +13,7 @@ pub(super) struct Field {
     pub options: Vec<String>,
     pub required: bool,
     pub nullable: bool,
+    pub allows_empty: bool,
 }
 
 pub(super) fn fields(schema: &str) -> Result<Vec<Field>> {
@@ -87,6 +88,8 @@ fn collect(
         .collect::<Result<Vec<_>>>()?;
     let field = fields.entry(prefix.to_owned()).or_insert_with(|| Field {
         name: prefix.to_owned(),
+        allows_empty: kind == "string"
+            && schema.get("minLength").and_then(Value::as_u64) == Some(0),
         kind: kind.to_owned(),
         options: Vec::new(),
         required,
@@ -110,9 +113,9 @@ fn collect(
 pub(super) fn parameters(fields: &[Field], mut input: BTreeMap<String, String>) -> Result<String> {
     let mut params = Map::new();
     for field in fields {
-        let raw = input
-            .remove(&format!("param.{}", field.name))
-            .unwrap_or_default();
+        let raw = input.remove(&format!("param.{}", field.name));
+        let preserve_empty = field.required && field.allows_empty && raw.is_some();
+        let raw = raw.unwrap_or_default();
         let explicit_null = input.remove(&format!("null.{}", field.name));
         if explicit_null
             .as_deref()
@@ -120,7 +123,10 @@ pub(super) fn parameters(fields: &[Field], mut input: BTreeMap<String, String>) 
         {
             return Err(INVALID);
         }
-        if raw.is_empty() && explicit_null.is_none() && !(field.kind == "null" && field.required) {
+        if raw.is_empty()
+            && explicit_null.is_none()
+            && !(preserve_empty || (field.kind == "null" && field.required))
+        {
             continue; // The existing validator checks all schema requirements.
         }
         let value = match (field.kind.as_str(), explicit_null.is_some()) {

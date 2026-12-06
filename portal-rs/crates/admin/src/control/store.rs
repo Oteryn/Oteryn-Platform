@@ -836,6 +836,18 @@ impl Store {
         if available.is_none() {
             return Err(Error::Unavailable);
         }
+        let mut scopes = serde_json::Map::new();
+        for op in super::commands::definitions() {
+            scopes.insert(
+                op.name.into(),
+                serde_json::json!(
+                    super::commands::required_permissions(op)?
+                        .iter()
+                        .map(|scope| scope.as_str())
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
         let requests: Vec<Request> = sqlx::query_as(
             "WITH pending AS (
                 SELECT r.request_id FROM admin_control_requests r, admin_control_agents a
@@ -859,6 +871,32 @@ impl Store {
                     AND checked.action='console.command.schedule_dispatched'
                     AND checked.after->>'agent_id'=a.agent_id
                     AND checked.after->>'owner_epoch'=a.owner_epoch::text))
+                AND NOT EXISTS (
+                    SELECT 1 FROM admin_control_scheduled_commands s
+                    JOIN admin_control_command_intents i ON i.id=s.intent_id
+                    WHERE i.id=r.request_id AND (
+                        NOT COALESCE((s.approval->>'approved_at')::timestamptz > clock_timestamp()-interval '5 minutes', false)
+                        OR NOT COALESCE((i.requester_evidence->>'step_up_at')::timestamptz > clock_timestamp()-interval '5 minutes', false)
+                        OR EXISTS (
+                            SELECT 1 FROM (VALUES (i.requester), ((s.approval->>'approver')::uuid)) AS subject(account)
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM accounts u WHERE u.id=subject.account AND u.status='active'
+                                AND u.email_verified_at IS NOT NULL
+                            ) OR EXISTS (
+                                SELECT 1 FROM jsonb_array_elements_text($13::jsonb->r.operation) AS required(permission)
+                                WHERE NOT EXISTS (
+                                    SELECT 1 FROM account_roles ar JOIN role_permissions rp ON rp.role_id=ar.role_id
+                                    WHERE ar.account_id=subject.account AND rp.permission=required.permission
+                                )
+                            )
+                        )
+                    )
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM audit_log preview WHERE preview.request_id=r.request_id
+                    AND preview.action='console.command.preview_bound'
+                    AND (preview.after->>'agent_id'<>a.agent_id
+                         OR preview.after->>'owner_epoch'<>a.owner_epoch::text))
                 AND (r.risk_class NOT IN ('R3','R4') OR EXISTS (SELECT 1 FROM audit_log e
                     WHERE e.request_id=r.request_id AND e.action='admin.control.evidence.attached'))
                 AND a.advertised_operations @> jsonb_build_array(jsonb_build_object(
@@ -911,6 +949,7 @@ impl Store {
         .bind(scope.as_ref().map(|scope| scope.validity.not_after))
         .bind(&self.phase2.0)
         .bind(super::catalog::PHASE2_VERSION)
+        .bind(serde_json::Value::Object(scopes))
         .fetch_all(&mut *tx)
         .await?;
         // The delivery epoch binds later results to this delivery session.

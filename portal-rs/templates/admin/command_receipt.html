@@ -44,7 +44,9 @@
     <p>{{ self.label("unavailable") }}</p>
     {% endif %}
   </section>
-  {% if needs_sudo %}
+  {% if needs_totp %}
+  <p><a href="/admin/control/step-up?request_id={{ id }}">{{ self.label("commands-totp") }}</a></p>
+  {% else if needs_sudo %}
   <form class="op-card op-stack" method="post" action="/console/commands/{{ id }}/sudo?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <label>{{ self.label("commands-password") }} <input class="op-input" type="password" name="password" autocomplete="current-password" maxlength="1024" required></label>
@@ -54,6 +56,11 @@
   <form class="op-card op-stack" method="post" action="/console/commands/{{ id }}?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="action" value="confirm">
+    {% if let Some(identifier) = confirm_target %}
+    <input type="hidden" name="receipt" value="{{ id }}">
+    <label>{{ self.label("commands-target") }} <code>{{ identifier }}</code>
+      <input class="op-input" name="confirmation" maxlength="256" required></label>
+    {% endif %}
     <label>{{ self.label("commands-reason-code") }} <input class="op-input" name="code" maxlength="64" pattern="[A-Z0-9_]+" required></label>
     <label>{{ self.label("commands-reason") }} <input class="op-input" name="reason" maxlength="2000" required></label>
     <label>{{ self.label("commands-ticket") }} <input class="op-input" name="ticket_ref" maxlength="128"></label>
@@ -62,6 +69,12 @@
   {% else if can_approve %}
   <form method="post" action="/console/commands/{{ id }}?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
+
+    {% if let Some(identifier) = confirm_target %}
+    <input type="hidden" name="receipt" value="{{ id }}">
+    <label>{{ self.label("commands-target") }} <code>{{ identifier }}</code>
+      <input class="op-input" name="confirmation" maxlength="256" required></label>
+    {% endif %}
     <button class="op-button" name="action" value="approve">{% if is_scheduled %}{{ self.label("commands-schedule-approve") }}{% else %}{{ self.label("commands-approve") }}{% endif %}</button>
     {% if !is_scheduled %}<button class="op-button" name="action" value="reject">{{ self.label("commands-reject") }}</button>{% endif %}
   </form>

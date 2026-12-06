@@ -149,6 +149,12 @@ async fn adm2_world_ops_allowlist_and_http_gates() -> Result<(), Box<dyn std::er
             .header("content-type", "application/x-www-form-urlencoded")
             .body(Body::from(format!("_csrf=test&operation={name}")))
     };
+    let without_csrf_proof = panel_routes(state(true, true))
+        .layer(Extension(context))
+        .oneshot(post(Operation::World.name())?)
+        .await?;
+    assert_eq!(without_csrf_proof.status(), StatusCode::FORBIDDEN);
+
     for name in OPERATIONS {
         let op = definition(name).map_err(|code| code.to_string())?;
         assert_eq!(

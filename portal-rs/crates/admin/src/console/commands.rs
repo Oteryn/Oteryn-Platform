@@ -61,10 +61,15 @@ pub(super) async fn can_access(
     context: CheckContext,
     op: &control::catalog::GameOperation,
 ) -> bool {
-    let Ok([access, command]) = control::commands::permissions(op) else {
+    let Ok(scopes) = control::commands::required_permissions(op) else {
         return false;
     };
-    auth.check(context, access).await.is_ok() && auth.check(context, command).await.is_ok()
+    for scope in scopes {
+        if auth.check(context, scope).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Deserialize)]
@@ -120,11 +125,13 @@ struct Detail {
     effect: String,
     risk: String,
     target: String,
+    confirm_target: Option<String>,
     params: String,
     reason: Option<signer::Reason>,
     can_confirm: bool,
     can_approve: bool,
     needs_sudo: bool,
+    needs_totp: bool,
     status: String,
     result: Option<String>,
     csrf: String,
@@ -248,7 +255,7 @@ async fn command_index(
         return Err(StatusCode::NOT_FOUND);
     }
     view_audit(
-        &state,
+        &state.pool,
         context,
         "console.command.form_viewed",
         operation.map_or("commands", |op| op.name),
@@ -360,10 +367,21 @@ async fn typed_preview(
         character_id: nonempty(fields.remove("character_id")),
         account_ref: nonempty(fields.remove("account_ref")),
     };
+    let due_at = nonempty(fields.remove("due_at"))
+        .map(|due| {
+            time::OffsetDateTime::parse(&due, &time::format_description::well_known::Rfc3339)
+                .ok()
+                .filter(|due| due.offset() == time::UtcOffset::UTC)
+                .ok_or(StatusCode::BAD_REQUEST)
+        })
+        .transpose()?;
     let schema = super::typed_command::fields(op.params_schema)?;
     let params = super::typed_command::parameters(&schema, fields)?;
     let lang = query.language(&headers);
-    match state.preview(context, &operation, target, &params).await {
+    match state
+        .preview_with_schedule(context, &operation, target, &params, due_at)
+        .await
+    {
         Ok(id) => Ok(receipt_redirect(id, lang)),
         Err(error) => Ok(locale::error_page(
             lang,
@@ -393,14 +411,13 @@ async fn submit_preview(
     }
 }
 
-async fn view_audit(
-    state: &Commands,
+pub(super) async fn view_audit(
+    pool: &PgPool,
     context: CheckContext,
     action: &str,
     target: &str,
 ) -> Result<(), StatusCode> {
-    let mut tx = state
-        .pool
+    let mut tx = pool
         .begin()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -526,27 +543,47 @@ async fn render_detail(
         && intent.reason.is_none()
         && announcement.is_none();
     let mut scheduled_preview = None;
-    if let Some(preview_id) = schedule.as_ref().and_then(|s| s.preview_id) {
-        scheduled_preview = state
+    let mut preview_unavailable = false;
+    let preview_id = if let Some(schedule) = &schedule {
+        schedule.preview_id
+    } else {
+        state
+            .immediate_preview_id(id)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    };
+    if let Some(preview_id) = preview_id {
+        preview_unavailable = state
             .store
-            .results(preview_id, 1)
+            .get(preview_id)
             .await
             .map_err(|e| status(&e.into()))?
-            .first()
-            .filter(|row| row.payload["dry_run_preview"].is_object())
-            .map(|row| {
-                pretty(&serde_json::json!({
-                    "preview": row.payload["dry_run_preview"],
-                    "effective_revision": row.payload["effective_revision"],
-                }))
-            })
+            .is_none_or(|request| {
+                request.expires_at <= time::OffsetDateTime::now_utc()
+                    || matches!(
+                        request.status,
+                        control::Status::Failed
+                            | control::Status::Rejected
+                            | control::Status::Cancelled
+                            | control::Status::Expired
+                    )
+            });
+        scheduled_preview = state
+            .reviewable_preview(preview_id)
+            .await
+            .map_err(|e| status(&e))?
+            .as_ref()
+            .map(pretty)
             .transpose()?;
     }
     let can_approve = enabled
         && pending
         && announcement.is_none()
         && schedule.as_ref().map_or_else(
-            || intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc()),
+            || {
+                intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc())
+                    && (!state.needs_game_preview(op) || scheduled_preview.is_some())
+            },
             |_| {
                 fresh
                     && !requester
@@ -566,7 +603,7 @@ async fn render_detail(
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let refused: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1
-            AND action='console.command.result_refused')",
+            AND action='console.command.result_refused' AND after->>'status'='failed')",
         )
         .bind(request_id)
         .fetch_one(&state.pool)
@@ -662,6 +699,8 @@ async fn render_detail(
                 "commands-status-expired"
             } else if intent.reason.is_none() {
                 "commands-preview"
+            } else if preview_unavailable {
+                "commands-schedule-preview-unavailable"
             } else if scheduled_preview.is_none() {
                 "commands-schedule-awaiting-preview"
             } else {
@@ -680,11 +719,26 @@ async fn render_detail(
     } else if !fresh {
         text(lang, "commands-status-expired")
     } else if intent.reason.is_some() {
-        text(lang, "commands-pending")
+        text(
+            lang,
+            if preview_unavailable {
+                "commands-schedule-preview-unavailable"
+            } else if state.needs_game_preview(op) && scheduled_preview.is_none() {
+                "commands-schedule-awaiting-preview"
+            } else {
+                "commands-pending"
+            },
+        )
     } else {
         text(lang, "commands-preview")
     };
-    let needs_sudo = if can_confirm || can_approve {
+    let needs_totp = (can_confirm || can_approve)
+        && state.needs_game_preview(op)
+        && control::commands::command_totp(&state.pool, context, id)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .is_none();
+    let needs_sudo = if !needs_totp && (can_confirm || can_approve) {
         let proof = context.session_proof.ok_or(StatusCode::FORBIDDEN)?;
         !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM web_sessions
             WHERE id_hash=$1 AND account_id=$2 AND sudo_until>clock_timestamp()+interval '10 minutes'
@@ -695,7 +749,7 @@ async fn render_detail(
         false
     };
     view_audit(
-        &state,
+        &state.pool,
         context,
         "console.command.receipt_viewed",
         &id.to_string(),
@@ -708,11 +762,13 @@ async fn render_detail(
         effect: text(lang, &op.name.replace('.', "-")),
         risk: format!("{:?}", op.minimum),
         target: pretty(&intent.target.0)?,
+        confirm_target: target_confirmation(op, &intent).map(str::to_owned),
         params: pretty(&intent.params)?,
         reason: intent.reason.map(|reason| reason.0),
         can_confirm,
         can_approve,
         needs_sudo,
+        needs_totp,
         status: status_label,
         result,
         csrf: csrf(&session).await?,
@@ -814,19 +870,80 @@ fn pretty(value: &impl serde::Serialize) -> Result<String, StatusCode> {
 enum Advance {
     Confirm {
         _csrf: String,
+        confirmation: Option<String>,
+        receipt: Option<Uuid>,
         code: String,
         reason: String,
         ticket_ref: Option<String>,
     },
     Approve {
         _csrf: String,
+        confirmation: Option<String>,
+        receipt: Option<Uuid>,
     },
     Cancel {
         _csrf: String,
     },
     Reject {
         _csrf: String,
+        confirmation: Option<String>,
+        receipt: Option<Uuid>,
     },
+}
+
+fn target_confirmation<'a>(
+    op: &control::catalog::GameOperation,
+    intent: &'a Intent,
+) -> Option<&'a str> {
+    if op.minimum != signer::RiskClass::R3 {
+        return None;
+    }
+    intent
+        .target
+        .character_id
+        .as_deref()
+        .or(intent.target.account_ref.as_deref())
+        .or(intent.target.node_id.as_deref())
+        .or(intent.target.world_id.as_deref())
+}
+
+impl Advance {
+    fn confirms(&self, id: Uuid, world: Option<&str>) -> bool {
+        let Some(world) = world else { return true };
+        match self {
+            Self::Confirm {
+                confirmation,
+                receipt,
+                ..
+            }
+            | Self::Approve {
+                confirmation,
+                receipt,
+                ..
+            }
+            | Self::Reject {
+                confirmation,
+                receipt,
+                ..
+            } => *receipt == Some(id) && confirmation.as_deref() == Some(world),
+            Self::Cancel { .. } => true,
+        }
+    }
+}
+
+#[test]
+fn adm2_world_browser_decisions_are_bound_to_target_and_receipt()
+-> Result<(), serde_urlencoded::de::Error> {
+    let id = Uuid::now_v7();
+    let valid: Advance = serde_urlencoded::from_str(&format!(
+        "action=approve&_csrf=t&confirmation=alpha&receipt={id}"
+    ))?;
+    let missing: Advance = serde_urlencoded::from_str("action=approve&_csrf=t")?;
+    assert!(valid.confirms(id, Some("alpha")));
+    assert!(!valid.confirms(id, Some("beta")));
+    assert!(!valid.confirms(Uuid::now_v7(), Some("alpha")));
+    assert!(!missing.confirms(id, Some("alpha")));
+    Ok(())
 }
 
 async fn advance(
@@ -838,6 +955,10 @@ async fn advance(
     Form(form): Form<Advance>,
 ) -> CommandResponse {
     let lang = query.language(&headers);
+    let (intent, op, _) = access(&state, context, id).await?;
+    if !form.confirms(id, target_confirmation(op, &intent)) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let action = match form {
         Advance::Confirm {
             code,
@@ -853,7 +974,6 @@ async fn advance(
         Advance::Cancel { .. } => Action::Cancel,
         Advance::Reject { .. } => Action::Reject,
     };
-    access(&state, context, id).await?;
     match state.advance(context, id, action).await {
         Ok(receipt) => Ok(receipt_redirect(receipt, lang)),
         Err(error) => render_detail(state, context, session, id, lang, Some(error)).await,
@@ -903,7 +1023,7 @@ async fn sudo(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let authority = state.authorizer();
-    let scopes = control::commands::permissions(op).map_err(|e| status(&e.into()))?;
+    let scopes = control::commands::required_permissions(op).map_err(|e| status(&e.into()))?;
     rbac::authorize_mutation(&mut tx, &[], &authority, context, &scopes)
         .await
         .map_err(|e| status(&e.into()))?;
@@ -990,6 +1110,8 @@ mod tests {
     #[test]
     fn adm2_ops_receipt_without_game_result_renders_unavailable() -> Result<(), askama::Error> {
         let receipt = Detail {
+            confirm_target: None,
+            needs_totp: false,
             lang: "en",
             id: Uuid::now_v7(),
             op: "world.restart",
@@ -1110,6 +1232,19 @@ mod tests {
         assert_eq!(
             state.disabled_reason(op, std::slice::from_ref(&agent), None),
             None
+        );
+        let mut unbound = agent.clone();
+        unbound.agent_id = Uuid::now_v7().to_string();
+        assert_eq!(
+            state.clone().with_live_agent_requirement().disabled_reason(
+                op,
+                &[unbound],
+                Some(&control::Target {
+                    world_id: Some("world-a".into()),
+                    ..Default::default()
+                }),
+            ),
+            Some("commands-agent-unavailable")
         );
         let mut other = agent.clone();
         other.agent_id = "agent-b".into();

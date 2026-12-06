@@ -455,6 +455,8 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         Permission::Access,
     )?;
     crate::control::commands::Commands::new(pool, channel.store, channel.signer, enabled)
+        .with_console_admission()
+        .with_live_agent_requirement()
         .start_scheduler();
     Ok(router.route_layer(axum::middleware::from_fn(locale::response_language)))
 }
@@ -816,6 +818,18 @@ async fn render<P: Permissions, C: Channel>(
         } else {
             None
         };
+        if *op == Operation::World
+            && let Some(result) = view.as_ref().and_then(|view| view.result.as_ref())
+        {
+            commands::view_audit(
+                &s.pool,
+                context,
+                "console.world.detail_viewed",
+                &result.request_id.to_string(),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
         let section = game_section(language, context.account, &q, *op, view, SystemTime::now());
         sections.push(section);
     }
@@ -930,15 +944,39 @@ async fn render<P: Permissions, C: Channel>(
         note: text(language, "note"),
         csrf,
         agent: q.agent.unwrap_or_default(),
-        world_ops: (op == Operation::Worlds
-            && q.target.is_some()
-            && crate::control::Config::from_env().enabled)
-            .then(|| text(language, "world-ops-title")),
+        world_ops: world_ops_label(
+            op,
+            q.target.as_deref(),
+            crate::control::Config::from_env().enabled,
+            language,
+        ),
         target: q.target.unwrap_or_default(),
         path,
         poll,
     }))
 }
+fn world_ops_label(
+    op: Operation,
+    target: Option<&str>,
+    enabled: bool,
+    language: &str,
+) -> Option<String> {
+    (op == Operation::World && target.is_some() && enabled)
+        .then(|| text(language, "world-ops-title"))
+}
+
+#[test]
+fn adm2_world_detail_exposes_ops_entry_in_both_locales() {
+    for language in ["en", "pl"] {
+        assert_eq!(
+            world_ops_label(Operation::World, Some("alpha"), true, language),
+            Some(text(language, "world-ops-title"))
+        );
+        assert!(world_ops_label(Operation::Worlds, None, true, language).is_none());
+        assert!(world_ops_label(Operation::World, Some("alpha"), false, language).is_none());
+    }
+}
+
 macro_rules! page_handler {
     ($name:ident, $base:expr, $detail:expr) => {
         async fn $name<P: Permissions, C: Channel>(

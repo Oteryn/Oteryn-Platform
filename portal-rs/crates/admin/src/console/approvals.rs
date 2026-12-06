@@ -42,7 +42,7 @@ async fn inbox(
 ) -> Result<Option<Inbox>, Error> {
     let auth = commands.authorizer();
     let mut operations = std::collections::HashSet::new();
-    for op in commands::definitions().filter(|op| op.minimum == RiskClass::R3) {
+    for op in commands::definitions() {
         if commands.operation(op.name).is_ok()
             && super::commands::can_access(&auth, actor, op).await
         {
@@ -57,7 +57,6 @@ async fn inbox(
         .pending(actor.account)
         .await
         .map_err(|_| Error::Unavailable)?;
-    let mut connection = commands.pool.acquire().await?;
     for intent in pending {
         if !operations.contains(intent.operation.as_str())
             || !intent.pending_for(
@@ -71,8 +70,36 @@ async fn inbox(
         let op = commands
             .operation(&intent.operation)
             .map_err(|_| Error::Unavailable)?;
+        let schedule = commands
+            .schedule(intent.id)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let preview_id = if let Some(schedule) = &schedule {
+            if !schedule.awaiting_approval() {
+                continue;
+            }
+            schedule.preview_id
+        } else if op.minimum == RiskClass::R3 {
+            commands.immediate_preview_id(intent.id).await?
+        } else {
+            continue;
+        };
+        if schedule.is_some() || commands.needs_game_preview(op) {
+            let Some(preview_id) = preview_id else {
+                continue;
+            };
+            if commands
+                .reviewable_preview(preview_id)
+                .await
+                .map_err(|_| Error::Unavailable)?
+                .is_none()
+            {
+                continue;
+            }
+        }
+        let mut connection = commands.pool.acquire().await?;
         let mut requester_authorized = true;
-        for permission in commands::permissions(op).map_err(|_| Error::Unavailable)? {
+        for permission in commands::required_permissions(op).map_err(|_| Error::Unavailable)? {
             match auth
                 .check_subject_in(&mut connection, intent.requester, permission)
                 .await
@@ -138,6 +165,16 @@ pub(crate) async fn page<B: Backend>(
     if let Some(Extension(commands)) = commands {
         state.check(actor, Permission::Access.as_str()).await?;
         page.command_approvals = inbox(&commands, actor, lang).await?;
+        if page.command_approvals.is_some() {
+            super::commands::view_audit(
+                &commands.pool,
+                actor,
+                "console.command.inbox_viewed",
+                "command-approvals",
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
     }
     if let Err(error) = state.check(actor, PERMISSION.as_str()).await {
         return if page.command_approvals.is_some() {

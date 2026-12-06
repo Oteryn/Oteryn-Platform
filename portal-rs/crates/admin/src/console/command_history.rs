@@ -101,6 +101,13 @@ pub(super) async fn page(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    super::commands::view_audit(
+        &commands.pool,
+        context,
+        "console.command.history_viewed",
+        "command-history",
+    )
+    .await?;
     let mut rows: Vec<Row> = sqlx::query_as(include_str!("command_history.sql"))
         .bind(context.account)
         .bind(operations)

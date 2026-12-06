@@ -637,7 +637,8 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         channel.store.clone(),
         channel.signer.clone(),
         flags.console,
-    );
+    )
+    .with_console_admission();
     let backend = StoredMetadata::new(
         pool.clone(),
         flags,

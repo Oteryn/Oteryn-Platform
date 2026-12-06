@@ -373,3 +373,5 @@ commands-agent-unavailable = Żaden połączony właściciel nie oferuje tej ope
 integrity-rules-title = Reguły integralności
 commands-typed = Formularz polecenia
 commands-platform-account = Blokady kont są zarządzane w Platformie
+
+commands-totp = Potwierdź kodem z aplikacji uwierzytelniającej
