@@ -15,21 +15,16 @@ pub(super) fn routes(enabled: bool, pool: PgPool, channel: &StoredChannel) -> Ro
     if !enabled || channel.store.enabled().is_err() {
         return Router::new();
     }
-    Router::new()
-        .route(
-            super::command_history::PATH,
-            get(super::command_history::page),
-        )
-        .route(ROOT, get(index).post(preview))
-        .route("/console/commands/{id}", get(detail).post(advance))
-        .route("/console/commands/{id}/sudo", axum::routing::post(sudo))
-        .layer(DefaultBodyLimit::max(256 * 1024))
-        .with_state(Commands::new(
-            pool,
-            channel.store.clone(),
-            channel.signer.clone(),
-            enabled,
-        ))
+    let state = Commands::new(pool, channel.store.clone(), channel.signer.clone(), enabled);
+    super::character_actions::routes(&state).merge(
+        Router::new()
+            .route(super::command_history::PATH, get(super::command_history::page))
+            .route(ROOT, get(index).post(preview))
+            .route("/console/commands/{id}", get(detail).post(advance))
+            .route("/console/commands/{id}/sudo", axum::routing::post(sudo))
+            .layer(DefaultBodyLimit::max(256 * 1024))
+            .with_state(state),
+    )
 }
 
 pub(super) async fn visible(pool: &PgPool, context: CheckContext) -> bool {
@@ -378,6 +373,7 @@ async fn render_detail(
         .fetch_one(&state.pool)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut result_status = None;
         if !refused {
             result = state
                 .store
@@ -387,6 +383,7 @@ async fn render_detail(
                 .into_iter()
                 .next()
                 .map(|row| {
+                    result_status = Some(row.status);
                     pretty(&serde_json::json!({
                         "result": row.payload.get("result"),
                         "progress": row.payload.get("progress"),
@@ -427,12 +424,18 @@ async fn render_detail(
                     request.status,
                     control::Status::Queued | control::Status::Delivered
                 ) && request.expires_at <= time::OffsetDateTime::now_utc());
-        let key = if timed_out {
-            "commands-history-timed-out".into()
-        } else if refused {
+        let key = if refused {
             "commands-result-refused".into()
         } else if outcome_unknown {
             "world-ops-outcome-unknown".into()
+        } else if control::commands::CHARACTER_ACTIONS.contains(&op.name) {
+            dispatched_status(
+                request.status,
+                result_status,
+                request.expires_at <= time::OffsetDateTime::now_utc(),
+            )
+        } else if timed_out {
+            "commands-history-timed-out".into()
         } else {
             receipt_status(request.status, result.is_some())
         };
@@ -520,6 +523,26 @@ fn receipt_status(status: control::Status, has_result: bool) -> String {
     } else {
         format!("commands-status-{}", status.as_str().replace('_', "-"))
     }
+}
+
+fn dispatched_status(
+    status: control::Status,
+    receipt: Option<control::Status>,
+    past_expiry: bool,
+) -> String {
+    use control::Status::*;
+    let displayed = match receipt {
+        Some(Succeeded | Failed | Rejected | Cancelled) => receipt,
+        Some(Expired) => None,
+        _ if past_expiry || status == Expired => None,
+        Some(Accepted | InProgress) => receipt,
+        _ if status == Queued || status == Delivered => Some(status),
+        _ => None,
+    };
+    displayed.map_or_else(
+        || "commands-outcome-unknown".into(),
+        |status| format!("commands-status-{}", status.as_str().replace('_', "-")),
+    )
 }
 
 fn pretty(value: &impl serde::Serialize) -> Result<String, StatusCode> {
@@ -720,6 +743,14 @@ mod tests {
             result: None,
             csrf: String::new(),
             message: None,
+            due_at: None,
+            schedule_issue: None,
+            scheduled_preview: None,
+            can_cancel: false,
+            is_scheduled: false,
+            timed_out: false,
+            related: None,
+            announcement: None,
         };
         let html = receipt.render()?;
         assert!(html.contains("Timed out, outcome unknown"));
@@ -729,6 +760,27 @@ mod tests {
             "commands-status-expired"
         );
         Ok(())
+    }
+
+    #[test]
+    fn adm2_character_actions_timeout_requires_receipt_for_success() {
+        use control::Status::*;
+        for (status, receipt) in [
+            (Expired, None),
+            (Delivered, None),
+            (InProgress, Some(InProgress)),
+            (Succeeded, None),
+            (Expired, Some(Expired)),
+        ] {
+            assert_eq!(
+                dispatched_status(status, receipt, true),
+                "commands-outcome-unknown"
+            );
+        }
+        assert_eq!(
+            dispatched_status(Succeeded, Some(Succeeded), true),
+            "commands-status-succeeded"
+        );
     }
 
     #[test]

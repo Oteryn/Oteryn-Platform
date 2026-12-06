@@ -238,3 +238,5 @@ HTTPS origin, and the PLN package catalogue are valid. An enabled native
 sandbox keeps precedence in testing and preprod. The Stripe webhook uses
 `Stripe-Signature` on the same path as the sandbox webhook and has its own
 flag and file-based signing secret. See [Stripe setup](payments-stripe.md).
+
+The localized character actions route (`GP:/{lang}/admin/console/characters/{world_id}/{character_id}`) requires both `OTERYN_ADMIN_CONSOLE` and `PORTAL_ADMIN_CONTROL_ENABLED`. Kick, message and teleport also require their exact entry in `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS`, a current world agent advertising the pinned operation, and staff authorization.

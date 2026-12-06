@@ -329,6 +329,21 @@ pub(crate) async fn view<B: Backend>(
             super::access::game_observation(lang, &snapshot.observed_at, snapshot.has_next_page),
             snapshot.request_id
         );
+        if crate::control::Config::from_env().enabled
+            && std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true")
+            && let Some(rows) = &snapshot.characters
+        {
+            page.character_action_links = rows
+                .iter()
+                .take(100)
+                .map(|row| {
+                    (
+                        format!("{} · {}", row.name, row.world),
+                        super::character_actions::url(lang, &row.world, &row.id),
+                    )
+                })
+                .collect();
+        }
         if !dossier
             && let Some(rows) = &snapshot.characters
             && !rows.is_empty()

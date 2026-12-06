@@ -33,6 +33,11 @@
 {% endif %}{% endif %}
 </li>{% endfor %}</ul></section>{% endif %}
 {% if !character_links.is_empty() %}<section class="op-stack"><h2>{{ characters_label }}</h2><ul>{% for (label, query) in character_links %}<li>{% if let Some(query) = query %}<a href="{{ path }}?{{ query }}">{{ label }}</a>{% else %}{{ label }}{% endif %}</li>{% endfor %}</ul></section>{% endif %}
+{% if !character_action_links.is_empty() %}
+<section class="op-stack"><h2>{{ character_actions_label }}</h2>
+<ul>{% for (label, url) in character_action_links %}<li><a href="{{ url }}">{{ label }}</a></li>{% endfor %}</ul>
+</section>
+{% endif %}
 {% for retry in retries %}
 <section class="op-stack"><h2>{{ retry.label }}</h2>
 {% if !retry_csrf.is_empty() %}

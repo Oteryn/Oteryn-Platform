@@ -14,6 +14,7 @@ mod sanctions;
 pub use remediation::Selection as RemediationSelection;
 mod command_history;
 mod capabilities;
+mod character_actions;
 mod commands;
 mod remediation;
 mod stored;

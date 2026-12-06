@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.label("character-actions-title") }}</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme op-stack">
+<main class="op-panel op-stack">
+  <nav class="op-row" aria-label="{{ self.label("character-actions-title") }}">
+    <a href="{{ dossier }}">{% if sanctions %}{{ self.label("character-actions-list") }}{% else %}{{ self.label("sanctions-dossier") }}{% endif %}</a>
+    {% if let Some(url) = enforcement %}
+    <a href="{{ url }}">{{ self.label("character-enforcement") }}</a>
+    {% endif %}
+    {% if support_sanctions %}
+    <a href="/admin/moderation/enforcement">{{ self.label("character-actions-support") }}</a>
+    {% endif %}
+    <a href="/admin/moderation/enforcement/create">{{ self.label("character-actions-platform-bans") }}</a>
+  </nav>
+  <h1>{{ self.label("character-actions-title") }}</h1>
+  <p>{{ self.label("character-actions-world") }} {{ world }} · {{ self.label("character") }} {{ character }}</p>
+  {% for choice in choices %}
+  <section class="op-stack">
+    <h2>{{ choice.label }}</h2>
+    {% if let Some(reason) = choice.disabled %}
+    <p>{{ self.label(reason) }}</p>
+    {% else %}
+    {% for form in choice.forms %}
+    <form method="post" action="?operation={{ choice.op }}" class="op-stack">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="destination_kind" value="{{ form.kind }}">
+      <fieldset class="op-stack">
+        {% if !form.kind.is_empty() %}
+        <legend>{{ self.label(form.kind.as_str()) }}</legend>
+        {% endif %}
+        {% for input in form.inputs %}
+        <label class="op-field">{{ self.label(input.label.as_str()) }}
+          {% if input.numeric %}
+          <input class="op-input" type="number" name="{{ input.name }}" min="{{ input.min }}" max="{{ input.max }}" step="1" required>
+          {% else %}
+          <input class="op-input" name="{{ input.name }}" maxlength="{{ input.max_length }}"{% if !input.pattern.is_empty() %} pattern="{{ input.pattern }}"{% endif %} required>
+          {% endif %}
+        </label>
+        {% endfor %}
+        <button class="op-button" type="submit">{{ self.label("commands-preview") }}</button>
+      </fieldset>
+    </form>
+    {% endfor %}
+    {% endif %}
+  </section>
+  {% endfor %}
+</main>
+</body>
+</html>
