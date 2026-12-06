@@ -66,7 +66,7 @@ path = "../bazaar"
 
 [dependencies.time]
 version = "0.3.55"
-features = ["serde-well-known", "parsing", "formatting"]
+features = ["serde-well-known", "parsing", "formatting", "macros"]
 
 [dependencies.ed25519-dalek]
 workspace = true

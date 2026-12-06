@@ -30,6 +30,7 @@ pub(crate) mod integrity;
 mod integrity_rules;
 mod monitoring;
 mod nodes;
+mod world_daily;
 mod world_ops;
 mod worlds;
 
@@ -458,6 +459,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     Ok(router.route_layer(axum::middleware::from_fn(locale::response_language)))
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
+    let world_daily = world_daily::routes(pool.clone(), enabled);
     let world_ops = world_ops::routes(enabled, pool.clone(), &channel);
     let integrity = integrity::routes(pool.clone(), enabled);
     let commands = commands::routes(enabled, &channel);
@@ -487,6 +489,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     .merge(live_worlds)
     .merge(reports)
     .merge(capabilities)
+    .merge(world_daily)
     .merge(world_ops)
     .merge(rules)
 }
@@ -532,6 +535,13 @@ async fn landing<P: Permissions, C: Channel>(
     q.validate()?;
     s.permissions.navigation(context).await?;
     let links = navigation(
+        &s.permissions,
+        context,
+        lang(&headers, chrome.as_deref(), &q),
+    )
+    .await;
+    let links = world_daily::with_link(
+        links,
         &s.permissions,
         context,
         lang(&headers, chrome.as_deref(), &q),
@@ -993,6 +1003,7 @@ async fn render<P: Permissions, C: Channel>(
         .await
         .is_ok()
     {
+        nav.push(world_daily::link(language));
         nav.push(panels::Link {
             url: format!("/admin/{language}/world-directories"),
             label: text(language, "world-directories"),
