@@ -40,3 +40,20 @@ Only selected numeric facts, names, category and classification are rendered.
 Unknown item presentation states remain unknown; hidden creature health is
 omitted. Source metadata, raw payloads, dialogue and unapproved related entities
 are never rendered. Tests use synthetic data rather than copied game fixtures.
+
+## Thumbnail publication
+
+Item, Creature, and NPC thumbnails use the legacy WorldStore publication.
+The active version has to contain both the entity and its separately approved
+sprite mapping. The generic `WorldStore::import_directory` API accepts an
+import configuration with explicit mappings. Use the same key for the entity and its mapping in
+`Item.Sprite`, `Creature.Sprite`, or `NPC.Sprite`. The resolver requires matching
+world commit, manifest digest and thumbnail bytes in the static artifact tree.
+The [sprite source contract](../../../world/src/sprites/SOURCE.md) documents how
+to prepare these artifacts.
+
+The staff pinned-directory import mappings currently cover world facts. Those
+mappings do not stage sprite records. Native catalogue publications currently
+expose entity facts without sprite mappings, so Wiki shows the thumbnail
+fallback for them. Native thumbnail support requires a publication contract for
+approved sprite mappings tied to the selected native version.
