@@ -4831,7 +4831,7 @@
       "route": "/{lang}/account/journal/reminders",
       "sources": [
         {
-          "source": "crates/playerdata/src/reminders/push.rs:72",
+          "source": "crates/playerdata/src/reminders/push.rs:69",
           "handler": "revoke"
         }
       ]
@@ -6357,7 +6357,7 @@
       "route": "/{lang}/account/journal/reminders",
       "sources": [
         {
-          "source": "crates/playerdata/src/reminders/push.rs:72",
+          "source": "crates/playerdata/src/reminders/push.rs:69",
           "handler": "subscribe"
         }
       ]
