@@ -1,22 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
 import { transport } from './http.mjs';
 import { validate } from './run.mjs';
 
-test('HTTPS agent enforces certificate checks even with an insecure environment', async () => {
-  const prior = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
-  try {
+test('HTTPS agent enforces certificate checks even with an insecure environment', () => {
+  // Run in a child so the insecure environment never leaks into this process.
+  const script = `
+    const { transport } = await import(${JSON.stringify(new URL('./http.mjs', import.meta.url).href)});
     const { agent } = await transport({ origin: 'https://portal.example' });
-    try {
-      assert.equal(agent.options.rejectUnauthorized, true);
-    } finally {
-      agent.destroy();
-    }
-  } finally {
-    if (prior === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-    else process.env.NODE_TLS_REJECT_UNAUTHORIZED = prior;
-  }
+    try { process.stdout.write(String(agent.options.rejectUnauthorized)); } finally { agent.destroy(); }
+  `;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    env: { ...process.env, NODE_TLS_REJECT_UNAUTHORIZED: '0' },
+    encoding: 'utf8',
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout, 'true');
 });
 
 test('gateway fixtures reject aliases of the same normalized origin', () => {
