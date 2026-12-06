@@ -20,7 +20,7 @@ use std::{
         Arc, Mutex, Once, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -70,6 +70,7 @@ struct Telemetry {
     pool: PgPool,
     token: Option<[u8; 32]>,
     started: Instant,
+    started_at: SystemTime,
     active: AtomicUsize,
     missed_records: AtomicUsize,
     webhook_failures: AtomicUsize,
@@ -88,6 +89,7 @@ impl Telemetry {
                 .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()))
                 .map(|value| Sha256::digest(value).into()),
             started: Instant::now(),
+            started_at: SystemTime::now(),
             active: AtomicUsize::new(0),
             missed_records: AtomicUsize::new(0),
             webhook_failures: AtomicUsize::new(0),
@@ -435,14 +437,26 @@ async fn metrics(State(telemetry): State<Arc<Telemetry>>, headers: HeaderMap) ->
                 output
             }
         };
-        (
-            [(
-                header::CONTENT_TYPE,
-                "text/plain; version=0.0.4; charset=utf-8",
-            )],
-            exposition(&telemetry, &database),
-        )
-            .into_response()
+        let output = exposition(&telemetry, &database);
+        let openmetrics = headers.get_all(header::ACCEPT).iter().any(|value| {
+            value.to_str().is_ok_and(|value| {
+                value.split(',').any(|entry| {
+                    entry
+                        .split(';')
+                        .next()
+                        .is_some_and(|media| media.trim() == "application/openmetrics-text")
+                })
+            })
+        });
+        let (content_type, output) = if openmetrics {
+            (
+                "application/openmetrics-text; version=1.0.0; charset=utf-8",
+                openmetrics_exposition(&output, telemetry.started_at),
+            )
+        } else {
+            ("text/plain; version=0.0.4; charset=utf-8", output)
+        };
+        ([(header::CONTENT_TYPE, content_type)], output).into_response()
     } else {
         (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "2")]).into_response()
     };
@@ -471,6 +485,66 @@ fn exposition(telemetry: &Telemetry, database: &str) -> String {
 
     output.push_str(database);
     output
+}
+
+fn openmetrics_exposition(metrics: &str, started_at: SystemTime) -> String {
+    let created = started_at.duration_since(UNIX_EPOCH).ok();
+    let mut output = String::with_capacity(metrics.len());
+    for line in metrics.lines() {
+        if let Some(name) = line
+            .strip_prefix("# TYPE ")
+            .and_then(|kind| kind.strip_suffix("_total counter"))
+        {
+            let _ = writeln!(output, "# TYPE {name} counter");
+        } else {
+            let _ = writeln!(output, "{line}");
+            if let Some((sample, _)) = line.split_once(' ')
+                && matches!(
+                    sample,
+                    "portal_native_admission_refusals_total"
+                        | "portal_payment_webhook_failures_total"
+                )
+                && let Some(created) = created
+            {
+                let family = sample.trim_end_matches("_total");
+                let _ = writeln!(
+                    output,
+                    "{family}_created {}.{:03}",
+                    created.as_secs(),
+                    created.subsec_millis()
+                );
+            }
+        }
+    }
+    output.push_str("# EOF\n");
+    output
+}
+
+#[cfg(test)]
+mod counter_start_tests {
+    use super::*;
+
+    #[test]
+    fn openmetrics_exports_start_timestamps_for_both_alert_counters() {
+        let metrics = concat!(
+            "# TYPE portal_native_admission_refusals_total counter\n",
+            "portal_native_admission_refusals_total 10\n",
+            "# TYPE portal_payment_webhook_failures_total counter\n",
+            "portal_payment_webhook_failures_total 0\n",
+        );
+        assert_eq!(
+            openmetrics_exposition(metrics, UNIX_EPOCH + Duration::from_millis(1234)),
+            concat!(
+                "# TYPE portal_native_admission_refusals counter\n",
+                "portal_native_admission_refusals_total 10\n",
+                "portal_native_admission_refusals_created 1.234\n",
+                "# TYPE portal_payment_webhook_failures counter\n",
+                "portal_payment_webhook_failures_total 0\n",
+                "portal_payment_webhook_failures_created 1.234\n",
+                "# EOF\n",
+            ),
+        );
+    }
 }
 
 async fn database_metrics(pool: &PgPool) -> String {

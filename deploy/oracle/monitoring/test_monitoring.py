@@ -26,6 +26,7 @@ discord = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(discord)
 METRICS_TOKEN = 'synthetic-metrics-token'
 WEBHOOK_TOKEN = 'synthetic-webhook-token'
+EXTENDED_RANGES = '--enable-feature=promql-extended-range-selectors'
 
 
 def eventually(query, timeout=20):
@@ -218,6 +219,50 @@ class OperationalAlertRules(unittest.TestCase):
                 ],
             })
 
+        expected_admission = next(
+            test['alert_rule_test'][2]['exp_alerts']
+            for test in tests
+            if test['alert_rule_test'][0]['alertname'] == 'PortalNativeAdmissionRateLimited'
+        )
+        # The zero samples represent the start timestamps ingested by Prometheus.
+        # Each observed webhook process reports the same positive first sample.
+        for alert, metric, values, firing, expected in [
+            ('PortalNativeAdmissionRateLimited', 'portal_native_admission_refusals_total',
+             '0 10 10 20 20x5', '2m30s', expected_admission),
+            (webhook_alert, 'portal_payment_webhook_failures_total',
+             '0 1 0 1 0 1 1x10', '4m30s', expected_webhook),
+            (webhook_alert, 'portal_payment_webhook_failures_total',
+             '100x21 101 102 102x6', '14m', []),
+        ]:
+            tests.append({
+                'interval': '30s',
+                'input_series': [{'series': metric + portal, 'values': values}],
+                'alert_rule_test': [{'eval_time': firing, 'alertname': alert, 'exp_alerts': expected}],
+            })
+
+        disk_alert = 'PortalDiskTelemetryUnavailable'
+        for samples, labels in [
+            ([], {'job': 'oracle_disk'}),
+            ([('up{job="oracle_disk",instance="oracle"}', '0x7')], {'job': 'oracle_disk', 'instance': 'oracle'}),
+            ([('up{job="oracle_disk",instance="oracle"}', '1x7')], {'job': 'oracle_disk', 'instance': 'oracle'}),
+        ]:
+            expected = {
+                'exp_labels': {**labels, 'severity': 'critical', 'service': 'disk'},
+                'exp_annotations': {
+                    'summary': 'Oracle filesystem telemetry is missing or its private scrape is failing.',
+                    'runbook_url': ('https://github.com/Oteryn/Oteryn-Platform/blob/main/'
+                                    'docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#read-status-and-isolate'),
+                },
+            }
+            tests.append({
+                'interval': '30s',
+                'input_series': [{'series': name, 'values': values} for name, values in samples],
+                'alert_rule_test': [
+                    {'eval_time': at, 'alertname': disk_alert, 'exp_alerts': alerts}
+                    for at, alerts in [('1m30s', []), ('2m', [expected])]
+                ],
+            })
+
         with TemporaryDirectory() as temporary:
             fixture = Path(temporary) / 'rules.test.yml'
             fixture.write_text(json.dumps({
@@ -225,7 +270,7 @@ class OperationalAlertRules(unittest.TestCase):
                 'evaluation_interval': '30s',
                 'tests': tests,
             }))
-            result = subprocess.run(['promtool', 'test', 'rules', fixture],
+            result = subprocess.run(['promtool', EXTENDED_RANGES, 'test', 'rules', fixture],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -350,14 +395,14 @@ class Monitoring(unittest.TestCase):
             for name, config in [('prometheus', prometheus_config), ('alertmanager', alert_config),
                                  ('alerts', rules), ('blackbox', blackbox_config)]:
                 (root / (name + '.yml')).write_text(config)
-            subprocess.run(['promtool', 'check', 'config', root / 'prometheus.yml'], check=True)
+            subprocess.run(['promtool', EXTENDED_RANGES, 'check', 'config', root / 'prometheus.yml'], check=True)
             subprocess.run(['amtool', 'check-config', root / 'alertmanager.yml'], check=True)
             stack.enter_context(daemon(root, 'blackbox_exporter', f'--config.file={root}/blackbox.yml',
                                        f'--web.listen-address={blackbox_address}'))
             stack.enter_context(daemon(root, 'alertmanager', f'--config.file={root}/alertmanager.yml',
                                        f'--web.listen-address={alertmanager_address}', '--cluster.listen-address=',
                                        f'--storage.path={root}/alertmanager'))
-            stack.enter_context(daemon(root, 'prometheus', f'--config.file={root}/prometheus.yml',
+            stack.enter_context(daemon(root, 'prometheus', EXTENDED_RANGES, f'--config.file={root}/prometheus.yml',
                                        f'--web.listen-address={prometheus_address}',
                                        f'--storage.tsdb.path={root}/prometheus'))
 

@@ -6,11 +6,16 @@ import { setTimeout as delay } from 'node:timers/promises';
 const timeoutMs = 10_000;
 const warmupRounds = 5;
 
-async function transport(target) {
-  const origin = new URL(target.origin);
+export function fixtureOrigin(value) {
+  const origin = new URL(value);
   if (!['http:', 'https:'].includes(origin.protocol) || origin.href !== origin.origin + '/') {
     throw new Error('Expected a bare HTTP(S) fixture origin');
   }
+  return origin;
+}
+
+export async function transport(target) {
+  const origin = fixtureOrigin(target.origin);
   const tls = {};
   for (const option of ['ca', 'cert', 'key']) {
     if (target[option + 'File']) tls[option] = await readFile(target[option + 'File']);
@@ -19,7 +24,9 @@ async function transport(target) {
     throw new Error('TLS fixture files require HTTPS');
   }
   const client = origin.protocol === 'https:' ? https : http;
-  const agent = new client.Agent({ ...tls, keepAlive: true });
+  const agent = client === https
+    ? new https.Agent({ ...tls, keepAlive: true, rejectUnauthorized: true })
+    : new http.Agent({ keepAlive: true });
   return { origin, client, agent };
 }
 

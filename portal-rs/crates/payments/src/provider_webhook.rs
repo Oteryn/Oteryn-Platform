@@ -293,6 +293,10 @@ impl ProviderWebhook {
         if !self.verify(headers, body) {
             return Delivery::Unauthenticated;
         }
+        self.deliver_verified(body).await
+    }
+
+    async fn deliver_verified(&self, body: &[u8]) -> Delivery {
         let Ok(envelope) = serde_json::from_slice::<Envelope>(body) else {
             return Delivery::Invalid;
         };
@@ -507,11 +511,19 @@ async fn receive(State(service): State<Option<Receiver>>, request: Request) -> R
     }
     let (parts, body) = request.into_parts();
     // Include body collection, pool acquisition and the decision in one deadline.
+    let mut authenticated = false;
     let delivery = sqlx::__rt::timeout(HANDLER_DEADLINE, async {
         let body = to_bytes(body, limit).await.ok()?;
+        authenticated = match &service {
+            Receiver::Sandbox(service) => service.verify(&parts.headers, &body),
+            Receiver::Stripe(service) => service.verify(&parts.headers, &body),
+        };
+        if !authenticated {
+            return Some(Delivery::Unauthenticated);
+        }
         Some(match service {
-            Receiver::Sandbox(service) => service.deliver(&parts.headers, &body).await,
-            Receiver::Stripe(service) => service.deliver(&parts.headers, &body).await,
+            Receiver::Sandbox(service) => service.deliver_verified(&body).await,
+            Receiver::Stripe(service) => service.deliver_verified(&body).await,
         })
     })
     .await;
@@ -521,7 +533,7 @@ async fn receive(State(service): State<Option<Receiver>>, request: Request) -> R
         Err(_) => Delivery::Unavailable,
     };
     let mut response = respond(delivery);
-    if response.status().is_server_error() {
+    if authenticated && response.status().is_server_error() {
         response
             .extensions_mut()
             .insert(oteryn_web::observability::OperationFailure::PaymentWebhook);
@@ -597,6 +609,15 @@ mod tests {
         let body = br#"{"version":1,"event_id":"fixture","type":"ignored"}"#;
         let at = now().ok_or("system clock unavailable")?;
         let signature = sign(&secret, at, body).ok_or("could not sign fixture")?;
+        use http_body_util::BodyExt;
+        let stalled = router(Some(receiver.clone()))
+            .oneshot(Request::post(PATH).body(Body::new(
+                Body::empty().with_trailers(std::future::pending()),
+            ))?)
+            .await?;
+        assert_eq!(stalled.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(stalled.extensions().get::<OperationFailure>().is_none());
+
         for service in [None, Some(receiver)] {
             let configured = service.is_some();
             let response = router(service)

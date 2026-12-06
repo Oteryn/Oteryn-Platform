@@ -161,14 +161,14 @@ async fn page(
     let (title, enable, revoke, unavailable) = if lang == "pl" {
         (
             "Przypomnienia dziennika",
-            "Włącz powiadomienia",
+            "Włącz powiadomienia o kończących się aukcjach",
             "Wyłącz powiadomienia",
             "Wysyłka powiadomień w przeglądarce jest niedostępna.",
         )
     } else {
         (
             "Journal reminders",
-            "Enable browser reminders",
+            "Enable browser reminders for ending Bazaar auctions",
             "Revoke browser reminders",
             "Browser reminder delivery is unavailable.",
         )
@@ -198,6 +198,8 @@ pub struct Subscription {
     keys: Keys,
     #[serde(rename = "expirationTime")]
     expires_at_ms: Option<i64>,
+    #[serde(default)]
+    bazaar: bool,
 }
 
 impl std::fmt::Debug for Subscription {
@@ -263,7 +265,7 @@ async fn subscribe(
     let changed = sqlx::query_scalar::<_, bool>(
         "WITH owner AS (
              SELECT id FROM accounts WHERE id=$2 AND status='active' AND email_verified_at IS NOT NULL
-             FOR SHARE
+             FOR NO KEY UPDATE
          ), opt_in AS (
          INSERT INTO pd_journal_push_subscriptions(id,account_id,endpoint,p256dh,auth,expires_at_ms)
          SELECT $1,id,$3,$4,$5,$6 FROM owner
@@ -273,10 +275,17 @@ async fn subscribe(
          WHERE ROW(pd_journal_push_subscriptions.endpoint,pd_journal_push_subscriptions.p256dh,
                    pd_journal_push_subscriptions.auth,pd_journal_push_subscriptions.expires_at_ms)
             IS DISTINCT FROM ROW(EXCLUDED.endpoint,EXCLUDED.p256dh,EXCLUDED.auth,EXCLUDED.expires_at_ms)
+         ), bazaar_consent AS (
+             INSERT INTO pd_journal_reminder_preferences(account_id,kind,channel,enabled)
+             SELECT id,'bazaar','web_push',true FROM owner WHERE $7
+             ON CONFLICT(account_id,kind,channel) DO UPDATE
+             SET enabled=true, consent_revision=EXCLUDED.consent_revision, updated_at=EXCLUDED.updated_at
+             WHERE NOT pd_journal_reminder_preferences.enabled
          ) SELECT EXISTS(SELECT FROM owner)",
     )
     .bind(Uuid::now_v7()).bind(owner).bind(subscription.endpoint)
     .bind(subscription.keys.p256dh).bind(subscription.keys.auth).bind(subscription.expires_at_ms)
+    .bind(subscription.bazaar)
     .fetch_one(&state.pool).await;
     match changed {
         Ok(true) => Ok(StatusCode::NO_CONTENT),
@@ -385,17 +394,32 @@ pub async fn deliver_next(
     authority: &dyn Authority,
     transport: &dyn Transport,
 ) -> Result<bool> {
-    Ok(deliver_one(reminders, Some(authority), transport).await? == Some(true))
+    Ok(deliver_one(reminders, Some(authority), transport, &|| Ok(())).await? == Some(true))
 }
 
 /// A bounded worker tick for the Bazaar deadline source.
-pub async fn dispatch_due(reminders: &Reminders, transport: &dyn Transport) -> Result<()> {
+pub async fn dispatch_due(
+    reminders: &Reminders,
+    transport: &dyn Transport,
+    check_authority: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<()> {
     if !enabled(reminders.flags) {
         return Ok(());
     }
+    check_authority()?;
     reminders.schedule_bazaar(Channel::WebPush).await?;
-    for _ in 0..4 {
-        if deliver_one(reminders, None, transport).await?.is_none() {
+    // Two waves keep the tick bounded while independent claims use the
+    // provider in parallel. Each claim fences its own recipient and attempt.
+    for _ in 0..2 {
+        check_authority()?;
+        let deliver = || deliver_one(reminders, None, transport, check_authority);
+        let (first, second, third, fourth) =
+            tokio::join!(deliver(), deliver(), deliver(), deliver());
+        let mut found = false;
+        for result in [first, second, third, fourth] {
+            found |= result?.is_some();
+        }
+        if !found {
             break;
         }
     }
@@ -416,6 +440,7 @@ async fn deliver_one(
     reminders: &Reminders,
     authority: Option<&dyn Authority>,
     transport: &dyn Transport,
+    check_authority: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<Option<bool>> {
     if !enabled(reminders.flags) {
         return Ok(None);
@@ -493,18 +518,31 @@ async fn deliver_one(
                WHERE p.account_id=a.id AND p.kind=r.kind AND p.channel='web_push'
                  AND (NOT p.enabled OR p.updated_at>r.created_at)
            )
+           AND ($4 OR EXISTS (
+               SELECT 1 FROM pd_journal_reminder_preferences p
+               WHERE p.account_id=a.id AND p.kind='bazaar' AND p.channel='web_push' AND p.enabled
+           ))
            AND (s.expires_at_ms IS NULL OR s.expires_at_ms>EXTRACT(EPOCH FROM clock_timestamp())*1000)
          FOR SHARE OF s,a",
     )
-    .bind(job.subscription_id).bind(intent.owner).bind(job.intent_id).fetch_optional(&mut *tx).await?;
-    tx.commit().await?;
+    .bind(job.subscription_id).bind(intent.owner).bind(job.intent_id).bind(authority.is_some())
+    .fetch_optional(&mut *tx).await?;
     let Some((endpoint, p256dh, auth, expires_at_ms)) = destination else {
+        tx.commit().await?;
         return Ok(Some(false));
     };
+    if authority.is_none() && !super::jobs::current_bazaar_push(&mut tx, &intent).await? {
+        tx.commit().await?;
+        return Ok(Some(false));
+    }
+    check_authority()?;
+    tx.commit().await?;
+    check_authority()?;
     let subscription = Subscription {
         endpoint,
         keys: Keys { p256dh, auth },
         expires_at_ms,
+        bazaar: false,
     };
     match transport.send(&subscription, job.intent_id).await? {
         SendOutcome::Sent => Ok(Some(true)),

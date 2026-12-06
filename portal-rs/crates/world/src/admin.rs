@@ -25,6 +25,12 @@ use serde_json::json;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+/// Verifies the installed public artifacts before publishing a legacy world version.
+#[derive(Clone, Copy, Debug)]
+pub struct PublicationAssets(
+    pub fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>,
+);
+
 struct Panel<A> {
     pool: PgPool,
     enabled: bool,
@@ -813,19 +819,17 @@ async fn change<A: AccountStateReader + 'static>(
     State(s): State<Arc<Panel<A>>>,
     Extension(context): Extension<CheckContext>,
     rollback_source: Option<Extension<Source>>,
+    publication_assets: Option<Extension<PublicationAssets>>,
     Form(form): Form<ChangeForm>,
 ) -> Response {
-    let result = if form.action == "rollback" {
-        mutate_with_rollback(
-            &s,
-            context,
-            form,
-            rollback_source.as_ref().map(|Extension(source)| source),
-        )
-        .await
-    } else {
-        mutate(&s, context, form).await
-    };
+    let result = mutate_with_rollback(
+        &s,
+        context,
+        form,
+        rollback_source.as_ref().map(|Extension(source)| source),
+        publication_assets.map(|Extension(assets)| assets),
+    )
+    .await;
     match result {
         Ok(()) => Redirect::to("/admin/world").into_response(),
         Err(status) => status.into_response(),
@@ -960,12 +964,13 @@ async fn begin_mutation<A: AccountStateReader>(
     })?;
     Ok(tx)
 }
+#[cfg(test)]
 async fn mutate<A: AccountStateReader>(
     s: &Panel<A>,
     context: CheckContext,
     form: ChangeForm,
 ) -> Result<(), StatusCode> {
-    mutate_with_rollback(s, context, form, None).await
+    mutate_with_rollback(s, context, form, None, None).await
 }
 
 async fn mutate_with_rollback<A: AccountStateReader>(
@@ -973,6 +978,7 @@ async fn mutate_with_rollback<A: AccountStateReader>(
     context: CheckContext,
     form: ChangeForm,
     rollback_source: Option<&Source>,
+    publication_assets: Option<PublicationAssets>,
 ) -> Result<(), StatusCode> {
     let permission = match form.action.as_str() {
         "publish" | "rollback" => Permission::ActivateGameCatalogSnapshots,
@@ -1008,13 +1014,13 @@ async fn mutate_with_rollback<A: AccountStateReader>(
             .fetch_one(&mut *tx)
             .await
             .map_err(unavailable)?;
-    let status: Option<String> =
-        sqlx::query_scalar("SELECT status FROM world_versions WHERE id=$1")
+    let version: Option<(String, String)> =
+        sqlx::query_as("SELECT status,source_commit FROM world_versions WHERE id=$1")
             .bind(form.version)
             .fetch_optional(&mut *tx)
             .await
             .map_err(unavailable)?;
-    let Some(status) = status else {
+    let Some((status, source_commit)) = version else {
         return Err(StatusCode::NOT_FOUND);
     };
     if status != "ready" {
@@ -1072,6 +1078,11 @@ async fn mutate_with_rollback<A: AccountStateReader>(
         (target, json!({"snapshot_id":catalog_active}), after)
     } else if form.action == "publish" {
         if active == Some(form.version) {
+            return Err(StatusCode::CONFLICT);
+        }
+        if let Some(PublicationAssets(check)) = publication_assets
+            && !check(source_commit).await
+        {
             return Err(StatusCode::CONFLICT);
         }
         crate::store::switch_active(&mut tx, form.version, active)
@@ -1425,9 +1436,29 @@ mod pinned_import_tests {
         sqlx::query("INSERT INTO role_permissions(role_id, permission) SELECT id,'game_catalog.snapshots.activate' FROM roles WHERE key='platform_admin'")
             .execute(&pool)
             .await?;
-        mutate(&panel, actor, publish())
-            .await
-            .map_err(|status| format!("publish failed: {status}"))?;
+        assert_eq!(
+            mutate_with_rollback(
+                &panel,
+                actor,
+                publish(),
+                None,
+                Some(PublicationAssets(|_| Box::pin(async { false })))
+            )
+            .await,
+            Err(StatusCode::CONFLICT)
+        );
+        assert_eq!(store.active_version_id().await?, None);
+        mutate_with_rollback(
+            &panel,
+            actor,
+            publish(),
+            None,
+            Some(PublicationAssets(|commit| {
+                Box::pin(async move { commit == PINNED_GAME_COMMIT })
+            })),
+        )
+        .await
+        .map_err(|status| format!("publish failed: {status}"))?;
         assert_eq!(store.active_version_id().await?, Some(report.version_id));
 
         pool.close().await;

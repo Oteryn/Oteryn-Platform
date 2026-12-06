@@ -147,6 +147,42 @@ pub(crate) async fn active_world(world: &WorldStore) -> Result<(Uuid, String), S
     }
     Ok((id, report.source_commit))
 }
+/// Check the matching installed release using the overview manifest and a
+/// digest-verified tile. The build command verifies every tile before install.
+pub async fn configured_release_available(version: &str) -> bool {
+    release_available(&configured_directory(), version).await
+}
+
+async fn release_available(directory: &FsPath, version: &str) -> bool {
+    if !matches!(version.len(), 40 | 64)
+        || !version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return false;
+    }
+    for floor in std::iter::once(7).chain((0..=u8::MAX).filter(|floor| *floor != 7)) {
+        if let Some(manifest) = read_manifest(directory, version, floor).await {
+            let tile_path = format!("{}/0/0.webp", manifest.tiles.levels[0].z);
+            return if let Some(tile) = manifest
+                .tiles
+                .tiles
+                .iter()
+                .find(|tile| tile.path == tile_path)
+            {
+                let path = directory
+                    .join(version)
+                    .join(floor.to_string())
+                    .join(tile_path);
+                read_tile(&path, &tile.sha256).await.is_some()
+            } else {
+                false
+            };
+        }
+    }
+    false
+}
+
 pub(crate) async fn manifest(directory: &FsPath, version: &str, floor: u8) -> Option<Manifest> {
     Some(read_manifest(directory, version, floor).await?.tiles)
 }
@@ -663,3 +699,16 @@ fn translate(lang: &str, key: &str) -> String {
 #[cfg(test)]
 #[path = "web_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod release_guard_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn publication_requires_the_matching_installed_atlas_release() {
+        let directory =
+            FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../test-support/staging-atlas");
+        assert!(release_available(&directory, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").await);
+        assert!(!release_available(&directory, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await);
+    }
+}

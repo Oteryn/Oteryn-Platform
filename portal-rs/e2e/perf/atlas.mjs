@@ -24,7 +24,10 @@ export async function atlasBrowserEnv(caFile, directory) {
     await writeFile(file, pem, { mode: 0o600 });
     await exec('certutil', ['-A', '-d', `sql:${db}`, '-n', `atlas-ca-${index}`, '-t', 'C,,', '-i', file]);
   }
-  return { ...process.env, HOME: directory, XDG_DATA_HOME: join(directory, '.local', 'share') };
+  return {
+    ...process.env, HOME: directory, XDG_DATA_HOME: join(directory, '.local', 'share'),
+    XDG_CONFIG_HOME: join(directory, '.config'), XDG_CACHE_HOME: join(directory, '.cache'),
+  };
 }
 
 const frameMark = 'atlas-perf-frame';
@@ -60,6 +63,49 @@ export function frameWork(events, minimum) {
   return samples;
 }
 
+export async function panFrames({ frames, frameMark, redrawnFrameMark }) {
+  const { atlasPerf } = window;
+  const view = document.getElementById('atlas');
+  const { manifests, floor, zoom, x, y } = JSON.parse(view.dataset.map);
+  const { bounds, levels, tiles } = manifests.find(m => m.floor === floor);
+  if (tiles.filter(tile => tile.path.startsWith(zoom + "/")).length < 2) {
+    throw new Error('Atlas pan needs at least two tiles at the overview zoom');
+  }
+  const axes = [
+    { value: x, low: bounds.min_x, high: bounds.max_x - 1, buttons: ['west', 'east'] },
+    { value: y, low: bounds.min_y, high: bounds.max_y - 1, buttons: ['north', 'south'] },
+  ].filter(axis => axis.high > axis.low);
+  const step = 64 * 2 ** (levels.at(-1).z - zoom);
+  const status = document.getElementById('status');
+  for (const axis of axes) axis.direction = axis.value - axis.low > axis.high - axis.value ? -1 : 1;
+  if (!axes.length) throw new Error('Atlas pan has no movable axis');
+  atlasPerf.tilesBeforePan = atlasPerf.drawnTiles.size;
+  atlasPerf.sampling = true;
+  await new Promise((resolve, reject) => {
+    let frame = 0;
+    function sample() {
+      performance.mark(atlasPerf.redrawn ? redrawnFrameMark : frameMark);
+      atlasPerf.redrawn = false;
+      if (frame < frames) {
+        const axis = axes[frame % axes.length];
+        if (axis.value === axis.low) axis.direction = 1;
+        if (axis.value === axis.high) axis.direction = -1;
+        const previousPosition = status.textContent;
+        document.getElementById(axis.buttons[axis.direction === -1 ? 0 : 1]).click();
+        axis.value = Math.max(axis.low, Math.min(axis.high, axis.value + axis.direction * step));
+        if (status.textContent === previousPosition) {
+          atlasPerf.sampling = false;
+          reject(new Error('Atlas pan did not move the camera'));
+          return;
+        }
+      }
+      if (++frame === frames + 1) resolve();
+      if (atlasPerf.sampling) requestAnimationFrame(sample);
+    }
+    requestAnimationFrame(sample);
+  });
+}
+
 async function measurePan(page, cdp, frames) {
   const events = [];
   cdp.on('Tracing.dataCollected', ({ value }) => {
@@ -68,36 +114,7 @@ async function measurePan(page, cdp, frames) {
   const completed = new Promise(resolve => cdp.once('Tracing.tracingComplete', resolve));
   await cdp.send('Tracing.start', { categories: 'devtools.timeline,disabled-by-default-devtools.timeline,blink.user_timing' });
   try {
-    await page.evaluate(async ({ frames, frameMark, redrawnFrameMark }) => {
-      const { atlasPerf } = window;
-      const view = document.getElementById('atlas');
-      const { manifests, floor, x, y } = JSON.parse(view.dataset.map);
-      const { bounds } = manifests.find(m => m.floor === floor);
-      const controls = [
-        document.getElementById(x - bounds.min_x > bounds.max_x - x ? 'west' : 'east'),
-        document.getElementById(y - bounds.min_y > bounds.max_y - y ? 'north' : 'south'),
-      ];
-      atlasPerf.tilesBeforePan = atlasPerf.drawnTiles.size;
-      atlasPerf.sampling = true;
-      await new Promise((resolve, reject) => {
-        let frame = 0;
-        function sample() {
-          performance.mark(atlasPerf.redrawn ? redrawnFrameMark : frameMark);
-          atlasPerf.redrawn = false;
-          if (frame < frames) {
-            const previousDraws = atlasPerf.tileDraws;
-            controls[frame % controls.length].click();
-            if (atlasPerf.tileDraws === previousDraws) {
-              reject(new Error('Pan did not draw a tile'));
-              return;
-            }
-          }
-          if (++frame === frames + 1) resolve();
-          if (atlasPerf.sampling) requestAnimationFrame(sample);
-        }
-        requestAnimationFrame(sample);
-      });
-    }, { frames, frameMark, redrawnFrameMark });
+    await page.evaluate(panFrames, { frames, frameMark, redrawnFrameMark });
     // Tile loads and their redraws may outlive the last pan input.
     await page.waitForFunction(() => {
       const perf = window.atlasPerf;
@@ -115,9 +132,17 @@ async function measurePan(page, cdp, frames) {
   return frameWork(events, frames);
 }
 
+export async function measurePanResult(measure) {
+  try {
+    return { cpuFrames: await measure() };
+  } catch {
+    return { cpuFrames: [], panError: 'Atlas pan needs camera movement and a newly drawn tile' };
+  }
+}
+
 export async function measureAtlas({ origin, caFile }, { coldTrials, frames }) {
   const firstFrames = [];
-  const cpuFrames = [];
+  let pan;
   const { chromium } = await import('@playwright/test');
   const directory = caFile && await mkdtemp(join(tmpdir(), 'atlas-perf-'));
   let browser;
@@ -188,14 +213,16 @@ export async function measureAtlas({ origin, caFile }, { coldTrials, frames }) {
         await page.waitForFunction(() => Number.isFinite(window.atlasPerf?.firstFrame), undefined, { timeout: 30_000 });
         firstFrames.push(await page.evaluate(() => window.atlasPerf.firstFrame));
         if (trial === coldTrials - 1) {
-          await page.waitForLoadState('networkidle', { timeout: 30_000 });
-          cpuFrames.push(...await measurePan(page, cdp, frames));
+          pan = await measurePanResult(async () => {
+            await page.waitForLoadState('networkidle', { timeout: 30_000 });
+            return measurePan(page, cdp, frames);
+          });
         }
       } finally {
         await context.close();
       }
     }
-    return { firstFrames, cpuFrames, chromium: browser.version() };
+    return { firstFrames, ...pan, chromium: browser.version() };
   } finally {
     try {
       await browser?.close();

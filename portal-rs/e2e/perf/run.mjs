@@ -2,8 +2,9 @@ import { spawn } from 'node:child_process';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { arch, cpus, platform } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { budgets, evaluate } from './evaluate.mjs';
-import { measureHttp } from './http.mjs';
+import { fixtureOrigin, measureHttp } from './http.mjs';
 
 const publicRoutes = [
   { name: 'home-en', path: '/en', status: 200 },
@@ -17,7 +18,7 @@ const toolsRoutes = [
   },
 ];
 
-function validate(config) {
+export function validate(config) {
   for (const [key, minimum] of Object.entries({
     httpSamplesPerRoute: 100, coldTrials: 3, frames: 100, buildTrials: 3,
   })) {
@@ -46,7 +47,7 @@ function validate(config) {
     throw new Error('Supply successful /internal/v1 routes with mTLS and response markers');
   }
   if (!config.gateway?.goTarget || !config.gateway.target ||
-      config.gateway.goTarget.origin?.replace(/\/$/, '') === config.gateway.target.origin?.replace(/\/$/, '') ||
+      fixtureOrigin(config.gateway.goTarget.origin).origin === fixtureOrigin(config.gateway.target.origin).origin ||
       !config.gateway.routes?.length || !config.gateway.routes.every((route) =>
         route.path === '/v1/login' && route.method === 'POST' && route.bodiesFile &&
         route.status >= 200 && route.status < 300 && route.contains)) {
@@ -90,6 +91,11 @@ function markdown(report) {
       `- ${metric}/${fixture} — ${error}`),
     '',
   ].join('\n');
+}
+
+export function recordAtlas(record, atlas) {
+  record('atlas-first-frame', 'overview-en', atlas.firstFrames);
+  record('atlas-cpu-frame', 'pan-en', atlas.cpuFrames, undefined, atlas.panError);
 }
 
 async function main() {
@@ -154,8 +160,7 @@ async function main() {
     const { measureAtlas } = await import('./atlas.mjs');
     const atlas = await measureAtlas(config.public, config);
     report.runner.chromium = atlas.chromium;
-    record('atlas-first-frame', 'overview-en', atlas.firstFrames);
-    record('atlas-cpu-frame', 'pan-en', atlas.cpuFrames);
+    recordAtlas(record, atlas);
   } catch {
     for (const metric of ['atlas-first-frame', 'atlas-cpu-frame']) {
       record(metric, 'atlas-en', [], undefined, 'Atlas fixture, browser, or frame measurement failed');
@@ -181,7 +186,9 @@ async function main() {
   process.exitCode = report.passed ? 0 : 1;
 }
 
-main().catch((error) => {
-  console.error(error.message);
-  process.exitCode = 1;
-});
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  main().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}
