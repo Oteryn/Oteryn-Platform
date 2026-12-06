@@ -869,7 +869,7 @@ async fn render_record(
         body.push_str(&format!(
             "<dl><dt>{}</dt><dd>{}</dd>",
             text(lang, "category"),
-            escape(&text(lang, &format!("report-category-{}", report.category))),
+            report_category(lang, &report.category),
         ));
         if let Some(publication) = report.map_publication {
             body.push_str(&format!(
@@ -1544,4 +1544,12 @@ fn escape(value: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&#39;")
+}
+
+fn report_category(lang: &str, category: &str) -> String {
+    if category == "map-error" {
+        escape(&text(lang, "report-category-map-error"))
+    } else {
+        escape(category)
+    }
 }

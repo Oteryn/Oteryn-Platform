@@ -132,15 +132,4 @@ game-request = Latest Game request
 map-publication = Map publication
 game-confirmed = Decision confirmed by Game
 
-report-category-harassment = Harassment
-report-category-cheating = Cheating
-report-category-name = Name
-report-category-conduct = Conduct
-report-category-other = Other
-report-category-illegal_content = Illegal content
-report-category-privacy = Privacy
-report-category-spam = Spam
-report-category-misinformation = Misinformation
-report-category-description = Description
-report-category-impersonation = Impersonation
 report-category-map-error = Map error
