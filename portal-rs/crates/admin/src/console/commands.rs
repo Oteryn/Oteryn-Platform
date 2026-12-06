@@ -114,6 +114,8 @@ struct Detail {
     result: Option<String>,
     csrf: String,
     message: Option<String>,
+    related: Option<(Uuid, &'static str)>,
+    announcement: Option<&'static str>,
 }
 
 impl Index {
@@ -127,7 +129,7 @@ impl Detail {
     }
 }
 
-async fn csrf(session: &BrowserSession) -> Result<String, StatusCode> {
+pub(super) async fn csrf(session: &BrowserSession) -> Result<String, StatusCode> {
     session
         .csrf_token()
         .await
@@ -259,8 +261,36 @@ async fn render_detail(
     let (intent, op) = access(&state, context, id).await?;
     let requester = intent.requester == context.account;
     let fresh = intent.created_at + time::Duration::minutes(15) > time::OffsetDateTime::now_utc();
-    let can_confirm = fresh && requester && intent.reason.is_none();
-    let can_approve = fresh && !requester && intent.dispatched.is_none() && intent.reason.is_some();
+    use control::commands::{AnnouncementStatus, announcement_status, world_preview};
+    let link = world_preview(&state.pool, id)
+        .await
+        .map_err(|e| status(&e.into()))?;
+    let mut announcement = None;
+    let mut related = None;
+    if let Some(link) = &link {
+        if let Some(broadcast) = link.broadcast {
+            related = Some((broadcast, "world-ops-broadcast-preview"));
+            if intent.dispatched.is_none() {
+                announcement = match announcement_status(&state.pool, broadcast)
+                    .await
+                    .map_err(|e| status(&e.into()))?
+                {
+                    AnnouncementStatus::Succeeded => None,
+                    AnnouncementStatus::Waiting => Some("world-ops-broadcast-waiting"),
+                    AnnouncementStatus::Refused => Some("world-ops-broadcast-refused"),
+                    AnnouncementStatus::Unknown => Some("world-ops-broadcast-unknown"),
+                };
+            }
+        } else if let Some(restart) = link.restart {
+            related = Some((restart, "world-ops-restart-preview"));
+        }
+    }
+    let can_confirm = fresh && requester && intent.reason.is_none() && announcement.is_none();
+    let can_approve = fresh
+        && !requester
+        && intent.dispatched.is_none()
+        && intent.reason.is_some()
+        && announcement.is_none();
     let mut result = None;
     let status_label = if let Some(request_id) = intent.dispatched {
         let request = state
@@ -295,8 +325,35 @@ async fn render_detail(
                 })
                 .transpose()?;
         }
+        let outcome_unknown = link.is_some()
+            && (request.status == control::Status::Expired
+                || (request.status == control::Status::Succeeded && result.is_none())
+                || (request.expires_at <= time::OffsetDateTime::now_utc()
+                    && matches!(
+                        request.status,
+                        control::Status::Queued
+                            | control::Status::Delivered
+                            | control::Status::Accepted
+                            | control::Status::InProgress
+                    )));
+        if link.as_ref().is_some_and(|link| link.restart.is_some()) {
+            if refused
+                || matches!(
+                    request.status,
+                    control::Status::Failed
+                        | control::Status::Rejected
+                        | control::Status::Cancelled
+                )
+            {
+                announcement = Some("world-ops-broadcast-refused");
+            } else if outcome_unknown {
+                announcement = Some("world-ops-broadcast-unknown");
+            }
+        }
         let key = if refused {
             "commands-result-refused".into()
+        } else if outcome_unknown {
+            "world-ops-outcome-unknown".into()
         } else {
             format!(
                 "commands-status-{}",
@@ -336,7 +393,14 @@ async fn render_detail(
         status: status_label,
         result,
         csrf: csrf(&session).await?,
-        message: error.as_ref().map(|e| text(lang, error_key(e))),
+        message: error
+            .as_ref()
+            .filter(|error| {
+                !(matches!(error, CommandError::Announcement) && announcement.is_some())
+            })
+            .map(|e| text(lang, error_key(e))),
+        related,
+        announcement,
     });
     if let Some(error) = error {
         *response.status_mut() = status(&error);
@@ -475,16 +539,18 @@ async fn sudo(
     Ok(receipt_redirect(id, lang))
 }
 
-fn receipt_redirect(id: Uuid, lang: &str) -> Response {
+pub(super) fn receipt_redirect(id: Uuid, lang: &str) -> Response {
     Redirect::to(&format!("{ROOT}/{id}?lang={lang}")).into_response()
 }
 
-fn status(error: &CommandError) -> StatusCode {
+pub(super) fn status(error: &CommandError) -> StatusCode {
     use control::Error as C;
     match error {
         CommandError::Store(C::Disabled | C::NotFound) => StatusCode::NOT_FOUND,
         CommandError::Store(C::InvalidInput) => StatusCode::BAD_REQUEST,
-        CommandError::Store(C::Conflict) | CommandError::Expired => StatusCode::CONFLICT,
+        CommandError::Store(C::Conflict) | CommandError::Expired | CommandError::Announcement => {
+            StatusCode::CONFLICT
+        }
         CommandError::Store(C::SelfApproval)
         | CommandError::Sudo
         | CommandError::Denied
@@ -493,9 +559,10 @@ fn status(error: &CommandError) -> StatusCode {
     }
 }
 
-fn error_key(error: &CommandError) -> &'static str {
+pub(super) fn error_key(error: &CommandError) -> &'static str {
     match error {
         CommandError::Sudo => "commands-sudo-required",
+        CommandError::Announcement => "world-ops-broadcast-waiting",
         CommandError::Expired => "commands-status-expired",
         CommandError::Store(control::Error::SelfApproval) => "commands-self-approval",
         CommandError::Store(control::Error::InvalidInput) => "commands-invalid",

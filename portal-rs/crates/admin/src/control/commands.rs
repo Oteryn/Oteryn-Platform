@@ -16,6 +16,8 @@ pub(crate) enum CommandError {
     Sudo,
     #[error("command expired")]
     Expired,
+    #[error("announcement has no successful receipt")]
+    Announcement,
     #[error("access refused")]
     Denied,
     #[error(transparent)]
@@ -100,34 +102,110 @@ impl Commands {
         let op = self.operation(operation)?;
         let params = parse_params(op, raw)?;
         validate_target(op, &target, &params)?;
-        let id = Uuid::now_v7();
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
-        rbac::authorize_mutation(&mut tx, &[], &self.authorizer(), context, &permissions(op)?)
+        let id = self
+            .preview_in(&mut tx, context, op, &target, &params)
             .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    pub async fn preview_world(
+        &self,
+        context: CheckContext,
+        operation: &str,
+        target: &Target,
+        raw: &str,
+        announcement: Option<&str>,
+    ) -> Result<Uuid, CommandError> {
+        let op = self.operation(operation)?;
+        let params = parse_params(op, raw)?;
+        validate_target(op, target, &params)?;
+        let world = target.world_id.as_deref().ok_or(Error::InvalidInput)?;
+        let mut tx = self.pool.begin().await?;
+        rbac::mutation_budget(&mut tx).await?;
+        let id = self
+            .preview_in(&mut tx, context, op, target, &params)
+            .await?;
+        let broadcast = if let Some(raw) = announcement {
+            if operation != "world.restart" {
+                return Err(Error::InvalidInput.into());
+            }
+            let broadcast_op = self.operation("world.broadcast")?;
+            let broadcast_params = parse_params(broadcast_op, raw)?;
+            validate_target(broadcast_op, target, &broadcast_params)?;
+            let broadcast = self
+                .preview_in(&mut tx, context, broadcast_op, target, &broadcast_params)
+                .await?;
+            command_audit(
+                &mut tx,
+                broadcast,
+                context.account,
+                WORLD_PREVIEW,
+                json!({ "restart": id }),
+            )
+            .await?;
+            Some((broadcast, broadcast_op))
+        } else {
+            None
+        };
+        ownership_lock(&mut tx, true).await?;
+        if world_agent(&mut *tx, world, op).await?.is_none() {
+            return Err(Error::Unavailable.into());
+        }
+        if let Some((_, broadcast_op)) = broadcast
+            && world_agent(&mut *tx, world, broadcast_op).await?.is_none()
+        {
+            return Err(Error::Unavailable.into());
+        }
+        let broadcast = broadcast.map(|(id, _)| id);
+        command_audit(
+            &mut tx,
+            id,
+            context.account,
+            WORLD_PREVIEW,
+            json!({
+                "broadcast": broadcast,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(broadcast.unwrap_or(id))
+    }
+
+    async fn preview_in(
+        &self,
+        tx: &mut Tx<'_>,
+        context: CheckContext,
+        op: &catalog::GameOperation,
+        target: &Target,
+        params: &Value,
+    ) -> Result<Uuid, CommandError> {
+        let id = Uuid::now_v7();
+        rbac::authorize_mutation(tx, &[], &self.authorizer(), context, &permissions(op)?).await?;
         sqlx::query(
             "INSERT INTO admin_control_command_intents (id,requester,operation,target,params)
             VALUES ($1,$2,$3,$4,$5)",
         )
         .bind(id)
         .bind(context.account)
-        .bind(operation)
-        .bind(Json(&target))
-        .bind(&params)
-        .execute(&mut *tx)
+        .bind(op.name)
+        .bind(Json(target))
+        .bind(params)
+        .execute(&mut **tx)
         .await?;
         command_audit(
-            &mut tx,
+            tx,
             id,
             context.account,
             "console.command.previewed",
             json!({
-                "operation": operation, "target": target, "risk": op.minimum,
-                "params_digest": digest(&params)?,
+                "operation": op.name, "target": target, "risk": op.minimum,
+                "params_digest": digest(params)?,
             }),
         )
         .await?;
-        tx.commit().await?;
         Ok(id)
     }
 
@@ -163,6 +241,22 @@ impl Commands {
         if intent.replayed(context.account, op.minimum, &action)? {
             tx.commit().await?;
             return Ok(id);
+        }
+        if let Some(link) = world_preview(&mut *tx, id).await? {
+            if let Some(broadcast) = link.broadcast
+                && announcement_status(&mut *tx, broadcast).await? != AnnouncementStatus::Succeeded
+            {
+                return Err(CommandError::Announcement);
+            }
+            let world = intent
+                .target
+                .world_id
+                .as_deref()
+                .ok_or(Error::InvalidInput)?;
+            ownership_lock(&mut tx, true).await?;
+            if world_agent(&mut *tx, world, op).await?.is_none() {
+                return Err(Error::Unavailable.into());
+            }
         }
         if let Action::Confirm(reason) = &action {
             validate_reason(reason, &intent.params)?;
@@ -337,6 +431,92 @@ impl Commands {
     }
 }
 
+const WORLD_PREVIEW: &str = "console.command.world_preview";
+
+#[derive(serde::Deserialize)]
+pub(crate) struct WorldPreview {
+    pub broadcast: Option<Uuid>,
+    pub restart: Option<Uuid>,
+}
+
+pub(crate) async fn world_preview<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<WorldPreview>, Error> {
+    let link: Option<Json<WorldPreview>> =
+        sqlx::query_scalar("SELECT after FROM audit_log WHERE request_id=$1 AND action=$2")
+            .bind(id)
+            .bind(WORLD_PREVIEW)
+            .fetch_optional(executor)
+            .await?;
+    Ok(link.map(|link| link.0))
+}
+
+pub(crate) async fn world_agent<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    world: &str,
+    op: &catalog::GameOperation,
+) -> Result<Option<Agent>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT a.*, true AS connected FROM admin_control_agents a
+         WHERE $1=ANY(a.served_worlds)
+           AND a.last_seen_at>clock_timestamp()-interval '30 seconds'
+           AND a.last_seen_at<=clock_timestamp()
+           AND a.advertised_operations @> jsonb_build_array(jsonb_build_object(
+               'operation',$2::text,'operation_version',$3::integer,'kind',$4::text))
+           AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
+               WHERE other.agent_id<>a.agent_id AND other.owner_epoch>=a.owner_epoch
+                 AND $1=ANY(other.served_worlds))",
+    )
+    .bind(world)
+    .bind(op.name)
+    .bind(if op.phase == 2 {
+        catalog::PHASE2_VERSION
+    } else {
+        1
+    })
+    .bind(if op.phase == 2 { "command" } else { "query" })
+    .fetch_optional(executor)
+    .await?)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum AnnouncementStatus {
+    Waiting,
+    Succeeded,
+    Refused,
+    Unknown,
+}
+
+pub(crate) async fn announcement_status<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    broadcast: Uuid,
+) -> Result<AnnouncementStatus, Error> {
+    let receipt: Option<(Status, bool, bool)> = sqlx::query_as(
+        "SELECT r.status, r.expires_at<=clock_timestamp(),
+            EXISTS(SELECT 1 FROM admin_control_results receipt
+                   WHERE receipt.request_id=r.request_id AND receipt.agent_id=r.agent_id
+                     AND receipt.status='succeeded')
+         FROM admin_control_requests r
+         WHERE r.request_id=$1 AND r.operation='world.broadcast'",
+    )
+    .bind(broadcast)
+    .fetch_optional(executor)
+    .await?;
+    Ok(AnnouncementStatus::from_receipt(receipt))
+}
+
+impl AnnouncementStatus {
+    pub(crate) fn from_receipt(receipt: Option<(Status, bool, bool)>) -> Self {
+        match receipt {
+            Some((Status::Succeeded, _, true)) => Self::Succeeded,
+            Some((Status::Failed | Status::Rejected | Status::Cancelled, _, _)) => Self::Refused,
+            Some((Status::Succeeded | Status::Expired, _, _) | (_, true, _)) => Self::Unknown,
+            _ => Self::Waiting,
+        }
+    }
+}
+
 pub(crate) enum Action {
     Confirm(signer::Reason),
     Approve,
@@ -382,7 +562,7 @@ pub(crate) fn definitions() -> impl Iterator<Item = &'static catalog::GameOperat
     })
 }
 
-fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Value, Error> {
+pub(crate) fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Value, Error> {
     if raw.len() > 65_536 || !canonical::valid_object(raw.as_bytes(), 32) {
         return Err(Error::InvalidInput);
     }

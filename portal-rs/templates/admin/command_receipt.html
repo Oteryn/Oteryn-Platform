@@ -13,6 +13,10 @@
   </nav>
   <h1>{{ op }}</h1>
   <p>{{ self.label("commands-receipt") }} <code>{{ id }}</code> · {{ risk }} · {{ status }}</p>
+  {% if let Some((receipt, label)) = related %}
+  <p><a href="/console/commands/{{ receipt }}?lang={{ lang }}">{{ self.label(label) }}</a></p>
+  {% endif %}
+  {% if let Some(key) = announcement %}<p role="status">{{ self.label(key) }}</p>{% endif %}
   {% if let Some(message) = message %}<p role="alert">{{ message }}</p>{% endif %}
   <section class="op-card op-stack">
     <h2>{{ self.label("commands-target") }}</h2>

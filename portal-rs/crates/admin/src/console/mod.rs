@@ -23,6 +23,7 @@ mod dashboard;
 mod database;
 mod monitoring;
 mod nodes;
+mod world_ops;
 mod worlds;
 
 use crate::{
@@ -451,6 +452,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     .map(|router| router.route_layer(axum::middleware::from_fn(locale::response_language)))
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
+    let world_ops = world_ops::routes(enabled, pool.clone(), &channel);
     let commands = commands::routes(enabled, pool.clone(), &channel);
     let reports = monitoring::routes(Console {
         enabled,
@@ -472,6 +474,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     })
     .merge(commands)
     .merge(reports)
+    .merge(world_ops)
 }
 async fn navigation<P: Permissions>(
     permissions: &P,
@@ -671,6 +674,7 @@ struct Page {
     target: String,
     path: String,
     poll: String,
+    world_ops: Option<String>,
 }
 async fn render<P: Permissions, C: Channel>(
     s: Arc<Console<P, C>>,
@@ -853,6 +857,10 @@ async fn render<P: Permissions, C: Channel>(
         note: text(language, "note"),
         csrf,
         agent: q.agent.unwrap_or_default(),
+        world_ops: (op == Operation::Worlds
+            && q.target.is_some()
+            && crate::control::Config::from_env().enabled)
+            .then(|| text(language, "world-ops-title")),
         target: q.target.unwrap_or_default(),
         path,
         poll,
