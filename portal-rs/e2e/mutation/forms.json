@@ -1065,7 +1065,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:31",
+      "source": "templates/admin/world/index.html:32",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1083,7 +1083,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:32",
+      "source": "templates/admin/world/index.html:33",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1101,7 +1101,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:35",
+      "source": "templates/admin/world/index.html:36",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1134,7 +1134,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:38",
+      "source": "templates/admin/world/index.html:39",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -2885,7 +2885,7 @@
       ]
     },
     {
-      "source": "templates/world/import.html:24",
+      "source": "templates/world/import.html:16",
       "ordinal": 1,
       "action": "/admin/world/import",
       "actionVariants": [],
@@ -4831,7 +4831,7 @@
       "route": "/{lang}/account/journal/reminders",
       "sources": [
         {
-          "source": "crates/playerdata/src/reminders/push.rs:69",
+          "source": "crates/playerdata/src/reminders/push.rs:70",
           "handler": "revoke"
         }
       ]
@@ -5751,7 +5751,7 @@
       "route": "/admin/world",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:119",
+          "source": "crates/world/src/admin.rs:135",
           "handler": "change::"
         }
       ]
@@ -5801,7 +5801,7 @@
       "route": "/admin/world/catalog/authorize",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:135",
+          "source": "crates/world/src/admin.rs:152",
           "handler": "authorize_candidate::"
         }
       ]
@@ -5811,7 +5811,7 @@
       "route": "/admin/world/import",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:126",
+          "source": "crates/world/src/admin.rs:141",
           "handler": "stage_import::"
         }
       ]
@@ -6357,7 +6357,7 @@
       "route": "/{lang}/account/journal/reminders",
       "sources": [
         {
-          "source": "crates/playerdata/src/reminders/push.rs:69",
+          "source": "crates/playerdata/src/reminders/push.rs:70",
           "handler": "subscribe"
         }
       ]
