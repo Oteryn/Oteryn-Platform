@@ -930,10 +930,6 @@ pub(crate) fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Val
     }
     let canonical::Json(params) = serde_json::from_str(raw).map_err(|_| Error::InvalidInput)?;
     if !result_schema::valid_phase2_params(op.name, &params)
-        || (op.name == "player.kick"
-            && params["expected_session_generation"]
-                .as_str()
-                .is_none_or(|generation| generation.parse::<u64>().is_err()))
         || params.get("preview_digest").is_some_and(|v| !v.is_null())
         || params.get("operation_id").is_some_and(|v| {
             v.as_str()

@@ -65,6 +65,10 @@ pub(super) fn query_form<'a>(operation: &str, params: &'a Value) -> Option<&'a s
 pub(super) fn valid_phase2_params(operation: &str, params: &Value) -> bool {
     let form = query_form(operation, params);
     (operation != "analytics.query" || form.is_some())
+        && (operation != "player.kick"
+            || params["expected_session_generation"]
+                .as_str()
+                .is_some_and(|generation| generation.parse::<u64>().is_ok()))
         && PARAMS.as_ref().is_some_and(|schemas| {
             schemas
                 .get(&(operation, None))

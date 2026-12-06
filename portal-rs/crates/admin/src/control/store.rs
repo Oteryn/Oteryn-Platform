@@ -862,6 +862,9 @@ impl Store {
                     AND checked.action='console.command.schedule_dispatched'
                     AND checked.after->>'agent_id'=a.agent_id
                     AND checked.after->>'owner_epoch'=a.owner_epoch::text))
+                AND NOT (r.operation LIKE 'sanction.%' AND EXISTS (
+                    SELECT 1 FROM admin_control_command_intents i WHERE i.dispatched=r.request_id
+                ))
                 AND (r.risk_class NOT IN ('R3','R4') OR EXISTS (SELECT 1 FROM audit_log e
                     WHERE e.request_id=r.request_id AND e.action='admin.control.evidence.attached'))
                 AND a.advertised_operations @> jsonb_build_array(jsonb_build_object(

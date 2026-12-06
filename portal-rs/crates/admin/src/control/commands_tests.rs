@@ -608,6 +608,10 @@ fn adm2_player_generic_kick_refuses_generation_overflow() -> Result<(), Error> {
     let params = |value: &str| json!({"expected_session_generation":value}).to_string();
     assert!(parse_params(op, &params("18446744073709551615")).is_ok());
     assert!(parse_params(op, &params("18446744073709551616")).is_err());
+    assert!(!result_schema::valid_phase2_params(
+        op.name,
+        &json!({"expected_session_generation":"18446744073709551616"}),
+    ));
     Ok(())
 }
 
