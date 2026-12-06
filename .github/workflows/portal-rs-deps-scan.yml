@@ -1,0 +1,85 @@
+name: Portal Rust dependency scan
+# Review this workflow when the weekly advisory and upgrade report moves to another service.
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: portal-rs-deps-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_AUDIT_VERSION: "0.23.0"
+      CARGO_DENY_VERSION: "0.22.3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set scanner directory
+        run: echo "SCAN_DIR=$RUNNER_TEMP/portal-rs-deps-scan" >> "$GITHUB_ENV"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: scanner-cache
+        with:
+          path: ${{ runner.temp }}/portal-rs-deps-scan/bin
+          key: portal-rs-deps-scan-${{ runner.os }}-${{ runner.arch }}-audit-${{ env.CARGO_AUDIT_VERSION }}-deny-${{ env.CARGO_DENY_VERSION }}
+
+      - name: Install advisory scanners
+        if: steps.scanner-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$SCAN_DIR/bin"
+          cd "$SCAN_DIR"
+          audit_archive="cargo-audit-x86_64-unknown-linux-gnu-v$CARGO_AUDIT_VERSION"
+          deny_archive="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            -o audit.tgz "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$CARGO_AUDIT_VERSION/$audit_archive.tgz"
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            -o deny.tgz "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$deny_archive.tar.gz"
+          sha256sum --check <<'CHECKSUMS'
+          b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59  audit.tgz
+          f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  deny.tgz
+          CHECKSUMS
+          tar -xzf audit.tgz -C bin --strip-components=1 "$audit_archive/cargo-audit"
+          tar -xzf deny.tgz -C bin --strip-components=1 "$deny_archive/cargo-deny"
+
+      - name: Capture advisory scans and write report
+        working-directory: portal-rs
+        run: |
+          export PATH="$SCAN_DIR/bin:$PATH"
+          audit_status=0
+          deny_status=0
+          cargo audit --json > "$SCAN_DIR/audit.json" || audit_status=$?
+          cargo deny --locked --format json check advisories 2> "$SCAN_DIR/deny.jsonl" || deny_status=$?
+          cat "$SCAN_DIR/audit.json" "$SCAN_DIR/deny.jsonl"
+          python3 ../scripts/ci/deps_scan.py --root . \
+            --audit "$SCAN_DIR/audit.json" --audit-status "$audit_status" \
+            --deny "$SCAN_DIR/deny.jsonl" --deny-status "$deny_status" \
+            > "$SCAN_DIR/report.md"
+
+      - name: Publish weekly issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          title='Weekly dependency scan'
+          issues="repos/$GITHUB_REPOSITORY/issues"
+          number=$(gh api --paginate "$issues?state=open&per_page=100" |
+            jq -s --arg title "$title" 'flatten | map(select(.title == $title and (has("pull_request") | not))) | map(.number) | min // empty')
+          if [[ -n "$number" ]]; then
+            gh api --method PATCH "$issues/$number" -F "body=@$SCAN_DIR/report.md" --jq .html_url
+          else
+            gh api --method POST "$issues" -f "title=$title" -F "body=@$SCAN_DIR/report.md" --jq .html_url
+          fi
