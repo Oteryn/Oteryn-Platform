@@ -15,6 +15,7 @@ struct Field {
     kind: &'static str,
     options: Vec<String>,
     required: bool,
+    accepts_empty: bool,
     nullable: bool,
 }
 
@@ -92,6 +93,7 @@ fn collect(
         kind,
         options: Vec::new(),
         required,
+        accepts_empty: kind == "text" && schema["minLength"].as_u64() == Some(0),
         nullable,
     });
     field.options.extend(options);
@@ -130,7 +132,7 @@ fn params(schema: &str, form: BTreeMap<String, String>) -> Result<String, Status
     for (path, field) in fields {
         let Some(input) = form
             .get(&format!("param.{path}"))
-            .filter(|input| !input.is_empty())
+            .filter(|input| !input.is_empty() || (field.required && field.accepts_empty))
         else {
             if field.required && (field.nullable || field.kind == "null") {
                 set(&mut result, &path, Value::Null)?;
@@ -192,7 +194,7 @@ async fn index(
         .agents()
         .await
         .map_err(|error| status(&error.into()))?;
-    for op in control::commands::definitions() {
+    for op in control::commands::definitions().filter(|op| !op.name.starts_with("sanction.")) {
         if !can_access(&state.authorizer(), context, op).await {
             continue;
         }
@@ -220,7 +222,7 @@ async fn index(
         return Err(StatusCode::NOT_FOUND);
     }
     view_audit(
-        &state,
+        &state.pool,
         context,
         "console.command.form_viewed",
         operation.unwrap_or("typed-commands"),
@@ -313,4 +315,19 @@ mod tests {
         assert_eq!(decoded.len(), 2);
         Ok(())
     }
+}
+
+#[test]
+fn adm2_player_shared_typed_forms_preserve_an_empty_motd() -> Result<(), StatusCode> {
+    let op = control::commands::definitions()
+        .find(|op| op.name == "world.motd.set")
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let form = BTreeMap::from([("param.text".into(), String::new())]);
+    let integrity_fields = super::super::typed_command::fields(op.params_schema)?;
+    assert_eq!(params(op.params_schema, form.clone())?, r#"{"text":""}"#);
+    assert_eq!(
+        super::super::typed_command::parameters(&integrity_fields, form)?,
+        r#"{"text":""}"#
+    );
+    Ok(())
 }

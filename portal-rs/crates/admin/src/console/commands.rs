@@ -33,7 +33,7 @@ pub(super) fn routes(enabled: bool, pool: PgPool, channel: &StoredChannel) -> Ro
             .route("/console/commands/{id}", get(detail).post(advance))
             .route("/console/commands/{id}/sudo", axum::routing::post(sudo))
             .layer(DefaultBodyLimit::max(256 * 1024))
-            .with_state(state.with_console_admission().with_live_agent_requirement()),
+            .with_state(state.with_live_agent_requirement()),
     )
 }
 
@@ -61,10 +61,15 @@ pub(super) async fn can_access(
     context: CheckContext,
     op: &control::catalog::GameOperation,
 ) -> bool {
-    let Ok([access, command]) = control::commands::permissions(op) else {
+    let Ok(scopes) = control::commands::permissions(op) else {
         return false;
     };
-    auth.check(context, access).await.is_ok() && auth.check(context, command).await.is_ok()
+    for scope in scopes {
+        if auth.check(context, scope).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Deserialize)]
@@ -123,6 +128,7 @@ struct Detail {
     params: String,
     reason: Option<signer::Reason>,
     can_confirm: bool,
+    acknowledgement: Option<String>,
     can_approve: bool,
     needs_sudo: bool,
     status: String,
@@ -203,30 +209,11 @@ async fn command_index(
         .agents()
         .await
         .map_err(|error| status(&error.into()))?;
-    for op in control::commands::definitions() {
+    for op in control::commands::definitions().filter(|op| !op.name.starts_with("sanction.")) {
         if !can_access(&auth, context, op).await {
             continue;
         }
         let reason = state.disabled_reason(op, &agents, None);
-        let reason = if typed {
-            if op.name == "sanction.ban.account" {
-                Some("commands-platform-ban")
-            } else if reason.is_none() {
-                let mut connection = state
-                    .pool
-                    .acquire()
-                    .await
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                (!Commands::offered(&mut connection, op, None)
-                    .await
-                    .map_err(|e| status(&e.into()))?)
-                .then_some("commands-agent-unavailable")
-            } else {
-                reason
-            }
-        } else {
-            reason
-        };
         if reason.is_none() && query.operation.as_deref() == Some(op.name) {
             operation = Some(op);
         }
@@ -248,7 +235,7 @@ async fn command_index(
         return Err(StatusCode::NOT_FOUND);
     }
     view_audit(
-        &state,
+        &state.pool,
         context,
         "console.command.form_viewed",
         operation.map_or("commands", |op| op.name),
@@ -360,10 +347,12 @@ async fn typed_preview(
         character_id: nonempty(fields.remove("character_id")),
         account_ref: nonempty(fields.remove("account_ref")),
     };
-    let schema = super::typed_command::fields(op.params_schema)?;
-    let params = super::typed_command::parameters(&schema, fields)?;
+    let (params, due_at) = typed_schedule_params(op.params_schema, fields)?;
     let lang = query.language(&headers);
-    match state.preview(context, &operation, target, &params).await {
+    match state
+        .preview_with_schedule(context, &operation, target, &params, due_at)
+        .await
+    {
         Ok(id) => Ok(receipt_redirect(id, lang)),
         Err(error) => Ok(locale::error_page(
             lang,
@@ -371,6 +360,20 @@ async fn typed_preview(
             text(lang, error_key(&error)),
         )),
     }
+}
+
+fn typed_schedule_params(
+    schema: &str,
+    mut fields: std::collections::BTreeMap<String, String>,
+) -> Result<(String, Option<time::OffsetDateTime>), StatusCode> {
+    let due_at = nonempty(fields.remove("due_at"))
+        .map(|value| {
+            time::OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339)
+        })
+        .transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let schema = super::typed_command::fields(schema)?;
+    Ok((super::typed_command::parameters(&schema, fields)?, due_at))
 }
 
 async fn submit_preview(
@@ -393,14 +396,13 @@ async fn submit_preview(
     }
 }
 
-async fn view_audit(
-    state: &Commands,
+pub(super) async fn view_audit(
+    pool: &PgPool,
     context: CheckContext,
     action: &str,
     target: &str,
 ) -> Result<(), StatusCode> {
-    let mut tx = state
-        .pool
+    let mut tx = pool
         .begin()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -526,6 +528,7 @@ async fn render_detail(
         && intent.reason.is_none()
         && announcement.is_none();
     let mut scheduled_preview = None;
+    let mut scheduled_preview_refused = false;
     if let Some(preview_id) = schedule.as_ref().and_then(|s| s.preview_id) {
         scheduled_preview = state
             .store
@@ -541,6 +544,19 @@ async fn render_detail(
                 }))
             })
             .transpose()?;
+        if scheduled_preview.is_none() {
+            scheduled_preview_refused = state
+                .store
+                .get(preview_id)
+                .await
+                .map_err(|e| status(&e.into()))?
+                .is_some_and(|request| {
+                    preview_refused(
+                        request.status,
+                        request.expires_at <= time::OffsetDateTime::now_utc(),
+                    )
+                });
+        }
     }
     let can_approve = enabled
         && pending
@@ -557,22 +573,34 @@ async fn render_detail(
         );
     let mut result = None;
     let mut timed_out = false;
-    let status_label = if let Some(request_id) = intent.dispatched {
+    let status_label = if schedule
+        .as_ref()
+        .is_some_and(|s| s.state == "needs-reconfirmation")
+    {
+        text(lang, "commands-history-needs-reconfirmation")
+    } else if let Some(request_id) = intent.dispatched {
         let request = state
             .store
             .get(request_id)
             .await
             .map_err(|e| status(&e.into()))?
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let refused: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1
-            AND action='console.command.result_refused')",
-        )
-        .bind(request_id)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let past_deadline = request.expires_at <= time::OffsetDateTime::now_utc();
+        let refused: bool = (request.status == control::Status::Failed
+            || (!past_deadline && matches!(request.status,
+                control::Status::Queued | control::Status::Delivered
+                | control::Status::Accepted | control::Status::InProgress)))
+            && sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1
+            AND action='console.command.result_refused') AND NOT EXISTS(SELECT 1 FROM admin_control_results
+            WHERE request_id=$1 AND status IN ('succeeded','failed','rejected','expired','cancelled'))",
+            )
+            .bind(request_id)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut result_status = None;
+        let mut message_not_delivered = false;
         if !refused {
             result = state
                 .store
@@ -583,6 +611,8 @@ async fn render_detail(
                 .next()
                 .map(|row| {
                     result_status = Some(row.status);
+                    message_not_delivered =
+                        player_message_not_delivered(op.name, row.status, &row.payload);
                     pretty(&serde_json::json!({
                         "result": row.payload.get("result"),
                         "progress": row.payload.get("progress"),
@@ -621,10 +651,15 @@ async fn render_detail(
             && (request.status == control::Status::Expired && result.is_none()
                 || matches!(
                     request.status,
-                    control::Status::Queued | control::Status::Delivered
-                ) && request.expires_at <= time::OffsetDateTime::now_utc());
+                    control::Status::Queued
+                        | control::Status::Delivered
+                        | control::Status::Accepted
+                        | control::Status::InProgress
+                ) && past_deadline);
         let key = if refused {
             "commands-result-refused".into()
+        } else if message_not_delivered {
+            "commands-message-not-delivered".into()
         } else if outcome_unknown {
             "world-ops-outcome-unknown".into()
         } else if control::commands::CHARACTER_ACTIONS.contains(&op.name) {
@@ -662,6 +697,8 @@ async fn render_detail(
                 "commands-status-expired"
             } else if intent.reason.is_none() {
                 "commands-preview"
+            } else if scheduled_preview_refused {
+                "commands-schedule-preview-unavailable"
             } else if scheduled_preview.is_none() {
                 "commands-schedule-awaiting-preview"
             } else {
@@ -695,12 +732,25 @@ async fn render_detail(
         false
     };
     view_audit(
-        &state,
+        &state.pool,
         context,
         "console.command.receipt_viewed",
         &id.to_string(),
     )
     .await?;
+    let acknowledgement = if op.minimum == signer::RiskClass::R3 || schedule.is_some() {
+        Some(
+            intent
+                .acknowledgement(if can_approve {
+                    schedule.as_ref().and_then(|s| s.preview_id)
+                } else {
+                    None
+                })
+                .map_err(|e| status(&e.into()))?,
+        )
+    } else {
+        None
+    };
     let mut response = oteryn_web::render(&Detail {
         lang,
         id,
@@ -711,6 +761,7 @@ async fn render_detail(
         params: pretty(&intent.params)?,
         reason: intent.reason.map(|reason| reason.0),
         can_confirm,
+        acknowledgement,
         can_approve,
         needs_sudo,
         status: status_label,
@@ -748,6 +799,21 @@ fn receipt_status(status: control::Status, has_result: bool) -> String {
     } else {
         format!("commands-status-{}", status.as_str().replace('_', "-"))
     }
+}
+
+fn preview_refused(status: control::Status, past_expiry: bool) -> bool {
+    use control::Status::*;
+    matches!(status, Succeeded | Failed | Rejected | Cancelled | Expired) || past_expiry
+}
+
+fn player_message_not_delivered(
+    operation: &str,
+    status: control::Status,
+    payload: &serde_json::Value,
+) -> bool {
+    operation == "player.message"
+        && status == control::Status::Succeeded
+        && payload["result"]["delivered"].as_bool() == Some(false)
 }
 
 fn dispatched_status(
@@ -817,16 +883,31 @@ enum Advance {
         code: String,
         reason: String,
         ticket_ref: Option<String>,
+        acknowledgement: Option<String>,
     },
     Approve {
         _csrf: String,
+        acknowledgement: Option<String>,
     },
     Cancel {
         _csrf: String,
     },
     Reject {
         _csrf: String,
+        #[serde(rename = "acknowledgement")]
+        _acknowledgement: Option<String>,
     },
+}
+
+fn valid_acknowledgement(
+    intent: &Intent,
+    preview: Option<Uuid>,
+    provided: Option<&str>,
+) -> Result<bool, StatusCode> {
+    let expected = intent
+        .acknowledgement(preview)
+        .map_err(|e| status(&e.into()))?;
+    Ok(provided == Some(expected.as_str()))
 }
 
 async fn advance(
@@ -838,6 +919,27 @@ async fn advance(
     Form(form): Form<Advance>,
 ) -> CommandResponse {
     let lang = query.language(&headers);
+    let (intent, op, schedule) = access(&state, context, id).await?;
+    let (acknowledgement, required, preview) = match &form {
+        Advance::Confirm {
+            acknowledgement, ..
+        } => (
+            acknowledgement.as_deref(),
+            op.minimum == signer::RiskClass::R3 || schedule.is_some(),
+            None,
+        ),
+        Advance::Approve {
+            acknowledgement, ..
+        } => (
+            acknowledgement.as_deref(),
+            op.minimum == signer::RiskClass::R3 || schedule.is_some(),
+            schedule.as_ref().and_then(|s| s.preview_id),
+        ),
+        _ => (None, false, None),
+    };
+    if required && !valid_acknowledgement(&intent, preview, acknowledgement)? {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let action = match form {
         Advance::Confirm {
             code,
@@ -853,7 +955,6 @@ async fn advance(
         Advance::Cancel { .. } => Action::Cancel,
         Advance::Reject { .. } => Action::Reject,
     };
-    access(&state, context, id).await?;
     match state.advance(context, id, action).await {
         Ok(receipt) => Ok(receipt_redirect(receipt, lang)),
         Err(error) => render_detail(state, context, session, id, lang, Some(error)).await,
@@ -999,6 +1100,7 @@ mod tests {
             params: "{}".into(),
             reason: None,
             can_confirm: false,
+            acknowledgement: None,
             can_approve: false,
             needs_sudo: false,
             status: text("en", &receipt_status(control::Status::Expired, false)),
@@ -1022,6 +1124,51 @@ mod tests {
             "commands-status-expired"
         );
         Ok(())
+    }
+
+    #[test]
+    fn adm2_player_integrity_typed_form_decodes_schedule_metadata() -> Result<(), StatusCode> {
+        let op = control::commands::definitions()
+            .find(|op| op.name == "player.message")
+            .ok_or(StatusCode::NOT_FOUND)?;
+        for (form, scheduled) in [
+            ("param.text=Please+contact+staff&due_at=", false),
+            (
+                "param.text=Please+contact+staff&due_at=2026-12-06T22%3A00%3A00Z",
+                true,
+            ),
+        ] {
+            let fields = serde_urlencoded::from_str(form).map_err(|_| StatusCode::BAD_REQUEST)?;
+            let (params, due) = typed_schedule_params(op.params_schema, fields)?;
+            assert_eq!(params, r#"{"text":"Please contact staff"}"#);
+            assert_eq!(due.is_some(), scheduled);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adm2_player_message_receipt_reports_non_delivery() {
+        let payload = serde_json::json!({"result":{"delivered":false}});
+        assert!(player_message_not_delivered(
+            "player.message",
+            control::Status::Succeeded,
+            &payload
+        ));
+        assert!(!player_message_not_delivered(
+            "player.message",
+            control::Status::Succeeded,
+            &serde_json::json!({"result":{"delivered":true}})
+        ));
+    }
+
+    #[test]
+    fn adm2_player_schedule_preview_reports_terminal_refusals() {
+        use control::Status::*;
+        for status in [Failed, Rejected, Cancelled, Expired] {
+            assert!(preview_refused(status, false));
+        }
+        assert!(preview_refused(Delivered, true));
+        assert!(!preview_refused(Delivered, false));
     }
 
     #[test]

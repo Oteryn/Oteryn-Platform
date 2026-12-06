@@ -823,6 +823,9 @@ impl Store {
         }
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
+        if scope.is_some() {
+            crate::rbac::lock_mutation(&mut tx).await?;
+        }
         ownership_lock(&mut tx, true).await?;
         let available: Option<String> = sqlx::query_scalar(
             "SELECT agent_id FROM admin_control_agents
@@ -914,7 +917,13 @@ impl Store {
         .fetch_all(&mut *tx)
         .await?;
         // The delivery epoch binds later results to this delivery session.
-        for request in &requests {
+        let mut deliverable = Vec::with_capacity(requests.len());
+        for request in requests {
+            if scope.is_some()
+                && !super::commands::authorize_player_claim(&self.pool, &mut tx, &request).await?
+            {
+                continue;
+            }
             audit(
                 &mut tx,
                 request.request_id,
@@ -924,9 +933,10 @@ impl Store {
                 Some(epoch),
             )
             .await?;
+            deliverable.push(request);
         }
         tx.commit().await?;
-        Ok(requests)
+        Ok(deliverable)
     }
 
     fn validate_result(&self, input: &NewResult, epoch: i64) -> Result<(), Error> {

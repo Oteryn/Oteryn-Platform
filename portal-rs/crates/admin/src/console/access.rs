@@ -99,7 +99,7 @@ fn contact_lost(
     now: time::OffsetDateTime,
     threshold: u32,
 ) -> bool {
-    now - last_contact >= time::Duration::seconds(i64::from(threshold))
+    last_contact > now || now - last_contact >= time::Duration::seconds(i64::from(threshold))
 }
 
 /// Trusted bridge to the channel, permission and approval services.
@@ -1020,6 +1020,9 @@ pub(crate) async fn page<B: Backend>(
             .as_ref()
             .map(|snapshot| (snapshot.observed_at.as_str(), false)),
     );
+    super::commands::view_audit(&state.pool, actor, "console.access.viewed", "access")
+        .await
+        .map_err(|_| Error::Unavailable)?;
     page.response()
 }
 
@@ -1031,6 +1034,7 @@ fn agent_contact_crosses_threshold_and_recovers() {
     assert!(!contact_lost(first, now, 41));
     assert!(contact_lost(first, now, 40));
     assert!(!contact_lost(now, now, 40));
+    assert!(contact_lost(now, first, 40));
 }
 
 #[cfg(test)]

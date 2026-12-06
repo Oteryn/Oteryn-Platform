@@ -231,6 +231,14 @@ impl Commands {
         for (id, requester, approver) in rows {
             if let Err(error) = self.run_due(id, requester, approver).await {
                 tracing::warn!(%id, %error, "scheduled admin command check failed");
+                sqlx::query(
+                    "UPDATE admin_control_scheduled_commands
+                    SET next_check_at=clock_timestamp()+interval '30 seconds'
+                    WHERE intent_id=$1 AND state='scheduled' AND next_check_at<=clock_timestamp()",
+                )
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
             }
         }
         Ok(())
@@ -247,7 +255,8 @@ impl Commands {
         let schedule = Self::schedule_in(&mut tx, id)
             .await?
             .ok_or(Error::NotFound)?;
-        if schedule.state != "scheduled" || db_now(&mut tx).await? < schedule.due_at {
+        let now = db_now(&mut tx).await?;
+        if schedule.state != "scheduled" || now < schedule.due_at {
             return Ok(());
         }
         let approval = schedule.approval.as_ref().ok_or(Error::Conflict)?.0.clone();
@@ -261,6 +270,9 @@ impl Commands {
             }
             Err(e) => return Err(e.into()),
         };
+        if !schedule_authorized(&intent, &approval, now) {
+            return reconfirm(tx, &intent, "commands-status-expired").await;
+        }
         let auth = self.authorizer();
         for account in [approver, requester] {
             for scope in permissions(op)? {
@@ -275,7 +287,12 @@ impl Commands {
         }
         let Some(recheck) = schedule.recheck_id else {
             let recheck = Uuid::now_v7();
-            self.dispatch(&mut tx, &intent, op, None, recheck).await?;
+            if let Err(error) = self.dispatch(&mut tx, &intent, op, None, recheck).await {
+                if schedule_owner_unavailable(&error) {
+                    return reconfirm(tx, &intent, "commands-schedule-preview-unavailable").await;
+                }
+                return Err(error);
+            }
             sqlx::query("UPDATE admin_control_scheduled_commands SET recheck_id=$2,next_check_at=clock_timestamp()+interval '2 seconds' WHERE intent_id=$1")
                 .bind(id).bind(recheck).execute(&mut *tx).await?;
             tx.commit().await?;
@@ -289,7 +306,12 @@ impl Commands {
             // Forward the Game digest through the existing execution parameter
             // so an agent that fences execution can verify its own preview.
             intent.params["preview_digest"] = receipt.preview["digest"].clone();
-            self.dispatch(&mut tx, &intent, op, Some(approval), id).await?;
+            if let Err(error) = self.dispatch(&mut tx, &intent, op, Some(approval), id).await {
+                if schedule_owner_unavailable(&error) {
+                    return reconfirm(tx, &intent, "commands-schedule-preview-unavailable").await;
+                }
+                return Err(error);
+            }
             sqlx::query("UPDATE admin_control_scheduled_commands SET state='executed' WHERE intent_id=$1")
                 .bind(id).execute(&mut *tx).await?;
             command_audit(&mut tx,id,requester,"console.command.schedule_dispatched",json!({"recheck_id":recheck,"agent_id":receipt.agent_id,"owner_epoch":receipt.owner_epoch.to_string()})).await?;
@@ -306,6 +328,27 @@ impl Commands {
         tx.commit().await?;
         Ok(())
     }
+}
+
+fn schedule_owner_unavailable(error: &CommandError) -> bool {
+    matches!(
+        error,
+        CommandError::Unavailable(_) | CommandError::Store(Error::Unavailable)
+    )
+}
+
+pub(super) fn schedule_authorized(
+    intent: &Intent,
+    approval: &Approval,
+    now: OffsetDateTime,
+) -> bool {
+    approval.approved_at <= now
+        && approval.approver != intent.requester
+        && now - approval.approved_at < Duration::minutes(30)
+        && intent
+            .requester_evidence
+            .as_ref()
+            .is_some_and(|actor| fresh_step(actor.step_up_at.as_deref(), now))
 }
 
 async fn db_now(tx: &mut Tx<'_>) -> Result<OffsetDateTime, sqlx::Error> {

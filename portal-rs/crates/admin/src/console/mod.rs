@@ -455,6 +455,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         Permission::Access,
     )?;
     crate::control::commands::Commands::new(pool, channel.store, channel.signer, enabled)
+        .with_live_agent_requirement()
         .start_scheduler();
     Ok(router.route_layer(axum::middleware::from_fn(locale::response_language)))
 }

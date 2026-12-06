@@ -258,9 +258,32 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     tx.commit().await?;
     assert_eq!(
         store.get(id).await?.ok_or(Error::NotFound)?.status,
-        Status::Failed
+        Status::Delivered
     );
     assert!(store.results(id, 1).await?.is_empty());
+    let corrected = signer::ResultEnvelope {
+        result: canonical::Json(
+            json!({"restarted_node_ids":["node-a"],"save_receipt":{"save_receipt_id":"save-a","saved_at":"2026-12-06T00:00:00Z"},"state":"open"}),
+        ),
+        ..invalid
+    };
+    store
+        .record_result(
+            &NewResult {
+                request_id: id,
+                agent_id: corrected.agent_id.clone(),
+                status: Status::Succeeded,
+                payload: serde_json::to_value(corrected)?,
+                error_code: None,
+                game_ledger_id: None,
+            },
+            1,
+        )
+        .await?;
+    assert_eq!(
+        store.get(id).await?.ok_or(Error::NotFound)?.status,
+        Status::Succeeded
+    );
     let timed_out = service
         .preview(
             requester,
@@ -335,7 +358,7 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     );
     let due = OffsetDateTime::now_utc() + Duration::seconds(8);
     let mut ids = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..5 {
         let id = service
             .preview_with_schedule(
                 requester,
@@ -352,10 +375,27 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
             .and_then(|s| s.preview_id)
             .ok_or(Error::NotFound)?;
         record_schedule_preview(&store, preview, validity, "10").await?;
+        assert!(
+            service
+                .pending(approver.account)
+                .await?
+                .iter()
+                .any(|pending| pending.id == id)
+        );
         service.advance(approver, id, Action::Approve).await?;
         ids.push(id);
     }
-    let [unchanged, changed, cancelled, revoked] = ids.try_into().map_err(|_| Error::Conflict)?;
+    let [unchanged, changed, cancelled, revoked, aged] =
+        ids.try_into().map_err(|_| Error::Conflict)?;
+    sqlx::query(
+        "UPDATE admin_control_scheduled_commands
+        SET approval = jsonb_set(approval, '{approved_at}', $2)
+        WHERE intent_id=$1",
+    )
+    .bind(aged)
+    .bind(json!(OffsetDateTime::now_utc() - Duration::minutes(31)))
+    .execute(pool)
+    .await?;
     service
         .advance(requester, cancelled, Action::Cancel)
         .await?;
@@ -365,6 +405,16 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     )
     .await;
     service.tick().await?;
+    let aged_schedule = service.schedule(aged).await?.ok_or(Error::NotFound)?;
+    assert_eq!(aged_schedule.state, "needs-reconfirmation");
+    assert!(store.get(aged).await?.is_none());
+    let aged_recheck: Option<Uuid> = sqlx::query_scalar(
+        "SELECT recheck_id FROM admin_control_scheduled_commands WHERE intent_id=$1",
+    )
+    .bind(aged)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(aged_recheck, None);
     for (id, revision) in [(unchanged, "10"), (changed, "11"), (revoked, "10")] {
         let recheck: Uuid = sqlx::query_scalar(
             "SELECT recheck_id FROM admin_control_scheduled_commands WHERE intent_id=$1",
@@ -451,6 +501,25 @@ async fn record_schedule_preview(
         let request = store.get(id).await?.ok_or(Error::NotFound)?;
         assert!(request.dry_run && request.status == Status::Delivered);
     }
+    let request = store.get(id).await?.ok_or(Error::NotFound)?;
+    let receipt = signer::ResultEnvelope {
+        request_id: id,
+        admin_operation_id: request.admin_operation_id,
+        status: signer::Status::Succeeded,
+        error: None,
+        result: canonical::Json(Value::Null),
+        dry_run_preview: Some(canonical::Json(
+            json!({"digest":"preview-digest","effects":[]}),
+        )),
+        game_ledger_id: None,
+        audit_event_ids: vec![],
+        effective_revision: Some(revision.to_owned()),
+        progress: None,
+        completed_at: Some(stamp(OffsetDateTime::now_utc())?),
+        agent_id: "worker".into(),
+        agent_build: "phase2".into(),
+        signature: String::new(),
+    };
     store
         .record_result(
             &NewResult {
@@ -459,8 +528,7 @@ async fn record_schedule_preview(
                 status: Status::Succeeded,
                 game_ledger_id: None,
                 error_code: None,
-                payload: json!({"dry_run_preview": {"digest":"preview-digest","effects":[]},
-            "effective_revision": revision, "completed_at": stamp(OffsetDateTime::now_utc())?}),
+                payload: serde_json::to_value(receipt)?,
             },
             1,
         )
@@ -529,5 +597,152 @@ fn adm2_ops_inbox_requires_a_distinct_viewer_and_live_undecided_confirmation() -
     intent.dispatched = None;
     intent.reason = None;
     assert!(!intent.pending_for(reviewer, risk, now));
+    Ok(())
+}
+
+#[test]
+fn adm2_player_generic_kick_refuses_generation_overflow() -> Result<(), Error> {
+    let op = definitions()
+        .find(|op| op.name == "player.kick")
+        .ok_or(Error::NotFound)?;
+    let params = |value: &str| json!({"expected_session_generation":value}).to_string();
+    assert!(parse_params(op, &params("18446744073709551615")).is_ok());
+    assert!(parse_params(op, &params("18446744073709551616")).is_err());
+    Ok(())
+}
+
+#[test]
+fn adm2_player_generic_moderation_requires_player_read() -> Result<(), Error> {
+    for op in definitions().filter(|op| CHARACTER_ACTIONS.contains(&op.name)) {
+        assert!(permissions(op)?.contains(&Permission::GamePlayerRead));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn adm2_player_browser_sanctions_are_owned_by_support()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let sanctions: Vec<_> = definitions()
+        .filter(|op| op.name.starts_with("sanction."))
+        .collect();
+    let store = Store::new(pool.clone(), Config { enabled: true }).with_phase2_allowlist(
+        Phase2Allowlist::new(sanctions.iter().map(|op| op.name.to_owned()).collect())?,
+    );
+    let commands = Commands::new(pool, store, None, true);
+    for op in sanctions {
+        assert!(
+            matches!(commands.operation(op.name), Err(Error::Disabled)),
+            "{}",
+            op.name
+        );
+    }
+    Ok(())
+}
+
+fn scheduled_player_intent(now: OffsetDateTime) -> Result<(Intent, Approval), Error> {
+    let requester = Uuid::now_v7();
+    Ok((
+        Intent {
+            id: Uuid::now_v7(),
+            requester,
+            operation: "player.message".into(),
+            target: Json(Target {
+                world_id: Some("world-a".into()),
+                character_id: Some("character-a".into()),
+                ..Default::default()
+            }),
+            params: json!({"text":"Please contact staff"}),
+            created_at: now,
+            reason: Some(Json(signer::Reason {
+                code: "TEST".into(),
+                text: "Test reason".into(),
+                ticket_ref: None,
+            })),
+            requester_evidence: Some(Json(signer::Actor {
+                admin_id: requester.to_string(),
+                roles: vec![],
+                permission: "game.player.moderate".into(),
+                mfa_at: stamp(now)?,
+                step_up_at: Some(stamp(now)?),
+                ip_hash: String::new(),
+                session_ref: String::new(),
+            })),
+            approved_by: None,
+            dispatched: None,
+            rejected_by: None,
+        },
+        Approval {
+            approval_id: Uuid::now_v7(),
+            approver: Uuid::now_v7(),
+            approved_at: now,
+            preview_digest: vec![0; 32],
+            decision: Decision::Approved,
+        },
+    ))
+}
+
+#[test]
+fn adm2_player_schedule_rechecks_both_authorization_deadlines() -> Result<(), Error> {
+    let now = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
+    let (intent, mut approval) = scheduled_player_intent(now)?;
+    assert!(scheduled::schedule_authorized(&intent, &approval, now));
+    assert!(!scheduled::schedule_authorized(
+        &intent,
+        &approval,
+        now + Duration::minutes(5)
+    ));
+    approval.approved_at = now - Duration::minutes(30);
+    assert!(!scheduled::schedule_authorized(&intent, &approval, now));
+    Ok(())
+}
+
+#[test]
+fn adm2_player_target_acknowledgement_binds_action_target_and_preview() -> Result<(), Error> {
+    let (mut intent, _) = scheduled_player_intent(OffsetDateTime::UNIX_EPOCH)?;
+    let preview = Uuid::now_v7();
+    let original = intent.acknowledgement(Some(preview))?;
+    assert_ne!(original, intent.acknowledgement(Some(Uuid::now_v7()))?);
+    intent.target.character_id = Some("character-b".into());
+    assert_ne!(original, intent.acknowledgement(Some(preview))?);
+    intent.target.character_id = Some("character-a".into());
+    intent.operation = "player.kick".into();
+    assert_ne!(original, intent.acknowledgement(Some(preview))?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn adm2_player_shared_readiness_denies_an_unbound_owner()
+-> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let op = definitions()
+        .find(|op| op.name == "player.message")
+        .ok_or(Error::NotFound)?;
+    let store = Store::new(pool.clone(), Config { enabled: true })
+        .with_phase2_allowlist(Phase2Allowlist::new(vec![op.name.into()])?);
+    let signer = Some((
+        std::sync::Arc::new(signer::KeyRing::new(true)),
+        "fixture".into(),
+    ));
+    let commands = Commands::new(pool, store, signer, true);
+    let owner = Agent {
+        agent_id: Uuid::now_v7().to_string(),
+        build: "test".into(),
+        catalog_digest: vec![0; 32],
+        advertised_operations: Json(vec![AdvertisedOperation {
+            operation: op.name.into(),
+            operation_version: catalog::PHASE2_VERSION,
+            kind: Kind::Command,
+        }]),
+        served_worlds: vec!["world-a".into()],
+        served_nodes: vec![],
+        owner_epoch: 1,
+        last_seen_at: OffsetDateTime::now_utc(),
+        connected: true,
+    };
+    assert_eq!(
+        commands.disabled_reason(op, &[owner], Some(&target())),
+        Some("commands-agent-unavailable")
+    );
     Ok(())
 }

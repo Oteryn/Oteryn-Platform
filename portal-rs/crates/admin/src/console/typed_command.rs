@@ -12,6 +12,7 @@ pub(super) struct Field {
     pub kind: String,
     pub options: Vec<String>,
     pub required: bool,
+    pub accepts_empty: bool,
     pub nullable: bool,
 }
 
@@ -90,8 +91,10 @@ fn collect(
         kind: kind.to_owned(),
         options: Vec::new(),
         required,
+        accepts_empty: false,
         nullable: false,
     });
+    field.accepts_empty |= kind == "string" && schema["minLength"].as_u64() == Some(0);
     field.nullable |= kind == "null"
         || field_type
             .as_array()
@@ -110,9 +113,8 @@ fn collect(
 pub(super) fn parameters(fields: &[Field], mut input: BTreeMap<String, String>) -> Result<String> {
     let mut params = Map::new();
     for field in fields {
-        let raw = input
-            .remove(&format!("param.{}", field.name))
-            .unwrap_or_default();
+        let submitted = input.remove(&format!("param.{}", field.name));
+        let raw = submitted.as_deref().unwrap_or_default();
         let explicit_null = input.remove(&format!("null.{}", field.name));
         if explicit_null
             .as_deref()
@@ -120,13 +122,19 @@ pub(super) fn parameters(fields: &[Field], mut input: BTreeMap<String, String>) 
         {
             return Err(INVALID);
         }
-        if raw.is_empty() && explicit_null.is_none() && !(field.kind == "null" && field.required) {
+        let empty_value = submitted.is_some() && field.required && field.accepts_empty;
+        if raw.is_empty()
+            && explicit_null.is_none()
+            && !(field.kind == "null" && field.required || empty_value)
+        {
             continue; // The existing validator checks all schema requirements.
         }
         let value = match (field.kind.as_str(), explicit_null.is_some()) {
             (_, true) => Value::Null,
-            ("string", false) if field.options.is_empty() || field.options.contains(&raw) => {
-                Value::String(raw)
+            ("string", false)
+                if field.options.is_empty() || field.options.iter().any(|option| option == raw) =>
+            {
+                Value::String(raw.to_owned())
             }
             ("integer", false) => raw
                 .parse::<i64>()

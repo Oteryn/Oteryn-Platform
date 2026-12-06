@@ -55,7 +55,7 @@
             {% for option in field.options %}<option value="{{ option }}">{{ option }}</option>{% endfor %}
           </select>
         {% else %}
-          <input class="op-input" name="param.{{ field.name }}"{% if field.kind == "integer" %} type="number" step="1"{% endif %}{% if field.required %} required{% endif %}>
+          <input class="op-input" name="param.{{ field.name }}"{% if field.kind == "integer" %} type="number" step="1"{% endif %}{% if field.required && !field.accepts_empty %} required{% endif %}>
         {% endif %}
         </label>
         {% if field.nullable %}

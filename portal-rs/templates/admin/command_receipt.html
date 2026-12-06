@@ -54,6 +54,7 @@
   <form class="op-card op-stack" method="post" action="/console/commands/{{ id }}?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="action" value="confirm">
+    {% if let Some(value) = acknowledgement %}<label><input type="checkbox" name="acknowledgement" value="{{ value }}" required> {{ self.label("commands-acknowledge-target") }}</label>{% endif %}
     <label>{{ self.label("commands-reason-code") }} <input class="op-input" name="code" maxlength="64" pattern="[A-Z0-9_]+" required></label>
     <label>{{ self.label("commands-reason") }} <input class="op-input" name="reason" maxlength="2000" required></label>
     <label>{{ self.label("commands-ticket") }} <input class="op-input" name="ticket_ref" maxlength="128"></label>
@@ -62,8 +63,9 @@
   {% else if can_approve %}
   <form method="post" action="/console/commands/{{ id }}?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
+    {% if let Some(value) = acknowledgement %}<label><input type="checkbox" name="acknowledgement" value="{{ value }}" required> {{ self.label("commands-acknowledge-target") }}</label>{% endif %}
     <button class="op-button" name="action" value="approve">{% if is_scheduled %}{{ self.label("commands-schedule-approve") }}{% else %}{{ self.label("commands-approve") }}{% endif %}</button>
-    {% if !is_scheduled %}<button class="op-button" name="action" value="reject">{{ self.label("commands-reject") }}</button>{% endif %}
+    {% if !is_scheduled %}<button class="op-button" name="action" value="reject" formnovalidate>{{ self.label("commands-reject") }}</button>{% endif %}
   </form>
   {% endif %}
   {% if can_cancel %}

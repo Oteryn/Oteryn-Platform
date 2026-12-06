@@ -371,3 +371,8 @@ commands-agent-unavailable = No connected owner advertises this operation
 integrity-rules-title = Integrity rules
 commands-typed = Typed command form
 commands-platform-account = Account bans are managed in Platform
+
+commands-message-not-delivered = Message not delivered
+commands-acknowledge-target = I confirm the displayed target and operation
+commands-schedule-authorization-expired = Authorization expired or was withdrawn before delivery.
+commands-history-not-delivered = Message not delivered

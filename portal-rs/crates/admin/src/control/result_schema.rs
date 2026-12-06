@@ -209,7 +209,20 @@ pub(super) fn valid_operation_result(
     result: &Value,
 ) -> bool {
     if operation != "analytics.query" {
-        return valid_success(operation, version, result);
+        return valid_success(operation, version, result)
+            && match operation {
+                "player.kick" => {
+                    params["expected_session_generation"] == result["fenced_session_generation"]
+                }
+                "sanction.ban.account"
+                | "sanction.ban.character"
+                | "sanction.mute"
+                | "sanction.unmute"
+                | "sanction.revoke" => ["operation_id", "sanction_stream_id", "decision_revision"]
+                    .iter()
+                    .all(|field| params.get(field) == result.get(field)),
+                _ => true,
+            };
     }
     query_form(operation, params).is_some_and(|form| {
         result.get("query_id").and_then(Value::as_str) == Some(form)
@@ -255,4 +268,66 @@ pub(crate) fn matches_detail_target(
         }
         _ => true,
     }
+}
+
+#[test]
+fn adm2_player_receipt_binds_effect_identifiers() -> Result<(), serde_json::Error> {
+    let params = json!({"expected_session_generation":"15"});
+    assert!(valid_operation_result(
+        "player.kick",
+        1,
+        &params,
+        &json!({"fenced_session_generation":"15"})
+    ));
+    assert!(!valid_operation_result(
+        "player.kick",
+        1,
+        &params,
+        &json!({"fenced_session_generation":"16"})
+    ));
+    for (operation, fixture) in [
+        (
+            "sanction.ban.character",
+            include_str!(
+                "fixtures/admin-control-v1/vectors/phase-2/sanction.ban.character-valid.json"
+            ),
+        ),
+        (
+            "sanction.mute",
+            include_str!("fixtures/admin-control-v1/vectors/phase-2/sanction.mute-valid.json"),
+        ),
+        (
+            "sanction.unmute",
+            include_str!("fixtures/admin-control-v1/vectors/phase-2/sanction.unmute-valid.json"),
+        ),
+        (
+            "sanction.revoke",
+            include_str!("fixtures/admin-control-v1/vectors/phase-2/sanction.revoke-valid.json"),
+        ),
+    ] {
+        let fixture: Value = serde_json::from_str(fixture)?;
+        let params = &fixture["request"]["params"];
+        let result = &fixture["result"];
+        assert!(valid_operation_result(operation, 1, params, result));
+        for (field, different) in [
+            (
+                "operation_id",
+                json!("019a5620-0000-7000-8001-000000002000"),
+            ),
+            (
+                "sanction_stream_id",
+                json!("019a5620-0000-7000-8001-000000002001"),
+            ),
+            ("decision_revision", json!(42)),
+        ] {
+            let mut mismatched = result.clone();
+            mismatched[field] = different;
+            assert!(valid_success(operation, 1, &mismatched));
+            assert!(
+                !valid_operation_result(operation, 1, params, &mismatched),
+                "{operation} {field}"
+            );
+        }
+    }
+    Ok(())
 }
