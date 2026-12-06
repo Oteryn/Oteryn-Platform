@@ -2223,3 +2223,58 @@ async fn adm2_ops_history_requires_both_flags() -> Result<(), Box<dyn std::error
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_world_and_command_history_audit_each_view()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let StoredConsoleFixture {
+        root,
+        schema,
+        pool,
+        actor,
+        agent_key,
+        internal,
+        app,
+        cookie,
+        csrf,
+        ..
+    } = stored_console_fixture().await?;
+    let result = async {
+        sqlx::query("INSERT INTO role_permissions(role_id,permission)
+            SELECT id,'game.world.ops' FROM roles WHERE key='platform_admin' ON CONFLICT DO NOTHING")
+            .execute(&pool).await?;
+        let query = app.clone().oneshot(
+            Request::post("/console/worlds")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}&agent=agent-a&operation=world.get&target=world-a&lang=en")))?,
+        ).await?;
+        assert_eq!(query.status(), StatusCode::SEE_OTHER);
+        let detail_path = query.headers()["location"].to_str()?.to_string();
+        let request = poll(&internal).await?.into_iter()
+            .find(|request| request.operation == "world.get").ok_or_else(missing)?;
+        answer(&internal, &agent_key, request, json!({
+            "world_id":"world-a","name":"World A","state":"maintenance","channels":[],
+            "ruleset_revision":"1","content_revision":"1","map_revision":"1","policy_revision":"1"
+        })).await?;
+        for _ in 0..2 {
+            assert!(browser_get(&app, &cookie, &detail_path).await?.contains("maintenance"));
+            assert!(browser_get(&app, &cookie, "/en/admin/console/worlds/world-a/ops")
+                .await?.contains("maintenance"));
+            browser_get(&app, &cookie, "/console/commands/history?lang=en").await?;
+        }
+        for action in ["console.world.detail_viewed", "console.world.ops_viewed", "console.command.history_viewed"] {
+            let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE actor=$1 AND action=$2")
+                .bind(actor).bind(action).fetch_one(&pool).await?;
+            assert_eq!(seen, 2, "{action}");
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }.await;
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+    root.close().await;
+    result
+}
