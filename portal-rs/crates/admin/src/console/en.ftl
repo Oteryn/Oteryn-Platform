@@ -373,7 +373,9 @@ integrity-rules-title = Integrity rules
 commands-typed = Typed command form
 commands-platform-account = Account bans are managed in Platform
 
-commands-totp = Authentication code
 commands-schedule-authorization-expired = The authorization expired before execution.
 commands-confirm-target = Type the target identifier
 report-global-alerts = All alerts
+commands-target-checked = I checked this target and its preview
+commands-schedule-authority-expired = The approval or step-up expired. Review and approve a new preview.
+commands-totp = Six-digit authenticator code

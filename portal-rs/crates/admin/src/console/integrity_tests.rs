@@ -65,7 +65,7 @@ fn adm2_integrity_masks_both_values_until_a_case_is_open() -> std::result::Resul
 
 #[test]
 fn adm2_integrity_watch_requires_reason_and_expiry_and_stops_matching() {
-    let payload = "_csrf=test&subject=character:42";
+    let payload = "_csrf=test&submission=01999999-9999-7999-8999-999999999999&subject=character:42";
     assert!(serde_urlencoded::from_str::<AddWatch>(&format!("{payload}&reason=Review")).is_err());
     assert!(serde_urlencoded::from_str::<AddWatch>(&format!("{payload}&days=1")).is_err());
     assert_eq!(watch_term(" Review ", "90"), Ok(("Review".into(), 90)));
@@ -90,22 +90,31 @@ fn adm2_integrity_watch_requires_reason_and_expiry_and_stops_matching() {
 fn adm2_integrity_case_and_watch_mutation_forms_are_closed()
 -> std::result::Result<(), serde_urlencoded::de::Error> {
     let id = Uuid::now_v7();
-    let form: Open =
-        serde_urlencoded::from_str("_csrf=test&subject=character%3A42&summary=Review")?;
+    let form: Open = serde_urlencoded::from_str(
+        "_csrf=test&submission=01999999-9999-7999-8999-999999999999&subject=character%3A42&summary=Review",
+    )?;
     assert_eq!(subject(&form.subject), Ok("character:42".into()));
     assert_eq!(bounded(&form.summary), Ok("Review"));
-    assert!(serde_urlencoded::from_str::<Open>("_csrf=test&summary=Review").is_err());
+    assert!(
+        serde_urlencoded::from_str::<Open>(
+            "_csrf=test&submission=01999999-9999-7999-8999-999999999999&summary=Review"
+        )
+        .is_err()
+    );
     assert_eq!(subject("world:42"), Err(INVALID));
     assert_eq!(subject("account:42"), Err(INVALID));
     assert!(matches!(
-        serde_urlencoded::from_str::<CaseChange>(&format!("_csrf=test&action=assign&assignee={id}"))?,
+        serde_urlencoded::from_str::<CaseChange>(&format!("_csrf=test&submission=01999999-9999-7999-8999-999999999999&action=assign&assignee={id}"))?,
         CaseChange::Assign { assignee, .. } if assignee == id
     ));
     assert!(
-        serde_urlencoded::from_str::<CaseChange>("_csrf=test&action=assign&assignee=no").is_err()
+        serde_urlencoded::from_str::<CaseChange>(
+            "_csrf=test&submission=01999999-9999-7999-8999-999999999999&action=assign&assignee=no"
+        )
+        .is_err()
     );
     assert!(matches!(
-        serde_urlencoded::from_str::<CaseChange>("_csrf=test&action=entry&kind=note&value=Review")?,
+        serde_urlencoded::from_str::<CaseChange>("_csrf=test&submission=01999999-9999-7999-8999-999999999999&action=entry&kind=note&value=Review")?,
         CaseChange::Entry { kind, value, .. } if evidence(&kind, &value) == Ok("Review".into())
     ));
     assert_eq!(
@@ -115,24 +124,32 @@ fn adm2_integrity_case_and_watch_mutation_forms_are_closed()
     assert_eq!(evidence("character", "<img>"), Err(INVALID));
     assert_eq!(evidence("receipt", &id.to_string()), Ok(id.to_string()));
     assert!(matches!(
-        serde_urlencoded::from_str::<CaseChange>("_csrf=test&action=close&outcome=Resolved")?,
+        serde_urlencoded::from_str::<CaseChange>("_csrf=test&submission=01999999-9999-7999-8999-999999999999&action=close&outcome=Resolved")?,
         CaseChange::Close { outcome, .. } if bounded(&outcome) == Ok("Resolved")
     ));
     assert_eq!(bounded(" "), Err(INVALID));
     assert_eq!(require_open(false), Ok(()));
     assert_eq!(require_open(true), Err(CONFLICT));
     assert!(matches!(
-        serde_urlencoded::from_str::<WatchChange>("_csrf=test&action=renew&reason=Review&days=30")?,
+        serde_urlencoded::from_str::<WatchChange>("_csrf=test&submission=01999999-9999-7999-8999-999999999999&action=renew&reason=Review&days=30")?,
         WatchChange::Renew { reason, days, .. } if watch_term(&reason, &days) == Ok(("Review".into(), 30))
     ));
     assert!(
-        serde_urlencoded::from_str::<WatchChange>("_csrf=test&action=renew&reason=Review").is_err()
+        serde_urlencoded::from_str::<WatchChange>(
+            "_csrf=test&submission=01999999-9999-7999-8999-999999999999&action=renew&reason=Review"
+        )
+        .is_err()
     );
     assert!(matches!(
-        serde_urlencoded::from_str::<WatchChange>("_csrf=test&action=end&reason=Resolved")?,
+        serde_urlencoded::from_str::<WatchChange>("_csrf=test&submission=01999999-9999-7999-8999-999999999999&action=end&reason=Resolved")?,
         WatchChange::End { reason, .. } if bounded(&reason) == Ok("Resolved")
     ));
-    assert!(serde_urlencoded::from_str::<WatchChange>("_csrf=test&action=end").is_err());
+    assert!(
+        serde_urlencoded::from_str::<WatchChange>(
+            "_csrf=test&submission=01999999-9999-7999-8999-999999999999&action=end"
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -226,17 +243,40 @@ async fn exercise_sensitive(pool: &PgPool) -> std::result::Result<(), Box<dyn st
             grant_hash,
         }),
     };
-    let app = Integrity {
+    let mut session_layer = oteryn_web::session::SessionLayer::new(pool.clone());
+    session_layer.csrf.trusted_origins = vec!["https://staff.example.invalid".into()];
+    let state = Integrity {
         pool: pool.clone(),
         console: true,
         control: true,
-    }
-    .router()
-    .layer(axum::middleware::from_fn_with_state(
-        oteryn_web::session::SessionLayer::new(pool.clone()),
-        oteryn_web::session::middleware,
-    ))
-    .layer(Extension(context));
+    };
+    let access_flags = super::super::access::Flags { console: true };
+    let access = Router::new()
+        .route(
+            "/access",
+            get(super::super::access::page::<
+                super::super::access::StoredMetadata<web::PortalIdentity>,
+            >),
+        )
+        .with_state(std::sync::Arc::new(super::super::access::Console {
+            pool: pool.clone(),
+            flags: access_flags,
+            backend: super::super::access::StoredMetadata::new(
+                pool.clone(),
+                access_flags,
+                web::PortalIdentity::configured(pool.clone()),
+                crate::control::Config { enabled: false },
+            ),
+        }));
+    let app = state
+        .clone()
+        .router()
+        .merge(access)
+        .layer(axum::middleware::from_fn_with_state(
+            session_layer,
+            oteryn_web::session::middleware,
+        ))
+        .layer(Extension(context));
     let cookie = format!("{}={session_id}", oteryn_web::session::COOKIE_NAME);
     exercise_mutations(pool, &app, &cookie, actor, account).await?;
     let request = || {
@@ -287,6 +327,95 @@ async fn exercise_sensitive(pool: &PgPool) -> std::result::Result<(), Box<dyn st
             Some(&(actor, json!({"case_id":case_id,"unmasked":open})))
         );
     }
+    // The watch history already contains an ended entry for this account.
+    assert_eq!(read_watch_badge(&state, context, &target).await, Ok(false));
+    sqlx::query("INSERT INTO admin_integrity_watchlist(subject,reason,started_at,expires_at)
+        VALUES($1,'Expired review',clock_timestamp()-interval '2 days',clock_timestamp()-interval '1 day')")
+        .bind(&target).execute(pool).await?;
+    assert_eq!(read_watch_badge(&state, context, &target).await, Ok(false));
+    sqlx::query(
+        "INSERT INTO admin_integrity_watchlist(subject,reason,expires_at)
+        VALUES($1,'Current review',clock_timestamp()+interval '1 day')",
+    )
+    .bind(&target)
+    .execute(pool)
+    .await?;
+    assert_eq!(read_watch_badge(&state, context, &target).await, Ok(true));
+
+    sqlx::query("INSERT INTO role_permissions(role_id,permission) VALUES($1,'admin.roles.manage')")
+        .bind(role)
+        .execute(pool)
+        .await?;
+    let access_request = || {
+        Request::get("/access?lang=en")
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            app.clone().oneshot(access_request()?).await?.status(),
+            StatusCode::OK
+        );
+    }
+    let access_views: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log
+        WHERE actor=$1 AND action='console.access.viewed' AND target='access'",
+    )
+    .bind(actor)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(access_views, 2);
+
+    sqlx::query(
+        "ALTER TABLE audit_log ADD CONSTRAINT test_reject_view_audit
+        CHECK (action NOT IN ('console.access.viewed','console.integrity.sensitive.viewed',
+            'console.integrity.watch.badge_viewed')) NOT VALID",
+    )
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        app.clone().oneshot(access_request()?).await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        read_watch_badge(&state, context, &target).await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    let denied = app.clone().oneshot(request()?).await?;
+    assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(denied.into_body(), 50_000).await?;
+    assert!(!std::str::from_utf8(&body)?.contains("192.0.2.1"));
+
+    sqlx::query("DELETE FROM role_permissions WHERE role_id=$1 AND permission=$2")
+        .bind(role)
+        .bind(MANAGE.as_str())
+        .execute(pool)
+        .await?;
+    assert_eq!(
+        read_watch_badge(&state, context, &target).await,
+        Err(StatusCode::FORBIDDEN)
+    );
+    let id = Uuid::now_v7();
+    let case_path = format!("{ROOT}/cases/{id}");
+    let watch_list = format!("{ROOT}/watchlist");
+    let watch_path = format!("{watch_list}/{id}");
+    for (path, form) in [
+        (ROOT, "subject=character:42&summary=Review".to_owned()),
+        (&case_path, format!("action=assign&assignee={actor}")),
+        (&case_path, "action=entry&kind=note&value=Review".into()),
+        (&case_path, "action=close&outcome=Resolved".into()),
+        (
+            &watch_list,
+            "subject=character:42&reason=Review&days=1".into(),
+        ),
+        (&watch_path, "action=renew&reason=Review&days=1".into()),
+        (&watch_path, "action=end&reason=Resolved".into()),
+    ] {
+        assert_eq!(
+            submit(&app, &cookie, path, &form).await?.status(),
+            StatusCode::FORBIDDEN
+        );
+    }
     Ok(())
 }
 
@@ -296,16 +425,54 @@ async fn submit(
     path: &str,
     form: &str,
 ) -> std::result::Result<Response, Box<dyn std::error::Error>> {
+    post_form(app, cookie, path, form, Uuid::now_v7()).await
+}
+
+async fn post_form(
+    app: &Router,
+    cookie: &str,
+    path: &str,
+    form: &str,
+    submission: Uuid,
+) -> std::result::Result<Response, Box<dyn std::error::Error>> {
     Ok(app
         .clone()
         .oneshot(
             Request::post(path)
                 .header(header::COOKIE, cookie)
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .header("x-csrf-token", "a".repeat(64))
-                .body(Body::from(format!("_csrf={}&{form}", "a".repeat(64))))?,
+                .header(header::ORIGIN, "https://staff.example.invalid")
+                .header("sec-fetch-site", "same-origin")
+                .body(Body::from(format!(
+                    "_csrf={}&submission={submission}&{form}",
+                    "a".repeat(64)
+                )))?,
         )
         .await?)
+}
+
+async fn assert_mutation_replays(
+    app: &Router,
+    cookie: &str,
+    path: &str,
+    form: &str,
+) -> std::result::Result<Response, Box<dyn std::error::Error>> {
+    let submission = Uuid::now_v7();
+    let first = post_form(app, cookie, path, form, submission).await?;
+    assert_eq!(first.status(), StatusCode::SEE_OTHER);
+    let replay = post_form(app, cookie, path, form, submission).await?;
+    assert_eq!(replay.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        first.headers()[header::LOCATION],
+        replay.headers()[header::LOCATION]
+    );
+    let changed = post_form(app, cookie, path, &format!("{form}x"), submission).await?;
+    // Changing the last character of an assignee UUID also fails form decoding.
+    assert!(matches!(
+        changed.status(),
+        CONFLICT | StatusCode::UNPROCESSABLE_ENTITY
+    ));
+    Ok(first)
 }
 
 async fn exercise_mutations(
@@ -323,7 +490,7 @@ async fn exercise_mutations(
             .status(),
         INVALID
     );
-    let response = submit(
+    let response = assert_mutation_replays(
         app,
         cookie,
         ROOT,
@@ -354,10 +521,12 @@ async fn exercise_mutations(
         ),
         ("action=close&outcome=Again".into(), CONFLICT),
     ] {
-        assert_eq!(
-            submit(app, cookie, &case_path, &form).await?.status(),
-            expected
-        );
+        let response = if expected == StatusCode::SEE_OTHER {
+            assert_mutation_replays(app, cookie, &case_path, &form).await?
+        } else {
+            submit(app, cookie, &case_path, &form).await?
+        };
+        assert_eq!(response.status(), expected);
     }
     for (form, expected) in [
         (
@@ -373,10 +542,12 @@ async fn exercise_mutations(
             StatusCode::SEE_OTHER,
         ),
     ] {
-        assert_eq!(
-            submit(app, cookie, &watchlist_path, &form).await?.status(),
-            expected
-        );
+        let response = if expected == StatusCode::SEE_OTHER {
+            assert_mutation_replays(app, cookie, &watchlist_path, &form).await?
+        } else {
+            submit(app, cookie, &watchlist_path, &form).await?
+        };
+        assert_eq!(response.status(), expected);
     }
     let watch: Uuid =
         sqlx::query_scalar("SELECT id FROM admin_integrity_watchlist WHERE subject=$1")
@@ -396,7 +567,7 @@ async fn exercise_mutations(
         CONFLICT
     );
     assert_eq!(
-        submit(
+        assert_mutation_replays(
             app,
             cookie,
             &watch_path,
@@ -419,7 +590,7 @@ async fn exercise_mutations(
         INVALID
     );
     assert_eq!(
-        submit(app, cookie, &renewed_path, "action=end&reason=Resolved")
+        assert_mutation_replays(app, cookie, &renewed_path, "action=end&reason=Resolved")
             .await?
             .status(),
         StatusCode::SEE_OTHER
@@ -460,4 +631,64 @@ async fn exercise_mutations(
         ]
     );
     Ok(())
+}
+
+#[test]
+fn adm2_integrity_native_forms_send_same_origin() -> std::result::Result<(), askama::Error> {
+    let list = Cases {
+        rows: Vec::new(),
+        csrf: "test".into(),
+        filters: Filters::default(),
+        next: None,
+    };
+    let detail = CaseDetail {
+        case: Case {
+            id: Uuid::now_v7(),
+            subject: "character:42".into(),
+            summary: "Review".into(),
+            assignee: None,
+            outcome: None,
+        },
+        entries: Vec::new(),
+        next: None,
+        csrf: "test".into(),
+    };
+    let watchlist = Watchlist {
+        rows: vec![Watch {
+            id: Uuid::now_v7(),
+            subject: "character:42".into(),
+            reason: "Review".into(),
+            expires_at: OffsetDateTime::UNIX_EPOCH,
+            ended_reason: None,
+            renewed: false,
+            active: true,
+        }],
+        csrf: "test".into(),
+        next: None,
+    };
+    for (html, forms) in [
+        (list.render()?, 1),
+        (detail.render()?, 3),
+        (watchlist.render()?, 3),
+    ] {
+        assert!(html.contains(r#"<meta name="referrer" content="same-origin">"#));
+        assert_eq!(html.matches(r#"method="post""#).count(), forms);
+        assert_eq!(html.matches(r#"name="_csrf""#).count(), forms);
+        let submissions: std::collections::HashSet<Uuid> = html
+            .split(r#"name="submission" value=""#)
+            .skip(1)
+            .filter_map(|value| value.get(..36)?.parse().ok())
+            .collect();
+        assert_eq!(submissions.len(), forms);
+    }
+    Ok(())
+}
+
+#[test]
+fn adm2_integrity_case_character_references_match_the_dossier() {
+    for id in ["42", "character_1-2", "a.b", "abc/", "", &"a".repeat(81)] {
+        let valid = super::super::players::valid_character_id(id);
+        assert_eq!(subject(&format!("character:{id}")).is_ok(), valid);
+        assert_eq!(evidence("character", id).is_ok(), valid);
+    }
 }

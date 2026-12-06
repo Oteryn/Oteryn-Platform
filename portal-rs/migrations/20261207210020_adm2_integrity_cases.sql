@@ -51,3 +51,13 @@ CREATE TABLE admin_integrity_watchlist (
 );
 CREATE INDEX admin_integrity_watch_subject
     ON admin_integrity_watchlist(subject, expires_at) WHERE ended_at IS NULL;
+
+-- Disabling the integrity routes retains cases, entries, watch history, grants
+-- and mutation receipts. SQLx tracks this migration by version.
+CREATE TABLE admin_integrity_mutation_receipts (
+    actor uuid NOT NULL,
+    submission uuid NOT NULL,
+    fingerprint bytea NOT NULL CHECK (octet_length(fingerprint) = 32),
+    location text NOT NULL,
+    PRIMARY KEY (actor, submission)
+);

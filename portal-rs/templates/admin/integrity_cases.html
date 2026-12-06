@@ -23,6 +23,7 @@
 <h2>Open a case</h2>
 <form class="op-stack" method="post">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
   <label>Subject (account:UUID or character:ID) <input name="subject" required maxlength="138"></label>
   <label>Summary <textarea name="summary" required maxlength="2000"></textarea></label>
   <button class="op-button">Open case</button>

@@ -4,6 +4,7 @@
 <h1>Watchlist</h1>
 <form class="op-stack" method="post">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
   <label>Subject (account:UUID or character:ID) <input name="subject" required maxlength="138"></label>
   <label>Reason <textarea name="reason" required maxlength="2000"></textarea></label>
   <label>Expires in days <input name="days" type="number" min="1" max="90" required></label>
@@ -19,6 +20,7 @@
   {% if !row.renewed && row.ended_reason.is_none() %}
   <form class="op-row" method="post" action="/console/integrity/watchlist/{{ row.id }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
     <label>New reason <input name="reason" maxlength="2000" required></label>
     <label>Expires in days <input name="days" type="number" min="1" max="90" required></label>
     <button class="op-button" name="action" value="renew">Renew</button>
@@ -27,6 +29,7 @@
   {% if row.active %}
   <form class="op-row" method="post" action="/console/integrity/watchlist/{{ row.id }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
     <label>Reason for ending <input name="reason" maxlength="2000" required></label>
     <button class="op-button" name="action" value="end">End early</button>
   </form>

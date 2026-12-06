@@ -469,3 +469,48 @@ fn adm2_frozen_regression_rejects_same_form_mismatched_filters() -> Result<(), s
     ));
     Ok(())
 }
+
+#[cfg(test)]
+#[test]
+fn adm2_receipt_checks_echoed_alert_id() {
+    let params = serde_json::json!({"alert_id":"expected"});
+    let mut result =
+        serde_json::json!({"alert_id":"expected","acknowledged_at":"2026-11-05T12:00:00Z"});
+    assert!(valid_operation_result(
+        "ops.alerts.ack",
+        1,
+        &params,
+        &result
+    ));
+    result["alert_id"] = serde_json::json!("different");
+    assert!(!valid_operation_result(
+        "ops.alerts.ack",
+        1,
+        &params,
+        &result
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn adm2_receipt_checks_echoed_analytics_filters() -> Result<(), serde_json::Error> {
+    let vector: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-v1/vectors/phase-2/analytics.query.top_wealth-valid.json"
+    ))?;
+    let params = &vector["request"]["params"];
+    let mut result = vector["result"].clone();
+    assert!(valid_operation_result(
+        "analytics.query",
+        1,
+        params,
+        &result
+    ));
+    result["filters"]["params"]["limit"] = serde_json::json!(9);
+    assert!(!valid_operation_result(
+        "analytics.query",
+        1,
+        params,
+        &result
+    ));
+    Ok(())
+}

@@ -179,16 +179,12 @@ impl Commands {
                 crate::control_http::configured_bindings().map_err(|_| Error::Unavailable)?;
             &configured
         };
-        Ok(bindings
-            .iter()
-            .any(|binding| {
-                binding.agent_id == owner.agent_id
-                    && binding.allows_agent_scope(&owner)
-                    && binding
-                        .current_result_key(OffsetDateTime::now_utc().unix_timestamp())
-                        .is_some()
-            })
-            .then_some(owner))
+        Ok(binding_is_live(
+            bindings,
+            &owner,
+            OffsetDateTime::now_utc().unix_timestamp(),
+        )
+        .then_some(owner))
     }
 
     pub(crate) fn disabled_reason(
@@ -504,6 +500,19 @@ impl Commands {
         .await?)
     }
 
+    pub(crate) async fn reviewable(
+        &self,
+        intent: &Intent,
+        op: &catalog::GameOperation,
+        viewer: Uuid,
+    ) -> Result<bool, CommandError> {
+        let now = OffsetDateTime::now_utc();
+        let schedule = self.schedule(intent.id).await?;
+        Ok(intent.pending_for(viewer, op.minimum, now)
+            && schedule.as_ref().is_none_or(Schedule::awaiting_approval)
+            && self.approval_preview(intent, schedule.as_ref()).await?.is_some())
+    }
+
     /// Approval uses the same scope as submission. Serializing under the row
     /// lock makes the winning actor and immutable intent the retry identity.
     pub async fn advance(
@@ -531,6 +540,9 @@ impl Commands {
             .fetch_one(&mut *tx)
             .await?;
         let mut intent: Intent = load_intent(&mut *tx, id).await?.ok_or(Error::NotFound)?;
+        if !matches!(action, Action::Cancel) {
+            parse_params(op, &intent.params.to_string())?;
+        }
         let schedule = Self::schedule_in(&mut tx, id).await?;
         if matches!(action, Action::Confirm(_))
             && (op.minimum >= signer::RiskClass::R3 || schedule.is_some())
@@ -722,6 +734,7 @@ impl Commands {
                 })
             })
             .collect::<Result<_, Error>>()?;
+        self.check_live_agent(tx, op, &intent.target.0).await?;
         self.require_drain_owner(tx, op, &intent.target.0).await?;
         self.check_live_agent(tx, op, &intent.target.0).await?;
         let Target {
@@ -969,6 +982,23 @@ impl Intent {
         Ok(())
     }
 
+    pub(crate) fn acknowledgement(
+        &self,
+        preview: Option<Uuid>,
+        review: bool,
+    ) -> Result<String, Error> {
+        let payload = canonical::encode_wire(&(
+            self.id,
+            &self.operation,
+            &self.target.0,
+            &self.params,
+            preview,
+            review,
+        ))
+        .map_err(|_| Error::InvalidInput)?;
+        Ok(format!("{:x}", Sha256::digest(payload)))
+    }
+
     pub fn pending_for(&self, account: Uuid, risk: signer::RiskClass, now: OffsetDateTime) -> bool {
         risk == signer::RiskClass::R3
             && self.requester != account
@@ -1049,6 +1079,31 @@ pub(crate) fn drain_owner<'a>(agents: &'a [Agent], node: &str) -> Option<&'a Age
     .then_some(owner)
 }
 
+fn binding_is_live(
+    bindings: &[crate::control_http::AgentBinding],
+    agent: &Agent,
+    now: i64,
+) -> bool {
+    bindings.iter().any(|binding| {
+        binding.agent_id == agent.agent_id
+            && binding.allows_agent_scope(agent)
+            && binding.current_result_key(now).is_some()
+    })
+}
+
+pub(crate) fn required_permissions(op: &catalog::GameOperation) -> Result<Vec<Permission>, Error> {
+    let mut scopes = permissions(op)?.to_vec();
+    if let Some(read) = match op.name {
+        name if CHARACTER_ACTIONS.contains(&name) => Some(Permission::GamePlayerRead),
+        "node.drain" => Some(Permission::GameNodeRead),
+        "world.state.set" => Some(Permission::GameWorldRead),
+        _ => None,
+    } {
+        scopes.push(read);
+    }
+    Ok(scopes)
+}
+
 pub(crate) fn permissions(op: &catalog::GameOperation) -> Result<[Permission; 2], Error> {
     Ok([
         Permission::Access,
@@ -1059,17 +1114,6 @@ pub(crate) fn permissions(op: &catalog::GameOperation) -> Result<[Permission; 2]
 /// This command needs the verified world revision collected by the world wizard.
 pub(crate) fn generic_command(op: &catalog::GameOperation) -> bool {
     op.name != "world.state.set"
-}
-
-pub(crate) fn required_permissions(op: &catalog::GameOperation) -> Result<Vec<Permission>, Error> {
-    let mut scopes = permissions(op)?.to_vec();
-    scopes.extend(match op.name {
-        "node.drain" => Some(Permission::GameNodeRead),
-        "world.state.set" => Some(Permission::GameWorldRead),
-        name if CHARACTER_ACTIONS.contains(&name) => Some(Permission::GamePlayerRead),
-        _ => None,
-    });
-    Ok(scopes)
 }
 
 pub(crate) fn definitions() -> impl Iterator<Item = &'static catalog::GameOperation> {
@@ -1085,6 +1129,9 @@ pub(crate) fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Val
         return Err(Error::InvalidInput);
     }
     let canonical::Json(params) = serde_json::from_str(raw).map_err(|_| Error::InvalidInput)?;
+    if op.name == "sanction.revoke" && params["profile"] == "ban_account" {
+        return Err(Error::Disabled);
+    }
     if !result_schema::valid_phase2_params(op.name, &params)
         || (op.name == "player.kick"
             && params["expected_session_generation"]
@@ -1188,7 +1235,7 @@ pub(crate) async fn recent_totp(
     account: Uuid,
     session_hash: &[u8],
 ) -> Result<Option<OffsetDateTime>, sqlx::Error> {
-    sqlx::query_scalar(
+    let at: Option<OffsetDateTime> = sqlx::query_scalar(
         "SELECT created_at FROM audit_log
          WHERE actor=$1 AND action='console.command.totp_verified' AND target=$2
            AND created_at>clock_timestamp()-interval '5 minutes'
@@ -1198,7 +1245,15 @@ pub(crate) async fn recent_totp(
     .bind(account)
     .bind(session_ref(session_hash))
     .fetch_optional(connection)
-    .await
+    .await?;
+    let now = OffsetDateTime::now_utc();
+    Ok(at.filter(|at| {
+        current_totp_step(
+            controls::StepUp { account, step_up_at: at.unix_timestamp() },
+            account,
+            now,
+        ).is_some()
+    }))
 }
 
 async fn actor_evidence(
@@ -1245,6 +1300,15 @@ async fn actor_evidence(
         ip_hash: format!("{:x}", Sha256::digest(ip.as_bytes())),
         session_ref: session_ref(&proof.session_hash),
     })
+}
+
+pub(crate) fn current_totp_step(
+    proof: controls::StepUp,
+    account: Uuid,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    let at = OffsetDateTime::from_unix_timestamp(proof.step_up_at).ok()?;
+    (proof.account == account && at <= now && now - at < Duration::minutes(5)).then_some(at)
 }
 
 pub(super) fn fresh_step(stamp: Option<&str>, now: OffsetDateTime) -> bool {
@@ -1343,9 +1407,13 @@ pub(super) async fn refuse_invalid_result(
                 before: json!({"status": request.status}),
                 after: json!({"status": request.status, "agent": result.agent_id}),
             },
-        )
-        .await?;
-    }
+            action: "console.command.result_refused",
+            target: &request.request_id.to_string(),
+            before: json!({"status": request.status}),
+            after: json!({"agent": result.agent_id}),
+        },
+    )
+    .await?;
     Ok(true)
 }
 

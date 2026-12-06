@@ -176,7 +176,7 @@ async fn platform_rows(
             "visible.target, created_at, before, after,
             COALESCE(action='admin.control.transition' AND EXISTS (
                 SELECT 1 FROM admin_control_requests r WHERE r.request_id=audit_log.request_id
-                  AND r.delivered_at IS NOT NULL AND r.expires_at <= clock_timestamp()
+                  AND r.delivered_at IS NOT NULL AND r.expires_at <= statement_timestamp()
                   AND r.status=after->>'status' AND r.status IN ('expired','accepted','in_progress')
                   AND (r.status<>'expired' OR before->>'status'='delivered')
                   AND NOT EXISTS (SELECT 1 FROM admin_control_results result

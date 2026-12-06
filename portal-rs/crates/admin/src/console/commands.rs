@@ -146,6 +146,7 @@ struct Detail {
     timed_out: bool,
     related: Option<(Uuid, &'static str)>,
     announcement: Option<&'static str>,
+    acknowledgement: Option<String>,
 }
 
 impl Index {
@@ -308,19 +309,23 @@ async fn preview(
     }
 }
 
+fn schedule_time(raw: Option<String>) -> Result<Option<time::OffsetDateTime>, StatusCode> {
+    nonempty(raw)
+        .map(|stamp| {
+            time::OffsetDateTime::parse(&stamp, &time::format_description::well_known::Rfc3339)
+                .ok()
+                .filter(|due| due.offset() == time::UtcOffset::UTC)
+                .ok_or(StatusCode::BAD_REQUEST)
+        })
+        .transpose()
+}
+
 pub(super) fn preview_error(lang: &'static str, error: &CommandError) -> Response {
     locale::error_page(lang, status(error), text(lang, error_key(error)))
 }
 
 fn preview_due_at(value: Option<String>) -> Result<Option<time::OffsetDateTime>, CommandError> {
-    nonempty(value)
-        .map(|stamp| {
-            time::OffsetDateTime::parse(&stamp, &time::format_description::well_known::Rfc3339)
-                .ok()
-                .filter(|due| due.offset() == time::UtcOffset::UTC)
-                .ok_or_else(|| control::Error::InvalidInput.into())
-        })
-        .transpose()
+    schedule_time(value).map_err(|_| control::Error::InvalidInput.into())
 }
 
 async fn typed_preview(
@@ -400,23 +405,7 @@ pub(super) async fn view_audit(
     action: &str,
     target: &str,
 ) -> Result<(), StatusCode> {
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    rbac::mutation_budget(&mut tx)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    super::integrity_rules::audit(
-        &mut tx,
-        context,
-        action,
-        target,
-        serde_json::Value::Null,
-        serde_json::Value::Null,
-    )
-    .await?;
-    tx.commit()
+    super::access::audit_view(pool, context, action, target)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
@@ -449,11 +438,13 @@ async fn access(
             .as_ref()
             .and_then(|s| s.approval.as_ref())
             .is_some_and(|a| a.approver == context.account);
-    let awaiting_approval = schedule.as_ref().map_or(
-        intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc()),
-        Schedule::awaiting_approval,
-    );
-    if !(related || awaiting_approval) || !can_access(&state.authorizer(), context, op).await {
+    if !can_access(&state.authorizer(), context, op).await
+        || !related
+            && !state
+                .reviewable(&intent, op, context.account)
+                .await
+                .map_err(|error| status(&error))?
+    {
         return Err(StatusCode::NOT_FOUND);
     }
     Ok((intent, op, schedule))
@@ -589,7 +580,9 @@ async fn render_detail(
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
         let invalid_receipt: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1
-            AND action='console.command.result_refused')",
+            AND action='console.command.result_refused')
+            AND NOT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1
+               AND status IN ('succeeded','failed','rejected','cancelled','expired'))",
         )
         .bind(request_id)
         .fetch_one(&state.pool)
@@ -756,6 +749,9 @@ async fn render_detail(
     } else {
         approval_digest
     };
+    let acknowledgement = (op.minimum >= signer::RiskClass::R3 && (can_confirm || can_approve))
+        .then(|| acknowledgement(&intent, schedule.as_ref(), can_approve))
+        .transpose()?;
     let mut response = oteryn_web::render(&Detail {
         lang,
         id,
@@ -794,6 +790,7 @@ async fn render_detail(
             .map(|key| text(lang, key)),
         related,
         announcement,
+        acknowledgement,
     });
     if let Some(error) = error {
         *response.status_mut() = status(&error);
@@ -815,6 +812,9 @@ fn preview_problem(
     now: time::OffsetDateTime,
 ) -> Option<&'static str> {
     use control::Status::*;
+    if !preview_failed(status, expires_at, now) {
+        return None;
+    }
     match status {
         Failed | Rejected | Cancelled => Some("commands-result-refused"),
         Expired => Some("commands-status-expired"),
@@ -879,6 +879,33 @@ fn receipt_status_key(
     }
 }
 
+fn preview_failed(
+    status: control::Status,
+    expires_at: time::OffsetDateTime,
+    now: time::OffsetDateTime,
+) -> bool {
+    expires_at <= now
+        || matches!(
+            status,
+            control::Status::Failed
+                | control::Status::Rejected
+                | control::Status::Cancelled
+                | control::Status::Expired
+                | control::Status::Succeeded
+        )
+}
+
+fn acknowledgement(
+    intent: &Intent,
+    schedule: Option<&Schedule>,
+    review: bool,
+) -> Result<String, StatusCode> {
+    let preview_id = schedule.and_then(|s| s.preview_id).filter(|_| review);
+    intent
+        .acknowledgement(preview_id, review)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
 fn pretty(value: &impl serde::Serialize) -> Result<String, StatusCode> {
     serde_json::to_string_pretty(value).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
@@ -891,11 +918,13 @@ enum Advance {
         code: String,
         reason: String,
         ticket_ref: Option<String>,
+        acknowledge: Option<String>,
         target_confirmation: Option<String>,
         review_digest: Option<String>,
     },
     Approve {
         _csrf: String,
+        acknowledge: Option<String>,
         review_digest: Option<String>,
     },
     Cancel {
@@ -904,6 +933,7 @@ enum Advance {
     Reject {
         _csrf: String,
         review_digest: Option<String>,
+        acknowledge: Option<String>,
     },
 }
 
@@ -916,6 +946,21 @@ async fn advance(
     Form(form): Form<Advance>,
 ) -> CommandResponse {
     let lang = query.language(&headers);
+    let (intent, op, schedule) = access(&state, context, id).await?;
+    let confirmation = match &form {
+        Advance::Confirm { acknowledge, .. } => Some((acknowledge, false)),
+        Advance::Approve { acknowledge, .. } | Advance::Reject { acknowledge, .. } => {
+            Some((acknowledge, true))
+        }
+        Advance::Cancel { .. } => None,
+    };
+    if op.minimum >= signer::RiskClass::R3
+        && let Some((supplied, review)) = confirmation
+        && supplied.as_deref()
+            != Some(acknowledgement(&intent, schedule.as_ref(), review)?.as_str())
+    {
+        return Ok(preview_error(lang, &control::Error::InvalidInput.into()));
+    }
     let (action, review) = match form {
         Advance::Confirm {
             code,
@@ -951,7 +996,6 @@ async fn advance(
             },
         ),
     };
-    access(&state, context, id).await?;
     match state.advance(context, id, action, review).await {
         Ok(receipt) => Ok(receipt_redirect(receipt, lang)),
         Err(error) => render_detail(state, context, session, id, lang, Some(error)).await,
@@ -1057,7 +1101,7 @@ async fn sudo(
             action: "console.command.sudo_confirmed",
             target: &id.to_string(),
             before: serde_json::Value::Null,
-            after: serde_json::Value::Null,
+            after: serde_json::json!({"totp_verified":totp_verified}),
         },
     )
     .await
@@ -1152,6 +1196,7 @@ mod tests {
             timed_out: false,
             related: None,
             announcement: None,
+            acknowledgement: None,
         };
         let html = receipt.render()?;
         assert!(html.contains("Timed out, outcome unknown"));
@@ -1408,5 +1453,28 @@ mod tests {
             }
             assert!(locale::message(lang, "commands-result-refused", None, false).is_some());
         }
+    }
+    #[test]
+    fn adm2_commands_schedule_form_metadata_accepts_blank_or_utc() -> Result<(), StatusCode> {
+        assert_eq!(schedule_time(Some(String::new()))?, None);
+        assert_eq!(
+            schedule_time(Some("2026-12-07T21:00:00Z".into()))?.map(|due| due.offset()),
+            Some(time::UtcOffset::UTC)
+        );
+        assert_eq!(
+            schedule_time(Some("2026-12-07T21:00:00+01:00".into())),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adm2_commands_terminal_schedule_preview_is_unavailable() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let expiry = now + time::Duration::seconds(60);
+        assert!(!preview_failed(control::Status::Queued, expiry, now));
+        assert!(preview_failed(control::Status::Failed, expiry, now));
+        assert!(preview_failed(control::Status::Rejected, expiry, now));
+        assert!(preview_failed(control::Status::Accepted, expiry, expiry));
     }
 }

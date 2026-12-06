@@ -60,27 +60,16 @@ async fn inbox(
         .await
         .map_err(|_| Error::Unavailable)?;
     for intent in pending {
+        if !operations.contains(intent.operation.as_str()) {
+            continue;
+        }
         let op = commands
             .operation(&intent.operation)
             .map_err(|_| Error::Unavailable)?;
-        if commands
-            .disabled_reason(op, &agents, Some(&intent.target.0))
-            .is_some()
-        {
-            continue;
-        }
-        let schedule = commands
-            .schedule(intent.id)
-            .await
-            .map_err(|_| Error::Unavailable)?;
-        if !schedule.as_ref().map_or_else(
-            || intent.pending_for(actor.account, op.minimum, time::OffsetDateTime::now_utc()),
-            |schedule| schedule.awaiting_approval(),
-        ) || commands
-            .approval_preview(&intent, schedule.as_ref())
+        if commands.disabled_reason(op, &agents, Some(&intent.target.0)).is_some() || !commands
+            .reviewable(&intent, op, actor.account)
             .await
             .map_err(|_| Error::Unavailable)?
-            .is_none()
         {
             continue;
         }

@@ -416,9 +416,10 @@ async fn detail<A: AccountStateReader, I: Accounts>(
         }
         Err(e) => return Err(e),
     };
-    if crate::console::integrity::watch_badge(&s.pool, context, &format!("account:{id}")).await {
-        page.watchlisted = Some(crate::console::text(page.lang, "integrity-watchlisted"));
-    }
+    page.watchlisted =
+        crate::console::integrity::watch_badge(&s.pool, context, &format!("account:{id}"))
+            .await
+            .label(page.lang);
     page.sensitive_history = crate::console::integrity::sensitive_visible(&s.pool, context).await;
     page.characters_search = s.flags.characters;
     page.edit_fields = s

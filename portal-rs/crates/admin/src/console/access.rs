@@ -1027,6 +1027,28 @@ pub(crate) async fn page<B: Backend>(
     page.response()
 }
 
+pub(super) async fn audit_view(
+    pool: &PgPool,
+    actor: CheckContext,
+    action: &str,
+    target: &str,
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    crate::rbac::mutation_budget(&mut tx).await?;
+    super::integrity_rules::audit(
+        &mut tx,
+        actor,
+        action,
+        target,
+        serde_json::Value::Null,
+        serde_json::Value::Null,
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?;
+    tx.commit().await?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[test]
 fn agent_contact_crosses_threshold_and_recovers() {
