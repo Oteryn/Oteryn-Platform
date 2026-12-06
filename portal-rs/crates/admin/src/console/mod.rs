@@ -452,6 +452,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
     let commands = commands::routes(enabled, pool.clone(), &channel);
+    let live_worlds = stored::live_worlds::routes(enabled, pool.clone(), channel.clone());
     let reports = monitoring::routes(Console {
         enabled,
         permissions: PgPermissions {
@@ -471,6 +472,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
         pool,
     })
     .merge(commands)
+    .merge(live_worlds)
     .merge(reports)
 }
 async fn navigation<P: Permissions>(
@@ -791,6 +793,20 @@ async fn render<P: Permissions, C: Channel>(
         }
     }
     let mut nav = navigation(&s.permissions, context, language).await;
+    if crate::control::Config::from_env().enabled
+        && (s
+            .permissions
+            .check(context, Operation::Worlds)
+            .await
+            .is_ok()
+            || s.permissions.check(context, Operation::Nodes).await.is_ok())
+    {
+        nav.push(panels::Link {
+            url: format!("/{language}/admin/console/worlds"),
+            label: text(language, "live-worlds-title"),
+        });
+    }
+
     if commands::visible(&s.pool, context).await {
         nav.push(panels::Link {
             url: format!("/console/commands?lang={language}"),

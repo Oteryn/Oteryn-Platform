@@ -205,12 +205,12 @@ async fn preview(
         .await
     {
         Ok(id) => Ok(receipt_redirect(id, lang)),
-        Err(error) => Ok(locale::error_page(
-            lang,
-            status(&error),
-            text(lang, error_key(&error)),
-        )),
+        Err(error) => Ok(preview_error(lang, &error)),
     }
+}
+
+pub(super) fn preview_error(lang: &'static str, error: &CommandError) -> Response {
+    locale::error_page(lang, status(error), text(lang, error_key(error)))
 }
 
 fn nonempty(value: Option<String>) -> Option<String> {
@@ -297,6 +297,17 @@ async fn render_detail(
         }
         let key = if refused {
             "commands-result-refused".into()
+        } else if request.status == control::Status::Expired
+            || (matches!(
+                request.status,
+                control::Status::Queued
+                    | control::Status::Delivered
+                    | control::Status::Accepted
+                    | control::Status::InProgress
+            ) && request.expires_at <= time::OffsetDateTime::now_utc())
+            || (request.status == control::Status::Succeeded && result.is_none())
+        {
+            "commands-outcome-unknown".into()
         } else {
             format!(
                 "commands-status-{}",
@@ -475,7 +486,7 @@ async fn sudo(
     Ok(receipt_redirect(id, lang))
 }
 
-fn receipt_redirect(id: Uuid, lang: &str) -> Response {
+pub(super) fn receipt_redirect(id: Uuid, lang: &str) -> Response {
     Redirect::to(&format!("{ROOT}/{id}?lang={lang}")).into_response()
 }
 
