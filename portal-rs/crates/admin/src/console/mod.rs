@@ -454,15 +454,14 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
         pool.clone(),
         Permission::Access,
     )?;
-    crate::control::commands::Commands::new(pool, channel.store, channel.signer, enabled)
-        .start_scheduler();
+    channel.commands(enabled).start_scheduler();
     Ok(router.route_layer(axum::middleware::from_fn(locale::response_language)))
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
     let world_ops = world_ops::routes(enabled, pool.clone(), &channel);
     let integrity = integrity::routes(pool.clone(), enabled);
-    let commands = commands::routes(enabled, pool.clone(), &channel);
-    let capabilities = capabilities::routes(enabled, channel.store.clone());
+    let commands = commands::routes(enabled, &channel);
+    let capabilities = capabilities::routes(enabled, channel.commands(enabled));
     let live_worlds = stored::live_worlds::routes(enabled, pool.clone(), channel.clone());
     let rules = integrity_rules::routes(pool.clone(), enabled);
     let reports = monitoring::routes(Console {
@@ -491,6 +490,15 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     .merge(world_ops)
     .merge(rules)
 }
+#[cfg(test)]
+pub(crate) fn command_view_test_routes(service: crate::control::commands::Commands) -> Router {
+    capabilities::routes(true, service.clone()).merge(
+        Router::new()
+            .route(command_history::PATH, get(command_history::page))
+            .with_state(service),
+    )
+}
+
 async fn navigation<P: Permissions>(
     permissions: &P,
     context: CheckContext,
@@ -930,15 +938,29 @@ async fn render<P: Permissions, C: Channel>(
         note: text(language, "note"),
         csrf,
         agent: q.agent.unwrap_or_default(),
-        world_ops: (op == Operation::Worlds
-            && q.target.is_some()
-            && crate::control::Config::from_env().enabled)
-            .then(|| text(language, "world-ops-title")),
+        world_ops: world_ops_link(
+            op,
+            q.target.as_deref(),
+            crate::control::Config::from_env().enabled,
+        )
+        .then(|| text(language, "world-ops-title")),
         target: q.target.unwrap_or_default(),
         path,
         poll,
     }))
 }
+fn world_ops_link(op: Operation, target: Option<&str>, enabled: bool) -> bool {
+    enabled && op == Operation::World && target.is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn adm2_world_detail_links_to_operations() {
+    assert!(world_ops_link(Operation::World, Some("world-a"), true));
+    assert!(!world_ops_link(Operation::Worlds, None, true));
+    assert!(!world_ops_link(Operation::World, Some("world-a"), false));
+}
+
 macro_rules! page_handler {
     ($name:ident, $base:expr, $detail:expr) => {
         async fn $name<P: Permissions, C: Channel>(

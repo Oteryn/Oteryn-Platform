@@ -129,6 +129,13 @@ pub(super) async fn page(
     } else {
         None
     };
+    super::commands::view_audit(
+        &commands.pool,
+        context,
+        "console.command.history_viewed",
+        PATH,
+    )
+    .await?;
     Ok(oteryn_web::render(&History {
         lang: language,
         operation,

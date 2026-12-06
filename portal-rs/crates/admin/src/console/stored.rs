@@ -33,6 +33,16 @@ enum QueryAdmission {
     Explicit,
 }
 impl StoredChannel {
+    pub(super) fn commands(&self, enabled: bool) -> control::commands::Commands {
+        control::commands::Commands::new(
+            self.pool.clone(),
+            self.store.clone(),
+            self.signer.clone(),
+            enabled,
+        )
+        .with_agent_bindings(self.bindings.clone())
+    }
+
     pub fn configured(pool: PgPool) -> Result<Self, Box<dyn std::error::Error>> {
         let config = control::Config::from_env();
         let bindings = if config.enabled {
@@ -102,28 +112,32 @@ impl StoredChannel {
         if global && target.is_some() {
             return Err(Error::Read(GameReadError::InvalidTarget));
         }
-        let mut candidates = self
-            .store
-            .agents()
-            .await
-            .map_err(|_| Error::Unavailable)?
-            .into_iter()
-            .filter(|a| {
-                a.connected
-                    && (global || !a.served_worlds.is_empty())
-                    && agent.is_none_or(|id| a.agent_id == id)
-                    && a.advertised_operations.iter().any(|op| {
-                        op.operation == operation
-                            && op.operation_version == 1
-                            && op.kind == control::Kind::Query
-                    })
-                    && target.is_none_or(|id| {
-                        a.served_worlds
-                            .iter()
-                            .chain(&a.served_nodes)
-                            .any(|v| v == id)
-                    })
-            });
+        let mut candidates =
+            self.store
+                .agents()
+                .await
+                .map_err(|_| Error::Unavailable)?
+                .into_iter()
+                .filter(|a| {
+                    a.connected
+                        && match operation {
+                            "node.get" => target
+                                .is_some_and(|id| a.served_nodes.iter().any(|node| node == id)),
+                            _ => global || !a.served_worlds.is_empty(),
+                        }
+                        && agent.is_none_or(|id| a.agent_id == id)
+                        && a.advertised_operations.iter().any(|op| {
+                            op.operation == operation
+                                && op.operation_version == 1
+                                && op.kind == control::Kind::Query
+                        })
+                        && target.is_none_or(|id| {
+                            a.served_worlds
+                                .iter()
+                                .chain(&a.served_nodes)
+                                .any(|v| v == id)
+                        })
+                });
         let owner = candidates.next().ok_or(Error::Unavailable)?;
         if candidates.next().is_some() {
             return Err(Error::Unavailable);

@@ -528,12 +528,7 @@ async fn results(
     if !ctx.binding.allows_target(&request.target.0) {
         return Err(store::Error::Unavailable.into());
     }
-    let phase2 = ctx
-        .store
-        .phase2()
-        .operation(&request.operation, request.operation_version)
-        .is_some()
-        && store::phase2_signed(&mut tx, request.request_id).await?;
+    let phase2 = store::phase2_signed(&mut tx, request.request_id).await?;
     if !phase2 && !result_schema::qualified_read(&request) {
         return Err(HttpError::unknown_operation());
     }
@@ -552,7 +547,9 @@ async fn results(
     {
         return Err(HttpError::invalid());
     }
-    if phase2 && super::commands::refuse_invalid_result(&mut tx, &request, &e, now).await? {
+    if phase2
+        && super::commands::refuse_invalid_result(&mut tx, &request, &e, &payload, now).await?
+    {
         tx.commit().await?;
         return Err(HttpError::invalid());
     }
@@ -634,9 +631,14 @@ async fn stream(
     }
     let mut tx = ctx.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
+    store::ownership_lock(&mut tx, true).await?;
     ingress_lock(&mut tx, true).await?;
     lock_request(&mut tx, p.request_id).await?;
-    owns_request(&mut tx, &ctx.binding, p.owner_epoch, p.request_id).await?;
+    let epoch = store::delivery_epoch(&mut tx, &p.agent_id, p.request_id).await?;
+    if epoch != p.owner_epoch {
+        return Err(store::Error::Unavailable.into());
+    }
+    owns_request(&mut tx, &ctx.binding, epoch, p.request_id).await?;
     for (index, bytes) in chunks {
         let existing:Option<Vec<u8>>=sqlx::query_scalar("SELECT payload FROM admin_control_stream_chunks WHERE request_id=$1 AND chunk_index=$2").bind(p.request_id).bind(i32::from(index)).fetch_optional(&mut *tx).await?;
         if let Some(old) = existing {
@@ -716,7 +718,7 @@ async fn rollups(
 
 #[cfg(test)]
 #[path = "http_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 /// Startup configuration contains public identities and public verification keys only.
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {

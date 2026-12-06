@@ -174,9 +174,15 @@ async fn platform_rows(
     query
         .push(
             "visible.target, created_at, before, after,
-            COALESCE(action='admin.control.transition' AND after->>'status'='expired'
-                AND NOT EXISTS (SELECT 1 FROM admin_control_results result
-                                WHERE result.request_id=audit_log.request_id), false)
+            COALESCE(action='admin.control.transition' AND (
+                after->>'status'='expired' OR (
+                    after->>'status' IN ('accepted','in_progress') AND EXISTS (
+                        SELECT 1 FROM admin_control_requests q WHERE q.request_id=audit_log.request_id
+                        AND q.expires_at<=clock_timestamp()
+                    )
+                )) AND NOT EXISTS (SELECT 1 FROM admin_control_results result
+                    WHERE result.request_id=audit_log.request_id
+                    AND result.status IN ('succeeded','failed','rejected','expired','cancelled')), false)
                 AS timed_out_without_result
             FROM audit_log CROSS JOIN LATERAL (VALUES (CASE WHEN action = ANY(",
         )
@@ -721,6 +727,14 @@ pub(crate) async fn page<B: Backend>(
             "game-source"
         },
     );
+    if platform {
+        let target = filter
+            .request_id
+            .map_or_else(|| "audit".to_owned(), |id| id.to_string());
+        super::commands::view_audit(&state.pool, actor, "console.audit.viewed", &target)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+    }
     page.audit_filter = Some(filter);
     let html = AuditPage { page, ledger_scope }
         .render()

@@ -1,14 +1,14 @@
 //! Read-only view of configured phase-2 policy and live agent registrations.
 use super::*;
-use crate::control::{self, Store, catalog};
+use crate::control::{self, catalog};
 
 const PATH: &str = "/admin/console/capabilities";
 
-pub(super) fn routes(console: bool, store: Store) -> Router {
-    if !console || store.enabled().is_err() {
+pub(super) fn routes(console: bool, commands: control::commands::Commands) -> Router {
+    if !console || commands.enabled().is_err() {
         return Router::new();
     }
-    Router::new().route(PATH, get(page)).with_state(store)
+    Router::new().route(PATH, get(page)).with_state(commands)
 }
 
 #[derive(Template)]
@@ -46,40 +46,68 @@ impl Row {
 }
 
 async fn page(
-    State(store): State<Store>,
+    State(commands): State<control::commands::Commands>,
+    Extension(actor): Extension<CheckContext>,
     headers: HeaderMap,
     Query(query): Query<access::Locale>,
 ) -> Result<Response, StatusCode> {
+    commands
+        .authorizer()
+        .check(actor, Permission::GameOpsRead)
+        .await
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    let store = &commands.store;
     let lang = locale::select(query.lang.as_deref(), &headers).ok_or(StatusCode::BAD_REQUEST)?;
     let agents = store
         .agents()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let bindings = crate::control_http::configured_bindings().unwrap_or_default();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let rows = catalog::GAME_OPERATIONS
         .iter()
         .filter(|op| op.phase == 2)
         .map(|op| {
             let version = catalog::PHASE2_VERSION;
-            let registered = agents.iter().filter(|agent| agent.connected).any(|agent| {
-                agent.advertised_operations.iter().any(|entry| {
-                    entry.operation == op.name
-                        && entry.operation_version == version
-                        && matches!(
-                            (entry.kind, op.kind),
-                            (control::Kind::Command, control::signer::Kind::Command)
-                                | (control::Kind::Query, control::signer::Kind::Query)
-                        )
+            let registered = agents
+                .iter()
+                .filter(|agent| {
+                    agent.connected
+                        && bindings.iter().any(|binding| {
+                            binding.agent_id == agent.agent_id
+                                && binding.allows_agent_scope(agent)
+                                && binding.current_result_key(now).is_some()
+                        })
                 })
-            });
+                .any(|agent| {
+                    agent.advertised_operations.iter().any(|entry| {
+                        entry.operation == op.name
+                            && entry.operation_version == version
+                            && matches!(
+                                (entry.kind, op.kind),
+                                (control::Kind::Command, control::signer::Kind::Command)
+                                    | (control::Kind::Query, control::signer::Kind::Query)
+                            )
+                    })
+                });
             Row {
                 operation: op.name,
                 scope: op.permission,
                 risk: format!("{:?}", op.minimum),
-                allowed: store.phase2().operation(op.name, version).is_some(),
-                registered,
+                allowed: if op.kind == control::signer::Kind::Command {
+                    commands.operation(op.name).is_ok()
+                } else {
+                    store.phase2().operation(op.name, version).is_some()
+                },
+                registered: if op.kind == control::signer::Kind::Command {
+                    commands.disabled_reason(op, &agents, None).is_none()
+                } else {
+                    registered && commands.signer.is_some()
+                },
             }
         })
         .collect();
+    super::commands::view_audit(&commands.pool, actor, "console.capabilities.viewed", PATH).await?;
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         oteryn_web::render(&Page { lang, rows }),
@@ -90,6 +118,7 @@ async fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::Store;
     use tower::ServiceExt;
 
     #[test]
@@ -118,7 +147,12 @@ mod tests {
         for (console, enabled) in [(false, false), (true, false), (false, true)] {
             let response = routes(
                 console,
-                Store::new(pool.clone(), control::Config { enabled }),
+                control::commands::Commands::new(
+                    pool.clone(),
+                    Store::new(pool.clone(), control::Config { enabled }),
+                    None,
+                    console,
+                ),
             )
             .oneshot(axum::http::Request::get(PATH).body(axum::body::Body::empty())?)
             .await?;

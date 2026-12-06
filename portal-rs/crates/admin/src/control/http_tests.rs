@@ -79,15 +79,16 @@ fn request_for(operation: &str, kind: Kind) -> NewRequest {
         operation: operation.into(),
         operation_version: 1,
         kind,
-        target: if catalog::GLOBAL_READS.contains(&operation) {
-            Target::default()
-        } else {
-            Target {
+        target: match operation {
+            "node.get" => Target {
+                node_id: Some("node-a".into()),
+                ..Target::default()
+            },
+            _ if catalog::GLOBAL_READS.contains(&operation) => Target::default(),
+            _ => Target {
                 world_id: Some("world-a".into()),
-                node_id: None,
-                character_id: None,
-                account_ref: None,
-            }
+                ..Target::default()
+            },
         },
         params: json!({}),
         params_digest: vec![2; 32],
@@ -158,7 +159,7 @@ fn app_with_scope(
     )
 }
 
-fn result_key() -> (ed25519_dalek::VerifyingKey, signer::Validity) {
+pub(in crate::control) fn result_key() -> (ed25519_dalek::VerifyingKey, signer::Validity) {
     (
         ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key(),
         signer::Validity {
@@ -195,7 +196,12 @@ fn app_with_scope_and_key(
     )
     .unwrap()
 }
-async fn post(app: Router, path: &str, value: Value, identity: bool) -> Response {
+pub(in crate::control) async fn post(
+    app: Router,
+    path: &str,
+    value: Value,
+    identity: bool,
+) -> Response {
     let mut request = Request::post(format!("/internal/v1/admin-control/{path}"))
         .header("content-type", "application/json")
         .body(Body::from(value.to_string()))
@@ -259,7 +265,7 @@ fn signed_result_for(
     )
 }
 
-fn sign_envelope(mut envelope: Value) -> Value {
+pub(in crate::control) fn sign_envelope(mut envelope: Value) -> Value {
     use ed25519_dalek::Signer;
     let parsed: signer::ResultEnvelope = serde_json::from_value(envelope.clone()).unwrap();
     envelope["signature"] = json!(
@@ -1063,6 +1069,10 @@ async fn postgres_agent_channel_follows_configured_scope() {
     let advertised = json!([{"operation":"ops.overview.get","version":1},{"operation":"db.status","version":1},{"operation":"db.migrations.list","version":1}]);
     let mut node_hello = game_hello(1, advertised.clone());
     node_hello["nodes"] = json!(["node-a"]);
+    node_hello["operations"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"operation":"node.get","version":1}));
     assert_eq!(
         post(node_router.clone(), "hello", node_hello.clone(), true)
             .await
@@ -1129,6 +1139,19 @@ async fn postgres_agent_channel_follows_configured_scope() {
             .await
             .unwrap();
     assert_eq!(status, "queued");
+    let node = request_for("node.get", Kind::Query);
+    db.store().enqueue(&node).await.unwrap();
+    let response = post(
+        app_with_scope(db.pool.clone(), true, vec![], vec!["node-a".into()]),
+        "channel",
+        game_poll(2, 0),
+        true,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let batch = json_body(response).await;
+    assert_eq!(batch.as_array().unwrap().len(), 1);
+    assert_eq!(batch[0]["request_id"], json!(node.request_id));
     let global_app = app_with_scope(db.pool.clone(), true, vec![], vec![]);
     let mut global_hello = game_hello(
         3,
@@ -1309,11 +1332,29 @@ async fn postgres_result_is_bound_to_its_delivery_epoch() {
     db.store().enqueue(&r).await.unwrap();
     let response = post(app.clone(), "channel", game_poll(2, 0), true).await;
     assert_eq!(json_body(response).await.as_array().unwrap().len(), 1);
+    let chunk = |epoch, index| {
+        json!({
+            "agent_id": "agent-a", "owner_epoch": epoch, "request_id": r.request_id,
+            "chunks": [{"index": index, "data": URL_SAFE_NO_PAD.encode(b"test")}],
+        })
+    };
+    assert_eq!(
+        post(app.clone(), "stream", chunk(2, 0), true)
+            .await
+            .status(),
+        StatusCode::OK
+    );
     // The same agent restarts under a newer epoch; the epoch-2 delivery is stale.
     let hello = game_hello(3, json!([{"operation":"admin.policy.get","version":1}]));
     assert_eq!(
         post(app.clone(), "hello", hello, true).await.status(),
         StatusCode::OK
+    );
+    assert_eq!(
+        post(app.clone(), "stream", chunk(3, 1), true)
+            .await
+            .status(),
+        StatusCode::CONFLICT
     );
     let result = signed_result(&r, "succeeded", json!({"operations":[]}), Value::Null);
     let response = post(app.clone(), "results", result, true).await;
@@ -1919,15 +1960,41 @@ async fn postgres_adm2_transport_sign_claim_validate_and_retry() {
             .unwrap()
             .is_empty()
     );
+    let accepted = signed_result_for(
+        command_row.request_id,
+        command_row.admin_operation_id,
+        "accepted",
+        Value::Null,
+        Value::Null,
+    );
+    assert_eq!(
+        post(app.clone(), "results", accepted, true).await.status(),
+        StatusCode::OK,
+    );
+    // Simulate elapsed time without waiting for the production deadline.
+    sqlx::query(
+        "UPDATE admin_control_requests SET issued_at=clock_timestamp()-interval '61 seconds',
+        expires_at=clock_timestamp()-interval '1 second' WHERE request_id=$1",
+    )
+    .bind(command_row.request_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
     let valid = receipt(command["result"].clone());
-    let response = post(app.clone(), "results", valid.clone(), true).await;
+    let disabled_app = app_with_scope(
+        db.pool.clone(),
+        true,
+        vec!["world-a".into(), "world-b".into()],
+        vec![],
+    );
+    let response = post(disabled_app.clone(), "results", valid.clone(), true).await;
     assert_eq!(response.status(), StatusCode::OK);
     let original = store.results(command_row.request_id, 32).await.unwrap();
-    assert_eq!(original.len(), 1);
-    let response = post(app.clone(), "results", valid.clone(), true).await;
+    assert_eq!(original.len(), 2);
+    let response = post(disabled_app, "results", valid.clone(), true).await;
     assert_eq!(response.status(), StatusCode::OK);
     let retried = store.results(command_row.request_id, 32).await.unwrap();
-    assert_eq!(retried.len(), 1);
+    assert_eq!(retried.len(), 2);
     assert_eq!(retried[0].result_id, original[0].result_id);
     assert_eq!(retried[0].payload, valid);
 
@@ -1941,5 +2008,94 @@ async fn postgres_adm2_transport_sign_claim_validate_and_retry() {
         post(app, "results", valid, true).await.status(),
         StatusCode::CONFLICT
     );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_phase2_alerts_keep_frozen_targets_and_fence_routing() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let allowlist =
+        Phase2Allowlist::new(vec!["ops.alerts.ack".into(), "ops.alerts.list".into()]).unwrap();
+    let app = router_with_phase2(
+        db.pool.clone(),
+        true,
+        vec![AgentBinding {
+            agent_id: "agent-a".into(),
+            identity: Identity::san("urn:test:agent-a").unwrap(),
+            allowed_worlds: vec!["world-a".into()],
+            allowed_nodes: vec![],
+            result_key: Some(result_key()),
+        }],
+        allowlist.clone(),
+    )
+    .unwrap();
+    let hello = game_hello(
+        1,
+        json!([
+            {"operation":"ops.alerts.ack","version":1},
+            {"operation":"ops.alerts.list","version":1},
+        ]),
+    );
+    assert_eq!(
+        post(app.clone(), "hello", hello.clone(), true)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let store = db.store().with_phase2_allowlist(allowlist);
+    let mut keys = signer::KeyRing::new(true);
+    keys.add(
+        signer::AdminKey::new(
+            "test-signer".into(),
+            ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            result_key().1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    for fixture in [
+        include_str!("fixtures/admin-control-v1/vectors/phase-2/ops.alerts.ack-valid.json"),
+        include_str!("fixtures/admin-control-v1/vectors/phase-2/ops.alerts.list-valid.json"),
+    ] {
+        let vector: Value = serde_json::from_str(fixture).unwrap();
+        let mut envelope: signer::RequestEnvelope =
+            serde_json::from_value(vector["request"].clone()).unwrap();
+        envelope.actor.admin_id = Uuid::now_v7().to_string();
+        let request = store
+            .enqueue_phase2(envelope, vec![], &keys, "test-signer")
+            .await
+            .unwrap();
+        let response = post(app.clone(), "channel", game_poll(1, 0), true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let batch = json_body(response).await;
+        assert_eq!(batch.as_array().unwrap().len(), 1);
+        assert_eq!(batch[0]["request_id"], json!(request.request_id));
+        assert_eq!(batch[0]["target"], vector["request"]["target"]);
+    }
+
+    let vector: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-v1/vectors/phase-2/ops.alerts.ack-valid.json",
+    ))
+    .unwrap();
+    let mut envelope: signer::RequestEnvelope =
+        serde_json::from_value(vector["request"].clone()).unwrap();
+    envelope.request_id = Uuid::now_v7();
+    envelope.admin_operation_id = envelope.request_id;
+    envelope.actor.admin_id = Uuid::now_v7().to_string();
+    store
+        .enqueue_phase2(envelope, vec![], &keys, "test-signer")
+        .await
+        .unwrap();
+    let mut newer = hello;
+    newer["owner_epoch"] = json!(2);
+    assert_eq!(
+        post(app.clone(), "hello", newer, true).await.status(),
+        StatusCode::OK
+    );
+    let response = post(app, "channel", game_poll(2, 0), true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await, json!([]));
     db.close().await;
 }

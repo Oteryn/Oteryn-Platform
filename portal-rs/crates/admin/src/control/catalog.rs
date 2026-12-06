@@ -319,6 +319,31 @@ pub const REGISTERED_READS: [&str; 13] = [
 
 pub const GLOBAL_READS: [&str; 3] = ["admin.policy.get", "db.migrations.list", "db.status"];
 
+pub(crate) fn global_alerts(operation: &str, target: &super::Target) -> bool {
+    matches!(operation, "ops.alerts.ack" | "ops.alerts.list")
+        && target.world_id.is_none()
+        && target.node_id.is_none()
+        && target.character_id.is_none()
+        && target.account_ref.is_none()
+}
+
+pub(crate) fn global_alerts_owner<'a>(
+    agents: &'a [super::Agent],
+    operation: &str,
+    kind: super::Kind,
+) -> Option<&'a super::Agent> {
+    let mut matches = agents.iter().filter(|agent| {
+        agent.connected
+            && agent.advertised_operations.iter().any(|entry| {
+                entry.operation == operation
+                    && entry.operation_version == PHASE2_VERSION
+                    && entry.kind == kind
+            })
+    });
+    let owner = matches.next()?;
+    matches.next().is_none().then_some(owner)
+}
+
 /// Target selectors accepted by the pinned Game read contract.
 pub(crate) fn valid_read_target(operation: &str, target: &super::Target) -> bool {
     let world = target.world_id.is_some();

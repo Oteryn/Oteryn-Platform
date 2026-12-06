@@ -369,6 +369,11 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
             usize::from(platform)
         );
         assert_eq!(html.contains("verified-ledger-row"), game);
+        let (_, _) = get(&app, &path).await?;
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='console.audit.viewed' AND target=$2",
+        ).bind(actor).bind(request.to_string()).fetch_one(&pool).await?;
+        assert_eq!(audit_count, if platform { 2 } else { 0 });
         let scope = "Game filters search only the first page returned by Game";
         assert_eq!(html.contains(scope), game);
         if game {

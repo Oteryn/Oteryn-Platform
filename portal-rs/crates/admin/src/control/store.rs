@@ -540,6 +540,11 @@ impl Store {
             sqlx::query_scalar("SELECT date_trunc('second', clock_timestamp())")
                 .fetch_one(&mut **tx)
                 .await?;
+        if envelope.risk_class >= signer::RiskClass::R3
+            && !super::commands::fresh_step(envelope.actor.step_up_at.as_deref(), now)
+        {
+            return Err(Error::InvalidInput);
+        }
         let expires_at = now + Duration::seconds(60);
         envelope.issued_at = now.format(&Rfc3339).map_err(|_| Error::InvalidInput)?;
         envelope.expires_at = expires_at
@@ -598,7 +603,35 @@ impl Store {
             nonce,
             signer_key_id: envelope.signer_key_id,
         };
-        self.insert_request(tx, &input, true).await
+        let owner = if catalog::global_alerts(&input.operation, &input.target) {
+            ownership_lock(tx, true).await?;
+            let agents = self.agents_in(&mut **tx).await?;
+            Some(
+                catalog::global_alerts_owner(&agents, &input.operation, input.kind)
+                    .ok_or(Error::Unavailable)?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        let request = self.insert_request(tx, &input, true).await?;
+        if let Some(owner) = owner
+            && request.request_id == input.request_id
+        {
+            sqlx::query(
+                "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 SELECT $1,'admin.control.phase2.routed',$2,'null',$3,$4
+                 WHERE NOT EXISTS (SELECT 1 FROM audit_log WHERE request_id=$4
+                                   AND action='admin.control.phase2.routed')",
+            )
+            .bind(input.actor)
+            .bind(&owner.agent_id)
+            .bind(serde_json::json!({"owner_epoch": owner.owner_epoch.to_string()}))
+            .bind(request.request_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(request)
     }
 
     pub async fn enqueue(&self, input: &NewRequest) -> Result<Request, Error> {
@@ -823,6 +856,12 @@ impl Store {
         }
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
+        let (eligible_schedules, blocked_schedules) = if scope.is_some() {
+            super::commands::scheduled::authorize_delivery(&mut tx, &self.pool, agent, epoch, limit)
+                .await?
+        } else {
+            (vec![], vec![])
+        };
         ownership_lock(&mut tx, true).await?;
         let available: Option<String> = sqlx::query_scalar(
             "SELECT agent_id FROM admin_control_agents
@@ -835,6 +874,9 @@ impl Store {
         .await?;
         if available.is_none() {
             return Err(Error::Unavailable);
+        }
+        for (id, reason) in blocked_schedules {
+            super::commands::scheduled::block_delivery(&mut tx, id, reason).await?;
         }
         let requests: Vec<Request> = sqlx::query_as(
             "WITH pending AS (
@@ -855,10 +897,16 @@ impl Store {
                 AND (NOT EXISTS (
                     SELECT 1 FROM admin_control_scheduled_commands s WHERE s.intent_id=r.request_id
                 ) OR EXISTS (
+                    SELECT 1 FROM admin_control_scheduled_commands s
+                    WHERE s.intent_id=r.request_id AND s.intent_id=ANY($13)
+                      AND s.state='executed' AND s.approval_expires_at>clock_timestamp()))
+                AND (r.risk_class<>'R3' OR r.dry_run OR NOT EXISTS (
+                    SELECT 1 FROM admin_control_command_intents i WHERE i.id=r.request_id
+                ) OR r.request_id=ANY($13) OR EXISTS (
                     SELECT 1 FROM audit_log checked WHERE checked.request_id=r.request_id
-                    AND checked.action='console.command.schedule_dispatched'
-                    AND checked.after->>'agent_id'=a.agent_id
-                    AND checked.after->>'owner_epoch'=a.owner_epoch::text))
+                      AND checked.action='console.command.preview_dispatched'
+                      AND checked.after->>'agent_id'=a.agent_id
+                      AND checked.after->>'owner_epoch'=a.owner_epoch::text))
                 AND (r.risk_class NOT IN ('R3','R4') OR EXISTS (SELECT 1 FROM audit_log e
                     WHERE e.request_id=r.request_id AND e.action='admin.control.evidence.attached'))
                 AND a.advertised_operations @> jsonb_build_array(jsonb_build_object(
@@ -877,9 +925,21 @@ impl Store {
                          AND admission.action='console.query.admitted' AND admission.target<>a.agent_id))
                     OR (
                         NOT (r.kind='query' AND r.operation=ANY($4))
-                        AND (r.kind<>'query' OR NOT (r.operation=ANY($5))
+                        AND (r.kind<>'query' OR r.operation='node.get' OR NOT (r.operation=ANY($5))
                              OR cardinality(a.served_worlds)>0)
                         AND (r.target->>'world_id' IS NOT NULL OR r.target->>'node_id' IS NOT NULL)
+                    )
+                    OR (
+                        r.operation IN ('ops.alerts.ack','ops.alerts.list')
+                        AND r.target->>'world_id' IS NULL AND r.target->>'node_id' IS NULL
+                        AND EXISTS (SELECT 1 FROM audit_log routed WHERE routed.request_id=r.request_id
+                            AND routed.action='admin.control.phase2.routed' AND routed.target=a.agent_id
+                            AND routed.after->>'owner_epoch'=a.owner_epoch::text)
+                        AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
+                            WHERE other.agent_id<>a.agent_id
+                              AND other.last_seen_at BETWEEN clock_timestamp()-interval '30 seconds' AND clock_timestamp()
+                              AND other.advertised_operations @> jsonb_build_array(jsonb_build_object(
+                                'operation',r.operation,'operation_version',r.operation_version,'kind',r.kind)))
                     )
                 )
                 AND ((r.target->>'world_id') IS NULL OR r.target->>'world_id'=ANY(a.served_worlds))
@@ -911,6 +971,7 @@ impl Store {
         .bind(scope.as_ref().map(|scope| scope.validity.not_after))
         .bind(&self.phase2.0)
         .bind(super::catalog::PHASE2_VERSION)
+        .bind(eligible_schedules)
         .fetch_all(&mut *tx)
         .await?;
         // The delivery epoch binds later results to this delivery session.
@@ -992,12 +1053,7 @@ impl Store {
         let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut **tx)
             .await?;
-        if catalog::phase2_operation(&request.operation).is_some()
-            && phase2_signed(tx, request.request_id).await?
-        {
-            self.phase2
-                .operation(&request.operation, request.operation_version)
-                .ok_or(Error::Disabled)?;
+        if phase2_signed(tx, request.request_id).await? {
             if delivery_epoch(tx, &input.agent_id, input.request_id).await? != epoch {
                 return Err(Error::Unavailable);
             }
@@ -1007,13 +1063,35 @@ impl Store {
                 || Status::from(receipt.status) != input.status
                 || receipt.game_ledger_id != input.game_ledger_id
                 || receipt.error.as_ref().map(|error| &error.code) != input.error_code.as_ref()
-                || !result_schema::valid_operation_receipt(&request, &receipt, &input.payload, now)
             {
                 return Err(Error::InvalidInput);
             }
             let retry = sqlx::query_as("SELECT * FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3")
                 .bind(input.request_id).bind(&input.agent_id).bind(&input.payload)
                 .fetch_optional(&mut **tx).await?;
+            let mut qualification = request.clone();
+            if retry.is_some()
+                && request.status == Status::Succeeded
+                && request.kind == Kind::Command
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1
+                     AND agent_id=$2 AND status IN ('accepted','in_progress'))",
+                )
+                .bind(input.request_id)
+                .bind(&input.agent_id)
+                .fetch_one(&mut **tx)
+                .await?
+            {
+                qualification.status = Status::Accepted;
+            }
+            if !result_schema::valid_operation_receipt(
+                &qualification,
+                &receipt,
+                &input.payload,
+                now,
+            ) {
+                return Err(Error::InvalidInput);
+            }
             if let Some(result) = retry {
                 return Ok(result);
             }
@@ -1222,7 +1300,10 @@ fn validate_request(input: &NewRequest) -> Result<(), Error> {
         || input.operation_version <= 0
         || (input.kind == Kind::Query && input.admin_operation_id != input.request_id)
         || !input.target.valid()
-        || (!unscoped_read && input.target.world_id.is_none() && input.target.node_id.is_none())
+        || (!unscoped_read
+            && !catalog::global_alerts(&input.operation, &input.target)
+            && input.target.world_id.is_none()
+            && input.target.node_id.is_none())
         || (input.kind == Kind::Query
             && !super::catalog::valid_read_target(&input.operation, &input.target))
         || !input.params.is_object()

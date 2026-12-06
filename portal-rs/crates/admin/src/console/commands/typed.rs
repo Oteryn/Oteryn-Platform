@@ -128,10 +128,13 @@ fn params(schema: &str, form: BTreeMap<String, String>) -> Result<String, Status
         }
     }
     for (path, field) in fields {
-        let Some(input) = form
-            .get(&format!("param.{path}"))
-            .filter(|input| !input.is_empty())
-        else {
+        let Some(input) = form.get(&format!("param.{path}")).filter(|input| {
+            !input.is_empty()
+                || (field.kind == "text"
+                    && field.required
+                    && !field.nullable
+                    && field.options.is_empty())
+        }) else {
             if field.required && (field.nullable || field.kind == "null") {
                 set(&mut result, &path, Value::Null)?;
             }
@@ -196,7 +199,11 @@ async fn index(
         if !can_access(&state.authorizer(), context, op).await {
             continue;
         }
-        let reason = state.disabled_reason(op, &agents, None);
+        let reason = if !control::commands::generic_command(op) {
+            Some("world-ops-title")
+        } else {
+            state.disabled_reason(op, &agents, None)
+        };
         if reason.is_none() && query.operation.as_deref() == Some(op.name) {
             operation = Some(op.name);
             inputs = fields(op.params_schema)?
@@ -220,7 +227,7 @@ async fn index(
         return Err(StatusCode::NOT_FOUND);
     }
     view_audit(
-        &state,
+        &state.pool,
         context,
         "console.command.form_viewed",
         operation.unwrap_or("typed-commands"),
@@ -313,4 +320,18 @@ mod tests {
         assert_eq!(decoded.len(), 2);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn adm2_commands_typed_preserves_empty_motd() -> Result<(), StatusCode> {
+    let op = control::commands::definitions()
+        .find(|op| op.name == "world.motd.set")
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let result = params(
+        op.params_schema,
+        BTreeMap::from([("param.text".into(), String::new())]),
+    )?;
+    assert_eq!(result, r#"{"text":""}"#);
+    Ok(())
 }

@@ -5,10 +5,11 @@ CREATE TABLE admin_control_scheduled_commands (
     preview_id uuid UNIQUE REFERENCES admin_control_requests(request_id),
     recheck_id uuid UNIQUE REFERENCES admin_control_requests(request_id),
     approval jsonb,
+    approval_expires_at timestamptz,
     state text NOT NULL DEFAULT 'pending' CHECK (state IN
         ('pending', 'scheduled', 'executed', 'cancelled', 'needs-reconfirmation')),
     issue text,
-    CHECK (state NOT IN ('scheduled', 'executed') OR approval IS NOT NULL),
+    CHECK (state NOT IN ('scheduled', 'executed') OR (approval IS NOT NULL AND approval_expires_at IS NOT NULL)),
     CHECK (state <> 'needs-reconfirmation' OR issue IS NOT NULL)
 );
 
