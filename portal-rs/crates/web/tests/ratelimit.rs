@@ -399,18 +399,49 @@ async fn normalized_emails_share_budget_and_raw_keys_never_enter_table() -> Test
         Err(Denial::Limited { .. })
     ));
     let rows: Vec<(String, Vec<u8>)> =
-        sqlx::query_as("SELECT limiter_name, key_hash FROM web_rate_limits")
+        sqlx::query_as("SELECT limiter_name, key_hash FROM web_rate_limits ORDER BY limiter_name")
             .fetch_all(&db.pool)
             .await?;
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].0, "identity-login");
-    assert_eq!(rows[0].1.len(), 32);
+    assert_eq!(rows[1].0, "identity-login-identity");
+    assert!(rows.iter().all(|(_, hash)| hash.len() == 32));
     let dump: String =
-        sqlx::query_scalar("SELECT row_to_json(web_rate_limits)::text FROM web_rate_limits")
+        sqlx::query_scalar("SELECT json_agg(web_rate_limits)::text FROM web_rate_limits")
             .fetch_one(&db.pool)
             .await?;
     assert!(!dump.contains("192.0.2.8"));
     assert!(!dump.contains("example.invalid"));
+    db.close().await
+}
+
+#[tokio::test]
+async fn password_work_budget_is_shared_across_sources() -> TestResult {
+    let Some(db) = Database::open().await? else {
+        return Ok(());
+    };
+    let limiter = RateLimiter::new(db.pool.clone());
+    for source in 1..=10 {
+        let mut attempt = keys(&format!("192.0.2.{source}"))?;
+        attempt.email = Some(" Person@Example.invalid ".into());
+        limiter
+            .check(NamedPolicy::IdentityLogin, &[attempt])
+            .await?;
+    }
+
+    let mut attempt = keys("192.0.2.11")?;
+    attempt.email = Some("person@example.invalid".into());
+    assert!(matches!(
+        limiter
+            .check(NamedPolicy::IdentityLogin, std::slice::from_ref(&attempt))
+            .await,
+        Err(Denial::Limited { retry_after: 1.. })
+    ));
+
+    attempt.email = Some("other@example.invalid".into());
+    limiter
+        .check(NamedPolicy::IdentityLogin, &[attempt])
+        .await?;
     db.close().await
 }
 
@@ -572,6 +603,12 @@ fn named_policies_match_the_existing_portal_limits() -> TestResult {
     assert_eq!(challenge.limit(), 40);
     assert_eq!(challenge.window_seconds(), 60);
     for (policy, name, limit, period) in [
+        (
+            NamedPolicy::IdentityLoginIdentity,
+            "identity-login-identity",
+            10,
+            60,
+        ),
         (
             NamedPolicy::IdentityDataExport,
             "identity-data-export",
