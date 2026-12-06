@@ -56,7 +56,7 @@ async function change(optIn) {
             });
             const data = subscription.toJSON();
             if (data.expirationTime != null) data.expirationTime = Math.floor(data.expirationTime);
-            await update("POST", data);
+            await update("POST", { ...data, bazaar: true });
             feedback.textContent = pl ? "Włączono przypomnienia w przeglądarce." : "Browser reminders enabled.";
         } else {
             await update("DELETE", current ? {endpoint: current.endpoint} : {});

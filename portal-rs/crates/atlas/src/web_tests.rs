@@ -465,16 +465,16 @@ async fn atlas_release_preflight_requires_matching_complete_artifacts() -> TestR
     let path = floor.join("0/0/0.webp");
     std::fs::create_dir_all(floor.join("0/0"))?;
     std::fs::write(floor.join("manifest.json"), LEGACY)?;
-    assert!(!verify_release(dir.path(), VERSION).await);
+    assert!(!release_available(dir.path(), VERSION).await);
     std::fs::write(&path, TILE)?;
-    assert!(verify_release(dir.path(), VERSION).await);
-    assert!(!verify_release(dir.path(), OTHER).await);
+    assert!(release_available(dir.path(), VERSION).await);
+    assert!(!release_available(dir.path(), OTHER).await);
     std::fs::write(&path, b"corrupt")?;
-    assert!(!verify_release(dir.path(), VERSION).await);
+    assert!(!release_available(dir.path(), VERSION).await);
     std::fs::write(&path, TILE)?;
     let mut manifest: Manifest = serde_json::from_str(LEGACY)?;
     manifest.tiles.clear();
     std::fs::write(floor.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
-    assert!(!verify_release(dir.path(), VERSION).await);
+    assert!(!release_available(dir.path(), VERSION).await);
     Ok(())
 }

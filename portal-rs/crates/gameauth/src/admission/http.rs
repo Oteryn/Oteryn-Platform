@@ -126,9 +126,9 @@ impl AdmissionConfig {
     }
 }
 
-fn record_budget_refusal(error: &Error) {
+fn record_budget_refusal(counter: &AtomicU64, error: &Error) {
     if matches!(error, Error::RateLimited) {
-        BUDGET_REFUSALS.fetch_add(1, Ordering::Relaxed);
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -270,7 +270,7 @@ async fn handle(State(app): State<App>, request: Request) -> Response {
     .await
     .unwrap_or(Err(Error::Unavailable))
     {
-        record_budget_refusal(&error);
+        record_budget_refusal(&BUDGET_REFUSALS, &error);
         return refusal_for(error, attempt.as_deref(), protocol, &[]);
     }
     let decoded = match AdmissionRequest::decode_with(&raw, app.config.protocol3.is_some()) {
@@ -356,7 +356,7 @@ async fn recovery_front(
     .await
     .unwrap_or(Err(Error::Unavailable))
     {
-        record_budget_refusal(&error);
+        record_budget_refusal(&BUDGET_REFUSALS, &error);
         return Err(Box::new(recovery_refusal(
             error.into(),
             attempt.as_deref(),
@@ -454,13 +454,13 @@ mod tests {
 
     #[test]
     fn admission_counter_records_only_budget_refusals() {
-        let before = AdmissionConfig::budget_refusals();
-        record_budget_refusal(&Error::Unavailable);
-        assert_eq!(AdmissionConfig::budget_refusals(), before);
+        let counter = AtomicU64::new(0);
+        record_budget_refusal(&counter, &Error::Unavailable);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
         for _ in 0..3 {
-            record_budget_refusal(&Error::RateLimited);
+            record_budget_refusal(&counter, &Error::RateLimited);
         }
-        assert_eq!(AdmissionConfig::budget_refusals(), before + 3);
+        assert_eq!(counter.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]

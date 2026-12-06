@@ -1605,8 +1605,39 @@ async fn t43_wiki_sitemap_respects_publication_and_visibility()
         assert!(paths.contains(&"/pl/wiki/articles/sitemap-guide"));
         assert_eq!(paths.contains(&"/en/wiki/items/visible%20sword"), enabled);
         assert_eq!(paths.contains(&"/pl/wiki/items/visible%20sword"), enabled);
-        assert_eq!(paths.len(), if enabled { 3 } else { 1 });
+        assert_eq!(paths.contains(&"/en/wiki/creatures"), enabled);
+        assert_eq!(paths.len(), if enabled { 5 } else { 1 });
     }
+    let fixture = catalog_fixture::supported();
+    let source = fixture_source(&fixture);
+    let publication =
+        oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &source.fence)?;
+    publication.persist_inactive(&db.pool).await?;
+    publication.publish(&db.pool).await?;
+    let mut native = EntityState::new(db.pool.clone(), true);
+    native.catalog = Some(oteryn_world::catalog::CatalogStore::new(
+        db.pool.clone(),
+        Some(source),
+    ));
+    let Ok(EditorialSitemap::Pages { rows, .. }) = native.sitemap(None).await else {
+        return Err("expected native wiki sitemap rows".into());
+    };
+    assert!(
+        rows.iter()
+            .any(|row| row.pl.as_deref() == Some("/pl/wiki/articles/sitemap-guide"))
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row.en.as_deref() != Some("/en/wiki/creatures"))
+    );
+
+    sqlx::query("ALTER TABLE world_active_version RENAME TO unavailable_world_active_version")
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(
+        EntityState::new(db.pool.clone(), true).sitemap(None).await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    ));
     db.close().await;
     Ok(())
 }

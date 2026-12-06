@@ -360,6 +360,7 @@ async fn provider_request_encrypts_only_the_reference() -> Result<()> {
             auth: URL_SAFE_NO_PAD.encode(auth),
         },
         expires_at_ms: None,
+        bazaar: false,
     };
     let reference = Uuid::now_v7();
     let request = push_request(&vapid, ORIGIN, &subscription, reference)?;
@@ -505,7 +506,21 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
-    dispatch_due(&reminders, &sender).await?;
+    assert!(
+        dispatch_due(&reminders, &sender, &|| Err(denied()))
+            .await
+            .is_err()
+    );
+    dispatch_due(&reminders, &sender, &|| Ok(())).await?;
+    assert!(sender.capture.0.lock().map_err(|_| denied())?.is_empty());
+
+    let mut consent = subscription(endpoint);
+    consent["bazaar"] = true.into();
+    assert_eq!(
+        request(&app, "POST", &cookie, &csrf, ORIGIN, consent).await?,
+        StatusCode::NO_CONTENT
+    );
+    dispatch_due(&reminders, &sender, &|| Ok(())).await?;
     let (reference, delayed): (Uuid, bool) = sqlx::query_as(
         "SELECT q.intent_id, q.retry_at>clock_timestamp()+interval '20 seconds'
          FROM pd_journal_push_queue q JOIN pd_scoped_reminders r ON r.id=q.intent_id
@@ -515,7 +530,7 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
     .fetch_one(pool)
     .await?;
     assert!(delayed);
-    dispatch_due(&reminders, &sender).await?;
+    dispatch_due(&reminders, &sender, &|| Ok(())).await?;
     assert_eq!(
         *sender.capture.0.lock().map_err(|_| denied())?,
         [(endpoint.into(), reference)]
@@ -524,7 +539,7 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
         .bind(reference)
         .execute(pool)
         .await?;
-    dispatch_due(&reminders, &sender).await?;
+    dispatch_due(&reminders, &sender, &|| Ok(())).await?;
     assert_eq!(
         *sender.capture.0.lock().map_err(|_| denied())?,
         [(endpoint.into(), reference), (endpoint.into(), reference)]
@@ -550,7 +565,7 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
         .lock()
         .map_err(|_| denied())?
         .push_back(StatusCode::BAD_GATEWAY);
-    dispatch_due(&reminders, &sender).await?;
+    dispatch_due(&reminders, &sender, &|| Ok(())).await?;
     assert_eq!(sender.capture.0.lock().map_err(|_| denied())?.len(), 3);
     assert_eq!(
         request(
@@ -576,7 +591,7 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
         .lock()
         .map_err(|_| denied())?
         .push_back(StatusCode::CREATED);
-    dispatch_due(&reminders, &sender).await?;
+    dispatch_due(&reminders, &sender, &|| Ok(())).await?;
     assert_eq!(sender.capture.0.lock().map_err(|_| denied())?.len(), 3);
     assert_eq!(
         request(&app, "POST", &cookie, &csrf, ORIGIN, subscription(endpoint)).await?,
@@ -589,22 +604,19 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
     .bind(owner)
     .execute(pool)
     .await?;
-    dispatch_due(&reminders, &sender).await?;
-    dispatch_due(&reminders, &sender).await?;
+    dispatch_due(&reminders, &sender, &|| Ok(())).await?;
+    dispatch_due(&reminders, &sender, &|| Ok(())).await?;
     assert_eq!(sender.capture.0.lock().map_err(|_| denied())?.len(), 4);
 
     // A terminal rejection must leave the next job in the same worker tick deliverable.
     let (other, other_cookie, other_csrf) = account(pool, 'e').await?;
     let other_endpoint = "https://fcm.googleapis.com/fcm/send/bazaar-gold";
     assert_eq!(
-        request(
-            &app,
-            "POST",
-            &other_cookie,
-            &other_csrf,
-            ORIGIN,
-            subscription(other_endpoint)
-        )
+        request(&app, "POST", &other_cookie, &other_csrf, ORIGIN, {
+            let mut consent = subscription(other_endpoint);
+            consent["bazaar"] = true.into();
+            consent
+        })
         .await?,
         StatusCode::NO_CONTENT
     );
@@ -623,12 +635,17 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
         .lock()
         .map_err(|_| denied())?
         .extend([StatusCode::FORBIDDEN, StatusCode::CREATED]);
-    dispatch_due(&reminders, &sender).await?;
+    dispatch_due(&reminders, &sender, &|| Ok(())).await?;
     let sent = sender.capture.0.lock().map_err(|_| denied())?.clone();
     assert_eq!(sent.len(), 6);
-    assert_eq!(sent[4].0, endpoint);
-    assert_eq!(sent[5].0, other_endpoint);
-    for ((_, reference), listing) in sent[4..].iter().zip(gold_listings) {
+    for (expected_endpoint, listing) in [
+        (endpoint, gold_listings[0]),
+        (other_endpoint, gold_listings[1]),
+    ] {
+        let (_, reference) = sent[4..]
+            .iter()
+            .find(|(endpoint, _)| endpoint == expected_endpoint)
+            .ok_or_else(denied)?;
         let entity: String =
             sqlx::query_scalar("SELECT entity_key FROM pd_scoped_reminders WHERE id=$1")
                 .bind(reference)
@@ -636,5 +653,81 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
                 .await?;
         assert!(entity.starts_with(&format!("bazaar/{listing}/")));
     }
+
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+         SELECT uuidv7(),$1,'item','auction','coins',100,false,'active',
+                statement_timestamp()+interval '2 minutes'
+         FROM generate_series(1,8)",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    let authority_checks = std::sync::atomic::AtomicUsize::new(0);
+    assert!(
+        dispatch_due(&reminders, &sender, &|| {
+            if authority_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2 {
+                return Err(denied());
+            }
+            Ok(())
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(sender.capture.0.lock().map_err(|_| denied())?.len(), 6);
+    sender
+        .responses
+        .lock()
+        .map_err(|_| denied())?
+        .extend([StatusCode::CREATED; 8]);
+    dispatch_due(&reminders, &sender, &|| Ok(())).await?;
+    assert_eq!(sender.capture.0.lock().map_err(|_| denied())?.len(), 14);
+
+    let listing: Uuid = sqlx::query_scalar(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+         VALUES(uuidv7(),$1,'item','auction','coins',100,false,'active',clock_timestamp()+interval '2 minutes')
+         RETURNING id",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    reminders.schedule_bazaar(Channel::WebPush).await?;
+    let mut lock = pool.begin().await?;
+    sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(owner)
+        .execute(&mut *lock)
+        .await?;
+    let expire_during_lock_wait = async {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity
+                     WHERE wait_event_type='Lock' AND query=$1)",
+                )
+                .bind("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE")
+                .fetch_one(pool)
+                .await?;
+                if waiting {
+                    return Ok::<(), sqlx::Error>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        sqlx::query("UPDATE bazaar_listings SET ends_at=clock_timestamp() WHERE id=$1")
+            .bind(listing)
+            .execute(pool)
+            .await?;
+        lock.commit().await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let (dispatch, expiry) = tokio::join!(
+        dispatch_due(&reminders, &sender, &|| Ok(())),
+        expire_during_lock_wait,
+    );
+    expiry?;
+    dispatch?;
+    assert_eq!(sender.capture.0.lock().map_err(|_| denied())?.len(), 14);
+
     Ok(())
 }

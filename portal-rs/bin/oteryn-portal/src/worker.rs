@@ -519,6 +519,7 @@ const REMINDER_PUSH_JOB: &str = "playerdata.reminders.push";
 
 #[derive(Debug)]
 struct ReminderPush {
+    authority: Arc<oteryn_bazaar::game::runtime::Config>,
     reminders: Reminders,
     transport: push::WebPushTransport,
 }
@@ -526,9 +527,11 @@ struct ReminderPush {
 impl Cleanup for ReminderPush {
     fn clean(&self) -> HandlerFuture<'_> {
         Box::pin(async move {
-            push::dispatch_due(&self.reminders, &self.transport)
-                .await
-                .map_err(|_| "journal push dispatch failed".to_owned())
+            push::dispatch_due(&self.reminders, &self.transport, &|| {
+                Ok(self.authority.current()?)
+            })
+            .await
+            .map_err(|_| "journal push dispatch failed".to_owned())
         })
     }
 }
@@ -681,12 +684,14 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             1,
             Arc::new(oteryn_bazaar::PortalNotices(runtime.clone())),
         )?;
+        let authority = runtime.config.clone();
         registry.cleanup("bazaar.authority", 1, Arc::new(runtime))?;
         if let Some(transport) = push::WebPushTransport::configured()? {
             registry.cleanup(
                 REMINDER_PUSH_JOB,
-                5,
+                1,
                 Arc::new(ReminderPush {
+                    authority,
                     reminders: Reminders {
                         pool: pool.clone(),
                         flags: push::configured_flags(),

@@ -114,7 +114,7 @@ impl Reminders {
                AND l.ends_at <= statement_timestamp() + make_interval(secs=>$1)
                AND a.status='active' AND a.email_verified_at IS NOT NULL
                AND CASE WHEN $3='email' THEN p.enabled ELSE
-                   coalesce(p.enabled,true) AND s.id IS NOT NULL AND
+                   p.enabled AND s.id IS NOT NULL AND
                    (s.expires_at_ms IS NULL OR s.expires_at_ms>EXTRACT(EPOCH FROM clock_timestamp())*1000)
                END
                AND NOT EXISTS (SELECT 1 FROM bazaar_moderation_holds h WHERE h.listing_id=l.id)

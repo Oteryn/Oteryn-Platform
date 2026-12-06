@@ -93,7 +93,7 @@ impl EntityState {
 
         const UNAVAILABLE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
         let selection = if self.enabled {
-            self.selection().await.ok()
+            self.publication_selection().await?
         } else {
             None
         };
@@ -118,6 +118,10 @@ impl EntityState {
                     JOIN wiki_revisions r ON r.guide_id=g.id AND r.version=g.revision_version
                     WHERE g.status='published' AND g.published_at<=statement_timestamp()
                     GROUP BY g.id
+                    UNION ALL
+                    SELECT -1, '', '', NULL, NULL, w.updated_at, 'creatures', NULL
+                    FROM world_versions w
+                    WHERE w.id=$1 AND 'creatures'=ANY($3::text[])
                     UNION ALL
                     SELECT 1, e.key, e.kind, NULL, NULL,
                            greatest(w.updated_at,v.updated_at), kinds.route, e.key
@@ -152,7 +156,7 @@ impl EntityState {
             .await
             .map_err(|_| UNAVAILABLE)?;
         tx.commit().await.map_err(|_| UNAVAILABLE)?;
-        if version.is_some() && self.active_version_id().await? != version {
+        if self.enabled && self.active_version_id().await? != version {
             return Err(UNAVAILABLE);
         }
         if let Some(first) = records.first()
@@ -175,11 +179,16 @@ impl EntityState {
                      key,
                      ..
                  }| {
-                    let (pl, en) = if let Some((route, key)) = route.zip(key) {
+                    let (pl, en) = if let (Some(route), Some(key)) = (&route, key) {
                         let key = segment(&key);
                         (
                             Some(format!("/pl/wiki/{route}/{key}")),
                             Some(format!("/en/wiki/{route}/{key}")),
+                        )
+                    } else if route.as_deref() == Some("creatures") {
+                        (
+                            Some("/pl/wiki/creatures".into()),
+                            Some("/en/wiki/creatures".into()),
                         )
                     } else {
                         (
@@ -212,24 +221,35 @@ impl EntityState {
         }
     }
     async fn selection(&self) -> Result<(uuid::Uuid, Vec<&'static str>), StatusCode> {
-        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        self.publication_selection()
+            .await?
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    async fn publication_selection(
+        &self,
+    ) -> Result<Option<(uuid::Uuid, Vec<&'static str>)>, StatusCode> {
         if let Some(catalog) = &self.catalog {
+            if catalog.unconfigured() {
+                return Ok(None);
+            }
             return catalog
                 .active_kinds()
                 .await
-                .map_err(|_| unavailable)?
-                .map(|(version, kinds)| {
-                    let supported = KINDS
-                        .into_iter()
-                        .filter(|kind| kinds.contains(&world_kind(kind)));
-                    (version, supported.collect())
-                })
-                .ok_or(unavailable);
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+                .map(|selection| {
+                    selection.map(|(version, kinds)| {
+                        let supported = KINDS
+                            .into_iter()
+                            .filter(|kind| kinds.contains(&world_kind(kind)));
+                        (version, supported.collect())
+                    })
+                });
         }
-        self.active_version_id()
+        Ok(self
+            .active_version_id()
             .await?
-            .map(|version| (version, KINDS.to_vec()))
-            .ok_or(unavailable)
+            .map(|version| (version, KINDS.to_vec())))
     }
 
     async fn list_by_kind(

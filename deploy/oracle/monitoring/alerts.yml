@@ -76,13 +76,28 @@ groups:
           summary: An Oracle filesystem has less than 10% space available.
           runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#read-status-and-isolate
 
+      - alert: PortalDiskTelemetryUnavailable
+        expr: |
+          absent(up{job="oracle_disk"})
+          or up{job="oracle_disk"} == 0
+          or (up{job="oracle_disk"} == 1 unless on(job, instance)
+            (node_filesystem_avail_bytes{job="oracle_disk",fstype!~"tmpfs|devtmpfs|overlay|squashfs"}
+              and node_filesystem_size_bytes{job="oracle_disk"} > 0))
+        for: 2m
+        labels:
+          severity: critical
+          service: disk
+        annotations:
+          summary: Oracle filesystem telemetry is missing or its private scrape is failing.
+          runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#read-status-and-isolate
+
       - alert: PortalPaymentWebhookFailures
         # During startup the entire counter fits in the alert window, including
         # deliveries that arrived before Prometheus collected its first sample.
         expr: |
-          sum(increase(portal_payment_webhook_failures_total{job="portal"}[10m])) > 2
+          sum(increase(portal_payment_webhook_failures_total{job="portal"}[10m] anchored)) >= 3
           or sum(portal_payment_webhook_failures_total{job="portal"}
-            and on(job, instance) (portal_process_uptime_seconds{job="portal"} < 600)) > 2
+            and on(job, instance) (portal_process_uptime_seconds{job="portal"} < 600)) >= 3
         for: 2m
         labels:
           severity: critical
