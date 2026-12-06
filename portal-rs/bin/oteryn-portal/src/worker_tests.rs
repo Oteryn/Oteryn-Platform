@@ -568,6 +568,19 @@ impl Handler for GatedHandler {
 
 #[tokio::test]
 async fn shutdown_drains_in_flight_job() -> TestResult {
+    use std::sync::atomic::AtomicBool;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    struct ObserveDrain(Arc<AtomicBool>);
+    impl<S: tracing::Subscriber> Layer<S> for ObserveDrain {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            if event.metadata().name() == "outbox_worker_drain_started" {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -583,14 +596,16 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
             release: release.clone(),
         }),
     )?;
-    // Synchronize with the drain branch independently of tracing filters.
+    let drain_event_seen = Arc::new(AtomicBool::new(false));
+    let subscriber = tracing_subscriber::registry().with(ObserveDrain(drain_event_seen.clone()));
     let worker = run_until(
         db.pool.clone(),
         registry,
         shutdown.notified(),
         Duration::from_millis(50),
         || draining.notify_one(),
-    );
+    )
+    .with_subscriber(subscriber);
     let control = async {
         // Observe two distinct completed cycles before starting the gated job.
         let mut previous = None;
@@ -616,6 +631,10 @@ async fn shutdown_drains_in_flight_job() -> TestResult {
         shutdown.notify_one();
         tokio::time::timeout(Duration::from_secs(3), draining.notified())
             .await.map_err(|_| "worker did not enter the drain branch")?;
+        assert!(
+            drain_event_seen.load(Ordering::Relaxed),
+            "worker did not emit outbox_worker_drain_started"
+        );
         assert_eq!(outbox::counts(&db.pool).await?.running, 1);
         let draining: OffsetDateTime = query_scalar("SELECT seen_at FROM portal_worker_heartbeat")
             .fetch_one(&db.pool).await?;
