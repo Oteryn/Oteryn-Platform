@@ -9,7 +9,7 @@
 <main class="op-panel op-stack">
   <nav><a href="/console/commands?lang={{ lang }}">{{ self.label("commands-title") }}</a></nav>
   <h1>{{ self.label("commands-history") }}</h1>
-  <form class="op-row" method="get">
+  <form class="op-row" method="get" action="/console/commands/history">
     <input type="hidden" name="lang" value="{{ lang }}">
     <label>{{ self.label("commands-history-operation") }} <input name="operation" value="{{ operation }}" maxlength="128"></label>
     <label>{{ self.label("commands-history-actor") }} <input name="actor" value="{{ actor }}" maxlength="36"></label>

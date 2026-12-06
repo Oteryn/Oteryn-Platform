@@ -27,7 +27,7 @@
     <p>{{ self.label(reason) }}</p>
     {% else %}
     {% for form in choice.forms %}
-    <form method="post" action="?operation={{ choice.op }}" class="op-stack">
+    <form method="post" action="/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation={{ choice.op }}" class="op-stack">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
       <input type="hidden" name="destination_kind" value="{{ form.kind }}">
       <fieldset class="op-stack">

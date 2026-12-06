@@ -363,7 +363,7 @@
     {
       "source": "templates/admin/character_actions.html:30",
       "ordinal": 1,
-      "action": "?operation={{ choice.op }}",
+      "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation={{ choice.op }}",
       "actionVariants": [],
       "fields": [
         "_csrf",

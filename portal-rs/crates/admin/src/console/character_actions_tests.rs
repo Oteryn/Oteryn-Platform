@@ -219,8 +219,8 @@ fn adm2_character_actions_localized_navigation_and_schema_controls() -> TestResu
             .collect::<Result<Vec<_>, &str>>()?;
         let html = Page {
             lang,
-            world: "world-a",
-            character: "c-1",
+            world: "world/a",
+            character: "c+1",
             choices,
             csrf: "verified".into(),
             dossier: "/admin/console/players".into(),
@@ -238,6 +238,9 @@ fn adm2_character_actions_localized_navigation_and_schema_controls() -> TestResu
         ] {
             assert!(html.contains(&format!("name=\"{field}\"")));
         }
+        assert!(html.contains(&format!(
+            "action=\"/{lang}/admin/console/characters/world%2Fa/c%2B1?operation=player.message\""
+        )));
         assert!(html.contains("value=\"temple\""));
         assert!(html.contains("value=\"coordinates\""));
         assert!(!html.contains("preview_digest"));
