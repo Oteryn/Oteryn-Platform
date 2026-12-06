@@ -42,7 +42,7 @@ pub trait MarkerSource {
     fn npc_placements(&self, world_version: &str) -> Result<Vec<NpcMarker>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NpcMarker {
     pub entity_key: String,
     pub x: u32,
@@ -91,7 +91,15 @@ pub(crate) struct FloorManifest {
     #[serde(flatten)]
     pub tiles: Manifest,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub published_markers: Vec<NpcMarker>,
+    pub published_markers: Vec<PublishedMarker>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PublishedMarker {
+    #[serde(flatten)]
+    pub marker: NpcMarker,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement_key: Option<String>,
 }
 
 #[derive(Debug)]
@@ -141,7 +149,9 @@ fn invalid(message: &str) -> io::Error {
 
 /// Build a new version under the private Atlas root. The placement input is a JSON
 /// array of npc-placements records from the same pinned release as the minimap.
-/// The release operator marks reviewed public records with `"publishable": true`.
+/// The release operator marks reviewed public records with `"publishable": true`
+/// and can supply their World import identity as `key` (a string or integer).
+/// Older inputs without a key are matched to active vetoes by NPC and cell.
 /// The viewer requires the same active commit and a public NPC target.
 pub async fn build_release(
     config: TilePipeline,
@@ -201,7 +211,7 @@ pub async fn build_release(
     result
 }
 
-fn read_placements(path: &Path) -> Result<Vec<NpcMarker>> {
+fn read_placements(path: &Path) -> Result<Vec<PublishedMarker>> {
     const LIMIT: u64 = 8 * 1024 * 1024;
     let mut bytes = Vec::new();
     fs::File::open(path)?
@@ -226,16 +236,41 @@ fn read_placements(path: &Path) -> Result<Vec<NpcMarker>> {
                             .get("publishable")
                             .and_then(serde_json::Value::as_bool),
                         marker,
+                        record.get("key"),
                     )
                 })
                 .ok_or_else(|| invalid(&format!("invalid placement at array index {index}")))
         })
         .collect::<io::Result<Vec<_>>>()?
         .into_iter()
-        .filter_map(|(publishable, marker)| (publishable == Some(true)).then_some(marker))
-        .collect::<Vec<_>>();
+        .filter(|(publishable, _, _)| *publishable == Some(true))
+        .map(|(_, marker, key)| {
+            let placement_key = match key {
+                None => None,
+                Some(serde_json::Value::String(key))
+                    if !key.trim().is_empty() && !key.chars().any(char::is_control) =>
+                {
+                    Some(key.clone())
+                }
+                Some(serde_json::Value::Number(key)) if key.is_i64() || key.is_u64() => {
+                    Some(key.to_string())
+                }
+                Some(_) => return Err(invalid("invalid approved placement key")),
+            };
+            Ok(PublishedMarker {
+                marker,
+                placement_key,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let cell_order =
+        |marker: &PublishedMarker| (marker.marker.floor, marker.marker.x, marker.marker.y);
     markers.sort_unstable_by(|a, b| {
-        (a.floor, a.x, a.y, &a.entity_key).cmp(&(b.floor, b.x, b.y, &b.entity_key))
+        (cell_order(a), &a.marker.entity_key, &a.placement_key).cmp(&(
+            cell_order(b),
+            &b.marker.entity_key,
+            &b.placement_key,
+        ))
     });
     markers.dedup();
     Ok(markers)
@@ -258,7 +293,7 @@ fn render(
     input: &Path,
     output: &Path,
     world_version: &str,
-    markers: &[NpcMarker],
+    markers: &[PublishedMarker],
 ) -> Result<(BuildReport, Vec<FloorManifest>)> {
     if !config.enabled {
         return Err(
@@ -389,7 +424,8 @@ fn render(
         let markers = markers
             .iter()
             .filter(|marker| {
-                marker.floor == floor && crate::web::contains(&manifest.bounds, marker.x, marker.y)
+                marker.marker.floor == floor
+                    && crate::web::contains(&manifest.bounds, marker.marker.x, marker.marker.y)
             })
             .cloned()
             .collect();
@@ -567,8 +603,10 @@ mod release_tests {
         fs::write(
             &placements,
             br#"[
-                {"publishable":true,"declaration":{"npc":"keeper","cell":{"x":100,"y":200,"floor":7}}},
-                {"declaration":{"npc":"keeper","cell":{"x":101,"y":200,"floor":7}}}
+                {"key":42,"publishable":true,"declaration":{"npc":"keeper","cell":{"x":100,"y":200,"floor":7}}},
+                {"declaration":{"npc":"keeper","cell":{"x":101,"y":200,"floor":7}}},
+                {"publishable":false,"declaration":{"npc":"keeper","cell":{"x":102,"y":200,"floor":7}}},
+                {"publishable":"true","declaration":{"npc":"keeper","cell":{"x":103,"y":200,"floor":7}}}
             ]"#,
         )?;
 
@@ -581,11 +619,14 @@ mod release_tests {
         assert_eq!(manifest.tiles.tiles.len(), 3);
         assert_eq!(
             manifest.published_markers,
-            vec![NpcMarker {
-                entity_key: "keeper".into(),
-                x: 100,
-                y: 200,
-                floor: 7,
+            vec![PublishedMarker {
+                marker: NpcMarker {
+                    entity_key: "keeper".into(),
+                    x: 100,
+                    y: 200,
+                    floor: 7,
+                },
+                placement_key: Some("42".into()),
             }]
         );
         let tile = &manifest.tiles.tiles[0];

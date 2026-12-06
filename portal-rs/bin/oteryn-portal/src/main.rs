@@ -451,7 +451,12 @@ async fn run_configured(
             let app = app.merge(oteryn_content::pages::configured_router(db.clone())?);
             let app = app.merge(oteryn_content::events::web::configured_router(db.clone())?);
             let app = app.merge(oteryn_wiki::web::configured_router(db.clone())?);
-            let app = app.merge(oteryn_world::admin::configured_router(db.clone())?);
+            let world_admin = oteryn_world::admin::configured_router(db.clone())?;
+            let world_admin = match oteryn_atlas::web::configured_publication_check() {
+                Some(check) => world_admin.layer(axum::Extension(check)),
+                None => world_admin,
+            };
+            let app = app.merge(world_admin);
             let app = app.merge(oteryn_content::news::configured_router(db.clone())?);
             let app = app.merge(oteryn_content::announcements::configured_router(
                 db.clone(),
