@@ -404,6 +404,9 @@ async fn view_audit(
         .begin()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    rbac::mutation_budget(&mut tx)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     super::integrity_rules::audit(
         &mut tx,
         context,
@@ -896,11 +899,11 @@ async fn sudo(
         .begin()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let authority = state.authorizer();
-    let scopes = control::commands::permissions(op).map_err(|e| status(&e.into()))?;
     rbac::mutation_budget(&mut tx)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let authority = state.authorizer();
+    let scopes = control::commands::permissions(op).map_err(|e| status(&e.into()))?;
     rbac::authorize_mutation(&mut tx, &[], &authority, context, &scopes)
         .await
         .map_err(|e| status(&e.into()))?;
