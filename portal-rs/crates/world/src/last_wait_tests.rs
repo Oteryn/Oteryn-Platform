@@ -122,6 +122,7 @@ async fn postgres_last_wait_grant_expiry_rolls_back_world() -> TestResult {
             )),
             pool,
             enabled: true,
+            pinned_directory: None,
         };
         super::mutate(
             &panel,
@@ -190,6 +191,7 @@ async fn postgres_denied_audit_answers_unavailable_under_a_held_audit_lock() -> 
         )),
         pool: db.pool.clone(),
         enabled: true,
+        pinned_directory: None,
     };
     let started = std::time::Instant::now();
     let result = tokio::time::timeout(

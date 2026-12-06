@@ -130,8 +130,9 @@ impl EntityState {
                            NULL::timestamptz AS modified, NULL::text AS route, NULL::text AS key
                     UNION ALL
                     SELECT 0, 'creatures', '', '/pl/wiki/creatures', '/en/wiki/creatures',
-                           NULL, NULL, NULL
-                    WHERE 'creatures'=ANY($3::text[])
+                           w.updated_at, NULL, NULL
+                    FROM world_versions w
+                    WHERE w.id=$1 AND 'creatures'=ANY($3::text[])
                     UNION ALL
                     SELECT * FROM guides
                     UNION ALL

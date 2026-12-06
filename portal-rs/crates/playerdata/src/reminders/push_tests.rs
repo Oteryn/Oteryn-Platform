@@ -532,7 +532,15 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
     assert!(sender.capture.0.lock().map_err(|_| denied())?.is_empty());
 
     assert_eq!(
-        request(&app, "POST", &cookie, &csrf, ORIGIN, bazaar_subscription(endpoint)).await?,
+        request(
+            &app,
+            "POST",
+            &cookie,
+            &csrf,
+            ORIGIN,
+            bazaar_subscription(endpoint)
+        )
+        .await?,
         StatusCode::NO_CONTENT
     );
     dispatch_due(&reminders, &sender, &|| Ok(true)).await?;
@@ -568,7 +576,15 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
     assert_eq!(subscriptions, 0);
 
     assert_eq!(
-        request(&app, "POST", &cookie, &csrf, ORIGIN, bazaar_subscription(endpoint)).await?,
+        request(
+            &app,
+            "POST",
+            &cookie,
+            &csrf,
+            ORIGIN,
+            bazaar_subscription(endpoint)
+        )
+        .await?,
         StatusCode::NO_CONTENT
     );
     sqlx::query(
@@ -609,7 +625,15 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
     dispatch_due(&reminders, &sender, &|| Ok(true)).await?;
     assert_eq!(sender.capture.0.lock().map_err(|_| denied())?.len(), 3);
     assert_eq!(
-        request(&app, "POST", &cookie, &csrf, ORIGIN, bazaar_subscription(endpoint)).await?,
+        request(
+            &app,
+            "POST",
+            &cookie,
+            &csrf,
+            ORIGIN,
+            bazaar_subscription(endpoint)
+        )
+        .await?,
         StatusCode::NO_CONTENT
     );
     sqlx::query(
@@ -627,7 +651,14 @@ async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
     let (other, other_cookie, other_csrf) = account(pool, 'e').await?;
     let other_endpoint = "https://fcm.googleapis.com/fcm/send/bazaar-gold";
     assert_eq!(
-        request(&app, "POST", &other_cookie, &other_csrf, ORIGIN, bazaar_subscription(other_endpoint))
+        request(
+            &app,
+            "POST",
+            &other_cookie,
+            &other_csrf,
+            ORIGIN,
+            bazaar_subscription(other_endpoint)
+        )
         .await?,
         StatusCode::NO_CONTENT
     );
