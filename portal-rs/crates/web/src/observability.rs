@@ -466,7 +466,7 @@ async fn write_admin_agent_metrics(
     }
     let agents: Vec<(String, f64)> = sqlx::query_as(
         "SELECT agent_id,
-                GREATEST(0, extract(epoch FROM statement_timestamp() - last_seen_at))::float8
+                extract(epoch FROM statement_timestamp() - last_seen_at)::float8
          FROM admin_control_agents WHERE isfinite(last_seen_at)
          ORDER BY agent_id LIMIT 1024",
     )
@@ -512,9 +512,10 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
         Some(
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM admin_control_agents
-             WHERE last_seen_at <= statement_timestamp() - interval '30 seconds'
+             WHERE last_seen_at <= statement_timestamp() - make_interval(secs => $1)
                 OR last_seen_at > statement_timestamp()",
             )
+            .bind(f64::from(admin_agent_lost_after_seconds()))
             .fetch_one(&mut *tx)
             .await?,
         )

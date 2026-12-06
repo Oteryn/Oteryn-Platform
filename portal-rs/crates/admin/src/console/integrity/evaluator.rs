@@ -135,8 +135,8 @@ async fn observe(
     };
     // Use the existing immutable receipt store behind the console's analytics reports.
     // A signed result must correspond to a console-admitted query and its world.
-    let results: Vec<Value> = sqlx::query_scalar(
-        "SELECT a.payload->'result' FROM admin_control_requests r
+    let results: Vec<(Value, Value)> = sqlx::query_as(
+        "SELECT r.params, a.payload->'result' FROM admin_control_requests r
          JOIN admin_control_results a ON a.request_id=r.request_id AND a.agent_id=r.agent_id
          WHERE r.operation='analytics.query' AND r.operation_version=1
           AND r.status='succeeded' AND a.status='succeeded'
@@ -154,6 +154,13 @@ async fn observe(
     .bind(now)
     .fetch_all(&mut **tx)
     .await?;
+    let results: Vec<_> = results
+        .into_iter()
+        .filter_map(|(params, result)| {
+            crate::control::result_schema::analytics_filters_match(&params, &result)
+                .then_some(result)
+        })
+        .collect();
     Ok(analytics(config, &results, eligible_from, now))
 }
 

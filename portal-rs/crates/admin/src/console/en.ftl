@@ -267,6 +267,7 @@ commands-schedule-cancel = Cancel scheduled command
 commands-schedule-approve = Approve schedule
 commands-schedule-game-preview = Game dry-run preview
 commands-schedule-awaiting-preview = Waiting for a Game dry-run preview. Refresh this receipt to check its status.
+commands-schedule-authorization-expired = The requester step-up or the schedule approval expired before execution.
 commands-schedule-disabled = The operation was disabled before execution.
 commands-schedule-scope = A staff member lost the required permission before execution.
 commands-schedule-changed = Game target state or preview inputs changed after approval.

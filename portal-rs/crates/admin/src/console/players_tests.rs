@@ -603,6 +603,12 @@ async fn postgres_http_four_pages_filters_host_and_read_only()
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(count, 1);
+    for (target, expected) in [("access", 2), ("approvals.previews", 1)] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='console.viewed' AND target=$2",
+        ).bind(actor.account).bind(target).fetch_one(&db.pool).await?;
+        assert_eq!(count, expected, "{target}");
+    }
     let metadata = super::super::access::StoredMetadata::new(
         db.pool.clone(),
         Flags { console: true },

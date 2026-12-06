@@ -181,3 +181,18 @@ and rollups. `PORTAL_ADMIN_CONTROL_AGENT_LOST_AFTER_SECONDS` accepts positive
 whole seconds and defaults to 30 when unset or invalid. This threshold is for
 operator visibility. The transport's ownership lease and admission checks
 continue to use their existing rules.
+
+For the Alerts report, an empty signed target is available when exactly one
+connected agent advertises `ops.alerts.list` and has current result authority
+and ownership of its entire registered scope. Platform records the agent and
+owner epoch on admission and delivers the unscoped query only to that session.
+The report resolves continuation cursors from the operator's verified previous
+receipt and preserves the signed target and page limit.
+
+To roll back ADM2 console exposure, disable `OTERYN_ADMIN_CONSOLE`. Disable
+Phase-2 channel delivery by clearing `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS`
+before rolling back code that handles those requests. Keep the applied SQLx
+migration records and the admission, receipt, schedule, and integrity history.
+If a later approved data-removal migration is needed, remove dependent integrity
+evaluations before rule versions and cases, and remove schedules before their
+referenced command intents and requests.

@@ -17,7 +17,18 @@ impl StoredChannel {
         }
     }
 
-    fn phase2_agent_ready(&self, agent: &control::Agent, operation: &str) -> bool {
+    #[cfg(test)]
+    pub(in crate::console) fn with_report_test_authority(
+        mut self,
+        signer: (Arc<signer::KeyRing>, String),
+        binding: crate::control_http::AgentBinding,
+    ) -> Self {
+        self.signer = Some(signer);
+        self.bindings.push(binding);
+        self
+    }
+
+    pub(super) fn phase2_agent_ready(&self, agent: &control::Agent, operation: &str) -> bool {
         agent.connected
             && agent.advertised_operations.iter().any(|entry| {
                 entry.operation == operation
@@ -27,22 +38,40 @@ impl StoredChannel {
             && self.has_result_authority(agent)
     }
 
-    pub(in crate::console) async fn phase2_targets(
-        &self,
-        operation: &str,
-    ) -> Result<Vec<(bool, String)>, Error> {
+    async fn phase2_agents(&self, operation: &str) -> Result<Vec<control::Agent>, Error> {
         if !self.phase2_enabled(operation) || self.signer.is_none() {
             return Ok(vec![]);
         }
-        let agents = self.store.agents().await.map_err(|_| Error::Unavailable)?;
-        let mut targets = std::collections::BTreeSet::new();
-        for agent in &agents {
-            if self.phase2_agent_ready(agent, operation) {
-                targets.extend(agent.served_worlds.iter().map(|id| (false, id.clone())));
-                targets.extend(agent.served_nodes.iter().map(|id| (true, id.clone())));
-            }
+        Ok(self
+            .store
+            .current_channel_agents(&self.pool)
+            .await
+            .map_err(|_| Error::Unavailable)?
+            .into_iter()
+            .filter(|agent| self.phase2_agent_ready(agent, operation))
+            .collect())
+    }
+
+    pub(in crate::console) async fn phase2_targets(
+        &self,
+        operation: &str,
+    ) -> Result<Vec<control::Target>, Error> {
+        let agents = self.phase2_agents(operation).await?;
+        let mut targets = Vec::new();
+        if operation == "ops.alerts.list" && agents.len() == 1 {
+            targets.push(control::Target::default());
         }
-        Ok(targets.into_iter().collect())
+        for agent in agents {
+            targets.extend(agent.served_worlds.into_iter().map(|id| control::Target {
+                world_id: Some(id),
+                ..control::Target::default()
+            }));
+            targets.extend(agent.served_nodes.into_iter().map(|id| control::Target {
+                node_id: Some(id),
+                ..control::Target::default()
+            }));
+        }
+        Ok(targets)
     }
 
     async fn phase2_owner(
@@ -50,45 +79,37 @@ impl StoredChannel {
         operation: &str,
         target: &control::Target,
     ) -> Result<control::Agent, Error> {
-        let (id, node) = match (target.world_id.as_ref(), target.node_id.as_ref()) {
-            (Some(id), None) => (id, false),
-            (None, Some(id)) => (id, true),
+        let selector = match (target.world_id.as_ref(), target.node_id.as_ref()) {
+            (Some(id), None) => Some((id, false)),
+            (None, Some(id)) => Some((id, true)),
+            (None, None) if operation == "ops.alerts.list" => None,
             _ => return Err(Error::Invalid),
         };
-        if id.trim().is_empty()
-            || id.len() > 256
-            || id.chars().any(char::is_control)
-            || target.account_ref.is_some()
+        if selector.is_some_and(|(id, _)| {
+            id.trim().is_empty() || id.len() > 256 || id.chars().any(char::is_control)
+        }) || target.account_ref.is_some()
             || target.character_id.is_some()
         {
             return Err(Error::Invalid);
         }
-        let mut owners: Vec<_> = self
-            .store
-            .agents()
-            .await
-            .map_err(|_| Error::Unavailable)?
+        let mut owners = self
+            .phase2_agents(operation)
+            .await?
             .into_iter()
             .filter(|agent| {
-                if node {
-                    agent.served_nodes.contains(id)
-                } else {
-                    agent.served_worlds.contains(id)
-                }
-            })
-            .collect();
-        owners.sort_unstable_by_key(|agent| std::cmp::Reverse(agent.owner_epoch));
-        match owners.as_slice() {
-            [owner, rest @ ..]
-                if rest
-                    .first()
-                    .is_none_or(|other| other.owner_epoch < owner.owner_epoch)
-                    && self.phase2_agent_ready(owner, operation) =>
-            {
-                Ok(owner.clone())
-            }
-            _ => Err(Error::Unavailable),
+                selector.is_none_or(|(id, node)| {
+                    if node {
+                        agent.served_nodes.contains(id)
+                    } else {
+                        agent.served_worlds.contains(id)
+                    }
+                })
+            });
+        let owner = owners.next().ok_or(Error::Unavailable)?;
+        if owners.next().is_some() {
+            return Err(Error::Unavailable);
         }
+        Ok(owner)
     }
 
     pub(in crate::console) async fn submit_phase2(
@@ -191,13 +212,8 @@ impl StoredChannel {
                 else {
                     return Ok(Phase2Result::Refused);
                 };
-                if operation == "analytics.query"
-                    && receipt.result.0["context"]["world_id"].as_str()
-                        != request.target.0.world_id.as_deref()
-                {
-                    return Ok(Phase2Result::Refused);
-                }
                 Ok(Phase2Result::Succeeded {
+                    target: request.target.0,
                     params: request.params,
                     value: receipt.result.0,
                     completed,

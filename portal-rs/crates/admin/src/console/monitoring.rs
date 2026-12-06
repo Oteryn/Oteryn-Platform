@@ -153,6 +153,7 @@ impl Report {
 pub(super) struct QueryForm {
     _csrf: String,
     target: String,
+    continuation: Option<Uuid>,
     lang: Option<String>,
     range: Option<String>,
     item_type_id: Option<String>,
@@ -296,6 +297,7 @@ struct ReportPage {
     ranges: &'static [&'static str],
     csrf: String,
     poll: Option<String>,
+    continuation: Option<Uuid>,
     last_update: Option<String>,
     table: Option<ResultTable>,
     alerts: bool,
@@ -426,6 +428,7 @@ async fn page<P: Permissions>(
         },
         csrf: String::new(),
         poll: None,
+        continuation: None,
         last_update: None,
         table: None,
         alerts: report == Report::Alerts,
@@ -435,15 +438,24 @@ async fn page<P: Permissions>(
         if let Ok(targets) = console.channel.phase2_targets(report.operation()).await {
             page.targets = targets
                 .into_iter()
-                .filter(|(node, _)| report.accepts_target(*node))
-                .map(|(node, id)| {
-                    (
-                        format!("{}:{id}", if node { "node" } else { "world" }),
-                        format!(
-                            "{} · {id}",
-                            text(language, if node { "report-node" } else { "report-world" })
-                        ),
-                    )
+                .filter_map(|target| {
+                    let selector = target
+                        .node_id
+                        .map(|id| (true, id))
+                        .or_else(|| target.world_id.map(|id| (false, id)));
+                    match selector {
+                        Some((node, id)) if report.accepts_target(node) => Some((
+                            format!("{}:{id}", if node { "node" } else { "world" }),
+                            format!(
+                                "{} · {id}",
+                                text(language, if node { "report-node" } else { "report-world" })
+                            ),
+                        )),
+                        None if report == Report::Alerts => {
+                            Some(("global".to_owned(), text(language, "report-alerts")))
+                        }
+                        _ => None,
+                    }
                 })
                 .collect();
         }
@@ -466,11 +478,29 @@ async fn page<P: Permissions>(
                 Ok(Phase2Result::Unavailable) | Err(_) => page.state = "unavailable",
                 Ok(Phase2Result::Refused) => page.state = "report-refused",
                 Ok(Phase2Result::Succeeded {
+                    target,
                     params,
                     value,
                     completed,
                 }) if report.matches_params(&params) => {
-                    page.apply_result(report, &params, &value, completed)
+                    page.apply_result(report, &params, &value, completed);
+                    if page.table.is_some() {
+                        super::record_console_view(
+                            &console.pool,
+                            actor,
+                            id,
+                            report.id(),
+                            json!(target),
+                        )
+                        .await
+                        .map_err(|_| Error::Unavailable.into_response())?;
+                        if report == Report::Alerts
+                            && alert_cursor(&value).is_some()
+                            && !page.csrf.is_empty()
+                        {
+                            page.continuation = Some(id);
+                        }
+                    }
                 }
                 Ok(Phase2Result::Succeeded { .. }) => page.state = "report-refused",
             }
@@ -484,6 +514,7 @@ pub(super) enum Phase2Result {
     Unavailable,
     Refused,
     Succeeded {
+        target: control::Target,
         params: Value,
         value: Value,
         completed: OffsetDateTime,
@@ -521,6 +552,9 @@ impl ReportPage {
                     }
                 }
                 self.state = match updated {
+                    _ if report == Report::Alerts && alert_cursor(value).is_some() => {
+                        "report-value-partial"
+                    }
                     Some(at) if OffsetDateTime::now_utc() - at < time::Duration::minutes(1) => {
                         "fresh"
                     }
@@ -532,6 +566,10 @@ impl ReportPage {
             Err(_) => self.state = "report-refused",
         }
     }
+}
+
+fn alert_cursor(value: &Value) -> Option<&str> {
+    value["next_cursor"].as_str()
 }
 
 async fn submit<P: Permissions>(
@@ -551,26 +589,53 @@ async fn submit<P: Permissions>(
     if !console.channel.phase2_enabled(report.operation()) {
         return Ok(Redirect::to(&format!("{path}?lang={language}")).into_response());
     }
-    let (kind, id) = form
-        .target
-        .split_once(':')
-        .ok_or_else(|| Error::Invalid.into_response())?;
-    let is_node = match kind {
-        "world" => false,
-        "node" => true,
-        _ => return Err(Error::Invalid.into_response()),
+    let (target, params) = if let Some(previous) = form.continuation {
+        if report != Report::Alerts || previous.get_version_num() != 7 {
+            return Err(Error::Invalid.into_response());
+        }
+        let Phase2Result::Succeeded {
+            target,
+            mut params,
+            value,
+            ..
+        } = console
+            .channel
+            .phase2_result(actor.account, report.operation(), previous)
+            .await
+            .map_err(IntoResponse::into_response)?
+        else {
+            return Err(Error::Unavailable.into_response());
+        };
+        let cursor = alert_cursor(&value).ok_or_else(|| Error::Invalid.into_response())?;
+        params["cursor"] = json!(cursor);
+        (target, params)
+    } else {
+        let target = if report == Report::Alerts && form.target == "global" {
+            control::Target::default()
+        } else {
+            let (kind, id) = form
+                .target
+                .split_once(':')
+                .ok_or_else(|| Error::Invalid.into_response())?;
+            let is_node = match kind {
+                "world" => false,
+                "node" => true,
+                _ => return Err(Error::Invalid.into_response()),
+            };
+            if !report.accepts_target(is_node) {
+                return Err(Error::Invalid.into_response());
+            }
+            control::Target {
+                world_id: (!is_node).then(|| id.to_owned()),
+                node_id: is_node.then(|| id.to_owned()),
+                ..control::Target::default()
+            }
+        };
+        let params = report
+            .params(&form, OffsetDateTime::now_utc())
+            .map_err(IntoResponse::into_response)?;
+        (target, params)
     };
-    if !report.accepts_target(is_node) {
-        return Err(Error::Invalid.into_response());
-    }
-    let target = control::Target {
-        world_id: (!is_node).then(|| id.to_owned()),
-        node_id: is_node.then(|| id.to_owned()),
-        ..control::Target::default()
-    };
-    let params = report
-        .params(&form, OffsetDateTime::now_utc())
-        .map_err(IntoResponse::into_response)?;
     let request = console
         .channel
         .submit_phase2(actor, &session, report.operation(), target, params)

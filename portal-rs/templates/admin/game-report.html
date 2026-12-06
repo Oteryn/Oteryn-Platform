@@ -81,6 +81,15 @@
       {% endif %}
     </dl>
     {% if let Some(url) = poll %}<a class="op-button op-button--secondary" href="{{ url }}">{{ self.tr("poll") }}</a>{% endif %}
+    {% if let Some(previous) = continuation %}
+      <form method="post" action="{{ path }}">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="lang" value="{{ lang }}">
+        <input type="hidden" name="target" value="">
+        <input type="hidden" name="continuation" value="{{ previous }}">
+        <button class="op-button op-button--secondary">{{ self.tr("live-worlds-next") }}</button>
+      </form>
+    {% endif %}
     {% if let Some(result) = table %}
       {% if result.rows.is_empty() %}
         <p>{{ self.tr("report-empty") }}</p>

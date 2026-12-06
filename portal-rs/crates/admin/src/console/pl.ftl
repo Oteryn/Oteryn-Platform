@@ -269,6 +269,7 @@ commands-schedule-cancel = Anuluj zaplanowane polecenie
 commands-schedule-approve = Zatwierdź zaplanowanie
 commands-schedule-game-preview = Podgląd symulacji z gry
 commands-schedule-awaiting-preview = Oczekuje na podgląd symulacji z gry. Odśwież potwierdzenie, aby sprawdzić stan.
+commands-schedule-authorization-expired = Dodatkowe uwierzytelnienie wnioskodawcy lub zatwierdzenie harmonogramu wygasło przed wykonaniem.
 commands-schedule-disabled = Operacja została wyłączona przed wykonaniem.
 commands-schedule-scope = Członek zespołu utracił wymagane uprawnienie przed wykonaniem.
 commands-schedule-changed = Stan celu lub dane podglądu zmieniły się po zatwierdzeniu.

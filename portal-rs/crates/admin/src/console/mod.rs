@@ -648,6 +648,31 @@ struct QueryForm {
 pub(crate) fn text(lang: &str, key: &str) -> String {
     locale::message(lang, key, None, false).unwrap_or_default()
 }
+pub(super) async fn record_console_view(
+    pool: &PgPool,
+    actor: CheckContext,
+    request_id: Uuid,
+    view: &str,
+    scope: serde_json::Value,
+) -> Result<(), rbac::Error> {
+    let mut tx = pool.begin().await?;
+    crate::rbac::mutation_budget(&mut tx).await?;
+    crate::audit::append(
+        &mut tx,
+        crate::audit::Entry {
+            context: crate::audit::AuditContext {
+                actor: Some(actor.account),
+                request_id,
+            },
+            action: "console.viewed",
+            target: view,
+            before: serde_json::Value::Null,
+            after: scope,
+        },
+    )
+    .await?;
+    Ok(tx.commit().await?)
+}
 fn connected(view: &AgentView, op: Operation, now: SystemTime) -> bool {
     view.owner_epoch > 0
         && view.current_owner
@@ -816,7 +841,22 @@ async fn render<P: Permissions, C: Channel>(
         } else {
             None
         };
+        let request_id = view
+            .as_ref()
+            .and_then(|view| view.result.as_ref())
+            .map(|result| result.request_id);
         let section = game_section(language, context.account, &q, *op, view, SystemTime::now());
+        if let (Some(request_id), Some(_)) = (request_id, &section.observed_at) {
+            record_console_view(
+                &s.pool,
+                context,
+                request_id,
+                op.name(),
+                serde_json::json!({"agent": q.agent, "target": q.target}),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
         sections.push(section);
     }
     if operations.contains(&Operation::Overview) {
@@ -829,15 +869,44 @@ async fn render<P: Permissions, C: Channel>(
             .await
             .is_ok()
         {
-            sections.push(dashboard::section(&s.pool, language).await);
+            let section = dashboard::section(&s.pool, language).await;
+            if section.state == text(language, "fresh") {
+                record_console_view(
+                    &s.pool,
+                    context,
+                    Uuid::now_v7(),
+                    "dashboard.metrics",
+                    serde_json::Value::Null,
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            }
+            sections.push(section);
         }
         if auth
             .check(context, Permission::ReadPlayerdataBindingAlerts)
             .await
             .is_ok()
         {
-            sections.push(alerts::section(&s.pool, language).await);
-            sections.push(character_creation::section(&s.pool, language).await);
+            let alarms = alerts::section(&s.pool, language).await;
+            let creation = character_creation::section(&s.pool, language).await;
+            for (view, section) in [
+                ("dashboard.binding_alerts", alarms),
+                ("dashboard.character_creation", creation),
+            ] {
+                if section.state == text(language, "fresh") {
+                    record_console_view(
+                        &s.pool,
+                        context,
+                        Uuid::now_v7(),
+                        view,
+                        serde_json::Value::Null,
+                    )
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                }
+                sections.push(section);
+            }
         }
     }
     let mut nav = navigation(&s.permissions, context, language).await;
@@ -930,7 +999,7 @@ async fn render<P: Permissions, C: Channel>(
         note: text(language, "note"),
         csrf,
         agent: q.agent.unwrap_or_default(),
-        world_ops: (op == Operation::Worlds
+        world_ops: (op == Operation::World
             && q.target.is_some()
             && crate::control::Config::from_env().enabled)
             .then(|| text(language, "world-ops-title")),

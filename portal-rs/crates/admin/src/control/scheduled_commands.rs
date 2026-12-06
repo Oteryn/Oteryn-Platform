@@ -261,6 +261,15 @@ impl Commands {
             }
             Err(e) => return Err(e.into()),
         };
+        let evidence = &intent.requester_evidence.as_ref().ok_or(Error::Conflict)?.0;
+        if !fresh_phase2_authorization(
+            op.minimum,
+            evidence,
+            std::slice::from_ref(&approval),
+            db_now(&mut tx).await?,
+        ) {
+            return reconfirm(tx, &intent, "commands-schedule-authorization-expired").await;
+        }
         let auth = self.authorizer();
         for account in [approver, requester] {
             for scope in permissions(op)? {
