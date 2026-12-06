@@ -1801,8 +1801,9 @@ async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::erro
         not_after: now + 3600,
     };
     let mut keys = signer::KeyRing::new(true);
+    let key_id = "platform-admin-signer-3";
     keys.add(signer::AdminKey::new(
-        "drain-test".into(),
+        key_id.into(),
         ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
         validity,
     )?)?;
@@ -1811,7 +1812,7 @@ async fn exercise_drain_authority(pool: &PgPool) -> Result<(), Box<dyn std::erro
     let mut service = Commands::new(
         pool.clone(),
         store.clone(),
-        Some((std::sync::Arc::new(keys), "drain-test".into())),
+        Some((std::sync::Arc::new(keys), key_id.into())),
         true,
     );
     let agent = AgentHello {
