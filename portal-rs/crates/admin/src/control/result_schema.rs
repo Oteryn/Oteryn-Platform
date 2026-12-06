@@ -1,5 +1,5 @@
 //! ADM-01 receipts selected by the stored operation and version.
-use super::catalog::{ECONOMY_QUERIES, GAME_OPERATIONS};
+use super::catalog::{ECONOMY_QUERIES, GAME_OPERATIONS, GameOperation};
 use super::{signer, store};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::LazyLock};
@@ -15,14 +15,23 @@ static ENVELOPE: LazyLock<Option<jsonschema::Validator>> = LazyLock::new(|| {
 
 type Validators = HashMap<(&'static str, Option<&'static str>), jsonschema::Validator>;
 
-static V1: LazyLock<Option<Validators>> = LazyLock::new(|| {
+static V1: LazyLock<Option<Validators>> =
+    LazyLock::new(|| operation_schemas(|op| op.result_schema, |query| query.result_schema));
+
+static PARAMS: LazyLock<Option<Validators>> =
+    LazyLock::new(|| operation_schemas(|op| op.params_schema, |query| query.params_schema));
+
+fn operation_schemas(
+    operation_schema: impl Fn(&GameOperation) -> &'static str,
+    named_schema: impl Fn(&super::catalog::EconomyQuery) -> &'static str,
+) -> Option<Validators> {
     GAME_OPERATIONS
         .iter()
-        .map(|op| ((op.name, None), op.result_schema))
+        .map(|op| ((op.name, None), operation_schema(op)))
         .chain(
             ECONOMY_QUERIES
                 .iter()
-                .map(|query| (("analytics.query", Some(query.id)), query.result_schema)),
+                .map(|query| (("analytics.query", Some(query.id)), named_schema(query))),
         )
         .map(|(key, schema)| {
             let mut schema = serde_json::from_str(schema).ok()?;
@@ -31,7 +40,40 @@ static V1: LazyLock<Option<Validators>> = LazyLock::new(|| {
             Some((key, validator))
         })
         .collect()
-});
+}
+
+pub(super) fn has_phase2_schemas(operation: &str) -> bool {
+    let has_pair = |query_id| {
+        PARAMS
+            .as_ref()
+            .is_some_and(|schemas| schemas.contains_key(&(operation, query_id)))
+            && V1
+                .as_ref()
+                .is_some_and(|schemas| schemas.contains_key(&(operation, query_id)))
+    };
+    has_pair(None)
+        && (operation != "analytics.query"
+            || ECONOMY_QUERIES.iter().all(|query| has_pair(Some(query.id))))
+}
+
+pub(super) fn query_form<'a>(operation: &str, params: &'a Value) -> Option<&'a str> {
+    (operation == "analytics.query")
+        .then(|| params.get("query_id").and_then(Value::as_str))
+        .flatten()
+}
+
+pub(super) fn valid_phase2_params(operation: &str, params: &Value) -> bool {
+    let form = query_form(operation, params);
+    (operation != "analytics.query" || form.is_some())
+        && PARAMS.as_ref().is_some_and(|schemas| {
+            schemas
+                .get(&(operation, None))
+                .is_some_and(|schema| schema.is_valid(params))
+                && schemas
+                    .get(&(operation, form))
+                    .is_some_and(|schema| schema.is_valid(params))
+        })
+}
 
 // The generated schema uses format annotations for Rust integer widths.
 // JSON Schema treats these as annotations, so add their numeric constraints.
@@ -90,11 +132,20 @@ pub(crate) fn valid_receipt(
     payload: &Value,
     now: OffsetDateTime,
 ) -> bool {
+    qualified_read(request) && valid_operation_receipt(request, result, payload, now)
+}
+
+/// Call only after qualifying the operation against the transport policy.
+pub(super) fn valid_operation_receipt(
+    request: &store::Request,
+    result: &signer::ResultEnvelope,
+    payload: &Value,
+    now: OffsetDateTime,
+) -> bool {
     use signer::Status::*;
-    if !qualified_read(request)
-        || result.request_id != request.request_id
+    if result.request_id != request.request_id
         || result.admin_operation_id != request.admin_operation_id
-        || result.dry_run_preview.is_some()
+        || result.dry_run_preview.is_some() != (request.dry_run && result.status == Succeeded)
         || !ENVELOPE
             .as_ref()
             .is_some_and(|schema| schema.is_valid(payload))
@@ -115,12 +166,20 @@ pub(crate) fn valid_receipt(
             result.error.is_none()
                 && result.progress.is_none()
                 && completed.is_some_and(|at| at < request.expires_at)
-                && valid_success(
-                    &request.operation,
-                    request.operation_version,
-                    &result.result.0,
-                )
-                && matches_detail_target(&request.operation, &request.target.0, &result.result.0)
+                && if request.dry_run {
+                    result.result.0.is_null()
+                } else {
+                    valid_operation_result(
+                        &request.operation,
+                        request.operation_version,
+                        &request.params,
+                        &result.result.0,
+                    ) && matches_detail_target(
+                        &request.operation,
+                        &request.target.0,
+                        &result.result.0,
+                    )
+                }
         }
         Accepted | InProgress => {
             result.error.is_none()
@@ -141,6 +200,21 @@ pub(crate) fn valid_receipt(
                 && (matches!(result.status, Expired | Cancelled) || result.error.is_some())
         }
     }
+}
+
+pub(super) fn valid_operation_result(
+    operation: &str,
+    version: i32,
+    params: &Value,
+    result: &Value,
+) -> bool {
+    if operation != "analytics.query" {
+        return valid_success(operation, version, result);
+    }
+    query_form(operation, params).is_some_and(|form| {
+        result.get("query_id").and_then(Value::as_str) == Some(form)
+            && valid_payload(operation, version, Some(form), result)
+    })
 }
 
 // Game reports completion in whole seconds. Legacy Platform queries could

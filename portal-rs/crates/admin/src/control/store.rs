@@ -1,6 +1,9 @@
+use super::{catalog, result_schema, signer};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Row, types::time::OffsetDateTime};
+use time::{Duration, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 macro_rules! text_enum {
@@ -79,6 +82,42 @@ impl Config {
     }
 }
 
+/// Explicit opt-in for pinned phase-2 operation names.
+#[derive(Debug, Clone, Default)]
+pub struct Phase2Allowlist(Vec<String>);
+
+impl Phase2Allowlist {
+    pub fn new(operations: Vec<String>) -> Result<Self, Error> {
+        if operations.iter().any(|name| {
+            super::catalog::phase2_operation(name).is_none()
+                || !super::result_schema::has_phase2_schemas(name)
+        }) {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self(operations))
+    }
+
+    pub fn from_env() -> Result<Self, Error> {
+        match std::env::var("PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS") {
+            Ok(raw) => Self::new(serde_json::from_str(&raw).map_err(|_| Error::InvalidInput)?),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(std::env::VarError::NotUnicode(_)) => Err(Error::InvalidInput),
+        }
+    }
+
+    pub(super) fn operation(
+        &self,
+        name: &str,
+        version: i32,
+    ) -> Option<&'static super::catalog::GameOperation> {
+        if version == super::catalog::PHASE2_VERSION && self.0.iter().any(|op| op == name) {
+            super::catalog::phase2_operation(name)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("admin control is disabled")]
@@ -152,8 +191,8 @@ pub struct Agent {
     pub connected: bool,
 }
 
-/// Configured result authority and scope for the ratified read transport.
-pub(crate) struct ReadDelivery<'a> {
+/// Configured result authority and scope for the ratified agent channel.
+pub(crate) struct ChannelDelivery<'a> {
     pub worlds: &'a [String],
     pub nodes: &'a [String],
     pub validity: super::signer::Validity,
@@ -253,10 +292,24 @@ pub struct Filter {
 pub struct Store {
     pool: PgPool,
     config: Config,
+    phase2: Phase2Allowlist,
 }
 impl Store {
     pub fn new(pool: PgPool, config: Config) -> Self {
-        Self { pool, config }
+        Self {
+            pool,
+            config,
+            phase2: Phase2Allowlist::default(),
+        }
+    }
+
+    pub fn with_phase2_allowlist(mut self, phase2: Phase2Allowlist) -> Self {
+        self.phase2 = phase2;
+        self
+    }
+
+    pub(super) fn phase2(&self) -> &Phase2Allowlist {
+        &self.phase2
     }
     pub(crate) fn enabled(&self) -> Result<(), Error> {
         if self.config.enabled {
@@ -363,6 +416,119 @@ impl Store {
         Ok(())
     }
 
+    /// Sign and enqueue an authorized phase-2 intent. The caller supplies the
+    /// authenticated actor and policy evidence. Delivery still checks the
+    /// current agent registration, scope, and existing high-risk evidence gate.
+    pub async fn enqueue_phase2(
+        &self,
+        mut envelope: signer::RequestEnvelope,
+        approvals: Vec<Approval>,
+        keys: &signer::KeyRing,
+        key_id: &str,
+    ) -> Result<Request, Error> {
+        self.enabled()?;
+        let version = i32::try_from(envelope.operation_version).map_err(|_| Error::InvalidInput)?;
+        let operation = self
+            .phase2
+            .operation(&envelope.operation, version)
+            .ok_or(Error::Disabled)?;
+        let form = result_schema::query_form(operation.name, &envelope.params.0);
+        let minimum = catalog::ECONOMY_QUERIES
+            .iter()
+            .find(|query| Some(query.id) == form)
+            .filter(|_| operation.name == "analytics.query")
+            .map_or(operation.minimum, |query| query.minimum);
+        if envelope.kind != operation.kind
+            || envelope.risk_class < minimum
+            || envelope.actor.permission != operation.permission
+            || !result_schema::valid_phase2_params(operation.name, &envelope.params.0)
+            || (envelope.kind == signer::Kind::Query && envelope.dry_run)
+            || (envelope.kind == signer::Kind::Command && envelope.reason.is_none())
+            || envelope.approvals.len() != approvals.len()
+            || !envelope
+                .approvals
+                .iter()
+                .zip(&approvals)
+                .all(|(wire, stored)| {
+                    wire.approval_id == stored.approval_id.to_string()
+                        && wire.admin_id == stored.approver.to_string()
+                        && OffsetDateTime::parse(&wire.approved_at, &Rfc3339).ok()
+                            == Some(stored.approved_at)
+                        && stored.decision == Decision::Approved
+                })
+        {
+            return Err(Error::InvalidInput);
+        }
+
+        let mut tx = self.pool.begin().await?;
+        crate::rbac::mutation_budget(&mut tx).await?;
+        let now: OffsetDateTime =
+            sqlx::query_scalar("SELECT date_trunc('second', clock_timestamp())")
+                .fetch_one(&mut *tx)
+                .await?;
+        let expires_at = now + Duration::seconds(60);
+        envelope.issued_at = now.format(&Rfc3339).map_err(|_| Error::InvalidInput)?;
+        envelope.expires_at = expires_at
+            .format(&Rfc3339)
+            .map_err(|_| Error::InvalidInput)?;
+        let nonce = envelope.request_id.as_bytes().to_vec();
+        envelope.nonce = URL_SAFE_NO_PAD.encode(&nonce);
+        keys.sign(&mut envelope, key_id, now.unix_timestamp())
+            .map_err(|_| Error::InvalidInput)?;
+        let input = NewRequest {
+            params_digest: signer::params_digest(&envelope.params)
+                .map_err(|_| Error::InvalidInput)?
+                .to_vec(),
+            canonical_envelope: signer::adm_x1_signing_bytes(&envelope)
+                .map_err(|_| Error::InvalidInput)?,
+            signature: URL_SAFE_NO_PAD
+                .decode(&envelope.signature)
+                .map_err(|_| Error::InvalidInput)?,
+            request_id: envelope.request_id,
+            admin_operation_id: envelope.admin_operation_id,
+            operation: envelope.operation,
+            operation_version: version,
+            kind: match envelope.kind {
+                signer::Kind::Query => Kind::Query,
+                signer::Kind::Command => Kind::Command,
+            },
+            target: Target {
+                world_id: envelope.target.world_id,
+                node_id: envelope.target.node_id,
+                character_id: envelope.target.character_id,
+                account_ref: envelope.target.account_ref,
+            },
+            params: envelope.params.0,
+            dry_run: envelope.dry_run,
+            risk_class: match envelope.risk_class {
+                signer::RiskClass::R0 => RiskClass::R0,
+                signer::RiskClass::R1 => RiskClass::R1,
+                signer::RiskClass::R2 => RiskClass::R2,
+                signer::RiskClass::R3 => RiskClass::R3,
+                signer::RiskClass::R4 => RiskClass::R4,
+            },
+            actor: envelope
+                .actor
+                .admin_id
+                .parse()
+                .map_err(|_| Error::InvalidInput)?,
+            reason: envelope
+                .reason
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|_| Error::InvalidInput)?
+                .unwrap_or_else(|| serde_json::json!({})),
+            approvals,
+            issued_at: now,
+            expires_at,
+            nonce,
+            signer_key_id: envelope.signer_key_id,
+        };
+        let request = self.insert_request(&mut tx, &input, true).await?;
+        tx.commit().await?;
+        Ok(request)
+    }
+
     pub async fn enqueue(&self, input: &NewRequest) -> Result<Request, Error> {
         self.enabled()?;
         validate_request(input)?;
@@ -378,6 +544,15 @@ impl Store {
         input: &NewRequest,
     ) -> Result<Request, Error> {
         self.enabled()?;
+        self.insert_request(tx, input, false).await
+    }
+
+    async fn insert_request(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        input: &NewRequest,
+        phase2: bool,
+    ) -> Result<Request, Error> {
         validate_request(input)?;
         let inserted: Option<Request> = sqlx::query_as(
             "INSERT INTO admin_control_requests (request_id, admin_operation_id, operation, operation_version,
@@ -408,6 +583,19 @@ impl Store {
                 None,
             )
             .await?;
+            // Record admission atomically with the signed request. The channel
+            // requires this event before it can deliver a phase-2 operation.
+            if phase2 {
+                sqlx::query(
+                    "INSERT INTO audit_log (actor,action,target,before,after,request_id)
+                    VALUES ($1,'admin.control.phase2.signed',$2,'null','null',$3)",
+                )
+                .bind(input.actor)
+                .bind(input.request_id.to_string())
+                .bind(input.request_id)
+                .execute(&mut **tx)
+                .await?;
+            }
             request
         } else {
             let existing: Request =
@@ -416,7 +604,8 @@ impl Store {
                     .fetch_optional(&mut **tx)
                     .await?
                     .ok_or(Error::Conflict)?;
-            if existing.params_digest != input.params_digest
+            if (phase2 && !phase2_signed(tx, existing.request_id).await?)
+                || existing.params_digest != input.params_digest
                 || existing.params != input.params
                 || existing.operation != input.operation
                 || existing.operation_version != input.operation_version
@@ -538,12 +727,12 @@ impl Store {
         self.claim_pending_in_scope(agent, epoch, limit, None).await
     }
 
-    pub(crate) async fn claim_read_queries(
+    pub(crate) async fn claim_channel(
         &self,
         agent: &str,
         epoch: i64,
         limit: u32,
-        scope: ReadDelivery<'_>,
+        scope: ChannelDelivery<'_>,
     ) -> Result<Vec<Request>, Error> {
         self.claim_pending_in_scope(agent, epoch, limit, Some(scope))
             .await
@@ -554,7 +743,7 @@ impl Store {
         agent: &str,
         epoch: i64,
         limit: u32,
-        scope: Option<ReadDelivery<'_>>,
+        scope: Option<ChannelDelivery<'_>>,
     ) -> Result<Vec<Request>, Error> {
         self.enabled()?;
         if !bounded(agent, 128) || epoch <= 0 || !(1..=32).contains(&limit) {
@@ -581,11 +770,16 @@ impl Store {
                 WHERE a.agent_id=$1 AND a.owner_epoch=$2 AND r.status='queued'
                 AND r.issued_at <= clock_timestamp() AND r.expires_at > clock_timestamp()
                 AND ($6::text[] IS NULL OR (
-                    r.kind='query' AND r.operation_version=1 AND NOT r.dry_run
-                    AND r.operation=ANY($6)
-                    AND a.served_worlds <@ $7::text[] AND a.served_nodes <@ $8::text[]
+                    a.served_worlds <@ $7::text[] AND a.served_nodes <@ $8::text[]
                     AND floor(extract(epoch FROM clock_timestamp())) >= $9::bigint
                     AND floor(extract(epoch FROM clock_timestamp())) < $10::bigint))
+                AND CASE WHEN EXISTS (
+                    SELECT 1 FROM audit_log signed WHERE signed.request_id=r.request_id
+                    AND signed.action='admin.control.phase2.signed'
+                ) THEN $6 IS NOT NULL AND r.operation_version=$12 AND r.operation=ANY($11)
+                  ELSE ($6::text[] IS NULL OR (r.kind='query' AND r.operation_version=1
+                        AND NOT r.dry_run AND r.operation=ANY($6)))
+                  END
                 AND (r.risk_class NOT IN ('R3','R4') OR EXISTS (SELECT 1 FROM audit_log e
                     WHERE e.request_id=r.request_id AND e.action='admin.control.evidence.attached'))
                 AND a.advertised_operations @> jsonb_build_array(jsonb_build_object(
@@ -636,6 +830,8 @@ impl Store {
         .bind(scope.as_ref().map(|scope| scope.nodes))
         .bind(scope.as_ref().map(|scope| scope.validity.not_before))
         .bind(scope.as_ref().map(|scope| scope.validity.not_after))
+        .bind(&self.phase2.0)
+        .bind(super::catalog::PHASE2_VERSION)
         .fetch_all(&mut *tx)
         .await?;
         // The delivery epoch binds later results to this delivery session.
@@ -717,6 +913,32 @@ impl Store {
         let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut **tx)
             .await?;
+        if catalog::phase2_operation(&request.operation).is_some()
+            && phase2_signed(tx, request.request_id).await?
+        {
+            self.phase2
+                .operation(&request.operation, request.operation_version)
+                .ok_or(Error::Disabled)?;
+            if delivery_epoch(tx, &input.agent_id, input.request_id).await? != epoch {
+                return Err(Error::Unavailable);
+            }
+            let receipt: signer::ResultEnvelope =
+                serde_json::from_value(input.payload.clone()).map_err(|_| Error::InvalidInput)?;
+            if receipt.agent_id != input.agent_id
+                || Status::from(receipt.status) != input.status
+                || receipt.game_ledger_id != input.game_ledger_id
+                || receipt.error.as_ref().map(|error| &error.code) != input.error_code.as_ref()
+                || !result_schema::valid_operation_receipt(&request, &receipt, &input.payload, now)
+            {
+                return Err(Error::InvalidInput);
+            }
+            let retry = sqlx::query_as("SELECT * FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3")
+                .bind(input.request_id).bind(&input.agent_id).bind(&input.payload)
+                .fetch_optional(&mut **tx).await?;
+            if let Some(result) = retry {
+                return Ok(result);
+            }
+        }
         let mut reconcile = (request.status == Status::Expired
             && request.delivered_at.is_some()
             && input.status == Status::Expired)
@@ -1058,3 +1280,27 @@ fn completed_before_expiry(request: &Request, input: &NewResult, now: OffsetDate
 #[cfg(test)]
 #[path = "store_late_tests.rs"]
 mod late_tests;
+
+/// The owner epoch recorded when this agent claimed the request. Only that
+/// delivery session may report on it; a later epoch, even of the same agent,
+/// or a request it never claimed is superseded.
+pub(super) async fn delivery_epoch(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    agent: &str,
+    id: Uuid,
+) -> Result<i64, Error> {
+    let epochs: Vec<i64> = sqlx::query_scalar("SELECT (t.after->>'owner_epoch')::bigint FROM admin_control_requests r JOIN audit_log t ON t.request_id=r.request_id AND t.action='admin.control.transition' AND t.after->>'status'='delivered' AND t.after ? 'owner_epoch' WHERE r.request_id=$1 AND r.agent_id=$2 LIMIT 2")
+        .bind(id).bind(agent).fetch_all(&mut **tx).await?;
+    match epochs.as_slice() {
+        [epoch] => Ok(*epoch),
+        _ => Err(Error::Unavailable),
+    }
+}
+
+pub(super) async fn phase2_signed(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1 AND action='admin.control.phase2.signed')")
+        .bind(id).fetch_one(&mut **tx).await?)
+}

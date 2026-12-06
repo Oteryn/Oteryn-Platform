@@ -260,6 +260,16 @@ macro_rules! economy_queries {
     };
 }
 
+/// The phase and wire version are independent. The pinned phase-2 vectors
+/// all use wire version 1.
+pub(super) const PHASE2_VERSION: i32 = 1;
+
+pub(super) fn phase2_operation(name: &str) -> Option<&'static GameOperation> {
+    GAME_OPERATIONS
+        .iter()
+        .find(|op| op.phase == 2 && op.name == name)
+}
+
 /// Named forms of `analytics.query` from the pinned Game `phase2.rs`.
 pub const ECONOMY_QUERIES: &[EconomyQuery] = economy_queries! {
     "gold_sources_sinks", R0;
