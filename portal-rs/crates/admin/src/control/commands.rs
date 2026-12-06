@@ -18,6 +18,8 @@ pub(crate) enum CommandError {
     Expired,
     #[error("access refused")]
     Denied,
+    #[error("command unavailable ({0})")]
+    Unavailable(&'static str),
     #[error(transparent)]
     Store(#[from] Error),
     #[error(transparent)]
@@ -46,6 +48,7 @@ pub(crate) struct Commands {
     pub store: Store,
     pub signer: Option<(std::sync::Arc<signer::KeyRing>, String)>,
     enabled: bool,
+    require_live_agent: bool,
 }
 
 impl Commands {
@@ -60,7 +63,29 @@ impl Commands {
             store,
             signer,
             enabled,
+            require_live_agent: false,
         }
+    }
+
+    pub(crate) fn with_live_agent_requirement(mut self) -> Self {
+        self.require_live_agent = true;
+        self
+    }
+
+    async fn check_live_agent(
+        &self,
+        tx: &mut Tx<'_>,
+        op: &catalog::GameOperation,
+        target: &Target,
+    ) -> Result<(), CommandError> {
+        if self.require_live_agent {
+            ownership_lock(tx, true).await?;
+            let agents = self.store.agents_in(&mut **tx).await?;
+            if let Some(reason) = self.disabled_reason(op, &agents, Some(target)) {
+                return Err(CommandError::Unavailable(reason));
+            }
+        }
+        Ok(())
     }
 
     pub fn enabled(&self) -> Result<(), Error> {
@@ -75,8 +100,90 @@ impl Commands {
         self.store
             .phase2()
             .operation(name, catalog::PHASE2_VERSION)
-            .filter(|op| op.kind == signer::Kind::Command && op.minimum <= signer::RiskClass::R3)
+            .filter(|op| {
+                op.kind == signer::Kind::Command
+                    && op.minimum <= signer::RiskClass::R3
+                    && op.name != "sanction.ban.account"
+            })
             .ok_or(Error::Disabled)
+    }
+
+    pub(crate) fn disabled_reason(
+        &self,
+        op: &catalog::GameOperation,
+        agents: &[super::Agent],
+        target: Option<&Target>,
+    ) -> Option<&'static str> {
+        if op.name == "sanction.ban.account" {
+            return Some("commands-platform-account");
+        }
+        if self.operation(op.name).is_err() {
+            return Some("commands-not-allowlisted");
+        }
+        if self.signer.is_none() {
+            return Some("commands-signer-unavailable");
+        }
+        let offered = |agent: &super::Agent| {
+            agent.connected
+                && agent.advertised_operations.iter().any(|entry| {
+                    entry.operation == op.name
+                        && entry.operation_version == catalog::PHASE2_VERSION
+                        && entry.kind == super::Kind::Command
+                })
+        };
+        let owner_offers = |target: &Target| {
+            let matches = |agent: &super::Agent| {
+                target
+                    .world_id
+                    .as_ref()
+                    .is_none_or(|id| agent.served_worlds.contains(id))
+                    && target
+                        .node_id
+                        .as_ref()
+                        .is_none_or(|id| agent.served_nodes.contains(id))
+            };
+            agents.iter().any(|agent| {
+                matches(agent)
+                    && offered(agent)
+                    && !agents.iter().any(|other| {
+                        other.agent_id != agent.agent_id
+                            && other.owner_epoch >= agent.owner_epoch
+                            && (target
+                                .world_id
+                                .as_ref()
+                                .is_some_and(|id| other.served_worlds.contains(id))
+                                || target
+                                    .node_id
+                                    .as_ref()
+                                    .is_some_and(|id| other.served_nodes.contains(id)))
+                    })
+            })
+        };
+        let available = target.map_or_else(
+            || {
+                agents.iter().filter(|agent| offered(agent)).any(|agent| {
+                    let world = op.name != "node.drain"
+                        && agent.served_worlds.iter().any(|id| {
+                            owner_offers(&Target {
+                                world_id: Some(id.clone()),
+                                ..Default::default()
+                            })
+                        });
+                    let node = matches!(op.name, "node.drain" | "ops.alerts.ack")
+                        && agent.served_nodes.iter().any(|id| {
+                            owner_offers(&Target {
+                                node_id: Some(id.clone()),
+                                ..Default::default()
+                            })
+                        });
+                    world || node
+                })
+            },
+            |target| {
+                (target.world_id.is_some() || target.node_id.is_some()) && owner_offers(target)
+            },
+        );
+        (!available).then_some("commands-agent-unavailable")
     }
 
     pub fn authorizer(&self) -> rbac::Authorizer<web::PortalIdentity> {
@@ -105,6 +212,7 @@ impl Commands {
         rbac::mutation_budget(&mut tx).await?;
         rbac::authorize_mutation(&mut tx, &[], &self.authorizer(), context, &permissions(op)?)
             .await?;
+        self.check_live_agent(&mut tx, op, &target).await?;
         sqlx::query(
             "INSERT INTO admin_control_command_intents (id,requester,operation,target,params)
             VALUES ($1,$2,$3,$4,$5)",
@@ -175,6 +283,7 @@ impl Commands {
         if intent.created_at + Duration::minutes(15) <= now {
             return Err(CommandError::Expired);
         }
+        self.check_live_agent(&mut tx, op, &intent.target.0).await?;
         let approval = match action {
             Action::Confirm(reason) => {
                 sqlx::query("UPDATE admin_control_command_intents SET reason=$2,requester_evidence=$3 WHERE id=$1")
@@ -446,9 +555,11 @@ fn validate_reason(reason: &signer::Reason, params: &Value) -> Result<(), Error>
         || reason.ticket_ref.as_ref().is_some_and(|v| {
             v.trim().is_empty() || v.len() > 128 || v.chars().any(char::is_control)
         })
-        || params
-            .get("reason_code")
-            .is_some_and(|v| v.as_str() != Some(&reason.code))
+        || params.get("reason_code").is_some_and(|v| {
+            v.as_str() != Some(&reason.code)
+                && v.as_u64()
+                    .is_none_or(|code| code.to_string() != reason.code)
+        })
     {
         return Err(Error::InvalidInput);
     }

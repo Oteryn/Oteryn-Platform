@@ -8,21 +8,22 @@ use crate::control::{
 use axum::extract::{DefaultBodyLimit, Path};
 use oteryn_web::ratelimit::{ClientSource, Keys, NamedPolicy, RateLimiter};
 
+mod typed;
+
 type CommandResponse = Result<Response, StatusCode>;
 const ROOT: &str = "/console/commands";
 
 pub(super) fn routes(enabled: bool, pool: PgPool, channel: &StoredChannel) -> Router {
     Router::new()
+        .merge(typed::routes())
         .route(ROOT, get(index).post(preview))
         .route("/console/commands/{id}", get(detail).post(advance))
         .route("/console/commands/{id}/sudo", axum::routing::post(sudo))
         .layer(DefaultBodyLimit::max(256 * 1024))
-        .with_state(Commands::new(
-            pool,
-            channel.store.clone(),
-            channel.signer.clone(),
-            enabled,
-        ))
+        .with_state(
+            Commands::new(pool, channel.store.clone(), channel.signer.clone(), enabled)
+                .with_live_agent_requirement(),
+        )
 }
 
 pub(super) async fn visible(pool: &PgPool, context: CheckContext) -> bool {
@@ -78,6 +79,7 @@ struct Choice {
     name: &'static str,
     risk: String,
     enabled: bool,
+    reason: Option<&'static str>,
 }
 
 #[derive(Template)]
@@ -146,23 +148,43 @@ async fn index(
     let auth = state.authorizer();
     let mut choices = Vec::new();
     let mut operation = None;
+    let agents = state
+        .store
+        .agents()
+        .await
+        .map_err(|error| status(&error.into()))?;
     for op in control::commands::definitions() {
         if !can_access(&auth, context, op).await {
             continue;
         }
-        let enabled = state.operation(op.name).is_ok();
-        if enabled && query.operation.as_deref() == Some(op.name) {
+        let reason = state.disabled_reason(op, &agents, None);
+        if reason.is_none() && query.operation.as_deref() == Some(op.name) {
             operation = Some(op);
         }
         choices.push(Choice {
             name: op.name,
             risk: format!("{:?}", op.minimum),
-            enabled,
+            enabled: reason.is_none(),
+            reason,
         });
     }
     if choices.is_empty() {
         return Err(StatusCode::FORBIDDEN);
     }
+    if query
+        .operation
+        .as_deref()
+        .is_some_and(|name| !choices.iter().any(|choice| choice.name == name))
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    view_audit(
+        &state,
+        context,
+        "console.command.form_viewed",
+        operation.map_or("commands", |op| op.name),
+    )
+    .await?;
     let schema = operation.map_or_else(String::new, |op| op.params_schema.to_owned());
     Ok(oteryn_web::render(&Index {
         lang: language,
@@ -199,11 +221,32 @@ async fn preview(
         character_id: nonempty(form.character_id),
         account_ref: nonempty(form.account_ref),
     };
-    let lang = query.language(&headers);
-    match state
-        .preview(context, &form.operation, target, &form.params)
-        .await
-    {
+    submit_preview(
+        state,
+        context,
+        form.operation,
+        target,
+        form.params,
+        query.language(&headers),
+    )
+    .await
+}
+
+async fn submit_preview(
+    state: Commands,
+    context: CheckContext,
+    operation: String,
+    target: control::Target,
+    params: String,
+    lang: &'static str,
+) -> CommandResponse {
+    let op = state
+        .operation(&operation)
+        .map_err(|error| status(&error.into()))?;
+    if !can_access(&state.authorizer(), context, op).await {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    match state.preview(context, &operation, target, &params).await {
         Ok(id) => Ok(receipt_redirect(id, lang)),
         Err(error) => Ok(locale::error_page(
             lang,
@@ -211,6 +254,31 @@ async fn preview(
             text(lang, error_key(&error)),
         )),
     }
+}
+
+async fn view_audit(
+    state: &Commands,
+    context: CheckContext,
+    action: &str,
+    target: &str,
+) -> Result<(), StatusCode> {
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    super::integrity::audit(
+        &mut tx,
+        context,
+        action,
+        target,
+        serde_json::Value::Null,
+        serde_json::Value::Null,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
 fn nonempty(value: Option<String>) -> Option<String> {
@@ -259,8 +327,22 @@ async fn render_detail(
     let (intent, op) = access(&state, context, id).await?;
     let requester = intent.requester == context.account;
     let fresh = intent.created_at + time::Duration::minutes(15) > time::OffsetDateTime::now_utc();
-    let can_confirm = fresh && requester && intent.reason.is_none();
-    let can_approve = fresh && !requester && intent.dispatched.is_none() && intent.reason.is_some();
+    let disabled = if fresh && intent.dispatched.is_none() {
+        let agents = state
+            .store
+            .agents()
+            .await
+            .map_err(|error| status(&error.into()))?;
+        state.disabled_reason(op, &agents, Some(&intent.target.0))
+    } else {
+        None
+    };
+    let can_confirm = disabled.is_none() && fresh && requester && intent.reason.is_none();
+    let can_approve = disabled.is_none()
+        && fresh
+        && !requester
+        && intent.dispatched.is_none()
+        && intent.reason.is_some();
     let mut result = None;
     let status_label = if let Some(request_id) = intent.dispatched {
         let request = state
@@ -295,14 +377,12 @@ async fn render_detail(
                 })
                 .transpose()?;
         }
-        let key = if refused {
-            "commands-result-refused".into()
-        } else {
-            format!(
-                "commands-status-{}",
-                request.status.as_str().replace('_', "-")
-            )
-        };
+        let key = receipt_status_key(
+            request.status,
+            request.expires_at <= time::OffsetDateTime::now_utc(),
+            refused,
+            result.is_some(),
+        );
         text(lang, &key)
     } else if !fresh {
         text(lang, "commands-status-expired")
@@ -321,6 +401,13 @@ async fn render_detail(
     } else {
         false
     };
+    view_audit(
+        &state,
+        context,
+        "console.command.receipt_viewed",
+        &id.to_string(),
+    )
+    .await?;
     let mut response = oteryn_web::render(&Detail {
         lang,
         id,
@@ -336,12 +423,38 @@ async fn render_detail(
         status: status_label,
         result,
         csrf: csrf(&session).await?,
-        message: error.as_ref().map(|e| text(lang, error_key(e))),
+        message: error
+            .as_ref()
+            .map(error_key)
+            .or(disabled)
+            .map(|key| text(lang, key)),
     });
     if let Some(error) = error {
         *response.status_mut() = status(&error);
     }
     Ok(response)
+}
+
+fn receipt_status_key(
+    status: control::Status,
+    past_deadline: bool,
+    refused: bool,
+    has_receipt: bool,
+) -> String {
+    use control::Status;
+    if status == Status::Expired
+        || (past_deadline
+            && matches!(
+                status,
+                Status::Queued | Status::Delivered | Status::Accepted | Status::InProgress
+            ))
+    {
+        "commands-outcome-unknown".into()
+    } else if refused || (status == Status::Succeeded && !has_receipt) {
+        "commands-result-refused".into()
+    } else {
+        format!("commands-status-{}", status.as_str().replace('_', "-"))
+    }
 }
 
 fn pretty(value: &impl serde::Serialize) -> Result<String, StatusCode> {
@@ -384,6 +497,7 @@ async fn advance(
         }),
         Advance::Approve { .. } => Action::Approve,
     };
+    access(&state, context, id).await?;
     match state.advance(context, id, action).await {
         Ok(receipt) => Ok(receipt_redirect(receipt, lang)),
         Err(error) => render_detail(state, context, session, id, lang, Some(error)).await,
@@ -496,6 +610,7 @@ fn status(error: &CommandError) -> StatusCode {
 fn error_key(error: &CommandError) -> &'static str {
     match error {
         CommandError::Sudo => "commands-sudo-required",
+        CommandError::Unavailable(reason) => reason,
         CommandError::Expired => "commands-status-expired",
         CommandError::Store(control::Error::SelfApproval) => "commands-self-approval",
         CommandError::Store(control::Error::InvalidInput) => "commands-invalid",
@@ -507,6 +622,83 @@ fn error_key(error: &CommandError) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adm2_integrity_command_timeout_never_shows_success() {
+        use control::Status;
+        assert_eq!(
+            receipt_status_key(Status::Delivered, true, false, false),
+            "commands-outcome-unknown"
+        );
+        assert_eq!(
+            receipt_status_key(Status::Expired, false, false, true),
+            "commands-outcome-unknown"
+        );
+        assert_eq!(
+            receipt_status_key(Status::Succeeded, true, false, false),
+            "commands-result-refused"
+        );
+        assert_eq!(
+            receipt_status_key(Status::Succeeded, true, false, true),
+            "commands-status-succeeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn adm2_integrity_commands_require_allowlist_and_connected_owner()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool =
+            sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+        let store = control::Store::new(pool.clone(), control::Config { enabled: true });
+        let signer = Some((Arc::new(signer::KeyRing::new(true)), "fixture".into()));
+        let op = control::commands::definitions()
+            .find(|op| op.name == "world.restart")
+            .ok_or("world.restart is missing from the command catalog")?;
+        let state = Commands::new(pool.clone(), store.clone(), signer.clone(), true);
+        assert_eq!(
+            state.disabled_reason(op, &[], None),
+            Some("commands-not-allowlisted")
+        );
+        let state = Commands::new(
+            pool,
+            store.with_phase2_allowlist(control::Phase2Allowlist::new(vec![op.name.into()])?),
+            signer,
+            true,
+        );
+        let mut agent = control::Agent {
+            agent_id: "agent-a".into(),
+            build: "fixture".into(),
+            catalog_digest: vec![0; 32],
+            advertised_operations: sqlx::types::Json(vec![control::AdvertisedOperation {
+                operation: op.name.into(),
+                operation_version: 1,
+                kind: control::Kind::Command,
+            }]),
+            served_worlds: vec!["world-a".into()],
+            served_nodes: vec![],
+            owner_epoch: 1,
+            last_seen_at: time::OffsetDateTime::UNIX_EPOCH,
+            connected: false,
+        };
+        assert_eq!(
+            state.disabled_reason(op, std::slice::from_ref(&agent), None),
+            Some("commands-agent-unavailable")
+        );
+        agent.connected = true;
+        assert_eq!(
+            state.disabled_reason(op, std::slice::from_ref(&agent), None),
+            None
+        );
+        let mut other = agent.clone();
+        other.agent_id = "agent-b".into();
+        other.owner_epoch += 1;
+        other.advertised_operations.0.clear();
+        assert_eq!(
+            state.disabled_reason(op, &[agent, other], None),
+            Some("commands-agent-unavailable")
+        );
+        Ok(())
+    }
 
     #[test]
     fn adm2_commands_browser_confirmation_and_approval_forms_decode()

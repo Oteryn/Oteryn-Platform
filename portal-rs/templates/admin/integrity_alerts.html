@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Integrity alerts · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav class="op-row"><a href="/admin">Staff console</a><a href="/console/integrity?lang={{ lang }}">Rules</a></nav>
+  <h1>Integrity alerts</h1>
+  {% for alert in alerts %}
+  <article class="op-card op-stack">
+    <h2>{{ alert.name }}</h2>
+    <p>Version {{ alert.version }} · Window {{ alert.window_start }} · {{ alert.hit_count }} hits</p>
+    <a href="/{{ lang }}/admin/console/cases/new?subject=integrity-alert-{{ alert.id }}">Open case</a>
+    {% if let Some(at) = alert.acknowledged_at %}
+    <p>Acknowledged {{ at }}</p>
+    {% else if can_write %}
+    <form method="post" action="/console/integrity/alerts/{{ alert.id }}?lang={{ lang }}">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <button class="op-button">Acknowledge</button>
+    </form>
+    {% endif %}
+  </article>
+  {% else %}<p>No alerts.</p>{% endfor %}
+  <h2>Shadow evaluations</h2>
+  <ul>{% for row in shadow %}<li>{{ row.name }} · Version {{ row.version }} · {{ row.window_start }} · {{ row.status_label() }} · {{ row.hit_count }} hits</li>
+  {% else %}<li>No shadow evaluations.</li>{% endfor %}</ul>
+  <h2>Other active evaluations</h2>
+  <ul>{% for row in observations %}<li>{{ row.name }} · Version {{ row.version }} · {{ row.window_start }} · {{ row.status_label() }}</li>
+  {% else %}<li>No other active evaluations.</li>{% endfor %}</ul>
+</main>
+</body>
+</html>

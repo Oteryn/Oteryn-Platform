@@ -235,3 +235,12 @@ HTTPS origin, and the PLN package catalogue are valid. An enabled native
 sandbox keeps precedence in testing and preprod. The Stripe webhook uses
 `Stripe-Signature` on the same path as the sandbox webhook and has its own
 flag and file-based signing secret. See [Stripe setup](payments-stripe.md).
+
+Integrity rules and their evaluator require both `OTERYN_ADMIN_CONSOLE=true`
+and `PORTAL_ADMIN_CONTROL_ENABLED=true`. Reads require `game.analytics.player`.
+Rule changes and alert acknowledgments additionally require `admin.roles.manage`.
+The worker reads existing analytics receipts and Platform security events.
+The evaluator groups observations into fixed UTC windows. Daily supply and
+market prices use fully covered daily buckets. Wealth uses matching pseudonyms
+and snapshots within one hour of a 24-hour separation, normalized to a daily
+change. Scope filters with missing dimensions produce a no-data evaluation.

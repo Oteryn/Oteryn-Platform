@@ -13,6 +13,8 @@ mod projection;
 mod sanctions;
 pub use remediation::Selection as RemediationSelection;
 mod commands;
+mod integrity;
+pub use integrity::IntegrityEvaluation;
 mod remediation;
 mod stored;
 pub use stored::StoredChannel;
@@ -452,6 +454,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
     let commands = commands::routes(enabled, pool.clone(), &channel);
+    let integrity = integrity::routes(pool.clone(), enabled);
     let reports = monitoring::routes(Console {
         enabled,
         permissions: PgPermissions {
@@ -472,6 +475,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     })
     .merge(commands)
     .merge(reports)
+    .merge(integrity)
 }
 async fn navigation<P: Permissions>(
     permissions: &P,
@@ -791,6 +795,12 @@ async fn render<P: Permissions, C: Channel>(
         }
     }
     let mut nav = navigation(&s.permissions, context, language).await;
+    if integrity::visible(&s.pool, context).await {
+        nav.push(panels::Link {
+            url: format!("/console/integrity?lang={language}"),
+            label: text(language, "integrity-title"),
+        });
+    }
     if commands::visible(&s.pool, context).await {
         nav.push(panels::Link {
             url: format!("/console/commands?lang={language}"),

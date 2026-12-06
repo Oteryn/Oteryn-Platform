@@ -245,3 +245,11 @@ report-value-partial = Częściowe
 report-value-unknown = Nieznana
 report-field-from = Początek zakresu (UTC)
 report-field-to = Koniec zakresu (UTC)
+
+integrity-title = Reguły integralności
+commands-typed = Formularz polecenia
+commands-platform-account = Blokady kont są zarządzane w Platformie
+commands-not-allowlisted = Operacja nie znajduje się na liście dozwolonych
+commands-signer-unavailable = Podpisywanie poleceń jest niedostępne
+commands-agent-unavailable = Połączony właściciel nie udostępnia tej operacji
+commands-outcome-unknown = Wynik nieznany

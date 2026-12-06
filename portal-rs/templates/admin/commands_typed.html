@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.label("commands-typed") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav class="op-row"><a href="/admin">{{ self.label("commands-staff") }}</a><a href="/console/commands?lang={{ lang }}">{{ self.label("commands-title") }}</a></nav>
+  <h1>{{ self.label("commands-typed") }}</h1>
+  <ul>{% for choice in choices %}
+    <li>{% if let Some(reason) = choice.reason %}{{ choice.name }} · {{ self.label(reason) }}{% else %}
+      <a href="/console/commands/typed?lang={{ lang }}&amp;operation={{ choice.name }}">{{ choice.name }}</a>{% endif %}</li>
+  {% endfor %}</ul>
+  {% if let Some(op) = operation %}
+  <form class="op-card op-stack" method="post" action="/console/commands/typed?lang={{ lang }}">
+    <h2>{{ op }}</h2>
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="operation" value="{{ op }}">
+    <fieldset class="op-stack">
+      <legend>{{ self.label("commands-target") }}</legend>
+      <label>world_id <input class="op-input" name="world_id" maxlength="256"></label>
+      <label>node_id <input class="op-input" name="node_id" maxlength="256"></label>
+      <label>character_id <input class="op-input" name="character_id" maxlength="256"></label>
+      <label>account_ref <input class="op-input" name="account_ref" maxlength="256"></label>
+    </fieldset>
+    {% for field in fields %}
+    <label>{{ field.path }}
+      {% if field.options.is_empty() %}
+      <input class="op-input" type="{{ field.kind }}" name="param.{{ field.path }}"{% if field.required && !field.nullable %} required{% endif %}>
+      {% else %}
+      <select class="op-input" name="param.{{ field.path }}"{% if field.required && !field.nullable %} required{% endif %}>
+        <option value=""></option>
+        {% for value in field.options %}<option value="{{ value }}">{{ value }}</option>{% endfor %}
+      </select>
+      {% endif %}
+    </label>
+    {% endfor %}
+    <button class="op-button">{{ self.label("commands-preview") }}</button>
+  </form>
+  {% endif %}
+</main>
+</body>
+</html>
