@@ -89,6 +89,8 @@ fn collect(
         .collect::<Result<Vec<_>>>()?;
     let field = fields.entry(prefix.to_owned()).or_insert_with(|| Field {
         name: prefix.to_owned(),
+        allows_empty: kind == "string"
+            && schema.get("minLength").and_then(Value::as_u64) == Some(0),
         kind: kind.to_owned(),
         options: Vec::new(),
         required,

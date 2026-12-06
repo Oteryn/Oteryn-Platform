@@ -91,6 +91,7 @@ fn collect(
     };
     let field = fields.entry(path.into()).or_insert_with(|| Field {
         path: path.into(),
+        allows_empty: kind == "text" && schema.get("minLength").and_then(Value::as_u64) == Some(0),
         kind,
         options: Vec::new(),
         required,
@@ -117,6 +118,21 @@ fn set(root: &mut Map<String, Value>, path: &str, value: Value) -> Result<(), St
         );
     }
     root.insert(path.into(), value);
+    Ok(())
+}
+
+#[test]
+fn adm2_world_typed_motd_forms_preserve_empty_text() -> Result<(), StatusCode> {
+    let op = control::commands::definitions()
+        .find(|op| op.name == "world.motd.set")
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let form = BTreeMap::from([("param.text".into(), String::new())]);
+    let integrity_schema = super::super::typed_command::fields(op.params_schema)?;
+    assert_eq!(params(op.params_schema, form.clone())?, r#"{"text":""}"#);
+    assert_eq!(
+        super::super::typed_command::parameters(&integrity_schema, form)?,
+        r#"{"text":""}"#
+    );
     Ok(())
 }
 

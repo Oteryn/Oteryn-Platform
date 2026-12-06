@@ -387,19 +387,20 @@ async fn index<P: Permissions>(
             _ => None,
         })
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    if let Some(observation) = &observation {
+    let current = observation.as_ref().and_then(Observation::from_result);
+    if let (Some(result), Some(_)) = (&observation, &current) {
         super::commands::view_audit(
             &state.commands.pool,
             context,
-            "console.world_ops.viewed",
-            &observation.request_id.to_string(),
+            "console.world.ops_viewed",
+            &result.request_id.to_string(),
         )
         .await?;
     }
     Ok(oteryn_web::render(&Page {
         lang,
         world,
-        observation: observation.as_ref().and_then(Observation::from_result),
+        observation: current,
         can_read,
         choices,
         announcement_max,

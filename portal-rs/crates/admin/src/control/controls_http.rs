@@ -59,7 +59,9 @@ fn configured_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    let enabled = lookup("OTERYN_ADMIN_CONTROL").as_deref() == Some("true");
+    let enabled = lookup("OTERYN_ADMIN_CONTROL").as_deref() == Some("true")
+        || (lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true")
+            && lookup("PORTAL_ADMIN_CONTROL_ENABLED").as_deref() == Some("true"));
     if !enabled || !crate::web::config_from(lookup)?.admin_panel {
         return Ok(Router::new());
     }
@@ -401,6 +403,34 @@ mod tests {
                 })
                 .is_err()
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adm2_world_step_up_route_uses_both_console_flags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        for (console, transport, status) in [
+            (true, true, StatusCode::SEE_OTHER),
+            (false, true, StatusCode::NOT_FOUND),
+            (true, false, StatusCode::NOT_FOUND),
+        ] {
+            let app = configured_router_from(pool.clone(), &|key| match key {
+                "OTERYN_ADMIN_CONSOLE" => Some(console.to_string()),
+                "PORTAL_ADMIN_CONTROL_ENABLED" => Some(transport.to_string()),
+                "OTERYN_ADMIN_PANEL" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
+                _ => None,
+            })?;
+            let request = Request::get(format!(
+                "/admin/control/step-up?request_id={}",
+                Uuid::now_v7()
+            ))
+            .header("host", "staff.test")
+            .body(Body::empty())?;
+            assert_eq!(app.oneshot(request).await?.status(), status);
         }
         Ok(())
     }

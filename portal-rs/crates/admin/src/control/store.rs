@@ -911,9 +911,9 @@ impl Store {
                     SELECT 1 FROM admin_control_command_intents i WHERE i.id=r.request_id
                 ) OR r.request_id=ANY($13) OR EXISTS (
                     SELECT 1 FROM audit_log checked WHERE checked.request_id=r.request_id
-                      AND checked.action='console.command.preview_dispatched'
-                      AND checked.after->>'agent_id'=a.agent_id
-                      AND checked.after->>'owner_epoch'=a.owner_epoch::text))
+                    AND checked.action='console.command.schedule_dispatched'
+                    AND checked.after->>'agent_id'=a.agent_id
+                    AND checked.after->>'owner_epoch'=a.owner_epoch::text))
                 AND NOT (r.operation LIKE 'sanction.%' AND EXISTS (
                     SELECT 1 FROM admin_control_command_intents i WHERE i.dispatched=r.request_id
                 ))

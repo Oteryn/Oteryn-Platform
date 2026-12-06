@@ -472,6 +472,7 @@ struct Preview {
 mod integration;
 pub use integration::ControlEvidence;
 pub use integration::Submission;
+pub(super) use integration::{BOUND_STEP_UP_NAME, BoundStepUp};
 
 #[path = "controls_http.rs"]
 pub mod http;

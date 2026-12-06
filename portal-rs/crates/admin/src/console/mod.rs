@@ -864,7 +864,19 @@ async fn render<P: Permissions, C: Channel>(
                 context,
                 "console.topology.viewed",
                 op.name(),
-                serde_json::json!({"agent": q.agent, "target": q.target, "request_id": q.request}),
+                serde_json::json!({"agent": q.agent, "target": q.target, "request_id": request_id}),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
+        if *op == Operation::World
+            && let Some(result) = view.as_ref().and_then(|view| view.result.as_ref())
+        {
+            commands::view_audit(
+                &s.pool,
+                context,
+                "console.world.detail_viewed",
+                &result.request_id.to_string(),
             )
             .await
             .map_err(|_| Error::Unavailable)?;
@@ -1023,12 +1035,12 @@ async fn render<P: Permissions, C: Channel>(
         note: text(language, "note"),
         csrf,
         agent: q.agent.unwrap_or_default(),
-        world_ops: world_ops_link(
+        world_ops: world_ops_label(
             op,
             q.target.as_deref(),
             crate::control::Config::from_env().enabled,
-        )
-        .then(|| text(language, "world-ops-title")),
+            language,
+        ),
         target: q.target.unwrap_or_default(),
         path,
         poll,
@@ -1044,6 +1056,28 @@ fn adm2_world_detail_links_to_operations() {
     assert!(world_ops_link(Operation::World, Some("world-a"), true));
     assert!(!world_ops_link(Operation::Worlds, None, true));
     assert!(!world_ops_link(Operation::World, Some("world-a"), false));
+}
+
+fn world_ops_label(
+    op: Operation,
+    target: Option<&str>,
+    enabled: bool,
+    language: &str,
+) -> Option<String> {
+    world_ops_link(op, target, enabled)
+        .then(|| text(language, "world-ops-title"))
+}
+
+#[test]
+fn adm2_world_detail_exposes_ops_entry_in_both_locales() {
+    for language in ["en", "pl"] {
+        assert_eq!(
+            world_ops_label(Operation::World, Some("alpha"), true, language),
+            Some(text(language, "world-ops-title"))
+        );
+        assert!(world_ops_label(Operation::Worlds, None, true, language).is_none());
+        assert!(world_ops_label(Operation::World, Some("alpha"), false, language).is_none());
+    }
 }
 
 macro_rules! page_handler {

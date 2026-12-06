@@ -195,6 +195,7 @@ impl Commands {
         {
             return Err(CommandError::Expired);
         }
+        self.check_live_agent(tx, op, &intent.target.0).await?;
         match action {
             Action::Confirm(reason) => {
                 if !requester {
@@ -208,7 +209,7 @@ impl Commands {
                     };
                 }
                 validate_reason(op, &reason, &intent.params)?;
-                let actor = actor_evidence(tx, context, op).await?;
+                let actor = actor_evidence(self, id, tx, context, op).await?;
                 let preview_id = Uuid::now_v7();
                 sqlx::query("UPDATE admin_control_command_intents SET reason=$2,requester_evidence=$3 WHERE id=$1")
                     .bind(id).bind(Json(&reason)).bind(Json(&actor)).execute(&mut **tx).await?;
@@ -241,7 +242,7 @@ impl Commands {
                 if !fresh_step(original.step_up_at.as_deref(), now) {
                     return Err(CommandError::Expired);
                 }
-                let actor = actor_evidence(tx, context, op).await?;
+                let actor = actor_evidence(self, id, tx, context, op).await?;
                 self.check_live_agent(tx, op, &intent.target.0).await?;
                 let deadline = step_deadline(original.step_up_at.as_deref())
                     .zip(step_deadline(actor.step_up_at.as_deref()))
@@ -365,7 +366,8 @@ impl Commands {
             Err(e) => return Err(e.into()),
         };
         let evidence = &intent.requester_evidence.as_ref().ok_or(Error::Conflict)?.0;
-        if !schedule_authorized_at(op.minimum, evidence, approval.approved_at, now)
+        if !authorization_current(evidence.step_up_at.as_deref(), approval.approved_at, now)
+            || !schedule_authorized_at(op.minimum, evidence, approval.approved_at, now)
             || !schedule_authorized(&intent, &approval, now) || !fresh_phase2_authorization(
             op.minimum,
             evidence,
@@ -568,7 +570,12 @@ fn step_deadline(proof: Option<&str>) -> Option<OffsetDateTime> {
         .and_then(|at| at.checked_add(Duration::minutes(5)))
 }
 
-fn schedule_authorization_current(
+fn schedule_authorization_current(intent: &Intent, approval: &Approval, now: OffsetDateTime) -> bool {
+    authorization_current(
+        intent.requester_evidence.as_ref().and_then(|actor| actor.step_up_at.as_deref()),
+        approval.approved_at,
+        now,
+    )
 }
 
 fn schedule_owner_unavailable(error: &CommandError) -> bool {
@@ -601,6 +608,27 @@ pub(super) fn schedule_authorized_at(
     approved_at <= at
         && at - approved_at < Duration::minutes(15)
         && (risk < signer::RiskClass::R3 || fresh_step(requester.step_up_at.as_deref(), at))
+}
+
+fn authorization_current(
+    step: Option<&str>,
+    approved_at: OffsetDateTime,
+    now: OffsetDateTime,
+) -> bool {
+    fresh_step(step, now) && approved_at <= now && now - approved_at < Duration::minutes(5)
+}
+
+#[test]
+fn adm2_world_schedule_expiry_checks_step_up_and_approval() -> Result<(), Error> {
+    let now = OffsetDateTime::from_unix_timestamp(1000).map_err(|_| Error::InvalidInput)?;
+    let expired = now - Duration::minutes(5);
+    let current = stamp(now)?;
+    let stale = stamp(expired)?;
+    assert!(authorization_current(Some(&current), now, now));
+    assert!(!authorization_current(Some(&stale), now, now));
+    assert!(!authorization_current(Some(&current), expired, now));
+    assert!(!authorization_current(None, now, now));
+    Ok(())
 }
 
 async fn db_now(tx: &mut Tx<'_>) -> Result<OffsetDateTime, sqlx::Error> {

@@ -242,6 +242,19 @@ flag and file-based signing secret. See [Stripe setup](payments-stripe.md).
 
 The localized character actions route (`GP:/{lang}/admin/console/characters/{world_id}/{character_id}`) requires both `OTERYN_ADMIN_CONSOLE` and `PORTAL_ADMIN_CONTROL_ENABLED`. Kick, message and teleport also require their exact entry in `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS`, a current world agent advertising the pinned operation, and staff authorization.
 
+### ADM2 command approvals and scheduling
+
+Run the normal SQLx migrator for the command-intent and scheduled-command
+migrations. SQLx records the versions and skips them on later runs.
+
+For an ADM2 rollback, disable `OTERYN_ADMIN_CONSOLE` to stop issuing browser
+decisions and running the scheduler. Disable `PORTAL_ADMIN_CONTROL_ENABLED`
+as well when rolling back the agent channel. Keep the intent, schedule,
+request, receipt and audit rows for reconciliation. Before re-enabling the
+scheduler, review pending schedules and start a new intent where the
+authorization has expired. Confirm the outcome of any previously delivered
+request from its receipt before submitting it again.
+
 ### ADM2 integrity cases
 
 Both `PORTAL_ADMIN_CONTROL_ENABLED` and `OTERYN_ADMIN_CONSOLE` must be enabled.

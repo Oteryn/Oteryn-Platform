@@ -24,8 +24,8 @@ WITH history AS (
     LEFT JOIN admin_control_requests q ON q.request_id=i.dispatched
     LEFT JOIN admin_control_scheduled_commands s ON s.intent_id=i.id
     LEFT JOIN LATERAL (
-        SELECT status FROM admin_control_results
-        WHERE request_id=q.request_id AND status IN ('succeeded','failed','rejected','expired','cancelled')
+        SELECT status,payload FROM admin_control_results
+        WHERE request_id=q.request_id AND agent_id=q.agent_id AND status IN ('succeeded','failed','rejected','expired','cancelled')
         ORDER BY received_at DESC,result_id DESC LIMIT 1
     ) terminal ON true
     LEFT JOIN LATERAL (

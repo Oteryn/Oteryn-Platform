@@ -1002,7 +1002,7 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     let app = result_router(pool, &store)?;
     let due = OffsetDateTime::now_utc() + Duration::seconds(8);
     let mut ids = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..9 {
         let id = service
             .preview_with_schedule(
                 requester,
@@ -1048,6 +1048,7 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
         disconnected,
         stale,
         aged,
+        old_approval,
     ] = ids.try_into().map_err(|_| Error::Conflict)?;
     sqlx::query("UPDATE admin_control_scheduled_commands SET approval_expires_at=clock_timestamp()-interval '1 second' WHERE intent_id=$1")
         .bind(expired).execute(pool).await?;
@@ -1058,6 +1059,15 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
         SET requester_evidence=jsonb_set(requester_evidence,'{step_up_at}',to_jsonb($2::text)) WHERE id=$1")
         .bind(stale).bind(old_step).execute(pool).await?;
     advance_test(&service, requester, cancelled, Action::Cancel).await?;
+    sqlx::query(
+        "UPDATE admin_control_scheduled_commands SET
+        approval=jsonb_set(approval,'{approved_at}',to_jsonb($2::text))
+        WHERE intent_id=$1",
+    )
+    .bind(old_approval)
+    .bind(stamp(OffsetDateTime::now_utc() - Duration::minutes(5))?)
+    .execute(pool)
+    .await?;
     tokio::time::sleep(
         std::time::Duration::try_from(due - OffsetDateTime::now_utc()).unwrap_or_default()
             + std::time::Duration::from_secs(1),
@@ -1080,6 +1090,14 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     .fetch_one(pool)
     .await?;
     assert_eq!(aged_recheck, None);
+    assert!(store.get(old_approval).await?.is_none());
+    let expired_recheck: Option<Uuid> = sqlx::query_scalar(
+        "SELECT recheck_id FROM admin_control_scheduled_commands WHERE intent_id=$1",
+    )
+    .bind(old_approval)
+    .fetch_one(pool)
+    .await?;
+    assert!(expired_recheck.is_none());
     for (id, revision) in [(unchanged, "10"), (changed, "11"), (revoked, "10")] {
         let recheck: Uuid = sqlx::query_scalar(
             "SELECT recheck_id FROM admin_control_scheduled_commands WHERE intent_id=$1",
@@ -1136,6 +1154,23 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
         Status::Queued
     );
     assert_eq!(request.params["preview_digest"], "preview-digest");
+    let after_revocation = store
+        .claim_channel(
+            "worker",
+            1,
+            32,
+            ChannelDelivery {
+                worlds: &["world-a".into()],
+                nodes: &[],
+                validity,
+            },
+        )
+        .await?;
+    assert!(
+        !after_revocation
+            .iter()
+            .any(|request| request.request_id == unchanged)
+    );
     for (id, state, issue) in [
         (
             changed,

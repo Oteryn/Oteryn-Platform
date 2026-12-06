@@ -249,6 +249,16 @@ impl Commands {
             agents.iter().any(|agent| {
                 matches(agent)
                     && offered(agent)
+                    && bindings.as_ref().is_none_or(|bindings| {
+                        bindings.iter().any(|binding| {
+                            binding.agent_id == agent.agent_id
+                                && binding.allows_agent_scope(agent)
+                                && binding.allows_target(target)
+                                && binding
+                                    .current_result_key(OffsetDateTime::now_utc().unix_timestamp())
+                                    .is_some()
+                        })
+                    })
                     && !agents.iter().any(|other| {
                         other.agent_id != agent.agent_id
                             && other.owner_epoch >= agent.owner_epoch
@@ -265,7 +275,7 @@ impl Commands {
         };
         let global_owner =
             || catalog::global_alerts_owner(agents, op.name, Kind::Command).is_some_and(offered);
-        let available = target.map_or_else(
+        target.map_or_else(
             || {
                 agents.iter().filter(|agent| offered(agent)).any(|agent| {
                     let world = op.name != "node.drain"
@@ -310,6 +320,51 @@ impl Commands {
             .await
     }
 
+    async fn verified_world_revision(
+        &self,
+        context: CheckContext,
+        target: &Target,
+        params: &mut Value,
+    ) -> Result<(), CommandError> {
+        use crate::console::{Channel, Operation, StoredChannel};
+        self.authorizer()
+            .check(context, Permission::GameWorldRead)
+            .await?;
+        let world = target.world_id.as_deref().ok_or(Error::InvalidInput)?;
+        let read = catalog::GAME_OPERATIONS
+            .iter()
+            .find(|op| op.name == Operation::World.name())
+            .ok_or(Error::Disabled)?;
+        let owner = world_agent(&self.pool, world, read)
+            .await?
+            .ok_or(Error::Unavailable)?;
+        let channel =
+            StoredChannel::configured(self.pool.clone()).map_err(|_| Error::Unavailable)?;
+        let view = channel
+            .read(
+                context.account,
+                &owner.agent_id,
+                Operation::World,
+                Some(world),
+                None,
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let revision = view
+            .result
+            .filter(|result| !result.partial && !result.revision.trim().is_empty())
+            .ok_or(Error::Conflict)?
+            .revision;
+        if params
+            .get("expected_revision")
+            .is_some_and(|supplied| supplied.as_str() != Some(&revision))
+        {
+            return Err(Error::Conflict.into());
+        }
+        params["expected_revision"] = revision.into();
+        Ok(())
+    }
+
     pub async fn preview_with_schedule(
         &self,
         context: CheckContext,
@@ -322,8 +377,12 @@ impl Commands {
         if !generic_command(op) || (due_at.is_some() && op.name.starts_with("sanction.")) {
             return Err(Error::Disabled.into());
         }
-        let params = parse_params(op, raw)?;
+        let mut params = parse_params(op, raw)?;
         validate_target(op, &target, &params)?;
+        if op.name == "world.state.set" {
+            self.verified_world_revision(context, &target, &mut params)
+                .await?;
+        }
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         let id = self
@@ -342,7 +401,7 @@ impl Commands {
         announcement: Option<&str>,
     ) -> Result<Uuid, CommandError> {
         let op = self.operation(operation)?;
-        let params = parse_params(op, raw)?;
+        let mut params = parse_params(op, raw)?;
         validate_target(op, target, &params)?;
         if op.name == "world.state.set"
             && params["expected_revision"]
@@ -488,6 +547,10 @@ impl Commands {
         Ok(id)
     }
 
+    pub fn needs_game_preview(&self, op: &catalog::GameOperation) -> bool {
+        self.console_admission && op.minimum == signer::RiskClass::R3
+    }
+
     pub async fn intent(&self, id: Uuid) -> Result<Intent, Error> {
         self.enabled()?;
         load_intent(&self.pool, id).await?.ok_or(Error::NotFound)
@@ -613,7 +676,7 @@ impl Commands {
         if let Action::Confirm(reason) = &action {
             validate_reason(op, reason, &intent.params)?;
         }
-        let actor = actor_evidence(&mut tx, context, op).await?;
+        let actor = actor_evidence(self, id, &mut tx, context, op).await?;
         let now: OffsetDateTime =
             sqlx::query_scalar("SELECT date_trunc('second', clock_timestamp())")
                 .fetch_one(&mut *tx)
@@ -668,6 +731,10 @@ impl Commands {
                 let preview = scheduled::preview_digest(&intent, None, &receipt)?;
                 review.check_digest(&digest_hex(&preview))?;
                 let rejecting = matches!(action, Action::Reject);
+                if !rejecting {
+                    command_audit(&mut tx, id, context.account, "console.command.preview_bound",
+                        json!({"agent_id": receipt.agent_id, "owner_epoch": receipt.owner_epoch.to_string()})).await?;
+                }
                 let approval = Approval {
                     approval_id: Uuid::now_v7(),
                     approver: context.account,
@@ -767,6 +834,13 @@ impl Commands {
                 .is_none_or(|a| a.approver == intent.requester)
         {
             return Err(Error::SelfApproval.into());
+        }
+        if op.name == "world.state.set"
+            && intent.params["expected_revision"]
+                .as_str()
+                .is_none_or(|rev| rev.trim().is_empty())
+        {
+            return Err(Error::Conflict.into());
         }
         let approved_by = approval.as_ref().map(|a| a.approver);
         let approvals: Vec<_> = approval.into_iter().collect();
@@ -1191,28 +1265,8 @@ fn binding_is_live(
     })
 }
 
-pub(crate) fn required_permissions(op: &catalog::GameOperation) -> Result<Vec<Permission>, Error> {
-    let mut scopes = permissions(op)?.to_vec();
-    if let Some(read) = match op.name {
-        name if CHARACTER_ACTIONS.contains(&name) => Some(Permission::GamePlayerRead),
-        "node.drain" => Some(Permission::GameNodeRead),
-        "world.state.set" => Some(Permission::GameWorldRead),
-        _ => None,
-    } {
-        scopes.push(read);
-    }
-    Ok(scopes)
-}
-
 pub(crate) fn permissions(op: &catalog::GameOperation) -> Result<[Permission; 2], Error> {
-    Ok([
-        Permission::Access,
-        op.permission.parse().map_err(|_| Error::InvalidInput)?,
-    ];
-    if CHARACTER_ACTIONS.contains(&op.name) {
-        scopes.push(Permission::GamePlayerRead);
-    }
-    Ok(scopes)
+    Ok([Permission::Access, op.permission.parse().map_err(|_| Error::InvalidInput)?])
 }
 
 /// This command needs the verified world revision collected by the world wizard.
@@ -1236,6 +1290,33 @@ pub(crate) fn panel_operation_supported(name: &str) -> bool {
     name != "sanction.ban.account"
 }
 
+pub(crate) fn required_permissions(op: &catalog::GameOperation) -> Result<Vec<Permission>, Error> {
+    let mut scopes = permissions(op)?.to_vec();
+    match op.name {
+        "world.state.set" => scopes.push(Permission::GameWorldRead),
+        "node.drain" => scopes.push(Permission::GameNodeRead),
+        name if CHARACTER_ACTIONS.contains(&name) => scopes.push(Permission::GamePlayerRead),
+        _ => (),
+    }
+    Ok(scopes)
+}
+
+#[test]
+fn adm2_world_state_requires_read_and_config_grants() -> Result<(), Error> {
+    let op = definitions()
+        .find(|op| op.name == "world.state.set")
+        .ok_or(Error::NotFound)?;
+    assert_eq!(
+        required_permissions(op)?,
+        [
+            Permission::Access,
+            Permission::GameWorldConfig,
+            Permission::GameWorldRead
+        ]
+    );
+    Ok(())
+}
+
 pub(crate) fn definitions() -> impl Iterator<Item = &'static catalog::GameOperation> {
     catalog::GAME_OPERATIONS.iter().filter(|op| {
         op.phase == 2
@@ -1256,6 +1337,24 @@ pub(crate) fn parse_params(op: &catalog::GameOperation, raw: &str) -> Result<Val
         || (op.name == "player.kick" && !valid_session_generation(&params))
         || !valid_sanction_revisions_and_expiry(&params)
         || params.get("preview_digest").is_some_and(|v| !v.is_null())
+        || (op.name == "player.kick"
+            && params
+                .get("expected_session_generation")
+                .is_some_and(|generation| {
+                    generation
+                        .as_str()
+                        .and_then(|raw| raw.parse::<u64>().ok())
+                        .is_none()
+                }))
+        || (op.name == "sanction.revoke" && params["profile"] == "ban_account")
+        || params["effective_at_ms"]
+            .as_u64()
+            .zip(params["expires_at_ms"].as_u64())
+            .is_some_and(|(effective, expires)| effective >= expires)
+        || params["prior_decision_revision"]
+            .as_u64()
+            .zip(params["decision_revision"].as_u64())
+            .is_some_and(|(prior, next)| prior >= next)
         || params.get("operation_id").is_some_and(|v| {
             v.as_str()
                 .and_then(|v| v.parse::<Uuid>().ok())
@@ -1358,16 +1457,19 @@ pub(crate) async fn recent_totp(
     connection: &mut sqlx::PgConnection,
     account: Uuid,
     session_hash: &[u8],
+    intent: Option<Uuid>,
 ) -> Result<Option<OffsetDateTime>, sqlx::Error> {
     let at: Option<OffsetDateTime> = sqlx::query_scalar(
         "SELECT created_at FROM audit_log
          WHERE actor=$1 AND action='console.command.totp_verified' AND target=$2
+           AND ($3::uuid IS NULL OR request_id=$3)
            AND created_at>clock_timestamp()-interval '5 minutes'
            AND created_at<=clock_timestamp()
          ORDER BY created_at DESC LIMIT 1",
     )
     .bind(account)
     .bind(session_ref(session_hash))
+    .bind(intent)
     .fetch_optional(connection)
     .await?;
     let now = OffsetDateTime::now_utc();
@@ -1381,6 +1483,8 @@ pub(crate) async fn recent_totp(
 }
 
 async fn actor_evidence(
+    commands: &Commands,
+    id: Uuid,
     tx: &mut Tx<'_>,
     context: CheckContext,
     op: &catalog::GameOperation,
@@ -1390,7 +1494,7 @@ async fn actor_evidence(
         return Err(CommandError::Sudo);
     }
     let totp_time = if requires_approval(op) {
-        Some(recent_totp(tx, context.account, &proof.session_hash).await?.ok_or(CommandError::Sudo)?)
+        Some(recent_totp(tx, context.account, &proof.session_hash, commands.console_admission.then_some(id)).await?.ok_or(CommandError::Sudo)?)
     } else {
         None
     };
@@ -1424,6 +1528,31 @@ async fn actor_evidence(
         ip_hash: format!("{:x}", Sha256::digest(ip.as_bytes())),
         session_ref: session_ref(&proof.session_hash),
     })
+}
+
+#[cfg(test)]
+fn validated_totp(
+    step: Option<controls::StepUp>,
+    account: Uuid,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    let step = step.filter(|step| step.account == account)?;
+    current_totp_step(step, account, now)
+}
+
+#[test]
+fn adm2_world_totp_requires_fresh_evidence_for_the_session_account() {
+    let now = OffsetDateTime::now_utc();
+    let account = Uuid::now_v7();
+    let mut step = controls::StepUp {
+        account,
+        step_up_at: now.unix_timestamp(),
+    };
+    assert!(validated_totp(None, account, now).is_none());
+    assert!(validated_totp(Some(step), account, now).is_some());
+    assert!(validated_totp(Some(step), Uuid::now_v7(), now).is_none());
+    step.step_up_at -= 300;
+    assert!(validated_totp(Some(step), account, now).is_none());
 }
 
 pub(crate) fn current_totp_step(
@@ -1574,3 +1703,101 @@ fn invalid_success(request: &Request, result: &signer::ResultEnvelope) -> bool {
 #[cfg(test)]
 #[path = "commands_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn adm2_world_success_matches_requested_effect() {
+    assert!(result_schema::valid_operation_result(
+        "world.motd.set",
+        1,
+        &json!({"text": ""}),
+        &json!({"text": ""}),
+    ));
+    assert!(!result_schema::valid_operation_result(
+        "world.motd.set",
+        1,
+        &json!({"text": ""}),
+        &json!({"text": "old"}),
+    ));
+    assert!(!result_schema::valid_operation_result(
+        "world.state.set",
+        1,
+        &json!({"state": "closed"}),
+        &json!({"state": "open", "previous_state": "open", "sessions_kicked": 0}),
+    ));
+}
+
+#[test]
+fn adm2_world_shared_commands_preserve_pinned_input_boundaries()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (name, vector) in [
+        (
+            "sanction.mute",
+            include_str!("fixtures/admin-control-v1/vectors/phase-2/sanction.mute-valid.json"),
+        ),
+        (
+            "sanction.unmute",
+            include_str!("fixtures/admin-control-v1/vectors/phase-2/sanction.unmute-valid.json"),
+        ),
+    ] {
+        let vector: Value = serde_json::from_str(vector)?;
+        let op = definitions()
+            .find(|op| op.name == name)
+            .ok_or(Error::NotFound)?;
+        let params = parse_params(op, &vector["request"]["params"].to_string())?;
+        let target = serde_json::from_value(vector["request"]["target"].clone())?;
+        let reason = serde_json::from_value(vector["request"]["reason"].clone())?;
+        validate_target(op, &target, &params)?;
+        validate_reason(&reason)?;
+    }
+    let op = definitions()
+        .find(|op| op.name == "player.kick")
+        .ok_or(Error::NotFound)?;
+    assert!(
+        parse_params(
+            op,
+            r#"{"expected_session_generation":"18446744073709551615"}"#
+        )
+        .is_ok()
+    );
+    assert!(
+        parse_params(
+            op,
+            r#"{"expected_session_generation":"18446744073709551616"}"#
+        )
+        .is_err()
+    );
+    let op = definitions()
+        .find(|op| op.name == "sanction.revoke")
+        .ok_or(Error::NotFound)?;
+    let vector: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-v1/vectors/phase-2/sanction.revoke-valid.json"
+    ))?;
+    assert!(matches!(
+        parse_params(op, &vector["request"]["params"].to_string()),
+        Err(Error::InvalidInput)
+    ));
+    Ok(())
+}
+
+#[test]
+fn adm2_world_shared_result_validation_rejects_different_analytics_filters()
+-> Result<(), serde_json::Error> {
+    let mut vector: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-v1/vectors/phase-2/analytics.query.top_wealth-valid.json"
+    ))?;
+    assert!(result_schema::valid_operation_result(
+        "analytics.query",
+        1,
+        &vector["request"]["params"],
+        &vector["result"]
+    ));
+    vector["result"]["filters"]["params"]["limit"] = json!(11);
+    assert!(!result_schema::valid_operation_result(
+        "analytics.query",
+        1,
+        &vector["request"]["params"],
+        &vector["result"]
+    ));
+    Ok(())
+}

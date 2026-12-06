@@ -127,6 +127,7 @@ struct Detail {
     effect: String,
     risk: String,
     target: String,
+    confirm_target: Option<String>,
     params: String,
     reason: Option<signer::Reason>,
     can_confirm: bool,
@@ -620,22 +621,7 @@ async fn render_detail(
         && pending
         && announcement.is_none()
         && approval_digest.is_some()
-        && schedule.as_ref().map_or_else(
-            || intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc()),
-            |_| fresh && !requester && intent.dispatched.is_none() && intent.reason.is_some(),
-        );
-    }
-    let eligible_approval = if requester || !enabled || !pending {
-        false
-    } else if let Some(schedule) = &schedule {
-        state
-            .reviewable_schedule(&intent, schedule)
-            .await
-            .map_err(|error| status(&error))?
-    } else {
-        intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc())
-    };
-    let can_approve = eligible_approval && announcement.is_none();
+        && state.reviewable(&intent, op, context.account).await.map_err(|e| status(&e))?;
     let mut result = None;
     let mut timed_out = false;
     let status_label = if schedule
@@ -777,7 +763,16 @@ async fn render_detail(
     } else if intent.reason.is_some() && approval_digest.is_none() {
         text(lang, "commands-schedule-awaiting-preview")
     } else if intent.reason.is_some() {
-        text(lang, "commands-pending")
+        text(
+            lang,
+            if preview_unavailable {
+                "commands-schedule-preview-unavailable"
+            } else if state.needs_game_preview(op) && scheduled_preview.is_none() {
+                "commands-schedule-awaiting-preview"
+            } else {
+                "commands-pending"
+            },
+        )
     } else {
         text(lang, "commands-preview")
     };
@@ -800,6 +795,7 @@ async fn render_detail(
                     &mut connection,
                     context.account,
                     &proof.session_hash,
+                    Some(id),
                 )
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -835,6 +831,7 @@ async fn render_detail(
         effect: text(lang, &op.name.replace('.', "-")),
         risk: format!("{:?}", op.minimum),
         target: pretty(&intent.target.0)?,
+        confirm_target: target_confirmation(op, &intent).map(str::to_owned),
         params: pretty(&intent.params)?,
         reason: intent.reason.as_ref().map(|reason| reason.0.clone()),
         can_confirm,
@@ -876,7 +873,7 @@ async fn render_detail(
                 !(matches!(error, CommandError::Announcement) && announcement.is_some())
             })
             .map(|error| {
-                if requires_totp && matches!(error, CommandError::Sudo) {
+                if needs_totp && matches!(error, CommandError::Sudo) {
                     "commands-totp-confirm"
                 } else {
                     error_key(error)
@@ -1034,6 +1031,8 @@ enum Advance {
     Confirm {
         _csrf: String,
         binding: Option<String>,
+        receipt: Option<Uuid>,
+        confirmation: Option<String>,
         code: String,
         reason: String,
         ticket_ref: Option<String>,
@@ -1051,6 +1050,8 @@ enum Advance {
         approve_binding: Option<String>,
         #[serde(rename = "reject_binding")]
         _reject_binding: Option<String>,
+        confirmation: Option<String>,
+        receipt: Option<Uuid>,
     },
     Cancel {
         _csrf: String,
@@ -1063,6 +1064,8 @@ enum Advance {
         reject_binding: Option<String>,
         #[serde(rename = "approve_binding")]
         _approve_binding: Option<String>,
+        confirmation: Option<String>,
+        receipt: Option<Uuid>,
     },
 }
 
@@ -1087,6 +1090,61 @@ fn valid_acknowledgement(
     Ok(provided == Some(expected.as_str()))
 }
 
+fn target_confirmation<'a>(
+    op: &control::catalog::GameOperation,
+    intent: &'a Intent,
+) -> Option<&'a str> {
+    if op.minimum != signer::RiskClass::R3 {
+        return None;
+    }
+    intent
+        .target
+        .character_id
+        .as_deref()
+        .or(intent.target.account_ref.as_deref())
+        .or(intent.target.node_id.as_deref())
+        .or(intent.target.world_id.as_deref())
+}
+
+impl Advance {
+    fn confirms(&self, id: Uuid, world: Option<&str>) -> bool {
+        let Some(world) = world else { return true };
+        match self {
+            Self::Confirm {
+                confirmation,
+                receipt,
+                ..
+            }
+            | Self::Approve {
+                confirmation,
+                receipt,
+                ..
+            }
+            | Self::Reject {
+                confirmation,
+                receipt,
+                ..
+            } => *receipt == Some(id) && confirmation.as_deref() == Some(world),
+            Self::Cancel { .. } => true,
+        }
+    }
+}
+
+#[test]
+fn adm2_world_browser_decisions_are_bound_to_target_and_receipt()
+-> Result<(), serde_urlencoded::de::Error> {
+    let id = Uuid::now_v7();
+    let valid: Advance = serde_urlencoded::from_str(&format!(
+        "action=approve&_csrf=t&confirmation=alpha&receipt={id}"
+    ))?;
+    let missing: Advance = serde_urlencoded::from_str("action=approve&_csrf=t")?;
+    assert!(valid.confirms(id, Some("alpha")));
+    assert!(!valid.confirms(id, Some("beta")));
+    assert!(!valid.confirms(Uuid::now_v7(), Some("alpha")));
+    assert!(!missing.confirms(id, Some("alpha")));
+    Ok(())
+}
+
 async fn advance(
     State(state): State<Commands>,
     Extension(context): Extension<CheckContext>,
@@ -1097,6 +1155,9 @@ async fn advance(
 ) -> CommandResponse {
     let lang = query.language(&headers);
     let (intent, op, schedule) = access(&state, context, id).await?;
+    if !form.confirms(id, target_confirmation(op, &intent)) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let confirmation = match &form {
         Advance::Confirm { acknowledge, .. } => Some((acknowledge, false)),
         Advance::Approve { acknowledge, .. } | Advance::Reject { acknowledge, .. } => {
@@ -1407,6 +1468,8 @@ mod tests {
     #[test]
     fn adm2_ops_receipt_without_game_result_renders_unavailable() -> Result<(), askama::Error> {
         let receipt = Detail {
+            confirm_target: None,
+            needs_totp: false,
             lang: "en",
             id: Uuid::now_v7(),
             op: "world.restart",
