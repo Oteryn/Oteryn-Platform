@@ -16,6 +16,9 @@ mod command_history;
 mod capabilities;
 mod character_actions;
 mod commands;
+mod integrity;
+mod integrity_rules;
+pub use integrity_rules::IntegrityEvaluation;
 mod remediation;
 mod stored;
 mod typed_command;
@@ -26,6 +29,7 @@ mod character_creation;
 mod dashboard;
 mod database;
 pub(crate) mod integrity;
+mod integrity_rules;
 mod monitoring;
 mod nodes;
 mod world_ops;
@@ -462,6 +466,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     let commands = commands::routes(enabled, pool.clone(), &channel);
     let capabilities = capabilities::routes(enabled, channel.store.clone());
     let live_worlds = stored::live_worlds::routes(enabled, pool.clone(), channel.clone());
+    let rules = integrity_rules::routes(pool.clone(), enabled);
     let reports = monitoring::routes(Console {
         enabled,
         permissions: PgPermissions {
@@ -486,6 +491,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     .merge(reports)
     .merge(capabilities)
     .merge(world_ops)
+    .merge(rules)
 }
 async fn navigation<P: Permissions>(
     permissions: &P,
@@ -538,6 +544,9 @@ async fn landing<P: Permissions, C: Channel>(
     }
     if links.is_empty() && integrity::visible(&s.pool, context, s.enabled).await {
         return Ok(Redirect::to("/console/integrity").into_response());
+    }
+    if links.is_empty() && s.enabled && integrity_rules::visible(&s.pool, context).await {
+        return Ok(Redirect::to(integrity_rules::ROOT).into_response());
     }
     let first = links.first().ok_or(Error::Denied)?;
     Ok(Redirect::to(&first.url).into_response())
@@ -852,6 +861,12 @@ async fn render<P: Permissions, C: Channel>(
         nav.push(panels::Link {
             url: "/console/integrity".to_owned(),
             label: text(language, "integrity-title"),
+        });
+    }
+    if s.enabled && integrity_rules::visible(&s.pool, context).await {
+        nav.push(panels::Link {
+            url: format!("/console/integrity/rules?lang={language}"),
+            label: text(language, "integrity-rules-title"),
         });
     }
     if commands::visible(&s.pool, context).await {

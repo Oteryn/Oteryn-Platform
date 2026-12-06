@@ -368,3 +368,8 @@ commands-platform-ban = Blokady kont są obsługiwane przez Platformę
 commands-not-allowlisted = Operacja jest poza skonfigurowaną listą dozwolonych operacji
 commands-signer-unavailable = Podpisywanie poleceń jest niedostępne
 commands-agent-unavailable = Żaden połączony właściciel nie oferuje tej operacji
+
+
+integrity-rules-title = Reguły integralności
+commands-typed = Formularz polecenia
+commands-platform-account = Blokady kont są zarządzane w Platformie

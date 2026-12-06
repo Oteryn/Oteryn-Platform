@@ -769,6 +769,13 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             Arc::new(oteryn_admin::operations::StatisticsRefresh { pool: pool.clone() }),
         )?;
     }
+    if oteryn_admin::console::IntegrityEvaluation::enabled() {
+        registry.cleanup(
+            "integrity.evaluate",
+            300,
+            Arc::new(oteryn_admin::console::IntegrityEvaluation { pool: pool.clone() }),
+        )?;
+    }
     registry.cleanup(
         "cleanup.game-ticket-budgets",
         60,

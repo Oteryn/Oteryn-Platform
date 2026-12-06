@@ -249,3 +249,12 @@ Both `PORTAL_ADMIN_CONTROL_ENABLED` and `OTERYN_ADMIN_CONSOLE` must be enabled.
 `admin.integrity.sensitive` separately grants audited account login history.
 IP and device values remain masked until an open case names that account.
 The migration adds permission keys without granting either permission.
+
+Integrity rules and their evaluator require both `OTERYN_ADMIN_CONSOLE=true`
+and `PORTAL_ADMIN_CONTROL_ENABLED=true`. Reads require `game.analytics.player`.
+Rule changes and alert acknowledgments additionally require `admin.roles.manage`.
+The worker reads existing analytics receipts and Platform security events.
+The evaluator groups observations into fixed UTC windows. Daily supply and
+market prices use fully covered daily buckets. Wealth uses matching pseudonyms
+and snapshots within one hour of a 24-hour separation, normalized to a daily
+change. Scope filters with missing dimensions produce a no-data evaluation.

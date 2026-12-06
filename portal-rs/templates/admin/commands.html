@@ -17,6 +17,7 @@
     <a href="/{{ lang }}/admin/console/approvals">{{ self.label("commands-inbox-heading") }}</a>
     <a href="/admin/console/capabilities?lang={{ lang }}">{{ self.label("capabilities-title") }}</a>
   </nav>
+  <a href="/console/commands/typed?lang={{ lang }}">{{ self.label("commands-typed") }}</a>
   <h1>{{ self.label("commands-title") }}</h1>
   {% if typed %}
   <a href="/console/commands?lang={{ lang }}">{{ self.label("commands-json-form") }}</a>
@@ -24,7 +25,11 @@
   <a href="/console/integrity/commands?lang={{ lang }}">{{ self.label("commands-typed-form") }}</a>
   {% endif %}
   <ul>{% for choice in choices %}
-    <li>{% if choice.enabled %}<a href="{{ self.route() }}?lang={{ lang }}&amp;operation={{ choice.name }}">{{ choice.name }}</a>{% else %}{{ choice.name }} · {{ self.label(choice.reason) }}{% endif %} · {{ choice.risk }}</li>
+    {% if let Some(reason) = choice.reason %}
+    <li>{{ choice.name }} · {{ self.label(reason) }} · {{ choice.risk }}</li>
+    {% else %}
+    <li>{% if choice.enabled %}<a href="{{ self.route() }}?lang={{ lang }}&amp;operation={{ choice.name }}">{{ choice.name }}</a>{% else %}{{ choice.name }} · {{ self.label("commands-disabled") }}{% endif %} · {{ choice.risk }}</li>
+    {% endif %}
   {% endfor %}</ul>
   {% if let Some(op) = operation %}
   <section class="op-card op-stack">

@@ -366,3 +366,8 @@ commands-platform-ban = Account bans are managed in Platform
 commands-not-allowlisted = Operation is not in the configured allowlist
 commands-signer-unavailable = Command signing is unavailable
 commands-agent-unavailable = No connected owner advertises this operation
+
+
+integrity-rules-title = Integrity rules
+commands-typed = Typed command form
+commands-platform-account = Account bans are managed in Platform
