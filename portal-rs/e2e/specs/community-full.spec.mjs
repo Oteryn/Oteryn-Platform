@@ -1,5 +1,5 @@
 import { test, expect } from '../fixtures.mjs';
-import { follow, open, strings, waitForEventBudget, withEvents, withEditorial } from '../community-helpers.mjs';
+import { follow, open, strings, waitForPublicGameDataBudget, withEvents, withEditorial } from '../community-helpers.mjs';
 
 test('editorial events order, detail links, pagination and empty page', async ({page}, info) => {
   // Every one of the 200 detail links is fetched, which spans several
@@ -14,7 +14,7 @@ test('editorial events order, detail links, pagination and empty page', async ({
   const articles = page.locator('main article');
   await withEvents(async remove => {
     for (const [alias, target] of [['/events', '/pl/events'], ['/events/community-e2e-1', '/pl/events/community-e2e-1']]) {
-      await waitForEventBudget(alias);
+      await waitForPublicGameDataBudget(alias);
       const redirect = await page.request.get(alias, {maxRedirects: 0});
       expect(redirect.status()).toBe(303);
       expect(redirect.headers().location).toBe(target);
@@ -28,7 +28,7 @@ test('editorial events order, detail links, pagination and empty page', async ({
 
     const links = await articles.getByRole('link').evaluateAll(nodes => nodes.map(node => node.getAttribute('href')));
     for (let offset = 0; offset < links.length; offset += 8) {
-      await waitForEventBudget(path, 8);
+      await waitForPublicGameDataBudget(path, 8);
       await Promise.all(links.slice(offset, offset + 8).map(async (link, i) => {
         expect(link).toBe(`${path}/community-e2e-${offset + i + 1}`);
         const detail = await page.request.get(link);

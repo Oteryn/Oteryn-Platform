@@ -602,6 +602,7 @@ const resources = new Map([
   ['/static/css/support-tickets.css', 'text/css'],
   ['/static/status/status.css', 'text/css'],
 ]);
+const screenshotPath = /^\/(?:admin\/)?support\/tickets\/([^/]+)\/attachments\/([^/]+)$/u;
 const packagePath = /^\/download\/(stable|beta)\/([a-z0-9][a-z0-9.-]*)\/(windows|macos|linux)\/(x86_64|arm64|x86)$/u;
 const playerJson = new Set(['/account/journal/reports/notes/export', '/account/journal/reports/weekly-note/export', '/atlas/places/participation', '/atlas/private-markers']);
 
@@ -1360,8 +1361,10 @@ for (const { actor, group } of crawls) {
     const ownedCharacterName = `Parity ${uuid7()}`;
     if (actor === 'staff') await signInStaff(page, locale);
     let checkout;
+    let playerAccount;
     if (actor === 'player') {
       const account = await register(page, locale);
+      playerAccount = account;
       await login(page, locale, account);
       if (group === 'commerce') {
         const order = await seedCheckout(page, account.email);
@@ -1414,8 +1417,8 @@ for (const { actor, group } of crawls) {
           await publishPublicProfileWatermark();
         }
         if (group === 'commerce' && url.pathname === `/${locale}/collection/${missingSampleId}`) {
-          const owner = await seededAccount(locale);
-          await publishFixturePortfolio(owner.id);
+          const [{ id }] = await query('SELECT id FROM accounts WHERE email=$1', [playerAccount.email]);
+          await publishFixturePortfolio(id);
         }
         if (url.pathname === `/${locale}/stats/characters/${missingSampleId}/experience` && status === 503) {
           await waitForColdPublicProfiles();
@@ -1454,6 +1457,25 @@ for (const { actor, group } of crawls) {
           } finally {
             await seller.context.close();
           }
+        }
+        const [, ticket, attachment] = screenshotPath.exec(url.pathname.replace(/^\/(?:en|pl)(?=\/)/u, '')) ?? [];
+        // The inventory samples a missing screenshot. Links found on an
+        // authenticated ticket page refer to actual inline images.
+        const linkedScreenshot = attachment && !knownRoutes.has(target);
+        if (linkedScreenshot) {
+          const screenshots = await query(
+            'SELECT mime_type, content FROM ticket_screenshots WHERE ticket_id=$1 AND id=$2', [ticket, attachment],
+          );
+          expect(screenshots).toHaveLength(1);
+          const imageContract = { status: 200, pathname: url.pathname, document: false, mediaType: screenshots[0].mime_type };
+          const image = await page.request.get(url.href);
+          await assertRouteResponse(image, url.pathname, imageContract);
+          expect(image.headers()).toMatchObject({
+            'cache-control': 'no-store', 'content-disposition': 'inline', 'x-content-type-options': 'nosniff',
+          });
+          expect(await image.body()).toEqual(screenshots[0].content);
+          probed.push(url.pathname);
+          return;
         }
         const contract = routeContract(url.pathname, status, actor, locale);
         const headers = {

@@ -6,9 +6,10 @@ import * as OTPAuth from 'otpauth';
 import { login, pool, seedPasswordRange, submit, waitForWikiBudget } from '../helpers.mjs';
 import { loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
 import { seedPlayer, signInPlayer, withFreshCommercePortal } from '../commerce-helpers.mjs';
-import { uuid7 } from '../support/bazaar-game.mjs';
+import { publishFixturePortfolio, uuid7 } from '../game-sim-helpers.mjs';
 import { staffLogin } from '../staff-login.mjs';
 
+const platformDownloadRoute = '/{lang}/download/{platform}';
 const promotionRoute = '/{lang}/account/bazaar/{listing}/promote';
 const collectionRoutes = [
   { route: '/{lang}/collection/{character}', warmStatus: 200 },
@@ -48,7 +49,7 @@ for (const [route, actor, status] of [
   ['/{lang}/faq', 'anonymous', 200],
   ['/{lang}/faq/{slug}', 'anonymous', 404],
   ['/{lang}/start', 'anonymous', 200],
-  ['/{lang}/download/{platform}', 'anonymous', 404],
+  [platformDownloadRoute, 'anonymous', 404],
   ['/{lang}/account/security/native-devices', 'player', 200],
   ['/{lang}/email-change/recover', 'anonymous', 200],
   ['/mfa/disable', 'anonymous', 200],
@@ -186,6 +187,7 @@ async function assertLocale(page, locale, witness) {
 }
 
 let playerContext;
+let playerAccount;
 let staffContext;
 let warmPlayerContext;
 let warmAccount;
@@ -204,13 +206,17 @@ test.beforeAll(async ({ browser }, info) => {
   const locale = info.project.metadata.locale;
   playerContext = await newLocaleContext(browser, info);
   const player = await playerContext.newPage();
-  await signInPlayer(player, locale);
+  playerAccount = await signInPlayer(player, locale);
   expect((await player.goto(`/${locale}/account/security`)).status()).toBe(200);
   await player.close();
 
   warmPlayerContext = await newLocaleContext(browser, info);
   const warm = await warmPlayerContext.newPage();
   warmAccount = await signInPlayer(warm, locale);
+  // Sign-in can reach the home URL while Chromium is still loading its
+  // images. Keep the page alive until those requests have settled so
+  // Playwright can deliver their raw headers to the ledger.
+  await warm.waitForLoadState('networkidle');
   await warm.close();
 });
 
@@ -304,9 +310,11 @@ test('configured promotion stays unavailable and collection fixtures preserve co
     await assertLocale(configuredPage, locale, `${witness} (after fee revision)`);
   });
 
-  const cold = await playerContext.newPage();
+  const coldContext = await newLocaleContext(browser, info);
+  const cold = await coldContext.newPage();
   const warm = await warmPlayerContext.newPage();
   try {
+    const coldAccount = await signInPlayer(cold, locale);
     const { id: character, account, world, epoch, revision } = await publishWarmPortfolio(warm, locale);
     // The existing-character fixture supplies the accepted custody cut as part of publication.
     expect(await query(
@@ -320,9 +328,9 @@ test('configured promotion stays unavailable and collection fixtures preserve co
     }]);
     for (const { route, warmStatus } of collectionRoutes) {
       const path = targetFor(route.replace('{character}', character), locale);
-      const coldExpected = expectations.get(route);
-      expect(coldExpected?.actor).toBe('player');
-      expect((await cold.goto(path)).status(), `${route} (cold ownership)`).toBe(coldExpected.status);
+      const coldResponse = await cold.goto(path);
+      expect(coldResponse.status(), `${route} (cold ownership)`).toBe(503);
+      expect(coldResponse.headers()['cache-control']).toContain('no-store');
       await assertLocale(cold, locale, `${route} (cold ownership)`);
       expect((await warm.goto(path)).status(), `${route} (warm ownership)`).toBe(warmStatus);
       await assertLocale(warm, locale, `${route} (warm ownership)`);
@@ -332,8 +340,14 @@ test('configured promotion stays unavailable and collection fixtures preserve co
         await assertLocale(warm, locale, `${route} (unknown character)`);
       }
     }
+    await publishFixturePortfolio(coldAccount.id);
+    for (const { route } of collectionRoutes) {
+      const foreign = targetFor(route.replace('{character}', character), locale);
+      expect((await cold.goto(foreign)).status(), `${route} (available roster, foreign character)`).toBe(403);
+      await assertLocale(cold, locale, `${route} (available roster, foreign character)`);
+    }
   } finally {
-    await cold.close();
+    await coldContext.close();
     await warm.close();
   }
 });
@@ -349,6 +363,15 @@ test('locale parity across the GET route inventory', async ({ browser, page: ano
   for (const page of [anonymous, player, staff, warmPlayer]) {
     await page.setExtraHTTPHeaders({ 'accept-language': locale });
   }
+  // Stable publication is shared by the browser fixtures. Read its Windows
+  // package independently of the HTTP response under test.
+  const [{ available: windowsPublished }] = await query(`
+    SELECT EXISTS (
+      SELECT 1 FROM client_channels c JOIN client_releases r
+        ON r.channel_id=c.id AND r.id=c.active_publication_id
+      CROSS JOIN LATERAL jsonb_array_elements(convert_from(r.policy, 'UTF8')::jsonb->'artifacts') artifact
+      WHERE c.name='stable' AND r.expires_at > now() AND artifact->>'platform'='windows'
+    ) AS available`);
   const checked = new Map();
   try {
     for (const [actor, page] of [['anonymous', anonymous], ['player', player], ['staff', staff]]) {
@@ -362,6 +385,9 @@ test('locale parity across the GET route inventory', async ({ browser, page: ano
         const target = new URL(targetFor(expected?.target ?? route, locale), process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443');
         const witness = `${actor} ${locale} ${route}`;
         await test.step(witness, async () => {
+          if (actor === 'player' && collectionRoutes.some(collection => collection.route === route)) {
+            await publishFixturePortfolio(playerAccount.id);
+          }
           if (actor === 'player' && route.endsWith('/account/characters/{name}/profile')) {
             const { name: ownedCharacter } = await publishWarmPortfolio(warmPlayer, locale);
             const profile = route.replace('{lang}', locale).replace('{name}', encodeURIComponent(ownedCharacter));
@@ -398,7 +424,7 @@ test('locale parity across the GET route inventory', async ({ browser, page: ano
             }
             if (redirect) probe = await page.request.get(target.href, options);
             if (actor === expected?.actor && expected.status !== undefined) {
-              expect.soft(probe.status(), witness).toBe(expected.status);
+              expect.soft(probe.status(), witness).toBe(route === platformDownloadRoute && windowsPublished ? 200 : expected.status);
             }
             expect.soft(probe.status(), witness).not.toBe(429);
             expect.soft(probe.status() < 500 || probe.status() === 503, witness).toBe(true);

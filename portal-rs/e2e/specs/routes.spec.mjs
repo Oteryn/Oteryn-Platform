@@ -41,7 +41,11 @@ async function verify(row, page, browser, info) {
  if (row.route==='/atlas/tiles/{version}/{floor}/{zoom}/{x}/{y}') {
    target=`/atlas/tiles/${'0'.repeat(40)}/7/1/0/0.webp`;
  }
- if (row.route.endsWith('/account/characters/{name}/profile') || row.route.includes('/collection/{character}')) {
+ if (row.method === 'GET' && row.route.includes('/collection/{character}')) {
+   // The tested account needs a current roster to prove the sampled ID is absent.
+   await publishFixturePortfolio(account.id);
+ }
+ if (row.route.endsWith('/account/characters/{name}/profile')) {
    // Keep the ownership feed current with a portfolio on a separate fixture account;
    // a shard may run this file before any other spec publishes one.
    const owner = await seededAccount(lang);

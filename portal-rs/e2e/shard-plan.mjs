@@ -1,13 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-// Per-spec seconds averaged across four projects in PR #2088, run 47585943301
-// on 0d3edce3 (2026-12-06).
+// Per-spec seconds averaged across four projects in PR #2088, run 47598250948
+// on 839266b1 (2026-12-06).
 export const durations = JSON.parse(readFileSync(new URL('./shard-durations.json', import.meta.url), 'utf8'));
 
-// Only opt in files whose suites use parallel mode. The JSON list reporter
-// does not expose suite execution mode. The mutation matrix uses default mode.
-const parallelFiles = new Set(['specs/routes.spec.mjs']);
+// Opt in files whose tests can run independently in separate workers. The
+// JSON list reporter does not expose suite execution mode.
+const perTestFiles = new Set(['specs/routes.spec.mjs', 'mutation/matrix.spec.mjs']);
 
 export function planShards(files, shardCount, measured = durations) {
   if (!Number.isInteger(shardCount) || shardCount < 1) {
@@ -19,7 +19,7 @@ export function planShards(files, shardCount, measured = durations) {
   const median = (samples[Math.floor((samples.length - 1) / 2)] + samples[middle]) / 2;
   const units = files.flatMap(({ file, tests }) => {
     const seconds = Object.hasOwn(measured, file) ? measured[file] : median;
-    if (parallelFiles.has(file)) {
+    if (perTestFiles.has(file)) {
       return tests.map(test => ({ selector: test.selector, ids: [test.id], seconds: seconds / tests.length }));
     }
     return [{ selector: file, ids: tests.map(test => test.id).sort(), seconds }];

@@ -100,3 +100,25 @@ export async function publishFixturePortfolio(account, character = uuid7(), worl
  const { name } = await response.json();
  return { character, world: id, name };
 }
+
+export async function removeItemRestrictionFixture(id) {
+ const db = pool();
+ try {
+  const connection = await db.connect();
+  try {
+   await connection.query('BEGIN');
+   // Only teardown in the disposable harness may remove this append-only row.
+   await connection.query('ALTER TABLE bazaar_item_restrictions DISABLE TRIGGER bazaar_item_policy_immutable');
+   await connection.query('DELETE FROM bazaar_item_restrictions WHERE id=$1', [id]);
+   await connection.query('ALTER TABLE bazaar_item_restrictions ENABLE TRIGGER bazaar_item_policy_immutable');
+   await connection.query('COMMIT');
+  } catch (error) {
+   await connection.query('ROLLBACK');
+   throw error;
+  } finally {
+   connection.release();
+  }
+ } finally {
+  await db.end();
+ }
+}

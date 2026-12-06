@@ -11,16 +11,18 @@ const fixture = (file, count = 2) => ({
     selector: `${file} › test ${index}`,
   })),
 });
-const files = Object.keys(durations).map(file => fixture(file, file === routes ? 384 : file === matrix ? 55 : 2));
+const files = Object.keys(durations).map(file => fixture(file, file === routes ? 384 : file === matrix ? 76 : 2));
 const shardCount = 6;
 
-test('assigns every test to exactly one shard and only splits parallel files', () => {
+test('assigns every test to exactly one shard and only splits files opted into per-test planning', () => {
   const shards = planShards(files, shardCount);
   const assigned = shards.flatMap(shard => shard.ids);
   assert.equal(new Set(assigned).size, assigned.length);
   assert.deepEqual(assigned.sort(), files.flatMap(file => file.tests.map(test => test.id)).sort());
-  assert.equal(shards.filter(shard => shard.selectors.includes(matrix)).length, 1);
-  assert.ok(shards.filter(shard => shard.selectors.some(selector => selector.startsWith(routes + ' › '))).length > 1);
+  for (const file of [routes, matrix]) {
+    assert.ok(shards.every(shard => !shard.selectors.includes(file)));
+    assert.ok(shards.filter(shard => shard.selectors.some(selector => selector.startsWith(file + ' › '))).length > 1);
+  }
   assert.throws(() => planShards([...files, files[0]], shardCount), /exactly one shard/);
 });
 
@@ -33,9 +35,10 @@ test('keeps six shards within 15% of ideal', () => {
   const total = Object.values(durations).reduce((sum, seconds) => sum + seconds, 0);
   const shards = planShards(files, shardCount);
   assert.ok(Math.abs(shards.reduce((sum, shard) => sum + shard.seconds, 0) - total) < 1e-8);
+  const ideal = total / shardCount;
   for (const shard of shards) {
     assert.ok(shard.ids.length > 0);
-    assert.ok(shard.seconds <= 1.15 * total / shardCount);
+    assert.ok(Math.abs(shard.seconds - ideal) <= 0.15 * ideal);
   }
 });
 

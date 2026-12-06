@@ -1,3 +1,4 @@
+import { removeItemRestrictionFixture } from '../game-sim-helpers.mjs';
 import { escapeRegex } from '../regex.mjs';
 import { randomUUID } from 'node:crypto';
 import { test, expect } from '../fixtures.mjs';
@@ -190,15 +191,19 @@ test('Bazaar staff saves fees and item restrictions and refuses invalid or unaut
       ...request.fields, ...restriction, minimum_value: '0',
     });
     expect(badRestriction.status()).toBe(422);
-    await submit(staff, restrict, restriction);
-    const catalogUnavailable = lang === 'pl'
-      ? 'Zweryfikowany katalog gry jest niedostępny. Lista pokazuje wyłącznie ograniczenia portalu i nie nadaje zbywalności.'
-      : 'The verified Game catalog is unavailable. This list shows Platform restrictions only; it grants no transferability.';
-    await expect(staff.getByText(catalogUnavailable, { exact: true })).toBeVisible();
-    await expect(staff.getByText(restriction.production_key, { exact: false })).toBeVisible();
-    expect((await db.query(
-      'SELECT world_id,minimum_value,denied FROM bazaar_item_restrictions WHERE id=$1', [request.fields.id],
-    )).rows).toEqual([{ world_id: restriction.world, minimum_value: '100', denied: true }]);
+    try {
+      await submit(staff, restrict, restriction);
+      const catalogUnavailable = lang === 'pl'
+        ? 'Zweryfikowany katalog gry jest niedostępny. Lista pokazuje wyłącznie ograniczenia portalu i nie nadaje zbywalności.'
+        : 'The verified Game catalog is unavailable. This list shows Platform restrictions only; it grants no transferability.';
+      await expect(staff.getByText(catalogUnavailable, { exact: true })).toBeVisible();
+      await expect(staff.getByText(restriction.production_key, { exact: false })).toBeVisible();
+      expect((await db.query(
+        'SELECT world_id,minimum_value,denied FROM bazaar_item_restrictions WHERE id=$1', [request.fields.id],
+      )).rows).toEqual([{ world_id: restriction.world, minimum_value: '100', denied: true }]);
+    } finally {
+      await removeItemRestrictionFixture(request.fields.id);
+    }
   } finally {
     await context.close();
     await db.end();

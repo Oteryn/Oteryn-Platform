@@ -1,6 +1,7 @@
 import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {expect, test} from '../../fixtures.mjs';
 import {pool} from '../../helpers.mjs';
+import {actor as gameActor, listing} from '../../game-sim-helpers.mjs';
 
 const origin = process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443';
 const labels = {
@@ -100,37 +101,53 @@ test('players see only their Bazaar listing, bid and settlement records', async 
   await expect(page.locator('main [data-listing]')).toHaveCount(0);
 });
 
-test('activity reports recorded delivery refusal and the latest cancellation request', async ({page}, info) => {
+test('activity reports recorded delivery refusal and the latest cancellation request', async ({page, browser}, info) => {
   const lang = info.project.metadata.locale;
   const route = `/${lang}/account/bazaar/activity`;
   const db = pool();
   const coins = randomUUID();
-  const gold = randomUUID();
-  const cancelled = randomUUID();
-  const other = randomUUID();
+  let gold, cancelled;
   const refusal = 'CHAR_CMD_BAZAAR_DESTINATION_UNAVAILABLE';
-  const requestedAt = '2026-02-03T14:56:00Z';
-  let seller, buyer;
+  let seller, buyer, requestedAt;
   try {
-    seller = await actor(db, page.context(), lang);
     buyer = await actor(db, page.context(), lang);
+    const gameSeller = await gameActor(browser, info, {mfa: true});
+    let other;
+    try {
+      // Activate through the fake Game so every item has verified escrow
+      // evidence even when the global moderation policy contains rules.
+      ({id: gold} = await listing(gameSeller, buyer, lang));
+      ({id: cancelled} = await listing(gameSeller, buyer, lang));
+      ({id: other} = await listing(gameSeller, buyer, lang));
+      const cookies = await gameSeller.context.cookies(origin);
+      seller = {id: gameSeller.id, signIn: () => page.context().addCookies(cookies)};
+    } finally {
+      await gameSeller.context.close();
+    }
     await db.query(
       `INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,ends_at,state,created_at,updated_at)
-       VALUES ($1,$5,'character','auction','coins',100,false,now(),'awaiting_delivery','2026-01-01','2026-01-01'),
-              ($2,$5,'item','auction','gold',100,false,now(),'awaiting_delivery','2026-01-01','2026-01-01'),
-              ($3,$5,'item','auction','coins',100,false,now(),'active','2026-01-01','2026-01-01'),
-              ($4,$5,'item','auction','coins',100,false,now(),'active','2026-02-02','2026-02-02')`,
-      [coins, gold, cancelled, other, seller.id],
+       VALUES ($1,$2,'character','auction','coins',100,false,now(),'awaiting_delivery','2026-01-01','2026-01-01')`,
+      [coins, seller.id],
+    );
+    await db.query(
+      `UPDATE bazaar_listings SET currency='gold', state='awaiting_delivery',
+          created_at='2026-01-01', updated_at='2026-01-01' WHERE id=$1`, [gold],
+    );
+    await db.query(
+      `UPDATE bazaar_listings SET created_at='2026-01-01', updated_at='2026-01-01' WHERE id=$1`, [cancelled],
+    );
+    await db.query(
+      `UPDATE bazaar_listings SET created_at='2026-02-02', updated_at='2026-02-02' WHERE id=$1`, [other],
     );
     await db.query(
       `INSERT INTO bazaar_authority_assets
         (listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,
-         session_hash,quantity,publication_consent,input_binding,refusal_code,cancel_requested)
-       SELECT id,id,id,id,id,1,decode(repeat('00',32),'hex'),1,true,'activity-fixture',
-              CASE WHEN id = $2 THEN NULL ELSE $3 END,id = $2
-       FROM bazaar_listings WHERE id=ANY($1::uuid[])`,
-      [[coins, gold, cancelled], cancelled, refusal],
+         session_hash,quantity,publication_consent,input_binding,refusal_code)
+       VALUES ($1,$1,$1,$1,$1,1,decode(repeat('00',32),'hex'),1,true,'activity-fixture',$2)`,
+      [coins, refusal],
     );
+    await db.query('UPDATE bazaar_authority_assets SET refusal_code=$2 WHERE listing_id=$1', [gold, refusal]);
+    await db.query('UPDATE bazaar_authority_assets SET cancel_requested=true WHERE listing_id=$1', [cancelled]);
     await db.query(
       `INSERT INTO bazaar_settlements(id,listing_id,buyer,seller,currency,amount,commission,seller_net,reservation,idempotency_key)
        VALUES ($1,$1,$2,$3,'coins',100,10,90,$1,'refused-sale')`,
@@ -141,9 +158,15 @@ test('activity reports recorded delivery refusal and the latest cancellation req
        VALUES ($1,$1,$2,$3,100,3,97,$1,1)`,
       [gold, buyer.id, seller.id],
     );
+    // Escrow activation records a real audit timestamp. Put the historical
+    // cancellation after it and the unrelated resume after the cancellation.
+    const {rows: [{requested_at}]} = await db.query(
+      "SELECT date_trunc('second', clock_timestamp()) + interval '1 second' AS requested_at",
+    );
+    requestedAt = requested_at.toISOString().replace('.000Z', 'Z');
     await db.query(
       `INSERT INTO bazaar_authority_browser_requests(request_id,listing_id,actor,action,created_at)
-       VALUES ($1,$3,$4,'cancel',$5),($2,$3,$4,'resume','2026-03-01')`,
+       VALUES ($1,$3,$4,'cancel',$5),($2,$3,$4,'resume',$5::timestamptz + interval '1 day')`,
       [randomUUID(), randomUUID(), cancelled, seller.id, requestedAt],
     );
   } finally {

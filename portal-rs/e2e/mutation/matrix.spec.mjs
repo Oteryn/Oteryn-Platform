@@ -9,7 +9,7 @@ import { test, expect } from '../fixtures.mjs';
 import { login, logout, mailLink, password, pool, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from '../helpers.mjs';
 import { action, enrollMfa, query, rolePage, seededStaff } from '../staff-rbac-helpers.mjs';
 import { escapeRegex } from '../regex.mjs';
-import { uuid7 } from '../game-sim-helpers.mjs';
+import { removeItemRestrictionFixture, uuid7 } from '../game-sim-helpers.mjs';
 import { paidTopup } from '../staff-commerce-helpers.mjs';
 import { withAtlasPublication } from '../public-depth-helpers.mjs';
 
@@ -6167,11 +6167,15 @@ test('staff Bazaar forms commit review, restriction and compensated invalidation
       ['empty family', { family: '' }], ['overlong reason', { reason: 'x'.repeat(501) }],
       ['wrong minimum type', { minimum_value: 'text' }], ['zero minimum', { minimum_value: '0' }],
     ]);
-    await submitStaffMutation(requester.screen, restriction, restricted, policy.url);
-    await expect(requester.screen.locator('main')).toContainText(restricted.production_key);
-    expect(await rules()).toEqual([{
-      production_key: restricted.production_key, minimum: 4, denied: true, actor: requester.account.id,
-    }]);
+    try {
+      await submitStaffMutation(requester.screen, restriction, restricted, policy.url);
+      await expect(requester.screen.locator('main')).toContainText(restricted.production_key);
+      expect(await rules()).toEqual([{
+        production_key: restricted.production_key, minimum: 4, denied: true, actor: requester.account.id,
+      }]);
+    } finally {
+      await removeItemRestrictionFixture(policy.fields.id);
+    }
 
     // The live player's report endpoint requires an integration outside the
     // fixture. Seed the two historical reports that staff are reviewing.

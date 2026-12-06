@@ -481,14 +481,14 @@ impl CollectionEvidence {
             return Err(Error::Invalid);
         }
         Self::lock_bestiary(tx, actor, source).await?;
-        require_listed_collection_character(tx, actor, character).await?;
         shared_restore_fence(tx).await?;
         collection_account(tx, actor).await?;
         shared_issuance_fence(tx).await?;
         let restored = restore_generation(tx).await?;
         let feed = live_feed(tx).await?;
-        let cut = collection_cut(tx, actor, character, &feed).await?;
         let epoch = account_epoch_with_feed(tx, actor, &feed).await?;
+        require_listed_collection_character(tx, actor, character).await?;
+        let cut = collection_cut(tx, actor, character, &feed).await?;
         if source.is_empty() {
             return Err(Error::Unavailable);
         }
@@ -593,14 +593,14 @@ impl CollectionEvidence {
             return Err(Error::Invalid);
         }
         store::lock_account(&mut tx, &actor.to_string()).await?;
-        require_listed_collection_character(&mut tx, actor, character).await?;
         shared_restore_fence(&mut tx).await?;
         collection_account(&mut tx, actor).await?;
         shared_issuance_fence(&mut tx).await?;
         let restored = restore_generation(&mut tx).await?;
         let feed = live_feed(&mut tx).await?;
-        let cut = collection_cut(&mut tx, actor, character, &feed).await?;
         let epoch = account_epoch_with_feed(&mut tx, actor, &feed).await?;
+        require_listed_collection_character(&mut tx, actor, character).await?;
+        let cut = collection_cut(&mut tx, actor, character, &feed).await?;
         let mut scope = Scope {
             authority: inventory_source.to_owned(),
             account: actor.to_string(),
@@ -664,8 +664,8 @@ async fn require_listed_collection_character(
     actor: Uuid,
     character: Uuid,
 ) -> Result<(), Error> {
-    // Refuse unknown and foreign IDs before checking Game availability.
-    // A listed character still requires a qualified custody cut under the feed lock.
+    // With a current roster under the feed lock, absence proves denial.
+    // A listed character still requires a qualified custody cut.
     let listed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM account_characters WHERE account_id=$1 AND character_id=$2)",
     )

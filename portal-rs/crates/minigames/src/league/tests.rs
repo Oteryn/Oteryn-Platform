@@ -482,7 +482,7 @@ fn current_settlement() -> std::result::Result<Vec<u8>, Box<dyn std::error::Erro
     Ok(serde_json::to_vec(&snapshot)?)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_league_requests_wait_for_read_slots() -> TestResult {
     use axum::{
         body::Body,
@@ -509,19 +509,30 @@ async fn concurrent_league_requests_wait_for_read_slots() -> TestResult {
         flags(),
         runtime::GameAuthority::new(config),
     ));
-    let mut publisher = db.pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock('league_subjects'::regclass::oid::int, 94000003)")
+    // Warm the four reader connections and their statement caches on the
+    // signed fixture before measuring contention. The publisher uses its own
+    // connection so all four slots can reach the projection lock.
+    let mut requests = tokio::task::JoinSet::new();
+    for lang in ["pl", "en", "pl", "en"] {
+        let request = Request::get(format!("/{lang}/league")).body(Body::empty())?;
+        requests.spawn(app.clone().oneshot(request));
+    }
+    while let Some(response) = requests.join_next().await {
+        assert_eq!(response??.status(), StatusCode::OK);
+    }
+    let relation = format!("{}.league_subjects", db.schema);
+    let mut publisher = db.admin.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(to_regclass($1)::oid::int, 94000003)")
+        .bind(&relation)
         .execute(&mut *publisher)
         .await?;
     // Schedule more simultaneous reads than the four admitted PostgreSQL reads.
-    let mut requests = tokio::task::JoinSet::new();
     for lang in ["pl", "en"].into_iter().cycle().take(12) {
         let request = Request::get(format!("/{lang}/league")).body(Body::empty())?;
         requests.spawn(app.clone().oneshot(request));
     }
     // Observe an actual reader waiting past the previous 100 ms lock limit.
     // Use the admin pool because readers may occupy the entire serving pool.
-    let relation = format!("{}.league_subjects", db.schema);
     let waited = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
             let waiting: bool = sqlx::query_scalar(

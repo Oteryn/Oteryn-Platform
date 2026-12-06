@@ -214,7 +214,8 @@ export async function flushRecorder(info) {
   await Promise.all(attempt.hits.flatMap(hit => [hit.actor, hit.form]));
   for (const hit of attempt.hits) {
     if (hit.local && hit.row.status !== null && (!hit.actor || hit.missingHeaders)) {
-      attempt.errors.add('request header capture');
+      const { method, route_pattern, status } = hit.row;
+      attempt.errors.add(`request header capture (${hit.resourceType} ${method} ${route_pattern ?? 'unmapped route'} ${status})`);
     }
   }
   const capture = info.config.metadata.ledger;
@@ -243,6 +244,7 @@ export function installRecorder() {
       const { url, method, headers } = event;
       const credentials = Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]));
       const hit = start(url, method);
+      if (hit) hit.resourceType = 'api';
       captureActor(hit, credentials);
       apiRequests.set(event, hit);
     });
@@ -287,7 +289,9 @@ export function installRecorder() {
         attempt?.pages.push(forms);
       });
       context.on('request', request => {
-        browserRequests.set(request, start(request.url(), request.method()));
+        const hit = start(request.url(), request.method());
+        if (hit) hit.resourceType = request.resourceType();
+        browserRequests.set(request, hit);
       });
       context.on('response', response => {
         const request = response.request();
