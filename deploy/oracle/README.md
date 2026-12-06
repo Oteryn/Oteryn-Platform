@@ -942,6 +942,15 @@ TLS configuration and read-only certificates. The client shell expands the URL
 inside the container, keeping it out of host-side Docker arguments and logs.
 Failure prevents disruption. No automatic schema rollback is attempted.
 
+After a successful release applies `20261207205000_t79_push_retries.sql`,
+roll back T79 delivery with a new application commit that restores the prior
+worker behavior and retains this migration unchanged. Keep the retry columns and
+the SQLx ledger entry in the deployed database. SQLx validates the applied
+migration against the candidate image before startup, so an application revert
+that removes the migration file fails validation. This procedure applies after
+release. The deployment runner's in-progress failure recovery still uses its
+pre-deploy backup.
+
 Caddy forwards its already-resolved `{client_ip}` as a single `X-Forwarded-For`
 value. Its strict trust policy accepts forwarding only from cloudflared at
 `172.18.0.20` and rejects spoofed forwarding from other peers, while Rust trusts

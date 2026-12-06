@@ -50,27 +50,32 @@ fn bazaar_due_at_ms(ends_at_us: i64) -> i64 {
 pub(super) async fn current_bazaar_push(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     intent: &super::Intent,
-) -> Result<bool> {
+) -> Result<Option<OffsetDateTime>> {
     let Some((listing, ends_at_us)) = intent
         .entity
         .strip_prefix("bazaar/")
         .and_then(|key| key.split_once('/'))
         .and_then(|(id, deadline)| Some((id.parse::<Uuid>().ok()?, deadline.parse::<i64>().ok()?)))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     if intent.kind != Kind::Bazaar
         || intent.character.is_some()
         || intent.cut.is_some()
         || bazaar_due_at_ms(ends_at_us) != intent.due_at_ms
     {
-        return Ok(false);
+        return Ok(None);
     }
     sqlx::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR SHARE")
         .bind(listing)
         .execute(&mut **tx)
         .await?;
-    current_bazaar(tx, listing, intent.owner, ends_at_us, Channel::WebPush).await
+    let ends_at = bazaar_ends_at(ends_at_us)?;
+    Ok(
+        current_bazaar(tx, listing, intent.owner, ends_at, Channel::WebPush)
+            .await?
+            .then_some(ends_at),
+    )
 }
 
 #[derive(Template)]
@@ -109,12 +114,12 @@ impl Reminders {
                ON p.account_id=l.owner AND p.kind='bazaar' AND p.channel=$3
              LEFT JOIN pd_journal_push_subscriptions s ON s.account_id=l.owner AND $3='web_push'
              CROSS JOIN LATERAL (SELECT (extract(epoch FROM l.ends_at)*1000000)::bigint AS ends_at_us) source
-             WHERE l.state='active' AND l.form='auction' AND (l.kind='item' AND l.currency='coins' OR $3='web_push' AND l.currency='gold')
+             WHERE l.state='active' AND l.form='auction' AND ($3='web_push' OR l.kind='item' AND l.currency='coins')
                AND l.ends_at > statement_timestamp()
                AND l.ends_at <= statement_timestamp() + make_interval(secs=>$1)
                AND a.status='active' AND a.email_verified_at IS NOT NULL
                AND CASE WHEN $3='email' THEN p.enabled ELSE
-                   coalesce(p.enabled,true) AND s.id IS NOT NULL AND
+                   p.enabled AND s.id IS NOT NULL AND
                    (s.expires_at_ms IS NULL OR s.expires_at_ms>EXTRACT(EPOCH FROM clock_timestamp())*1000)
                END
                AND NOT EXISTS (SELECT 1 FROM bazaar_moderation_holds h WHERE h.listing_id=l.id)
@@ -241,12 +246,7 @@ impl Reminders {
         else {
             return Ok(false);
         };
-        // Take the listing lock before reading holds, which Bazaar changes
-        // under the same lock. Read the deadline against the database clock.
-        sqlx::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR SHARE")
-            .bind(task.listing)
-            .execute(&mut *tx)
-            .await?;
+        oteryn_bazaar::moderation::lock_listing_policy(&mut tx).await?;
         let recipient: Option<(String, String)> = sqlx::query_as(
             "SELECT a.email,coalesce(a.mail_locale,a.locale)
              FROM accounts a JOIN pd_journal_reminder_preferences p ON p.account_id=a.id
@@ -258,11 +258,16 @@ impl Reminders {
         .bind(task.consent_revision)
         .fetch_optional(&mut *tx)
         .await?;
+        // Holds use the listing lock and item policy uses the moderation gate.
+        sqlx::query("SELECT id FROM bazaar_listings WHERE id=$1 FOR SHARE")
+            .bind(task.listing)
+            .execute(&mut *tx)
+            .await?;
         let current = current_bazaar(
             &mut tx,
             task.listing,
             owner,
-            task.ends_at_us,
+            bazaar_ends_at(task.ends_at_us)?,
             Channel::Email,
         )
         .await?;
@@ -300,19 +305,24 @@ impl Reminders {
     }
 }
 
+fn bazaar_ends_at(ends_at_us: i64) -> Result<OffsetDateTime> {
+    Ok(OffsetDateTime::from_unix_timestamp_nanos(
+        i128::from(ends_at_us) * 1000,
+    )?)
+}
+
 async fn current_bazaar(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     listing: Uuid,
     owner: Uuid,
-    ends_at_us: i64,
+    ends_at: OffsetDateTime,
     channel: Channel,
 ) -> Result<bool> {
-    let ends_at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ends_at_us) * 1000)?;
     let current = sqlx::query_scalar(
             "SELECT EXISTS (
                  SELECT 1 FROM bazaar_listings l
                  WHERE l.id=$1 AND l.owner=$2 AND l.state='active'
-                   AND l.form='auction' AND (l.kind='item' AND l.currency='coins' OR $4='web_push' AND l.currency='gold')
+                   AND l.form='auction' AND ($4='web_push' OR l.kind='item' AND l.currency='coins')
                    AND l.ends_at=$3 AND l.ends_at>clock_timestamp()
                    AND NOT EXISTS (SELECT 1 FROM bazaar_moderation_holds h WHERE h.listing_id=l.id)
                    AND NOT EXISTS (
