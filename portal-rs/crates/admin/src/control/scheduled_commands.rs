@@ -26,6 +26,10 @@ impl Schedule {
             && self.approval.is_none()
     }
 
+    pub(super) fn pending_for(&self, intent: &Intent, viewer: Uuid, now: OffsetDateTime) -> bool {
+        intent.ready_for_review(viewer, now) && self.awaiting_approval(intent, now)
+    }
+
     pub fn cancellable(&self) -> bool {
         matches!(self.state.as_str(), "pending" | "scheduled")
             && self.due_at > OffsetDateTime::now_utc()
@@ -918,5 +922,27 @@ fn adm2_command_schedule_authorization_expires_at_the_earliest_bound() -> Result
         ));
         assert!(!schedule_authorized_at(risk, &actor, approved_at, deadline));
     }
+    Ok(())
+}
+
+#[test]
+fn adm2_r2_schedule_requires_a_distinct_reviewer_and_a_preview() -> Result<(), Error> {
+    let now = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
+    let (intent, approval) = super::tests::scheduled_player_intent(now)?;
+    let mut schedule = Schedule {
+        due_at: now + Duration::minutes(1),
+        next_check_at: now + Duration::minutes(1),
+        preview_id: Some(Uuid::now_v7()),
+        recheck_id: None,
+        approval: None,
+        approval_expires_at: None,
+        state: "pending".into(),
+        issue: None,
+    };
+    assert!(!intent.pending_for(approval.approver, signer::RiskClass::R2, now));
+    assert!(schedule.pending_for(&intent, approval.approver, now));
+    assert!(!schedule.pending_for(&intent, intent.requester, now));
+    schedule.preview_id = None;
+    assert!(!schedule.pending_for(&intent, approval.approver, now));
     Ok(())
 }

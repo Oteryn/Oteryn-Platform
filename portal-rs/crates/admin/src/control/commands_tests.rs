@@ -2201,7 +2201,7 @@ async fn adm2_player_browser_sanctions_are_owned_by_support()
     Ok(())
 }
 
-fn scheduled_player_intent(now: OffsetDateTime) -> Result<(Intent, Approval), Error> {
+pub(super) fn scheduled_player_intent(now: OffsetDateTime) -> Result<(Intent, Approval), Error> {
     let requester = Uuid::now_v7();
     Ok((
         Intent {

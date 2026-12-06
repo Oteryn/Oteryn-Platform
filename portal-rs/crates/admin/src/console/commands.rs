@@ -490,20 +490,6 @@ async fn access(
     {
         return Err(StatusCode::NOT_FOUND);
     }
-    if !related {
-        let awaiting_approval = match &schedule {
-            Some(schedule) => state
-                .reviewable_schedule(&intent, schedule)
-                .await
-                .map_err(|error| status(&error))?,
-            None => {
-                intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc())
-            }
-        };
-        if !awaiting_approval {
-            return Err(StatusCode::NOT_FOUND);
-        }
-    }
     Ok((intent, op, schedule))
 }
 

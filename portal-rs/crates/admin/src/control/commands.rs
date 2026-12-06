@@ -582,13 +582,36 @@ impl Commands {
         op: &catalog::GameOperation,
         viewer: Uuid,
     ) -> Result<bool, CommandError> {
+        if self.operation(op.name).is_err() {
+            return Ok(false);
+        }
         let now = OffsetDateTime::now_utc();
         let schedule = self.schedule(intent.id).await?;
-        Ok(intent.pending_for(viewer, op.minimum, now)
-            && match &schedule {
-                Some(schedule) => self.reviewable_schedule(intent, schedule).await?,
-                None => self.approval_preview(intent, None).await?.is_some(),
-            })
+        let ready = match &schedule {
+            Some(schedule) => schedule.pending_for(intent, viewer, now),
+            None => intent.pending_for(viewer, op.minimum, now),
+        };
+        if !ready {
+            return Ok(false);
+        }
+        {
+            let mut connection = self.pool.acquire().await?;
+            let auth = self.authorizer();
+            for permission in required_permissions(op)? {
+                match auth
+                    .check_subject_in(&mut connection, intent.requester, permission)
+                    .await
+                {
+                    Ok(()) => (),
+                    Err(rbac::Error::Denied) => return Ok(false),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        match &schedule {
+            Some(schedule) => self.reviewable_schedule(intent, schedule).await,
+            None => Ok(self.approval_preview(intent, None).await?.is_some()),
+        }
     }
 
     /// Approval uses the same scope as submission. Serializing under the row

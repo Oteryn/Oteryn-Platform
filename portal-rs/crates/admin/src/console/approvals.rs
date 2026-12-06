@@ -39,7 +39,7 @@ async fn inbox(
 ) -> Result<Option<Inbox>, Error> {
     let auth = commands.authorizer();
     let mut operations = Vec::new();
-    for op in commands::definitions().filter(|op| commands::requires_approval(op)) {
+    for op in commands::definitions() {
         if commands.operation(op.name).is_ok()
             && super::commands::can_access(&auth, actor, op).await
         {
@@ -76,33 +76,16 @@ async fn inbox(
         {
             continue;
         }
-        let mut connection = commands.pool.acquire().await?;
-        let mut requester_authorized = true;
-        for permission in commands::required_permissions(op).map_err(|_| Error::Unavailable)? {
-            match auth
-                .check_subject_in(&mut connection, intent.requester, permission)
-                .await
-            {
-                Ok(()) => (),
-                Err(crate::rbac::Error::Denied) => {
-                    requester_authorized = false;
-                    break;
-                }
-                Err(_) => return Err(Error::Unavailable),
-            }
-        }
-        if requester_authorized {
-            let target = super::projection::target(
-                &serde_json::to_value(&intent.target.0).map_err(|_| Error::Unavailable)?,
-            )?;
-            entries.push((
-                intent.id,
-                format!(
-                    "{} · {} · {} · {}",
-                    intent.operation, target, intent.requester, intent.id
-                ),
-            ));
-        }
+        let target = super::projection::target(
+            &serde_json::to_value(&intent.target.0).map_err(|_| Error::Unavailable)?,
+        )?;
+        entries.push((
+            intent.id,
+            format!(
+                "{} · {} · {} · {}",
+                intent.operation, target, intent.requester, intent.id
+            ),
+        ));
     }
     if !entries.is_empty() {
         super::commands::audit_view_with_data(
