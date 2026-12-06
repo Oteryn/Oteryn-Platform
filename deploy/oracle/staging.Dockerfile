@@ -1,4 +1,8 @@
 FROM docker.io/library/rust:1.97.0-slim-trixie@sha256:686a437ead83701e8f871e66e838c3ec55f46b5fc235b025756396ac823bdc51 AS sources
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake make \
+    && rm -rf /var/lib/apt/lists/*
 ARG CARGO_BUILD_JOBS=2
 ENV RUSTUP_TOOLCHAIN=1.97.0 CARGO_TERM_COLOR=never CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 WORKDIR /src

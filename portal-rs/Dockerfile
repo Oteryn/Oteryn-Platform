@@ -12,6 +12,10 @@
 # Base images are pinned by digest; bump the tag and digest together.
 
 FROM docker.io/library/rust:1.97.0-slim-trixie@sha256:686a437ead83701e8f871e66e838c3ec55f46b5fc235b025756396ac823bdc51 AS build
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake make \
+    && rm -rf /var/lib/apt/lists/*
 # Matches rust-toolchain.toml without installing its lint components.
 ENV RUSTUP_TOOLCHAIN=1.97.0 \
     CARGO_TERM_COLOR=never

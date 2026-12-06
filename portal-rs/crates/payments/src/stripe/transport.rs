@@ -29,7 +29,7 @@ impl HttpTransport {
         tcp.enforce_http(false);
         tcp.set_connect_timeout(Some(Duration::from_secs(3)));
         let connector = HttpsConnectorBuilder::new()
-            .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
+            .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
             .map_err(|_| Error::Unavailable)?
             .https_only()
             .enable_http1()
