@@ -9,6 +9,8 @@ process.env.PORTAL_E2E_DATABASE_URL = game.env.OTERYN_DATABASE_URL;
 
 export default defineConfig({
   ...matrix,
+  testDir: '..',
+  testMatch: ['mutation/matrix.spec.mjs', 'specs/account-party.spec.mjs'],
   grep: /@game-publisher/,
   grepInvert: undefined,
   use: { ...matrix.use, baseURL: game.origin },
