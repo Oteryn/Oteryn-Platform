@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { uuid7 } from '../game-sim-helpers.mjs';
-import { bearer, empty, fixture, gateway, json, nativeTls, providerEvent, publishDownloads, requestSource, unpublishDownloads, sha256, waitForPortal } from '../gameapi-helpers.mjs';
+import { bearer, empty, fixture, gateway, json, nativeTls, providerEvent, publishDownloads, requestSource, sha256, waitForPortal, withDownloadChannelPointers } from '../gameapi-helpers.mjs';
 
 const versioned = 'public, max-age=31536000, immutable, no-transform';
 const current = 'no-store, no-transform';
@@ -244,48 +244,44 @@ test('world registry JSON and conditional reads preserve fixture identity and ET
 });
 
 test('signed stable and beta updates preserve exact bytes, cache classes and read-only methods', async ({ request }) => {
-  // Stable rel-a is the shared baseline later specs accept (gap-03, authz/downloads);
-  // an opened beta channel is closed again because gap-03 asserts beta is unpublished.
-  const opened = (await publishDownloads()).filter(channel => channel === 'beta');
-  try {
-  for (const channel of ['stable', 'beta']) {
-    const base = `/updates/${channel}`;
-    const bundle = `downloads/tests/fixtures/origin-v1/${channel}`;
-    const policy = fixture(`${bundle}/policy-v1.json`);
-    const hash = sha256(policy).digest('hex');
-    const targets = [
-      ['/policy-v1.json', policy, current],
-      [`/targets/${hash}.channels/${channel}/policy-v1.json`, policy, versioned],
-      ['/metadata/timestamp.json', fixture(`${bundle}/metadata/timestamp.json`), current],
-    ];
-    for (const role of ['root', 'snapshot', 'targets', channel]) {
-      const bytes = fixture(`${bundle}/metadata/1.${role}.json`);
-      targets.push([`/metadata/${role}.json`, bytes, current], [`/metadata/1.${role}.json`, bytes, versioned]);
+  await withDownloadChannelPointers(async () => {
+    await publishDownloads();
+    for (const channel of ['stable', 'beta']) {
+      const base = `/updates/${channel}`;
+      const bundle = `downloads/tests/fixtures/origin-v1/${channel}`;
+      const policy = fixture(`${bundle}/policy-v1.json`);
+      const hash = sha256(policy).digest('hex');
+      const targets = [
+        ['/policy-v1.json', policy, current],
+        [`/targets/${hash}.channels/${channel}/policy-v1.json`, policy, versioned],
+        ['/metadata/timestamp.json', fixture(`${bundle}/metadata/timestamp.json`), current],
+      ];
+      for (const role of ['root', 'snapshot', 'targets', channel]) {
+        const bytes = fixture(`${bundle}/metadata/1.${role}.json`);
+        targets.push([`/metadata/${role}.json`, bytes, current], [`/metadata/1.${role}.json`, bytes, versioned]);
+      }
+      for (const [path, bytes, cache] of targets) {
+        const [response, head, write] = await Promise.all([
+          request.get(base + path),
+          request.head(base + path),
+          request.post(base + path, { data: '{}' }),
+        ]);
+        expect(response.status(), base + path).toBe(200);
+        expect((await response.body()).equals(bytes), base + path).toBe(true);
+        expect(response.headers()['cache-control']).toBe(cache);
+        expect(response.headers()['content-type']).toBe('application/json');
+        expect(response.headers()['x-content-type-options']).toBe('nosniff');
+        await empty(head, 200, cache);
+        await empty(write, 405);
+      }
+      await empty(await request.get(base + '/metadata/99.root.json'), 404, 'no-store');
+      await empty(await request.get(base + '/metadata/root.txt'), 400, 'no-store');
+      await empty(await request.get(base + '/targets/missing/policy-v1.json'), 404, 'no-store');
     }
-    for (const [path, bytes, cache] of targets) {
-      const [response, head, write] = await Promise.all([
-        request.get(base + path),
-        request.head(base + path),
-        request.post(base + path, { data: '{}' }),
-      ]);
-      expect(response.status(), base + path).toBe(200);
-      expect((await response.body()).equals(bytes), base + path).toBe(true);
-      expect(response.headers()['cache-control']).toBe(cache);
-      expect(response.headers()['content-type']).toBe('application/json');
-      expect(response.headers()['x-content-type-options']).toBe('nosniff');
-      await empty(head, 200, cache);
-      await empty(write, 405);
+    for (const path of ['/policy-v1.json', '/metadata/root.json', '/targets/policy-v1.json']) {
+      await empty(await request.get('/updates/preview' + path), 400, 'no-store');
     }
-    await empty(await request.get(base + '/metadata/99.root.json'), 404, 'no-store');
-    await empty(await request.get(base + '/metadata/root.txt'), 400, 'no-store');
-    await empty(await request.get(base + '/targets/missing/policy-v1.json'), 404, 'no-store');
-  }
-  for (const path of ['/policy-v1.json', '/metadata/root.json', '/targets/policy-v1.json']) {
-    await empty(await request.get('/updates/preview' + path), 400, 'no-store');
-  }
-  } finally {
-    await unpublishDownloads(opened);
-  }
+  });
 });
 
 test('provider webhook verifies signatures, enforces size, and deduplicates exact events', async ({ request }) => {

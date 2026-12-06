@@ -47,7 +47,7 @@ export async function publishDownloads() {
     const published = await db.query('SELECT name FROM client_channels WHERE active_publication_id IS NOT NULL');
     const active = new Set(published.rows.map(row => row.name));
     const missing = ['stable', 'beta'].filter(channel => !active.has(channel));
-    if (missing.length === 0) return [];
+    if (missing.length === 0) return;
 
     const publisher = seedPlayer('en');
     const grants = await db.query(
@@ -62,7 +62,6 @@ export async function publishDownloads() {
         [`OTERYN_DOWNLOADS_ROOT_${channel.toUpperCase()}`]: path.join(dir, 'metadata/1.root.json'),
       });
     }
-    return missing;
   } finally {
     await db.end();
   }
@@ -80,14 +79,26 @@ export async function reopenDownloadFixture(db, channel) {
   return reopened.rowCount === 1;
 }
 
-// Closes channels a test opened so later specs sharing the fixture database see
-// their own state (gap-03 asserts that beta has no verified release). Releases
-// are immutable; only the channel pointer is cleared.
-export async function unpublishDownloads(channels) {
-  if (channels.length === 0) return;
+export async function withDownloadChannelPointers(exercise) {
   const db = pool();
   try {
-    await db.query('UPDATE client_channels SET active_publication_id=NULL WHERE name = ANY($1::text[])', [channels]);
+    // A first publication can create the channel row, so save missing pointers as null.
+    const { rows: channels } = await db.query(
+      `SELECT saved.name, channel.active_publication_id
+       FROM (VALUES ('stable'), ('beta')) AS saved(name)
+       LEFT JOIN client_channels AS channel USING (name)`,
+    );
+    try {
+      return await exercise(db);
+    } finally {
+      await db.query(
+        `UPDATE client_channels AS channel SET active_publication_id = saved.publication_id
+         FROM unnest($1::text[], $2::uuid[]) AS saved(name, publication_id)
+         WHERE channel.name = saved.name
+           AND channel.active_publication_id IS DISTINCT FROM saved.publication_id`,
+        [channels.map(row => row.name), channels.map(row => row.active_publication_id)],
+      );
+    }
   } finally {
     await db.end();
   }

@@ -5,7 +5,7 @@ import { readFileSync, readdirSync, cpSync, mkdtempSync, rmSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { reopenDownloadFixture, unpublishDownloads } from '../gameapi-helpers.mjs';
+import { reopenDownloadFixture, withDownloadChannelPointers } from '../gameapi-helpers.mjs';
 import {
  test, expect, binary, editPath, key, labels, link, locales, localized as t,
  mainForm, refuse, request, send, stamp, submitForm, title, visit,
@@ -138,53 +138,46 @@ test('unprefixed news renders the announcement in the resolved page locale', asy
 });
 
 test('downloads CLI restricts publication and anonymous origin serves signed bytes', async ({content}) => {
- const { anonymous, editor, admin, player, support } = content;
- for (const channel of ['stable', 'beta']) {
-  const dir = fileURLToPath(new URL(`../../crates/downloads/tests/fixtures/origin-v1/${channel}/`, import.meta.url));
-  const root = `${dir}metadata/1.root.json`;
-  const command = (accountId, bundle = dir) =>
-   ['downloads-publish', '--channel', channel, '--actor', accountId, '--dir', bundle];
-  const env = { [`OTERYN_DOWNLOADS_ROOT_${channel.toUpperCase()}`]: root };
-  const base = `/updates/${channel}`;
-  const policy = readFileSync(`${dir}policy-v1.json`);
-  const hash = createHash('sha256').update(policy).digest('hex');
-  const metadata = `${base}/metadata/timestamp.json`;
-  for (const subject of [anonymous, player, support, editor, admin]) {
-   await request(subject.page, metadata, 'POST', 405);
-  }
-  const unknown = '019a0000-0000-7000-8000-00000000dead';
-  for (const accountId of [player.accountId, support.accountId, editor.accountId, unknown]) {
-   expect(binary(command(accountId), env)).toEqual({ status: 1, refusal: 'publication denied' });
-  }
-  expect(binary(command('invalid'), env)).toEqual({ status: 1, refusal: 'invalid actor UUID' });
-  const tampered = mkdtempSync(join(tmpdir(), 'content-downloads-'));
-  try {
-   cpSync(dir, tampered, { recursive: true });
-   const timestamp = join(tampered, 'metadata', 'timestamp.json');
-   const signed = JSON.parse(readFileSync(timestamp, 'utf8'));
-   signed.signatures[0].sig = '00'.repeat(signed.signatures[0].sig.length / 2);
-   writeFileSync(timestamp, JSON.stringify(signed));
-   expect(binary(command(admin.accountId, tampered), env)).toEqual({
-    status: 1, refusal: 'untrusted or inconsistent signed metadata',
-   });
-  } finally {
-   rmSync(tampered, { recursive: true, force: true });
-  }
-  const policyUrl = `${base}/policy-v1.json`;
-  await request(anonymous.page, `${base}/metadata/9.root.json`, 'GET', 404);
-  await request(anonymous.page, '/updates/invalid/policy-v1.json', 'GET', 400);
-  const previous = await anonymous.page.request.get(policyUrl);
-  const wasClosed = previous.status() === 404;
-  try {
+ await withDownloadChannelPointers(async db => {
+  const { anonymous, editor, admin, player, support } = content;
+  for (const channel of ['stable', 'beta']) {
+   const dir = fileURLToPath(new URL(`../../crates/downloads/tests/fixtures/origin-v1/${channel}/`, import.meta.url));
+   const root = `${dir}metadata/1.root.json`;
+   const command = (accountId, bundle = dir) =>
+    ['downloads-publish', '--channel', channel, '--actor', accountId, '--dir', bundle];
+   const env = { [`OTERYN_DOWNLOADS_ROOT_${channel.toUpperCase()}`]: root };
+   const base = `/updates/${channel}`;
+   const policy = readFileSync(`${dir}policy-v1.json`);
+   const hash = createHash('sha256').update(policy).digest('hex');
+   const metadata = `${base}/metadata/timestamp.json`;
+   for (const subject of [anonymous, player, support, editor, admin]) {
+    await request(subject.page, metadata, 'POST', 405);
+   }
+   const unknown = '019a0000-0000-7000-8000-00000000dead';
+   for (const accountId of [player.accountId, support.accountId, editor.accountId, unknown]) {
+    expect(binary(command(accountId), env)).toEqual({ status: 1, refusal: 'publication denied' });
+   }
+   expect(binary(command('invalid'), env)).toEqual({ status: 1, refusal: 'invalid actor UUID' });
+   const tampered = mkdtempSync(join(tmpdir(), 'content-downloads-'));
+   try {
+    cpSync(dir, tampered, { recursive: true });
+    const timestamp = join(tampered, 'metadata', 'timestamp.json');
+    const signed = JSON.parse(readFileSync(timestamp, 'utf8'));
+    signed.signatures[0].sig = '00'.repeat(signed.signatures[0].sig.length / 2);
+    writeFileSync(timestamp, JSON.stringify(signed));
+    expect(binary(command(admin.accountId, tampered), env)).toEqual({
+     status: 1, refusal: 'untrusted or inconsistent signed metadata',
+    });
+   } finally {
+    rmSync(tampered, { recursive: true, force: true });
+   }
+   const policyUrl = `${base}/policy-v1.json`;
+   await request(anonymous.page, `${base}/metadata/9.root.json`, 'GET', 404);
+   await request(anonymous.page, '/updates/invalid/policy-v1.json', 'GET', 400);
+   const previous = await anonymous.page.request.get(policyUrl);
+   const wasClosed = previous.status() === 404;
    if (wasClosed) {
-    const db = pool();
-    let reopened;
-    try {
-     reopened = await reopenDownloadFixture(db, channel);
-    } finally {
-     await db.end();
-    }
-    if (!reopened) {
+    if (!(await reopenDownloadFixture(db, channel))) {
      const published = binary(command(admin.accountId), env, { includeStderr: true });
      expect(published.status, `platform_admin publishes signed fixture: ${published.stderr ?? ''}`).toBe(0);
      expect(published.stdout).toMatch(/^Published [a-f0-9-]+/);
@@ -214,9 +207,6 @@ test('downloads CLI restricts publication and anonymous origin serves signed byt
     expect(response.headers()['content-type']).toBe('application/json');
     expect(await response.body()).toEqual(bytes);
    }
-  } finally {
-   // Later specs share the stable release but require beta to start unpublished.
-   if (channel === 'beta' && wasClosed) await unpublishDownloads([channel]);
   }
- }
+ });
 });
