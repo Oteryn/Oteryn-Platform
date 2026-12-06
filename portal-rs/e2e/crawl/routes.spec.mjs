@@ -382,3 +382,46 @@ test('a cold atlas read without browser decoration is uncacheable', async ({ req
   expect(response.status(), 'no accepted atlas version').toBe(503);
   expect(response.headers()['cache-control']?.split(',').map(value => value.trim()) ?? []).toContain('no-store');
 });
+
+test('sitemap publishes localized editorial editions and the article alias redirects', async ({ request }) => {
+  const fixture = `crawl-sitemap-${crypto.randomUUID()}`;
+  await query(`
+    WITH page AS (
+      INSERT INTO pages(id,slug) VALUES(uuidv7(),$1) RETURNING id
+    )
+    INSERT INTO editorial_pages(page_id,locale,title,body,published_at)
+    SELECT id, locale, 'Crawl guide', 'Crawl guide text', now()
+    FROM page CROSS JOIN (VALUES ('en'), ('pl')) AS locales(locale)
+  `, [fixture]);
+  await query(`
+    INSERT INTO news(slug,title,body,published_at,title_pl,body_pl,
+                     translation_published_at,translation_source_updated_at)
+    VALUES ($1,'Crawl news','News text',now(),'Wiadomość','Treść',now(),now()),
+           ($2,'Draft news','Draft text',NULL,NULL,NULL,NULL,NULL)
+  `, [fixture, `${fixture}-draft`]);
+  await query(`
+    WITH guide AS (
+      INSERT INTO wiki_guides(id,status,published_at) VALUES(uuidv7(),'published',now()) RETURNING id
+    )
+    INSERT INTO wiki_revisions(id,guide_id,version,locale,title,slug,summary,markdown,editor,change_note)
+    SELECT uuidv7(),id,1,locale,'Crawl guide',$1,'','Guide text',uuidv7(),''
+    FROM guide CROSS JOIN (VALUES ('en'), ('pl')) AS locales(locale)
+  `, [fixture]);
+
+  const sitemap = await request.get('/sitemap.xml');
+  expect(sitemap.status()).toBe(200);
+  const xml = await sitemap.text();
+  for (const section of ['news', 'pages', 'wiki/articles']) {
+    for (const locale of ['en', 'pl']) {
+      const path = `/${locale}/${section}/${fixture}`;
+      expect(xml).toContain(`${path}</loc>`);
+      expect(xml).toMatch(new RegExp(`hreflang="${locale}" href="[^"]+${path}"`));
+    }
+  }
+  expect(xml).not.toContain(`${fixture}-draft`);
+  const alias = await request.get(`/wiki/${fixture}`, {
+    maxRedirects: 0, headers: { 'Accept-Language': 'pl' },
+  });
+  expect(alias.status()).toBe(301);
+  expect(alias.headers().location).toBe(`/pl/wiki/articles/${fixture}`);
+});

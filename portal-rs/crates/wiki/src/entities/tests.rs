@@ -1468,3 +1468,105 @@ async fn legacy_article_slug_reaches_the_site_fallback_with_or_without_catalogue
     db.close().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn t43_wiki_alias_inventory_on_composed_router() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    insert_legacy_article(&db.pool, "t43-guide").await?;
+    db.entity("items", "t43-sword", json!({"name":"Sword"}), true, true)
+        .await;
+    db.entity(
+        "creatures",
+        "t43-dragon",
+        json!({"name":"Dragon"}),
+        true,
+        true,
+    )
+    .await;
+    let app = oteryn_web::redirects::with_wiki_entity_aliases(mount(
+        oteryn_web::router(
+            oteryn_web::AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+        )
+        .merge(crate::web::public_router(db.pool.clone())),
+        EntityState::new(db.pool.clone(), true),
+    ));
+    for (alias, target) in [
+        ("/wiki/t43-guide", "/pl/wiki/articles/t43-guide"),
+        ("/wiki/items/t43-sword", "/pl/wiki/items/t43-sword"),
+        (
+            "/wiki/creatures/t43-dragon",
+            "/pl/wiki/creatures/t43-dragon",
+        ),
+    ] {
+        let mut request = Request::get(alias)
+            .header(header::ACCEPT_LANGUAGE, "pl")
+            .body(Body::empty())?;
+        request.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:12345".parse::<std::net::SocketAddr>()?,
+        ));
+        let response = app.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY, "{alias}");
+        assert_eq!(response.headers()[header::LOCATION], target);
+    }
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn t43_wiki_sitemap_respects_publication_and_visibility()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_web::seo::EditorialSitemap;
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    insert_legacy_article(&db.pool, "sitemap-guide").await?;
+    insert_legacy_article(&db.pool, "sitemap-draft").await?;
+    sqlx::query(
+        "UPDATE wiki_guides SET status='draft',published_at=NULL
+                 WHERE id=(SELECT guide_id FROM wiki_revisions WHERE slug='sitemap-draft')",
+    )
+    .execute(&db.pool)
+    .await?;
+    db.entity(
+        "items",
+        "visible sword",
+        json!({"name":"Sword"}),
+        true,
+        true,
+    )
+    .await;
+    db.entity(
+        "items",
+        "hidden-sword",
+        json!({"name":"Sword"}),
+        true,
+        false,
+    )
+    .await;
+    db.entity(
+        "creatures",
+        "draft-dragon",
+        json!({"name":"Dragon"}),
+        false,
+        true,
+    )
+    .await;
+    for enabled in [false, true] {
+        let state = EntityState::new(db.pool.clone(), enabled);
+        let Ok(EditorialSitemap::Pages { rows, .. }) = state.sitemap(None).await else {
+            return Err("expected wiki sitemap rows".into());
+        };
+        let paths: Vec<_> = rows
+            .iter()
+            .flat_map(|row| [row.pl.as_deref(), row.en.as_deref()])
+            .flatten()
+            .collect();
+        assert!(paths.contains(&"/pl/wiki/articles/sitemap-guide"));
+        assert_eq!(paths.contains(&"/en/wiki/items/visible%20sword"), enabled);
+        assert_eq!(paths.contains(&"/pl/wiki/items/visible%20sword"), enabled);
+        assert_eq!(paths.len(), if enabled { 3 } else { 1 });
+    }
+    db.close().await;
+    Ok(())
+}
