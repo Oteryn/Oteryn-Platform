@@ -769,7 +769,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     .map(|row| row.4);
     assert_eq!(state.as_deref(), Some("timed-out"));
     sqlx::query(
-        "UPDATE admin_control_requests SET status='accepted',agent_id='worker',
+        "UPDATE admin_control_requests SET status='accepted',agent_id='agent-a',
                  delivered_at=issued_at WHERE request_id=$1",
     )
     .bind(timed_out)
@@ -791,7 +791,7 @@ async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     for status in ["queued", "accepted", "in_progress"] {
         sqlx::query(
             "UPDATE admin_control_requests SET status=$2,
-               agent_id=CASE WHEN $2='queued' THEN NULL ELSE 'worker' END,
+               agent_id=CASE WHEN $2='queued' THEN NULL ELSE 'agent-a' END,
                delivered_at=CASE WHEN $2='queued' THEN NULL ELSE issued_at END
              WHERE request_id=$1",
         )
@@ -1048,6 +1048,21 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
         true,
     )
     .with_agent_bindings(vec![test_binding()?]);
+    store
+        .register_agent(&AgentHello {
+            agent_id: "other-world-agent".into(),
+            build: "phase2".into(),
+            catalog_digest: vec![1; 32],
+            advertised_operations: vec![AdvertisedOperation {
+                operation: "world.restart".into(),
+                operation_version: 1,
+                kind: Kind::Command,
+            }],
+            served_worlds: vec!["world-b".into()],
+            served_nodes: vec![],
+            owner_epoch: 1,
+        })
+        .await?;
     let due = OffsetDateTime::now_utc() + Duration::seconds(8);
     let mut ids = Vec::new();
     for _ in 0..9 {
@@ -1194,11 +1209,11 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     assert!(!request.dry_run);
     let delivered = store
         .claim_channel(
-            "worker",
+            "other-world-agent",
             1,
             32,
             ChannelDelivery {
-                worlds: &["world-a".into()],
+                worlds: &["world-b".into()],
                 nodes: &[],
                 validity,
             },
@@ -1212,11 +1227,11 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     assert_eq!(request.params["preview_digest"], "preview-digest");
     let after_revocation = store
         .claim_channel(
-            "worker",
+            "other-world-agent",
             1,
             32,
             ChannelDelivery {
-                worlds: &["world-a".into()],
+                worlds: &["world-b".into()],
                 nodes: &[],
                 validity,
             },
