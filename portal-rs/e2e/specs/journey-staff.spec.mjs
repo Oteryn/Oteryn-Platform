@@ -48,6 +48,8 @@ test('staff publish content and handle a player’s support, safety and account 
   fixtureDatabase();
   const contexts = [];
   let adminId;
+  let editorId;
+  let publishedRoute;
   try {
     const lang = info.project.metadata.locale;
     const pl = lang === 'pl';
@@ -189,6 +191,7 @@ test('staff publish content and handle a player’s support, safety and account 
     });
 
     await test.step('The editor publishes news, an event, legal policies and a wiki guide for both languages', async () => {
+      editorId = actors.content_editor.id;
       await publishEditorial(actors.content_editor.page, visitor, page, lang, evidenceLog);
     });
 
@@ -352,6 +355,7 @@ test('staff publish content and handle a player’s support, safety and account 
         portalCommand(['game-route', 'publish', '--actor', id, JSON.stringify(input)]);
       expect(command(actors.support.id, route).status).toBe(4);
       expect(command(actors.game_admin.id, { ...route, port: 0 }).status).toBe(2);
+      publishedRoute = route;
       const published = command(actors.game_admin.id, route);
       expect(published.status, 'operator route publication exits successfully').toBe(0);
       expect(JSON.parse(published.stdout)).toMatchObject({ worldId: route.worldId, channelId: route.channelId });
@@ -468,9 +472,30 @@ test('staff publish content and handle a player’s support, safety and account 
       for (const [operation, target] of evidenceLog) await audit(admin, operation, target);
     });
   } finally {
-    await Promise.all(contexts.map(context => context.close()));
-    // The harness grants the fixture admin directly. Remove its fixture membership
-    // after the browser assertions so the next project can exercise the last-admin guard.
-    if (adminId) await query('DELETE FROM account_roles WHERE account_id=$1', [adminId]);
+    try {
+      if (editorId) {
+        // The editorial helper already restores the legal pages and archives the guide.
+        await query(`
+          WITH removed_events AS (
+            DELETE FROM events WHERE created_by=$1
+          )
+          UPDATE news SET published_at=NULL, translation_published_at=NULL
+          WHERE id::text IN (SELECT target FROM audit_log WHERE actor=$1 AND action='cms.news_created')
+        `, [editorId]);
+      }
+      if (publishedRoute) {
+        await query(`
+          WITH removed_channel AS (
+            DELETE FROM game_channels WHERE world_id=$1 AND channel_id=$2
+          )
+          DELETE FROM world_status WHERE id=$1
+        `, [publishedRoute.worldId, publishedRoute.channelId]);
+      }
+    } finally {
+      await Promise.all(contexts.map(context => context.close()));
+      // The harness grants the fixture admin directly. Remove its fixture membership
+      // after the browser assertions so the next project can exercise the last-admin guard.
+      if (adminId) await query('DELETE FROM account_roles WHERE account_id=$1', [adminId]);
+    }
   }
 });
