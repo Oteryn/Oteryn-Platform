@@ -1,7 +1,50 @@
 use oteryn_admin::rbac::{Error, staff::operator_grant};
-use std::process::ExitCode;
+use oteryn_atlas::tiles::{TilePipeline, build_release};
+use std::{path::Path, process::ExitCode};
 
 const USAGE: &str = "Usage: oteryn-portal admin-cli staff grant-role --email <email> --role <role>";
+
+const ATLAS_USAGE: &str = "Usage: OTERYN_ATLAS_ENABLED=true oteryn-portal admin-cli atlas build <world-commit> <minimap-dir> <placements.json> <output-dir>\n  placements.json is a JSON array of npc-placements records from the pinned commit.\n  Use a private Atlas output directory with no existing build for this commit.";
+
+async fn atlas(args: &[String]) -> ExitCode {
+    if args == ["--help"] {
+        println!("{ATLAS_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let [command, commit, minimap, placements, output] = args else {
+        eprintln!("{ATLAS_USAGE}");
+        return ExitCode::from(2);
+    };
+    if command != "build" {
+        eprintln!("{ATLAS_USAGE}");
+        return ExitCode::from(2);
+    }
+    match build_release(
+        TilePipeline::configured(),
+        Path::new(minimap),
+        Path::new(placements),
+        Path::new(output),
+        commit,
+    )
+    .await
+    {
+        Ok(report) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "worldVersion": commit,
+                    "floors": report.manifests.len(),
+                    "filesWritten": report.files_written,
+                })
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("atlas build failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
 fn grant_args(args: &[String]) -> Option<(&str, &str)> {
     let [area, command, first, first_value, second, second_value] = args else {
@@ -28,8 +71,14 @@ pub async fn main() -> ExitCode {
     {
         return oteryn_admin::console::wallet_reconcile::run(tail).await;
     }
+    if let [area, tail @ ..] = args.as_slice()
+        && area == "atlas"
+    {
+        return atlas(tail).await;
+    }
     if args.as_slice() == ["--help"] {
         println!("{USAGE}");
+        println!("{ATLAS_USAGE}");
         println!("{}", oteryn_admin::console::wallet_reconcile::USAGE);
         return ExitCode::SUCCESS;
     }
