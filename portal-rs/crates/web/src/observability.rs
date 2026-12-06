@@ -581,7 +581,7 @@ async fn storage_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
     let (command_age, content_failures): (f64, i64) = sqlx::query_as(
         "SELECT
             (SELECT COALESCE(GREATEST(0, extract(epoch FROM statement_timestamp() -
-                min(created_at))), 0)::float8 FROM character_commands WHERE state = 'PENDING'),
+                min(updated_at))), 0)::float8 FROM character_commands WHERE state = 'PENDING'),
             (SELECT count(*) FROM world_versions WHERE status = 'failed'
                 AND updated_at > statement_timestamp() - interval '1 hour')",
     )

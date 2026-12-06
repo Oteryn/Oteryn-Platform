@@ -486,13 +486,14 @@ struct FixtureSender {
 #[async_trait::async_trait]
 impl Transport for FixtureSender {
     async fn send(&self, subscription: &Subscription, reference: Uuid) -> Result<SendOutcome> {
+        // Record every attempt, including unexpected sends after the scripted responses run out.
+        self.capture.send(subscription, reference).await?;
         let status = self
             .responses
             .lock()
             .map_err(|_| denied())?
             .pop_front()
             .ok_or_else(denied)?;
-        self.capture.send(subscription, reference).await?;
         Ok(outcome(status))
     }
 }
