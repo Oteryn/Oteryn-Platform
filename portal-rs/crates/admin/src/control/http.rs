@@ -546,6 +546,10 @@ async fn results(
     if !phase2 && !result_schema::valid_receipt(&request, &e, &payload, now) {
         return Err(HttpError::invalid());
     }
+    if phase2 && super::commands::refuse_invalid_result(&mut tx, &request, &e, now).await? {
+        tx.commit().await?;
+        return Err(HttpError::invalid());
+    }
     let duplicate:bool= !phase2 && sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3)").bind(e.request_id).bind(&e.agent_id).bind(&payload).fetch_one(&mut *tx).await?;
     if !duplicate {
         ctx.store

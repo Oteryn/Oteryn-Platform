@@ -149,7 +149,7 @@ pub struct Target {
     pub account_ref: Option<String>,
 }
 impl Target {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         [
             &self.world_id,
             &self.node_id,
@@ -421,11 +421,39 @@ impl Store {
     /// current agent registration, scope, and existing high-risk evidence gate.
     pub async fn enqueue_phase2(
         &self,
-        mut envelope: signer::RequestEnvelope,
+        envelope: signer::RequestEnvelope,
         approvals: Vec<Approval>,
         keys: &signer::KeyRing,
         key_id: &str,
     ) -> Result<Request, Error> {
+        let version = self.validate_phase2_intent(&envelope, &approvals)?;
+        let mut tx = self.pool.begin().await?;
+        crate::rbac::mutation_budget(&mut tx).await?;
+        let request = self
+            .sign_phase2_in(&mut tx, envelope, approvals, keys, key_id, version)
+            .await?;
+        tx.commit().await?;
+        Ok(request)
+    }
+
+    pub(super) async fn enqueue_phase2_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        envelope: signer::RequestEnvelope,
+        approvals: Vec<Approval>,
+        keys: &signer::KeyRing,
+        key_id: &str,
+    ) -> Result<Request, Error> {
+        let version = self.validate_phase2_intent(&envelope, &approvals)?;
+        self.sign_phase2_in(tx, envelope, approvals, keys, key_id, version)
+            .await
+    }
+
+    fn validate_phase2_intent(
+        &self,
+        envelope: &signer::RequestEnvelope,
+        approvals: &[Approval],
+    ) -> Result<i32, Error> {
         self.enabled()?;
         let version = i32::try_from(envelope.operation_version).map_err(|_| Error::InvalidInput)?;
         let operation = self
@@ -448,7 +476,7 @@ impl Store {
             || !envelope
                 .approvals
                 .iter()
-                .zip(&approvals)
+                .zip(approvals)
                 .all(|(wire, stored)| {
                     wire.approval_id == stored.approval_id.to_string()
                         && wire.admin_id == stored.approver.to_string()
@@ -460,11 +488,21 @@ impl Store {
             return Err(Error::InvalidInput);
         }
 
-        let mut tx = self.pool.begin().await?;
-        crate::rbac::mutation_budget(&mut tx).await?;
+        Ok(version)
+    }
+
+    async fn sign_phase2_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        mut envelope: signer::RequestEnvelope,
+        approvals: Vec<Approval>,
+        keys: &signer::KeyRing,
+        key_id: &str,
+        version: i32,
+    ) -> Result<Request, Error> {
         let now: OffsetDateTime =
             sqlx::query_scalar("SELECT date_trunc('second', clock_timestamp())")
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut **tx)
                 .await?;
         let expires_at = now + Duration::seconds(60);
         envelope.issued_at = now.format(&Rfc3339).map_err(|_| Error::InvalidInput)?;
@@ -524,9 +562,7 @@ impl Store {
             nonce,
             signer_key_id: envelope.signer_key_id,
         };
-        let request = self.insert_request(&mut tx, &input, true).await?;
-        tx.commit().await?;
-        Ok(request)
+        self.insert_request(tx, &input, true).await
     }
 
     pub async fn enqueue(&self, input: &NewRequest) -> Result<Request, Error> {

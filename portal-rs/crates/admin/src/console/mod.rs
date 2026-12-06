@@ -12,6 +12,7 @@ mod locale;
 mod projection;
 mod sanctions;
 pub use remediation::Selection as RemediationSelection;
+mod commands;
 mod remediation;
 mod stored;
 pub use stored::StoredChannel;
@@ -419,6 +420,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     .map(|router| router.route_layer(axum::middleware::from_fn(locale::response_language)))
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
+    let commands = commands::routes(enabled, pool.clone(), &channel);
     routes(Console {
         enabled,
         permissions: PgPermissions {
@@ -428,6 +430,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
         channel,
         pool,
     })
+    .merge(commands)
 }
 async fn navigation<P: Permissions>(
     permissions: &P,
@@ -736,6 +739,12 @@ async fn render<P: Permissions, C: Channel>(
         }
     }
     let mut nav = navigation(&s.permissions, context, language).await;
+    if commands::visible(&s.pool, context).await {
+        nav.push(panels::Link {
+            url: format!("/console/commands?lang={language}"),
+            label: text(language, "commands-title"),
+        });
+    }
     if s.permissions
         .check(context, Operation::Worlds)
         .await

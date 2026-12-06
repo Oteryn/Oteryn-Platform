@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.label("commands-title") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav class="op-row"><a href="/admin">{{ self.label("commands-staff") }}</a>
+    <a href="/console/commands?lang=pl" lang="pl">Polski</a>
+    <a href="/console/commands?lang=en" lang="en">English</a>
+  </nav>
+  <h1>{{ self.label("commands-title") }}</h1>
+  <ul>{% for choice in choices %}
+    <li>{% if choice.enabled %}<a href="/console/commands?lang={{ lang }}&amp;operation={{ choice.name }}">{{ choice.name }}</a>{% else %}{{ choice.name }} · {{ self.label("commands-disabled") }}{% endif %} · {{ choice.risk }}</li>
+  {% endfor %}</ul>
+  {% if let Some(op) = operation %}
+  <section class="op-card op-stack">
+    <h2>{{ op.name }}</h2>
+    <form class="op-stack" method="post" action="/console/commands?lang={{ lang }}">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="operation" value="{{ op.name }}">
+      <fieldset class="op-stack">
+        <legend>{{ self.label("commands-target") }}</legend>
+        <label>world_id <input class="op-input" name="world_id" maxlength="256"></label>
+        <label>node_id <input class="op-input" name="node_id" maxlength="256"></label>
+        <label>character_id <input class="op-input" name="character_id" maxlength="256"></label>
+        <label>account_ref <input class="op-input" name="account_ref" maxlength="256"></label>
+      </fieldset>
+      <label>{{ self.label("commands-params") }} <textarea class="op-input" name="params" maxlength="65536" rows="6" required>{}</textarea></label>
+      <details><summary>{{ self.label("commands-schema") }}</summary><pre>{{ schema }}</pre></details>
+      <button class="op-button">{{ self.label("commands-preview") }}</button>
+    </form>
+  </section>
+  {% endif %}
+</main>
+</body>
+</html>

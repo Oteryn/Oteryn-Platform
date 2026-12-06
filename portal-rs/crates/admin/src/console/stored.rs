@@ -9,8 +9,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 #[derive(Debug, Clone)]
 pub struct StoredChannel {
     pool: PgPool,
-    store: control::Store,
-    signer: Option<(Arc<signer::KeyRing>, String)>,
+    pub(super) store: control::Store,
+    pub(super) signer: Option<(Arc<signer::KeyRing>, String)>,
     bindings: Vec<crate::control_http::AgentBinding>,
 }
 struct QuerySpec<'a> {
@@ -55,8 +55,12 @@ impl StoredChannel {
         } else {
             None
         };
+        let mut store = control::Store::new(pool.clone(), config);
+        if config.enabled {
+            store = store.with_phase2_allowlist(control::Phase2Allowlist::from_env()?);
+        }
         Ok(Self {
-            store: control::Store::new(pool.clone(), config),
+            store,
             pool,
             signer,
             bindings,

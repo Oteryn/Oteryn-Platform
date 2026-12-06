@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ op }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav class="op-row"><a href="/console/commands?lang={{ lang }}">{{ self.label("commands-title") }}</a>
+    <a href="/console/commands/{{ id }}?lang=pl" lang="pl">Polski</a>
+    <a href="/console/commands/{{ id }}?lang=en" lang="en">English</a>
+  </nav>
+  <h1>{{ op }}</h1>
+  <p>{{ self.label("commands-receipt") }} <code>{{ id }}</code> · {{ risk }} · {{ status }}</p>
+  {% if let Some(message) = message %}<p role="alert">{{ message }}</p>{% endif %}
+  <section class="op-card op-stack">
+    <h2>{{ self.label("commands-target") }}</h2>
+    <pre>{{ target }}</pre>
+    <h2>{{ self.label("commands-effect") }}</h2>
+    <p>{{ effect }}</p>
+    <pre>{{ params }}</pre>
+    {% if let Some(saved) = reason %}
+    <h2>{{ self.label("commands-reason") }}</h2>
+    <p>{{ saved.code }} · {{ saved.text }}{% if let Some(ticket) = saved.ticket_ref %} · {{ ticket }}{% endif %}</p>
+    {% endif %}
+    {% if let Some(result) = result %}
+    <h2>{{ self.label("commands-result") }}</h2>
+    <pre>{{ result }}</pre>
+    {% endif %}
+  </section>
+  {% if needs_sudo %}
+  <form class="op-card op-stack" method="post" action="/console/commands/{{ id }}/sudo?lang={{ lang }}">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <label>{{ self.label("commands-password") }} <input class="op-input" type="password" name="password" autocomplete="current-password" maxlength="1024" required></label>
+    <button class="op-button">{{ self.label("commands-sudo") }}</button>
+  </form>
+  {% else if can_confirm %}
+  <form class="op-card op-stack" method="post" action="/console/commands/{{ id }}?lang={{ lang }}">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="action" value="confirm">
+    <label>{{ self.label("commands-reason-code") }} <input class="op-input" name="code" maxlength="64" pattern="[A-Z0-9_]+" required></label>
+    <label>{{ self.label("commands-reason") }} <input class="op-input" name="reason" maxlength="2000" required></label>
+    <label>{{ self.label("commands-ticket") }} <input class="op-input" name="ticket_ref" maxlength="128"></label>
+    <button class="op-button">{{ self.label("commands-confirm") }}</button>
+  </form>
+  {% else if can_approve %}
+  <form method="post" action="/console/commands/{{ id }}?lang={{ lang }}">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="action" value="approve">
+    <button class="op-button">{{ self.label("commands-approve") }}</button>
+  </form>
+  {% endif %}
+  <a href="/console/commands/{{ id }}?lang={{ lang }}">{{ self.label("commands-refresh") }}</a>
+</main>
+</body>
+</html>
