@@ -387,8 +387,9 @@ async fn share(db: &mut PgConnection, actor: Uuid, sale: Uuid, enabled: bool) ->
 }
 
 /// Median whole gold per unit from consented settlements in the last seven
-/// complete UTC days. Return only aggregates with at least five distinct
-/// sellers and five distinct buyers, with at most one sample per seller.
+/// complete UTC days. Use the lower middle unit price for an even sample count
+/// and round the selected price down to whole gold. Require at least five
+/// distinct sellers and buyers, with at most one sample per seller.
 pub async fn settled_item_quote(
     db: &mut PgConnection,
     world: Uuid,
@@ -399,7 +400,7 @@ pub async fn settled_item_quote(
         "WITH cutoff AS (
              SELECT (now() AT TIME ZONE 'UTC')::date AS day
          ), latest AS (
-             SELECT DISTINCT ON (s.seller) s.buyer, s.amount/a.quantity AS unit_gold
+             SELECT DISTINCT ON (s.seller) s.buyer, s.amount::numeric(40,20)/a.quantity AS unit_gold
              FROM bazaar_history_settled s
              JOIN bazaar_history_shares h ON h.listing=s.id
              JOIN bazaar_history_market m ON m.id=h.public_id
@@ -408,12 +409,12 @@ pub async fn settled_item_quote(
              CROSS JOIN cutoff c
              WHERE s.kind='item' AND s.currency='gold'
                AND a.world_id=$1 AND a.definition_key=$2 AND a.definition_revision=$3
-               AND a.publication_consent AND s.amount>=a.quantity
+               AND a.publication_consent
                AND s.completed_at >= ((c.day-7)::timestamp AT TIME ZONE 'UTC')
                AND s.completed_at < (c.day::timestamp AT TIME ZONE 'UTC')
              ORDER BY s.seller, s.completed_at DESC, s.id DESC
          )
-         SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY unit_gold),
+         SELECT floor(percentile_disc(0.5) WITHIN GROUP (ORDER BY unit_gold))::bigint,
                 count(*), (SELECT day FROM cutoff)
          FROM latest HAVING count(*)>=5 AND count(DISTINCT buyer)>=5",
     )
