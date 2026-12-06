@@ -1,0 +1,14 @@
+{
+  "source": "docs/architecture/OTERYN_PORTAL_RUST_PLAN.md §9.1 Performance gate and §8 public response budget",
+  "internalLoadMultiplier": 2,
+  "atlasDownloadBitsPerSecond": 50000000,
+  "metrics": {
+    "public": { "statistic": "p95", "operator": "<", "limitMs": 150 },
+    "internal": { "statistic": "p99", "operator": "<", "limitMs": 250 },
+    "tools": { "statistic": "p95", "operator": "<", "limitMs": 200 },
+    "gateway": { "statistic": "p99", "operator": "<=", "baseline": "go-gateway" },
+    "atlas-first-frame": { "statistic": "max", "operator": "<", "limitMs": 2500 },
+    "atlas-cpu-frame": { "statistic": "p95", "operator": "<", "limitMs": 16 },
+    "incremental-content-build": { "statistic": "max", "operator": "<", "limitMs": 2700000 }
+  }
+}
