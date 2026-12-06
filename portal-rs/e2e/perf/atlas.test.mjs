@@ -12,6 +12,37 @@ import { recordAtlas } from './run.mjs';
 
 const exec = promisify(execFile);
 
+test('Atlas keeps the 119-frame p95 above budget without a trailing idle sample', () => {
+  const events = [];
+  for (let index = 0; index <= 121; index++) {
+    const ts = index * 20_000;
+    const name = index > 0 && index <= 119 ? 'atlas-perf-redrawn-frame' : 'atlas-perf-frame';
+    events.push({ name, cat: 'blink.user_timing', pid: 1, tid: 2, ts });
+    if (index < 119) {
+      events.push({ name: 'RunTask', ph: 'X', pid: 1, tid: 2, ts: ts + 100,
+        dur: index >= 113 ? 18_000 : 2_000 });
+    }
+  }
+  const samples = frameWork(events, 119);
+  const result = evaluate('atlas-cpu-frame', samples);
+  assert.equal(result.observed.p95, 18);
+  assert.equal(result.passed, false);
+  assert.equal(samples.length, 119);
+});
+
+test('Atlas counts each post-pan image redraw once when its rAF follows the sampler', () => {
+  const mark = (ts, name = 'atlas-perf-frame') => ({ name, cat: 'blink.user_timing', pid: 1, tid: 2, ts });
+  const task = (ts, dur) => ({ name: 'RunTask', ph: 'X', pid: 1, tid: 2, ts, dur });
+  const redraw = 'atlas-perf-redrawn-frame';
+  const samples = frameWork([
+    mark(0), task(100, 2_000), mark(16_000, redraw),
+    mark(32_000), task(32_100, 8_000), task(41_000, 3_000), mark(48_000, redraw),
+    mark(64_000), task(64_100, 10_000), task(75_000, 4_000), mark(80_000, redraw),
+    task(80_100, 200), mark(96_000),
+  ], 1);
+  assert.deepEqual(samples, [2, 11, 14]);
+});
+
 test('Atlas frame budget includes asynchronous redraws and rendering', () => {
   const mark = (ts, name = 'atlas-perf-frame') => ({ name, cat: 'blink.user_timing', pid: 1, tid: 2, ts });
   const task = (ts, dur, tid = 2) => ({ name: 'RunTask', ph: 'X', pid: 1, tid, ts, dur });
@@ -24,7 +55,7 @@ test('Atlas frame budget includes asynchronous redraws and rendering', () => {
     task(27_000, 7_000),   // Main-thread rendering
     task(1_000, 12_000, 3), // Different thread
   ], 1);
-  assert.deepEqual(samples, [4, 18, 0]);
+  assert.deepEqual(samples, [4, 18]);
   assert.equal(evaluate('atlas-cpu-frame', samples).passed, false);
 });
 
@@ -49,18 +80,18 @@ test('Atlas imports its private CA into an isolated Chromium trust database', as
   }
 });
 
-test('Atlas frame budget includes rendering after the final redraw mark', () => {
+test('Atlas frame budget includes rendering after the final redraw in the same frame', () => {
   const mark = (ts, name = 'atlas-perf-frame') => ({ name, cat: 'blink.user_timing', pid: 1, tid: 2, ts });
   const task = (ts, dur) => ({ name: 'RunTask', ph: 'X', pid: 1, tid: 2, ts, dur });
   const samples = frameWork([
-    mark(0), mark(16_000), mark(32_000, 'atlas-perf-redrawn-frame'), mark(56_000),
-    task(100, 2_000), task(31_000, 1_000), task(32_100, 18_000),
+    mark(0), mark(16_000), mark(40_000, 'atlas-perf-redrawn-frame'), mark(56_000),
+    task(100, 2_000), task(16_100, 1_000), task(17_100, 18_000),
   ], 1);
-  assert.deepEqual(samples, [2, 1, 18]);
+  assert.deepEqual(samples, [2, 19]);
   assert.equal(evaluate('atlas-cpu-frame', samples).passed, false);
 });
 
-function panFixture(t, { width, height, noTilesDuringPan = false, newTile = true, stuck = false }) {
+function panFixture(t, { width, height, noTilesDuringPan = false, newTile = true, stuck = false, waitForSpawns = false }) {
   const data = {
     floor: 7, x: width / 2, y: height / 2, zoom: 0,
     manifests: [{
@@ -71,6 +102,12 @@ function panFixture(t, { width, height, noTilesDuringPan = false, newTile = true
   const position = { x: data.x, y: data.y };
   const status = { textContent: JSON.stringify(position) };
   const moves = [];
+  const events = [];
+  let now = 0;
+  let spawnPending = waitForSpawns;
+  function frameTask(dur) {
+    events.push({ name: 'RunTask', ph: 'X', pid: 1, tid: 2, ts: now - 16_000 + 1, dur });
+  }
   function control(axis, delta, max) {
     return { click() {
       const next = stuck ? position[axis] : Math.min(max - 1, Math.max(0, position[axis] + delta));
@@ -78,6 +115,7 @@ function panFixture(t, { width, height, noTilesDuringPan = false, newTile = true
       position[axis] = next;
       status.textContent = JSON.stringify(position);
       perf.redrawn = true;
+      frameTask(2_000);
       if (noTilesDuringPan) {
         perf.visibleTiles = 0;
         perf.pendingImages = 1;
@@ -92,12 +130,9 @@ function panFixture(t, { width, height, noTilesDuringPan = false, newTile = true
     east: control('x', 64, width), west: control('x', -64, width),
     south: control('y', 64, height), north: control('y', -64, height),
   };
-  const events = [];
-  let now = 0;
   globalThis.requestAnimationFrame = callback => setImmediate(callback);
   t.mock.method(globalThis.performance, 'mark', name => {
     events.push({ name, cat: 'blink.user_timing', pid: 1, tid: 2, ts: now });
-    events.push({ name: 'RunTask', ph: 'X', pid: 1, tid: 2, ts: now + 1, dur: 2000 });
     now += 16_000;
   });
   const page = {
@@ -110,7 +145,17 @@ function panFixture(t, { width, height, noTilesDuringPan = false, newTile = true
       perf.pendingImages = 0;
       perf.visibleTiles = 1;
       if (newTile) perf.drawnTiles.add('loaded-during-pan');
+      if (waitForSpawns) {
+        assert.equal(predicate(arg), false);
+        spawnPending = false;
+      }
       if (!predicate(arg)) throw new Error('Atlas tiles did not complete');
+      if (noTilesDuringPan || waitForSpawns) {
+        requestAnimationFrame(() => {
+          perf.redrawn = true;
+          frameTask(waitForSpawns ? 7_000 : 2_000);
+        });
+      }
     },
   };
   const cdp = new EventEmitter();
@@ -122,7 +167,10 @@ function panFixture(t, { width, height, noTilesDuringPan = false, newTile = true
     }
   };
   globalThis.window = { atlasPerf: perf };
-  globalThis.document = { getElementById: id => elements[id] };
+  globalThis.document = {
+    getElementById: id => elements[id],
+    querySelector: selector => selector === '.spawn-panel ul[aria-busy="true"]' && spawnPending,
+  };
   t.after(() => {
     delete globalThis.window;
     delete globalThis.document;
@@ -135,7 +183,7 @@ test('Atlas samples 100 actual moves on a floor with clamped edges', async t => 
   const { page, cdp, moves } = panFixture(t, { width: 2048, height: 1024 });
   const samples = await measurePan(page, cdp, 100, false);
   assert.equal(moves.length, 100);
-  assert.deepEqual(samples, Array(101).fill(2));
+  assert.deepEqual(samples, Array(100).fill(2));
 });
 
 test('Atlas rejects stationary input even when a cached tile redraws', async t => {
@@ -149,9 +197,14 @@ test('Atlas waits for a newly exposed tile after blank pan frames', async t => {
   assert.equal(moves.length, 3);
 });
 
+test('Atlas keeps tracing through the debounced spawn redraw', async t => {
+  const { page, cdp } = panFixture(t, { width: 2048, height: 1024, waitForSpawns: true });
+  assert.deepEqual(await measurePan(page, cdp, 3, false), [2, 2, 2, 7]);
+});
+
 test('Atlas single-tile wiring succeeds while launch pan still requires a new tile', async t => {
   const { page, cdp, resetPosition } = panFixture(t, { width: 256, height: 256, newTile: false });
-  assert.deepEqual(await measurePan(page, cdp, 3, true), [2, 2, 2, 2]);
+  assert.deepEqual(await measurePan(page, cdp, 3, true), [2, 2, 2]);
   resetPosition();
   await assert.rejects(measurePan(page, cdp, 3, false), /tiles did not complete/);
 });
@@ -219,11 +272,12 @@ test('Atlas measures late redraw and rendering as separate frame intervals', () 
   const events = [];
   for (let index = 0; index <= 112; index++) {
     const ts = index * 16_000;
-    const redraw = index > 100 && index % 2 === 1;
+    const redraw = index > 100;
     events.push({ name: redraw ? 'atlas-perf-redrawn-frame' : 'atlas-perf-frame',
       cat: 'blink.user_timing', pid: 1, tid: 2, ts });
     if (index > 0) {
-      events.push({ name: 'RunTask', ph: 'X', pid: 1, tid: 2, ts: ts - 10_000, dur: 9_000 });
+      events.push({ name: 'RunTask', ph: 'X', pid: 1, tid: 2, ts: ts - 15_000, dur: 6_000 });
+      events.push({ name: 'RunTask', ph: 'X', pid: 1, tid: 2, ts: ts - 4_000, dur: 3_000 });
     }
   }
   const samples = frameWork(events, 100);

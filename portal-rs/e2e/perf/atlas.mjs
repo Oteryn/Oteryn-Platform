@@ -45,12 +45,11 @@ export function frameWork(events, minimum) {
   let first = 0;
   const samples = [];
   for (let index = 1; index < marks.length; index++) {
-    // The redraw mark is inside rAF, before paint. Keep the interval
-    // before the mark and the rendering interval that follows it.
-    const previous = marks[index - 1];
     const current = marks[index];
-    if (index > minimum && previous.name !== redrawnFrameMark && current.name !== redrawnFrameMark) continue;
-    const start = previous.ts;
+    // The sampler marks redraws from the preceding interval. The click and
+    // later rAF callbacks in the marked frame belong to the next interval.
+    if (index > minimum && current.name !== redrawnFrameMark) continue;
+    const start = marks[index - 1].ts;
     const end = current.ts;
     while (first < tasks.length && tasks[first].ts + tasks[first].dur <= start) first++;
     let work = 0;
@@ -134,11 +133,12 @@ export async function measurePan(page, cdp, frames, wiring) {
   await cdp.send('Tracing.start', { categories: 'devtools.timeline,disabled-by-default-devtools.timeline,blink.user_timing' });
   try {
     await page.evaluate(panFrames, { route, frameMark, redrawnFrameMark });
-    // Image completions and their coalesced redraw can outlive the last input.
+    // Images and the debounced spawn request can finish after the last input.
     await page.waitForFunction(wiring => {
       const perf = window.atlasPerf;
       return perf.pendingImages === 0 && perf.visibleTiles > 0 &&
         !document.getElementById('tile-status').textContent &&
+        !document.querySelector('.spawn-panel ul[aria-busy="true"]') &&
         (wiring || perf.drawnTiles.size > perf.tilesBeforePan);
     }, wiring, { timeout: 30_000 });
     await page.evaluate(async () => {

@@ -17,11 +17,12 @@
   const zoomIn = document.getElementById('in'), zoomOut = document.getElementById('out');
   const cache = new Map();
   const failedImages = new Set();
-  let imageFrame;
-  function scheduleImageDraw() {
-    if (imageFrame !== undefined) return;
-    imageFrame = requestAnimationFrame(() => {
-      imageFrame = undefined;
+  let lastVisibleImages = new Set();
+  let redrawFrame;
+  function scheduleDraw() {
+    if (redrawFrame !== undefined) return;
+    redrawFrame = requestAnimationFrame(() => {
+      redrawFrame = undefined;
       draw();
     });
   }
@@ -30,11 +31,15 @@
     if (!cache.has(url)) {
       const image = new Image();
       cache.set(url, image);
-      image.onload = scheduleImageDraw;
+      image.onload = scheduleDraw;
       image.onerror = () => {
+        if (!lastVisibleImages.has(url)) {
+          cache.delete(url);
+          return;
+        }
         cache.set(url, null);
         failedImages.add(url);
-        scheduleImageDraw();
+        scheduleDraw();
       };
       image.src = url;
     }
@@ -105,6 +110,7 @@
     }
     // Retry failed images when they next enter view. A failed visible
     // image must not spin in a request/redraw loop.
+    lastVisibleImages = visibleImages;
     for (const url of failedImages) {
       if (!visibleImages.has(url)) {
         failedImages.delete(url);
@@ -158,7 +164,7 @@
   view.onpointerup = view.onpointercancel = () => { drag=null; };
   new ResizeObserver(draw).observe(view);
   draw();
-  atlasSpawns(data.publication, draw, fn => { overlay=fn; draw(); });
+  atlasSpawns(data.publication, draw, scheduleDraw, fn => { overlay=fn; draw(); });
 })();
 
 function announce(node, value) {
@@ -174,7 +180,7 @@ function wikiEntityLabel(enabled, lang, kind, key, label = key) {
 }
 
 // Uses the shared viewer coordinate frame and its keyboard navigation.
-async function atlasSpawns(publication, redraw, install) {
+async function atlasSpawns(publication, redraw, scheduleDraw, install) {
   const lang = document.documentElement.lang;
   let text;
   try {
@@ -225,6 +231,7 @@ async function atlasSpawns(publication, redraw, install) {
       clearTimeout(timer);
       controller?.abort();
       requestKey = '';
+      list.removeAttribute('aria-busy');
       announce(notice, '');
     }
     redraw();
@@ -259,6 +266,7 @@ async function atlasSpawns(publication, redraw, install) {
     requestKey=key; loadedKey=''; points=[];
     clearTimeout(timer); if(controller) controller.abort();
     announce(notice, text.loading);
+    list.setAttribute('aria-busy', 'true');
     timer=setTimeout(async () => {
       const request = new AbortController();
       controller = request;
@@ -267,10 +275,15 @@ async function atlasSpawns(publication, redraw, install) {
         if(!response.ok) throw new Error('unavailable');
         const result=await response.json();
         if(request.signal.aborted) return;
-        points=result; loadedKey=key; announce(notice, ''); redraw();
+        points=result; loadedKey=key; announce(notice, '');
       } catch {
         if (!request.signal.aborted) {
-          points=[]; announce(notice, text['spawns-unavailable']); redraw();
+          points=[]; announce(notice, text['spawns-unavailable']);
+        }
+      } finally {
+        if (!request.signal.aborted) {
+          list.removeAttribute('aria-busy');
+          scheduleDraw();
         }
       }
     },180);
