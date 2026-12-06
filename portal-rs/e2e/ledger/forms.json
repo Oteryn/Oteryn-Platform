@@ -2766,6 +2766,22 @@
     ]
   },
   {
+    "template": "templates/admin/log_search.html",
+    "line": 22,
+    "action": "/console/monitoring/logs",
+    "method": "POST",
+    "route_pattern": "/console/monitoring/logs",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "lang",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/mail_outbox.html",
     "line": 36,
     "action": "/admin/mail-outbox",

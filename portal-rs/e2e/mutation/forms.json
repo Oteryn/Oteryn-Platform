@@ -981,6 +981,20 @@
       ]
     },
     {
+      "source": "templates/admin/log_search.html:22",
+      "ordinal": 1,
+      "action": "/console/monitoring/logs",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "target"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/mail_outbox.html:80",
       "ordinal": 1,
       "action": "/admin/mail-outbox/retry-kind",
@@ -6400,7 +6414,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:575",
+          "source": "crates/admin/src/console/mod.rs:595",
           "handler": "submit::"
         }
       ]
@@ -6410,7 +6424,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:587",
+          "source": "crates/admin/src/console/mod.rs:607",
           "handler": "submit::"
         }
       ]
@@ -6507,6 +6521,16 @@
     },
     {
       "method": "POST",
+      "route": "/console/monitoring/logs",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/log_search.rs:32",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
       "route": "/console/monitoring/nodes",
       "sources": [
         {
@@ -6520,7 +6544,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:583",
+          "source": "crates/admin/src/console/mod.rs:603",
           "handler": "submit::"
         }
       ]
@@ -6540,7 +6564,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:579",
+          "source": "crates/admin/src/console/mod.rs:599",
           "handler": "submit::"
         }
       ]

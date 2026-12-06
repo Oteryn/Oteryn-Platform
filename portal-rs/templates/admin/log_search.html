@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.tr("adm3-b-title") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <script src="/console/monitoring/logs.js" defer></script>
+</head>
+<body class="op-theme op-stack">
+<a class="op-button op-button--secondary" href="#content">{{ self.tr("skip") }}</a>
+<header class="op-panel op-stack">
+  {% let panel_links = nav %}
+  {% let panel_label = self.tr("report-console") %}
+  {% let panel_name = "gm" %}
+  {% include "components/panel-navigation.html" %}
+</header>
+<main id="content" tabindex="-1" class="op-panel op-stack">
+  <h1>{{ self.tr("adm3-b-title") }}</h1>
+  {% if !csrf.is_empty() %}
+  <form class="op-card op-stack" method="post" action="/console/monitoring/logs">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="lang" value="{{ lang }}">
+    <div class="op-field">
+      <label for="target">{{ self.tr("report-target") }}</label>
+      <select id="target" class="op-input" name="target" required>
+        <option value="" disabled{% if !self.has_selected_target() %} selected{% endif %}>{{ self.tr("report-select-target") }}</option>
+        {% for (value, label) in targets %}<option value="{{ value }}"{% if *value == selected %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select>
+    </div>
+    <button class="op-button">{{ self.tr("adm3-b-tail") }}</button>
+  </form>
+  {% endif %}
+  <section class="op-card op-stack">
+    <h2 id="result-heading">{{ self.tr("report-result") }}{% if !selected.is_empty() %} · {{ selected }}{% endif %}</h2>
+    <p role="status">{{ self.tr(state) }}</p>
+    <dl>
+      <dt>{{ self.tr("report-last-update") }}</dt>
+      <dd>{% match last_update %}{% when Some with (stamp) %}<time datetime="{{ stamp }}">{{ stamp }}</time>{% when None %}{{ self.tr("adm3-b-never") }}{% endmatch %}</dd>
+    </dl>
+    {% if let Some(url) = poll %}<a class="op-button op-button--secondary" href="{{ url }}">{{ self.tr("poll") }}</a>{% endif %}
+    {% if let Some(lines) = rows %}
+      {% if lines.is_empty() %}
+        <p>{{ self.tr("report-empty") }}</p>
+      {% else %}
+        <div class="op-field" id="log-search-controls" hidden>
+          <label for="log-search">{{ self.tr("adm3-b-search") }}</label>
+          <input class="op-input" id="log-search" type="search" maxlength="128" autocomplete="off">
+          <p id="log-search-empty" role="status" hidden>{{ self.tr("adm3-b-no-matches") }}</p>
+        </div>
+        <div class="op-table-wrap" role="region" aria-labelledby="result-heading" tabindex="0">
+          <table class="op-table">
+            <thead><tr>{% for label in self.columns() %}<th scope="col">{{ label }}</th>{% endfor %}</tr></thead>
+            <tbody id="log-lines">{% for line in lines %}<tr>{% for field in line %}<td>{{ field }}</td>{% endfor %}</tr>{% endfor %}</tbody>
+          </table>
+        </div>
+      {% endif %}
+    {% endif %}
+  </section>
+</main>
+</body>
+</html>

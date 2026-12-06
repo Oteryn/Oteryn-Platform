@@ -464,6 +464,15 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     let capabilities = capabilities::routes(enabled, channel.commands(enabled));
     let live_worlds = stored::live_worlds::routes(enabled, pool.clone(), channel.clone());
     let rules = integrity_rules::routes(pool.clone(), enabled);
+    let logs = log_search::routes(Console {
+        enabled,
+        permissions: PgPermissions {
+            pool: pool.clone(),
+            accounts: web::PortalIdentity::configured(pool.clone()),
+        },
+        channel: channel.clone(),
+        pool: pool.clone(),
+    });
     let reports = monitoring::routes(Console {
         enabled,
         permissions: PgPermissions {
@@ -496,6 +505,7 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     .merge(live_worlds)
     .merge(reports)
     .merge(node_telemetry)
+    .merge(logs)
     .merge(capabilities)
     .merge(world_ops)
     .merge(rules)
@@ -547,6 +557,16 @@ async fn landing<P: Permissions, C: Channel>(
         lang(&headers, chrome.as_deref(), &q),
     )
     .await;
+    if links.is_empty()
+        && let Some(logs) = log_search::link(
+            &s.permissions,
+            context,
+            lang(&headers, chrome.as_deref(), &q),
+        )
+        .await
+    {
+        return Ok(Redirect::to(&logs.url).into_response());
+    }
     if links.is_empty()
         && let Some(report) = monitoring::links(
             &s.permissions,
@@ -991,6 +1011,7 @@ async fn render<P: Permissions, C: Channel>(
             label: text(language, "commands-title"),
         });
     }
+    nav.extend(log_search::link(&s.permissions, context, language).await);
     if let Some(link) = monitoring::links(&s.permissions, context, language)
         .await
         .into_iter()
@@ -1215,3 +1236,4 @@ mod tests;
 pub mod enforcement;
 
 mod node_telemetry;
+mod log_search;
