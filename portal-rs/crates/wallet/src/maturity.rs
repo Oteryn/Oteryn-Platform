@@ -796,6 +796,7 @@ async fn credit_return(
         .execute(&mut *db)
         .await?;
     }
+    // Project paid top-ups using the debt that remains after this return.
     after.apply(ledger::incoming_capacity_in(db, account).await?, 0)?;
     Ok(surplus - remaining)
 }

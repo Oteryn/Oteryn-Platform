@@ -16,8 +16,7 @@ use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 const PAGE_SIZE: usize = 100;
-const TARGET: &str =
-    "COALESCE(admin_control_target->>'character_id', admin_control_target->>'view', target)";
+const TARGET: &str = "COALESCE(admin_control_target->>'character_id', admin_control_target->>'view', audit_log.target)";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Cursor {
@@ -106,7 +105,7 @@ pub(crate) struct Rows {
 
 pub(crate) struct Entry {
     pub details: String,
-    pub changes: Vec<String>,
+    pub changes: Vec<Change>,
     pub timestamp: String,
     pub datetime: String,
 }
@@ -125,7 +124,7 @@ struct Event {
     admin: String,
     action: String,
     operation: String,
-    target: String,
+    target: Option<String>,
     created_at: OffsetDateTime,
     before: Value,
     after: Value,
@@ -135,19 +134,32 @@ async fn platform_rows(
     pool: &PgPool,
     filter: &Filter,
     lang: &str,
-    binding_alarms: bool,
+    binding_alerts: bool,
 ) -> Result<Rows, Error> {
     let mut query = QueryBuilder::<Postgres>::new(
         "SELECT id, request_id, COALESCE(actor::text, actor_source, '') AS admin,
                 action, COALESCE(operation, action) AS operation, ",
     );
     query
+        .push("visible.target, created_at, before, after FROM audit_log CROSS JOIN LATERAL (VALUES (CASE WHEN action = ANY(")
+        .push_bind(EDITORIAL_PAGE_ACTIONS)
+        .push(") AND NOT (")
         .push(TARGET)
-        .push(" AS target, created_at, before, after FROM audit_log WHERE TRUE");
-    if !binding_alarms {
+        .push(" = ANY(")
+        .push_bind(LEGAL_PAGE_TARGETS)
+        .push(")) THEN NULL WHEN action = 'admin.access.denied' AND starts_with(")
+        .push(TARGET)
+        .push(", ")
+        .push_bind(crate::audit::EDITORIAL_PAGE_PATH_PREFIX)
+        .push(") THEN ")
+        .push_bind(crate::audit::EDITORIAL_PAGE_ROUTE)
+        .push(" ELSE ")
+        .push(TARGET)
+        .push(" END)) AS visible(target) WHERE TRUE");
+    if !binding_alerts {
         query
-            .push(" AND action <> ")
-            .push_bind(crate::audit::BINDING_ALARM_ACTION);
+            .push(" AND action IS DISTINCT FROM ")
+            .push_bind(crate::audit::PLAYERDATA_BINDING_CONFLICT);
     }
     if let Some(request) = filter.request_id {
         query.push(" AND request_id = ").push_bind(request);
@@ -161,11 +173,7 @@ async fn platform_rows(
             .push_bind(operation);
     }
     if let Some(target) = &filter.target {
-        query
-            .push(" AND ")
-            .push(TARGET)
-            .push(" = ")
-            .push_bind(target);
+        query.push(" AND visible.target = ").push_bind(target);
     }
     if let Some(cursor) = filter.before {
         query
@@ -207,10 +215,32 @@ async fn platform_rows(
             .into_iter()
             .map(|event| Entry {
                 details: format!(
-                    "{} · {} · {} · {}",
-                    event.request_id, event.admin, event.operation, event.target
+                    "{} · {} · {} · {}{}",
+                    event.request_id,
+                    event.admin,
+                    event.operation,
+                    event
+                        .target
+                        .clone()
+                        .unwrap_or_else(|| tr(lang, "audit-target-hidden")),
+                    match event.action.as_str() {
+                        "rbac.role.granted" | "rbac.role.revoked" => event
+                            .after
+                            .get("role")
+                            .and_then(|role| Field::Role.value(role))
+                            .map_or_else(String::new, |role| {
+                                format!(" · {} {role}", tr(lang, "audit-field-role"))
+                            }),
+                        _ => String::new(),
+                    }
                 ),
-                changes: diff(&event.action, &event.before, &event.after),
+                changes: changes(
+                    lang,
+                    &event.action,
+                    event.target.as_deref().unwrap_or_default(),
+                    &event.before,
+                    &event.after,
+                ),
                 timestamp: super::locale::date(lang, event.created_at),
                 datetime: event
                     .created_at
@@ -250,18 +280,15 @@ fn next_query(filter: &Filter, lang: &str, last: &Event) -> Result<String, Error
 }
 
 enum Field {
-    Bool,
     Id,
     Role,
     Permissions,
     ControlStatus,
-    Choice(&'static [&'static str]),
 }
 
 impl Field {
     fn value(&self, value: &Value) -> Option<String> {
         match self {
-            Self::Bool => value.as_bool().map(|value| value.to_string()),
             Self::Id => value
                 .as_str()?
                 .parse::<Uuid>()
@@ -288,49 +315,285 @@ impl Field {
             Self::ControlStatus => crate::control::Status::deserialize(value)
                 .ok()
                 .map(|status| status.as_str().to_owned()),
-            Self::Choice(choices) => {
-                let text = value.as_str()?;
-                choices.contains(&text).then(|| text.to_owned())
-            }
         }
     }
 }
 
-/// Both the writer's action and the value type constrain what can be displayed.
-fn diff(action: &str, before: &Value, after: &Value) -> Vec<String> {
-    let fields: &[(&str, Field)] = match action {
-        "rbac.role.created" | "rbac.role.permissions_changed" => {
-            &[("permissions", Field::Permissions)]
-        }
-        "rbac.role.granted" | "rbac.role.revoked" => {
-            &[("role", Field::Role), ("assigned", Field::Bool)]
-        }
-        "rbac.invitation.created" | "rbac.invitation.revoked" | "rbac.invitation.accepted" => &[
-            ("role", Field::Role),
-            ("assigned", Field::Bool),
-            ("status", Field::Choice(&["pending", "revoked", "accepted"])),
+// Keep the legal targets aligned with content::pages::legal.
+const LEGAL_PAGE_TARGETS: &[&str] = &["terms-of-service", "privacy-policy", "cookie-policy"];
+
+const EDITORIAL_PAGE_ACTIONS: &[&str] = &["cms.page.saved", "cms.page.deleted"];
+const LEGAL_PAGE_FIELDS: &[&str] = &["legal_version", "legal_effective_date"];
+
+// The same allowlist drives snapshot projection and localized rendering.
+const ACTION_FIELDS: &[(&[&str], &[&str])] = &[
+    (&["rbac.role.created"], &["key", "permissions"]),
+    (&["rbac.role.permissions_changed"], &["permissions"]),
+    (
+        &["rbac.role.granted", "rbac.role.revoked"],
+        &["assigned", "role"],
+    ),
+    (&["players.kick"], &["native_security_generation"]),
+    (
+        &[
+            "support.enforcement_created",
+            "support.enforcement_updated",
+            "support.enforcement_appeal_updated",
         ],
-        "admin.access.denied" => &[("allowed", Field::Bool)],
-        "admin.control.transition" => &[("status", Field::ControlStatus)],
-        "registration.policy.confirmed" => &[("confirmed", Field::Bool)],
-        "cms.news_media_replaced" => &[("media_id", Field::Id)],
-        "news.discussion.moderated" => &[(
+        &[
+            "category",
             "status",
-            Field::Choice(&["pending", "published", "rejected", "hidden"]),
-        )],
-        _ => &[],
-    };
-    fields
+            "pending",
+            "effective_at_ms",
+            "expires_at_ms",
+            "appeal_status",
+            "lock_version",
+        ],
+    ),
+    (
+        &[
+            "support.enforcement_approved",
+            "support.enforcement_revoked",
+        ],
+        &["status", "lock_version"],
+    ),
+    (
+        &["cms.news_created", "cms.news_updated", "cms.news_deleted"],
+        &[
+            "slug",
+            "title",
+            "title_pl",
+            "published_at",
+            "translation_published_at",
+        ],
+    ),
+    (EDITORIAL_PAGE_ACTIONS, &["locale", "title", "published_at"]),
+    (
+        &["events.event_created", "events.event_updated"],
+        &["status"],
+    ),
+    (&["events.status_changed"], &["status", "version"]),
+    (&["portal.announcement_saved"], &["state"]),
+    (
+        &[
+            "staff.invite.created",
+            "staff.invite.revoked",
+            "staff.invite.accepted",
+        ],
+        &["status"],
+    ),
+    (&["staff.invite.approved"], &["approved_by"]),
+    (
+        &[
+            "rbac.invitation.created",
+            "rbac.invitation.revoked",
+            "rbac.invitation.accepted",
+        ],
+        &["role", "assigned", "status"],
+    ),
+    (&["admin.access.denied"], &["allowed"]),
+    (&["admin.control.transition"], &["status"]),
+    (&["registration.policy.confirmed"], &["confirmed"]),
+    (&["cms.news_media_replaced"], &["media_id"]),
+    (&["news.discussion.moderated"], &["status"]),
+];
+
+fn fields(action: &str, target: &str) -> impl Iterator<Item = &'static str> {
+    let base = ACTION_FIELDS
         .iter()
-        .filter_map(|(key, field)| {
-            let old = before.get(*key).and_then(|v| field.value(v));
-            let new = after.get(*key).and_then(|v| field.value(v));
-            (old != new).then(|| {
-                format!(
-                    "{key}: {} → {}",
-                    old.as_deref().unwrap_or("—"),
-                    new.as_deref().unwrap_or("—")
-                )
+        .find(|(actions, _)| actions.contains(&action))
+        .map_or(&[][..], |(_, fields)| *fields);
+    let legal = if EDITORIAL_PAGE_ACTIONS.contains(&action) && LEGAL_PAGE_TARGETS.contains(&target)
+    {
+        LEGAL_PAGE_FIELDS
+    } else {
+        &[]
+    };
+    base.iter().chain(legal).copied().chain(["email"])
+}
+
+#[derive(PartialEq, Eq)]
+enum PublicationTime {
+    Absent,
+    Known(OffsetDateTime),
+    Unknown,
+}
+
+fn publication_time(value: &Value) -> PublicationTime {
+    if value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty()) {
+        return PublicationTime::Absent;
+    }
+    let Some(text) = value.as_str() else {
+        return PublicationTime::Unknown;
+    };
+    // The old news editor round-tripped PostgreSQL text such as "2020-01-01 00:00:00+00".
+    let mut timestamp = text.replacen(' ', "T", 1);
+    if timestamp
+        .as_bytes()
+        .iter()
+        .rev()
+        .nth(2)
+        .is_some_and(|byte| matches!(byte, b'+' | b'-'))
+    {
+        timestamp.push_str(":00");
+    }
+    OffsetDateTime::parse(&timestamp, &Rfc3339)
+        .map_or(PublicationTime::Unknown, PublicationTime::Known)
+}
+
+impl PublicationTime {
+    fn display(self, lang: &str) -> Option<String> {
+        match self {
+            Self::Absent => None,
+            Self::Known(time) => time.to_offset(UtcOffset::UTC).format(&Rfc3339).ok(),
+            Self::Unknown => Some(tr(lang, "audit-diff-unknown")),
+        }
+    }
+}
+
+fn hidden_field(field: &str) -> bool {
+    matches!(
+        field,
+        "title" | "title_pl" | "legal_version" | "slug" | "key"
+    )
+}
+
+fn workflow_label(lang: &str, field: &str, text: &str) -> String {
+    let known = match field {
+        "category" => matches!(text, "warning" | "restriction" | "suspension"),
+        "appeal_status" => matches!(
+            text,
+            "none" | "requested" | "reviewing" | "accepted" | "rejected"
+        ),
+        "state" => matches!(text, "draft" | "published"),
+        "status" => matches!(
+            text,
+            "draft"
+                | "scheduled"
+                | "published"
+                | "archived"
+                | "pending"
+                | "active"
+                | "expired"
+                | "revoked"
+                | "accepted"
+                | "rejected"
+                | "hidden"
+        ),
+        _ => false,
+    };
+    if known {
+        tr(lang, &format!("audit-value-{text}"))
+    } else {
+        tr(lang, "audit-diff-unknown")
+    }
+}
+
+fn display(lang: &str, action: &str, field: &str, value: &Value) -> Option<String> {
+    match (field, value) {
+        ("email", Value::String(email)) => {
+            let (local, domain) = email.split_once('@')?;
+            let initial = local.chars().next()?;
+            (!domain.is_empty() && !domain.contains('@') && !initial.is_control())
+                .then(|| format!("{initial}•••@•••"))
+        }
+        ("permissions", _) => Field::Permissions.value(value),
+        ("role", _) => Field::Role.value(value),
+        ("media_id", _) => Field::Id.value(value),
+        ("status", _) if action == "admin.control.transition" => Field::ControlStatus.value(value),
+        ("assigned" | "pending" | "allowed" | "confirmed", Value::Bool(value)) => Some(tr(
+            lang,
+            if *value {
+                "audit-diff-yes"
+            } else {
+                "audit-diff-no"
+            },
+        )),
+        (
+            "effective_at_ms"
+            | "expires_at_ms"
+            | "lock_version"
+            | "native_security_generation"
+            | "version",
+            Value::Number(value),
+        ) => Some(value.to_string()),
+        (field, Value::String(text)) if hidden_field(field) && !text.is_empty() => {
+            Some(tr(lang, "audit-diff-hidden"))
+        }
+        ("category" | "status" | "appeal_status" | "state", Value::String(text))
+            if !text.is_empty() =>
+        {
+            Some(workflow_label(lang, field, text))
+        }
+        ("approved_by", Value::String(text)) => Uuid::parse_str(text).ok().map(|id| id.to_string()),
+        ("locale", Value::String(text)) if matches!(text.as_str(), "en" | "pl") => {
+            Some(text.clone())
+        }
+        ("legal_effective_date", Value::String(text)) => {
+            let date = time::Date::parse(
+                text,
+                time::macros::format_description!("[year]-[month]-[day]"),
+            )
+            .ok()?;
+            Some(date.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn changes(lang: &str, action: &str, target: &str, before: &Value, after: &Value) -> Vec<Change> {
+    // Older page deletions stored the submitted form in the after snapshot.
+    let after = if action == "cms.page.deleted" {
+        &Value::Null
+    } else {
+        after
+    };
+    fields(action, target)
+        .filter_map(|field| {
+            let previous = before.get(field).unwrap_or(&Value::Null);
+            let current = after.get(field).unwrap_or(&Value::Null);
+            if previous == current {
+                return None;
+            }
+            let (mut previous_display, mut current_display) =
+                if matches!(field, "published_at" | "translation_published_at") {
+                    let previous = publication_time(previous);
+                    let current = publication_time(current);
+                    if previous == current && previous != PublicationTime::Unknown {
+                        return None;
+                    }
+                    (previous.display(lang), current.display(lang))
+                } else {
+                    (
+                        display(lang, action, field, previous),
+                        display(lang, action, field, current),
+                    )
+                };
+            if hidden_field(field) && current_display.is_some() {
+                current_display = Some(tr(lang, "audit-diff-hidden-change"));
+            }
+            if field == "appeal_status"
+                && before.is_object()
+                && previous.is_null()
+                && current_display.is_some()
+            {
+                // Legacy sanction edits recorded the current workflow status only in after.
+                // An appeal decision can still show its recorded outcome with an unknown prior value.
+                if action != "support.enforcement_appeal_updated" {
+                    return None;
+                }
+                previous_display = Some(tr(lang, "audit-diff-unknown"));
+            }
+            if (previous_display.is_none() && current_display.is_none())
+                || (!matches!(field, "email" | "published_at" | "translation_published_at")
+                    && previous_display == current_display)
+            {
+                return None;
+            }
+            Some(Change {
+                field: tr(lang, &format!("audit-field-{}", field.replace('_', "-"))),
+                before: previous_display.unwrap_or_else(|| "—".into()),
+                after: current_display.unwrap_or_else(|| "—".into()),
             })
         })
         .collect()
@@ -359,11 +622,19 @@ pub(crate) async fn page<B: Backend>(
         page.show_approvals();
     }
     if platform {
-        let binding_alarms = state
-            .check(actor, crate::audit::BINDING_ALARM_PERMISSION.as_str())
+        let binding_alerts = state
+            .check(
+                actor,
+                crate::rbac::Permission::ReadPlayerdataBindingAlerts.as_str(),
+            )
             .await
             .is_ok();
-        page.audit_rows = Some(platform_rows(&state.pool, &filter, lang, binding_alarms).await?);
+        page.audit_rows = Some(platform_rows(&state.pool, &filter, lang, binding_alerts).await?);
+        page.audit_diff = Some(DiffLabels {
+            field: tr(lang, "audit-diff-field"),
+            before: tr(lang, "audit-diff-before"),
+            after: tr(lang, "audit-diff-after"),
+        });
     }
     let ledger = if game && state.backend.advertised("admin.ledger.query").await {
         state
@@ -444,3 +715,16 @@ pub(crate) async fn page<B: Backend>(
 #[cfg(test)]
 #[path = "audit_tests.rs"]
 mod tests;
+
+pub(crate) struct DiffLabels {
+    pub field: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Change {
+    pub field: String,
+    pub before: String,
+    pub after: String,
+}

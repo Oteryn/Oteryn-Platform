@@ -23,6 +23,8 @@ bid = Złóż ofertę
 unavailable = Bazar jest niedostępny. Prośba pozostaje w toku.
 denied = Prośba została odrzucona. Sprawdź konto i dane obiektu.
 
+coins = Coiny
+gold = Złoto
 currency = Waluta
 
 resume = Wznów z aktualnym uprawnieniem
@@ -95,6 +97,8 @@ payment-deadline = Termin płatności (UTC)
 payment-confirm = Zapłać z portfela
 payment-awaiting = Oczekuje na płatność
 payment-annulled = Unieważniona z powodu braku płatności
+funding-failed = Nie udało się sfinansować aukcji
+funding-reversal = Zarejestrowano cofnięcie finansowania aukcji
 
 coins-pending-maturity = Do opłacenia tej aukcji potrzebujesz monet, które można już przenosić. Poczekaj, aż Twoje monety staną się zbywalne, lub użyj monet już dostępnych do przeniesienia.
 payment-reserve-applied = Wykorzystana rezerwa licytacji
@@ -121,5 +125,3 @@ deposit-retained = Zatrzymano kaucję
 deposit-charged = Pobrano kaucję
 auction-type = Rodzaj aukcji
 character-coins-unavailable = Aukcje postaci za monety są obecnie niedostępne.
-coins = Monety
-gold = Złoto

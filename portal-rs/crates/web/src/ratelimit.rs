@@ -54,6 +54,11 @@ macro_rules! policies {
 }
 policies! {
     PublicGameData, "public-game-data", 120, 60, Source;
+    StaffInviteManageAccount, "staff-invite-manage-account", 12, 60, Account;
+    StaffInviteAcceptAccount, "staff-invite-accept-account", 12, 60, Account;
+    StaffInviteManage, "staff-invite-manage", 12, 60, AccountSource;
+    StaffInviteLink, "staff-invite-link", 60, 60, Source;
+    StaffInviteAccept, "staff-invite-accept", 12, 60, AccountSource;
     IdentityRegistration, "identity-registration", 5, 60, Source;
     IdentityLogin, "identity-login", 5, 60, EmailSource;
     IdentityLoginSource, "identity-login-source", 20, 60, Source;
@@ -154,7 +159,7 @@ impl Keys {
         }
         if !matches!(
             policy.scope(),
-            Scope::Account | Scope::Pending | Scope::Credential
+            Scope::Pending | Scope::Credential | Scope::Account
         ) {
             part(&mut digest, &self.source.to_string());
         }
@@ -244,6 +249,37 @@ impl RateLimiter {
             ),
         }
     }
+    /// Charge an appeal against the budget started before refreshing its browser session.
+    pub async fn check_appeal(
+        &self,
+        keys: &Keys,
+        deadline: &crate::session::SessionMutationDeadline,
+    ) -> Result<(), Denial> {
+        let policy = NamedPolicy::SupportEnforcementAppeal;
+        if !self.configuration_valid {
+            return Err(Denial::Unavailable);
+        }
+        let hash = keys.hash(policy)?;
+        let mut tx = deadline
+            .begin(&self.pool)
+            .await
+            .map_err(|_| self.unavailable(policy))?;
+        let (count, delay, _) = charge(&mut *tx, policy, &hash, None)
+            .await
+            .map_err(|_| self.unavailable(policy))?;
+        if !oteryn_db::transaction::arm_commit(&mut tx, None)
+            .await
+            .map_err(|_| self.unavailable(policy))?
+        {
+            return Err(self.unavailable(policy));
+        }
+        tx.commit().await.map_err(|_| self.unavailable(policy))?;
+        if count > policy.limit() {
+            return Err(Denial::Limited { retry_after: delay });
+        }
+        Ok(())
+    }
+
     pub async fn check(&self, policy: NamedPolicy, keys: &[Keys]) -> Result<(), Denial> {
         if !self.configuration_valid {
             return Err(Denial::Unavailable);
@@ -284,11 +320,25 @@ impl RateLimiter {
         .map_err(failure)?;
         for (policy, hashes) in [(account, account_hashes), (source, source_hashes)] {
             for hash in hashes {
-                let (count, retry_after) = charge(&mut *tx, policy, hash, Some(epoch))
-                    .await
-                    .map_err(|_| self.unavailable(policy))?;
+                let (count, retry_after, window_start_epoch) =
+                    charge(&mut *tx, policy, &hash, Some(epoch))
+                        .await
+                        .map_err(|_| self.unavailable(policy))?;
                 if count > policy.limit() {
                     tx.rollback().await.map_err(failure)?;
+                    // Refused pairs leave counters unchanged. Record the refusal
+                    // on the existing key window after rolling back the charges.
+                    sqlx::query(
+                        "UPDATE web_rate_limits SET denied = true
+                         WHERE limiter_name = $1 AND key_hash = $2
+                           AND window_start = to_timestamp($3::bigint) AND NOT denied",
+                    )
+                    .bind(policy.name())
+                    .bind(hash)
+                    .bind(window_start_epoch)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|_| self.unavailable(policy))?;
                     return Err(Denial::Limited { retry_after });
                 }
             }
@@ -326,7 +376,7 @@ pub async fn check(
 ) -> Result<(), Denial> {
     let mut retry = 0_i64;
     for hash in hashes(policy, keys)? {
-        let (count, delay) = charge(&limiter.pool, policy, hash, None)
+        let (count, delay, _) = charge(&limiter.pool, policy, &hash, None)
             .await
             .map_err(|_| limiter.unavailable(policy))?;
         if count > policy.limit() {
@@ -349,19 +399,21 @@ fn hashes(policy: NamedPolicy, keys: &[Keys]) -> Result<Vec<Vec<u8>>, Denial> {
 async fn charge<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     policy: NamedPolicy,
-    hash: Vec<u8>,
+    hash: &[u8],
     epoch: Option<f64>,
-) -> Result<(i64, i64), sqlx::Error> {
+) -> Result<(i64, i64, i64), sqlx::Error> {
     // Saturate counters to prevent overflow under sustained abuse.
-    sqlx::query_as::<_, (i64, i64)>(
+    sqlx::query_as::<_, (i64, i64, i64)>(
             "WITH clock AS MATERIALIZED (SELECT coalesce(to_timestamp($5), statement_timestamp()) AS now), \
              bucket AS (SELECT to_timestamp((floor(extract(epoch FROM now) / $3::bigint) * $3::bigint)::double precision) AS start, \
              greatest(1, ceil($3::bigint - mod(extract(epoch FROM now), $3::bigint)))::bigint AS retry FROM clock), \
-             charged AS (INSERT INTO web_rate_limits (limiter_name, key_hash, window_start, count) \
-             SELECT $1, $2, start, 1 FROM bucket \
+             charged AS (INSERT INTO web_rate_limits (limiter_name, key_hash, window_start, count, limit_threshold) \
+             SELECT $1, $2, start, 1, $4 FROM bucket \
              ON CONFLICT (limiter_name, key_hash, window_start) DO UPDATE \
-             SET count = least(web_rate_limits.count + 1, $4 + 1) RETURNING count) \
-             SELECT count, retry FROM charged CROSS JOIN bucket"
+             SET count = least(web_rate_limits.count + 1, $4 + 1), \
+                 limit_threshold = coalesce(web_rate_limits.limit_threshold, EXCLUDED.limit_threshold), \
+                 denied = web_rate_limits.denied OR web_rate_limits.count >= $4 RETURNING count) \
+             SELECT count, retry, extract(epoch FROM start)::bigint FROM charged CROSS JOIN bucket"
         ).bind(policy.name()).bind(hash).bind(policy.window_seconds()).bind(policy.limit()).bind(epoch).fetch_one(executor).await
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,6 +594,32 @@ pub async fn supply(
         request.extensions_mut().insert(default);
     }
     next.run(request).await
+}
+
+impl RateLimiter {
+    /// Charge a League browser request within its existing admission deadline.
+    pub async fn check_public_game_data(
+        &self,
+        key: Keys,
+        deadline: crate::BoundedBrowserRead,
+    ) -> Result<(), Denial> {
+        if !self.configuration_valid {
+            return Err(Denial::Unavailable);
+        }
+        let policy = NamedPolicy::PublicGameData;
+        let hash = key.hash(policy)?;
+        let (count, retry_after, _) =
+            crate::bounded_browser_query(&self.pool, deadline, async |connection| {
+                charge(connection, policy, &hash, None).await
+            })
+            .await
+            .map_err(|_| self.unavailable(policy))?;
+        if count > policy.limit() {
+            Err(Denial::Limited { retry_after })
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

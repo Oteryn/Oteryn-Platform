@@ -356,6 +356,9 @@ async fn confirm(
     signup: Option<Extension<oteryn_web::register::SignupAvailable>>,
 ) -> Result<Response, StatusCode> {
     let mut page = confirmation(&lang)?;
+    if link.token.is_empty() {
+        return Ok(page.response(StatusCode::OK));
+    }
     if !staff::valid_token(&link.token) {
         return Ok(page.response(StatusCode::NOT_FOUND));
     }

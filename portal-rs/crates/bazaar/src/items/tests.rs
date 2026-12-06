@@ -572,8 +572,9 @@ async fn pg_browser_authenticated_form_success_refusal_and_invalid_input() -> Re
     ))
     .execute(&h.pool)
     .await?;
-    sqlx::raw_sql(include_str!(
-        "../../../../migrations/20261105160300_t04a_rate_limits.sql"
+    sqlx::raw_sql(concat!(
+        include_str!("../../../../migrations/20261105160300_t04a_rate_limits.sql"),
+        include_str!("../../../../migrations/20261202103000_rate_limit_observed_threshold.sql")
     ))
     .execute(&h.pool)
     .await?;

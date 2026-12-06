@@ -131,13 +131,14 @@ export function createGameClosureProducer({baseURL,ca,character,portfolio,author
     let input;
     try{input=JSON.parse(body);}catch{res.writeHead(400).end();return;}
     const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-    if(!input||!['account_id','character_id','world_id'].every(key=>uuid.test(input[key]))){
+    const empty=input?.character_id===undefined&&input?.world_id===undefined;
+    if(!uuid.test(input?.account_id)||(!empty&&!['character_id','world_id'].every(key=>uuid.test(input[key])))){
      res.writeHead(400).end();return;
     }
     try{
      await publishCharacter(input);
      res.setHeader('content-type','application/json');
-     res.end(JSON.stringify({name:fixtureName(input.character_id)}));
+     res.end(JSON.stringify(empty ? {} : {name:fixtureName(input.character_id)}));
     }catch{res.writeHead(503).end();}
    });
    return;
@@ -145,17 +146,19 @@ export function createGameClosureProducer({baseURL,ca,character,portfolio,author
   if(req.method==='GET'&&req.url==='/health'){res.end('ok');return;}
   res.writeHead(404);res.end();
  });
- // Publishes a synthetic character in the account's LCFA portfolio and waits for one
+ // Publishes an empty LCFA portfolio or adds a synthetic character, then waits for one
  // complete exchange, so the portal holds a fresh snapshot and watermark for it.
  const fixtureName=characterId=>`Fixture ${characterId.slice(-12)}`;
  async function publishCharacter({account_id,character_id,world_id}) {
   if(['CLOSED_DETACHED','FINALIZED'].includes(accounts.get(account_id)?.state))throw new Error('Account is detached');
-  const characters=new Map(portfolios.get(account_id)?.characters);
-  characters.set(character_id,{character_id,world_id,name:fixtureName(character_id),availability:'AVAILABLE'});
+  const characters=character_id===undefined ? new Map() : new Map(portfolios.get(account_id)?.characters);
+  if(character_id!==undefined){
+   characters.set(character_id,{character_id,world_id,name:fixtureName(character_id),availability:'AVAILABLE'});
+  }
   const state=publishRoster(account_id,characters,Math.floor(Date.now()/1000));
   const published=()=>{
    const current=portfolios.get(account_id);
-   return current.revision>=state.revision&&current.published&&current.characters.has(character_id);
+   return current.revision>=state.revision&&current.published&&(character_id===undefined ? current.characters.size===0 : current.characters.has(character_id));
   };
   const deadline=Date.now()+20000;
   while(!published()&&Date.now()<deadline){if(busy)await new Promise(resolve=>setTimeout(resolve,100));else await tick();}

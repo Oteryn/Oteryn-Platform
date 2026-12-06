@@ -295,15 +295,18 @@ impl Journal {
             return Err(Error::Unavailable);
         }
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        // Let the custody read wait for a concurrent LCFA watermark update
+        // and then lock the current row. The account and stream fences below
+        // stabilize ingest, while each payload read rechecks retention.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *tx)
             .await
             .map_err(unavailable)?;
         let (generation, recovery) = self.current_generation(&mut tx, account).await?;
         // Test every record in a session before applying display filters. Removing a
         // retained segment, drop or unresolved revision must never shorten a recap.
-        let sessions: Vec<(Uuid, Uuid)> = sqlx::query_as(r#"
-            SELECT r.session_id, r.character_id
+        let sessions: Vec<(Uuid, Uuid, i64)> = sqlx::query_as(r#"
+            SELECT r.session_id, r.character_id, count(*)
             FROM pd_g9_records r JOIN pd_g9_streams s USING(source_authority,account_id,stream_generation)
             WHERE r.source_authority=$1 AND r.account_id=$2 AND r.stream_generation=$3
               AND (cardinality($5::uuid[])=0 OR r.session_id=ANY($5))
@@ -332,7 +335,7 @@ impl Journal {
         let page_size = super::JOURNAL_PAGE_SIZE as usize;
         let more = sessions.len() > page_size;
         let mut hunts = Vec::new();
-        for (id, character) in sessions.into_iter().take(page_size) {
+        for (id, character, record_count) in sessions.into_iter().take(page_size) {
             let Ok(authority::Ownership::Owner(cut)) =
                 authority::ownership(&mut tx, account, character).await
             else {
@@ -348,11 +351,16 @@ impl Journal {
             let records: Vec<Record> = sqlx::query_as(
                 "SELECT segment_id, record_kind, record FROM pd_g9_records
                  WHERE source_authority=$1 AND account_id=$2 AND stream_generation=$3 AND session_id=$4
-                   AND character_id=$5 ORDER BY segment_index NULLS LAST, source_revision LIMIT 1025",
+                   AND character_id=$5 AND resolved AND record IS NOT NULL
+                   AND purged_at IS NULL AND expires_at>$6
+                 ORDER BY segment_index NULLS LAST, source_revision LIMIT 1025",
             )
                 .bind(&self.source).bind(account).bind(generation).bind(id).bind(character)
+                .bind(now)
                 .fetch_all(&mut *tx).await.map_err(unavailable)?;
-            if records.len() > 1024
+            // The retention worker can scrub rows independently of the ingest
+            // fence. Never merge a prefix that lost any records after selection.
+            if records.len() as i64 != record_count
                 || !records.iter().all(|(_, kind, record)| {
                     record["character_revision"]
                         .as_str()

@@ -3,6 +3,7 @@ use crate::commands::{self, AccountState, AccountStateReader, Commands, Intent, 
 use crate::{lcfa, overview};
 use oteryn_identity::accounts::{Account, Accounts};
 use sqlx::{Acquire, PgConnection, PgPool, Postgres, Row, Transaction};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -191,9 +192,34 @@ impl Creation {
             .collect()
     }
     pub async fn suggest(&self) -> Result<String, Error> {
+        self.suggest_excluding(&HashSet::new()).await
+    }
+
+    pub(super) async fn suggest_for_account(&self, account: Uuid) -> Result<String, Error> {
+        // The form can submit to any world, so exclude the account's names across worlds.
+        let pending: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT binding_json::jsonb->>'requested_name' FROM character_commands
+             WHERE account_id=$1 AND command='CreateCharacter' AND state='PENDING'",
+        )
+        .bind(account)
+        .fetch_all(&self.pool)
+        .await?;
+        let roster = self.current_roster(account).await.unwrap_or_default();
+        let excluded = pending
+            .into_iter()
+            .flatten()
+            .chain(roster.into_iter().map(|character| character.name))
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        self.suggest_excluding(&excluded).await
+    }
+
+    async fn suggest_excluding(&self, excluded: &HashSet<String>) -> Result<String, Error> {
         for _ in 0..16 {
             let candidate = names::suggestion();
-            if !self.reserved(&candidate).await? {
+            if !excluded.contains(&candidate.to_ascii_lowercase())
+                && !self.reserved(&candidate).await?
+            {
                 return Ok(candidate);
             }
         }

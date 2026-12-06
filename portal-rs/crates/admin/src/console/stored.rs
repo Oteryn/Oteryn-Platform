@@ -19,6 +19,13 @@ struct QuerySpec<'a> {
     target: control::Target,
     params: Value,
     risk: control::RiskClass,
+    admission: QueryAdmission,
+}
+
+enum QueryAdmission {
+    Snapshot,
+    Retry(Uuid),
+    Explicit,
 }
 impl StoredChannel {
     pub fn configured(pool: PgPool) -> Result<Self, Box<dyn std::error::Error>> {
@@ -194,6 +201,7 @@ impl StoredChannel {
             target,
             params,
             risk,
+            admission,
         } = query;
         if !control::catalog::valid_read_target(operation, &target) {
             return Err(Error::Read(GameReadError::InvalidTarget));
@@ -234,6 +242,18 @@ impl StoredChannel {
         control::store::ownership_lock(&mut tx, true)
             .await
             .map_err(|_| Error::Unavailable)?;
+        if !matches!(admission, QueryAdmission::Explicit)
+            && !self
+                .store
+                .sole_live_query_agent(&mut tx, operation)
+                .await
+                .map_err(|_| Error::Unavailable)?
+                .is_some_and(|current| {
+                    current.agent_id == agent.agent_id && current.owner_epoch == agent.owner_epoch
+                })
+        {
+            return Err(Error::Unavailable);
+        }
         let agent_bound_search = operation == "player.search" && target.world_id.is_none();
         let owns: bool = sqlx::query_scalar(
             "SELECT EXISTS (
@@ -285,8 +305,36 @@ impl StoredChannel {
         let evidence: Option<(OffsetDateTime, String)> = sqlx::query_as("SELECT t.created_at,COALESCE(s.ip::text,'') FROM account_mfa_tokens t JOIN web_sessions s ON s.account_id=t.account_id WHERE t.token_hash=$1 AND t.account_id=$2 AND t.purpose='grant' AND t.created_at<=clock_timestamp() AND t.expires_at>clock_timestamp() AND s.id_hash=$3 AND s.idle_expires_at>clock_timestamp() AND s.absolute_expires_at>clock_timestamp() FOR SHARE OF t,s")
             .bind(Sha256::digest(grant.as_bytes()).to_vec()).bind(actor.account).bind(&session_hash).fetch_optional(&mut *tx).await?;
         let (mfa_at, ip) = evidence.ok_or(Error::Denied)?;
-        let pending: Option<Uuid> = sqlx::query_scalar(
-            "SELECT r.request_id FROM admin_control_requests r
+        if let QueryAdmission::Retry(retry) = admission {
+            let latest: Option<control::Request> = sqlx::query_as(
+                "SELECT r.* FROM admin_control_requests r
+                 JOIN audit_log a ON a.request_id=r.request_id AND a.actor=r.actor
+                     AND a.action='console.query.admitted'
+                 WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4
+                   AND r.kind='query' AND r.operation_version=1 AND NOT r.dry_run
+                 ORDER BY r.issued_at DESC,r.created_at DESC,r.request_id DESC LIMIT 1 FOR UPDATE OF r",
+            )
+            .bind(actor.account)
+            .bind(operation)
+            .bind(sqlx::types::Json(&target))
+            .bind(&params)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let latest = latest
+                .filter(|request| request.request_id == retry)
+                .ok_or(Error::RetryConflict)?;
+            if Self::dossier_retry_status(&mut *tx, agent, &latest)
+                .await?
+                .is_none()
+            {
+                return Err(Error::RetryConflict);
+            }
+        }
+        // While this caller was waiting for the admission locks, Game may
+        // have finished the existing query. Reuse the verified snapshot on
+        // automatic reads; an explicit refresh can still request new data.
+        let existing: Option<control::Request> = sqlx::query_as(
+            "SELECT r.* FROM admin_control_requests r
              JOIN audit_log admitted ON admitted.request_id=r.request_id AND admitted.actor=r.actor
                  AND admitted.action='console.query.admitted'
              WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3 AND r.params=$4
@@ -295,14 +343,14 @@ impl StoredChannel {
                  AND (
                      (r.status='queued' AND (NOT $7::bool OR admitted.target=$5)
                          AND (NOT $8::bool OR admitted.after->>'owner_epoch'=$6::bigint::text))
-                     OR (r.status IN ('delivered','accepted','in_progress') AND r.agent_id=$5
+                     OR ((r.status IN ('delivered','accepted','in_progress') OR (r.status='succeeded' AND $9::bool)) AND r.agent_id=$5
                          AND EXISTS (SELECT 1 FROM audit_log delivery
                              WHERE delivery.request_id=r.request_id
                                  AND delivery.action='admin.control.transition'
                                  AND delivery.after->>'status'='delivered'
                                  AND delivery.after->>'owner_epoch'=$6::bigint::text))
                  )
-             ORDER BY r.request_id LIMIT 1",
+             ORDER BY (r.status='succeeded'),r.issued_at DESC,r.created_at DESC,r.request_id DESC LIMIT 1",
         )
         .bind(actor.account)
         .bind(operation)
@@ -312,11 +360,18 @@ impl StoredChannel {
         .bind(agent.owner_epoch)
         .bind(control::catalog::GLOBAL_READS.contains(&operation) || agent_bound_search)
         .bind(agent_bound_search)
+        .bind(matches!(admission, QueryAdmission::Snapshot))
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some(id) = pending {
+        if let Some(request) = existing
+            && (request.status != control::Status::Succeeded
+                || self
+                    .verified_result_in(&mut tx, agent, &request)
+                    .await?
+                    .is_some())
+        {
             tx.commit().await?;
-            return Ok(id);
+            return Ok(request.request_id);
         }
         let roles = sqlx::query_scalar("SELECT r.key FROM roles r JOIN account_roles a ON a.role_id=r.id WHERE a.account_id=$1 ORDER BY r.key").bind(actor.account).fetch_all(&mut *tx).await?;
         let mut envelope = signer::RequestEnvelope {
@@ -459,7 +514,7 @@ impl StoredChannel {
                              OR r.target->>'node_id'=ANY(other.served_nodes)
                              OR (r.operation='player.search' AND r.target->>'world_id' IS NULL
                                  AND g.served_worlds && other.served_worlds)))
-                 AND (r.status NOT IN ('succeeded','failed','rejected') OR
+                 AND ($5::uuid IS NOT NULL OR r.status NOT IN ('succeeded','failed','rejected') OR
                      (r.agent_id=g.agent_id AND COALESCE(
                      (SELECT t.after->>'owner_epoch' FROM audit_log t
                       WHERE t.request_id=r.request_id AND t.action='admin.control.transition'
@@ -487,13 +542,24 @@ impl StoredChannel {
         let Some(request) = request else {
             return Ok(None);
         };
+        let mut connection = self.pool.acquire().await?;
+        self.verified_result_in(&mut connection, agent, request)
+            .await
+    }
+
+    async fn verified_result_in(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        agent: &control::Agent,
+        request: &control::Request,
+    ) -> Result<Option<signer::ResultEnvelope>, Error> {
         let now = OffsetDateTime::now_utc();
         if request.expires_at <= now || request.agent_id.as_deref() != Some(&agent.agent_id) {
             return Ok(None);
         }
         let rows = self
             .store
-            .results(request.request_id, 1)
+            .results_in(&mut *connection, request.request_id, 1)
             .await
             .map_err(|_| Error::Unavailable)?;
         let Some(row) = rows
@@ -542,7 +608,7 @@ impl StoredChannel {
         .bind(&request.target.world_id)
         .bind(&request.target.node_id)
         .bind(request.operation == "player.search" && request.target.world_id.is_none())
-        .fetch_one(&self.pool)
+        .fetch_one(connection)
         .await?;
         if !current_delivery {
             return Ok(None);
@@ -566,10 +632,45 @@ impl StoredChannel {
         }
         Ok(Some(result))
     }
+    // The caller selected the owner for this target. Admission holds the
+    // ownership fence and the request row lock while checking the delivery.
+    async fn dossier_retry_status<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        agent: &control::Agent,
+        request: &control::Request,
+    ) -> Result<Option<QueryStatus>, Error> {
+        use control::Status;
+        Ok(match request.status {
+            Status::Rejected => Some(QueryStatus::Rejected),
+            Status::Failed => Some(QueryStatus::Failed),
+            Status::Cancelled => Some(QueryStatus::Cancelled),
+            Status::Expired => Some(QueryStatus::Expired),
+            Status::Queued | Status::Delivered
+                if request.expires_at <= OffsetDateTime::now_utc() =>
+            {
+                Some(QueryStatus::Expired)
+            }
+            Status::Accepted | Status::InProgress => {
+                let current = request.agent_id.as_deref() == Some(&agent.agent_id)
+                    && sqlx::query_scalar(
+                        "SELECT count(*) = 1 AND count(*) FILTER (WHERE after->>'owner_epoch'=$2::bigint::text) = 1
+                         FROM audit_log WHERE request_id=$1 AND action='admin.control.transition'
+                             AND after->>'status'='delivered' AND after ? 'owner_epoch'",
+                    )
+                    .bind(request.request_id)
+                    .bind(agent.owner_epoch)
+                    .fetch_one(executor)
+                    .await?;
+                (!current).then_some(QueryStatus::Superseded)
+            }
+            _ => None,
+        })
+    }
+
     pub(super) async fn snapshot(
         &self,
         actor: CheckContext,
-        session: Option<&BrowserSession>,
+        admission: SnapshotAdmission<'_>,
         operation: &str,
         permission: &str,
         input: Option<&super::players::Input>,
@@ -631,28 +732,57 @@ impl StoredChannel {
                 None,
             )
             .await?;
-        let result = self.verified_result(&agent, request.as_ref()).await?;
-        if let Some((request, result)) = request.zip(result)
-            && result.status == signer::Status::Succeeded
-        {
-            if operation == "player.search"
-                && !result.result.0["players"].as_array().is_some_and(|rows| {
-                    rows.iter().all(|row| {
-                        row["world_id"].as_str().is_some_and(|world| {
-                            agent.served_worlds.iter().any(|served| served == world)
-                        })
-                    })
-                })
+        if let Some(retry) = admission.retry {
+            let previous = request
+                .as_ref()
+                .filter(|request| request.request_id == retry)
+                .ok_or(Error::RetryConflict)?;
+            if Self::dossier_retry_status(&self.pool, &agent, previous)
+                .await?
+                .is_none()
             {
-                return Err(Error::Read(GameReadError::InvalidTarget));
+                return Err(Error::RetryConflict);
             }
-            return Ok(Some((
-                request.request_id,
-                result.completed_at.unwrap_or_default(),
-                result.result.0,
-            )));
+        } else {
+            let result = self.verified_result(&agent, request.as_ref()).await?;
+            if let Some(request) = &request {
+                if let Some(result) = result
+                    && result.status == signer::Status::Succeeded
+                {
+                    if operation == "player.search"
+                        && !result.result.0["players"].as_array().is_some_and(|rows| {
+                            rows.iter().all(|row| {
+                                row["world_id"].as_str().is_some_and(|world| {
+                                    agent.served_worlds.iter().any(|served| served == world)
+                                })
+                            })
+                        })
+                    {
+                        return Err(Error::Read(GameReadError::InvalidTarget));
+                    }
+                    return Ok(Some((
+                        request.request_id,
+                        result.completed_at.unwrap_or_default(),
+                        result.result.0,
+                    )));
+                }
+                if input.is_some_and(|input| input.character.is_some()) {
+                    if let Some(status) =
+                        Self::dossier_retry_status(&self.pool, &agent, request).await?
+                    {
+                        let world = target.world_id.clone().ok_or(Error::Unavailable)?;
+                        return Err(Error::Retryable(request.request_id, status, world));
+                    }
+                    if matches!(
+                        request.status,
+                        control::Status::Accepted | control::Status::InProgress
+                    ) {
+                        return Ok(None);
+                    }
+                }
+            }
         }
-        if let Some(session) = session {
+        if let Some(session) = admission.session {
             self.submit_query(
                 actor,
                 session,
@@ -663,6 +793,9 @@ impl StoredChannel {
                     target,
                     params,
                     risk: control::RiskClass::R1,
+                    admission: admission
+                        .retry
+                        .map_or(QueryAdmission::Snapshot, QueryAdmission::Retry),
                 },
             )
             .await?;
@@ -714,16 +847,18 @@ impl Channel for StoredChannel {
         let status = selected.as_ref().map_or(QueryStatus::Pending, |request| {
             use control::Status;
             match request.status {
-                Status::Queued
-                | Status::Delivered
-                | Status::Accepted
-                | Status::InProgress
-                | Status::Expired
+                Status::Queued | Status::Delivered | Status::Expired
                     if request.expires_at <= OffsetDateTime::now_utc() =>
                 {
                     QueryStatus::Expired
                 }
                 Status::Queued | Status::Delivered => QueryStatus::Pending,
+                Status::Accepted if request.expires_at <= OffsetDateTime::now_utc() => {
+                    QueryStatus::Pending
+                }
+                Status::InProgress if request.expires_at <= OffsetDateTime::now_utc() => {
+                    QueryStatus::InProgress
+                }
                 _ if verified.is_none() => QueryStatus::Unavailable,
                 Status::Accepted => QueryStatus::Pending,
                 Status::InProgress => QueryStatus::InProgress,
@@ -784,6 +919,7 @@ impl Channel for StoredChannel {
                 target: scope,
                 params: Self::ops_params(operation),
                 risk: control::RiskClass::R0,
+                admission: QueryAdmission::Explicit,
             },
         )
         .await
@@ -793,3 +929,8 @@ impl Channel for StoredChannel {
 #[cfg(test)]
 #[path = "stored_tests.rs"]
 mod tests;
+
+pub(super) struct SnapshotAdmission<'a> {
+    pub session: Option<&'a BrowserSession>,
+    pub retry: Option<Uuid>,
+}

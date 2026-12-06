@@ -231,6 +231,12 @@ impl Service {
             matches.into_iter().next().ok_or(Error::NotFound)?
         };
         Self::unique_owner(tx, selected.0).await?;
+        if !crate::ownership::transfer_allows_owner(tx, selected.0, account)
+            .await
+            .unwrap_or(false)
+        {
+            return Err(Error::NotFound);
+        }
         Ok(selected)
     }
     async fn unique_owner(
@@ -275,6 +281,24 @@ impl Service {
         tx.commit().await?;
         Ok((c.1, p))
     }
+    pub(crate) async fn has_edit_view(
+        &self,
+        account: Uuid,
+        character: Uuid,
+        name: &str,
+        now: i64,
+    ) -> bool {
+        let Ok(mut tx) = self.begin().await else {
+            return false;
+        };
+        // The name-based editor must resolve to the same character as the roster row.
+        let allowed = self
+            .owner_for_edit(&mut tx, account, name, now)
+            .await
+            .is_ok_and(|(id, _)| id == character);
+        tx.rollback().await.is_ok() && allowed
+    }
+
     async fn authorize_update(&self, account: Uuid, name: &str, now: i64) -> Result<(), Error> {
         let mut tx = self.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
@@ -290,11 +314,18 @@ impl Service {
         name: &str,
         now: i64,
     ) -> Result<(Uuid, String), Error> {
+        oteryn_db::mutation_budget(tx).await?;
+        crate::ownership::shared_restore_fence(tx)
+            .await
+            .map_err(|_| Error::Unavailable)?;
         sqlx::query("SELECT id FROM accounts WHERE id=$1 AND status='active' FOR SHARE")
             .bind(account)
             .fetch_optional(&mut **tx)
             .await?
             .ok_or(Error::NotFound)?;
+        crate::ownership::shared_issuance_fence(tx)
+            .await
+            .map_err(|_| Error::Unavailable)?;
         Self::share_feed(tx).await?;
         self.owned(tx, account, name, now).await
     }
@@ -364,6 +395,9 @@ impl Service {
     ) -> Result<(), SaveError> {
         let mut tx = self.begin().await.map_err(SaveError::Domain)?;
         oteryn_db::mutation_budget(&mut tx).await?;
+        crate::ownership::shared_restore_fence(&mut tx)
+            .await
+            .map_err(|_| SaveError::Domain(Error::Unavailable))?;
         let status =
             sqlx::query_scalar::<_, String>("SELECT status FROM accounts WHERE id=$1 FOR UPDATE")
                 .bind(account)
@@ -377,10 +411,9 @@ impl Service {
         {
             return Err(SaveError::Domain(Error::NotFound));
         }
-        // Serialize the ownership recheck through commit with receipt publication.
-        sqlx::query("SELECT pg_advisory_xact_lock_shared(22005160000)")
-            .execute(&mut *tx)
-            .await?;
+        crate::ownership::shared_issuance_fence(&mut tx)
+            .await
+            .map_err(|_| SaveError::Domain(Error::Unavailable))?;
         Self::share_feed(&mut tx).await?;
         let c = self
             .owned(&mut tx, account, name, now)

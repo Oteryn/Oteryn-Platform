@@ -312,6 +312,42 @@ fn settings_default_off_and_refuse_unknown_values() {
     }
 }
 
+#[tokio::test]
+async fn staff_issuer_requires_positive_policy_revision() -> TestResult {
+    let pool = lazy_pool()?;
+    let notifications = Arc::new(oteryn_notify::Notifications {
+        pool: pool.clone(),
+        accounts: Arc::new(oteryn_notify::DenyAccounts),
+        unsubscribe: oteryn_notify::Unsubscribe::new(
+            vec![1; 32],
+            "https://portal.example.test/unsubscribe".to_owned(),
+        )
+        .map_err(|error| error.to_string())?,
+    });
+    let issuer = |configured: Option<&str>| {
+        let lookup = |key: &str| match key {
+            "PORTAL_GAME_ENFORCEMENT_POLICY_REVISION" => configured.map(str::to_owned),
+            _ => None,
+        };
+        StaffIssuer::configured_from(pool.clone(), mute(), notifications.clone(), &lookup)
+    };
+    assert_eq!(
+        issuer(Some("9")).map(|issuer| issuer.policy_revision),
+        Some(9)
+    );
+    for invalid in [
+        None,
+        Some(""),
+        Some("zero"),
+        Some("0"),
+        Some("-1"),
+        Some("9223372036854775808"),
+    ] {
+        assert!(issuer(invalid).is_none(), "{invalid:?}");
+    }
+    Ok(())
+}
+
 /// Guard order 1: flag off or group not configured is 503 before identity or body.
 #[tokio::test]
 async fn refusal_flag_off_or_unconfigured_is_503_first() -> TestResult {
@@ -606,14 +642,31 @@ impl Database {
         Ok(db)
     }
     async fn legacy() -> TestResult<Option<Self>> {
+        let Some(db) = Self::empty().await? else {
+            return Ok(None);
+        };
+        sqlx::raw_sql(concat!(
+            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
+            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
+        ))
+        .execute(&db.pool)
+        .await?;
+        sqlx::raw_sql(include_str!(
+            "../../../../migrations/20261115100001_support_enforcement_commands.sql"
+        ))
+        .execute(&db.pool)
+        .await?;
+        Ok(Some(db))
+    }
+    async fn empty() -> TestResult<Option<Self>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIP enforcement wire PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
         };
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await?;
+        Ok(Some(Self::isolated(&url).await?))
+    }
+    async fn isolated(url: &str) -> TestResult<Self> {
+        let admin = PgPoolOptions::new().max_connections(1).connect(url).await?;
         let schema = format!("enforcement_wire_{}", Uuid::now_v7().simple());
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
@@ -631,24 +684,44 @@ impl Database {
                     Ok(())
                 })
             })
-            .connect(&url)
+            .connect(url)
             .await?;
-        sqlx::raw_sql(concat!(
-            include_str!("../../../../migrations/20261105160001_t22_character_commands.sql"),
-            include_str!("../../../../migrations/20261105160020_t23_restore_reconciliation.sql"),
-        ))
-        .execute(&pool)
-        .await?;
-        sqlx::raw_sql(include_str!(
-            "../../../../migrations/20261115100001_support_enforcement_commands.sql"
-        ))
-        .execute(&pool)
-        .await?;
-        Ok(Some(Self {
+        Ok(Self {
             pool,
             admin,
             schema,
-        }))
+        })
+    }
+    async fn seed_legacy_commands(&self) -> TestResult {
+        // These two fixtures predate the active-results view. Preserve the
+        // old journal layout with the same encoded command bytes and cursor.
+        let mut tx = self.pool.begin().await?;
+        for (position, command) in [(1_i64, apply()), (2, revoke())] {
+            let bytes = command.encode()?;
+            sqlx::query(
+                "INSERT INTO support_enforcement_commands
+                 (position,operation_id,sanction_stream_id,decision_revision,intent,profile,
+                  account_id,character_id,command,command_digest)
+                 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+            )
+            .bind(position)
+            .bind(command.operation_id)
+            .bind(command.sanction_stream_id)
+            .bind(command.decision_revision)
+            .bind(command.intent.as_str())
+            .bind(command.profile.as_str())
+            .bind(command.account_id)
+            .bind(command.character_id)
+            .bind(&bytes)
+            .bind(digest(&bytes))
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("UPDATE support_enforcement_counter SET position=2 WHERE singleton")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
     async fn install_generation_fence(&self) -> TestResult {
         for migration in [
@@ -707,6 +780,342 @@ fn result_with(from: &str, to: &str) -> String {
     let applied = String::from_utf8_lossy(RESULT_APPLIED);
     assert!(applied.contains(from), "{from}");
     applied.replacen(from, to, 1)
+}
+
+const REJECTED_REPLACEMENT_TIMER_MIGRATION: &str =
+    include_str!("../../../../migrations/20261207100350_enforcement_restore_rejection_timers.sql");
+
+#[tokio::test]
+async fn postgres_first_apply_expires_without_terminal_receipt() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::empty()
+        .await?
+        .ok_or("PostgreSQL test database required")?;
+    let result = first_apply_expiry(&db).await;
+    db.cleanup().await?;
+    result
+}
+
+async fn first_apply_expiry(db: &Database) -> TestResult {
+    oteryn_db::MIGRATOR.run_to(20261202103000, &db.pool).await?;
+    let apply = apply();
+    sqlx::query(
+        "INSERT INTO accounts(id,email,password_hash,status,locale)
+         VALUES ($1,'owner@example.invalid','fixture','active','en'),
+                ($2,'staff@example.invalid','fixture','active','en')",
+    )
+    .bind(apply.account_id)
+    .bind(id(1))
+    .execute(&db.pool)
+    .await?;
+    let future: i64 = sqlx::query_scalar(
+        "SELECT floor(extract(epoch FROM clock_timestamp() + interval '1 hour')*1000)::bigint",
+    )
+    .fetch_one(&db.pool)
+    .await?;
+    let mut tx = db.pool.begin().await?;
+    for (n, deadline) in [
+        (0, apply.expires_at_ms),
+        (1, apply.expires_at_ms),
+        (2, apply.expires_at_ms),
+        (3, Some(future)),
+    ] {
+        let mut command = Command {
+            operation_id: id(0x101 + n),
+            sanction_stream_id: id(0x201 + n),
+            character_id: id(0x301 + n),
+            expires_at_ms: deadline,
+            ..apply.clone()
+        };
+        command.decision_revision = persist_platform_sanction(&mut tx, &command, id(1), None)
+            .await
+            .map_err(|error| format!("persist restriction: {error:?}"))?;
+        persist_typed_decision(&mut tx, &command).await?;
+        record(&mut tx, &mute(), &command)
+            .await?
+            .ok_or("missing APPLY")?;
+    }
+    tx.commit().await?;
+
+    // Reproduce a pre-upgrade APPLY whose deadline was never scheduled.
+    sqlx::query(
+        "UPDATE support_character_enforcement_decisions SET reconcile_at_ms=NULL
+         WHERE operation_id=$1",
+    )
+    .bind(id(0x102))
+    .execute(&db.pool)
+    .await?;
+
+    let pending = result_with(
+        r#""state":"APPLIED","result_code":"OK""#,
+        r#""state":"ACCEPTED_PENDING","result_code":"PENDING_RUNTIME""#,
+    );
+    ingest_test_receipt(&db.pool, pending.as_bytes()).await?;
+    let refused = Command {
+        operation_id: id(0x103),
+        sanction_stream_id: id(0x203),
+        character_id: id(0x303),
+        ..apply
+    };
+    let receipt = format!(
+        concat!(
+            r#"{{"schema":"oteryn.enforcement_result.v1","operation_id":"{}","sanction_stream_id":"{}","#,
+            r#""command_digest":"{}","receipt_revision":1,"state":"REJECTED","result_code":"TARGET_NOT_APPLICABLE","#,
+            r#""accepted_decision_revision":0,"stream_state":"NONE","effective_until_ms":null,"#,
+            r#""runtime_effect":"NONE","capability_revision":"enforcement.1","recovery_generation":1,"decided_at_ms":1700000000500}}"#,
+        ),
+        refused.operation_id,
+        refused.sanction_stream_id,
+        digest(&refused.encode()?),
+    );
+    ingest_test_receipt(&db.pool, receipt.as_bytes()).await?;
+
+    let expired = || async {
+        sqlx::query_as::<_, (Uuid, i64)>(
+            "SELECT sanction_stream_id,decision_revision FROM support_enforcement_commands
+             WHERE intent='EXPIRE' ORDER BY sanction_stream_id",
+        )
+        .fetch_all(&db.pool)
+        .await
+    };
+    Expiry::new(db.pool.clone(), Profiles::default())
+        .reconcile()
+        .await?;
+    assert!(expired().await?.is_empty());
+
+    let worker = Expiry::new(db.pool.clone(), mute());
+    worker.reconcile().await?;
+    assert_eq!(expired().await?, [(id(0x201), 1)]);
+
+    oteryn_db::migrate(&db.pool).await?;
+    let scheduled: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT operation_id FROM support_character_enforcement_decisions
+         WHERE reconcile_at_ms IS NOT NULL ORDER BY operation_id",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(scheduled, [id(0x102), id(0x104)]);
+    worker.reconcile().await?;
+    assert_eq!(expired().await?, [(id(0x201), 1), (id(0x202), 1)]);
+
+    let late_confirmation = result_with(r#""receipt_revision":1"#, r#""receipt_revision":2"#);
+    ingest_test_receipt(&db.pool, late_confirmation.as_bytes()).await?;
+    worker.reconcile().await?;
+    assert_eq!(expired().await?, [(id(0x201), 1), (id(0x202), 1)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_expiry_keeps_originating_policy_revision() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::empty()
+        .await?
+        .ok_or("PostgreSQL test database required")?;
+    let mut sanction = Command {
+        policy_revision: 9,
+        ..apply()
+    };
+    let expired = async {
+        oteryn_db::migrate(&db.pool).await?;
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale)
+             VALUES ($1,'owner@example.invalid','fixture','active','en'),
+                    ($2,'staff@example.invalid','fixture','active','en')",
+        )
+        .bind(sanction.account_id)
+        .bind(id(1))
+        .execute(&db.pool)
+        .await?;
+
+        let mut tx = db.pool.begin().await?;
+        sanction.decision_revision = persist_platform_sanction(&mut tx, &sanction, id(1), None)
+            .await
+            .map_err(|error| format!("persist restriction: {error:?}"))?;
+        persist_typed_decision(&mut tx, &sanction).await?;
+        record(&mut tx, &mute(), &sanction)
+            .await?
+            .ok_or("missing APPLY")?;
+        tx.commit().await?;
+
+        Expiry::new(db.pool.clone(), mute()).reconcile().await?;
+        let commands: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT command FROM support_enforcement_commands
+             WHERE sanction_stream_id=$1 AND intent='EXPIRE'",
+        )
+        .bind(sanction.sanction_stream_id)
+        .fetch_all(&db.pool)
+        .await?;
+        Ok::<_, Box<dyn std::error::Error>>(commands)
+    }
+    .await;
+    db.cleanup().await?;
+
+    let expired = expired?;
+    assert_eq!(expired.len(), 1);
+    let command: serde_json::Value = serde_json::from_slice(&expired[0])?;
+    assert_eq!(command["policy_revision"], sanction.policy_revision);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refused_expiry_blocks_replacement_in_dossier_on_postgres() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::isolated(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
+    let result = refused_expiry_dossier(&db).await;
+    db.cleanup().await?;
+    result
+}
+
+async fn refused_expiry_dossier(db: &Database) -> TestResult {
+    oteryn_db::migrate(&db.pool).await?;
+    let apply = apply();
+    let target = Target {
+        account: apply.account_id,
+        character: apply.character_id,
+        name: "Fixture".into(),
+    };
+    let actor = id(1);
+    for account in [actor, target.account] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale)
+                     VALUES($1,$2,'fixture','active','en')",
+        )
+        .bind(account)
+        .bind(format!("{account}@example.invalid"))
+        .execute(&db.pool)
+        .await?;
+    }
+    let mut tx = db.pool.begin().await?;
+    persist_platform_sanction(&mut tx, &apply, actor, None)
+        .await
+        .map_err(|error| format!("persist APPLY: {error:?}"))?;
+    persist_typed_decision(&mut tx, &apply).await?;
+    record(&mut tx, &mute(), &apply)
+        .await?
+        .ok_or("APPLY missing")?;
+    tx.commit().await?;
+
+    let browser = BrowserJournal {
+        profiles: mute(),
+        exchange_available: true,
+        authority: None,
+    };
+    let dossier = async |browser: &BrowserJournal| -> TestResult<Restriction> {
+        let mut tx = db.pool.begin().await?;
+        let row = browser
+            .restrictions(&mut tx, &target)
+            .await
+            .map_err(|error| format!("load dossier: {error:?}"))?
+            .into_iter()
+            .find(|row| matches!(row.profile, BrowserProfile::Mute))
+            .ok_or("MUTE row missing")?;
+        tx.commit().await?;
+        Ok(row)
+    };
+    let app = router(db.pool.clone(), on(6000), identities()?);
+    let post = async |body: Vec<u8>| status(&app, request(RESULTS_PATH, body, Some(RESULTS))).await;
+    assert_eq!(post(RESULT_APPLIED.to_vec()).await?, StatusCode::OK);
+    assert_eq!(
+        dossier(&browser).await?.actions,
+        &[Action::Replace, Action::Revoke]
+    );
+
+    let worker = Expiry::new(db.pool.clone(), mute());
+    worker.reconcile().await?;
+    let (operation, command_digest, decided_at): (Uuid, String, i64) = sqlx::query_as(
+        "SELECT operation_id,command_digest,
+                (convert_from(command,'UTF8')::jsonb->>'decided_at_ms')::bigint
+         FROM support_enforcement_commands
+         WHERE sanction_stream_id=$1 AND intent='EXPIRE' AND decision_revision=1",
+    )
+    .bind(apply.sanction_stream_id)
+    .fetch_one(&db.pool)
+    .await?;
+    let pending = dossier(&browser).await?;
+    assert!(pending.expiry_pending);
+    assert!(!pending.expiry_blocked);
+    assert!(pending.actions.is_empty());
+
+    let expiry_receipt = std::str::from_utf8(RESULT_APPLIED)?
+        .replace(&apply.operation_id.to_string(), &operation.to_string())
+        .replace("\"recovery_generation\":1", "\"recovery_generation\":2")
+        .replace("1700000000500", &decided_at.to_string())
+        .replace(
+            "\"runtime_effect\":\"ONLINE_APPLIED\"",
+            "\"runtime_effect\":\"NONE\"",
+        );
+    let refused = expiry_receipt.replace(
+        "APPLIED\",\"result_code\":\"OK",
+        "REJECTED\",\"result_code\":\"LIFECYCLE_CONFLICT",
+    );
+    // An unbound receipt cannot change the pending dossier.
+    assert_eq!(
+        post(refused.as_bytes().to_vec()).await?,
+        StatusCode::CONFLICT
+    );
+    assert!(dossier(&browser).await?.expiry_pending);
+    let refused = refused.replace(&digest(COMMAND_APPLY), &command_digest);
+    assert_eq!(post(refused.into_bytes()).await?, StatusCode::OK);
+    let blocked = dossier(&browser).await?;
+    assert!(matches!(blocked.state, StateLabel::Refused));
+    assert!(matches!(blocked.current, StateLabel::Applied));
+    assert_eq!(blocked.operation, Some(operation));
+    assert!(!blocked.expiry_pending);
+    assert!(
+        blocked.expiry_blocked,
+        "the refused EXPIRE still leaves the timed revision active"
+    );
+    assert_eq!(blocked.actions, &[Action::Revoke]);
+
+    let mut tx = db.pool.begin().await?;
+    let replace = Decision {
+        actor,
+        profile: BrowserProfile::Mute,
+        action: Action::Replace,
+        operation: Uuid::now_v7(),
+        version: blocked.version,
+        minutes: Some(60),
+        reason: oteryn_admin::console::enforcement::Reason::DisruptiveBehavior,
+    };
+    assert!(matches!(
+        browser.submit(&mut tx, &target, replace).await,
+        Err(BrowserError::Conflict)
+    ));
+    tx.rollback().await?;
+    let disabled = BrowserJournal {
+        exchange_available: false,
+        profiles: mute(),
+        authority: None,
+    };
+    assert!(dossier(&disabled).await?.actions.is_empty());
+
+    let mut tx = db.pool.begin().await?;
+    let event = Uuid::now_v7();
+    insert_restore_notice(&mut tx, event, 2, 3).await?;
+    assert_eq!(restore::reopen_in_tx(&mut tx, event, 2, 3).await?, 1);
+    tx.commit().await?;
+    let reopened = dossier(&browser).await?;
+    assert!(reopened.expiry_pending);
+    assert!(!reopened.expiry_blocked);
+    assert!(reopened.actions.is_empty());
+    let expired = expiry_receipt
+        .replace(&digest(COMMAND_APPLY), &command_digest)
+        .replace("\"state\":\"APPLIED\"", "\"state\":\"EXPIRED\"")
+        .replace(
+            "\"stream_state\":\"ACTIVE\"",
+            "\"stream_state\":\"EXPIRED\"",
+        )
+        .replace(
+            "\"effective_until_ms\":1700003600000",
+            "\"effective_until_ms\":null",
+        )
+        .replace("\"recovery_generation\":2", "\"recovery_generation\":3");
+    assert_eq!(post(expired.into_bytes()).await?, StatusCode::OK);
+    let expired = dossier(&browser).await?;
+    assert!(matches!(expired.current, StateLabel::Expired));
+    assert!(!expired.expiry_blocked);
+    assert_eq!(expired.actions, &[Action::Apply]);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1093,6 +1502,234 @@ async fn insert_restore_notice(
 }
 
 #[tokio::test]
+async fn rejected_replacement_rearms_surviving_expiry_after_restore() -> TestResult {
+    check_surviving_expiry_after_rejection(RejectionTiming::AfterMigration).await
+}
+
+#[tokio::test]
+async fn rejected_replacement_backfill_rearms_surviving_replacement() -> TestResult {
+    check_surviving_expiry_after_rejection(RejectionTiming::BeforeMigration).await
+}
+
+#[tokio::test]
+async fn rejected_replacement_backfill_preserves_existing_expiry_attempt() -> TestResult {
+    check_surviving_expiry_after_rejection(RejectionTiming::AfterExpiryAttempt).await
+}
+
+#[derive(PartialEq, Eq)]
+enum RejectionTiming {
+    AfterMigration,
+    BeforeMigration,
+    AfterExpiryAttempt,
+}
+
+async fn check_surviving_expiry_after_rejection(timing: RejectionTiming) -> TestResult {
+    use oteryn_db::outbox::Cleanup;
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = Database::empty().await?.ok_or("PostgreSQL required")?;
+    oteryn_db::MIGRATOR.run_to(20261202102800, &db.pool).await?;
+    let backfill = timing != RejectionTiming::AfterMigration;
+    let install_fix = || sqlx::raw_sql(REJECTED_REPLACEMENT_TIMER_MIGRATION).execute(&db.pool);
+    if !backfill {
+        install_fix().await?;
+    }
+
+    let apply = apply();
+    let replace = Command {
+        operation_id: id(0x102),
+        intent: Intent::Replace,
+        decision_revision: 2,
+        prior_decision_revision: Some(1),
+        expires_at_ms: Some(1_700_007_200_000),
+        ..apply.clone()
+    };
+    let later = Command {
+        operation_id: id(0x103),
+        decision_revision: 3,
+        prior_decision_revision: Some(2),
+        expires_at_ms: Some(1_700_010_800_000),
+        ..replace.clone()
+    };
+    let (confirmed, surviving, reopened) = if backfill {
+        (vec![&apply, &replace, &later], &replace, &later)
+    } else {
+        (vec![&apply, &replace], &apply, &replace)
+    };
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,locale) VALUES($1,'expiry@example.invalid','test-hash','en')")
+        .bind(apply.account_id)
+        .execute(&db.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO sanctions(id,account_id,category,status,public_reason,effective_at,expires_at,
+                               enforcement_profile,enforcement_character_id,created_by)
+         VALUES($1,$2,'restriction','active','Test restriction',to_timestamp(1700000000),
+                to_timestamp(1700007200),'MUTE',$3,$2)",
+    )
+    .bind(apply.sanction_stream_id)
+    .bind(apply.account_id)
+    .bind(apply.character_id)
+    .execute(&db.pool)
+    .await?;
+
+    let app = router(db.pool.clone(), on(120), identities()?);
+    let post = |body: Vec<u8>| request(RESULTS_PATH, body, Some(RESULTS));
+    let receipt = |command: &Command,
+                   command_digest: &str,
+                   state: &str,
+                   result_code: &str,
+                   generation: u64,
+                   active: &Command|
+     -> TestResult<Vec<u8>> {
+        let result = object(vec![
+            ("schema", text("oteryn.enforcement_result.v1")),
+            ("operation_id", text(command.operation_id)),
+            ("sanction_stream_id", text(command.sanction_stream_id)),
+            ("command_digest", text(command_digest)),
+            ("receipt_revision", Value::Unsigned(1)),
+            ("state", text(state)),
+            ("result_code", text(result_code)),
+            (
+                "accepted_decision_revision",
+                Value::Signed(active.decision_revision),
+            ),
+            ("stream_state", text("ACTIVE")),
+            (
+                "effective_until_ms",
+                Value::Signed(active.expires_at_ms.ok_or("expiry missing")?),
+            ),
+            ("runtime_effect", text("NONE")),
+            ("capability_revision", text("test")),
+            ("recovery_generation", Value::Unsigned(generation)),
+            ("decided_at_ms", Value::Signed(command.decided_at_ms)),
+        ]);
+        Ok(canonical::encode_canonical(
+            &result,
+            MAX_RESULT,
+            4,
+            &RESULT_SHAPE,
+        )?)
+    };
+    let timer = |operation| {
+        sqlx::query_as::<_, (Option<i64>, Option<Uuid>)>(
+            "SELECT reconcile_at_ms, expiry_blocked_by FROM support_character_enforcement_decisions
+             WHERE operation_id=$1",
+        )
+        .bind(operation)
+        .fetch_one(&db.pool)
+    };
+    let mut reopened_digest = String::new();
+    for command in &confirmed {
+        let mut tx = db.pool.begin().await?;
+        persist_typed_decision(&mut tx, command).await?;
+        let stored = record(&mut tx, &mute(), command)
+            .await?
+            .ok_or("command missing")?;
+        tx.commit().await?;
+        let confirmation = receipt(
+            command,
+            &stored.command_digest,
+            if command.intent == Intent::Apply {
+                "APPLIED"
+            } else {
+                "REPLACED"
+            },
+            "OK",
+            u64::try_from(command.decision_revision)?,
+            command,
+        )?;
+        assert_eq!(status(&app, post(confirmation)).await?, StatusCode::OK);
+        assert_eq!(
+            timer(command.operation_id).await?,
+            (command.expires_at_ms, None)
+        );
+        if command.operation_id == reopened.operation_id {
+            reopened_digest = stored.command_digest;
+        }
+        if timing == RejectionTiming::AfterExpiryAttempt
+            && command.operation_id == surviving.operation_id
+        {
+            let expire = Command {
+                operation_id: id(0x104),
+                intent: Intent::Expire,
+                prior_decision_revision: None,
+                effective_at_ms: None,
+                expires_at_ms: None,
+                reason_code: None,
+                ..surviving.clone()
+            };
+            assert!(db.record(&expire).await?.is_some());
+        }
+    }
+    assert_eq!(timer(surviving.operation_id).await?, (None, None));
+
+    let event = id(0x601);
+    let restored = u64::try_from(reopened.decision_revision)?;
+    let generation = restored + 1;
+    let mut tx = db.pool.begin().await?;
+    insert_restore_notice(&mut tx, event, restored, generation).await?;
+    assert_eq!(reopen_in_tx(&mut tx, event, restored, generation).await?, 1);
+    tx.commit().await?;
+
+    let rejected = |generation| {
+        receipt(
+            reopened,
+            &reopened_digest,
+            "REJECTED",
+            "STALE_REVISION",
+            generation,
+            surviving,
+        )
+    };
+    assert_eq!(
+        status(&app, post(rejected(restored)?)).await?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(timer(surviving.operation_id).await?, (None, None));
+    assert_eq!(
+        status(&app, post(rejected(generation)?)).await?,
+        StatusCode::OK
+    );
+    assert_eq!(timer(reopened.operation_id).await?, (None, None));
+    sqlx::query("UPDATE character_restore_notices SET acknowledged_at=clock_timestamp() WHERE restore_event_id=$1")
+        .bind(event)
+        .execute(&db.pool)
+        .await?;
+    if backfill {
+        assert_eq!(timer(surviving.operation_id).await?, (None, None));
+        install_fix().await?;
+        assert_eq!(timer(apply.operation_id).await?, (None, None));
+    }
+    let should_rearm = timing != RejectionTiming::AfterExpiryAttempt;
+    let expected_expiry = surviving.expires_at_ms.filter(|_| should_rearm);
+    let expected_block = should_rearm.then_some(reopened.operation_id);
+    assert_eq!(
+        timer(surviving.operation_id).await?,
+        (expected_expiry, None)
+    );
+
+    Expiry::new(db.pool.clone(), mute()).clean().await?;
+    assert_eq!(timer(surviving.operation_id).await?, (None, expected_block));
+    let expected_commands = i64::try_from(confirmed.len())? + i64::from(!should_rearm);
+    assert_eq!(
+        db.count("support_enforcement_commands").await?,
+        expected_commands
+    );
+
+    // Running the same repair again must retain a block for the current head.
+    let mut tx = db.pool.begin().await?;
+    restore::lock_restore(&mut tx, false).await?;
+    lock_publication(&mut tx).await?;
+    sqlx::query("SELECT support_rearm_enforcement_timer_after_rejection($1)")
+        .bind(reopened.operation_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    assert_eq!(timer(surviving.operation_id).await?, (None, expected_block));
+    db.cleanup().await
+}
+
+#[tokio::test]
 async fn receipt_below_committed_restore_generation_conflicts_on_postgres() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
@@ -1279,8 +1916,7 @@ async fn reconcile_items(app: &Router) -> TestResult<serde_json::Value> {
 async fn restore_reopens_inclusive_generation_and_keeps_receipt_history() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::legacy().await?.ok_or("PostgreSQL required")?;
-    db.record(&apply()).await?;
-    db.record(&revoke()).await?;
+    db.seed_legacy_commands().await?;
     let lost = receipt_at(2);
     // Backfill legacy A3 bytes, including a late receipt that never changed
     // the authoritative state of the revoke.
@@ -1521,8 +2157,7 @@ async fn restore_reopens_affected_evidence_and_carries_unanswered_operations() -
     let Some(db) = Database::legacy().await? else {
         return Ok(());
     };
-    db.record(&apply()).await?;
-    db.record(&revoke()).await?;
+    db.seed_legacy_commands().await?;
     let pending = result_with(
         r#""state":"APPLIED","result_code":"OK""#,
         r#""state":"ACCEPTED_PENDING","result_code":"PENDING_RUNTIME""#,

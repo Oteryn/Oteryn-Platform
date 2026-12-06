@@ -10,9 +10,9 @@
 <body class="op-theme">
 <main class="op-stack">
   <h1>{{ self.text("title") }}</h1>
-  <nav aria-label="{{ self.text("account-navigation") }}">
-    <a href="/{{ locale.0 }}/account">{{ self.text("account") }}</a>
-  </nav>
+  {% if self.overview_enabled() %}<nav aria-label="{{ self.text("account-navigation") }}">
+    <a href="/account">{{ self.text("account") }}</a>
+  </nav>{% endif %}
   {% if detail || error.is_some() %}
   <p><a href="{{ locale.base() }}">{{ self.text("back") }}</a></p>
   {% endif %}
@@ -32,12 +32,19 @@
     <h2><a href="{{ url }}">{{ row.public_reason }}</a></h2>
     {% endif %}
     <dl>
+      {% if let Some(profile) = row.enforcement_profile %}
+      <dt>{{ self.text("category") }}</dt><dd>{{ self.text(profile) }}</dd>
+      <dt>{{ self.text("platform-decision") }}</dt><dd>{{ self.text(&row.state) }}</dd>
+      {% else %}
       <dt>{{ self.text("category") }}</dt><dd>{{ self.text(&row.category) }}</dd>
-      {% if let Some(character) = row.character %}
-      <dt>{{ self.text("character") }}</dt><dd><code>{{ character }}</code></dd>
-      {% endif %}
       <dt>{{ self.text("state") }}</dt><dd>{{ self.text(&row.state) }}</dd>
-      {% if let Some(status) = row.game_status %}
+      {% endif %}
+      {% if let Some(character) = row.character %}
+      <dt>{{ self.text("character") }}</dt><dd>{% if row.category == "MUTE" || row.category == "JAIL" %}<code>{{ character }}</code>{% else %}{{ character }}{% endif %}</dd>
+      {% endif %}
+      {% if let Some(outcome) = row.game_outcome %}
+      <dt>{{ self.text("game-outcome") }}</dt><dd>{{ self.game_outcome(outcome) }}</dd>
+      {% else if let Some(status) = row.game_status %}
       <dt>{{ self.text("game-state") }}</dt><dd>{{ self.text(&format!("game-{status}")) }}</dd>
       {% endif %}
       <dt>{{ self.text("starts") }}</dt>

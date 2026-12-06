@@ -55,7 +55,9 @@ test('a public quest item resolves to its NPC offer, drop and Atlas location', a
   const snapshot = process.env.OTERYN_WORLD_CATALOG_SNAPSHOT_ID;
   const db = pool();
   const client = await db.connect();
-  let previous;
+  let previousWorld;
+  let previousPublication;
+  let published = false;
   try {
     await mkdir(path.join(tileRoot, '7/0/0'), { recursive: true });
     await writeFile(path.join(tileRoot, '7/0/0/0.webp'), pixel);
@@ -70,7 +72,13 @@ test('a public quest item resolves to its NPC offer, drop and Atlas location', a
     await writeFile(path.join(spriteRoot, manifestHash, 'manifest.json'), spriteManifest);
 
     await client.query('BEGIN');
-    previous = (await client.query('SELECT version_id FROM world_active_version WHERE singleton FOR UPDATE')).rows[0].version_id;
+    [previousWorld] = (await client.query(
+      'SELECT version_id, previous_version_id, updated_at::text FROM world_active_version WHERE singleton FOR UPDATE',
+    )).rows;
+    [previousPublication] = (await client.query(
+      `SELECT snapshot_id, authority_epoch, configured_snapshot_id, rollback_selected, rollback_token
+       FROM world_catalog_publication WHERE singleton FOR UPDATE`,
+    )).rows;
     await client.query("INSERT INTO world_versions(id,source_commit,status,document_count) VALUES ($1,$2,'ready',$3)",
       [version, commit, records.length]);
     for (const [kind, key, body, allowed] of records) {
@@ -85,6 +93,7 @@ test('a public quest item resolves to its NPC offer, drop and Atlas location', a
     );
     await client.query('UPDATE world_catalog_publication SET snapshot_id=$1 WHERE singleton', [snapshot]);
     await client.query('COMMIT');
+    published = true;
 
     await page.goto(`/${lang}/news`);
     if (info.project.use.viewport.width <= 960) await page.locator('details.om-fallback-menu > summary').click();
@@ -115,19 +124,28 @@ test('a public quest item resolves to its NPC offer, drop and Atlas location', a
     try {
       // Also releases the pointer lock when setup failed inside its transaction.
       await client.query('ROLLBACK');
-      await client.query('BEGIN');
-      await client.query('UPDATE world_active_version SET version_id=$1 WHERE version_id=$2', [previous ?? null, version]);
-      await client.query(
-        'UPDATE world_catalog_publication SET snapshot_id=NULL WHERE snapshot_id=(SELECT snapshot_id FROM world_catalog_versions WHERE version_id=$1)',
-        [version],
-      );
-      await client.query('DELETE FROM world_catalog_versions WHERE version_id=$1', [version]);
-      await client.query('DELETE FROM world_entities WHERE version_id=$1', [version]);
-      await client.query('DELETE FROM world_versions WHERE id=$1', [version]);
-      for (const [kind, key] of records) {
-        await client.query('DELETE FROM world_visibility WHERE kind=$1 AND key=$2', [kind, key]);
+      if (published) {
+        await client.query('BEGIN');
+        await client.query(
+          `UPDATE world_active_version SET version_id=$1, previous_version_id=$2, updated_at=$3
+           WHERE singleton AND version_id=$4`,
+          [previousWorld.version_id, previousWorld.previous_version_id, previousWorld.updated_at, version],
+        );
+        await client.query(
+          `UPDATE world_catalog_publication SET snapshot_id=$1, authority_epoch=$2, configured_snapshot_id=$3,
+                   rollback_selected=$4, rollback_token=$5
+           WHERE singleton AND snapshot_id=$6`,
+          [previousPublication.snapshot_id, previousPublication.authority_epoch, previousPublication.configured_snapshot_id,
+            previousPublication.rollback_selected, previousPublication.rollback_token, snapshot],
+        );
+        await client.query('DELETE FROM world_catalog_versions WHERE version_id=$1', [version]);
+        await client.query('DELETE FROM world_entities WHERE version_id=$1', [version]);
+        await client.query('DELETE FROM world_versions WHERE id=$1', [version]);
+        for (const [kind, key] of records) {
+          await client.query('DELETE FROM world_visibility WHERE kind=$1 AND key=$2', [kind, key]);
+        }
+        await client.query('COMMIT');
       }
-      await client.query('COMMIT');
     } finally {
       client.release();
       await db.end();

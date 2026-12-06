@@ -1118,6 +1118,18 @@ async fn postgres_journal_collection_completes_battle_from_published_progress() 
     .execute(&db.pool)
     .await
     .unwrap();
+    let pool = &db.pool;
+    let evidence = |actor| async move {
+        let tx = pool.begin().await.unwrap();
+        oteryn_playerdata::authority::CollectionEvidence::read(
+            tx, actor, character, "items", source,
+        )
+        .await
+    };
+    assert!(matches!(
+        evidence(other).await,
+        Err(oteryn_playerdata::store::Error::Unavailable)
+    ));
     sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
                  source_authority=$1,complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,
                  observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1")
@@ -1128,10 +1140,12 @@ async fn postgres_journal_collection_completes_battle_from_published_progress() 
     sqlx::query(
         "INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,
                  projection_revision,source_observed_at,content_digest)
-                 VALUES($1,$2,'1','1',0,decode(repeat('00',32),'hex'))",
+                 SELECT actor,$2,'1','1',0,decode(repeat('00',32),'hex')
+                 FROM unnest(ARRAY[$1,$3]::uuid[]) AS actor",
     )
     .bind(account)
     .bind(source)
+    .bind(other)
     .execute(&db.pool)
     .await
     .unwrap();
@@ -1155,6 +1169,10 @@ async fn postgres_journal_collection_completes_battle_from_published_progress() 
         .await
         .unwrap();
 
+    assert!(matches!(
+        evidence(other).await,
+        Err(oteryn_playerdata::store::Error::Denied)
+    ));
     let deck = db.deck();
     assert!(matches!(
         service.cards(other, character, now()).await,

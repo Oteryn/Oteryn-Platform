@@ -47,7 +47,7 @@ fn public_routes(pool: PgPool) -> Router {
 async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> TestResult {
     let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
     let routes = public_routes(pool);
-    let app = layer(routes.clone(), panel(true));
+    let app = layer(routes.clone(), panel(true), None);
     for path in ["/", "/en/", "/pl/"] {
         let staff = app
             .clone()
@@ -76,7 +76,10 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
     let wrong_host = browser_request("/", STAFF).header(header::HOST, PUBLIC);
     for (router, request) in [
         (app.clone(), wrong_host),
-        (layer(routes, panel(false)), browser_request("/", STAFF)),
+        (
+            layer(routes, panel(false), None),
+            browser_request("/", STAFF),
+        ),
     ] {
         let response = router.oneshot(request.body(Body::empty())?).await?;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
@@ -100,6 +103,43 @@ async fn staff_host_homes_redirect_and_public_routes_keep_their_responses() -> T
             .oneshot(browser_request(path, STAFF).body(Body::empty())?)
             .await?;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn staff_host_boundary_canonicalizes_public_origin() -> TestResult {
+    let pool = oteryn_db::lazy_pool("postgres://localhost/unreachable")?;
+    let routes = public_routes(pool);
+    for (origin, home, health) in [
+        ("https://staff.example.test:443/", "/en/", StatusCode::OK),
+        (
+            "https://staff.example.test:8443",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "https://user@staff.example.test:443",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "https://staff.example.test:443/#fragment",
+            "/admin",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let app = layer(routes.clone(), panel(true), Some(origin));
+        let response = app
+            .clone()
+            .oneshot(browser_request("/", STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER, "{origin}");
+        assert_eq!(response.headers()[header::LOCATION], home, "{origin}");
+        let response = app
+            .oneshot(browser_request("/healthz", STAFF).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), health, "{origin}");
     }
     Ok(())
 }
@@ -275,7 +315,13 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
             .env("OTERYN_ADMIN_CONSOLE", "true")
             .env("OTERYN_ACCOUNT_MFA", "true")
+            .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
             .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_ACCOUNT_CREDENTIALS", "true")
+            .env("OTERYN_PANEL_NATIVE_DEVICES_ENABLED", "true")
+            .env("OTERYN_NATIVE_REMEMBERED_DEVICES_ENABLED", "true")
+            .env("OTERYN_ENV", "testing")
+            .env("APP_ENV", "testing")
             .status()?;
         assert!(result.success());
         return Ok(());
@@ -304,6 +350,18 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     let grant = sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
         .bind(account).execute(pool).await?;
     assert_eq!(grant.rows_affected(), 1);
+    let family = uuid::Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO device_sessions(id,account_id,client_id,enrollment_token_id,game_generation,
+         native_generation,absolute_expires_at,idle_expires_at,persistence_class)
+         VALUES($1,$2,$3,$4,1,1,9999999999,9999999999,'remembered')",
+    )
+    .bind(family)
+    .bind(account)
+    .bind(uuid::Uuid::now_v7())
+    .bind(family.to_string())
+    .execute(pool)
+    .await?;
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_master_senior'")
         .bind(account).execute(pool).await?;
 
@@ -321,14 +379,22 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
             identity,
         ))
         .merge(crate::login_http::configured_router(pool.clone()))
-        .merge(crate::credentials_http::configured_router(
+        .merge(crate::credentials_http::configured_router(pool.clone(), false).0)
+        .merge(oteryn_admin::web::configured_guard(
+            crate::credentials_http::staff_confirmation_routes(pool.clone()),
             pool.clone(),
-            false,
-        ))
+            oteryn_admin::rbac::Permission::GrantRoles,
+        )?)
+        .merge(
+            oteryn_admin::web::configured_enforcement_confirmation_guard(
+                crate::credentials_http::enforcement_confirmation_routes(pool.clone()),
+                pool.clone(),
+            )?,
+        )
         .merge(oteryn_admin::console::access::configured_router(
             pool.clone(),
         )?);
-    let app = crate::mfa_http::configured(app, pool.clone()).await?;
+    let app = crate::mfa_http::configured(app, pool.clone(), None).await?;
     let app = app.layer(middleware::from_fn_with_state(
         Shell {
             registry: oteryn_ui::Registry::default(),
@@ -411,7 +477,8 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let location = response.headers()[header::LOCATION].to_str()?;
-    finish_mfa(
+    // The dashboard session above was signed out; native-device checks use this new one.
+    let cookie = finish_mfa(
         &app,
         "STAFF.example.test:443",
         location,
@@ -430,7 +497,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         )
         .await?;
     }
-    finish_mfa(
+    let public_cookie = finish_mfa(
         &app,
         PUBLIC,
         "/en/login?next=%2Fadmin",
@@ -438,6 +505,13 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         "/en/",
     )
     .await?;
+    check_native_device_controls(&app, &cookie, &public_cookie, family).await?;
+    let revoked: bool =
+        sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM device_sessions WHERE id=$1")
+            .bind(family)
+            .fetch_one(pool)
+            .await?;
+    assert!(revoked);
     for (host, admin, news) in [
         (STAFF, StatusCode::SEE_OTHER, StatusCode::NOT_FOUND),
         (
@@ -458,6 +532,97 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
                 .oneshot(browser_request(path, host).body(Body::empty())?)
                 .await?;
             assert_eq!(response.status(), status, "{host}{path}");
+        }
+    }
+    let path = "/en/admin/moderation/enforcement/confirm";
+    let get = |path: &str, host| {
+        browser_request(path, host)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+    };
+    let removed = sqlx::query(
+        "DELETE FROM account_roles WHERE account_id=$1
+         AND role_id=(SELECT id FROM roles WHERE key='game_master_senior')",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    assert_eq!(removed.rows_affected(), 1);
+    assert_eq!(
+        app.clone().oneshot(get(path, STAFF)?).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
+        .bind(account)
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+                   SELECT $1,id FROM roles WHERE key IN ('moderator','game_master_senior')",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        app.clone()
+            .oneshot(get("/en/admin/roles/confirm", STAFF)?)
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone().oneshot(get(path, PUBLIC)?).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    let page = app.clone().oneshot(get(path, STAFF)?).await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+    let csrf = csrf_token(&html)?;
+    for (token, password, status, destination) in [
+        ("invalid", "test+password", StatusCode::FORBIDDEN, None),
+        (csrf, "wrong", StatusCode::FOUND, Some(path)),
+        (
+            csrf,
+            "test+password",
+            StatusCode::FOUND,
+            Some("/admin/moderation/enforcement/create"),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                browser_request(path, STAFF)
+                    .method(Method::POST)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::ORIGIN, format!("https://{STAFF}"))
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={token}&current_password={password}"
+                    )))?,
+            )
+            .await?;
+        assert_eq!(response.status(), status);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            destination
+        );
+        if password == "test+password" && token == csrf {
+            let rotated = session_cookie(&response)?;
+            assert_ne!(rotated, cookie);
+            let raw = rotated.split_once('=').ok_or("invalid session cookie")?.1;
+            assert!(
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM web_sessions
+                 WHERE id_hash=$1 AND account_id=$2 AND sudo_until>clock_timestamp())"
+                )
+                .bind(oteryn_identity::mfa::digest(raw))
+                .bind(account)
+                .fetch_one(pool)
+                .await?
+            );
         }
     }
     db.close().await?;
@@ -658,15 +823,7 @@ async fn postgres_staff_sanction_confirmation(
 
 #[test]
 fn the_public_host_is_not_a_dedicated_staff_host() {
-    let shares = |host: &str, origin| {
-        shares_public_host(
-            &PanelConfig {
-                host: host.to_owned(),
-                ..panel(true)
-            },
-            origin,
-        )
-    };
+    let shares = shares_public_host;
     assert!(shares("localhost:18443", Some("https://localhost:18443")));
     assert!(shares("Portal.Example", Some("https://portal.example/")));
     assert!(shares("portal.example:443", Some("https://Portal.example")));
@@ -699,6 +856,7 @@ async fn auth_regression_login_recovery_links_follow_locales_hosts_and_flags() -
                     pool.clone(),
                     Mfa::new(pool.clone(), [7; 32]),
                     sessions.clone(),
+                    false,
                 );
             }
             if enabled {
@@ -726,6 +884,7 @@ async fn auth_regression_login_recovery_links_follow_locales_hosts_and_flags() -
                         ..RecoveryLinks::default()
                     })),
                 panel(true),
+                None,
             );
             for (locale, label) in [
                 ("en", "Forgot your password?"),
@@ -770,4 +929,369 @@ async fn auth_regression_login_recovery_links_follow_locales_hosts_and_flags() -
         }
     }
     db.close().await
+}
+
+#[tokio::test]
+async fn postgres_staff_game_enforcement_confirmation_and_issuance() -> TestResult {
+    use oteryn_identity::mfa::{digest, random_token};
+    use oteryn_support::sanctions::enforcement::Profiles;
+    use uuid::Uuid;
+
+    const CHILD: &str = "STAFF_ENFORCEMENT_CONFIRMATION_TEST_CHILD";
+    const CREATE: &str = "/admin/moderation/enforcement/create";
+    const CONFIRM: &str = "/en/admin/moderation/enforcement/confirm";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "staff_host::tests::postgres_staff_game_enforcement_confirmation_and_issuance",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("OTERYN_ADMIN_PANEL", "true")
+            .env("OTERYN_ADMIN_HOST", STAFF)
+            .env("OTERYN_MFA_KEY", "07".repeat(32))
+            .env("OTERYN_NOTIFY_UNSUBSCRIBE_KEY", "07".repeat(32))
+            .env(
+                "OTERYN_NOTIFY_UNSUBSCRIBE_URL",
+                format!("https://{PUBLIC}/unsubscribe"),
+            )
+            .env("PORTAL_GAME_ENFORCEMENT_ENABLED", "true")
+            .env("PORTAL_GAME_ENFORCEMENT_PROFILES", r#"["MUTE"]"#)
+            .env("PORTAL_GAME_ENFORCEMENT_POLICY_REVISION", "9")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = database::Database::open()
+        .await?
+        .ok_or("PostgreSQL required")?;
+    let pool = &db.pool;
+    let account = Uuid::now_v7();
+    let owner = Uuid::now_v7();
+    let password_hash = oteryn_identity::password::hash("test password")?;
+    for id in [account, owner] {
+        sqlx::query(
+            "INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+                     VALUES($1,$2,$3,'active','en',now())",
+        )
+        .bind(id)
+        .bind(format!("{id}@example.test"))
+        .bind(&password_hash)
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+                 SELECT $1,id FROM roles WHERE key IN ('moderator','game_support')",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    let grant = random_token()?;
+    let generation: Uuid = sqlx::query_scalar(
+        "INSERT INTO account_mfa_totp(account_id,secret,confirmed)
+         VALUES($1,decode('01','hex'),true) RETURNING generation",
+    )
+    .bind(account)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
+                 VALUES($1,$2,$3,$4,'grant',now()+interval '1 hour')")
+        .bind(digest(&grant)).bind(account).bind(generation).bind(digest(&password_hash))
+        .execute(pool).await?;
+    let token = random_token()?;
+    let csrf = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                 user_agent_summary,csrf_token,data,authorization_generation)
+                 VALUES($1,$2,now()+interval '1 hour',now()+interval '1 hour','test',$3,$4,
+                        (SELECT native_security_generation FROM accounts WHERE id=$2))",
+    )
+    .bind(digest(&token))
+    .bind(account)
+    .bind(&csrf)
+    .bind(serde_json::json!({"mfa_grant":grant}))
+    .execute(pool)
+    .await?;
+    let cookie = format!("{COOKIE_NAME}={token}");
+    let get = |path: &str, cookie: &str| {
+        browser_request(path, STAFF)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+    };
+    let post = |path: &str, cookie: &str, data: String| {
+        browser_request(path, STAFF)
+            .method(Method::POST)
+            .header(header::COOKIE, cookie)
+            .header(header::ORIGIN, format!("https://{STAFF}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(data))
+    };
+    let make_app = |profiles| -> TestResult<Router> {
+        let origin = format!("https://{PUBLIC}");
+        let routes = crate::support_routes(pool.clone(), &origin, profiles)?.merge(
+            oteryn_admin::web::configured_guard(
+                crate::credentials_http::staff_confirmation_routes(pool.clone()),
+                pool.clone(),
+                oteryn_admin::rbac::Permission::GrantRoles,
+            )?,
+        );
+        let routes = oteryn_admin::support::web::with_browser_deadline(routes);
+        Ok(layer(
+            oteryn_web::register::configured(routes),
+            panel(true),
+            Some(&origin),
+        ))
+    };
+
+    let disabled = make_app(Profiles::default())?;
+    let response = disabled.clone().oneshot(get(CREATE, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    assert!(!html.contains("issue_game_sanction"));
+    assert!(!html.contains(CONFIRM));
+    let response = disabled.clone().oneshot(get(CONFIRM, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let correct = format!("_csrf={csrf}&current_password=test+password");
+    let response = disabled
+        .oneshot(post(CONFIRM, &cookie, correct.clone())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let app = make_app(Profiles::parse(Some(r#"["MUTE"]"#))?)?;
+    let response = app.clone().oneshot(get(CONFIRM, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    for path in [CONFIRM, "/en/admin/roles/confirm"] {
+        let response = app
+            .clone()
+            .oneshot(post(path, &cookie, correct.clone())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+                 SELECT $1,id FROM roles WHERE key='game_master_senior'",
+    )
+    .bind(account)
+    .execute(pool)
+    .await?;
+    let response = app
+        .clone()
+        .oneshot(get("/en/admin/roles/confirm", &cookie)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app.clone().oneshot(get(CREATE, &cookie)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    assert!(html.contains(&format!("href=\"{CONFIRM}\"")));
+    let (before, _) = html
+        .split_once("<input type=\"hidden\" name=\"action\" value=\"issue_game_sanction\">")
+        .ok_or("missing game form")?;
+    let (_, action) = before
+        .rsplit_once("<form method=\"post\" action=\"")
+        .ok_or("missing action")?;
+    let (action, _) = action.split_once('"').ok_or("malformed action")?;
+
+    let confirm = format!("{CONFIRM}?return_to=https%3A%2F%2Foutside.example");
+    for (lang, path) in [
+        ("en", confirm.as_str()),
+        ("pl", "/pl/admin/moderation/enforcement/confirm"),
+    ] {
+        let response = app.clone().oneshot(get(path, &cookie)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+        assert!(html.contains(&format!("href=\"{CREATE}\"")));
+    }
+    let response = app
+        .clone()
+        .oneshot(post(
+            CONFIRM,
+            &cookie,
+            "current_password=test+password".into(),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let response = app
+        .clone()
+        .oneshot(post(
+            &confirm,
+            &cookie,
+            format!("_csrf={csrf}&current_password=wrong"),
+        )?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], CONFIRM);
+    assert!(response.headers().get(header::SET_COOKIE).is_none());
+    let events = || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM credential_security_events
+                                     WHERE account_id=$1 AND kind='sudo_confirmed'",
+        )
+        .bind(account)
+        .fetch_one(pool)
+    };
+    assert_eq!(events().await?, 0);
+
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,
+                 projection_revision,source_observed_at,content_digest)
+                 VALUES($1,'test-lcfa','1','1',0,decode(repeat('00',32),'hex'))",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+                 VALUES($1,$2,$3,'Test Character','AVAILABLE')",
+    )
+    .bind(owner)
+    .bind(character)
+    .bind(world)
+    .execute(pool)
+    .await?;
+    sqlx::query("INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,character_revision,
+                 from_projection_revision,to_projection_revision,projection_epoch,recovery_generation)
+                 VALUES($1,$2,$3,1,1,1,1,1)")
+        .bind(character).bind(owner).bind(world).execute(pool).await?;
+    let now: i64 = sqlx::query_scalar("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
+                 source_authority='test-lcfa',complete_through=floor(extract(epoch FROM now()))::bigint,
+                 observed_at=floor(extract(epoch FROM now()))::bigint
+                 WHERE id=1 RETURNING complete_through")
+        .fetch_one(pool).await?;
+    let issue = |csrf| {
+        format!(
+            "_csrf={csrf}&lock_version=1&action=issue_game_sanction&profile=MUTE&target={owner}&character={character}&effective_at={now}&expires_at={}&reason_code=42&public_reason=Test+sanction&moderator_notes=",
+            now + 3600,
+        )
+    };
+    let response = app
+        .clone()
+        .oneshot(post(action, &cookie, issue(&csrf))?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let response = app
+        .clone()
+        .oneshot(post(&confirm, &cookie, correct)?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()[header::LOCATION], CREATE);
+    let rotated = session_cookie(&response)?;
+    assert_ne!(rotated, cookie);
+    assert_eq!(events().await?, 1);
+    let old_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM web_sessions WHERE id_hash=$1)")
+            .bind(digest(&token))
+            .fetch_one(pool)
+            .await?;
+    assert!(!old_exists);
+    let response = app.clone().oneshot(get(CREATE, &rotated)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    let new_csrf = csrf_token(&html)?.to_owned();
+    assert_ne!(new_csrf, csrf);
+    let response = app
+        .oneshot(post(action, &rotated, issue(&new_csrf))?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM support_enforcement_commands WHERE account_id=$1 AND character_id=$2 AND profile='MUTE'")
+        .bind(owner).bind(character).fetch_one(pool).await?;
+    assert_eq!(count, 1);
+    db.close().await?;
+    Ok(())
+}
+
+async fn check_native_device_controls(
+    app: &Router,
+    staff_cookie: &str,
+    public_cookie: &str,
+    family: uuid::Uuid,
+) -> TestResult {
+    let revoke = "/en/mfa/native-devices";
+    let sudo = "/en/account/sudo";
+    for (host, cookie) in [(STAFF, staff_cookie), (PUBLIC, public_cookie)] {
+        let get = |path, cookie: &str| {
+            browser_request(path, host)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+        };
+        let post = |path: &str, cookie: &str, data: String| {
+            browser_request(path, host)
+                .method(Method::POST)
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, format!("https://{host}"))
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(Body::from(data))
+        };
+        let settings = app.clone().oneshot(get("/en/mfa", cookie)?).await?;
+        assert_eq!(settings.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(settings.into_body(), 128 * 1024).await?.to_vec())?;
+        assert!(html.contains("id=\"remembered-devices\""));
+        assert_eq!(
+            html.contains("Remembered game clients"),
+            host == PUBLIC,
+            "{host} native device section"
+        );
+        assert_eq!(html.contains(revoke), host == PUBLIC, "{host} revoke form");
+        assert_eq!(html.contains(sudo), host == PUBLIC, "{host} sudo link");
+        assert_eq!(html.contains(&family.to_string()), host == PUBLIC);
+
+        let confirmation = app.clone().oneshot(get(sudo, cookie)?).await?;
+        let refused = app
+            .clone()
+            .oneshot(post(
+                revoke,
+                cookie,
+                format!("_csrf={}&family={family}", csrf_token(&html)?),
+            )?)
+            .await?;
+        if host == STAFF {
+            assert_eq!(confirmation.status(), StatusCode::NOT_FOUND);
+            assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+            continue;
+        }
+        assert_eq!(confirmation.status(), StatusCode::OK);
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        let confirmation_html = String::from_utf8(
+            to_bytes(confirmation.into_body(), 128 * 1024)
+                .await?
+                .to_vec(),
+        )?;
+        let confirmed = app
+            .clone()
+            .oneshot(post(
+                sudo,
+                cookie,
+                format!(
+                    "_csrf={}&current_password=test+password",
+                    csrf_token(&confirmation_html)?
+                ),
+            )?)
+            .await?;
+        assert_eq!(confirmed.status(), StatusCode::FOUND);
+        let cookie = session_cookie(&confirmed)?;
+        let settings = app.clone().oneshot(get("/en/mfa", &cookie)?).await?;
+        assert_eq!(settings.status(), StatusCode::OK);
+        let html = String::from_utf8(to_bytes(settings.into_body(), 128 * 1024).await?.to_vec())?;
+        let revoked = app
+            .clone()
+            .oneshot(post(
+                revoke,
+                &cookie,
+                format!("_csrf={}&family={family}", csrf_token(&html)?),
+            )?)
+            .await?;
+        assert_eq!(revoked.status(), StatusCode::FOUND);
+        assert_eq!(revoked.headers()[header::LOCATION], "/en/mfa");
+    }
+    Ok(())
 }

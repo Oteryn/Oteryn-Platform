@@ -6,9 +6,12 @@
 //! unjustified reports. T33 is absent from the base; this module needs only the
 //! public account and browser-session APIs, not ticket internals.
 
+use crate::sanctions::enforcement::{Profile, Profiles};
+use oteryn_admin::support::Error as StaffError;
 use oteryn_identity::AccountId;
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -156,10 +159,19 @@ pub enum Error {
 pub struct Reports {
     pool: PgPool,
     policy: Policy,
+    enforcement_profiles: Profiles,
 }
 impl Reports {
     pub fn new(pool: PgPool, policy: Policy) -> Self {
-        Self { pool, policy }
+        Self {
+            pool,
+            policy,
+            enforcement_profiles: Profiles::default(),
+        }
+    }
+    pub(crate) fn with_enforcement_profiles(mut self, profiles: Profiles) -> Self {
+        self.enforcement_profiles = profiles;
+        self
     }
     fn available(&self) -> Result<(), Error> {
         if !self.policy.enabled || !self.policy.valid() {
@@ -366,7 +378,89 @@ impl Reports {
 #[cfg(test)]
 mod tests;
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct ReportSanction {
+    pub(crate) account_id: Uuid,
+    profile: Option<String>,
+    pending: bool,
+    typed: bool,
+}
+
+impl ReportSanction {
+    pub(crate) async fn lock(&self, db: &mut PgConnection, id: Uuid) -> Result<(), sqlx::Error> {
+        let query = if self.typed {
+            "SELECT id FROM support_enforcement_decisions WHERE id=$1 AND account_id=$2 FOR SHARE"
+        } else {
+            "SELECT id FROM sanctions WHERE id=$1 AND account_id=$2 FOR SHARE"
+        };
+        sqlx::query(query)
+            .bind(id)
+            .bind(self.account_id)
+            .fetch_one(db)
+            .await?;
+        Ok(())
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ModerationRecord {
+    status: String,
+    lock_version: i64,
+    report_type: String,
+    target_reference: String,
+    assigned_to: Option<Uuid>,
+    sanction_id: Option<Uuid>,
+    verified_target_account_id: Option<Uuid>,
+    public_outcome: Option<String>,
+    moderator_notes: Option<String>,
+}
+
+impl ModerationRecord {
+    fn audit(&self) -> serde_json::Value {
+        let digest = |value: Option<&str>| {
+            value.map(|text| format!("{:x}", Sha256::digest(text.as_bytes())))
+        };
+        serde_json::json!({
+            "status": self.status,
+            "lock_version": self.lock_version,
+            "assigned_to": self.assigned_to,
+            "sanction_id": self.sanction_id,
+            "verified_target_account_id": self.verified_target_account_id,
+            "public_outcome_sha256": digest(self.public_outcome.as_deref()),
+            "moderator_notes_sha256": digest(self.moderator_notes.as_deref()),
+        })
+    }
+}
+
 impl Reports {
+    pub(crate) async fn report_sanction(
+        &self,
+        db: &mut PgConnection,
+        id: Uuid,
+    ) -> Result<ReportSanction, StaffError> {
+        let mut matches: Vec<ReportSanction> = sqlx::query_as(
+            "SELECT account_id, enforcement_profile AS profile, status='pending' AS pending, false AS typed
+             FROM sanctions WHERE id=$1
+             UNION ALL
+             SELECT account_id, profile, false, true FROM support_enforcement_decisions WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_all(db)
+        .await
+        .map_err(|_| StaffError::Unavailable)?;
+        let sanction = matches.pop().ok_or(StaffError::NotFound)?;
+        if !matches.is_empty() {
+            return Err(StaffError::Conflict);
+        }
+        if let Some(profile) = sanction.profile.as_deref()
+            && !Profile::parse(profile)
+                .is_some_and(|profile| self.enforcement_profiles.enabled(profile))
+        {
+            return Err(StaffError::NotFound);
+        }
+        Ok(sanction)
+    }
+
     /// Staff domain mutation in the caller's authorization/audit transaction.
     pub(crate) async fn staff_apply(
         &self,
@@ -376,16 +470,7 @@ impl Reports {
         command: &oteryn_admin::support::Command,
         notifications: Option<&oteryn_notify::Notifications>,
     ) -> Result<(serde_json::Value, serde_json::Value), oteryn_admin::support::Error> {
-        use oteryn_admin::support::{Command, Error as StaffError};
-        let Command::Moderate {
-            status,
-            public_outcome,
-            moderator_notes,
-            clear_moderator_notes,
-        } = command
-        else {
-            return Err(StaffError::Invalid);
-        };
+        use oteryn_admin::support::Command;
         command.validate()?;
         let (id, version) = binding;
         let owner: Uuid =
@@ -398,53 +483,155 @@ impl Reports {
                 .ok_or(StaffError::NotFound)?;
         // Staff resolve existing reports even when their reporter is suspended
         // or closed; submission/owner-access admission does not govern moderation.
-        let owner_state: Option<String> =
+        let owner_state: String =
             sqlx::query_scalar("SELECT status FROM accounts WHERE id=$1 FOR UPDATE")
                 .bind(owner)
                 .fetch_optional(&mut **tx)
                 .await
-                .map_err(|_| StaffError::Unavailable)?;
+                .map_err(|_| StaffError::Unavailable)?
+                .ok_or(StaffError::Denied)?;
         if !matches!(
-            owner_state.as_deref(),
-            Some("active" | "pending_verification" | "suspended" | "closed")
+            owner_state.as_str(),
+            "active" | "pending_verification" | "suspended" | "closed"
         ) {
             return Err(StaffError::Denied);
         }
         // The adapter locks the underlying report in prepare before authorization.
-        let (current, current_version, report_type): (String, i64, String) = sqlx::query_as(
-            "SELECT status,lock_version,report_type FROM support_report_queue WHERE id=$1",
-        )
-        .bind(id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|_| StaffError::Unavailable)?
-        .ok_or(StaffError::NotFound)?;
-        if current_version != version {
+        let lookup = "SELECT q.status,q.lock_version,q.report_type,q.target_reference,
+            coalesce(p.assigned_to,a.assigned_to) AS assigned_to,
+            coalesce(p.sanction_id,p.enforcement_decision_id) AS sanction_id,p.verified_target_account_id,
+            q.public_outcome,q.moderator_notes FROM support_report_queue q
+            LEFT JOIN player_reports p ON q.report_type<>'atlas' AND p.id=q.id
+            LEFT JOIN atlas_map_reports a ON q.report_type='atlas' AND a.id=q.id WHERE q.id=$1";
+        let mut before: ModerationRecord = sqlx::query_as(AssertSqlSafe(lookup))
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?
+            .ok_or(StaffError::NotFound)?;
+        if before.lock_version != version {
             return Err(StaffError::Conflict);
         }
-        command.transition(&current)?;
+        command.transition(&before.status)?;
+        let (status, public_outcome, moderator_notes, clear_moderator_notes, linked) = match command
+        {
+            Command::VerifyReportTarget { target } => {
+                if before.report_type != "player"
+                    || before
+                        .target_reference
+                        .parse::<Uuid>()
+                        .is_ok_and(|id| id != *target)
+                {
+                    return Err(StaffError::Invalid);
+                }
+                if before.verified_target_account_id == Some(*target) {
+                    return Err(StaffError::Conflict);
+                }
+                // The adapter locked the selected account before locking this report.
+                let known: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT FROM accounts WHERE id=$1)")
+                        .bind(target)
+                        .fetch_one(&mut **tx)
+                        .await
+                        .map_err(|_| StaffError::Unavailable)?;
+                if !known {
+                    return Err(StaffError::NotFound);
+                }
+                let previous = before.audit();
+                before.lock_version = sqlx::query_scalar(
+                    "UPDATE player_reports SET verified_target_account_id=$2,
+                         lock_version=lock_version+1,updated_at=clock_timestamp()
+                     WHERE id=$1 RETURNING lock_version",
+                )
+                .bind(id)
+                .bind(target)
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|_| StaffError::Unavailable)?;
+                before.verified_target_account_id = Some(*target);
+                return Ok((previous, before.audit()));
+            }
+            Command::Moderate {
+                status,
+                public_outcome,
+                moderator_notes,
+                clear_moderator_notes,
+            } => (
+                status.as_str(),
+                public_outcome.as_str(),
+                Some(moderator_notes.trim()).filter(|notes| !notes.is_empty()),
+                *clear_moderator_notes,
+                None,
+            ),
+            Command::LinkSanction {
+                sanction,
+                public_outcome,
+            } => (
+                "actioned",
+                public_outcome.as_str(),
+                None,
+                false,
+                Some(*sanction),
+            ),
+            _ => return Err(StaffError::Invalid),
+        };
+        let (legacy_sanction, enforcement_decision) = if let Some(id) = linked {
+            if before.report_type != "player" {
+                return Err(StaffError::Invalid);
+            }
+            // Preparation holds a share lock on the selected decision and an
+            // update lock on this report. Re-read the decision under those locks.
+            let sanction = self.report_sanction(tx, id).await?;
+            if sanction.pending {
+                return Err(StaffError::NotFound);
+            }
+            if before.verified_target_account_id != Some(sanction.account_id) {
+                return Err(StaffError::Invalid);
+            }
+            if sanction.typed {
+                (None, Some(id))
+            } else {
+                (Some(id), None)
+            }
+        } else {
+            (None, None)
+        };
+        let report_type = before.report_type.as_str();
         let update = if report_type == "atlas" {
             "UPDATE atlas_map_reports SET
                 status=CASE $2 WHEN 'actioned' THEN 'resolved' WHEN 'rejected' THEN 'rejected' ELSE status END,
                 moderation_phase=CASE WHEN $2 IN ('reviewing','closed') THEN $2 END,
-                public_outcome=nullif(btrim($3),''),moderator_notes=CASE WHEN $6 THEN NULL ELSE coalesce($4,moderator_notes) END,assigned_to=$5,lock_version=lock_version+1,
+                public_outcome=nullif(btrim($3),''),
+                moderator_notes=CASE WHEN $6 THEN NULL ELSE coalesce($4,moderator_notes) END,
+                assigned_to=$5,lock_version=lock_version+1,
                 processed_at=CASE WHEN $2 IN ('actioned','rejected','closed') THEN clock_timestamp() ELSE processed_at END,
                 updated_at=clock_timestamp()
               WHERE id=$1"
         } else {
             "UPDATE player_reports SET
-                status=$2,public_outcome=nullif(btrim($3),''),moderator_notes=CASE WHEN $6 THEN NULL ELSE coalesce($4,moderator_notes) END,assigned_to=$5,lock_version=lock_version+1,
+                status=$2,public_outcome=nullif(btrim($3),''),
+                moderator_notes=CASE WHEN $6 THEN NULL ELSE coalesce($4,moderator_notes) END,
+                assigned_to=$5,
+                sanction_id=CASE WHEN $8::uuid IS NULL THEN coalesce($7,sanction_id) END,
+                enforcement_decision_id=CASE WHEN $7::uuid IS NULL THEN coalesce($8,enforcement_decision_id) END,
+                lock_version=lock_version+1,
                 processed_at=CASE WHEN $2 IN ('actioned','rejected','closed') THEN clock_timestamp() ELSE processed_at END,
                 updated_at=clock_timestamp()
               WHERE id=$1"
         };
-        let updated = sqlx::query(AssertSqlSafe(update))
+        let query = sqlx::query(AssertSqlSafe(update))
             .bind(id)
             .bind(status)
             .bind(public_outcome)
-            .bind(Some(moderator_notes.trim()).filter(|note| !note.is_empty()))
+            .bind(moderator_notes)
             .bind(actor)
-            .bind(clear_moderator_notes)
+            .bind(clear_moderator_notes);
+        let query = if report_type == "atlas" {
+            query
+        } else {
+            query.bind(legacy_sanction).bind(enforcement_decision)
+        };
+        let updated = query
             .execute(&mut **tx)
             .await
             .map_err(|_| StaffError::Unavailable)?;
@@ -452,18 +639,18 @@ impl Reports {
             return Err(StaffError::NotFound);
         }
         crate::tickets::staff::notify(tx, notifications, owner, |locale| {
-            let label = web::Locale::from(locale).text(status_key(&report_type, status));
-            let outcome = public_outcome.trim();
-            if outcome.is_empty() {
-                label
-            } else {
-                format!("{label}: {outcome}")
-            }
+            web::moderation_notice(
+                web::Locale::from(locale).0,
+                status_key(report_type, status),
+                public_outcome,
+            )
         })
         .await?;
-        Ok((
-            serde_json::json!({"status":current,"lock_version":version}),
-            serde_json::json!({"status":status,"lock_version":version+1}),
-        ))
+        let after: ModerationRecord = sqlx::query_as(AssertSqlSafe(lookup))
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| StaffError::Unavailable)?;
+        Ok((before.audit(), after.audit()))
     }
 }

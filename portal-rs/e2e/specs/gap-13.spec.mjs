@@ -80,7 +80,7 @@ test('a passkey signs in, manages a second session, and can be removed', async (
     await waitForLoginBudget(11);
     await login(page, lang, account);
     await expect(page).toHaveURL(new RegExp(`/${lang}/$`));
-    await accountDestination(page, passkeys);
+    await accountDestination(page, `${passkeys}/manage`);
     await expectFits(page, lang);
     await page.locator('#passkey-password').fill(account.password);
     await clickForPost(page, page.locator('[data-passkey=register]'), passkeys + '/register/finish', 200);

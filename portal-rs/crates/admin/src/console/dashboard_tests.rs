@@ -2,10 +2,9 @@
 #[path = "../../../../test-support/clock.rs"]
 mod test_clock;
 use super::*;
-use axum::http::header;
 use axum::{
     body::{Body, to_bytes},
-    http::Request,
+    http::{Request, header},
 };
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -311,6 +310,9 @@ async fn postgres_pages_permissions_unavailable_and_happy_render() {
             assert!(!html.contains("<script>"));
             assert!(html.contains("width=device-width"));
             assert!(html.contains(r#"<label for="agent""#));
+            // HTML pattern uses the Unicode Sets (v) regex flag, which requires
+            // a literal hyphen in a character class to be escaped.
+            assert_eq!(html.matches(r#"pattern="[A-Za-z0-9_.\-]+""#).count(), 2);
             assert!(html.contains(&format!(r#"lang="{lang}""#)));
         }
         for mode in 1..=7 {
@@ -522,11 +524,12 @@ async fn postgres_platform_metrics_and_closed_permission_catalog() {
 }
 
 #[tokio::test]
-async fn postgres_operator_alarms_visible_offline_only_with_ops_permission() {
+async fn postgres_binding_alerts_require_the_dedicated_permission() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let started = std::time::Instant::now();
     let db = Db::new().await.expect("PORTAL_TEST_DATABASE_URL required");
     let actor = db.staff().await;
+    sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'alerts@example.invalid','fixture','active','en',now())")
+        .bind(actor).execute(&db.pool).await.unwrap();
     let alarm:Uuid=sqlx::query_scalar("INSERT INTO audit_log(actor,action,target,before,after,request_id) VALUES(NULL,'ops.playerdata_binding_conflict','binding-fingerprint','null',$1,$2) RETURNING id")
         .bind(serde_json::json!({"authority":"oteryn:journal:primary","family":"BANK","record_id":"019a0000-0000-7000-8000-000000000008"})).bind(Uuid::now_v7()).fetch_one(&db.pool).await.unwrap();
     sqlx::query(
@@ -544,14 +547,23 @@ async fn postgres_operator_alarms_visible_offline_only_with_ops_permission() {
     .execute(&db.pool)
     .await
     .unwrap();
-    let page = body(
+    let read = |overview| {
         get(
-            app(db.pool.clone(), actor, fixture(3), true, true),
+            app(db.pool.clone(), actor, fixture(3), overview, true),
             "/console/dashboard?lang=en",
         )
-        .await,
-    )
-    .await;
+    };
+    let response = read(true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let denied = body(response).await;
+    assert!(!denied.contains("IMMUTABLE_BINDING"));
+    assert!(!denied.contains(&alarm.to_string()));
+    assert!(!denied.contains("binding-fingerprint"));
+    assert!(!denied.contains("second-binding"));
+
+    sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_admin' AND built_in")
+        .bind(actor).execute(&db.pool).await.unwrap();
+    let page = body(read(true).await).await;
     assert!(page.contains("IMMUTABLE_BINDING"));
     assert!(page.contains(&alarm.to_string()));
     assert!(page.contains("binding-fingerprint"));
@@ -564,19 +576,14 @@ async fn postgres_operator_alarms_visible_offline_only_with_ops_permission() {
         assert!(page.contains(&format!("<dt>{label}</dt><dd>1</dd>")));
     }
 
-    let denied = body(
-        get(
-            app(db.pool.clone(), actor, fixture(3), false, true),
-            "/console/dashboard?lang=en",
-        )
-        .await,
+    let denied = get(
+        app(db.pool.clone(), actor, fixture(3), false, true),
+        "/console/dashboard?lang=pl",
     )
     .await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let denied = body(denied).await;
     assert!(!denied.contains(&alarm.to_string()));
     assert!(!denied.contains("Requests awaiting a receipt"));
     db.close().await;
-    eprintln!(
-        "postgres_operator_alarms_visible_offline_only_with_ops_permission duration: {:?}",
-        started.elapsed()
-    );
 }

@@ -24,7 +24,8 @@ const definitions = [
 }));
 
 const keyOf = ({method, route, role}) => `${method} ${route} (${role})`;
-const sampleEvidence = definitions.map(row => ({...row, status: 302}));
+const redirectStatus = method => method === 'PUT' ? 303 : 302;
+const sampleEvidence = definitions.map(row => ({...row, status: redirectStatus(row.method)}));
 function validate(rows) {
   const expected = new Map(definitions.map(row => [keyOf(row), row]));
   const seen = new Set();
@@ -34,7 +35,7 @@ function validate(rows) {
     if (!definition) throw new Error(`Unknown mutation journey: ${key}`);
     if (seen.has(key)) throw new Error(`Duplicate mutation journey: ${key}`);
     seen.add(key);
-    if (row.status !== 302 || row.result !== definition.result) {
+    if (row.status !== redirectStatus(definition.method) || row.result !== definition.result) {
       throw new Error(`Mutation journey has no verified result: ${key}`);
     }
   }
@@ -140,7 +141,7 @@ test('ticket owner and support staff complete the ticket mutation matrix', async
         expect((await requestForm(actorPage, method, target, {...values, _csrf: ''})).status()).toBe(403);
         response = await requestForm(actorPage, method, target, values);
       }
-      expect(response.status(), key).toBe(302);
+      expect(response.status(), key).toBe(redirectStatus(method));
       await verify(response.headers().location);
       evidence.push({...definition, status: response.status()});
     }
@@ -189,7 +190,7 @@ test('ticket owner and support staff complete the ticket mutation matrix', async
       await expect(staffPage.locator('main')).toContainText(playerReply);
       expect(await ticketState(id)).toMatchObject({status: 'waiting_staff'});
     });
-    await mutation(staffPage, 'POST', `${staffTicket}/reply`, {body: staffReply}, async location => {
+    await mutation(staffPage, 'POST', `${staffTicket}/reply`, {body: staffReply, reason: 'Answer the account question'}, async location => {
       expect(location).toBe(staffPath);
       expect(await ticketState(id)).toMatchObject({status: 'waiting_user', unread_reply: true});
       await open(page, ownerPath);
@@ -228,7 +229,8 @@ test('ticket owner and support staff complete the ticket mutation matrix', async
     async function transition(actorPage, method, route, status) {
       const ownPath = actorPage === page ? ownerPath : staffPath;
       await open(actorPage, ownPath);
-      await mutation(actorPage, method, `${route}/status`, {status}, async location => {
+      const fields = actorPage === staffPage ? {status, reason: 'Record the ticket decision'} : {status};
+      await mutation(actorPage, method, `${route}/status`, fields, async location => {
         expect(location).toBe(ownPath);
         expect(await ticketState(id)).toMatchObject({status});
       });

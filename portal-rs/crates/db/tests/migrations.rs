@@ -2,6 +2,9 @@
 //! numeric version, so two files with the same version prefix make
 //! `migrate run` fail on a real database even though everything compiles.
 
+#[path = "migrations/display_names.rs"]
+mod display_names;
+
 use std::collections::BTreeMap;
 
 use oteryn_db::{MIGRATOR, migrate};
@@ -48,6 +51,102 @@ fn migration_versions_are_fourteen_digit_timestamps() {
         malformed.is_empty(),
         "migration versions must be 14-digit timestamps: {malformed:?}"
     );
+}
+
+#[tokio::test]
+async fn competing_migrators_install_operations_indexes() -> Result<(), Box<dyn std::error::Error>>
+{
+    use oteryn_db::MIGRATOR;
+    use sqlx::{
+        ConnectOptions, PgPool, Postgres,
+        migrate::{MigrateDatabase, MigrateError},
+        pool::PoolConnection,
+        postgres::PgConnectOptions,
+    };
+    use tokio::time::{Duration, timeout};
+
+    async fn wait_until_blocked(
+        pool: &PgPool,
+        waiter: i32,
+        blocker: i32,
+    ) -> Result<(), sqlx::Error> {
+        while !sqlx::query_scalar::<_, bool>("SELECT $1 = ANY(pg_blocking_pids($2))")
+            .bind(blocker)
+            .bind(waiter)
+            .fetch_one(pool)
+            .await?
+        {}
+        Ok(())
+    }
+
+    async fn run_migrator(mut connection: PoolConnection<Postgres>) -> Result<(), MigrateError> {
+        // An unsuccessful migration can leave the session lock held.
+        connection.close_on_drop();
+        let result = MIGRATOR.run(&mut *connection).await;
+        let closed = connection.close().await;
+        result.and(closed.map_err(Into::into))
+    }
+
+    let options: PgConnectOptions = std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
+    let name = format!("migration_race_{}", sqlx::types::Uuid::now_v7().simple());
+    let options = options.database(&name);
+    let url = options.to_url_lossy();
+    Postgres::create_database(url.as_str()).await?;
+    let result = async {
+        let pool = PgPool::connect_with(options).await?;
+        let result = async {
+            MIGRATOR.run_to(20261202101200, &pool).await?;
+            let mut writer = pool.begin().await?;
+            sqlx::query("LOCK TABLE accounts IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *writer)
+                .await?;
+            let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *writer)
+                .await?;
+            let mut first = pool.acquire().await?;
+            let first_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *first)
+                .await?;
+            let mut peer = pool.acquire().await?;
+            let peer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *peer)
+                .await?;
+            // Park the first index build behind the writer until the peer is
+            // waiting for the first migrator's advisory lock.
+            let (first, peer, release) = timeout(Duration::from_secs(30), async {
+                tokio::join!(
+                    run_migrator(first),
+                    async {
+                        wait_until_blocked(&pool, first_pid, writer_pid).await?;
+                        run_migrator(peer).await
+                    },
+                    async {
+                        wait_until_blocked(&pool, peer_pid, first_pid).await?;
+                        writer.rollback().await
+                    },
+                )
+            })
+            .await?;
+            release?;
+            first?;
+            peer?;
+            let indexes: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_index WHERE indisvalid AND indisready
+                   AND indexrelid IN ('accounts_operations_created_at'::regclass,
+                                      'security_events_operations_login_created_at'::regclass)",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(indexes, 2);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        }
+        .await;
+        pool.close().await;
+        result
+    }
+    .await;
+    Postgres::drop_database(url.as_str()).await?;
+    result
 }
 
 #[tokio::test]
@@ -161,6 +260,47 @@ async fn reward_due_index_migration_leaves_reads_available()
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
+#[tokio::test]
+async fn account_value_snapshot_excludes_character_enforcement() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        migrate(&pool).await?;
+        let account: sqlx::types::Uuid = sqlx::query_scalar(
+            "INSERT INTO accounts(email,password_hash,status,locale,email_verified_at)
+             VALUES ('eligibility@example.invalid','fixture','active','en',now()) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await?;
+        let restriction = |profile: Option<&str>| {
+            sqlx::query(
+                "INSERT INTO sanctions(account_id,category,status,public_reason,effective_at,expires_at,
+                                       created_by,enforcement_profile,enforcement_character_id)
+                 VALUES ($1,'restriction','active','Test restriction',now(),now()+interval '1 hour',
+                         $1,$2,CASE WHEN $2 IS NOT NULL THEN uuidv7() END)",
+            )
+            .bind(account)
+            .bind(profile.map(str::to_owned))
+            .execute(&pool)
+        };
+        let eligibility = || {
+            sqlx::query_scalar::<_, Option<String>>("SELECT account_value_snapshot_restriction($1)")
+                .bind(account)
+                .fetch_one(&pool)
+        };
+        restriction(Some("MUTE")).await?;
+        let character_only = eligibility().await?;
+        restriction(None).await?;
+        let with_account_level = eligibility().await?;
+        Ok::<_, Box<dyn std::error::Error>>((character_only, with_account_level))
+    }
+    .await;
+    drop_migration_database(root, pool, database).await?;
+    let (character_only, with_account_level) = result?;
+    assert_eq!(character_only, None);
+    assert_eq!(with_account_level.as_deref(), Some("sanction"));
+    Ok(())
+}
+
 async fn create_migration_database() -> TestResult<(PgConnection, PgPool, String)> {
     let options: PgConnectOptions = std::env::var("PORTAL_TEST_DATABASE_URL")?.parse()?;
     let mut root = PgConnection::connect_with(&options).await?;
@@ -187,6 +327,159 @@ async fn drop_migration_database(
     Ok(())
 }
 
+const INSERT_OPERATIONS_ACCOUNT: &str = "INSERT INTO accounts(email, password_hash, locale)
+     VALUES (uuidv7()::text || '@statistics.example.test', 'fixture', 'en')";
+const INSERT_OPERATIONS_LOGIN: &str = "INSERT INTO security_events(account_id, kind)
+     SELECT id, 'login_succeeded' FROM accounts";
+
+async fn migrate_while_writing(pool: &PgPool, insert: &'static str) -> TestResult {
+    use tokio::time::{Duration, sleep, timeout};
+
+    // Populate the table and then hold a separate writer open. The index
+    // operation must wait for it, but a second writer must still get through.
+    sqlx::query(insert).execute(pool).await?;
+    let mut writer = pool.begin().await?;
+    sqlx::query(insert).execute(&mut *writer).await?;
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await?;
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            async { Ok::<_, Box<dyn std::error::Error>>(migrate(pool).await?) },
+            async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(writer_pid)
+                .fetch_one(pool)
+                .await?
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                let mut second_writer = pool.begin().await?;
+                sqlx::query("SET LOCAL lock_timeout = '1s'")
+                    .execute(&mut *second_writer)
+                    .await?;
+                sqlx::query(insert).execute(&mut *second_writer).await?;
+                second_writer.commit().await?;
+                writer.commit().await?;
+                Ok(())
+            },
+        )
+    })
+    .await??;
+    Ok(())
+}
+
+async fn assert_operations_indexes_installed(pool: &PgPool) -> TestResult {
+    let indexes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_index WHERE indisvalid AND indisready
+         AND indexrelid IN ('accounts_operations_created_at'::regclass,
+                            'security_events_operations_login_created_at'::regclass)",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(indexes, 2);
+    // The stock SQLx migrator must accept the recorded versions and checksums.
+    MIGRATOR.run(pool).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_operations_indexes_allow_writes() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        MIGRATOR.run_to(20261202101200, &pool).await?;
+        migrate_while_writing(&pool, INSERT_OPERATIONS_ACCOUNT).await?;
+        assert_operations_indexes_installed(&pool).await
+    }
+    .await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}
+
+#[tokio::test]
+async fn invalid_operations_index_repair_allows_writes() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        MIGRATOR.run_to(20261202101300, &pool).await?;
+        sqlx::query(INSERT_OPERATIONS_ACCOUNT)
+            .execute(&pool)
+            .await?;
+        let mut writer = pool.begin().await?;
+        sqlx::query(INSERT_OPERATIONS_LOGIN)
+            .execute(&mut *writer)
+            .await?;
+
+        // PostgreSQL commits the invalid catalog entry before waiting for
+        // existing writers. A timeout at that wait simulates an interrupted build.
+        let mut build = pool.acquire().await?;
+        build.close_on_drop();
+        sqlx::query("SET lock_timeout = '250ms'")
+            .execute(&mut *build)
+            .await?;
+        let error = sqlx::query(
+            "CREATE INDEX CONCURRENTLY security_events_operations_login_created_at
+             ON security_events (created_at) WHERE kind = 'login_succeeded'",
+        )
+        .execute(&mut *build)
+        .await
+        .err()
+        .ok_or("the first build must time out waiting for the writer")?;
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("55P03")
+        );
+        build.close().await?;
+        writer.commit().await?;
+        let valid: bool = sqlx::query_scalar(
+            "SELECT indisvalid FROM pg_index
+             WHERE indexrelid = 'security_events_operations_login_created_at'::regclass",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(!valid);
+
+        migrate_while_writing(&pool, INSERT_OPERATIONS_LOGIN).await?;
+        assert_operations_indexes_installed(&pool).await
+    }
+    .await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}
+
+#[tokio::test]
+async fn operations_index_rollout_refuses_different_definition() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = async {
+        MIGRATOR.run_to(20261202101200, &pool).await?;
+        sqlx::query("CREATE INDEX accounts_operations_created_at ON accounts (updated_at)")
+            .execute(&pool)
+            .await?;
+        let error = migrate(&pool)
+            .await
+            .err()
+            .ok_or("a different index definition must be refused")?;
+        assert!(
+            error
+                .to_string()
+                .contains("accounts_operations_created_at has a different definition")
+        );
+        let untouched: bool = sqlx::query_scalar(
+            "SELECT pg_get_indexdef('accounts_operations_created_at'::regclass, 1, true) = 'updated_at'
+             AND NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 20261202101300)",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert!(untouched);
+        Ok(())
+    }
+    .await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}
+
 #[tokio::test]
 async fn all_migrations_apply_to_an_empty_database() -> TestResult {
     let (root, pool, database) = create_migration_database().await?;
@@ -202,6 +495,106 @@ async fn all_migrations_apply_with_existing_purchase_reversals() -> TestResult {
     let result = migrate_with_reversals(&pool).await;
     drop_migration_database(root, pool, database).await?;
     result
+}
+
+async fn seed_legacy_display_names(pool: &PgPool) -> TestResult {
+    MIGRATOR.run_to(20261202102800, pool).await?;
+    sqlx::query(
+        "INSERT INTO accounts(email,password_hash,status,locale,display_name,profile_display_name)
+         VALUES ('kept@example.test','fixture','active','en','Original',''),
+                ('panel@example.test','fixture','active','pl','Former','Żółty Lis'),
+                ('blank@example.test','fixture','active','en','Cleared by owner',''),
+                ('staff@example.test','fixture','active','en','Newer staff edit','Earlier profile edit'),
+                ('closed@example.test','fixture','closed','en','Canonical residue','Panel residue')",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+         SELECT id,'account.profile.updated',id::text,'{}','{\"has_display_name\":false}',uuidv7()
+         FROM accounts WHERE email='blank@example.test'",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO audit_log(actor,action,target,before,after,request_id,created_at)
+         SELECT id,'account.profile.updated',id::text,'{}'::jsonb,'{\"has_display_name\":true}'::jsonb,uuidv7(),now()-interval '1 day'
+         FROM accounts WHERE email='staff@example.test'
+         UNION ALL
+         SELECT uuidv7(),'players.account.edited',id::text,'{}'::jsonb,'{\"field\":\"display-name\"}'::jsonb,uuidv7(),now()
+         FROM accounts WHERE email='staff@example.test'",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn display_name_upgrade_requires_reconciliation_of_ambiguous_edits() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    seed_legacy_display_names(&pool).await?;
+    let Err(error) = migrate(&pool).await else {
+        return Err("audit start times cannot order staff and owner edits".into());
+    };
+    assert!(error.to_string().contains("display-name reconciliation"));
+    sqlx::query(
+        "UPDATE account_display_name_reconciliation SET choice='account' WHERE choice IS NULL",
+    )
+    .execute(&pool)
+    .await?;
+    migrate(&pool).await?;
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT display_name,profile_display_name FROM accounts ORDER BY email")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(
+        rows,
+        ["", "", "Original", "Żółty Lis", "Newer staff edit"]
+            .map(|name| (name.to_owned(), name.to_owned()))
+    );
+    drop_migration_database(root, pool, database).await
+}
+
+#[tokio::test]
+async fn display_name_upgrade_preserves_edits_and_erases_closed_accounts() -> TestResult {
+    let (root, pool, database) = create_migration_database().await?;
+    seed_legacy_display_names(&pool).await?;
+    MIGRATOR.run_to(20261202102900, &pool).await?;
+    let names = || {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT display_name,profile_display_name FROM accounts ORDER BY email",
+        )
+        .fetch_all(&pool)
+    };
+    assert_eq!(
+        names().await?,
+        ["", "", "Original", "Żółty Lis", "Newer staff edit"]
+            .map(|name| (name.to_owned(), String::new()))
+    );
+
+    let staff_name = "ą".repeat(80);
+    sqlx::query("UPDATE accounts SET display_name=$1 WHERE email='staff@example.test'")
+        .bind(&staff_name)
+        .execute(&pool)
+        .await?;
+    migrate(&pool).await?;
+    assert_eq!(
+        names().await?,
+        ["", "", "Original", "Żółty Lis", &staff_name]
+            .map(|name| (name.to_owned(), name.to_owned()))
+    );
+
+    for name in ["ę".repeat(80), String::new()] {
+        let row: (String, String) = sqlx::query_as(
+            "UPDATE accounts SET display_name=$1 WHERE email='staff@example.test'
+             RETURNING display_name,profile_display_name",
+        )
+        .bind(&name)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(row, (name.clone(), name));
+    }
+    drop_migration_database(root, pool, database).await
 }
 
 async fn migrate_with_reversals(pool: &PgPool) -> TestResult {
@@ -252,5 +645,79 @@ async fn migrate_with_reversals(pool: &PgPool) -> TestResult {
     let expected =
         reversals.map(|(outcome, debited, allocated)| (outcome.to_owned(), debited, allocated));
     assert_eq!(remaining, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn staff_invite_upgrade_preserves_the_outbox_claim_fence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (root, pool, database) = create_migration_database().await?;
+    let result = assert_staff_invite_upgrade_preserves_the_outbox_claim_fence(&pool).await;
+    drop_migration_database(root, pool, database).await?;
+    result
+}
+
+async fn assert_staff_invite_upgrade_preserves_the_outbox_claim_fence(pool: &PgPool) -> TestResult {
+    use oteryn_db::outbox;
+    use sqlx::types::Uuid;
+
+    MIGRATOR.run_to(20261202100200, pool).await?;
+    let invite: Uuid = sqlx::query_scalar(
+        "WITH issuer AS (
+            INSERT INTO accounts(id,email,password_hash,status,locale)
+            VALUES(uuidv7(),'invite-issuer@example.invalid','test-only','active','en') RETURNING id
+         )
+         INSERT INTO staff_invites(id,email,role_ids,invited_by,token_hash,locale,created_at,expires_at)
+         SELECT uuidv7(),'invitee@example.invalid',ARRAY[r.id],issuer.id,
+                sha256('test-only'::bytea),'en',now(),now()+interval '48 hours'
+         FROM issuer CROSS JOIN roles r WHERE r.key='platform_admin' RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    let job = outbox::enqueue(
+        &mut tx,
+        "email.staff-invite",
+        "{}",
+        &invite.to_string(),
+        sqlx::types::time::OffsetDateTime::now_utc(),
+        5,
+    )
+    .await?;
+    tx.commit().await?;
+    let old = outbox::claim(pool, 64, 3600)
+        .await?
+        .into_iter()
+        .find(|claim| claim.id == job)
+        .ok_or("outbox did not return the original invite claim")?;
+    assert_eq!(old.attempts, 1);
+
+    MIGRATOR.run_to(20261202100300, pool).await?;
+    let rescheduled: (String, i32, bool, bool) = sqlx::query_as(
+        "SELECT o.state,o.attempts,o.leased_until IS NULL,o.run_after=i.expires_at
+         FROM outbox o JOIN staff_invites i ON o.idempotency_key=i.id::text WHERE o.id=$1",
+    )
+    .bind(job)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(rescheduled, ("pending".into(), old.attempts, true, true));
+
+    // The current worker records scheduled completions using the newer schema.
+    MIGRATOR.run_to(20261202101500, pool).await?;
+
+    // Model the queue wake-up performed in the invitation approval transaction.
+    sqlx::query("UPDATE outbox SET run_after=clock_timestamp() WHERE id=$1")
+        .bind(job)
+        .execute(pool)
+        .await?;
+    let current = outbox::claim(pool, 64, 3600)
+        .await?
+        .into_iter()
+        .find(|claim| claim.id == job)
+        .ok_or("outbox did not return the approved invite claim")?;
+    assert_eq!(current.attempts, old.attempts + 1);
+    assert!(!outbox::renew(pool, &old, 3600).await?);
+    assert!(!outbox::finish(pool, &old, None, false).await?);
+    assert!(outbox::finish(pool, &current, None, false).await?);
     Ok(())
 }

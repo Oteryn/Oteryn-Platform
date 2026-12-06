@@ -44,6 +44,7 @@ pub struct Flags {
     pub enabled: bool,
     pub ingest: bool,
     pub public: bool,
+    pub invalid_policy: bool,
     pub accepted_sources: bool,
     pub accepted_season_rules: bool,
     pub accepted_final_freeze: bool,
@@ -52,6 +53,7 @@ pub struct Flags {
 impl Flags {
     fn ready(self) -> bool {
         self.enabled
+            && !self.invalid_policy
             && self.accepted_sources
             && self.accepted_season_rules
             && self.accepted_final_freeze

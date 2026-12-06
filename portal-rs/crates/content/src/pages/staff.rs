@@ -276,6 +276,14 @@ impl Listing {
         text(&self.lang, key)
     }
 
+    fn has_readiness_link(&self, row: &PageQueueRow) -> bool {
+        self.readiness.as_ref().is_some_and(|editions| {
+            editions
+                .iter()
+                .any(|edition| edition.slug == row.slug && edition.locale == row.locale)
+        })
+    }
+
     fn readiness_summary(&self) -> String {
         self.text(match &self.readiness {
             Some(editions) if editions.iter().all(|edition| edition.issue.is_none()) => {
@@ -411,7 +419,11 @@ async fn edit(
         .into_iter()
         .map(|(locale, revision)| preview::link(&base, &locale, revision))
         .collect();
-    let lang = editorial::staff_language(chrome.as_deref(), &headers);
+    let lang = if legal(&slug) {
+        locale.as_str()
+    } else {
+        editorial::staff_language(chrome.as_deref(), &headers)
+    };
     oteryn_web::render(&Editor {
         links,
         history,
@@ -487,8 +499,15 @@ async fn save(
     Extension(auth): Extension<MutationAuthorization>,
     headers: axum::http::HeaderMap,
     chrome: Option<Extension<oteryn_ui::Chrome>>,
-    Form(form): Form<PageForm>,
+    input: Result<Form<PageForm>, axum::extract::rejection::FormRejection>,
 ) -> Response {
+    let Form(form) = match input {
+        Ok(form) => form,
+        Err(error) => {
+            return editorial::validation_error(&locale, error.status())
+                .unwrap_or_else(|| error.into_response());
+        }
+    };
     match save_page(&pool, &auth, context, &slug, &locale, Change::Staff(form)).await {
         Ok(()) => Redirect::to("/admin/pages").into_response(),
         Err(SaveError::InvalidWindow) => editorial::form_error(
@@ -503,7 +522,10 @@ async fn save(
             "publication-state",
             &format!("/admin/pages/{slug}/{locale}"),
         ),
-        Err(error) => error.status().into_response(),
+        Err(error) => {
+            let status = error.status();
+            editorial::validation_error(&locale, status).unwrap_or_else(|| status.into_response())
+        }
     }
 }
 
@@ -777,8 +799,12 @@ async fn save_page(
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
     }
     let id:Uuid=sqlx::query_scalar("INSERT INTO pages(id,slug) VALUES($1,$2) ON CONFLICT(slug) DO UPDATE SET updated_at=now() RETURNING id").bind(Uuid::now_v7()).bind(slug).fetch_one(&mut *tx).await?;
-    let before: Option<serde_json::Value> = sqlx::query_scalar(
-        "SELECT to_jsonb(e) FROM editorial_pages e WHERE page_id=$1 AND locale=$2",
+    let before: Option<(serde_json::Value, bool)> = sqlx::query_as(
+        "SELECT to_jsonb(e), EXISTS (
+             SELECT FROM _sqlx_migrations m
+             WHERE m.version=20261124120002 AND m.success AND m.installed_on=e.created_at
+               AND e.updated_at=e.created_at AND e.published_at=e.created_at
+         ) FROM editorial_pages e WHERE page_id=$1 AND locale=$2",
     )
     .bind(id)
     .bind(locale)
@@ -816,7 +842,7 @@ async fn save_page(
     }
     let mut final_approved = form.final_approved == "yes";
     if form.action == "delete" {
-        if legal(slug) {
+        if legal(slug) || before.is_none() {
             return Err(Error::InvalidInput.into());
         }
         sqlx::query("DELETE FROM editorial_pages WHERE page_id=$1 AND locale=$2")
@@ -856,7 +882,17 @@ async fn save_page(
             .append(&mut tx, context.account, restored_from)
             .await?;
     }
-    let mut after = json!({"locale":locale,"title":form.title,"body":form.body,"action":form.action,"published_at":form.published_at,"legal_version":form.legal_version,"legal_effective_date":form.legal_effective_date,"final_approved":final_approved});
+    let (mut before, seed_image) = before.unwrap_or((serde_json::Value::Null, false));
+    let mut after = if form.action == "delete" {
+        serde_json::Value::Null
+    } else {
+        json!({"locale":locale,"title":form.title,"body":form.body,"action":form.action,"published_at":form.published_at,"legal_version":form.legal_version,"legal_effective_date":form.legal_effective_date,"final_approved":final_approved})
+    };
+    // Seed recovery needs the original row, including its timestamp representation.
+    if !seed_image {
+        editorial::normalize_audit_timestamps(&mut before, &["published_at", "expires_at"]);
+    }
+    editorial::normalize_audit_timestamps(&mut after, &["published_at", "expires_at"]);
     if let Some(source) = restored_from {
         after["restored_from"] = json!(source);
     }
@@ -875,7 +911,7 @@ async fn save_page(
                 "cms.page.saved"
             },
             target: slug,
-            before: before.unwrap_or(json!(null)),
+            before,
             after,
         },
     )

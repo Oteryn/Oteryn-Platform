@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { expect } from '../fixtures.mjs';
-import { mailLink, password, seedPasswordRange, submit } from '../helpers.mjs';
+import { mailLink, seedPasswordRange, submit } from '../helpers.mjs';
 import { cookie, expectSession, hash } from '../security/auth-fixtures.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 
@@ -14,8 +14,7 @@ export async function registerAndVerify(page, lang) {
 }
 
 export async function prepareRegistration(page, lang) {
-  const account = { email: `lifecycle-${randomUUID()}@local.test`, password: password() };
-  await seedPasswordRange(account.password);
+  const account = { email: `lifecycle-${randomUUID()}@local.test`, password: await seedPasswordRange('signup') };
   await page.goto(`/${lang}/register`);
   await page.locator('[name=work_token]').waitFor({ state: 'attached' });
   // The stock launcher enables character creation on the registration form.

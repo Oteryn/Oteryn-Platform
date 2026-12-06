@@ -9,18 +9,23 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use fluent_bundle::{FluentBundle, FluentResource};
 use oteryn_web::{
+    BoundedBrowserRead,
     csrf::CsrfConfig,
     ratelimit::{self, ClientSource, Keys, NamedPolicy, RateLimiter},
     session::{self, BrowserSession, SessionLayer, SignedInSession},
 };
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
-// The portal pool has 16 connections. Leave capacity for other routes.
-const MAX_CONCURRENT_READS: usize = 4;
+// Keep this rule in the document so the grid is responsive during first paint.
+// The response authorizes only these exact style bytes.
+const GRID_STYLE: &str =
+    ".league-page section{grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr))}";
 const READ_SLOT_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Template)]
@@ -97,6 +102,10 @@ fn text(lang: &str, id: &str) -> String {
     bundle.format_pattern(value, None, &mut vec![]).into_owned()
 }
 impl Page {
+    fn grid_style(&self) -> &'static str {
+        GRID_STYLE
+    }
+
     fn new(
         lang: &str,
         overview: Option<Overview>,
@@ -221,7 +230,14 @@ impl Page {
 
     fn response(self, status: StatusCode) -> Response {
         match self.render() {
-            Ok(body) => (status, Html(body)).into_response(),
+            Ok(body) => {
+                let hash = STANDARD.encode(Sha256::digest(GRID_STYLE));
+                let csp = oteryn_web::chrome::PORTAL_CONTENT_SECURITY_POLICY.replace(
+                    "style-src 'self'",
+                    &format!("style-src 'self' 'sha256-{hash}'"),
+                );
+                (status, [(header::CONTENT_SECURITY_POLICY, csp)], Html(body)).into_response()
+            }
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }
     }
@@ -229,15 +245,7 @@ impl Page {
     fn missing_game_data(lang: &str) -> Response {
         let mut page = Self::new(lang, None, None, false);
         page.title = text(lang, "title");
-        match page.render() {
-            Ok(body) => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [("x-oteryn-game-data", "unavailable")],
-                Html(body),
-            )
-                .into_response(),
-            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
+        oteryn_ui::missing_game_data(page.response(StatusCode::SERVICE_UNAVAILABLE))
     }
 }
 
@@ -295,7 +303,7 @@ pub(super) fn public_router<A: Authority + 'static>(
         .layer(from_fn(response_policy))
         .with_state(Arc::new(Surface {
             league,
-            read_slots: Semaphore::new(MAX_CONCURRENT_READS),
+            read_slots: Semaphore::new(crate::browser::LEAGUE_READ_SLOTS),
             clock,
             sample,
             login_available: oteryn_identity::login::enabled(),
@@ -348,35 +356,58 @@ async fn page<A: Authority>(
     Path(lang): Path<String>,
     State(state): State<Arc<Surface<A>>>,
     Extension(limiter): Extension<RateLimiter>,
+    budget: Option<Extension<BoundedBrowserRead>>,
     source: std::result::Result<Option<ClientSource>, StatusCode>,
     signed_in: Option<Extension<SignedInSession>>,
 ) -> Response {
     if !matches!(lang.as_str(), "pl" | "en") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if let Err(status) = limit(&limiter, source).await {
-        return Page::new(&lang, None, None, false).response(status);
-    }
-    let Ok(now) = u64::try_from((state.clock)()) else {
+    let deadline = budget
+        .map(|Extension(budget)| budget.0)
+        .unwrap_or_else(crate::browser::landing_deadline);
+    if oteryn_db::check_deadline(deadline).is_err() {
         return Page::new(&lang, None, None, false).response(StatusCode::SERVICE_UNAVAILABLE);
-    };
-    let Ok(Ok(_slot)) = tokio::time::timeout(READ_SLOT_WAIT, state.read_slots.acquire()).await
+    }
+    let Ok(Ok(_slot)) = tokio::time::timeout_at(
+        deadline.min(tokio::time::Instant::now() + READ_SLOT_WAIT),
+        state.read_slots.acquire(),
+    )
+    .await
     else {
         return Page::new(&lang, None, None, false).response(StatusCode::SERVICE_UNAVAILABLE);
     };
+    match source {
+        Ok(Some(ClientSource(ip))) => {
+            if let Err(denial) = limiter
+                .check_public_game_data(Keys::source(ip), BoundedBrowserRead(deadline))
+                .await
+            {
+                return Page::new(&lang, None, None, false).response(denial.status());
+            }
+        }
+        Ok(None) => {}
+        Err(status) => return Page::new(&lang, None, None, false).response(status),
+    }
     let session = signed_in.map(|Extension(value)| value);
     let mut overview = state
         .league
-        .overview(session.as_ref().map(|s| s.account_id))
+        .overview_before(session.as_ref().map(|s| s.account_id), deadline)
         .await;
+    // A stale fence reports Unavailable. In staging, independently stored
+    // samples can still be shown while authoritative results stay gated.
     if state.sample
-        && !matches!(&overview, Err(Error::InvalidPolicy))
-        && let Ok(samples) = read_samples(&state.league.pool, now).await
-        && !samples.is_empty()
+        && matches!(
+            &overview,
+            Ok(_) | Err(Error::MissingGameData | Error::Unavailable)
+        )
+        && let Ok(now) = u64::try_from((state.clock)())
+        && let Ok(Ok(samples)) =
+            tokio::time::timeout_at(deadline, read_samples(&state.league.pool, now)).await
     {
         match &mut overview {
             Ok(overview) => overview.decisions.extend(samples),
-            Err(_) => {
+            Err(Error::MissingGameData | Error::Unavailable) if !samples.is_empty() => {
                 overview = Ok(Overview {
                     decisions: samples,
                     active: Vec::new(),
@@ -386,6 +417,7 @@ async fn page<A: Authority>(
                     generation: 0,
                 });
             }
+            Err(_) => {}
         }
     }
     match overview {

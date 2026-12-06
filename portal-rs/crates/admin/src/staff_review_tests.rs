@@ -275,7 +275,7 @@ async fn staff_duplicate_create_requests_return_one_receipt() -> TestResult {
     .fetch_all(&db.pool)
     .await?;
     let form = format!(
-        "_csrf={}&request_key={key}&action=request-grant&account={}&role={}",
+        "_csrf={}&request_key={key}&action=request-grant&account={}&role={}&reason=role_assignment",
         actor.csrf, target.actor, roles[0]
     );
     assert_receipt(

@@ -199,7 +199,7 @@ async fn verify_recovery_key(stored: Option<String>, proof: &str) -> Result<bool
 /// Cancels every unapplied email change. Password reset and recovery call this
 /// with the account row locked, so a confirmation link issued before the owner
 /// recovered the account cannot install the requested address afterwards.
-pub(crate) async fn cancel_pending(
+pub async fn cancel_pending(
     conn: &mut PgConnection,
     account: AccountId,
 ) -> Result<(), sqlx::Error> {
@@ -213,6 +213,7 @@ pub(crate) async fn cancel_pending(
 pub async fn has_pending(conn: &mut PgConnection, account: AccountId) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM account_email_changes WHERE account_id=$1
+            AND (NOT initiated_by_staff OR owner_approved_at IS NOT NULL)
             AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL
             AND expires_at>clock_timestamp())",
     )
@@ -304,6 +305,8 @@ struct Change {
     old_email: String,
     new_email: String,
     confirmed_at: Option<OffsetDateTime>,
+    initiated_by_staff: bool,
+    owner_approved_at: Option<OffsetDateTime>,
     applied_at: Option<OffsetDateTime>,
     cancelled_at: Option<OffsetDateTime>,
     reverted_at: Option<OffsetDateTime>,
@@ -315,10 +318,13 @@ struct Change {
     recovery_key_used_at: Option<OffsetDateTime>,
 }
 pub(crate) fn valid_origin(origin: &str) -> bool {
-    origin.starts_with("https://")
-        && origin.len() <= 2048
-        && !origin[8..].is_empty()
-        && !origin[8..].contains(['/', '?', '#', '<', '>', '"', '\'', ' ', '\r', '\n'])
+    let Some(authority) = origin.strip_prefix("https://") else {
+        return false;
+    };
+    origin.len() <= 2048
+        && !authority.contains(['@', '/', '?', '#', '<', '>', '"', '\'', ' ', '\r', '\n'])
+        && authority.parse::<axum::http::uri::Authority>().is_ok()
+        && url::Url::parse(origin).is_ok()
 }
 
 impl Service {
@@ -440,7 +446,7 @@ impl Service {
         if close_issued {
             return Ok(Outcome::Refused);
         }
-        if let Requester::SignedIn(actor) = requester
+        if let Requester::SignedIn(actor) = &requester
             && !actor.live(&mut tx).await?
         {
             return Ok(Outcome::Refused);
@@ -474,6 +480,21 @@ impl Service {
         if !input.backup && has_live_primary_revert(&mut tx, account).await? {
             return Ok(Outcome::Refused);
         }
+        // Carry staff provenance only when the authenticated owner explicitly
+        // requests the same address with their password and independent proof.
+        let assisted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM account_email_changes
+                WHERE account_id=$1 AND kind='primary' AND old_email=$2 AND new_email=$3
+                  AND initiated_by_staff AND applied_at IS NULL AND cancelled_at IS NULL
+                  AND reverted_at IS NULL AND expires_at>clock_timestamp())",
+        )
+        .bind(account)
+        .bind(&old)
+        .bind(&new)
+        .fetch_one(&mut *tx)
+        .await?;
+        let assisted = assisted && !input.backup && matches!(requester, Requester::SignedIn(_));
+        let immediate = !assisted && (input.recovery || input.backup);
         if input.recovery {
             if !self.revoke_sessions(&mut tx, account).await? {
                 return Ok(Outcome::Refused);
@@ -504,7 +525,8 @@ impl Service {
             "INSERT INTO account_email_changes
                 (id,account_id,kind,old_email,new_email,confirmation_hash,revert_hash,immediate,
                  apply_after,expires_at,revert_until,created_at,updated_at,
-                 retry_key_fingerprint,retry_generation,retry_until,recovery_key_used_at,recovery_retry_until)
+                 retry_key_fingerprint,retry_generation,retry_until,recovery_key_used_at,recovery_retry_until,
+                 initiated_by_staff,owner_approved_at)
              SELECT $1,$2,$3,$4,$5,$6,$7,$8,
                     requested_at+CASE WHEN $8 THEN interval '0' ELSE interval '7 days' END,
                     least(requested_at+interval '8 days',$11),requested_at+interval '30 days',
@@ -512,7 +534,8 @@ impl Service {
                     CASE WHEN $9 THEN sha256(convert_to($10,'UTF8')) END,
                     CASE WHEN $9 THEN a.native_security_generation END,
                     CASE WHEN $9 THEN coalesce($11,requested_at+interval '30 days') END,$12,
-                    CASE WHEN $12::timestamptz IS NOT NULL THEN coalesce($11,requested_at+interval '30 days') END
+                    CASE WHEN $12::timestamptz IS NOT NULL THEN coalesce($11,requested_at+interval '30 days') END,
+                    $13,CASE WHEN $13 THEN requested_at END
              FROM accounts a CROSS JOIN (SELECT clock_timestamp() AS requested_at) stamp
              WHERE a.id=$2",
         )
@@ -523,7 +546,7 @@ impl Service {
         .bind(&new)
         .bind(token_hash(&confirmation))
         .bind(token_hash(&revert))
-        .bind(input.recovery || input.backup)
+        .bind(immediate)
         .bind(!signed_in)
         .bind((!signed_in).then_some(proof))
         .bind(match verified_proof {
@@ -531,6 +554,7 @@ impl Service {
             VerifiedProof::RetryUntil(deadline) => Some(deadline),
         })
         .bind(key_used_at)
+        .bind(assisted)
         .execute(&mut *tx)
         .await?;
         mail::enqueue(
@@ -666,7 +690,8 @@ impl Service {
                 Outcome::Reverted
             }
         } else {
-            if change.confirmed_at.is_some()
+            if (change.initiated_by_staff && change.owner_approved_at.is_none())
+                || change.confirmed_at.is_some()
                 || change.applied_at.is_some()
                 || change.expires_at <= now
                 || current != change.old_email
@@ -846,7 +871,7 @@ impl Service {
         if !self.ready() {
             return Ok(0);
         }
-        let ids: Vec<(Uuid,Uuid,String)> = sqlx::query_as("SELECT c.id,c.account_id,c.new_email FROM account_email_changes c JOIN accounts a ON a.id=c.account_id WHERE a.status='active' AND a.email_verified_at IS NOT NULL AND a.email_change_blocked_until<=clock_timestamp() AND a.email=c.old_email AND kind='primary' AND confirmed_at IS NOT NULL AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL AND apply_after<=clock_timestamp() AND expires_at>clock_timestamp() ORDER BY next_attempt_at,apply_after,c.id LIMIT 100 FOR UPDATE OF a,c SKIP LOCKED").fetch_all(&self.pool).await?;
+        let ids: Vec<(Uuid,Uuid,String)> = sqlx::query_as("SELECT c.id,c.account_id,c.new_email FROM account_email_changes c JOIN accounts a ON a.id=c.account_id WHERE a.status='active' AND a.email_verified_at IS NOT NULL AND a.email_change_blocked_until<=clock_timestamp() AND a.email=c.old_email AND kind='primary' AND confirmed_at IS NOT NULL AND (NOT initiated_by_staff OR owner_approved_at IS NOT NULL) AND applied_at IS NULL AND cancelled_at IS NULL AND reverted_at IS NULL AND apply_after<=clock_timestamp() AND expires_at>clock_timestamp() ORDER BY next_attempt_at,apply_after,c.id LIMIT 100 FOR UPDATE OF a,c SKIP LOCKED").fetch_all(&self.pool).await?;
         let mut count = 0;
         for (id, account, address) in ids {
             let mut tx = crate::account_sweep::begin(&self.pool).await?;
@@ -890,6 +915,7 @@ impl Service {
             .await?;
         if current.as_deref() != Some(&c.old_email)
             || c.confirmed_at.is_none()
+            || (c.initiated_by_staff && c.owner_approved_at.is_none())
             || c.applied_at.is_some()
             || c.cancelled_at.is_some()
             || c.reverted_at.is_some()

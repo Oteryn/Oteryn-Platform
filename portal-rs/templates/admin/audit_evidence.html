@@ -18,6 +18,7 @@
         <label for="evidence-day">{{ day }}</label>
         <input class="op-input" type="date" id="evidence-day" name="day" min="{{ first_day }}" max="{{ last_day }}" value="{{ last_day }}" required>
       </div>
+      <label><input type="checkbox" name="scope" value="visible"> {{ download_visible }}</label>
       <div><button class="op-button" type="submit">{{ download }}</button></div>
     </form>
   </main>

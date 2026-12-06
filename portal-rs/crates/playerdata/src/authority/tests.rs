@@ -771,6 +771,44 @@ async fn postgres_game_login_is_promoted_by_a_baseline_watermark_only() {
         cut.baseline_complete && cut.complete_through == 1 && cut.projection_revision == Some(12)
     );
     tx.rollback().await.unwrap();
+
+    // The mounted history reader must wait for restore before taking issuance.
+    let mut disposition = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM character_restore_locks WHERE id=1 FOR UPDATE")
+        .execute(&mut *disposition)
+        .await
+        .unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *disposition)
+        .await
+        .unwrap();
+    let release_restore = async {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(blocker)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("login history did not wait on restore");
+        let available: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
+            .fetch_one(&mut *disposition)
+            .await
+            .unwrap();
+        disposition.rollback().await.unwrap();
+        assert!(available, "login history blocked exclusive issuance");
+    };
+    let (visible, ()) = tokio::join!(history(&db, SELLER), release_restore);
+    assert_eq!(visible, [id(event)]);
     db.close().await;
 }
 
@@ -966,6 +1004,16 @@ async fn login_watermark_at_epoch(app: &Router, db: &Db, account: &str, through:
 }
 /// The login history of `account` as event ids, newest first.
 async fn history(db: &Db, account: &str) -> Vec<Uuid> {
+    login_reader(db)
+        .history(id(account))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.login_event_id)
+        .collect()
+}
+
+fn login_reader(db: &Db) -> crate::logins::Logins {
     crate::logins::Logins {
         pool: db.pool.clone(),
         flags: crate::logins::Flags {
@@ -977,12 +1025,90 @@ async fn history(db: &Db, account: &str) -> Vec<Uuid> {
             source: PROGRESS_AUTHORITY.into(),
         }),
     }
-    .history(id(account))
+}
+
+#[tokio::test]
+async fn postgres_login_history_waits_for_restore_before_account_and_issuance() {
+    use std::time::Duration;
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let Some(db) = Db::open().await else { return };
+    db.account(SELLER, "1", "12").await;
+    db.character(SELLER, CHARACTER, WORLD).await;
+    let now = db_now(&db).await;
+    db.create(
+        SELLER,
+        CHARACTER,
+        WORLD,
+        ["9", "12", &(now / 1000 - 100).to_string()],
+    )
+    .await;
+    let app = app(&db, Arc::new(DbClock::new(db.pool.clone())), true);
+    let event = Uuid::now_v7();
+    let login = login_record(SELLER, CHARACTER, ["12", "9"], 1, event, now - 1000);
+    assert_eq!(record(&app, &login).await.0, StatusCode::OK);
+    login_watermark(&app, &db, SELLER, 1).await;
+
+    let mut disposition = db.pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM character_restore_locks WHERE id=1 FOR UPDATE",
+    )
+    .fetch_one(&mut *disposition)
     .await
-    .unwrap()
-    .into_iter()
-    .map(|entry| entry.login_event_id)
-    .collect()
+    .unwrap();
+    let reader = login_reader(&db);
+    let read = tokio::spawn(async move { reader.history(id(SELLER)).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("login history did not reach the restore fence");
+
+    // The restore holder must be able to proceed while the reader waits.
+    let issuance_free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(22005160000)")
+        .fetch_one(&mut *disposition)
+        .await
+        .unwrap();
+    let account_free = sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR NO KEY UPDATE NOWAIT")
+        .bind(id(SELLER))
+        .fetch_one(&mut *disposition)
+        .await;
+    disposition.rollback().await.unwrap();
+    let entries = tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .expect("login history did not finish after restore released its lock")
+        .unwrap()
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].login_event_id, event);
+    assert!(!entries[0].stale);
+
+    db.exec(
+        "UPDATE accounts SET journal_opted_out=true WHERE id=$1::uuid",
+        &[SELLER],
+    )
+    .await;
+    let opted_out = login_reader(&db).history(id(SELLER)).await;
+    db.close().await;
+    assert!(matches!(opted_out, Err(crate::logins::Error::Conflict)));
+    assert!(
+        issuance_free,
+        "login history held issuance while waiting for restore"
+    );
+    account_free.expect("login history held the account while waiting for restore");
 }
 
 #[tokio::test]
@@ -1979,7 +2105,7 @@ async fn round3_journal_admission_waits_for_restore_before_publication() {
         .await
         .unwrap();
     let available: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-        .bind(ISSUANCE_LOCK)
+        .bind(22_005_160_000_i64)
         .fetch_one(&mut *disposition)
         .await
         .unwrap();
@@ -3476,6 +3602,48 @@ async fn collection_evidence_requires_current_ownership_and_valid_character_id()
         Err(Error::Invalid)
     ));
 
+    let uncustodied = Uuid::now_v7();
+    db.character(BUYER, &uncustodied.to_string(), WORLD).await;
+    assert!(matches!(
+        read(other, uncustodied).await,
+        Err(Error::Unavailable)
+    ));
+
+    db.exec(
+        "DELETE FROM account_character_snapshots WHERE account_id=$1::uuid",
+        &[BUYER],
+    )
+    .await;
+    assert!(matches!(
+        read(other, character).await,
+        Err(Error::Unavailable)
+    ));
+    assert!(matches!(
+        read(other, Uuid::now_v7()).await,
+        Err(Error::Unavailable)
+    ));
+    // None of the IDs can be classified without a current account snapshot.
+    assert!(matches!(
+        read(other, uncustodied).await,
+        Err(Error::Unavailable)
+    ));
+
+    db.exec("UPDATE account_character_feed SET complete_through=0", &[])
+        .await;
+    assert!(matches!(
+        read(owner, Uuid::now_v7()).await,
+        Err(Error::Unavailable)
+    ));
+    assert!(matches!(
+        read(owner, character).await,
+        Err(Error::Unavailable)
+    ));
+    db.exec(
+        "UPDATE account_character_feed SET complete_through=observed_at",
+        &[],
+    )
+    .await;
+
     db.pending_transfer(CHARACTER).await;
     assert!(matches!(
         read(owner, character).await,
@@ -3558,7 +3726,36 @@ async fn hunt_journal_reads_only_the_complete_owner_prefix() {
         .replace("1793836830", &(end - 30).to_string());
     assert_eq!(publish_segment(&app, &drop).await, StatusCode::OK);
     assert_eq!(publish_segment(&app, &segment).await, StatusCode::OK);
-    let hunts = read(account).await.unwrap();
+    let mut heartbeat = db.pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *heartbeat)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE account_character_feed SET complete_through=complete_through WHERE id=1")
+        .execute(&mut *heartbeat)
+        .await
+        .unwrap();
+    let pending_read = tokio::spawn(read(account));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                 WHERE wait_event_type='Lock' AND $1=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the hunt read did not reach the ownership feed lock");
+    heartbeat.commit().await.unwrap();
+    let hunts = pending_read.await.unwrap().unwrap();
     let [hunt] = hunts.as_slice() else {
         panic!("one completed hunt expected")
     };

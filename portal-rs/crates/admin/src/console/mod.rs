@@ -34,6 +34,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
+use oteryn_ui::panels::{self, Panel};
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use sqlx::PgPool;
@@ -115,6 +116,10 @@ pub enum Error {
     Denied,
     #[error("invalid query")]
     Invalid,
+    #[error("query cannot be retried in its current state")]
+    RetryConflict,
+    #[error("query requires a retry")]
+    Retryable(Uuid, QueryStatus, String),
     #[error("Game read refused")]
     Read(GameReadError),
     #[error("channel unavailable")]
@@ -146,6 +151,7 @@ impl IntoResponse for Error {
         match self {
             Self::Denied => StatusCode::FORBIDDEN,
             Self::Invalid => StatusCode::BAD_REQUEST,
+            Self::RetryConflict => StatusCode::CONFLICT,
             Self::Read(error) => {
                 return locale::error_page("en", error.status(), text("en", error.key()));
             }
@@ -326,6 +332,7 @@ pub enum QueryStatus {
     ReadError(GameReadError),
     Expired,
     Cancelled,
+    Superseded,
 }
 impl QueryStatus {
     fn key(self) -> &'static str {
@@ -338,6 +345,7 @@ impl QueryStatus {
             Self::ReadError(error) => error.key(),
             Self::Expired => "expired",
             Self::Cancelled => "cancelled",
+            Self::Superseded => "superseded",
         }
     }
 }
@@ -421,9 +429,52 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
         pool,
     })
 }
+async fn navigation<P: Permissions>(
+    permissions: &P,
+    context: CheckContext,
+    language: &str,
+) -> Vec<panels::Link> {
+    let mut registry = panels::Registry::default();
+    for &(route, label, permission, operation) in rbac::GM_PANEL_SECTIONS {
+        registry.register(
+            permissions.check(context, operation).await.is_ok(),
+            panels::Entry {
+                panel: Panel::Gm,
+                route,
+                label,
+                permission: panels::Permission::Staff(permission.as_str()),
+            },
+        );
+    }
+    registry.links(Panel::Gm, language, |_| true)
+}
+
+async fn landing<P: Permissions, C: Channel>(
+    State(s): State<Arc<Console<P, C>>>,
+    Extension(context): Extension<CheckContext>,
+    headers: HeaderMap,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
+    Query(q): Query<Selection>,
+) -> Result<Response, Error> {
+    if !s.enabled {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    q.validate()?;
+    s.permissions.navigation(context).await?;
+    let links = navigation(
+        &s.permissions,
+        context,
+        lang(&headers, chrome.as_deref(), &q),
+    )
+    .await;
+    let first = links.first().ok_or(Error::Denied)?;
+    Ok(Redirect::to(&first.url).into_response())
+}
+
 /// Embedders must wrap these routes with web::guarded (trusted staff context + CSRF).
 fn routes<P: Permissions, C: Channel>(console: Console<P, C>) -> Router {
     Router::new()
+        .route("/console", get(landing::<P, C>))
         .route(
             "/console/dashboard",
             get(dashboard_page::<P, C>).post(submit::<P, C>),
@@ -460,6 +511,21 @@ pub fn router<P: Permissions, C: Channel, I: web::StaffSession, A: AccountStateR
     )
     .route_layer(axum::middleware::from_fn(locale::response_language))
 }
+
+fn lang(
+    headers: &HeaderMap,
+    chrome: Option<&oteryn_ui::Chrome>,
+    selection: &Selection,
+) -> &'static str {
+    match selection.lang.as_deref() {
+        Some("pl") => "pl",
+        Some("en") => "en",
+        _ if chrome.is_some_and(|chrome| chrome.lang == "en") => "en",
+        _ if chrome.is_some_and(|chrome| chrome.lang == "pl") => "pl",
+        _ => oteryn_web::negotiate(headers).code(),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {
@@ -532,7 +598,8 @@ struct Page {
     lang: &'static str,
     language_label: String,
     title: String,
-    nav: Vec<(String, String)>,
+    nav: Vec<panels::Link>,
+    nav_label: String,
     sections: Vec<Section>,
     source_label: String,
     freshness_label: String,
@@ -554,7 +621,7 @@ async fn render<P: Permissions, C: Channel>(
     s: Arc<Console<P, C>>,
     context: CheckContext,
     session: BrowserSession,
-    headers: HeaderMap,
+    language: &'static str,
     q: Selection,
     operations: &[Operation],
 ) -> Result<Response, Error> {
@@ -562,7 +629,6 @@ async fn render<P: Permissions, C: Channel>(
         return Ok(StatusCode::NOT_FOUND.into_response());
     }
     q.validate()?;
-    let language = locale::select(q.lang.as_deref(), &headers).ok_or(Error::Invalid)?;
     if q.target.is_some()
         && !operations
             .iter()
@@ -576,14 +642,8 @@ async fn render<P: Permissions, C: Channel>(
         ));
     }
     s.permissions.navigation(context).await?;
-    let mut allowed = true;
     for op in operations {
-        if s.permissions.check(context, *op).await.is_err() {
-            allowed = false;
-        }
-    }
-    if !allowed && (q.agent.is_some() || q.target.is_some() || q.request.is_some()) {
-        return Err(Error::Denied);
+        s.permissions.check(context, *op).await?;
     }
     let mut sections = Vec::new();
     for op in operations {
@@ -597,8 +657,7 @@ async fn render<P: Permissions, C: Channel>(
             operation: op.name(),
             can_query: false,
         };
-        if allowed
-            && let Some(agent) = &q.agent
+        if let Some(agent) = &q.agent
             && let Ok(view) = s
                 .channel
                 .read(context.account, agent, *op, q.target.as_deref(), q.request)
@@ -655,7 +714,7 @@ async fn render<P: Permissions, C: Channel>(
         }
         sections.push(section);
     }
-    if allowed && operations.contains(&Operation::Overview) {
+    if operations.contains(&Operation::Overview) {
         let auth = rbac::Authorizer::new(
             s.pool.clone(),
             web::PortalIdentity::configured(s.pool.clone()),
@@ -667,28 +726,25 @@ async fn render<P: Permissions, C: Channel>(
         {
             sections.push(dashboard::section(&s.pool, language).await);
         }
-        sections.push(alerts::section(&s.pool, language).await);
-        sections.push(character_creation::section(&s.pool, language).await);
-    }
-    let mut nav = Vec::new();
-    for op in [
-        Operation::Overview,
-        Operation::Worlds,
-        Operation::Nodes,
-        Operation::Database,
-    ] {
-        if s.permissions.check(context, op).await.is_ok() {
-            nav.push((
-                format!("/console/{}?lang={language}", op.page()),
-                text(language, op.title()),
-            ));
-            if matches!(op, Operation::Worlds) {
-                nav.push((
-                    format!("/admin/{language}/world-directories"),
-                    text(language, "world-directories"),
-                ));
-            }
+        if auth
+            .check(context, Permission::ReadPlayerdataBindingAlerts)
+            .await
+            .is_ok()
+        {
+            sections.push(alerts::section(&s.pool, language).await);
+            sections.push(character_creation::section(&s.pool, language).await);
         }
+    }
+    let mut nav = navigation(&s.permissions, context, language).await;
+    if s.permissions
+        .check(context, Operation::Worlds)
+        .await
+        .is_ok()
+    {
+        nav.push(panels::Link {
+            url: format!("/admin/{language}/world-directories"),
+            label: text(language, "world-directories"),
+        });
     }
     let op = operations[0];
     let path = format!("/console/{}", op.page());
@@ -712,6 +768,7 @@ async fn render<P: Permissions, C: Channel>(
         language_label: text(language, "language"),
         title: text(language, op.page()),
         nav,
+        nav_label: oteryn_ui::text(language, Panel::Gm.label()),
         sections,
         source_label: text(language, "source"),
         freshness_label: text(language, "freshness"),
@@ -737,6 +794,7 @@ macro_rules! page_handler {
             Extension(context): Extension<CheckContext>,
             Extension(session): Extension<BrowserSession>,
             headers: HeaderMap,
+            chrome: Option<Extension<oteryn_ui::Chrome>>,
             Query(mut q): Query<Selection>,
         ) -> Result<Response, Error> {
             if q.agent.as_deref() == Some("") {
@@ -746,7 +804,8 @@ macro_rules! page_handler {
                 q.target = None;
             }
             let op = if q.target.is_some() { $detail } else { $base };
-            render(s, context, session, headers, q, &[op]).await
+            let language = lang(&headers, chrome.as_deref(), &q);
+            render(s, context, session, language, q, &[op]).await
         }
     };
 }
@@ -758,6 +817,7 @@ async fn database_page<P: Permissions, C: Channel>(
     Extension(context): Extension<CheckContext>,
     Extension(session): Extension<BrowserSession>,
     headers: HeaderMap,
+    chrome: Option<Extension<oteryn_ui::Chrome>>,
     Query(mut q): Query<Selection>,
 ) -> Result<Response, Error> {
     if q.agent.as_deref() == Some("") {
@@ -770,7 +830,7 @@ async fn database_page<P: Permissions, C: Channel>(
         s,
         context,
         session,
-        headers,
+        lang(&headers, chrome.as_deref(), &q),
         q,
         &[Operation::Database, Operation::Migrations],
     )
@@ -846,3 +906,5 @@ async fn submit<P: Permissions, C: Channel>(
 #[cfg(test)]
 #[path = "dashboard_tests.rs"]
 mod tests;
+
+pub mod enforcement;

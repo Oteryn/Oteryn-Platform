@@ -1777,18 +1777,41 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
             .status(),
         StatusCode::BAD_REQUEST
     );
-    let public_post = || {
+    let public_post = |csrf: &str| {
         HttpRequest::post(format!("/en/account/characters/{c}/services"))
             .header("origin", "https://portal.example.test")
             .header("content-type", "application/x-www-form-urlencoded")
             .header("cookie", format!("__Host-oteryn_session={token}"))
-            .body(Body::from(fields(&csrf)))
+            .body(Body::from(fields(csrf)))
             .unwrap()
     };
+    let disabled = Services::new(db.pool.clone(), Settings::default());
+    assert_eq!(
+        browser::show_with(
+            &disabled,
+            Some(a),
+            &c.to_string(),
+            "en",
+            csrf.to_owned(),
+            false
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(
         public_app
             .clone()
-            .oneshot(public_post())
+            .oneshot(public_post(&"0".repeat(64)))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        public_app
+            .clone()
+            .oneshot(public_post(&csrf))
             .await
             .unwrap()
             .status(),
@@ -1812,7 +1835,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     assert_eq!(qualified.status(), StatusCode::OK);
     let html = to_bytes(qualified.into_body(), 65536).await.unwrap();
     assert!(String::from_utf8_lossy(&html).contains("name=\"accepted_price\""));
-    let no_sudo = browser::show_with(&s, Some(a), &character, "en", csrf.clone(), false).await;
+    let no_sudo = browser::show_with(&s, Some(a), &c.to_string(), "en", csrf.clone(), false).await;
     assert_eq!(no_sudo.status(), StatusCode::OK);
     let html = to_bytes(no_sudo.into_body(), 65536).await.unwrap();
     assert!(!String::from_utf8_lossy(&html).contains("name=\"accepted_price\""));
@@ -1822,7 +1845,15 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     assert_eq!(
         public_app
             .clone()
-            .oneshot(public_post())
+            .oneshot(public_post(&csrf))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(post(fields(&csrf)))
             .await
             .unwrap()
             .status(),
@@ -1836,7 +1867,15 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     assert_eq!(
         public_app
             .clone()
-            .oneshot(public_post())
+            .oneshot(public_post(&csrf))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(post(fields(&csrf)))
             .await
             .unwrap()
             .status(),
@@ -1865,7 +1904,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     assert_eq!(
         public_app
             .clone()
-            .oneshot(public_post())
+            .oneshot(public_post(&csrf))
             .await
             .unwrap()
             .status(),
@@ -1881,7 +1920,37 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
         )
         .await
         .unwrap();
-    s.receive(receipt(&cmd, true, 3).as_bytes()).await.unwrap();
+    for (committed, labels) in [
+        (
+            false,
+            [
+                ("en", "Pending game confirmation"),
+                ("pl", "Oczekuje na potwierdzenie gry"),
+            ],
+        ),
+        (
+            true,
+            [
+                ("en", "Confirmed by the game"),
+                ("pl", "Potwierdzone przez grę"),
+            ],
+        ),
+    ] {
+        if committed {
+            s.receive(receipt(&cmd, true, 3).as_bytes()).await.unwrap();
+        }
+        for (lang, label) in labels {
+            let response =
+                super::browser::show_with(&s, Some(a), &character, lang, csrf.clone(), false).await;
+            assert_eq!(response.status(), StatusCode::OK, "{lang}");
+            let html = to_bytes(response.into_body(), 65_536).await.unwrap();
+            let html = std::str::from_utf8(&html).unwrap();
+            assert!(
+                html.contains(&format!("{}: {label}", cmd.operation_id)),
+                "{lang}"
+            );
+        }
+    }
     assert_eq!(balance(&s, a).await, (30, 0));
     let page = public_app
         .clone()
@@ -1939,7 +2008,7 @@ async fn postgres_browser_owner_forms_csrf_recent_auth_and_actor_to_receipt() {
     assert_eq!(
         public_app
             .clone()
-            .oneshot(public_post())
+            .oneshot(public_post(&csrf))
             .await
             .unwrap()
             .status(),

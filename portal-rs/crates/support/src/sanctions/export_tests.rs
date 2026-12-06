@@ -340,7 +340,7 @@ async fn sanction_export_paging_cursor_stable() -> TestResult {
 #[tokio::test]
 async fn sanction_export_revision_on_revoke_and_appeal() -> TestResult {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
-    let Some(db) = Database::new().await? else {
+    let Some(db) = Database::open(true).await? else {
         return Ok(());
     };
     let id = db.add("suspension", "Public suspension").await?;

@@ -1,4 +1,4 @@
-import { exportOptions, login, logout, submit, mailLink, password, seedPasswordRange, selectSignupCharacter, waitForLoginBudget } from '../helpers.mjs';
+import { exportOptions, login, logout, submit, mailLink, seedPasswordRange, selectSignupCharacter, waitForLoginBudget } from '../helpers.mjs';
 import { enrollMfa, unique } from '../staff-rbac-helpers.mjs';
 import { after, before, digest, expect, formPost, one, redirected, sweep, test, text } from './fixtures.mjs';
 
@@ -189,8 +189,7 @@ test('remembered browser device stops satisfying MFA after its deadline', async 
 for (const expired of [false, true]) {
   test(`verification link ${expired ? 'refuses a stale confirmation after expiry' : 'accepts a live confirmation before expiry'}`, async ({ page, lang, db }) => {
     const email = `expiry-${crypto.randomUUID()}@local.test`;
-    const pass = password();
-    await seedPasswordRange(pass);
+    const pass = await seedPasswordRange('signup');
     expect((await page.goto(`/${lang}/register`)).status()).toBe(200);
     await page.locator('[name=work_token]').waitFor({ state: 'attached' });
     await selectSignupCharacter(page);
@@ -249,8 +248,7 @@ for (const expired of [false, true]) {
 for (const expired of [false, true]) {
   test(`password reset ${expired ? 'refuses' : 'consumes'} a link at its deadline`, async ({ page, lang, db, seed }) => {
     const account = await seed();
-    const next = password();
-    await seedPasswordRange(next);
+    const next = await seedPasswordRange('changed');
     await page.goto(`/${lang}/forgot-password`);
     await submit(page, 'main form', { email: account.email });
     const link = await mailLink(page, account.email, /https:\/\/localhost:18443\/(?:pl|en)\/reset-password\/[a-f0-9]+/);

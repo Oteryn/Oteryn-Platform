@@ -66,7 +66,8 @@ impl JournalLoginAuthority {
         character: Option<Uuid>,
         feed: Option<&LiveFeed>,
     ) -> Result<Option<Cut>, Error> {
-        // Account (hierarchy level 3) precedes the shared issuance fence.
+        // Watermark promotion already holds these fences through admission.
+        // Standalone history reads acquire them before loading the feed.
         shared_restore_fence(tx).await?;
         account(tx, account_id).await?;
         shared_issuance_fence(tx).await?;
@@ -485,8 +486,9 @@ impl CollectionEvidence {
         shared_issuance_fence(tx).await?;
         let restored = restore_generation(tx).await?;
         let feed = live_feed(tx).await?;
-        let cut = listed_collection_cut(tx, actor, character, &feed).await?;
         let epoch = account_epoch_with_feed(tx, actor, &feed).await?;
+        require_listed_collection_character(tx, actor, character).await?;
+        let cut = collection_cut(tx, actor, character, &feed).await?;
         if source.is_empty() {
             return Err(Error::Unavailable);
         }
@@ -596,8 +598,9 @@ impl CollectionEvidence {
         shared_issuance_fence(&mut tx).await?;
         let restored = restore_generation(&mut tx).await?;
         let feed = live_feed(&mut tx).await?;
-        let cut = listed_collection_cut(&mut tx, actor, character, &feed).await?;
         let epoch = account_epoch_with_feed(&mut tx, actor, &feed).await?;
+        require_listed_collection_character(&mut tx, actor, character).await?;
+        let cut = collection_cut(&mut tx, actor, character, &feed).await?;
         let mut scope = Scope {
             authority: inventory_source.to_owned(),
             account: actor.to_string(),
@@ -656,13 +659,15 @@ async fn collection_account(db: &mut PgConnection, actor: Uuid) -> Result<(), Er
     Ok(())
 }
 
-async fn listed_collection_cut(
+async fn require_listed_collection_character(
     db: &mut PgConnection,
     actor: Uuid,
     character: Uuid,
-    feed: &LiveFeed,
-) -> Result<OwnershipCut, Error> {
-    // Unknown and foreign IDs have the same response.
+) -> Result<(), Error> {
+    // G-11 (accepted rev. 4), §7: "A valid source empty baseline is distinct from unavailable."
+    // Collection's HTTP contract assigns 403 to refusals and 503 to unavailable sources.
+    // Both callers prove the roster current under the feed lock before treating absence as
+    // denial. A listed character still requires its independent custody cut (G-11 §8).
     let listed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM account_characters WHERE account_id=$1 AND character_id=$2)",
     )
@@ -673,7 +678,7 @@ async fn listed_collection_cut(
     if !listed {
         return Err(Error::Denied);
     }
-    collection_cut(db, actor, character, feed).await
+    Ok(())
 }
 
 async fn collection_cut(

@@ -237,6 +237,7 @@ test('two workers deliver one referral invitation and the recipient opens it', a
   const lang = info.project.metadata.locale;
   const inviter = await seededPlayer(page, lang);
   const email = inviter.email.replace('outbox-', 'referral-');
+  const [{ enabled }] = await query('SELECT enabled FROM referral_campaign_settings WHERE singleton');
   const delivered = [];
   let held = false;
   let releaseInvitation;
@@ -314,8 +315,11 @@ test('two workers deliver one referral invitation and the recipient opens it', a
     await expect(landing).toHaveURL(new RegExp(`/${lang}/register$`));
   } finally {
     releaseInvitation?.();
-    await recipient.close();
-    await close(sink);
-    await query('UPDATE referral_campaign_settings SET enabled=false WHERE singleton');
+    try {
+      await recipient.close();
+      await close(sink);
+    } finally {
+      await query('UPDATE referral_campaign_settings SET enabled=$1 WHERE singleton', [enabled]);
+    }
   }
 });

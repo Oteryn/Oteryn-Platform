@@ -40,6 +40,14 @@ pub fn owner_flags(on: bool) -> Flags {
     owner_policy(on).flags
 }
 
+#[cfg(test)]
+pub(super) fn owner_flags_from(
+    on: bool,
+    setting: std::result::Result<String, std::env::VarError>,
+) -> Flags {
+    owner_policy_from(on, setting).flags
+}
+
 pub(super) struct OwnerPolicy {
     pub(super) flags: Flags,
     pub(super) invalid: bool,
@@ -62,6 +70,7 @@ pub(super) fn owner_policy_from(
         enabled: on,
         ingest: on,
         public: on,
+        invalid_policy: policy.is_none(),
         ..Flags::default()
     };
     let invalid = policy.is_none();

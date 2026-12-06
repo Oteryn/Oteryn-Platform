@@ -15,17 +15,19 @@ const INVITATION_LIMIT: i64 = 50;
 
 // An administrator role requiring independent approval stays on that workflow.
 // For other staff roles the grantor must hold every permission in the role.
-const DELEGABLE_ROLES: &str = "SELECT r.id,r.key FROM roles r
+const DELEGABLE_ROLES: &str = concat!(
+    "SELECT r.id,r.key FROM roles r
     WHERE ($2::uuid IS NULL OR r.id=$2)
-      AND r.key NOT IN ('owner','platform_admin')
+      AND NOT ", super::protected_role_sql!(), "
       AND EXISTS (SELECT FROM role_permissions p WHERE p.role_id=r.id AND p.permission='admin.access')
       AND NOT EXISTS (
           SELECT FROM role_permissions requested WHERE requested.role_id=r.id
-            AND (requested.permission='admin.roles.manage' OR NOT EXISTS (
+            AND NOT EXISTS (
                 SELECT FROM account_roles ar JOIN role_permissions held ON held.role_id=ar.role_id
-                WHERE ar.account_id=$1 AND held.permission=requested.permission))
+                WHERE ar.account_id=$1 AND held.permission=requested.permission)
       )
-    ORDER BY r.key";
+    ORDER BY r.key"
+);
 
 #[derive(Debug, thiserror::Error)]
 pub enum InviteError {

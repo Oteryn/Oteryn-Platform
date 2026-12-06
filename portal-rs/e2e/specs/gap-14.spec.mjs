@@ -27,7 +27,7 @@ test('account actions are reachable and return to the correct account page', asy
   const sessions = `${prefix}/account/sessions`;
   const settings = `${prefix}/mfa`;
   const paths = [settings, `${settings}#remembered-devices`, `${prefix}/account/security/email`,
-    `${prefix}/account/passkeys`, sessions, exportAction, closurePath];
+    `${prefix}/account/passkeys/manage`, sessions, exportAction, closurePath];
   const overviewLink = page.locator('main a[href="/account"]');
   const action = path => page.locator(`main a[href="${path}"]`);
   const navigate = async (link, path) => {
@@ -64,12 +64,12 @@ test('account actions are reachable and return to the correct account page', asy
     await navigate(overviewLink, overview);
   }
 
-  const confirmation = await page.goto(exportPath);
-  expect(confirmation.status()).toBe(403);
+  const confirmation = await page.request.get(exportPath, {maxRedirects: 0});
+  expect(confirmation.status()).toBe(303);
+  expect(confirmation.headers().location).toBe(sudo('export'));
   expect(confirmation.headers()['cache-control']).toContain('no-store');
-  await expect(action(sudo('export'))).toBeVisible();
-  await expect(page.locator('main form')).toHaveCount(0);
-  await navigate(overviewLink, overview);
+  expect(confirmation.headers()['content-disposition']).toBeUndefined();
+  expect(await confirmation.text()).not.toContain('<form');
   await navigate(action(exportAction), sudo('export'));
   const invalid = await page.request.get(`${prefix}/account/sudo?return_to=https://example.invalid`, {maxRedirects: 0});
   expect(invalid.status()).toBe(400);
@@ -111,7 +111,7 @@ test('security actions update the signed-in account and provide a way back', asy
   await page.goto('/account');
   const clickAction = path => page.locator(`main a[href="${path}"]`).click();
   const overview = () => clickAction('/account');
-  const passkeys = `/${lang}/account/passkeys`;
+  const passkeys = `/${lang}/account/passkeys/manage`;
   const loginPath = `/${lang}/login`;
   const mfa = `/${lang}/mfa`;
 

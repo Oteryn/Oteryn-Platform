@@ -1,32 +1,44 @@
 import {test,expect} from '../fixtures.mjs';
 import {routeRows as rows, routeCase} from '../matrix.mjs';
-import {register,login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
+import {login,csrfRejected,pool,waitForWikiBudget} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
-import {actor, listing} from '../game-sim-helpers.mjs';
+import {requestSource} from '../gameapi-helpers.mjs';
+import {actor, listing, publishFixturePortfolio} from '../game-sim-helpers.mjs';
 import {query, seededAccount, seededStaff} from '../staff-rbac-helpers.mjs';
 export const sample=(route,lang)=>route.replaceAll('{lang}',lang).replaceAll('{kind}',route.includes('stats/rankings')?'yesterday':route.includes('rankings')?'experience':'items').replaceAll('{tab}','experience').replaceAll('{slug}',route.startsWith('/admin/pages/')?'rules':'missing-e2e').replaceAll('{action}','approve').replace(/\{(?:floor|zoom|x|y)\}/g,'0').replace(/\{(?:name|slug|key|family|channel|filename|\*target|\*rest)\}/g,'missing-e2e').replace(/\{[^}]+\}/g,'019a541b-a000-7000-8000-000000000001');
 // One test per route: let the shards split this file by test, not as one block.
 test.describe.configure({mode:'parallel'});
-let cookies,account,staffCookies;
-test.beforeAll(async({browser},info)=>{
- const context=await browser.newContext({ignoreHTTPSErrors:true,baseURL:process.env.PORTAL_E2E_ORIGIN||'https://localhost:18443',locale:info.project.metadata.locale,viewport:info.project.use.viewport});
- const page=await context.newPage();account=await register(page,info.project.metadata.locale);await login(page,info.project.metadata.locale,account);cookies=await context.cookies();await context.close();
-});
-for(const row of rows)test(routeCase(row),async({page,context,browser},info)=>{
+const seen = new Set();
+for (const row of rows) {
+ const title = routeCase(row);
+ if (seen.has(title)) throw new Error('Duplicate route expectation: ' + title);
+ seen.add(title);
+ test(title, async ({page, browser}, info) => verify(row, page, browser, info));
+}
+
+async function verify(row, page, browser, info) {
  const lang=info.project.metadata.locale;
- if(row.actor==='staff') {
-   if (!staffCookies) {
-     await seededStaff(page, lang, 'platform_admin');
-     staffCookies = await context.cookies();
-   } else {
-     await context.addCookies(staffCookies);
-   }
- } else if (row.actor === 'player') {
-   await context.addCookies(cookies);
- } else {
-   expect(row.actor).toBe('anonymous');
+ if (row.route === '/oauth/authorize' || row.route === '/oauth/token') {
+   // OAuth and sign-in share a source budget. Reserve a source per OAuth route and project.
+   await page.context().setExtraHTTPHeaders(requestSource(info, row.route === '/oauth/authorize' ? 15 : 16));
  }
- let target=sample(row.route,lang);
+ const gmRoute=row.actor==='game_master_senior';
+ const playerRoute=row.actor==='player'||row.actor==='owner';
+ const account=row.actor==='staff'||gmRoute
+   ? await seededStaff(page, lang, gmRoute ? row.actor : 'platform_admin')
+   : playerRoute ? await seededAccount(lang) : undefined;
+ if(playerRoute) await login(page,lang,account);
+ const disabled=row.disabled && process.env[row.disabled.flag]==='false';
+ const expectedStatus=disabled ? row.disabled.status : row.status;
+ let target=sample(row.route,lang)+(gmRoute?`?lang=${lang}`:'');
+ if (row.crate === 'wiki' && row.method === 'GET' && expectedStatus === 503
+     && ['/wiki', '/{lang}/wiki'].includes(row.route)) {
+   // Select the Game catalogue explicitly. Published editorial guides can
+   // keep the mixed index available while its catalogue is cold.
+   target += '?kind=items';
+ }
+ const redirect = disabled ? undefined : row.redirect;
+
  if (row.route==='/admin/control/step-up' && row.method==='GET') {
    expect((await page.request.get(target)).status()).toBe(422);
    target+='?request_id=019a541b-a000-7000-8000-000000000001';
@@ -34,20 +46,15 @@ for(const row of rows)test(routeCase(row),async({page,context,browser},info)=>{
  if (row.route==='/atlas/tiles/{version}/{floor}/{zoom}/{x}/{y}') {
    target=`/atlas/tiles/${'0'.repeat(40)}/7/1/0/0.webp`;
  }
- if (row.route.endsWith('/account/characters/{name}/profile') || row.route.includes('/collection/{character}')) {
+ if (row.method === 'GET' && row.route.includes('/collection/{character}')) {
+   // The tested account needs a current roster to prove the sampled ID is absent.
+   await publishFixturePortfolio(account.id);
+ }
+ if (row.route.endsWith('/account/characters/{name}/profile')) {
    // Keep the ownership feed current with a portfolio on a separate fixture account;
    // a shard may run this file before any other spec publishes one.
    const owner = await seededAccount(lang);
-   const [portfolio] = await query(
-     "SELECT uuidv7() AS character_id, id AS world_id FROM world_status WHERE name='Local Bazaar World'",
-   );
-   expect(portfolio, 'the fixture world is present').toBeDefined();
-   const publication = await fetch(`${process.env.PORTAL_E2E_GAME_CLOSURE_CONTROL_URL}/portfolio`, {
-     method: 'POST',
-     headers: {'content-type': 'application/json'},
-     body: JSON.stringify({account_id: owner.id, ...portfolio}),
-   });
-   expect(publication.status, 'ownership fixture is published').toBe(200);
+   await publishFixturePortfolio(owner.id);
  }
  if (row.route==='/{lang}/account/bazaar/{listing}/report') {
    // The moderation route accepts reports on visible active listings from non-owners.
@@ -67,7 +74,7 @@ for(const row of rows)test(routeCase(row),async({page,context,browser},info)=>{
  page.on('console',m=>{
    if(m.type()!=='error')return;
    const expected=documentPath;
-   if(new URL(m.location().url||'https://localhost/').pathname===expected&&m.text()===`Failed to load resource: the server responded with a status of ${row.status} (${({400:'Bad Request',401:'Unauthorized',403:'Forbidden',404:'Not Found',422:'Unprocessable Entity',503:'Service Unavailable'})[row.status]})`)return;
+   if(new URL(m.location().url||'https://localhost/').pathname===expected&&m.text()===`Failed to load resource: the server responded with a status of ${expectedStatus} (${({400:'Bad Request',401:'Unauthorized',403:'Forbidden',404:'Not Found',422:'Unprocessable Entity',503:'Service Unavailable'})[expectedStatus]})`)return;
    errors.push(m.text());
  });
  if (row.method === 'GET') await waitForWikiBudget(target, 2);
@@ -81,14 +88,25 @@ for(const row of rows)test(routeCase(row),async({page,context,browser},info)=>{
    }, {timeout: 65_000, intervals: [1000]}).toBeLessThanOrEqual(7);
  }
  const response=await page.request.fetch(target,{method:row.method,headers:{accept:'text/html',origin:'https://localhost:18443','accept-language':lang},...(row.method==='GET'?{}:{form:row.route==='/oauth/token'?{client_id:'e2e-local'}:{}})});
- expect(response.status(),`${target}: ${row.reason}`).toBe(row.status);
- if(row.status===503)expect(response.headers()['cache-control']).toContain('no-store');
+ expect(response.status(),`${target}: ${row.reason}`).toBe(expectedStatus);
+ if(expectedStatus===503)expect(response.headers()['cache-control']).toContain('no-store');
  documentPath=new URL(response.url()).pathname;
+ if (row.method === 'GET' && (row.exactPath || (row.actor === 'staff' || gmRoute))) {
+   expect(documentPath, 'terminal route').toBe(new URL(redirect ? sample(redirect, lang) : target, response.url()).pathname);
+ }
  const text=await response.text();
  if(row.method==='GET'&&response.headers()['content-type']?.startsWith('text/html')&&/<html[\s>]/i.test(text)) {
-   expect((await page.goto(target)).status()).toBe(row.status);
+   expect((await page.goto(target)).status()).toBe(expectedStatus);
+   if (row.route === '/{lang}/account/privacy/export') {
+     expect(new URL(page.url()).pathname).toBe('/'+lang+'/account/sudo');
+     expect(new URL(page.url()).searchParams.get('return_to')).toBe('export');
+   }
    expect(new URL(page.url()).pathname).toBe(documentPath);
-   await assertShell(page,{status:row.status});
+   if (expectedStatus === 404 && row.route.endsWith('/services')) {
+     await expect(page.locator('main h1')).toHaveText(lang === 'pl' ? 'Nie znaleziono strony' : 'Page not found');
+     await expect(page.locator('main form')).toHaveCount(0);
+   }
+   await assertShell(page,{status:expectedStatus});
  }
  if(row.route==='/oauth/token') {
    const anonymousClient=await page.request.post(target,{form:{}});
@@ -117,4 +135,4 @@ for(const row of rows)test(routeCase(row),async({page,context,browser},info)=>{
  }
  expect(errors).toEqual([]);
  await info.attach('route-coverage',{body:JSON.stringify({route:row.route,crate:row.crate,actor:row.actor,method:row.method,profile:process.env.PORTAL_E2E_MATRIX_PROFILE,status:response.status(),reason:row.reason}),contentType:'application/json'});
-});
+}

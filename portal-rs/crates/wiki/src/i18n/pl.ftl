@@ -35,9 +35,9 @@ archived = Zarchiwizowany
 older = Starsze wersje
 entity-key = Powiązanie z encją
 entity-key-hint = Wpisz dokładny typ:klucz ze ścieżki encji. Pozostaw puste, aby usunąć powiązanie.
-
-game-evidence = Stan danych z gry
-invalid-entity-key = Powiązanie musi zawierać typ encji z wiki i poprawny klucz, na przykład items:100.
 binding-choice-required = Przed przywróceniem tej wersji wybierz powiązanie z encją.
 historical-entity-key = Powiązanie tej wersji z encją (pozostaw puste, aby je usunąć)
 confirm-historical-binding = Potwierdź wybrane powiązanie.
+
+game-evidence = Stan danych z gry
+invalid-entity-key = Powiązanie musi zawierać typ encji z wiki i poprawny klucz, na przykład items:100.

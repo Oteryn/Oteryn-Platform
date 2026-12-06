@@ -17,10 +17,13 @@ use std::{future::Future, sync::Arc};
 pub struct Flags {
     pub console: bool,
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Error {
     Denied,
     BadInput,
+    Conflict,
+    Retryable(uuid::Uuid, super::QueryStatus, String),
+    SanctionsUnavailable,
     Unavailable,
     Read(super::GameReadError, &'static str),
 }
@@ -28,6 +31,10 @@ impl Error {
     fn from_query(error: super::Error, lang: &'static str) -> Self {
         match error {
             super::Error::Read(error) => Self::Read(error, lang),
+            super::Error::RetryConflict => Self::Conflict,
+            super::Error::Retryable(request, status, world) => {
+                Self::Retryable(request, status, world)
+            }
             _ => Self::Unavailable,
         }
     }
@@ -37,7 +44,10 @@ impl IntoResponse for Error {
         match self {
             Self::Denied => StatusCode::FORBIDDEN,
             Self::BadInput => StatusCode::BAD_REQUEST,
-            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Conflict => StatusCode::CONFLICT,
+            Self::Unavailable | Self::SanctionsUnavailable | Self::Retryable(..) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::Read(error, lang) => {
                 return super::locale::error_page(lang, error.status(), tr(lang, error.key()));
             }
@@ -122,6 +132,15 @@ pub trait Backend: Clone + Send + Sync + 'static {
         input: &super::players::Input,
         operation: &'static str,
     ) -> impl Future<Output = Result<Option<super::players::Snapshot>, Error>> + Send;
+    fn retry_player_query(
+        &self,
+        _: CheckContext,
+        _: &super::players::Input,
+        _: &'static str,
+        _: uuid::Uuid,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        async { Err(Error::Denied) }
+    }
     fn ledger(
         &self,
         actor: CheckContext,
@@ -132,6 +151,7 @@ pub trait Backend: Clone + Send + Sync + 'static {
         &self,
         actor: CheckContext,
     ) -> impl Future<Output = Result<Option<Vec<Policy>>, Error>> + Send;
+    /// Return pending previews qualified for the reviewer and their current target owner.
     fn approvals(
         &self,
         actor: CheckContext,
@@ -181,6 +201,7 @@ pub struct StoredMetadata<A> {
     auth: crate::rbac::Authorizer<A>,
     store: crate::control::Store,
     channel: Option<super::StoredChannel>,
+    character_projection: oteryn_characters::lcfa::Projection,
     session: Option<oteryn_web::session::BrowserSession>,
 }
 impl<A: crate::rbac::AccountStateReader> StoredMetadata<A> {
@@ -198,10 +219,83 @@ impl<A: crate::rbac::AccountStateReader> StoredMetadata<A> {
                     deploy: false,
                 },
             ),
+            character_projection: oteryn_characters::lcfa::Projection::new(
+                pool.clone(),
+                oteryn_characters::overview::configured_projection(),
+                Arc::new(oteryn_characters::overview::Accounts(pool.clone())),
+            ),
             store: crate::control::Store::new(pool, config),
             channel: None,
             session: None,
         }
+    }
+}
+impl<A: crate::rbac::AccountStateReader + Clone + 'static> StoredMetadata<A> {
+    async fn player_query(
+        &self,
+        actor: CheckContext,
+        input: &super::players::Input,
+        operation: &'static str,
+        retry: Option<uuid::Uuid>,
+    ) -> Result<Option<super::players::Snapshot>, Error> {
+        input.validate()?;
+        match operation {
+            "player.search" if input.q.is_some() => (),
+            "player.character.get" | "player.inventory.get" | "sanction.list"
+                if input.character.is_some() => {}
+            _ => return Err(Error::BadInput),
+        }
+        let permission = if operation == "sanction.list" {
+            "game.sanction.read"
+        } else {
+            "game.player.read"
+        };
+        if !self.permitted(actor, permission).await {
+            return Err(Error::Denied);
+        }
+        let Some(channel) = &self.channel else {
+            return Err(Error::Unavailable);
+        };
+        let params = match operation {
+            "player.search" => serde_json::json!({"limit":100,"name_prefix":input.q}),
+            "player.inventory.get" | "sanction.list" => serde_json::json!({"limit":100}),
+            _ => serde_json::json!({}),
+        };
+        let lang = language(input.lang.as_deref())?;
+        let Some((request_id, observed_at, value)) = channel
+            .snapshot(
+                actor,
+                super::stored::SnapshotAdmission {
+                    session: self.session.as_ref(),
+                    retry,
+                },
+                operation,
+                permission,
+                Some(input),
+                params,
+            )
+            .await
+            .map_err(|error| Error::from_query(error, lang))?
+        else {
+            return Ok(None);
+        };
+        let snapshot = super::projection::snapshot(
+            operation,
+            request_id,
+            observed_at,
+            input.character.as_deref(),
+            &value,
+        )?;
+        if operation == "sanction.list" {
+            super::projection::verify_sanction_account(
+                &self.character_projection,
+                input.character.as_deref().ok_or(Error::BadInput)?,
+                &snapshot.observed_at,
+                &value,
+            )
+            .await?;
+        }
+        Ok(Some(snapshot))
     }
 }
 impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMetadata<A> {
@@ -241,57 +335,28 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                     && op.kind == crate::control::Kind::Query
             })
     }
+
     async fn players(
         &self,
         actor: CheckContext,
         input: &super::players::Input,
         operation: &'static str,
     ) -> Result<Option<super::players::Snapshot>, Error> {
-        input.validate()?;
-        match operation {
-            "player.search" if input.q.is_some() => (),
-            "player.character.get" | "player.inventory.get" | "sanction.list"
-                if input.character.is_some() => {}
-            _ => return Err(Error::BadInput),
-        }
-        let permission = if operation == "sanction.list" {
-            "game.sanction.read"
-        } else {
-            "game.player.read"
-        };
-        if !self.permitted(actor, permission).await {
-            return Err(Error::Denied);
-        }
-        let Some(channel) = &self.channel else {
-            return Err(Error::Unavailable);
-        };
-        let params = match operation {
-            "player.search" => serde_json::json!({"limit":100,"name_prefix":input.q}),
-            "player.inventory.get" | "sanction.list" => serde_json::json!({"limit":100}),
-            _ => serde_json::json!({}),
-        };
-        let lang = language(input.lang.as_deref())?;
-        let Some((request_id, observed_at, value)) = channel
-            .snapshot(
-                actor,
-                self.session.as_ref(),
-                operation,
-                permission,
-                Some(input),
-                params,
-            )
-            .await
-            .map_err(|error| Error::from_query(error, lang))?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(super::projection::snapshot(
-            operation,
-            request_id,
-            observed_at,
-            &value,
-        )?))
+        self.player_query(actor, input, operation, None).await
     }
+
+    async fn retry_player_query(
+        &self,
+        actor: CheckContext,
+        input: &super::players::Input,
+        operation: &'static str,
+        request: uuid::Uuid,
+    ) -> Result<(), Error> {
+        self.player_query(actor, input, operation, Some(request))
+            .await?;
+        Ok(())
+    }
+
     async fn ledger(
         &self,
         actor: CheckContext,
@@ -317,7 +382,10 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         let Some((query_id, _, value)) = channel
             .snapshot(
                 actor,
-                self.session.as_ref(),
+                super::stored::SnapshotAdmission {
+                    session: self.session.as_ref(),
+                    retry: None,
+                },
                 "admin.ledger.query",
                 "game.audit.read",
                 None,
@@ -380,7 +448,10 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         let Some((_, _, value)) = channel
             .snapshot(
                 actor,
-                self.session.as_ref(),
+                super::stored::SnapshotAdmission {
+                    session: self.session.as_ref(),
+                    retry: None,
+                },
                 "admin.policy.get",
                 "game.ops.read",
                 None,
@@ -404,6 +475,9 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
         {
             return Err(Error::Denied);
         }
+        if self.store.enabled().is_err() {
+            return Ok(None);
+        }
         let rows = sqlx::query("SELECT r.request_id,r.actor,r.operation,r.target,r.expires_at::text,p.preview_digest,p.preview,p.permission FROM admin_control_requests r JOIN admin_control_previews p ON p.id=r.request_id WHERE r.risk_class='R4' AND r.dry_run AND r.status='succeeded' AND p.requester=r.actor AND p.operation=r.operation AND EXISTS(SELECT 1 FROM admin_control_agents g WHERE g.agent_id=r.agent_id AND g.last_seen_at>clock_timestamp()-interval '30 seconds' AND g.last_seen_at<=clock_timestamp() AND (r.target->>'world_id' IS NULL OR r.target->>'world_id'=ANY(g.served_worlds)) AND (r.target->>'node_id' IS NULL OR r.target->>'node_id'=ANY(g.served_nodes)) AND g.advertised_operations @> jsonb_build_array(jsonb_build_object('operation',r.operation,'operation_version',r.operation_version,'kind',r.kind)) AND NOT EXISTS(SELECT 1 FROM admin_control_agents other WHERE other.agent_id<>g.agent_id AND other.owner_epoch>=g.owner_epoch AND (r.target->>'world_id'=ANY(other.served_worlds) OR r.target->>'node_id'=ANY(other.served_nodes)))) AND r.expires_at>clock_timestamp() AND p.requester<>$1 AND p.created_at>clock_timestamp()-interval '30 minutes' AND NOT EXISTS(SELECT 1 FROM admin_control_approvals a WHERE a.preview_id=p.id) ORDER BY p.created_at DESC LIMIT 100")
             .bind(actor.account).fetch_all(&self.pool).await?;
         use sqlx::Row;
@@ -426,10 +500,11 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                 target: super::projection::target(&target)?,
                 expires_at: row.try_get("expires_at")?,
                 preview_digest: row.try_get("preview_digest")?,
-                preview: super::projection::preview(
+                effects: super::projection::preview(
                     &row.try_get::<serde_json::Value, _>("preview")?,
                 )
-                .ok(),
+                .ok()
+                .flatten(),
             });
         }
         Ok(Some(pending))
@@ -483,10 +558,15 @@ where
         ),
     ] {
         let page = match area {
-            "players" => Router::new().route(
-                path,
-                get(super::players::page::<B>).post(super::players::search::<B>),
-            ),
+            "players" => Router::new()
+                .route(
+                    path,
+                    get(super::players::page::<B>).post(super::players::search::<B>),
+                )
+                .route(
+                    "/admin/console/players/retry",
+                    axum::routing::post(super::players::retry::<B>),
+                ),
             "audit" => Router::new().route(path, get(super::audit::page::<B>)),
             "approvals" => Router::new().route(path, get(super::approvals::page::<B>)),
             _ => Router::new().route(path, get(page::<B>)),
@@ -521,15 +601,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     if !flags.console {
         return Ok(Router::new());
     }
-    let panel = crate::web::PanelConfig {
-        admin_panel: std::env::var("OTERYN_ADMIN_PANEL").is_ok_and(|v| v == "true"),
-        host: std::env::var("OTERYN_ADMIN_HOST").unwrap_or_default(),
-    };
-    if panel.admin_panel
-        && (panel.host.is_empty() || panel.host.parse::<axum::http::uri::Authority>().is_err())
-    {
-        return Err("invalid admin host".into());
-    }
+    let panel = crate::web::config_from_env()?;
     let backend = StoredMetadata::new(
         pool.clone(),
         flags,
@@ -572,6 +644,8 @@ pub(crate) struct Page {
     pub audit_rows: Option<super::audit::Rows>,
     pub source: String,
     pub sections: Vec<Section>,
+    pub audit_diff: Option<super::audit::DiffLabels>,
+
     pub next_page_label: String,
     pub players: String,
     pub audit: String,
@@ -580,6 +654,10 @@ pub(crate) struct Page {
     pub is_access: bool,
     pub approvals: Option<String>,
     pub sanction_reviews: Option<String>,
+    pub character_enforcement: Option<String>,
+    pub retries: Vec<super::players::Retry>,
+    pub retry_csrf: String,
+    pub retry_query: String,
     pub search: bool,
     pub csrf: String,
     pub audit_filter: Option<super::audit::Filter>,
@@ -594,13 +672,19 @@ pub(crate) struct Page {
     pub operation_label: String,
     pub target_label: String,
     pub(super) remediation: Option<super::remediation::View>,
-    remediation_label: String,
+    pub(super) remediation_label: String,
 }
 #[derive(Debug)]
 pub(crate) struct Section {
     pub title: String,
-    pub lines: Vec<String>,
+    pub lines: Vec<SectionLine>,
     pub next_query: Option<String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SectionLine {
+    pub text: String,
+    pub changes: Vec<super::audit::Change>,
 }
 impl Page {
     pub fn new(lang: &'static str, title: &str) -> Self {
@@ -613,6 +697,8 @@ impl Page {
             audit_rows: None,
             source: tr(lang, "source"),
             sections: vec![],
+            audit_diff: None,
+
             next_page_label: tr(lang, "next-page"),
             players: tr(lang, "players"),
             audit: tr(lang, "audit"),
@@ -621,6 +707,10 @@ impl Page {
             is_access: title == "access",
             approvals: None,
             sanction_reviews: None,
+            character_enforcement: None,
+            retries: Vec::new(),
+            retry_csrf: String::new(),
+            retry_query: tr(lang, "retry-query"),
             search: false,
             csrf: String::new(),
             audit_filter: None,
@@ -655,29 +745,74 @@ impl Page {
         lines: Option<Vec<String>>,
         next_query: Option<String>,
     ) {
+        let lines = lines.map(|lines| {
+            lines
+                .into_iter()
+                .map(|text| SectionLine {
+                    text,
+                    changes: vec![],
+                })
+                .collect()
+        });
+        self.section_with_query(title, lines, next_query);
+    }
+    pub(super) fn section_with_query(
+        &mut self,
+        title: &str,
+        lines: Option<Vec<SectionLine>>,
+        next_query: Option<String>,
+    ) {
         self.sections.push(Section {
             title: tr(self.lang, title),
             lines: match lines {
-                None => vec![tr(self.lang, "unavailable")],
-                Some(lines) if lines.is_empty() => vec![tr(self.lang, "empty")],
-                Some(lines) => lines,
+                Some(lines) if !lines.is_empty() => lines,
+                other => vec![SectionLine {
+                    text: tr(
+                        self.lang,
+                        if other.is_none() {
+                            "unavailable"
+                        } else {
+                            "empty"
+                        },
+                    ),
+                    changes: vec![],
+                }],
             },
             next_query,
         });
     }
     pub fn response(self) -> Result<Response, Error> {
+        // Native forms must keep their same-origin Origin header for CSRF checks.
+        let referrer = if (self.search && !self.csrf.is_empty()) || !self.retries.is_empty() {
+            "same-origin"
+        } else {
+            "no-referrer"
+        };
         let html = self.render().map_err(|_| Error::Unavailable)?;
         Ok((
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
                 (header::CACHE_CONTROL, "no-store"),
-                (header::REFERRER_POLICY, "no-referrer"),
+                (header::REFERRER_POLICY, referrer),
             ],
             html,
         )
             .into_response())
     }
 }
+fn role_permission_label(lang: &str, permission: &str) -> String {
+    let key = match permission.parse() {
+        Ok(Permission::EditPlayerEmail) => "permission-edit-player-email",
+        Ok(Permission::EditPlayerDisplayName) => "permission-edit-player-display-name",
+        Ok(Permission::EditPlayerLocale) => "permission-edit-player-locale",
+        Ok(Permission::EditPlayerPublicAccountAssociation) => "permission-edit-player-association",
+        Ok(Permission::EditPlayerPublicStatusVisible) => "permission-edit-player-status",
+        Ok(Permission::EditPlayerCharacterProfilesHidden) => "permission-edit-player-profiles",
+        _ => return permission.to_owned(),
+    };
+    tr(lang, key)
+}
+
 pub(crate) async fn page<B: Backend>(
     State(state): State<Arc<Console<B>>>,
     Extension(actor): Extension<CheckContext>,
@@ -707,7 +842,9 @@ pub(crate) async fn page<B: Backend>(
         Some(
             roles
                 .into_iter()
-                .map(|(role, permission)| format!("{role}: {permission}"))
+                .map(|(role, permission)| {
+                    format!("{role}: {}", role_permission_label(lang, &permission))
+                })
                 .collect(),
         ),
     );

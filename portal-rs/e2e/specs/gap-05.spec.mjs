@@ -75,7 +75,7 @@ test('report triage, permanent sanction review and player appeal', async ({page,
     await action(support, 'form:has(input[value=moderate])', {status: 'actioned', public_outcome: reportOutcome});
 
     await issuer.goto('/admin');
-    await expect(issuer.locator(`a[href="${reports}"]`)).toHaveCount(0);
+    await expect(issuer.locator(`a[href="${reports}"]`)).toHaveCount(1);
     await issuer.locator(`a[href="${enforcement}"]`).click();
     await issuer.locator(`a[href="${enforcement}/create"]`).click();
     await action(issuer, 'form:has(input[value=sanction])', {
