@@ -1,4 +1,5 @@
 use super::{model::*, store::*};
+use crate::pricing::view::{ViewPrices, parse};
 use askama::Template;
 use axum::{
     Extension, Router,
@@ -62,7 +63,7 @@ struct ItemView {
     quantity: u32,
     location: String,
     estimate: String,
-    source: String,
+    source: Option<String>,
     bazaar: bool,
 }
 #[derive(Template)]
@@ -74,6 +75,7 @@ struct ItemsPage {
     total: String,
     unpriced: usize,
     query: String,
+    prices: String,
     location: &'static str,
     depots: Vec<u16>,
     locations: Vec<LocationOption>,
@@ -298,6 +300,8 @@ struct Search {
     #[serde(default)]
     location: Location,
     page: Option<usize>,
+    #[serde(default)]
+    prices: String,
 }
 
 struct LocationOption {
@@ -341,9 +345,27 @@ async fn items(
         selected: search.location == location,
     })
     .collect::<Vec<_>>();
+    let choices = match parse(&search.prices) {
+        Ok(choices) if choices.keys().all(|(supplies, _)| !supplies) => choices,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let sources = ViewPrices {
+        world_enabled: oteryn_world::configured_world_enabled(),
+        bazaar_enabled: p.flags.bazaar_shortcut,
+        custom: locale.text("items-player-price"),
+        npc: locale.text("items-npc-price"),
+        bazaar: locale.text("items-bazaar-price"),
+    };
     let title = locale.text("items-title");
     let mut inventory = match p
-        .inventory_at(actor, world, character, &search.q, search.location)
+        .inventory_with_prices(
+            actor,
+            world,
+            character,
+            &search.q,
+            search.location,
+            Some((&sources, &choices)),
+        )
         .await
     {
         Ok(inventory) => inventory,
@@ -365,6 +387,7 @@ async fn items(
         .find(|option| option.selected)
         .map_or("all", |option| option.value);
     view.locations = locations;
+    view.prices = search.prices;
     view.history_enabled = p.flags.history;
     view.previous = (page > 1).then_some(page - 1);
     view.next = has_next.then_some(page + 1);
@@ -379,6 +402,7 @@ fn items_page(
     character: Uuid,
 ) -> ItemsPage {
     let unknown = locale.text("items-unknown");
+    let missing = locale.text("items-missing-price");
     let count = v.items.len();
     let rows = v
         .items
@@ -410,8 +434,8 @@ fn items_page(
                 estimate: v
                     .estimate
                     .map(|n| n.to_string())
-                    .unwrap_or_else(|| unknown.clone()),
-                source: v.price_source.clone().unwrap_or_else(|| unknown.clone()),
+                    .unwrap_or_else(|| missing.clone()),
+                source: v.price_source.clone(),
                 bazaar: v.bazaar_shortcut,
             }
         })
@@ -423,6 +447,7 @@ fn items_page(
         total: v.estimated_total.map(|n| n.to_string()).unwrap_or(unknown),
         unpriced: v.unpriced,
         query,
+        prices: String::new(),
         location: "all",
         depots: v.depots,
         empty: v.snapshot_empty,
