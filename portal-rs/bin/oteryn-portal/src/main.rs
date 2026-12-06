@@ -599,8 +599,15 @@ async fn run_configured(
                     oteryn_admin::rbac::Permission::Access,
                 )?);
             let app = app.merge(oteryn_playerdata::items::configured_router(db.clone()));
-            // The worker has no journal Web Push dispatch loop.
-            let app = app.merge(oteryn_playerdata::reminders::push::router(db.clone(), None));
+            let push = if bazaar.is_some() {
+                oteryn_playerdata::reminders::push::WebPushTransport::configured()?
+            } else {
+                None
+            };
+            let app = app.merge(oteryn_playerdata::reminders::push::router(
+                db.clone(),
+                push.as_ref(),
+            ));
             let app = app.merge(oteryn_playerdata::progress::web::router(db.clone()));
             let app = owner_surfaces::mount(app, db.clone());
             let route_report = (config.environment == oteryn_core::Environment::Testing)

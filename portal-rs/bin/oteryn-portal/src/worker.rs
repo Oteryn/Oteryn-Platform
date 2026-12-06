@@ -1,6 +1,7 @@
 //! Lease-backed outbox worker and interval cleanup schedules.
 use oteryn_db::outbox::{self, Job, PgPool};
 use oteryn_notify::money_events;
+use oteryn_playerdata::reminders::{Reminders, push};
 use oteryn_playerdata::reports::{self, weekly};
 use oteryn_support::sanctions::enforcement::{self, Command, Intent, Profile, Profiles};
 use sqlx::Row;
@@ -514,6 +515,24 @@ async fn run_until(
         }
     }
 }
+const REMINDER_PUSH_JOB: &str = "playerdata.reminders.push";
+
+#[derive(Debug)]
+struct ReminderPush {
+    reminders: Reminders,
+    transport: push::WebPushTransport,
+}
+
+impl Cleanup for ReminderPush {
+    fn clean(&self) -> HandlerFuture<'_> {
+        Box::pin(async move {
+            push::dispatch_due(&self.reminders, &self.transport)
+                .await
+                .map_err(|_| "journal push dispatch failed".to_owned())
+        })
+    }
+}
+
 fn register_journal_cleanup(registry: &mut Registry, pool: &PgPool) -> Result<(), String> {
     registry.cleanup(
         "cleanup.journal-payloads",
@@ -663,6 +682,19 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
             Arc::new(oteryn_bazaar::PortalNotices(runtime.clone())),
         )?;
         registry.cleanup("bazaar.authority", 1, Arc::new(runtime))?;
+        if let Some(transport) = push::WebPushTransport::configured()? {
+            registry.cleanup(
+                REMINDER_PUSH_JOB,
+                5,
+                Arc::new(ReminderPush {
+                    reminders: Reminders {
+                        pool: pool.clone(),
+                        flags: push::configured_flags(),
+                    },
+                    transport,
+                }),
+            )?;
+        }
     }
     registry.cleanup(
         "league.retention",
@@ -881,6 +913,7 @@ pub(crate) async fn configured(pool: PgPool) -> Result<Registry, Box<dyn std::er
         observability_alerts::ALERT_JOB,
         observability_alerts::MAIL_JOB,
         "bazaar.authority",
+        REMINDER_PUSH_JOB,
         oteryn_bazaar::PORTAL_NOTICE_JOB,
         "league.ingest",
         "identity.email-change",
