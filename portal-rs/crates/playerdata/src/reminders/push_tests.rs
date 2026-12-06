@@ -130,7 +130,8 @@ async fn postgres_browser_consent_and_reference_only_delivery() -> Result<()> {
         .await?;
     let result = async {
         oteryn_db::migrate(&pool).await?;
-        exercise(&pool).await
+        exercise(&pool).await?;
+        bazaar_push_worker(&pool).await
     }
     .await;
     pool.close().await;
@@ -425,5 +426,162 @@ fn vapid_authorization_is_a_verifiable_es256_jwt_for_the_endpoint_origin() -> Re
             .verify(forged.as_bytes(), &signature)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn push_retry_policy() -> Result<()> {
+    for status in [StatusCode::NOT_FOUND, StatusCode::GONE] {
+        assert!(matches!(provider_outcome(status)?, SendOutcome::Expired));
+    }
+    for status in [
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        assert!(matches!(provider_outcome(status)?, SendOutcome::Retryable));
+    }
+    assert_eq!(
+        (0..=5).map(retry_delay_seconds).collect::<Vec<_>>(),
+        [None, Some(30), Some(60), Some(120), Some(240), None]
+    );
+    Ok(())
+}
+
+struct FixtureSender {
+    responses: Mutex<std::collections::VecDeque<StatusCode>>,
+    capture: Capture,
+}
+
+#[async_trait::async_trait]
+impl Transport for FixtureSender {
+    async fn send(&self, subscription: &Subscription, reference: Uuid) -> Result<SendOutcome> {
+        let status = self
+            .responses
+            .lock()
+            .map_err(|_| denied())?
+            .pop_front()
+            .ok_or_else(denied)?;
+        self.capture.send(subscription, reference).await?;
+        provider_outcome(status)
+    }
+}
+
+async fn bazaar_push_worker(pool: &PgPool) -> Result<()> {
+    let flags = Flags {
+        reminders: true,
+        web_push: true,
+        ..Flags::default()
+    };
+    let (owner, cookie, csrf) = account(pool, 'd').await?;
+    let app = browser_router(pool.clone(), flags, ORIGIN, Some(PUBLIC_KEY.into()));
+    let endpoint = "https://fcm.googleapis.com/fcm/send/bazaar-test";
+    assert_eq!(
+        request(&app, "POST", &cookie, &csrf, ORIGIN, subscription(endpoint)).await?,
+        StatusCode::NO_CONTENT
+    );
+    let reminders = Reminders {
+        pool: pool.clone(),
+        flags,
+    };
+    let sender = FixtureSender {
+        responses: Mutex::new([StatusCode::SERVICE_UNAVAILABLE, StatusCode::GONE].into()),
+        capture: Capture::default(),
+    };
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+         VALUES(uuidv7(),$1,'item','auction','coins',100,false,'active',clock_timestamp()+interval '4 minutes'),
+               (uuidv7(),$1,'item','auction','coins',100,false,'active',clock_timestamp()+interval '6 minutes')",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await?;
+
+    dispatch_due(&reminders, &sender).await?;
+    let (reference, delayed): (Uuid, bool) = sqlx::query_as(
+        "SELECT q.intent_id, q.retry_at>clock_timestamp()+interval '20 seconds'
+         FROM pd_journal_push_queue q JOIN pd_scoped_reminders r ON r.id=q.intent_id
+         WHERE r.account_id=$1 AND q.attempts=1 AND NOT q.claimed",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    assert!(delayed);
+    dispatch_due(&reminders, &sender).await?;
+    assert_eq!(
+        *sender.capture.0.lock().map_err(|_| denied())?,
+        [(endpoint.into(), reference)]
+    );
+    sqlx::query("UPDATE pd_journal_push_queue SET retry_at=clock_timestamp() WHERE intent_id=$1")
+        .bind(reference)
+        .execute(pool)
+        .await?;
+    dispatch_due(&reminders, &sender).await?;
+    assert_eq!(
+        *sender.capture.0.lock().map_err(|_| denied())?,
+        [(endpoint.into(), reference), (endpoint.into(), reference)]
+    );
+    let subscriptions: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pd_journal_push_subscriptions WHERE account_id=$1",
+    )
+    .bind(owner)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(subscriptions, 0);
+
+    assert_eq!(
+        request(&app, "POST", &cookie, &csrf, ORIGIN, subscription(endpoint)).await?,
+        StatusCode::NO_CONTENT
+    );
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+         VALUES(uuidv7(),$1,'item','auction','coins',100,false,'active',clock_timestamp()+interval '3 minutes')",
+    ).bind(owner).execute(pool).await?;
+    sender
+        .responses
+        .lock()
+        .map_err(|_| denied())?
+        .push_back(StatusCode::BAD_GATEWAY);
+    dispatch_due(&reminders, &sender).await?;
+    assert_eq!(sender.capture.0.lock().map_err(|_| denied())?.len(), 3);
+    assert_eq!(
+        request(
+            &app,
+            "DELETE",
+            &cookie,
+            &csrf,
+            ORIGIN,
+            serde_json::json!({"endpoint": endpoint})
+        )
+        .await?,
+        StatusCode::NO_CONTENT
+    );
+    sqlx::query(
+        "UPDATE pd_journal_push_queue q SET retry_at=clock_timestamp()
+         FROM pd_scoped_reminders r WHERE r.id=q.intent_id AND r.account_id=$1 AND NOT q.claimed",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    sender
+        .responses
+        .lock()
+        .map_err(|_| denied())?
+        .push_back(StatusCode::CREATED);
+    dispatch_due(&reminders, &sender).await?;
+    assert_eq!(sender.capture.0.lock().map_err(|_| denied())?.len(), 3);
+    assert_eq!(
+        request(&app, "POST", &cookie, &csrf, ORIGIN, subscription(endpoint)).await?,
+        StatusCode::NO_CONTENT
+    );
+    sqlx::query(
+        "INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+         VALUES(uuidv7(),$1,'item','auction','coins',100,false,'active',clock_timestamp()+interval '2 minutes')",
+    )
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    dispatch_due(&reminders, &sender).await?;
+    dispatch_due(&reminders, &sender).await?;
+    assert_eq!(sender.capture.0.lock().map_err(|_| denied())?.len(), 4);
     Ok(())
 }
