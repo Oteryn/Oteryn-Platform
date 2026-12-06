@@ -361,7 +361,7 @@
       ]
     },
     {
-      "source": "templates/admin/character_actions.html:31",
+      "source": "templates/admin/character_actions.html:30",
       "ordinal": 1,
       "action": "?operation={{ choice.op }}",
       "actionVariants": [],
@@ -426,26 +426,32 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:48",
+      "source": "templates/admin/command_receipt.html:50",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}/sudo?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
-        "password"
+        "password",
+        "totp"
       ],
       "submits": [
         {}
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:54",
+      "source": "templates/admin/command_receipt.html:57",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
         "action",
+        "review_digest",
+        "acknowledge",
+        "binding",
+        "receipt",
+        "confirmation",
         "code",
         "reason",
         "ticket_ref"
@@ -459,12 +465,20 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:63",
+      "source": "templates/admin/command_receipt.html:74",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "review_digest",
+        "acknowledge",
+        "reviewed_intent",
+        "reviewed_preview",
+        "approve_binding",
+        "reject_binding",
+        "receipt",
+        "confirmation",
         "action"
       ],
       "submits": [
@@ -479,7 +493,7 @@
       ]
     },
     {
-      "source": "templates/admin/command_receipt.html:70",
+      "source": "templates/admin/command_receipt.html:95",
       "ordinal": 1,
       "action": "/console/commands/{{ id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -643,6 +657,21 @@
       ]
     },
     {
+      "source": "templates/admin/game-report.html:85",
+      "ordinal": 1,
+      "action": "{{ path }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "target",
+        "continuation"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/incidents.html:102",
       "ordinal": 1,
       "action": "/admin/incidents",
@@ -677,7 +706,22 @@
       ]
     },
     {
-      "source": "templates/admin/integrity_alerts.html:20",
+      "source": "templates/admin/integrity_alerts.html:18",
+      "ordinal": 1,
+      "action": "/console/integrity",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "alert_id",
+        "subject",
+        "summary"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_alerts.html:29",
       "ordinal": 1,
       "action": "/console/integrity/alerts/{{ alert.id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -689,12 +733,13 @@
       ]
     },
     {
-      "source": "templates/admin/integrity_case.html:20",
+      "source": "templates/admin/integrity_case.html:21",
       "ordinal": 1,
       "action": "",
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "submission",
         "assignee",
         "action"
       ],
@@ -706,12 +751,13 @@
       ]
     },
     {
-      "source": "templates/admin/integrity_case.html:25",
+      "source": "templates/admin/integrity_case.html:27",
       "ordinal": 1,
       "action": "",
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "submission",
         "kind",
         "value",
         "action"
@@ -748,12 +794,13 @@
       ]
     },
     {
-      "source": "templates/admin/integrity_case.html:38",
+      "source": "templates/admin/integrity_case.html:41",
       "ordinal": 1,
       "action": "",
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "submission",
         "outcome",
         "action"
       ],
@@ -771,6 +818,7 @@
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "submission",
         "subject",
         "summary"
       ],
@@ -785,14 +833,12 @@
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "create_id",
         "name",
         "kind",
         "threshold",
         "window_days",
         "world",
-        "vocation",
-        "min_level",
-        "max_level",
         "shadow_days"
       ],
       "submits": [
@@ -804,7 +850,7 @@
       ]
     },
     {
-      "source": "templates/admin/integrity_rules.html:47",
+      "source": "templates/admin/integrity_rules.html:45",
       "ordinal": 1,
       "action": "/console/integrity/rules/{{ rule.rule_id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -816,9 +862,6 @@
         "threshold",
         "window_days",
         "world",
-        "vocation",
-        "min_level",
-        "max_level",
         "shadow_days"
       ],
       "submits": [
@@ -830,7 +873,7 @@
       ]
     },
     {
-      "source": "templates/admin/integrity_rules.html:62",
+      "source": "templates/admin/integrity_rules.html:59",
       "ordinal": 1,
       "action": "/console/integrity/rules/{{ rule.rule_id }}?lang={{ lang }}",
       "actionVariants": [],
@@ -854,6 +897,7 @@
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "submission",
         "subject",
         "reason",
         "days"
@@ -863,12 +907,13 @@
       ]
     },
     {
-      "source": "templates/admin/integrity_watchlist.html:20",
+      "source": "templates/admin/integrity_watchlist.html:21",
       "ordinal": 1,
       "action": "/console/integrity/watchlist/{{ row.id }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "submission",
         "reason",
         "days",
         "action"
@@ -881,12 +926,13 @@
       ]
     },
     {
-      "source": "templates/admin/integrity_watchlist.html:28",
+      "source": "templates/admin/integrity_watchlist.html:30",
       "ordinal": 1,
       "action": "/console/integrity/watchlist/{{ row.id }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
+        "submission",
         "reason",
         "action"
       ],
@@ -3711,7 +3757,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/control/controls_http.rs:121",
+      "source": "crates/admin/src/control/controls_http.rs:123",
       "ordinal": 1,
       "action": "/admin/control/step-up?request_id={{ request_id }}",
       "actionVariants": [],
@@ -3724,7 +3770,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/control/controls_http.rs:121",
+      "source": "crates/admin/src/control/controls_http.rs:123",
       "ordinal": 2,
       "action": "",
       "actionVariants": [],
@@ -6337,7 +6383,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:557",
+          "source": "crates/admin/src/console/mod.rs:565",
           "handler": "submit::"
         }
       ]
@@ -6347,7 +6393,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:569",
+          "source": "crates/admin/src/console/mod.rs:577",
           "handler": "submit::"
         }
       ]
@@ -6357,7 +6403,7 @@
       "route": "/console/integrity",
       "sources": [
         {
-          "source": "crates/admin/src/console/integrity.rs:37",
+          "source": "crates/admin/src/console/integrity.rs:39",
           "handler": "open"
         }
       ]
@@ -6377,7 +6423,7 @@
       "route": "/console/integrity/cases/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/console/integrity.rs:38",
+          "source": "crates/admin/src/console/integrity.rs:40",
           "handler": "change_case"
         }
       ]
@@ -6427,7 +6473,7 @@
       "route": "/console/integrity/watchlist",
       "sources": [
         {
-          "source": "crates/admin/src/console/integrity.rs:39",
+          "source": "crates/admin/src/console/integrity.rs:41",
           "handler": "add_watch"
         }
       ]
@@ -6437,7 +6483,7 @@
       "route": "/console/integrity/watchlist/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/console/integrity.rs:43",
+          "source": "crates/admin/src/console/integrity.rs:45",
           "handler": "change_watch"
         }
       ]
@@ -6447,7 +6493,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:565",
+          "source": "crates/admin/src/console/mod.rs:573",
           "handler": "submit::"
         }
       ]
@@ -6457,7 +6503,7 @@
       "route": "/console/reports/{report}",
       "sources": [
         {
-          "source": "crates/admin/src/console/monitoring.rs:362",
+          "source": "crates/admin/src/console/monitoring.rs:364",
           "handler": "submit::"
         }
       ]
@@ -6467,7 +6513,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:561",
+          "source": "crates/admin/src/console/mod.rs:569",
           "handler": "submit::"
         }
       ]
@@ -7217,7 +7263,7 @@
       "route": "/{lang}/admin/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/live_worlds.rs:35",
+          "source": "crates/admin/src/console/live_worlds.rs:30",
           "handler": "read::"
         }
       ]
@@ -7227,7 +7273,7 @@
       "route": "/{lang}/admin/console/worlds/drain",
       "sources": [
         {
-          "source": "crates/admin/src/console/live_worlds.rs:36",
+          "source": "crates/admin/src/console/live_worlds.rs:31",
           "handler": "drain::"
         }
       ]
