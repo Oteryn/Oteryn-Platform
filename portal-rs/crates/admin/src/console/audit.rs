@@ -174,9 +174,14 @@ async fn platform_rows(
     query
         .push(
             "visible.target, created_at, before, after,
-            COALESCE(action='admin.control.transition' AND after->>'status'='expired'
+            COALESCE(action='admin.control.transition'
+                AND EXISTS (SELECT 1 FROM admin_control_requests request
+                    WHERE request.request_id=audit_log.request_id
+                      AND (request.status='expired' OR (request.expires_at<=clock_timestamp()
+                           AND request.status IN ('queued','delivered','accepted','in_progress'))))
                 AND NOT EXISTS (SELECT 1 FROM admin_control_results result
-                                WHERE result.request_id=audit_log.request_id), false)
+                    WHERE result.request_id=audit_log.request_id
+                      AND result.status IN ('succeeded','failed','rejected','expired','cancelled')), false)
                 AS timed_out_without_result
             FROM audit_log CROSS JOIN LATERAL (VALUES (CASE WHEN action = ANY(",
         )

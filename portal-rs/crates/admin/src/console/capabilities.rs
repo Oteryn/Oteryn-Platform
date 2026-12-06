@@ -55,27 +55,35 @@ async fn page(
         .agents()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let bindings =
+        crate::control_http::configured_bindings().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let rows = catalog::GAME_OPERATIONS
         .iter()
         .filter(|op| op.phase == 2)
         .map(|op| {
             let version = catalog::PHASE2_VERSION;
-            let registered = agents.iter().filter(|agent| agent.connected).any(|agent| {
-                agent.advertised_operations.iter().any(|entry| {
-                    entry.operation == op.name
-                        && entry.operation_version == version
-                        && matches!(
-                            (entry.kind, op.kind),
-                            (control::Kind::Command, control::signer::Kind::Command)
-                                | (control::Kind::Query, control::signer::Kind::Query)
-                        )
+            let registered = if op.kind == control::signer::Kind::Command {
+                control::commands::Commands::owner_available(op, &agents, None, Some(&bindings))
+            } else {
+                agents.iter().filter(|agent| agent.connected).any(|agent| {
+                    bindings.iter().any(|binding| {
+                        binding.agent_id == agent.agent_id
+                            && binding.allows_agent_scope(agent)
+                            && binding.current_result_key(now).is_some()
+                    }) && agent.advertised_operations.iter().any(|entry| {
+                        entry.operation == op.name
+                            && entry.operation_version == version
+                            && entry.kind == control::Kind::Query
+                    })
                 })
-            });
+            };
             Row {
                 operation: op.name,
                 scope: op.permission,
                 risk: format!("{:?}", op.minimum),
-                allowed: store.phase2().operation(op.name, version).is_some(),
+                allowed: store.phase2().operation(op.name, version).is_some()
+                    && control::commands::panel_operation_supported(op.name),
                 registered,
             }
         })

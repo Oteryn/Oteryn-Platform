@@ -55,7 +55,7 @@
             {% for option in field.options %}<option value="{{ option }}">{{ option }}</option>{% endfor %}
           </select>
         {% else %}
-          <input class="op-input" name="param.{{ field.name }}"{% if field.kind == "integer" %} type="number" step="1"{% endif %}{% if field.required %} required{% endif %}>
+          <input class="op-input" name="param.{{ field.name }}"{% if field.kind == "integer" %} type="number" step="1"{% endif %}{% if field.required && !field.accepts_empty %} required{% endif %}>
         {% endif %}
         </label>
         {% if field.nullable %}
@@ -67,7 +67,7 @@
       <label>{{ self.label("commands-params") }} <textarea class="op-input" name="params" maxlength="65536" rows="6" required>{}</textarea></label>
       {% endif %}
       <details><summary>{{ self.label("commands-schema") }}</summary><pre>{{ schema }}</pre></details>
-      <label>{{ self.label("commands-schedule-time") }} <input class="op-input" name="due_at" maxlength="35" placeholder="YYYY-MM-DDTHH:MM:SSZ"></label>
+      {% if !typed %}<label>{{ self.label("commands-schedule-time") }} <input class="op-input" name="due_at" maxlength="35" placeholder="YYYY-MM-DDTHH:MM:SSZ"></label>{% endif %}
       <button class="op-button">{{ self.label("commands-preview") }}</button>
     </form>
   </section>

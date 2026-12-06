@@ -101,6 +101,30 @@ impl Integrity {
     }
 }
 
+pub(super) async fn authorize_case_alert(
+    pool: &PgPool,
+    tx: &mut Tx<'_>,
+    actor: CheckContext,
+    id: Uuid,
+) -> Http<()> {
+    authorizer(pool)
+        .check_in(tx, actor, READ)
+        .await
+        .map_err(denied)?;
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM admin_integrity_evaluations
+         WHERE id=$1 AND mode='active' AND status='hit')",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    if !active {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(())
+}
+
 pub(super) async fn audit(
     tx: &mut Tx<'_>,
     context: CheckContext,
@@ -148,10 +172,10 @@ impl Kind {
 
     fn label(self) -> &'static str {
         match self {
-            Self::ItemSupply => "Item supply increase (% per day)",
-            Self::MarketPrice => "Market price deviation (sigma)",
-            Self::Wealth => "Character wealth increase (gold per day)",
-            Self::LoginVolume => "Platform successful logins (count per window)",
+            Self::ItemSupply => "integrity-item-supply",
+            Self::MarketPrice => "integrity-market-price",
+            Self::Wealth => "integrity-wealth",
+            Self::LoginVolume => "integrity-login-volume",
         }
     }
 }
@@ -176,29 +200,26 @@ const KINDS: [Kind; 4] = [
 ];
 
 impl Config {
+    fn supported_scope(&self) -> bool {
+        self.vocation.is_empty()
+            && self.min_level.is_empty()
+            && self.max_level.is_empty()
+            && (self.kind != Kind::LoginVolume || self.world.is_empty())
+            && (self.kind != Kind::MarketPrice || self.window_days >= 2)
+    }
+
     fn validate(&self, shadow_days: i32) -> Http<()> {
         fn label(value: &str, limit: usize) -> bool {
             value.len() <= limit && value.trim() == value && !value.chars().any(char::is_control)
         }
-        fn level(value: &str) -> Option<Option<u32>> {
-            if value.is_empty() {
-                Some(None)
-            } else {
-                value.parse::<u32>().ok().filter(|v| *v > 0).map(Some)
-            }
-        }
-        let (Some(low), Some(high)) = (level(&self.min_level), level(&self.max_level)) else {
-            return Err(StatusCode::BAD_REQUEST);
-        };
         if !label(&self.name, 128)
             || self.name.is_empty()
             || !label(&self.world, 256)
-            || !label(&self.vocation, 96)
+            || !self.supported_scope()
             || !self.threshold.is_finite()
             || self.threshold <= 0.0
             || !(1..=14).contains(&self.window_days)
             || !(7..=14).contains(&shadow_days)
-            || low.zip(high).is_some_and(|(low, high)| low > high)
         {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -210,14 +231,18 @@ impl Config {
 #[serde(deny_unknown_fields)]
 struct Edit {
     _csrf: String,
+    create_id: Option<Uuid>,
     version: Option<i32>,
     name: String,
     kind: Kind,
     threshold: f64,
     window_days: i32,
     world: String,
+    #[serde(default)]
     vocation: String,
+    #[serde(default)]
     min_level: String,
+    #[serde(default)]
     max_level: String,
     shadow_days: i32,
 }
@@ -253,11 +278,11 @@ struct Rule {
 impl Rule {
     fn status(&self) -> &'static str {
         if self.archived_at.is_some() {
-            "Archived"
+            "integrity-archived"
         } else if self.promoted_at.is_some() {
-            "Active"
+            "integrity-active"
         } else {
-            "Shadow"
+            "integrity-shadow"
         }
     }
 
@@ -283,10 +308,17 @@ struct Rules {
     lang: &'static str,
     rules: Vec<Rule>,
     history: bool,
+    create_id: Uuid,
     can_write: bool,
     csrf: String,
     kinds: [Kind; 4],
     now: OffsetDateTime,
+}
+
+impl Rules {
+    fn label(&self, key: &str) -> String {
+        text(self.lang, key)
+    }
 }
 
 async fn rules(
@@ -360,6 +392,7 @@ async fn render_rules(
         lang,
         rules,
         history: id.is_some(),
+        create_id: Uuid::now_v7(),
         can_write,
         kinds: KINDS,
         csrf: session
@@ -400,12 +433,39 @@ async fn create(
     if form.version.is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let id = form
+        .create_id
+        .filter(|id| id.get_version_num() == 7)
+        .ok_or(StatusCode::BAD_REQUEST)?;
     let (config, days) = form.config()?;
-    let id: Uuid =
-        sqlx::query_scalar("INSERT INTO admin_integrity_rules DEFAULT VALUES RETURNING id")
-            .fetch_one(&mut *tx)
+    let inserted =
+        sqlx::query("INSERT INTO admin_integrity_rules(id) VALUES($1) ON CONFLICT DO NOTHING")
+            .bind(id)
+            .execute(&mut *tx)
             .await
-            .map_err(unavailable)?;
+            .map_err(unavailable)?
+            .rows_affected()
+            == 1;
+    if !inserted {
+        let replay: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM admin_integrity_rule_versions v
+             JOIN audit_log a ON a.target=$1::uuid::text
+             WHERE v.rule_id=$1 AND v.version=1 AND v.config=$2 AND v.shadow_days=$3
+               AND a.actor=$4 AND a.action='console.integrity.rule_created')",
+        )
+        .bind(id)
+        .bind(sqlx::types::Json(&config))
+        .bind(days)
+        .bind(context.account)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        if !replay {
+            return Err(StatusCode::CONFLICT);
+        }
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(redirect(lang(&headers, None, &selection), false));
+    }
     insert_version(&mut tx, id, 1, &config, days).await?;
     audit(
         &mut tx,
@@ -469,6 +529,9 @@ async fn edit(
     Form(form): Form<Edit>,
 ) -> Http<Response> {
     let mut tx = state.begin(context, true).await?;
+    if form.create_id.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let expected = form.version.ok_or(StatusCode::BAD_REQUEST)?;
     let (config, days) = form.config()?;
     let current = current_version(&mut tx, id, expected).await?;
@@ -549,6 +612,7 @@ struct Evaluation {
     status: String,
     hit_count: i32,
     acknowledged_at: Option<OffsetDateTime>,
+    evaluated_at: OffsetDateTime,
 }
 
 impl Evaluation {
@@ -558,9 +622,9 @@ impl Evaluation {
 
     fn status_label(&self) -> &'static str {
         match self.status.as_str() {
-            "hit" => "Hit",
-            "clear" => "Clear",
-            _ => "No data",
+            "hit" => "integrity-hit",
+            "clear" => "integrity-clear",
+            _ => "integrity-no-data",
         }
     }
 }
@@ -576,7 +640,14 @@ struct Alerts {
     shadow: Vec<Evaluation>,
     observations: Vec<Evaluation>,
     can_write: bool,
+    can_open_case: bool,
     csrf: String,
+}
+
+impl Alerts {
+    fn label(&self, key: &str) -> String {
+        text(self.lang, key)
+    }
 }
 
 async fn alerts(
@@ -588,11 +659,15 @@ async fn alerts(
 ) -> Http<Response> {
     let mut tx = state.begin(context, false).await?;
     let rows: Vec<Evaluation> = sqlx::query_as(
-        "SELECT id, config->>'name' AS name, e.version, window_start, mode, status, hit_count, acknowledged_at
-         FROM (SELECT *, row_number() OVER (PARTITION BY mode, (status='hit') ORDER BY window_start DESC, id DESC) AS rank
-               FROM admin_integrity_evaluations) e
+        "SELECT id, config->>'name' AS name, e.version, window_start, mode, status, hit_count, acknowledged_at, evaluated_at
+         FROM (VALUES ('active',true), ('active',false), ('shadow',true), ('shadow',false)) bucket(mode_key,hit)
+         CROSS JOIN LATERAL (
+             SELECT * FROM admin_integrity_evaluations
+             WHERE mode=bucket.mode_key AND (status='hit')=bucket.hit
+             ORDER BY window_start DESC, id DESC LIMIT 100
+         ) e
          JOIN admin_integrity_rule_versions v USING(rule_id, version)
-         WHERE e.rank <= 100 ORDER BY window_start DESC, id DESC")
+         ORDER BY window_start DESC, id DESC")
         .fetch_all(&mut *tx).await.map_err(unavailable)?;
     let mut alerts = Vec::new();
     let mut shadow = Vec::new();
@@ -608,6 +683,10 @@ async fn alerts(
     }
     let can_write = authorizer(&state.pool)
         .check_in(&mut tx, context, WRITE)
+        .await
+        .is_ok();
+    let can_open_case = authorizer(&state.pool)
+        .check_in(&mut tx, context, super::integrity::MANAGE)
         .await
         .is_ok();
     audit(
@@ -626,6 +705,7 @@ async fn alerts(
         shadow,
         observations,
         can_write,
+        can_open_case,
         csrf: session
             .csrf_token()
             .await

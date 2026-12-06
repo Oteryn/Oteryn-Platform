@@ -24,12 +24,16 @@ CREATE TABLE admin_integrity_evaluations (
     hit_count integer NOT NULL CHECK ((status = 'hit' AND hit_count > 0)
         OR (status <> 'hit' AND hit_count = 0)),
     acknowledged_at timestamptz,
+    evaluated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     CHECK (acknowledged_at IS NULL OR (mode = 'active' AND status = 'hit')),
     PRIMARY KEY (rule_id, version, window_start, mode),
     FOREIGN KEY (rule_id, version) REFERENCES admin_integrity_rule_versions(rule_id, version)
 );
-CREATE INDEX admin_integrity_alerts_idx ON admin_integrity_evaluations (window_start DESC, id)
-    WHERE status = 'hit' AND mode = 'active';
+CREATE INDEX admin_integrity_alerts_idx
+    ON admin_integrity_evaluations (mode, (status = 'hit'), window_start DESC, id DESC);
+
+ALTER TABLE admin_integrity_cases ADD COLUMN alert_id uuid
+    REFERENCES admin_integrity_evaluations(id);
 
 WITH templates(id, kind, name, threshold, window_days) AS (VALUES
     ('0193e000-0000-7000-8000-000000002301'::uuid, 'item_supply', 'Daily item supply increase', 50, 1),

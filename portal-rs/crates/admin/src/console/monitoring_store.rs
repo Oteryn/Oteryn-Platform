@@ -31,7 +31,10 @@ impl StoredChannel {
         &self,
         operation: &str,
     ) -> Result<Vec<(bool, String)>, Error> {
-        if !self.phase2_enabled(operation) || self.signer.is_none() {
+        if !control::commands::panel_operation_supported(operation)
+            || !self.phase2_enabled(operation)
+            || self.signer.is_none()
+        {
             return Ok(vec![]);
         }
         let agents = self.store.agents().await.map_err(|_| Error::Unavailable)?;
@@ -99,6 +102,11 @@ impl StoredChannel {
         target: control::Target,
         params: Value,
     ) -> Result<Uuid, Error> {
+        // The Phase 2 alert list has an empty wire target. This browser query
+        // flow needs a world/node target to select and fence the owner.
+        if !control::commands::panel_operation_supported(operation) {
+            return Err(Error::Unavailable);
+        }
         let definition = self
             .store
             .phase2_query(operation, 1)

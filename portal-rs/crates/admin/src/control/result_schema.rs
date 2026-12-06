@@ -202,19 +202,44 @@ pub(super) fn valid_operation_receipt(
     }
 }
 
-pub(super) fn valid_operation_result(
+pub(crate) fn valid_operation_result(
     operation: &str,
     version: i32,
     params: &Value,
     result: &Value,
 ) -> bool {
-    if operation != "analytics.query" {
-        return valid_success(operation, version, result);
-    }
-    query_form(operation, params).is_some_and(|form| {
-        result.get("query_id").and_then(Value::as_str) == Some(form)
-            && valid_payload(operation, version, Some(form), result)
-    })
+    let fields: &[&str] = match operation {
+        "analytics.query" => {
+            return query_form(operation, params).is_some_and(|form| {
+                result.get("query_id").and_then(Value::as_str) == Some(form)
+                    && result.get("filters") == Some(params)
+                    && valid_payload(operation, version, Some(form), result)
+            });
+        }
+        "ops.alerts.ack" => &["alert_id"],
+        "sanction.mute" | "sanction.unmute" | "sanction.ban.character" | "sanction.ban.account" => {
+            &["operation_id", "sanction_stream_id", "decision_revision"]
+        }
+        "sanction.revoke" => &[
+            "operation_id",
+            "sanction_stream_id",
+            "decision_revision",
+            "profile",
+        ],
+        _ => &[],
+    };
+    valid_success(operation, version, result)
+        && fields.iter().all(|field| {
+            params
+                .get(field)
+                .is_some_and(|value| result.get(field) == Some(value))
+        })
+        && match operation {
+            "sanction.mute" | "sanction.unmute" => result["profile"] == "mute",
+            "sanction.ban.character" => result["profile"] == "ban_character",
+            "sanction.ban.account" => result["profile"] == "ban_account",
+            _ => true,
+        }
 }
 
 // Game reports completion in whole seconds. Legacy Platform queries could

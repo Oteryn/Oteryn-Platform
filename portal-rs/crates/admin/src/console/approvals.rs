@@ -1,10 +1,7 @@
 //! Command approval inbox and read-only pending R4 preview review.
 use super::access::{Backend, Console, Error, Locale, Page, tr};
 use crate::{
-    control::{
-        commands::{self, Commands},
-        signer::RiskClass,
-    },
+    control::commands::{self, Commands},
     rbac::{CheckContext, Permission},
 };
 use axum::{
@@ -42,7 +39,7 @@ async fn inbox(
 ) -> Result<Option<Inbox>, Error> {
     let auth = commands.authorizer();
     let mut operations = std::collections::HashSet::new();
-    for op in commands::definitions().filter(|op| op.minimum == RiskClass::R3) {
+    for op in commands::definitions() {
         if commands.operation(op.name).is_ok()
             && super::commands::can_access(&auth, actor, op).await
         {
@@ -57,20 +54,21 @@ async fn inbox(
         .pending(actor.account)
         .await
         .map_err(|_| Error::Unavailable)?;
-    let mut connection = commands.pool.acquire().await?;
     for intent in pending {
-        if !operations.contains(intent.operation.as_str())
-            || !intent.pending_for(
-                actor.account,
-                RiskClass::R3,
-                time::OffsetDateTime::now_utc(),
-            )
-        {
+        if !operations.contains(intent.operation.as_str()) {
             continue;
         }
         let op = commands
             .operation(&intent.operation)
             .map_err(|_| Error::Unavailable)?;
+        if !commands
+            .reviewable(&intent, actor.account, op)
+            .await
+            .map_err(|_| Error::Unavailable)?
+        {
+            continue;
+        }
+        let mut connection = commands.pool.acquire().await?;
         let mut requester_authorized = true;
         for permission in commands::permissions(op).map_err(|_| Error::Unavailable)? {
             match auth
@@ -98,6 +96,14 @@ async fn inbox(
             ));
         }
     }
+    super::commands::view_audit(
+        commands,
+        actor,
+        "console.command.inbox_viewed",
+        "command-approvals",
+    )
+    .await
+    .map_err(|_| Error::Unavailable)?;
     Ok(Some(Inbox {
         heading: super::text(lang, "commands-inbox-heading"),
         empty: super::text(lang, "commands-inbox-empty"),

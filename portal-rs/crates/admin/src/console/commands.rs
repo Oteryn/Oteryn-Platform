@@ -33,7 +33,7 @@ pub(super) fn routes(enabled: bool, pool: PgPool, channel: &StoredChannel) -> Ro
             .route("/console/commands/{id}", get(detail).post(advance))
             .route("/console/commands/{id}/sudo", axum::routing::post(sudo))
             .layer(DefaultBodyLimit::max(256 * 1024))
-            .with_state(state.with_console_admission().with_live_agent_requirement()),
+            .with_state(state.with_live_agent_requirement()),
     )
 }
 
@@ -61,10 +61,15 @@ pub(super) async fn can_access(
     context: CheckContext,
     op: &control::catalog::GameOperation,
 ) -> bool {
-    let Ok([access, command]) = control::commands::permissions(op) else {
+    let Ok(scopes) = control::commands::permissions(op) else {
         return false;
     };
-    auth.check(context, access).await.is_ok() && auth.check(context, command).await.is_ok()
+    for scope in scopes {
+        if auth.check(context, scope).await.is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Deserialize)]
@@ -125,6 +130,10 @@ struct Detail {
     can_confirm: bool,
     can_approve: bool,
     needs_sudo: bool,
+    requires_totp: bool,
+    confirm_token: String,
+    approve_token: String,
+    reject_token: String,
     status: String,
     result: Option<String>,
     csrf: String,
@@ -208,24 +217,10 @@ async fn command_index(
             continue;
         }
         let reason = state.disabled_reason(op, &agents, None);
-        let reason = if typed {
-            if op.name == "sanction.ban.account" {
-                Some("commands-platform-ban")
-            } else if reason.is_none() {
-                let mut connection = state
-                    .pool
-                    .acquire()
-                    .await
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-                (!Commands::offered(&mut connection, op, None)
-                    .await
-                    .map_err(|e| status(&e.into()))?)
-                .then_some("commands-agent-unavailable")
-            } else {
-                reason
-            }
-        } else {
-            reason
+        let reason = match op.name {
+            "sanction.ban.account" if typed => Some("commands-platform-ban"),
+            "world.state.set" => Some("world-ops-title"),
+            _ => reason,
         };
         if reason.is_none() && query.operation.as_deref() == Some(op.name) {
             operation = Some(op);
@@ -393,7 +388,7 @@ async fn submit_preview(
     }
 }
 
-async fn view_audit(
+pub(super) async fn view_audit(
     state: &Commands,
     context: CheckContext,
     action: &str,
@@ -449,10 +444,14 @@ async fn access(
             .as_ref()
             .and_then(|s| s.approval.as_ref())
             .is_some_and(|a| a.approver == context.account);
-    let awaiting_approval = schedule.as_ref().map_or(
-        intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc()),
-        Schedule::awaiting_approval,
-    );
+    let awaiting_approval = if related {
+        false
+    } else {
+        state
+            .reviewable(&intent, context.account, op)
+            .await
+            .map_err(|e| status(&e))?
+    };
     if !(related || awaiting_approval) || !can_access(&state.authorizer(), context, op).await {
         return Err(StatusCode::NOT_FOUND);
     }
@@ -526,7 +525,24 @@ async fn render_detail(
         && intent.reason.is_none()
         && announcement.is_none();
     let mut scheduled_preview = None;
+    let mut initial_preview_issue = None;
     if let Some(preview_id) = schedule.as_ref().and_then(|s| s.preview_id) {
+        if let Some(request) = state
+            .store
+            .get(preview_id)
+            .await
+            .map_err(|e| status(&e.into()))?
+            && (request.expires_at <= time::OffsetDateTime::now_utc()
+                || matches!(
+                    request.status,
+                    control::Status::Failed
+                        | control::Status::Rejected
+                        | control::Status::Cancelled
+                        | control::Status::Expired
+                ))
+        {
+            initial_preview_issue = Some("commands-schedule-preview-unavailable");
+        }
         scheduled_preview = state
             .store
             .results(preview_id, 1)
@@ -545,16 +561,10 @@ async fn render_detail(
     let can_approve = enabled
         && pending
         && announcement.is_none()
-        && schedule.as_ref().map_or_else(
-            || intent.pending_for(context.account, op.minimum, time::OffsetDateTime::now_utc()),
-            |_| {
-                fresh
-                    && !requester
-                    && intent.dispatched.is_none()
-                    && intent.reason.is_some()
-                    && scheduled_preview.is_some()
-            },
-        );
+        && state
+            .reviewable(&intent, context.account, op)
+            .await
+            .map_err(|e| status(&e))?;
     let mut result = None;
     let mut timed_out = false;
     let status_label = if let Some(request_id) = intent.dispatched {
@@ -564,7 +574,7 @@ async fn render_detail(
             .await
             .map_err(|e| status(&e.into()))?
             .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-        let refused: bool = sqlx::query_scalar(
+        let invalid_result_seen: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1
             AND action='console.command.result_refused')",
         )
@@ -573,7 +583,7 @@ async fn render_detail(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut result_status = None;
-        if !refused {
+        {
             result = state
                 .store
                 .results(request_id, 1)
@@ -581,6 +591,15 @@ async fn render_detail(
                 .map_err(|e| status(&e.into()))?
                 .into_iter()
                 .next()
+                .filter(|row| {
+                    row.status != control::Status::Succeeded
+                        || control::result_schema::valid_operation_result(
+                            &request.operation,
+                            request.operation_version,
+                            &request.params,
+                            &row.payload["result"],
+                        )
+                })
                 .map(|row| {
                     result_status = Some(row.status);
                     pretty(&serde_json::json!({
@@ -592,6 +611,17 @@ async fn render_detail(
                 })
                 .transpose()?;
         }
+        let refused = invalid_result_seen
+            && !matches!(
+                result_status,
+                Some(
+                    control::Status::Succeeded
+                        | control::Status::Failed
+                        | control::Status::Rejected
+                        | control::Status::Cancelled
+                        | control::Status::Expired
+                )
+            );
         let outcome_unknown = link.is_some()
             && (request.status == control::Status::Expired
                 || (request.status == control::Status::Succeeded && result.is_none())
@@ -662,6 +692,8 @@ async fn render_detail(
                 "commands-status-expired"
             } else if intent.reason.is_none() {
                 "commands-preview"
+            } else if let Some(issue) = initial_preview_issue {
+                issue
             } else if scheduled_preview.is_none() {
                 "commands-schedule-awaiting-preview"
             } else {
@@ -684,7 +716,18 @@ async fn render_detail(
     } else {
         text(lang, "commands-preview")
     };
-    let needs_sudo = if can_confirm || can_approve {
+    let requires_totp = op.minimum >= signer::RiskClass::R3;
+    let needs_sudo = if (can_confirm || can_approve) && requires_totp {
+        let mut connection = state
+            .pool
+            .acquire()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        control::controls::http::enforcement_step_up::current_timestamp(&mut connection, context)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .is_none()
+    } else if can_confirm || can_approve {
         let proof = context.session_proof.ok_or(StatusCode::FORBIDDEN)?;
         !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM web_sessions
             WHERE id_hash=$1 AND account_id=$2 AND sudo_until>clock_timestamp()+interval '10 minutes'
@@ -709,10 +752,20 @@ async fn render_detail(
         risk: format!("{:?}", op.minimum),
         target: pretty(&intent.target.0)?,
         params: pretty(&intent.params)?,
-        reason: intent.reason.map(|reason| reason.0),
+        reason: intent.reason.as_ref().map(|reason| reason.0.clone()),
         can_confirm,
         can_approve,
         needs_sudo,
+        requires_totp,
+        confirm_token: intent
+            .decision_token("confirm", schedule.as_ref())
+            .map_err(|e| status(&e.into()))?,
+        approve_token: intent
+            .decision_token("approve", schedule.as_ref())
+            .map_err(|e| status(&e.into()))?,
+        reject_token: intent
+            .decision_token("reject", schedule.as_ref())
+            .map_err(|e| status(&e.into()))?,
         status: status_label,
         result,
         csrf: csrf(&session).await?,
@@ -730,7 +783,13 @@ async fn render_detail(
             .filter(|error| {
                 !(matches!(error, CommandError::Announcement) && announcement.is_some())
             })
-            .map(error_key)
+            .map(|error| {
+                if requires_totp && matches!(error, CommandError::Sudo) {
+                    "commands-totp-confirm"
+                } else {
+                    error_key(error)
+                }
+            })
             .or(disabled)
             .map(|key| text(lang, key)),
         related,
@@ -814,18 +873,21 @@ fn pretty(value: &impl serde::Serialize) -> Result<String, StatusCode> {
 enum Advance {
     Confirm {
         _csrf: String,
+        binding: Option<String>,
         code: String,
         reason: String,
         ticket_ref: Option<String>,
     },
     Approve {
         _csrf: String,
+        binding: Option<String>,
     },
     Cancel {
         _csrf: String,
     },
     Reject {
         _csrf: String,
+        binding: Option<String>,
     },
 }
 
@@ -838,23 +900,30 @@ async fn advance(
     Form(form): Form<Advance>,
 ) -> CommandResponse {
     let lang = query.language(&headers);
-    let action = match form {
+    let (action, binding) = match form {
         Advance::Confirm {
             code,
             reason,
             ticket_ref,
+            binding,
             ..
-        } => Action::Confirm(signer::Reason {
-            code,
-            text: reason,
-            ticket_ref: nonempty(ticket_ref),
-        }),
-        Advance::Approve { .. } => Action::Approve,
-        Advance::Cancel { .. } => Action::Cancel,
-        Advance::Reject { .. } => Action::Reject,
+        } => (
+            Action::Confirm(signer::Reason {
+                code,
+                text: reason,
+                ticket_ref: nonempty(ticket_ref),
+            }),
+            binding,
+        ),
+        Advance::Approve { binding, .. } => (Action::Approve, binding),
+        Advance::Cancel { .. } => (Action::Cancel, None),
+        Advance::Reject { binding, .. } => (Action::Reject, binding),
     };
     access(&state, context, id).await?;
-    match state.advance(context, id, action).await {
+    match state
+        .advance_browser(context, id, action, binding.as_deref())
+        .await
+    {
         Ok(receipt) => Ok(receipt_redirect(receipt, lang)),
         Err(error) => render_detail(state, context, session, id, lang, Some(error)).await,
     }
@@ -864,7 +933,8 @@ async fn advance(
 #[serde(deny_unknown_fields)]
 struct Sudo {
     _csrf: String,
-    password: String,
+    password: Option<String>,
+    code: Option<String>,
 }
 
 async fn sudo(
@@ -907,13 +977,41 @@ async fn sudo(
     rbac::authorize_mutation(&mut tx, &[], &authority, context, &scopes)
         .await
         .map_err(|e| status(&e.into()))?;
+    let lang = query.language(&headers);
+    if op.minimum >= signer::RiskClass::R3 {
+        use control::controls::Refusal;
+        let code = form
+            .code
+            .filter(|_| form.password.is_none())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        tx.commit()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        return match control::controls::http::enforcement_step_up::verify(
+            &state.pool,
+            &session,
+            &code,
+        )
+        .await
+        {
+            Ok(()) => Ok(receipt_redirect(id, lang)),
+            Err(Refusal::RateLimited) => Err(StatusCode::TOO_MANY_REQUESTS),
+            Err(Refusal::InvalidInput | Refusal::Denied) => {
+                render_detail(state, context, session, id, lang, Some(CommandError::Sudo)).await
+            }
+            Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+        };
+    }
+    let password = form
+        .password
+        .filter(|_| form.code.is_none())
+        .ok_or(StatusCode::BAD_REQUEST)?;
     let (account, hash) = oteryn_identity::credentials::authenticated(&mut tx, &proof.session_hash)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
-    let lang = query.language(&headers);
     if account != context.account
-        || !oteryn_identity::credentials::verify(form.password, hash)
+        || !oteryn_identity::credentials::verify(password, hash)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
     {
@@ -1001,6 +1099,10 @@ mod tests {
             can_confirm: false,
             can_approve: false,
             needs_sudo: false,
+            requires_totp: true,
+            confirm_token: String::new(),
+            approve_token: String::new(),
+            reject_token: String::new(),
             status: text("en", &receipt_status(control::Status::Expired, false)),
             result: None,
             csrf: String::new(),

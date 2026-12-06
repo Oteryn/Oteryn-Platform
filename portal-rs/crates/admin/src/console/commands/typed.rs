@@ -16,6 +16,7 @@ struct Field {
     options: Vec<String>,
     required: bool,
     nullable: bool,
+    accepts_empty: bool,
 }
 
 fn fields(schema: &str) -> Result<BTreeMap<String, Field>, StatusCode> {
@@ -93,7 +94,9 @@ fn collect(
         options: Vec::new(),
         required,
         nullable,
+        accepts_empty: false,
     });
+    field.accepts_empty |= kind == "text" && schema["minLength"].as_u64() == Some(0);
     field.options.extend(options);
     field.options.sort_unstable();
     field.options.dedup();
@@ -130,7 +133,7 @@ fn params(schema: &str, form: BTreeMap<String, String>) -> Result<String, Status
     for (path, field) in fields {
         let Some(input) = form
             .get(&format!("param.{path}"))
-            .filter(|input| !input.is_empty())
+            .filter(|input| !input.is_empty() || (field.accepts_empty && field.required))
         else {
             if field.required && (field.nullable || field.kind == "null") {
                 set(&mut result, &path, Value::Null)?;
@@ -196,7 +199,11 @@ async fn index(
         if !can_access(&state.authorizer(), context, op).await {
             continue;
         }
-        let reason = state.disabled_reason(op, &agents, None);
+        let reason = if op.name == "world.state.set" {
+            Some("world-ops-title")
+        } else {
+            state.disabled_reason(op, &agents, None)
+        };
         if reason.is_none() && query.operation.as_deref() == Some(op.name) {
             operation = Some(op.name);
             inputs = fields(op.params_schema)?
@@ -279,6 +286,46 @@ async fn preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adm2_typed_forms_submit_empty_motd() -> Result<(), Box<dyn std::error::Error>> {
+        let op = control::commands::definitions()
+            .find(|op| op.name == "world.motd.set")
+            .ok_or("missing MOTD operation")?;
+        let form = BTreeMap::from([("param.text".into(), String::new())]);
+        let standalone_fields = fields(op.params_schema).map_err(|status| status.to_string())?;
+        let alias_fields = super::super::typed_command::fields(op.params_schema)
+            .map_err(|status| status.to_string())?;
+        let alias = Index {
+            lang: "en",
+            choices: Vec::new(),
+            operation: Some(op),
+            schema: op.params_schema.into(),
+            typed: true,
+            fields: alias_fields,
+            csrf: "fixture".into(),
+        };
+        let standalone = Page {
+            lang: "en",
+            choices: Vec::new(),
+            operation: Some(op.name),
+            fields: standalone_fields.into_values().collect(),
+            csrf: "fixture".into(),
+        };
+        for html in [alias.render()?, standalone.render()?] {
+            assert!(!html.contains(r#"name="due_at""#));
+            assert!(html.contains(r#"name="param.text">"#));
+        }
+        let decoded = [
+            params(op.params_schema, form.clone()).map_err(|status| status.to_string())?,
+            super::super::typed_command::parameters(&alias.fields, form)
+                .map_err(|status| status.to_string())?,
+        ];
+        for json in decoded {
+            assert_eq!(serde_json::from_str::<Value>(&json)?["text"], "");
+        }
+        Ok(())
+    }
 
     #[test]
     fn adm2_integrity_typed_fields_cover_catalog() {

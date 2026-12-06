@@ -257,4 +257,10 @@ The worker reads existing analytics receipts and Platform security events.
 The evaluator groups observations into fixed UTC windows. Daily supply and
 market prices use fully covered daily buckets. Wealth uses matching pseudonyms
 and snapshots within one hour of a 24-hour separation, normalized to a daily
-change. Scope filters with missing dimensions produce a no-data evaluation.
+change. New rules can filter Game analytics by world. Existing versions that use
+unsupported dimensions produce a no-data evaluation until edited.
+
+To roll back the integrity rules surface and evaluator, disable either feature flag
+and retain the rules, evaluations, and cases. Re-enable the flags after deploying
+the corrected build. Reapply through the normal SQLx migrator, which tracks applied
+versions. Direct execution of the migration SQL is intended for fresh schemas.

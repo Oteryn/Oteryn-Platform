@@ -2,34 +2,43 @@
 <html lang="{{ lang }}">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Integrity alerts · Oteryn</title>
+  <title>{{ self.label("integrity-alert-title") }} · Oteryn</title>
   <link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css">
 </head>
 <body class="op-theme">
 <main class="op-panel op-stack">
-  <nav class="op-row"><a href="/admin">Staff console</a><a href="/console/integrity/rules?lang={{ lang }}">Rules</a></nav>
-  <h1>Integrity alerts</h1>
+  <nav class="op-row"><a href="/admin">{{ self.label("commands-staff") }}</a><a href="/console/integrity/rules?lang={{ lang }}">{{ self.label("integrity-rules") }}</a></nav>
+  <h1>{{ self.label("integrity-alert-title") }}</h1>
   {% for alert in alerts %}
   <article class="op-card op-stack">
     <h2>{{ alert.name }}</h2>
-    <p>Version {{ alert.version }} · Window {{ alert.window_start }} · {{ alert.hit_count }} hits</p>
-    <a href="/{{ lang }}/admin/console/cases/new?subject=integrity-alert-{{ alert.id }}">Open case</a>
+    <p>{{ self.label("integrity-version") }} {{ alert.version }} · {{ self.label("integrity-window") }} {{ alert.window_start }} · {{ self.label("integrity-hits") }} {{ alert.hit_count }}</p>
+    <p>{{ self.label("integrity-last-checked") }} {{ alert.evaluated_at }}</p>
+    {% if can_open_case %}
+    <form class="op-stack" method="post" action="/console/integrity">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="alert_id" value="{{ alert.id }}">
+      <label>{{ self.label("integrity-case-subject") }} <input class="op-input" name="subject" required></label>
+      <label>{{ self.label("integrity-case-summary") }} <textarea class="op-input" name="summary" required maxlength="2000"></textarea></label>
+      <button class="op-button">{{ self.label("integrity-open-case") }}</button>
+    </form>
+    {% endif %}
     {% if let Some(at) = alert.acknowledged_at %}
-    <p>Acknowledged {{ at }}</p>
+    <p>{{ self.label("integrity-acknowledged") }} {{ at }}</p>
     {% else if can_write %}
     <form method="post" action="/console/integrity/alerts/{{ alert.id }}?lang={{ lang }}">
       <input type="hidden" name="_csrf" value="{{ csrf }}">
-      <button class="op-button">Acknowledge</button>
+      <button class="op-button">{{ self.label("integrity-acknowledge") }}</button>
     </form>
     {% endif %}
   </article>
-  {% else %}<p>No alerts.</p>{% endfor %}
-  <h2>Shadow evaluations</h2>
-  <ul>{% for row in shadow %}<li>{{ row.name }} · Version {{ row.version }} · {{ row.window_start }} · {{ row.status_label() }} · {{ row.hit_count }} hits</li>
-  {% else %}<li>No shadow evaluations.</li>{% endfor %}</ul>
-  <h2>Other active evaluations</h2>
-  <ul>{% for row in observations %}<li>{{ row.name }} · Version {{ row.version }} · {{ row.window_start }} · {{ row.status_label() }}</li>
-  {% else %}<li>No other active evaluations.</li>{% endfor %}</ul>
+  {% else %}<p>{{ self.label("integrity-no-alerts") }}</p>{% endfor %}
+  <h2>{{ self.label("integrity-shadow-evaluations") }}</h2>
+  <ul>{% for row in shadow %}<li>{{ row.name }} · {{ self.label("integrity-version") }} {{ row.version }} · {{ row.window_start }} · {{ self.label(row.status_label()) }} · {{ self.label("integrity-last-checked") }} {{ row.evaluated_at }} · {{ self.label("integrity-hits") }} {{ row.hit_count }}</li>
+  {% else %}<li>{{ self.label("integrity-no-shadow") }}</li>{% endfor %}</ul>
+  <h2>{{ self.label("integrity-active-evaluations") }}</h2>
+  <ul>{% for row in observations %}<li>{{ row.name }} · {{ self.label("integrity-version") }} {{ row.version }} · {{ row.window_start }} · {{ self.label(row.status_label()) }} · {{ self.label("integrity-last-checked") }} {{ row.evaluated_at }}</li>
+  {% else %}<li>{{ self.label("integrity-no-active") }}</li>{% endfor %}</ul>
 </main>
 </body>
 </html>

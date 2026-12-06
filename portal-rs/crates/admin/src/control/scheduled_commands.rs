@@ -16,6 +16,7 @@ impl Schedule {
     pub fn awaiting_approval(&self) -> bool {
         self.state == "pending"
             && self.preview_id.is_some()
+            && self.approval.is_none()
             && self.due_at > OffsetDateTime::now_utc()
     }
 
@@ -139,7 +140,7 @@ impl Commands {
                         Err(Error::Conflict.into())
                     };
                 }
-                validate_reason(&reason, &intent.params)?;
+                validate_reason(&reason)?;
                 let actor = actor_evidence(tx, context, op).await?;
                 let preview_id = Uuid::now_v7();
                 sqlx::query("UPDATE admin_control_command_intents SET reason=$2,requester_evidence=$3 WHERE id=$1")
@@ -184,6 +185,14 @@ impl Commands {
                     preview_digest: preview_digest(&intent, &schedule, &receipt)?,
                     decision: Decision::Approved,
                 };
+                if !schedule_authorized_at(
+                    op.minimum,
+                    original,
+                    approval.approved_at,
+                    schedule.due_at,
+                ) {
+                    return Err(CommandError::Expired);
+                }
                 sqlx::query("UPDATE admin_control_scheduled_commands SET approval=$2,state='scheduled' WHERE intent_id=$1")
                     .bind(id).bind(Json(&approval)).execute(&mut **tx).await?;
                 command_audit(
@@ -231,6 +240,14 @@ impl Commands {
         for (id, requester, approver) in rows {
             if let Err(error) = self.run_due(id, requester, approver).await {
                 tracing::warn!(%id, %error, "scheduled admin command check failed");
+                sqlx::query(
+                    "UPDATE admin_control_scheduled_commands
+                     SET next_check_at=clock_timestamp()+interval '30 seconds'
+                     WHERE intent_id=$1 AND state='scheduled' AND next_check_at<=clock_timestamp()",
+                )
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
             }
         }
         Ok(())
@@ -261,6 +278,19 @@ impl Commands {
             }
             Err(e) => return Err(e.into()),
         };
+        let now = db_now(&mut tx).await?;
+        let evidence = &intent.requester_evidence.as_ref().ok_or(Error::Conflict)?.0;
+        if !schedule_authorized_at(op.minimum, evidence, approval.approved_at, now) {
+            return reconfirm(tx, &intent, "commands-schedule-authorization-expired").await;
+        }
+        if let Err(error) = self.check_live_agent(&mut tx, op, &intent.target.0).await {
+            match error {
+                CommandError::Unavailable(_) => {
+                    return reconfirm(tx, &intent, "commands-schedule-preview-unavailable").await;
+                }
+                _ => return Err(error),
+            }
+        }
         let auth = self.authorizer();
         for account in [approver, requester] {
             for scope in permissions(op)? {
@@ -308,6 +338,17 @@ impl Commands {
     }
 }
 
+pub(super) fn schedule_authorized_at(
+    risk: signer::RiskClass,
+    requester: &signer::Actor,
+    approved_at: OffsetDateTime,
+    at: OffsetDateTime,
+) -> bool {
+    approved_at <= at
+        && at - approved_at < Duration::minutes(15)
+        && (risk < signer::RiskClass::R3 || fresh_step(requester.step_up_at.as_deref(), at))
+}
+
 async fn db_now(tx: &mut Tx<'_>) -> Result<OffsetDateTime, sqlx::Error> {
     sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut **tx)
@@ -330,15 +371,15 @@ async fn reconfirm(mut tx: Tx<'_>, intent: &Intent, reason: &str) -> Result<(), 
 }
 
 #[derive(sqlx::FromRow)]
-struct PreviewReceipt {
+pub(super) struct PreviewReceipt {
     preview: Value,
     revision: Option<String>,
     agent_id: String,
     owner_epoch: i64,
 }
 
-async fn preview_receipt(
-    tx: &mut Tx<'_>,
+pub(super) async fn preview_receipt(
+    tx: &mut sqlx::PgConnection,
     id: Uuid,
 ) -> Result<Option<PreviewReceipt>, CommandError> {
     // Result ingestion authenticates the receipt, assignment and delivery epoch.
@@ -359,7 +400,7 @@ async fn preview_receipt(
            AND NOT EXISTS (SELECT 1 FROM admin_control_agents other WHERE other.agent_id<>a.agent_id
                AND other.owner_epoch>=a.owner_epoch
                AND (q.target->>'world_id'=ANY(other.served_worlds) OR q.target->>'node_id'=ANY(other.served_nodes)))")
-        .bind(id).fetch_optional(&mut **tx).await?;
+        .bind(id).fetch_optional(tx).await?;
     Ok(result.filter(|r| {
         r.preview["digest"].as_str().is_some_and(|s| !s.is_empty())
             && (r.revision.as_ref().is_some_and(|s| !s.is_empty())
@@ -434,5 +475,31 @@ fn adm2_ops_schedule_digest_binds_game_target_state_and_inputs() -> Result<(), E
     receipt.revision = Some("10".into());
     intent.params["countdown_seconds"] = json!(60);
     assert_ne!(approved, preview_digest(&intent, &schedule, &receipt)?);
+    Ok(())
+}
+
+#[test]
+fn adm2_command_schedule_authorization_expires_at_the_earliest_bound() -> Result<(), Error> {
+    let approved_at =
+        OffsetDateTime::from_unix_timestamp(1_700_000_000).map_err(|_| Error::InvalidInput)?;
+    let actor = signer::Actor {
+        admin_id: Uuid::now_v7().to_string(),
+        roles: Vec::new(),
+        permission: String::new(),
+        mfa_at: stamp(approved_at)?,
+        step_up_at: Some(stamp(approved_at - Duration::minutes(1))?),
+        ip_hash: String::new(),
+        session_ref: String::new(),
+    };
+    for (risk, offset) in [(signer::RiskClass::R2, 15), (signer::RiskClass::R3, 4)] {
+        let deadline = approved_at + Duration::minutes(offset);
+        assert!(schedule_authorized_at(
+            risk,
+            &actor,
+            approved_at,
+            deadline - Duration::seconds(1)
+        ));
+        assert!(!schedule_authorized_at(risk, &actor, approved_at, deadline));
+    }
     Ok(())
 }

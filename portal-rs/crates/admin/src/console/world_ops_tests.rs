@@ -109,7 +109,7 @@ impl Permissions for Viewer {
     async fn check_report(&self, _: CheckContext, permission: Permission) -> Result<(), Error> {
         self.checked.lock().await.push(permission);
         match permission {
-            Permission::Access => Ok(()),
+            Permission::Access | Permission::GameWorldRead => Ok(()),
             _ => Err(Error::Denied),
         }
     }

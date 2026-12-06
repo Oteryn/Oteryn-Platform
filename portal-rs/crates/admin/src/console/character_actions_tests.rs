@@ -157,8 +157,8 @@ async fn adm2_character_actions_post_denies_viewer_without_operation_permission(
     // A dossier viewer has admin access and permission to read players.
     let viewer = [Permission::Access, Permission::GamePlayerRead];
     for op in operations() {
-        let [_, command] = control::commands::permissions(op)?;
-        assert_eq!(command, Permission::GamePlayerModerate);
+        let scopes = control::commands::permissions(op)?;
+        assert!(scopes.contains(&Permission::GamePlayerModerate));
         let check = |permission| {
             std::future::ready(if viewer.contains(&permission) {
                 Ok(())

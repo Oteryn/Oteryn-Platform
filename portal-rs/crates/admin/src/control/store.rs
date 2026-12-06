@@ -540,6 +540,12 @@ impl Store {
             sqlx::query_scalar("SELECT date_trunc('second', clock_timestamp())")
                 .fetch_one(&mut **tx)
                 .await?;
+        if envelope.kind == signer::Kind::Command
+            && envelope.risk_class >= signer::RiskClass::R3
+            && !super::commands::fresh_step(envelope.actor.step_up_at.as_deref(), now)
+        {
+            return Err(Error::InvalidInput);
+        }
         let expires_at = now + Duration::seconds(60);
         envelope.issued_at = now.format(&Rfc3339).map_err(|_| Error::InvalidInput)?;
         envelope.expires_at = expires_at
@@ -822,7 +828,7 @@ impl Store {
             return Err(Error::InvalidInput);
         }
         let mut tx = self.pool.begin().await?;
-        crate::rbac::mutation_budget(&mut tx).await?;
+        crate::rbac::lock_mutation_for_read(&mut tx).await?;
         ownership_lock(&mut tx, true).await?;
         let available: Option<String> = sqlx::query_scalar(
             "SELECT agent_id FROM admin_control_agents
@@ -914,7 +920,35 @@ impl Store {
         .fetch_all(&mut *tx)
         .await?;
         // The delivery epoch binds later results to this delivery session.
-        for request in &requests {
+        let mut delivered = Vec::with_capacity(requests.len());
+        for request in requests {
+            if request.kind == Kind::Command
+                && !request.dry_run
+                && !super::commands::scheduled_delivery_authorized(&mut tx, &self.pool, &request)
+                    .await?
+            {
+                sqlx::query(
+                    "UPDATE admin_control_requests SET status='cancelled',agent_id=NULL,delivered_at=NULL,
+                       updated_at=clock_timestamp() WHERE request_id=$1",
+                ).bind(request.request_id).execute(&mut *tx).await?;
+                sqlx::query(
+                    "UPDATE admin_control_scheduled_commands SET state='needs-reconfirmation',
+                       issue='commands-schedule-delivery-refused' WHERE intent_id=$1",
+                )
+                .bind(request.request_id)
+                .execute(&mut *tx)
+                .await?;
+                audit(
+                    &mut tx,
+                    request.request_id,
+                    None,
+                    Some(Status::Queued),
+                    Status::Cancelled,
+                    None,
+                )
+                .await?;
+                continue;
+            }
             audit(
                 &mut tx,
                 request.request_id,
@@ -924,9 +958,10 @@ impl Store {
                 Some(epoch),
             )
             .await?;
+            delivered.push(request);
         }
         tx.commit().await?;
-        Ok(requests)
+        Ok(delivered)
     }
 
     fn validate_result(&self, input: &NewResult, epoch: i64) -> Result<(), Error> {
