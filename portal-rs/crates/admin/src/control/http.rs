@@ -192,7 +192,8 @@ pub fn router_with_phase2(
     bindings: Vec<AgentBinding>,
     phase2: store::Phase2Allowlist,
 ) -> Result<Router, guard::ConfigError> {
-    router_with_dispatch(pool, enabled, bindings, phase2, None)
+    Ok(router_with_dispatch(pool, enabled, bindings, phase2, None)?
+        .merge(super::recovery::disabled_router()))
 }
 
 pub(super) fn router_with_dispatch(
@@ -928,7 +929,7 @@ async fn record_result(
     if let Some(mapping) = &mapping {
         super::bridge::validate_publisher(&mut tx, mapping, &e.agent_id, epoch).await?;
     }
-    let bare_delivery = if delivery.is_none() && mapping.is_none() {
+    let bare_delivery = if ctx.registry.is_some() && delivery.is_none() && mapping.is_none() {
         dispatch::lock_execution_delivery(&mut tx, request.request_id).await?
     } else {
         None
@@ -1143,7 +1144,8 @@ async fn stream(
     if let Some(mapping) = &mapping {
         super::bridge::validate_publisher(&mut tx, mapping, &p.agent_id, epoch).await?;
     }
-    let fenced_delivery = dispatch::lock_execution_delivery(&mut tx, p.request_id)
+    let fenced_delivery = ctx.registry.is_some()
+        && dispatch::lock_execution_delivery(&mut tx, p.request_id)
         .await?
         .is_some_and(|row| row.admission_generation.is_none() || row.outcome.is_some());
     let mut fenced_chunk = false;
@@ -1245,7 +1247,7 @@ pub(super) mod tests;
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     let enabled = store::Config::from_env().enabled;
     if !enabled {
-        return Ok(router(pool, false, Vec::new())?.merge(super::recovery::disabled_router()));
+        return Ok(router(pool, false, Vec::new())?);
     }
     let bindings = configured_bindings()?;
     let evidence = super::recovery::router(pool.clone(), &bindings)?;

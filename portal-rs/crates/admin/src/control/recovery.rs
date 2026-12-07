@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 mod authorization;
 pub use authorization::{EvidenceTarget, Refusal, check_consumed, consume, lookup};
-pub(crate) use authorization::{routes, start_retention};
+pub(crate) use authorization::routes;
 pub(super) mod issuance;
 use super::bridge;
 use bridge::ReplayDisclosure;
