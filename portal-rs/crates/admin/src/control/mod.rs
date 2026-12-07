@@ -10,6 +10,7 @@ pub(crate) mod commands;
 pub mod control_http;
 pub mod controls;
 pub mod dispatch;
+pub mod recovery;
 pub(crate) mod result_schema;
 pub mod signer;
 pub mod store;
