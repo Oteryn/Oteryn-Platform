@@ -503,7 +503,9 @@ pub(super) async fn post(
     ).bind(&row.environment).bind(&binding.agent_id).bind(owner.owner_epoch).bind(dispatch::CONTRACT)
         .bind(key_id).bind(key.as_bytes().as_slice()).bind(&binding.allowed_worlds).bind(&binding.allowed_nodes)
         .bind(&request.target.world_id).bind(&request.target.node_id).bind(&row.route).fetch_one(&mut *tx).await?;
-    if !valid_session || request.agent_id.as_deref() != Some(&row.agent_id) {
+    if !valid_session
+        || (row.mode == "execute" && request.agent_id.as_deref() != Some(&row.agent_id))
+    {
         return Err(Error::Forbidden);
     }
     if !submission.proof.verify(key, &submission.body) {

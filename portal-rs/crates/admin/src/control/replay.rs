@@ -161,13 +161,10 @@ async fn original(
             assignment.route,
         )
     } else {
-        let bare = recovery::issuance::lookup_bare(tx, env, id, true).await?;
-        let route = work
-            .target
-            .world_id
-            .as_ref()
-            .map_or_else(|| "global".into(), |world| format!("world/{world}"));
-        (bare.original_agent, bare.original_epoch, route)
+        let bare =
+            recovery::issuance::lookup_bare_with_route(tx, env, id, true, Some(&evidence.route))
+                .await?;
+        (bare.original_agent, bare.original_epoch, bare.route)
     };
     if !dispatch::eligible_envelope(&work, &request)
         || request["params"] != work.params
