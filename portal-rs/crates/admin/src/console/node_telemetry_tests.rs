@@ -256,3 +256,46 @@ fn adm3_node_withholds_stale_series_and_current_values() -> Result<(), Box<dyn s
     assert_eq!(updated, Some(expired.format(&Rfc3339)?));
     Ok(())
 }
+
+#[tokio::test]
+async fn postgres_adm3_node_outage_keeps_the_selected_receipt_timestamp()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = crate::console::tests::Db::new()
+        .await
+        .ok_or("PostgreSQL required")?;
+    let actor = actor();
+    let node = "node-1";
+    let selected = Uuid::now_v7();
+    let receipt = OffsetDateTime::parse("2026-11-05T11:59:00Z", &Rfc3339)?;
+    let topology = receipt + time::Duration::minutes(5);
+    record_observation(&db.pool, actor, selected, node, receipt).await?;
+    record_observation(&db.pool, actor, Uuid::now_v7(), node, topology).await?;
+    assert_eq!(
+        last_verified(&db.pool, actor, node, None).await,
+        Some(topology)
+    );
+    assert_eq!(
+        last_verified(&db.pool, actor, node, Some(selected)).await,
+        Some(receipt)
+    );
+    assert_eq!(
+        last_verified(&db.pool, actor, "other-node", Some(selected)).await,
+        None
+    );
+    assert_eq!(
+        last_verified(
+            &db.pool,
+            CheckContext {
+                account: Uuid::now_v7(),
+                ..actor
+            },
+            node,
+            Some(selected)
+        )
+        .await,
+        None
+    );
+    db.close().await;
+    Ok(())
+}

@@ -446,7 +446,7 @@ async fn page<P: Permissions>(
         } else {
             None
         };
-        let last_verified = last_verified(&console.pool, actor, node).await;
+        let last_observation = last_verified(&console.pool, actor, node, None).await;
 
         (page.fields, page.updated) = resources(
             lang,
@@ -457,14 +457,18 @@ async fn page<P: Permissions>(
                     .find(|record| matches!(&record.name, RecordName::Text(id) if id == node))
             }),
             topology.as_ref().map(|result| result.observed_at.into()),
-            last_verified,
+            last_observation,
             series_at
                 .zip(series_metric.as_deref())
                 .map(|(at, metric)| (metric, page.points.as_slice(), at)),
             now,
         );
-        if page.series_updated.is_none() && (selection.request.is_some() || selection.unavailable) {
-            page.series_updated = last_verified.and_then(|at| at.format(&Rfc3339).ok());
+        if page.series_updated.is_none()
+            && let Some(id) = selection.request
+        {
+            page.series_updated = last_verified(&console.pool, actor, node, Some(id))
+                .await
+                .and_then(|at| at.format(&Rfc3339).ok());
         }
     }
     Ok(oteryn_web::render(&page))
@@ -492,14 +496,21 @@ async fn record_observation(
     .map_err(|_| Error::Unavailable)
 }
 
-async fn last_verified(pool: &PgPool, actor: CheckContext, node: &str) -> Option<OffsetDateTime> {
+async fn last_verified(
+    pool: &PgPool,
+    actor: CheckContext,
+    node: &str,
+    request: Option<Uuid>,
+) -> Option<OffsetDateTime> {
     let stamp: Option<i64> = sqlx::query_scalar(
         "SELECT max((after->>'verified_at')::bigint) FROM audit_log
-         WHERE actor=$1 AND action='console.viewed' AND target=$2 AND after->>'node'=$3",
+         WHERE actor=$1 AND action='console.viewed' AND target=$2 AND after->>'node'=$3
+           AND ($4::uuid IS NULL OR request_id=$4)",
     )
     .bind(actor.account)
     .bind(OBSERVATION)
     .bind(node)
+    .bind(request)
     .fetch_one(pool)
     .await
     .ok()?;
