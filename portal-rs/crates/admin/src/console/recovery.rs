@@ -31,6 +31,10 @@ fn action_routes(state: commands::Commands, enabled: bool, mfa: Option<Mfa>) -> 
     }
     Router::new()
         .route(ACTION, post(authorize))
+        .route(
+            "/console/commands/{request_id}/authorize-replay",
+            post(authorize_replay),
+        )
         .layer(DefaultBodyLimit::max(4096))
         .with_state((state, mfa))
 }
@@ -164,6 +168,77 @@ async fn authorize(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     session::apply_rotation(&browser, rotation).await;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayForm {
+    _csrf: String,
+    history_ref: String,
+    password: Option<String>,
+    totp: Option<String>,
+}
+
+async fn authorize_replay(
+    State((state, mfa)): State<(commands::Commands, Option<Mfa>)>,
+    Extension(context): Extension<rbac::CheckContext>,
+    csrf: Option<Extension<Verified>>,
+    ClientSource(peer): ClientSource,
+    Path(request_id): Path<Uuid>,
+    Form(form): Form<ReplayForm>,
+) -> Result<Response, StatusCode> {
+    use crate::control::{recovery::Error, replay};
+
+    let proof = context.session_proof.ok_or(StatusCode::FORBIDDEN)?;
+    if !csrf.is_some_and(|Extension(csrf)| csrf.matches_session(&proof.session_hash)) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if form
+        .password
+        .as_ref()
+        .is_some_and(|password| password.len() > 1024)
+        || form
+            .totp
+            .as_ref()
+            .is_some_and(|code| code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut keys = Keys::source(peer);
+    keys.account = Some(context.account.to_string());
+    RateLimiter::new(state.pool.clone())
+        .check(NamedPolicy::IdentitySecurityMutation, &[keys])
+        .await
+        .map_err(|error| error.status())?;
+    let (ring, key) = state
+        .signer
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let reference = replay::authorize_staff(
+        &state.pool,
+        replay::Authorization {
+            history_ref: &form.history_ref,
+            reader: context,
+        },
+        (ring, key),
+        replay::StaffReplay {
+            request_id,
+            password: form.password,
+            totp: form.totp,
+            mfa: mfa.as_ref(),
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        Error::Missing | Error::Disabled => StatusCode::NOT_FOUND,
+        Error::Conflict => StatusCode::CONFLICT,
+        Error::Invalid | Error::UnknownOperation | Error::Limit => StatusCode::BAD_REQUEST,
+        Error::Forbidden | Error::BadSignature | Error::Untrusted | Error::Superseded => {
+            StatusCode::FORBIDDEN
+        }
+        Error::Storage(_) | Error::Fence(_) => StatusCode::SERVICE_UNAVAILABLE,
+    })?;
+    Ok(axum::Json(json!({"dispatch_ref": reference.to_string()})).into_response())
 }
 
 async fn confirm(

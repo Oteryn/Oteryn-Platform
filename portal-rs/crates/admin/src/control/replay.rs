@@ -1,7 +1,11 @@
 //! Read-only replay issuance and disclosure under the delivery ownership fence.
 use super::{canonical, catalog, commands, dispatch, recovery, result_schema, signer, store};
-use crate::rbac::{self, CheckContext, Permission, SessionProof};
+use crate::{
+    audit,
+    rbac::{self, CheckContext, Permission, SessionProof},
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use oteryn_identity::{credentials, mfa::Mfa};
 use recovery::{Error, db_now, decoded, fresh, lock_dispatch, shared_fences, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -453,20 +457,27 @@ pub struct Authorization<'a> {
     pub reader: CheckContext,
 }
 
-/// Issue one fresh replay delivery. The returned reference has no execution
-/// authority and the bundle is available only through the negotiated channel.
-pub async fn authorize(
+pub(crate) struct StaffReplay<'a> {
+    pub request_id: Uuid,
+    pub password: Option<String>,
+    pub totp: Option<String>,
+    pub mfa: Option<&'a Mfa>,
+}
+
+/// Issue one fresh replay delivery from the authenticated staff console.
+pub(crate) async fn authorize_staff(
     pool: &PgPool,
     input: Authorization<'_>,
     signer: (&signer::KeyRing, &str),
+    staff: StaffReplay<'_>,
 ) -> Result<i64, Error> {
     if !dispatch::enabled() {
-        return Err(Error::Forbidden);
+        return Err(Error::Disabled);
     }
     let raw =
         std::env::var("PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON").map_err(|_| Error::Untrusted)?;
     let keys = recovery::Keys::parse(&raw).map_err(|_| Error::Untrusted)?;
-    issue(pool, input, signer, &keys).await
+    issue(pool, input, signer, &keys, Some(staff)).await
 }
 
 async fn issue(
@@ -474,6 +485,7 @@ async fn issue(
     input: Authorization<'_>,
     signer: (&signer::KeyRing, &str),
     keys: &recovery::Keys,
+    staff: Option<StaffReplay<'_>>,
 ) -> Result<i64, Error> {
     decoded::<32>(input.history_ref)?;
     let proof = input.reader.session_proof.ok_or(Error::Forbidden)?;
@@ -489,6 +501,12 @@ async fn issue(
         .ok_or(Error::Missing)?;
     let now = db_now(&mut tx).await?;
     if !saved.live(now) {
+        return Err(Error::Missing);
+    }
+    if staff
+        .as_ref()
+        .is_some_and(|staff| staff.request_id != saved.original_request_id)
+    {
         return Err(Error::Missing);
     }
     let evidence = saved.evidence(env, input.history_ref)?;
@@ -555,6 +573,47 @@ async fn issue(
     let now = db_now(&mut tx).await?;
     let issued_at = now.replace_nanosecond(0).map_err(|_| Error::Invalid)?;
     let request_expiry = issued_at + Duration::seconds(60);
+    let mut new_approval = None;
+    let approval_required = !request.dry_run
+        && op.name != "sanction.ban.account"
+        && (commands::requires_approval(op) || request.risk_class == signer::RiskClass::R4);
+    if approval_required
+        && !approvals.iter().any(|approval| {
+            approval.approved_at <= issued_at
+                && request_expiry - approval.approved_at < Duration::minutes(30)
+        })
+    {
+        let staff = staff.as_ref().ok_or(Error::Forbidden)?;
+        if work.actor == input.reader.account {
+            return Err(Error::Forbidden);
+        }
+        let (account, hash) = credentials::authenticated(&mut tx, &proof.session_hash)
+            .await?
+            .ok_or(Error::Forbidden)?;
+        if account != input.reader.account
+            || !credentials::verify(staff.password.clone().ok_or(Error::Forbidden)?, hash).await?
+            || !staff
+                .mfa
+                .ok_or(Error::Forbidden)?
+                .verify_totp_in_connection(
+                    &mut tx,
+                    account,
+                    staff.totp.as_deref().ok_or(Error::Forbidden)?,
+                )
+                .await?
+        {
+            return Err(Error::Forbidden);
+        }
+        credentials::record_sudo_confirmation(&mut tx, account).await?;
+        let approval_id = Uuid::now_v7();
+        request.approvals = vec![signer::Approval {
+            admin_id: account.to_string(),
+            approved_at: signing_time(issued_at)?,
+            approval_id: approval_id.to_string(),
+        }];
+        new_approval = Some(approval_id);
+    }
+
     if !saved.live(now) {
         return Err(Error::Missing);
     }
@@ -628,6 +687,21 @@ async fn issue(
     ).bind(env).bind(reference).bind(input.history_ref).bind(input.reader.account)
         .bind(proof.session_hash.as_slice()).bind(proof.grant_hash.as_slice()).bind(issued_at).bind(expiry)
         .bind(item).execute(&mut *tx).await?;
+    if staff.is_some() {
+        audit::append(
+            &mut tx,
+            audit::Entry {
+                context: audit::AuditContext {
+                    actor: Some(input.reader.account),
+                    request_id: work.request_id,
+                },
+                action: "console.command.replay_authorized",
+                target: &work.request_id.to_string(),
+                before: Value::Null,
+                after: json!({"dispatch_ref": reference, "history_ref": input.history_ref, "approval_id": new_approval}),
+            },
+        ).await.map_err(store::Error::Audit)?;
+    }
     tx.commit().await?;
     Ok(reference)
 }
@@ -1258,16 +1332,16 @@ mod tests {
         };
         let signing = (&ring, "platform-admin-signer-1");
         assert!(matches!(
-            issue(pool, make(unscoped, &hash), signing, &keys).await,
+            issue(pool, make(unscoped, &hash), signing, &keys, None).await,
             Err(Error::Forbidden)
         ));
         assert!(matches!(
-            issue(pool, make(actor, "bad"), signing, &keys).await,
+            issue(pool, make(actor, "bad"), signing, &keys, None).await,
             Err(Error::Invalid)
         ));
         let unknown = dispatch::fingerprint(b"unknown");
         assert!(matches!(
-            issue(pool, make(actor, &unknown), signing, &keys).await,
+            issue(pool, make(actor, &unknown), signing, &keys, None).await,
             Err(Error::Missing)
         ));
         // Contract lines 101 and 111–113 bind disclosure to the current reader.
@@ -1281,7 +1355,7 @@ mod tests {
         )
         .execute(pool)
         .await?;
-        let id = issue(pool, make(reader, &hash), signing, &keys).await?;
+        let id = issue(pool, make(reader, &hash), signing, &keys, None).await?;
         let delivery = dispatch::delivery(pool, "staging", id)
             .await?
             .ok_or(Error::Missing)?;
@@ -1392,7 +1466,7 @@ mod tests {
         );
         poll.commit().await?;
         assert!(matches!(
-            issue(pool, make(actor, &hash), signing, &keys).await,
+            issue(pool, make(actor, &hash), signing, &keys, None).await,
             Err(Error::Forbidden)
         ));
         // Contract line 116 allows ordinary polling to disclose eligible replay bundles.
@@ -1408,8 +1482,8 @@ mod tests {
         )
         .await?;
         let earlier_hash = dispatch::fingerprint(&bytes(&earlier)?);
-        let earlier_ref = issue(pool, make(reader, &earlier_hash), signing, &keys).await?;
-        let continuation_ref = issue(pool, make(reader, &hash), signing, &keys).await?;
+        let earlier_ref = issue(pool, make(reader, &earlier_hash), signing, &keys, None).await?;
+        let continuation_ref = issue(pool, make(reader, &hash), signing, &keys, None).await?;
         assert!(earlier_ref < continuation_ref);
         {
             use axum::{
