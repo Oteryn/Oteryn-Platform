@@ -907,12 +907,6 @@ async fn record_result(
         if !ctx.binding.allows_target(&request.target.0) {
             return Err(store::Error::Unavailable.into());
         }
-        if ctx.registry.is_some() {
-            let now = super::retention::db_now(&mut tx).await?;
-            if super::retention::bare_mapping_expired(&mut tx, e.request_id, now).await? {
-                return Err(dispatch_conflict());
-            }
-        }
         (request, epoch, None)
     };
     if let Some(row) = &delivery
@@ -927,11 +921,21 @@ async fn record_result(
         }
         return Err(dispatch_conflict());
     }
-    let mapping = if ctx.registry.is_some() && delivery.is_none() {
+    let mapping = if delivery.is_none() {
         super::bridge::lock_mapping(&mut tx, request.request_id).await?
     } else {
         None
     };
+    if delivery.is_none() && (ctx.registry.is_some() || mapping.is_some()) {
+        let now = super::retention::db_now(&mut tx).await?;
+        if super::retention::bare_mapping_expired(&mut tx, e.request_id, now).await? {
+            return Err(if ctx.registry.is_some() {
+                dispatch_conflict()
+            } else {
+                store::Error::Conflict.into()
+            });
+        }
+    }
     if let Some(mapping) = &mapping {
         super::bridge::validate_publisher(&mut tx, mapping, &e.agent_id, epoch).await?;
     }
@@ -974,7 +978,7 @@ async fn record_result(
         tx.commit().await?;
         return Err(HttpError::invalid());
     }
-    if let (Some(mapping), Some(registry)) = (&mapping, ctx.registry.as_deref())
+    if let Some(mapping) = &mapping
         && super::bridge::check_result(
             &mut tx,
             mapping,
@@ -983,10 +987,11 @@ async fn record_result(
             &payload,
             now,
             (
-                registry,
-                headers
-                    .get(dispatch::HEADER)
-                    .is_some_and(|value| value == dispatch::CONTRACT),
+                ctx.registry.as_deref(),
+                ctx.registry.is_some()
+                    && headers
+                        .get(dispatch::HEADER)
+                        .is_some_and(|value| value == dispatch::CONTRACT),
             ),
         )
         .await?
@@ -1137,22 +1142,18 @@ async fn stream(
         return Err(store::Error::Unavailable.into());
     }
     owns_request(&mut tx, &ctx.binding, epoch, p.request_id).await?;
-    let mapping = if ctx.registry.is_some() {
-        sqlx::query_scalar::<_, Uuid>(
-            "SELECT request_id FROM admin_control_requests WHERE request_id=$1 FOR UPDATE",
-        )
-        .bind(p.request_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        super::bridge::lock_mapping(&mut tx, p.request_id).await?
-    } else {
-        None
-    };
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT request_id FROM admin_control_requests WHERE request_id=$1 FOR UPDATE",
+    )
+    .bind(p.request_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mapping = super::bridge::lock_mapping(&mut tx, p.request_id).await?;
     if let Some(mapping) = &mapping {
         super::bridge::validate_publisher(&mut tx, mapping, &p.agent_id, epoch).await?;
     }
-    let fenced_delivery =
-        dispatch::lock_execution_delivery(&mut tx, p.request_id, ctx.registry.is_some())
+    let fenced_delivery = mapping.is_none()
+        && dispatch::lock_execution_delivery(&mut tx, p.request_id, ctx.registry.is_some())
             .await?
             .is_some_and(|row| row.admission_generation.is_none() || row.outcome.is_some());
     let mut fenced_chunk = false;

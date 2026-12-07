@@ -298,13 +298,13 @@ pub(super) async fn check_result(
     e: &signer::ResultEnvelope,
     payload: &Value,
     now: OffsetDateTime,
-    authority: (&dispatch::Registry, bool),
+    (registry, negotiated): (Option<&dispatch::Registry>, bool),
 ) -> Result<bool, super::control_http::HttpError> {
     use super::control_http::HttpError;
     use axum::http::StatusCode;
     let mapped_error = |code| {
         HttpError(
-            if authority.1 {
+            if negotiated {
                 StatusCode::UNPROCESSABLE_ENTITY
             } else {
                 StatusCode::CONFLICT
@@ -316,6 +316,9 @@ pub(super) async fn check_result(
         e.status,
         signer::Status::Accepted | signer::Status::InProgress
     ) {
+        if !result_schema::valid_operation_receipt(request, e, payload, now) {
+            return Err(HttpError::invalid());
+        }
         return Err(mapped_error("ADM_PRECONDITION_FAILED"));
     }
     if mapping.outcome.as_deref() == Some("ordinary_result") {
@@ -335,13 +338,17 @@ pub(super) async fn check_result(
     if mapping.confirmed || mapping.outcome.is_some() {
         return Err(mapped_error("ADM_PRECONDITION_FAILED"));
     }
-    mapping
-        .revalidate_evidence(authority.0, now)
-        .map_err(|error| match error {
-            Error::Untrusted => HttpError(StatusCode::FORBIDDEN, "ADM_SIGNER_UNTRUSTED"),
-            Error::BadSignature => HttpError(StatusCode::FORBIDDEN, "ADM_BAD_SIGNATURE"),
-            _ => mapped_error("ADM_IDEMPOTENCY_CONFLICT"),
-        })?;
+    // Reconciliation verified the persisted evidence before committing the
+    // mapping. When configured, also enforce current registry trust.
+    if let Some(registry) = registry {
+        mapping
+            .revalidate_evidence(registry, now)
+            .map_err(|error| match error {
+                Error::Untrusted => HttpError(StatusCode::FORBIDDEN, "ADM_SIGNER_UNTRUSTED"),
+                Error::BadSignature => HttpError(StatusCode::FORBIDDEN, "ADM_BAD_SIGNATURE"),
+                _ => mapped_error("ADM_IDEMPOTENCY_CONFLICT"),
+            })?;
+    }
     if !mapping
         .matches(request, payload)
         .map_err(|error| match error {

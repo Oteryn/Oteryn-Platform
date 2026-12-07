@@ -46,6 +46,17 @@ impl ReplayDisclosure for Disclosure {
 
 #[tokio::test]
 async fn bridge_postgres_vector_706() -> Result<(), Box<dyn std::error::Error>> {
+    bridge_postgres_vector_706_with_settlement(false).await
+}
+
+#[tokio::test]
+async fn bridge_postgres_flag_off_settles_and_links() -> Result<(), Box<dyn std::error::Error>> {
+    bridge_postgres_vector_706_with_settlement(true).await
+}
+
+async fn bridge_postgres_vector_706_with_settlement(
+    settle_with_legacy: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use crate::control::control_http::{
         AgentBinding, router_with_dispatch,
         tests::{Database, post_dispatch},
@@ -254,9 +265,20 @@ async fn bridge_postgres_vector_706() -> Result<(), Box<dyn std::error::Error>> 
         };
         let mut legacy_novel = stream.clone();
         legacy_novel["chunks"][0]["index"] = json!(2);
-        let reply = post_dispatch(legacy, "stream", legacy_novel, true, None).await;
-        assert_eq!(reply.status(), StatusCode::OK);
-        assert_eq!(to_bytes(reply.into_body(), 1024).await?, legacy_ack);
+        let reply = post_dispatch(legacy.clone(), "stream", legacy_novel, true, None).await;
+        assert_eq!(reply.status(), StatusCode::CONFLICT);
+        assert_eq!(to_bytes(reply.into_body(), 1024).await?.as_ref(),
+            br#"{"error":{"code":"ADM_PRECONDITION_FAILED","retryable":false}}"#);
+        let stored_chunks: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM admin_control_stream_chunks WHERE request_id=$1",
+        ).bind(id).fetch_one(&db.pool).await?;
+        assert_eq!(stored_chunks, 1);
+        let mut legacy_changed = stream.clone();
+        legacy_changed["chunks"][0]["data"] = json!("YWJk");
+        let reply = post_dispatch(legacy.clone(), "stream", legacy_changed, true, None).await;
+        assert_eq!(reply.status(), StatusCode::CONFLICT);
+        assert_eq!(to_bytes(reply.into_body(), 1024).await?.as_ref(),
+            br#"{"error":{"code":"ADM_IDEMPOTENCY_CONFLICT","retryable":false}}"#);
         let mut unknown = stream;
         unknown["chunks"][0]["data"] = json!("$");
         assert_eq!(post_dispatch(app.clone(), "stream", unknown, true, None).await.status(), StatusCode::BAD_REQUEST);
@@ -291,23 +313,40 @@ async fn bridge_postgres_vector_706() -> Result<(), Box<dyn std::error::Error>> 
         progress["status"] = json!("accepted");
         progress["signature"] = json!(URL_SAFE_NO_PAD.encode(result_key
             .sign(&signer::adm_x1_signing_bytes(&progress)?).to_bytes()));
-        assert_eq!(post_dispatch(app.clone(), "results", progress, true, None).await.status(), StatusCode::CONFLICT);
+        assert_eq!(post_dispatch(app.clone(), "results", progress.clone(), true, None).await.status(), StatusCode::CONFLICT);
 
-        for (key, header) in [
-            ("signed_rejection", Some((dispatch::HEADER, dispatch::CONTRACT))),
-            ("wrong_result_digest", None),
-            ("matching_success", None),
-            ("matching_success", None),
+        progress["admin_operation_id"] = json!(Uuid::now_v7());
+        progress["signature"] = json!(URL_SAFE_NO_PAD.encode(result_key
+            .sign(&signer::adm_x1_signing_bytes(&progress)?).to_bytes()));
+        for router in [&app, &legacy] {
+            let reply = post_dispatch(router.clone(), "results", progress.clone(), true, None).await;
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(to_bytes(reply.into_body(), 1024).await?.as_ref(),
+                br#"{"error":{"code":"ADM_INVALID_PARAMS","retryable":false}}"#);
+        }
+
+        let first_settlement = if settle_with_legacy { &legacy } else { &app };
+        for (router, key, header) in [
+            (&app, "signed_rejection", Some((dispatch::HEADER, dispatch::CONTRACT))),
+            (&app, "wrong_result_digest", None),
+            (&legacy, "wrong_result_digest", None),
+            (first_settlement, "matching_success", None),
+            (&app, "matching_success", None),
         ] {
             let case = &posts[key];
-            let response = post_dispatch(app.clone(), "results", case["body"].clone(), true, header).await;
+            let response = post_dispatch(router.clone(), "results", case["body"].clone(), true, header).await;
             let expected = if header.is_some() { &case["response"] } else { &case["v1_response"] };
             assert_eq!(u64::from(response.status().as_u16()), expected["status"]);
             assert_eq!(serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 1024).await?)?, expected["body"]);
-            let terminal_count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM admin_control_results WHERE request_id=$1",
+            let (status, terminal_count, outcome): (String, i64, Option<String>) = sqlx::query_as(
+                "SELECT r.status, (SELECT count(*) FROM admin_control_results WHERE request_id=$1), d.outcome
+                 FROM admin_control_deliveries d JOIN admin_control_requests r ON r.request_id=d.logical_request_id
+                 WHERE d.logical_request_id=$1",
             ).bind(id).fetch_one(&db.pool).await?;
-            assert_eq!(terminal_count, i64::from(key == "matching_success"));
+            let settled = key == "matching_success";
+            assert_eq!(status, if settled { "succeeded" } else { "delivered" });
+            assert_eq!(terminal_count, i64::from(settled));
+            assert_eq!(outcome.as_deref(), settled.then_some("ordinary_result"));
         }
         let mut install = json!({
             "contract":"oteryn.admin-install-confirmation.v1", "environment":"staging",
@@ -379,6 +418,9 @@ async fn bridge_postgres_vector_706() -> Result<(), Box<dyn std::error::Error>> 
             "signature":"",
         });
         sign(&mut recover_request)?;
+        // Model a gap in retained chunks to exercise recovery's independent check.
+        sqlx::query("UPDATE admin_control_stream_chunks SET chunk_index=2 WHERE request_id=$1")
+            .bind(id).execute(&db.pool).await?;
         let incomplete_stream = evidence_post(json!({
             "kind":"recover_disposition","recovery":recover_request,
             "publisher_agent_id":"agent-b","publishing_epoch":11,
