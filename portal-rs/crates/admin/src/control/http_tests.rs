@@ -2809,6 +2809,23 @@ async fn disposition_endpoint_original_acceptance() {
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(to_bytes(response.into_body(), MIB).await.unwrap(), ack);
         }
+        let flag_off = app_with_scope(db.pool.clone(), true, vec![world.clone()], vec![]);
+        disposition_error(
+            post(flag_off, "results", rejected_receipt(&request), true).await,
+            409,
+            "ADM_PRECONDITION_FAILED",
+            false,
+        )
+        .await;
+        assert_eq!(
+            db.store()
+                .get(request.request_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Delivered
+        );
         let persisted: (Vec<u8>, Vec<u8>) = sqlx::query_as(
             "SELECT frame, publication_proof FROM admin_control_dispositions WHERE disposition_id=$1",
         )
@@ -2868,13 +2885,8 @@ async fn disposition_endpoint_original_acceptance() {
     db.close().await;
 }
 
-#[tokio::test]
-async fn disposition_endpoint_mapped_bare_result_holds_without_receipt_authority() {
-    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
-    let db = Database::open()
-        .await
-        .expect("PORTAL_TEST_DATABASE_URL required");
-    let app = router_with_dispatch(
+fn bare_mapping_router(db: &Database, enabled: bool, allowlist: Phase2Allowlist) -> Router {
+    router_with_dispatch(
         db.pool.clone(),
         true,
         vec![AgentBinding {
@@ -2884,88 +2896,430 @@ async fn disposition_endpoint_mapped_bare_result_holds_without_receipt_authority
             allowed_nodes: vec![],
             result_key: Some(result_key()),
         }],
-        Phase2Allowlist::default(),
-        Some(Arc::new(
-            dispatch::Registry::parse(&registry_fixture().to_string()).unwrap(),
-        )),
+        allowlist,
+        enabled
+            .then(|| Arc::new(dispatch::Registry::parse(&registry_fixture().to_string()).unwrap())),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn rejected_receipt(request: &NewRequest) -> Value {
+    signed_result(
+        request,
+        "rejected",
+        Value::Null,
+        json!({"code":"ADM_TARGET_NOT_FOUND","message":"Target unavailable","retryable":false}),
+    )
+}
+
+async fn bare_mapping_setup(db: &Database, app: &Router, hello: Value, route: &str) {
     sqlx::query("INSERT INTO admin_control_admission VALUES ('staging',7,false,false)")
         .execute(&db.pool)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging','global','agent-a',2)")
+    sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging',$1,'agent-a',2)")
+        .bind(route)
         .execute(&db.pool)
         .await
         .unwrap();
     assert_eq!(
-        post(app.clone(), "hello", hello_body(2), true)
-            .await
-            .status(),
+        post(app.clone(), "hello", hello, true).await.status(),
         StatusCode::OK
     );
-    for mapped in [false, true] {
+}
+
+async fn prepare_bare_mapping(db: &Database, ids: (Uuid, Uuid), receipt: &Value) {
+    let request = db.store().get(ids.0).await.unwrap().unwrap();
+    let signed = dispatch::signed_request(&request.canonical_envelope, &request.signature).unwrap();
+    let signed = dispatch::exact_bytes(&signed).unwrap();
+    let reference: i64 = sqlx::query_scalar(
+        "INSERT INTO admin_control_deliveries
+         (environment, delivery_id, logical_request_id, admin_operation_id, signed_request,
+          request_fingerprint, mode, route, agent_id, owner_epoch, delivered_event_id)
+         SELECT 'staging',$1,$1,$2,$3,$4,'execute',o.route,'agent-a',2,a.id
+         FROM audit_log a CROSS JOIN admin_control_route_owners o
+         WHERE a.request_id=$1 AND a.action='admin.control.transition'
+         AND a.after->>'status'='delivered' RETURNING dispatch_ref",
+    )
+    .bind(ids.0)
+    .bind(ids.1)
+    .bind(&signed)
+    .bind(dispatch::fingerprint(&signed))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let bytes = canonical::encode_wire(receipt).unwrap();
+    sqlx::query("INSERT INTO admin_control_bare_receipts VALUES ('staging',$1,$2,$3,NULL)")
+        .bind(reference)
+        .bind(&bytes)
+        .bind(dispatch::fingerprint(&bytes))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+}
+
+async fn poll_bare(app: &Router) {
+    let response = post(app.clone(), "channel", game_poll(2, 0), true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await.as_array().unwrap().len(), 1);
+}
+
+async fn assert_bare_ack(response: Response, ack: &str) {
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(to_bytes(response.into_body(), MIB).await.unwrap(), ack);
+}
+
+#[tokio::test]
+async fn disposition_endpoint_mapped_bare_receipt_matches_and_links() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = bare_mapping_router(&db, true, Phase2Allowlist::default());
+    let off = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    bare_mapping_setup(&db, &app, hello_body(2), "global").await;
+    for already_recorded in [false, true] {
         let request = request();
         db.store().enqueue(&request).await.unwrap();
-        assert_eq!(
-            post(app.clone(), "channel", game_poll(2, 0), true)
-                .await
-                .status(),
-            StatusCode::OK
-        );
-        if mapped {
-            let signed =
-                dispatch::signed_request(&request.canonical_envelope, &request.signature).unwrap();
-            let bytes = dispatch::exact_bytes(&signed).unwrap();
-            let inserted = sqlx::query(
-                "INSERT INTO admin_control_deliveries
-                 (environment, delivery_id, logical_request_id, admin_operation_id, signed_request,
-                  request_fingerprint, mode, route, agent_id, owner_epoch, delivered_event_id)
-                 SELECT 'staging',$1,$1,$1,$2,$3,'execute','global','agent-a',2,id
-                 FROM audit_log WHERE request_id=$1 AND action='admin.control.transition'
-                 AND after->>'status'='delivered'",
+        poll_bare(&app).await;
+        let result = rejected_receipt(&request);
+        if already_recorded {
+            assert_bare_ack(
+                post(app.clone(), "results", result.clone(), true).await,
+                r#"{"status":"recorded"}"#,
             )
-            .bind(request.request_id)
-            .bind(&bytes)
-            .bind(dispatch::fingerprint(&bytes))
-            .execute(&db.pool)
-            .await
-            .unwrap()
-            .rows_affected();
-            assert_eq!(inserted, 1);
-
-            let progress = signed_result(&request, "accepted", Value::Null, Value::Null);
+            .await;
+        }
+        prepare_bare_mapping(
+            &db,
+            (request.request_id, request.admin_operation_id),
+            &result,
+        )
+        .await;
+        // Game delivery-dispositions.md at c25678410377a033cf3d61633f0f19c95eee7e9e,
+        // lines 144–150: prepared mismatches conflict and matching posts settle or recover the ack.
+        let mut mismatch = result.clone();
+        mismatch["game_ledger_id"] = json!("other-ledger");
+        for router in [&app, &off] {
             disposition_error(
-                post(app.clone(), "results", progress, true).await,
+                post(
+                    router.clone(),
+                    "results",
+                    sign_envelope(mismatch.clone()),
+                    true,
+                )
+                .await,
+                409,
+                "ADM_IDEMPOTENCY_CONFLICT",
+                false,
+            )
+            .await;
+        }
+        let outcome: Option<String> = sqlx::query_scalar(
+            "SELECT outcome FROM admin_control_deliveries WHERE logical_request_id=$1",
+        )
+        .bind(request.request_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(outcome, None);
+        for router in [&app, &off] {
+            assert_bare_ack(
+                post(router.clone(), "results", result.clone(), true).await,
+                r#"{"status":"recorded"}"#,
+            )
+            .await;
+        }
+        let (recorded, outcome): (i64, String) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM admin_control_results WHERE request_id=$1), outcome
+             FROM admin_control_deliveries WHERE logical_request_id=$1",
+        )
+        .bind(request.request_id)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!((recorded, outcome.as_str()), (1, "ordinary_result"));
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_prepared_mapping_fences_flag_off_progress() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    bare_mapping_setup(&db, &app, hello_body(2), "global").await;
+    let request = request();
+    db.store().enqueue(&request).await.unwrap();
+    poll_bare(&app).await;
+    prepare_bare_mapping(
+        &db,
+        (request.request_id, request.admin_operation_id),
+        &rejected_receipt(&request),
+    )
+    .await;
+    for router in [
+        app,
+        bare_mapping_router(&db, true, Phase2Allowlist::default()),
+    ] {
+        for status in ["accepted", "in_progress"] {
+            let progress = signed_result(&request, status, Value::Null, Value::Null);
+            disposition_error(
+                post(router.clone(), "results", progress, true).await,
                 409,
                 "ADM_PRECONDITION_FAILED",
                 false,
             )
             .await;
         }
-        let result = signed_result(
-            &request,
-            "rejected",
-            Value::Null,
-            json!({"code":"ADM_TARGET_NOT_FOUND","message":"Target unavailable","retryable":false}),
-        );
-        let response = post(app.clone(), "results", result, true).await;
-        if mapped {
-            disposition_error(response, 503, "ADM_TARGET_UNAVAILABLE", true).await;
-        } else {
-            assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(
-                to_bytes(response.into_body(), MIB).await.unwrap(),
-                r#"{"status":"recorded"}"#
-            );
-        }
-        let recorded: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM admin_control_results WHERE request_id=$1")
-                .bind(request.request_id)
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        assert_eq!(recorded, i64::from(!mapped));
     }
+    assert_eq!(
+        db.store()
+            .get(request.request_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Delivered
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_prepared_mapping_fences_novel_stream_chunks() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let off = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    let on = bare_mapping_router(&db, true, Phase2Allowlist::default());
+    bare_mapping_setup(&db, &off, hello_body(2), "global").await;
+    let request = request();
+    db.store().enqueue(&request).await.unwrap();
+    poll_bare(&off).await;
+    let chunk = |index, bytes: &[u8]| {
+        json!({"agent_id":"agent-a","owner_epoch":2,
+        "request_id":request.request_id,"chunks":[{"index":index,"data":URL_SAFE_NO_PAD.encode(bytes)}]})
+    };
+    assert_bare_ack(
+        post(off.clone(), "stream", chunk(0, b"original"), true).await,
+        r#"{"status":"stored"}"#,
+    )
+    .await;
+    prepare_bare_mapping(
+        &db,
+        (request.request_id, request.admin_operation_id),
+        &rejected_receipt(&request),
+    )
+    .await;
+    for router in [on, off] {
+        assert_bare_ack(
+            post(router.clone(), "stream", chunk(0, b"original"), true).await,
+            r#"{"status":"stored"}"#,
+        )
+        .await;
+        disposition_error(
+            post(router.clone(), "stream", chunk(0, b"changed"), true).await,
+            409,
+            "ADM_IDEMPOTENCY_CONFLICT",
+            false,
+        )
+        .await;
+        disposition_error(
+            post(router, "stream", chunk(1, b"novel"), true).await,
+            409,
+            "ADM_PRECONDITION_FAILED",
+            false,
+        )
+        .await;
+    }
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM admin_control_stream_chunks WHERE request_id=$1")
+            .bind(request.request_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_phase2_validation_precedes_mapping_guard() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let allowlist = Phase2Allowlist::new(vec!["world.broadcast".into()]).unwrap();
+    let app = bare_mapping_router(&db, true, allowlist.clone());
+    let key_id = "platform-admin-signer-1";
+    let mut keys = signer::KeyRing::new(true);
+    keys.add(
+        signer::AdminKey::new(
+            key_id.into(),
+            ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            signer::Validity {
+                not_before: 0,
+                not_after: i64::MAX,
+            },
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let fixture: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-v1/vectors/phase-2/world.broadcast-valid.json"
+    ))
+    .unwrap();
+    let mut envelope: signer::RequestEnvelope =
+        serde_json::from_value(fixture["request"].clone()).unwrap();
+    envelope.request_id = Uuid::now_v7();
+    envelope.admin_operation_id = envelope.request_id;
+    envelope.target.world_id = Some("world-a".into());
+    envelope.actor.admin_id = Uuid::now_v7().to_string();
+    let row = db
+        .store()
+        .with_phase2_allowlist(allowlist)
+        .enqueue_phase2(envelope, vec![], &keys, key_id)
+        .await
+        .unwrap();
+    // The legacy fixture route only provides the persisted original audit binding.
+    bare_mapping_setup(
+        &db,
+        &app,
+        game_hello(2, json!([{"operation":"world.broadcast","version":1}])),
+        "global",
+    )
+    .await;
+    poll_bare(&app).await;
+    let valid = signed_result_for(
+        row.request_id,
+        row.admin_operation_id,
+        "expired",
+        Value::Null,
+        Value::Null,
+    );
+    prepare_bare_mapping(&db, (row.request_id, row.admin_operation_id), &valid).await;
+    let invalid = signed_result_for(
+        row.request_id,
+        Uuid::now_v7(),
+        "expired",
+        Value::Null,
+        Value::Null,
+    );
+    disposition_error(
+        post(app, "results", invalid, true).await,
+        400,
+        "ADM_INVALID_PARAMS",
+        false,
+    )
+    .await;
+    assert_eq!(
+        db.store()
+            .get(row.request_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Delivered
+    );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_flag_off_keeps_legacy_response_bytes() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    assert_bare_ack(
+        post(app.clone(), "hello", hello_body(2), true).await,
+        r#"{"status":"registered"}"#,
+    )
+    .await;
+    assert_bare_ack(
+        post(app.clone(), "channel", game_poll(2, 0), true).await,
+        "[]",
+    )
+    .await;
+    let request = request();
+    db.store().enqueue(&request).await.unwrap();
+    poll_bare(&app).await;
+    let result = rejected_receipt(&request);
+    let chunk = json!({"agent_id":"agent-a","owner_epoch":2,"request_id":request.request_id,
+        "chunks":[{"index":0,"data":URL_SAFE_NO_PAD.encode(b"legacy")}]});
+    for _ in 0..2 {
+        assert_bare_ack(
+            post(app.clone(), "stream", chunk.clone(), true).await,
+            r#"{"status":"stored"}"#,
+        )
+        .await;
+        assert_bare_ack(
+            post(app.clone(), "results", result.clone(), true).await,
+            r#"{"status":"recorded"}"#,
+        )
+        .await;
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_flag_off_channel_observes_admission_fence() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    bare_mapping_setup(&db, &app, hello_body(2), "global").await;
+    let request = request();
+    db.store().enqueue(&request).await.unwrap();
+    for (draining, confirmed) in [(true, false), (false, true)] {
+        sqlx::query(
+            "UPDATE admin_control_admission SET draining=$1,activation_confirmed=$2,
+             admission_generation=admission_generation+1",
+        )
+        .bind(draining)
+        .bind(confirmed)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        disposition_error(
+            post(app.clone(), "channel", game_poll(2, 0), true).await,
+            403,
+            "ADM_FORBIDDEN",
+            false,
+        )
+        .await;
+        assert_eq!(
+            db.store()
+                .get(request.request_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Queued
+        );
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_flag_off_hello_revokes_persisted_negotiation() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let on = bare_mapping_router(&db, true, Phase2Allowlist::default());
+    let off = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    bare_mapping_setup(&db, &off, hello_body(2), "global").await;
+    sqlx::query("UPDATE admin_control_admission SET activation_confirmed=true")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let offer = Some(("oteryn-admin-dispatch", DISPATCH_V1));
+    let response = post_dispatch(on.clone(), "hello", hello_body(2), true, offer).await;
+    assert_eq!(
+        response.headers().get("oteryn-admin-dispatch").unwrap(),
+        DISPATCH_V1
+    );
+    assert_bare_ack(
+        post(off, "hello", hello_body(2), true).await,
+        r#"{"status":"registered"}"#,
+    )
+    .await;
+    disposition_error(
+        post_dispatch(on, "channel", game_poll(2, 0), true, offer).await,
+        403,
+        "ADM_FORBIDDEN",
+        false,
+    )
+    .await;
     db.close().await;
 }

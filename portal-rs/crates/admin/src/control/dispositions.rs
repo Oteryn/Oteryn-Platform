@@ -506,29 +506,96 @@ async fn claim_outcome(
     Ok(())
 }
 
-/// A mapped revision-zero result requires the bridge's attested receipt guard.
-/// The caller already holds the ownership, ingress and original work locks.
+/// The caller holds the original work and delivery locks and has validated the
+/// signed frame. Evidence comes from the trusted bridge, never the result POST.
 pub(super) async fn guard_bare_result(
     tx: &mut PgConnection,
-    request_id: Uuid,
+    row: &dispatch::Delivery,
+    request: &store::Request,
+    epoch: i64,
     status: store::Status,
-) -> Result<(), Error> {
-    let mapping: Option<(Option<String>,)> = sqlx::query_as(
-        "SELECT outcome FROM admin_control_deliveries
-         WHERE logical_request_id=$1 AND delivery_id=$1 AND admission_generation IS NULL
-         FOR UPDATE",
-    )
-    .bind(request_id)
-    .fetch_optional(tx)
-    .await?;
-    match mapping {
-        None => Ok(()),
-        Some(_) if matches!(status, store::Status::Accepted | store::Status::InProgress) => {
-            Err(Error::Precondition)
-        }
-        Some((Some(outcome),)) if outcome != "ordinary_result" => Err(Error::Conflict),
-        Some(_) => Err(Error::Unavailable),
+    payload: &Value,
+    duplicate: bool,
+) -> Result<(), store::Error> {
+    if row.admin_operation_id != request.admin_operation_id
+        || request.agent_id.as_deref() != Some(row.agent_id.as_str())
+        || row.owner_epoch != epoch
+        || matches!(status, store::Status::Accepted | store::Status::InProgress)
+        || row
+            .outcome
+            .as_deref()
+            .is_some_and(|outcome| outcome != "ordinary_result")
+    {
+        return Err(store::Error::IllegalTransition);
     }
+    if !duplicate {
+        let confirmed: bool = sqlx::query_scalar(
+            "SELECT activation_confirmed FROM admin_control_admission WHERE environment=$1",
+        )
+        .bind(&row.environment)
+        .fetch_one(&mut *tx)
+        .await?;
+        if confirmed {
+            return Err(store::Error::IllegalTransition);
+        }
+    }
+    let evidence: Option<(Vec<u8>, String, Option<Value>)> = sqlx::query_as(
+        "SELECT receipt, receipt_sha256, node_result FROM admin_control_bare_receipts
+         WHERE environment=$1 AND dispatch_ref=$2 FOR SHARE",
+    )
+    .bind(&row.environment)
+    .bind(row.dispatch_ref)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (receipt, hash, node_result) = evidence.ok_or(store::Error::Conflict)?;
+    let expected_request =
+        dispatch::signed_request(&request.canonical_envelope, &request.signature)
+            .and_then(|request| dispatch::exact_bytes(&request))
+            .map_err(|_| store::Error::Conflict)?;
+    if row.signed_request != expected_request
+        || dispatch::fingerprint(&row.signed_request) != row.request_fingerprint
+        || dispatch::fingerprint(&receipt) != hash
+    {
+        return Err(store::Error::Conflict);
+    }
+    let matches = if let Some(node_result) = node_result {
+        // The bridge binds these fields using the original request and receipt.
+        const BOUND: [&str; 9] = [
+            "request_id",
+            "admin_operation_id",
+            "status",
+            "error",
+            "game_ledger_id",
+            "completed_at",
+            "effective_revision",
+            "dry_run_preview",
+            "result",
+        ];
+        BOUND.iter().all(|field| {
+            node_result
+                .get(field)
+                .is_some_and(|expected| payload.get(field) == Some(expected))
+        })
+    } else {
+        canonical::encode_wire(payload).is_ok_and(|bytes| bytes == receipt)
+    };
+    if !matches {
+        return Err(store::Error::Conflict);
+    }
+    if duplicate {
+        return Ok(());
+    }
+    let terminal: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM admin_control_results WHERE request_id=$1
+         AND status NOT IN ('accepted', 'in_progress'))",
+    )
+    .bind(request.request_id)
+    .fetch_one(tx)
+    .await?;
+    if row.outcome.is_some() || terminal {
+        return Err(store::Error::Conflict);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -235,20 +235,35 @@ pub(super) async fn admission(
         .await
 }
 
+pub(super) async fn revoke_negotiation(
+    connection: &mut PgConnection,
+    agent: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE admin_control_dispatch_sessions SET enabled=false WHERE agent_id=$1")
+        .bind(agent)
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn check_bare_admission(
+    connection: &mut PgConnection,
+) -> Result<(), store::Error> {
+    if admission(connection)
+        .await?
+        .is_some_and(|state| state.draining || state.activation_confirmed)
+    {
+        return Err(store::Error::DispatchForbidden);
+    }
+    Ok(())
+}
+
 pub(super) async fn negotiate(
     connection: &mut PgConnection,
     registry: &Registry,
     agent: &str,
     epoch: i64,
-    offered: bool,
 ) -> Result<bool, store::Error> {
-    if !offered {
-        sqlx::query("UPDATE admin_control_dispatch_sessions SET enabled=false WHERE agent_id=$1")
-            .bind(agent)
-            .execute(connection)
-            .await?;
-        return Ok(false);
-    }
     if !valid_id(agent) {
         return Err(store::Error::InvalidInput);
     }
@@ -296,17 +311,12 @@ pub(super) async fn session(
     epoch: i64,
     offered: bool,
 ) -> Result<Option<Session>, store::Error> {
-    let state = admission(connection).await?;
     if !offered {
-        if state
-            .as_ref()
-            .is_some_and(|state| state.draining || state.activation_confirmed)
-        {
-            return Err(store::Error::DispatchForbidden);
-        }
+        check_bare_admission(connection).await?;
         return Ok(None);
     }
-    let state = state
+    let state = admission(connection)
+        .await?
         .filter(Admission::active)
         .ok_or(store::Error::DispatchForbidden)?;
     let (key_id, key, validity) = registry
@@ -429,16 +439,17 @@ pub async fn lock_delivery(
         .bind(environment).bind(dispatch_ref).fetch_optional(connection).await
 }
 
-pub(super) async fn negotiated_delivery_exists(
+/// Resolve the original execution delivery after taking the original work lock.
+pub(super) async fn lock_execution_delivery(
     connection: &mut PgConnection,
     request_id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM admin_control_deliveries
-        WHERE logical_request_id=$1 AND delivery_id=$1 AND admission_generation IS NOT NULL)",
+) -> Result<Option<Delivery>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT * FROM admin_control_deliveries
+         WHERE logical_request_id=$1 AND delivery_id=$1 FOR UPDATE",
     )
     .bind(request_id)
-    .fetch_one(connection)
+    .fetch_optional(connection)
     .await
 }
 
