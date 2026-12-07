@@ -28,6 +28,18 @@ pub(in crate::control) async fn lookup_bare(
     id: Uuid,
     historical: bool,
 ) -> Result<Issuance, Error> {
+    lookup_bare_with_route(tx, env, id, historical, None).await
+}
+
+/// The caller must verify the historical statement and bind its route to this
+/// exact issuance, including the signed Node selector and the original epoch.
+pub(in crate::control) async fn lookup_bare_with_route(
+    tx: &mut Transaction<'_, Postgres>,
+    env: &str,
+    id: Uuid,
+    historical: bool,
+    historical_route: Option<&str>,
+) -> Result<Issuance, Error> {
     dispatch::lock_request(tx, id).await?;
     let work: store::Request =
         sqlx::query_as("SELECT * FROM admin_control_requests WHERE request_id=$1 FOR UPDATE")
@@ -106,6 +118,14 @@ pub(in crate::control) async fn lookup_bare(
     };
     let route = match (&work.target.0.world_id, &work.target.0.node_id) {
         (Some(world), _) if dispatch::canonical_uuid_v7(world) => format!("world/{world}"),
+        (None, Some(_)) if historical => historical_route
+            .filter(|route| {
+                route
+                    .strip_prefix("world/")
+                    .is_some_and(dispatch::canonical_uuid_v7)
+            })
+            .ok_or(Error::Missing)?
+            .to_owned(),
         (None, None)
             if super::super::catalog::GLOBAL_READS.contains(&work.operation.as_str())
                 || super::super::catalog::global_alerts(&work.operation, &work.target.0)

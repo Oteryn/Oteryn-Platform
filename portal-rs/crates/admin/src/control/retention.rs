@@ -8,6 +8,12 @@ use uuid::Uuid;
 const PAYLOAD_WINDOW: Duration = Duration::days(30);
 const GRANT_WINDOW: Duration = Duration::hours(24);
 
+// Historical payloads are canonical JSON. A leading NUL marks a compact row
+// within the existing bytea constraints. The remaining bytes can retain a hash.
+pub(super) fn compacted(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&0)
+}
+
 /// Call with a locked dispatch and database time sampled under the acceptance
 /// fences. Missing or expired bytes require control reconciliation.
 pub(super) fn live_mapping_payload(
@@ -92,6 +98,36 @@ async fn purge_at(
               WHERE least(g.expires_at,g.revoked_at) <= $2
                  OR (g.agent_id,g.publishing_epoch) IS DISTINCT FROM (o.agent_id,o.owner_epoch)
               ORDER BY due_at, d.environment, d.dispatch_ref LIMIT 100)
+             UNION ALL
+             (SELECT environment, dispatch_ref, original_request_id,
+                     recorded_at + interval '720 hours' AS due_at
+              FROM admin_control_legacy_mappings
+              WHERE recorded_at <= $1 AND substring(receipt FOR 1) <> decode('00','hex')
+              ORDER BY due_at, environment, dispatch_ref LIMIT 100)
+             UNION ALL
+             (SELECT d.environment, d.dispatch_ref, d.logical_request_id,
+                     least(g.expires_at + interval '24 hours', g.revoked_at + interval '24 hours',
+                           h.recorded_at + interval '720 hours', d.recorded_at + interval '720 hours') AS due_at
+              FROM admin_control_replay_grants g
+              JOIN admin_control_deliveries d USING (environment,dispatch_ref)
+              JOIN admin_control_replay_evidence h ON (h.environment,h.history_ref)=(g.environment,g.history_ref)
+              WHERE (least(g.expires_at,g.revoked_at) <= $2 OR least(h.recorded_at,d.recorded_at) <= $1)
+                AND substring(g.item FOR 1) <> decode('00','hex')
+              ORDER BY due_at, d.environment, d.dispatch_ref LIMIT 100)
+             UNION ALL
+             (SELECT d.environment, d.dispatch_ref, d.logical_request_id,
+                     least(c.recorded_at + interval '720 hours', d.recorded_at + interval '720 hours',
+                           h.recorded_at + interval '720 hours',
+                           g.expires_at + interval '24 hours', g.revoked_at + interval '24 hours') AS due_at
+              FROM admin_control_ingress_continuations c
+              JOIN admin_control_deliveries d USING (environment,dispatch_ref)
+              LEFT JOIN admin_control_replay_grants g USING (environment,dispatch_ref)
+              LEFT JOIN admin_control_replay_evidence h
+                ON h.environment=d.environment AND h.history_ref=d.history_ref
+              WHERE (least(c.recorded_at,d.recorded_at,h.recorded_at) <= $1
+                     OR least(g.expires_at,g.revoked_at) <= $2)
+                AND substring(c.statement FOR 1) <> decode('00','hex')
+              ORDER BY due_at, d.environment, d.dispatch_ref LIMIT 100)
          ) AS candidates
          GROUP BY environment, dispatch_ref, logical_request_id
          ORDER BY min(due_at), environment, dispatch_ref LIMIT 100",
@@ -102,13 +138,7 @@ async fn purge_at(
     .await?;
 
     for (environment, reference, request_id) in candidates {
-        dispatch::lock_request(tx, request_id).await?;
-        sqlx::query_scalar::<_, Uuid>(
-            "SELECT request_id FROM admin_control_requests WHERE request_id=$1 FOR UPDATE",
-        )
-        .bind(request_id)
-        .fetch_one(&mut **tx)
-        .await?;
+        lock_work(tx, request_id).await?;
         let delivery = dispatch::lock_delivery(tx, &environment, reference)
             .await?
             .filter(|row| row.logical_request_id == request_id)
@@ -127,7 +157,103 @@ async fn purge_at(
         }
 
         purge_grant(tx, &delivery, now, grant_cutoff).await?;
+        compact_dispatch_history(tx, &delivery, payload_cutoff, grant_cutoff).await?;
     }
+
+    // An attestation can precede all dispatches. Keep its immutable history
+    // reference, original request and receipt hash even when it was never used.
+    let histories: Vec<(String, String, Uuid)> = sqlx::query_as(
+        "SELECT environment,history_ref,original_request_id FROM admin_control_replay_evidence
+         WHERE recorded_at <= $1 AND substring(receipt FOR 1) <> decode('00','hex')
+         ORDER BY recorded_at,environment,history_ref LIMIT 100",
+    )
+    .bind(payload_cutoff)
+    .fetch_all(&mut **tx)
+    .await?;
+    for (environment, history, request_id) in histories {
+        lock_work(tx, request_id).await?;
+        sqlx::query(
+            "UPDATE admin_control_replay_evidence AS h
+             SET evidence=decode('00','hex'), receipt=decode('00','hex')
+             WHERE h.environment=$1 AND h.history_ref=$2 AND h.original_request_id=$3
+               AND h.recorded_at <= $4",
+        )
+        .bind(&environment)
+        .bind(&history)
+        .bind(request_id)
+        .bind(payload_cutoff)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn lock_work(
+    tx: &mut Transaction<'_, Postgres>,
+    request_id: Uuid,
+) -> Result<(), store::Error> {
+    dispatch::lock_request(tx, request_id).await?;
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT request_id FROM admin_control_requests WHERE request_id=$1 FOR UPDATE",
+    )
+    .bind(request_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn compact_dispatch_history(
+    tx: &mut Transaction<'_, Postgres>,
+    delivery: &dispatch::Delivery,
+    payload_cutoff: OffsetDateTime,
+    grant_cutoff: OffsetDateTime,
+) -> Result<(), store::Error> {
+    sqlx::query(
+        "UPDATE admin_control_legacy_mappings
+         SET evidence=decode('00','hex') || sha256(evidence), receipt=decode('00','hex')
+         WHERE environment=$1 AND dispatch_ref=$2 AND recorded_at <= $3
+           AND substring(receipt FOR 1) <> decode('00','hex')",
+    )
+    .bind(&delivery.environment)
+    .bind(delivery.dispatch_ref)
+    .bind(payload_cutoff)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE admin_control_replay_grants AS g
+         SET item=decode('00','hex') || sha256(g.item),
+             session_hash=decode(repeat('00',32),'hex'), mfa_hash=decode(repeat('00',32),'hex')
+         FROM admin_control_replay_evidence h
+         WHERE g.environment=$1 AND g.dispatch_ref=$2
+           AND (g.environment,g.history_ref)=(h.environment,h.history_ref)
+           AND (least(g.expires_at,g.revoked_at) <= $3 OR least(h.recorded_at,$4) <= $5)
+           AND substring(g.item FOR 1) <> decode('00','hex')",
+    )
+    .bind(&delivery.environment)
+    .bind(delivery.dispatch_ref)
+    .bind(grant_cutoff)
+    .bind(delivery.recorded_at)
+    .bind(payload_cutoff)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE admin_control_ingress_continuations AS c
+         SET statement=decode('00','hex') || sha256(c.statement)
+         WHERE c.environment=$1 AND c.dispatch_ref=$2
+           AND substring(c.statement FOR 1) <> decode('00','hex')
+           AND (least(c.recorded_at,$3) <= $4
+                OR EXISTS (SELECT 1 FROM admin_control_replay_grants g
+                           JOIN admin_control_replay_evidence h USING (environment,history_ref)
+                           WHERE (g.environment,g.dispatch_ref)=(c.environment,c.dispatch_ref)
+                             AND (least(g.expires_at,g.revoked_at) <= $5 OR h.recorded_at <= $4)))",
+    )
+    .bind(&delivery.environment)
+    .bind(delivery.dispatch_ref)
+    .bind(delivery.recorded_at)
+    .bind(payload_cutoff)
+    .bind(grant_cutoff)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -240,6 +366,119 @@ mod tests {
         let result = check_retention(&pool).await;
         pool.close().await;
         drop_fixture_schema(&root, &schema).await?;
+        result
+    }
+
+    #[tokio::test]
+    async fn sweep_compacts_historical_evidence_and_disclosure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::control::control_http::tests::Database;
+
+        let _guard = oteryn_db::test_support::global_lock_guard().await?;
+        let db = Database::open()
+            .await
+            .ok_or("PORTAL_TEST_DATABASE_URL is required")?;
+        let result = async {
+            let pool = &db.pool;
+            sqlx::query("INSERT INTO admin_control_admission VALUES ('staging',1,true,false)")
+                .execute(pool).await?;
+            sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging','global','original',1)")
+                .execute(pool).await?;
+            let now = db_now(&mut *pool.acquire().await?).await?;
+            let hash = dispatch::fingerprint(b"evidence");
+            let receipt_hash = dispatch::fingerprint(b"receipt");
+            let mut fixtures = Vec::new();
+            for (old_payload, old_expiry, revoked) in [(true, false, false), (false, true, false), (false, false, true), (false, false, false)] {
+                let id = Uuid::now_v7();
+                let history = dispatch::fingerprint(id.as_bytes());
+                let recorded = now - Duration::days(if old_payload { 31 } else { 29 });
+                let expiry = now - Duration::hours(24)
+                    + Duration::minutes(if old_expiry { -1 } else { 1 });
+                let revoked_at = revoked.then_some(expiry - Duration::minutes(2));
+                sqlx::query(
+                    "INSERT INTO admin_control_requests
+                     (request_id,admin_operation_id,operation,operation_version,kind,target,params,params_digest,
+                      dry_run,risk_class,actor,reason,approvals,issued_at,expires_at,nonce,signer_key_id,
+                      canonical_envelope,signature)
+                     VALUES ($1,$1,'admin.policy.get',1,'query','{}','{}',$2,false,'R0',$1,'{}','[]',
+                             $3,$3+interval '30 seconds',$4,'portal',$5,$6)",
+                ).bind(id).bind([0_u8; 32].as_slice()).bind(now)
+                 .bind(id.as_bytes().as_slice()).bind(b"{}".as_slice()).bind([0_u8; 64].as_slice())
+                 .execute(pool).await?;
+                let event: Uuid = sqlx::query_scalar(
+                    "INSERT INTO audit_log (action,target,before,after,request_id)
+                     VALUES ('admin.control.transition',$1::uuid::text,'{}','{}',$1) RETURNING id",
+                ).bind(id).fetch_one(pool).await?;
+                let bare: i64 = sqlx::query_scalar(
+                    "INSERT INTO admin_control_deliveries
+                     (environment,delivery_id,logical_request_id,admin_operation_id,signed_request,
+                      request_fingerprint,mode,route,agent_id,owner_epoch,delivered_event_id,recorded_at)
+                     VALUES ('staging',$1,$1,$1,'signed',$2,'execute','global','original',1,$3,$4)
+                     RETURNING dispatch_ref",
+                ).bind(id).bind(&hash).bind(event).bind(recorded).fetch_one(pool).await?;
+                sqlx::query(
+                    "INSERT INTO admin_control_legacy_mappings
+                     (environment,dispatch_ref,original_request_id,delivered_event_id,evidence,receipt,
+                      receipt_sha256,recorded_at)
+                     VALUES ('staging',$1,$2,$3,'evidence','receipt',$4,$5)",
+                ).bind(bare).bind(id).bind(event).bind(&receipt_hash).bind(recorded).execute(pool).await?;
+                sqlx::query(
+                    "INSERT INTO admin_control_replay_evidence
+                     VALUES ('staging',$1,$2,$3,'evidence','receipt',$4)",
+                ).bind(&history).bind(id).bind(&receipt_hash).bind(recorded).execute(pool).await?;
+                let replay: i64 = sqlx::query_scalar(
+                    "INSERT INTO admin_control_deliveries
+                     (environment,delivery_id,logical_request_id,admin_operation_id,signed_request,
+                      request_fingerprint,mode,route,agent_id,owner_epoch,admission_generation,history_ref)
+                     VALUES ('staging',$1,$2,$2,'signed',$3,'replay_only','global','original',1,1,$4)
+                     RETURNING dispatch_ref",
+                ).bind(Uuid::now_v7()).bind(id).bind(&hash).bind(&history).fetch_one(pool).await?;
+                sqlx::query(
+                    "INSERT INTO admin_control_replay_grants
+                     VALUES ('staging',$1,$2,$3,$4,$4,$5::timestamptz-interval '3 minutes',$5,$6,'bundle')",
+                ).bind(replay).bind(&history).bind(id).bind([1_u8; 32].as_slice()).bind(expiry).bind(revoked_at)
+                 .execute(pool).await?;
+                sqlx::query(
+                    "INSERT INTO admin_control_ingress_continuations
+                     VALUES ('staging',$1,'successor',2,'continuation',$2)",
+                ).bind(replay).bind(expiry - Duration::seconds(30)).execute(pool).await?;
+                fixtures.push((old_payload, old_payload || old_expiry || revoked, id, event, bare, replay, history, expiry, revoked_at));
+            }
+            purge_if_enabled(pool, false).await?;
+            let full: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM admin_control_replay_grants WHERE substring(item FOR 1) <> decode('00','hex')",
+            ).fetch_one(pool).await?;
+            assert_eq!(full, 4);
+            for _ in 0..2 {
+                purge_if_enabled(pool, true).await?;
+            }
+            for (old_payload, old_grant, id, event, bare, replay, history, expiry, revoked_at) in fixtures {
+                let mapped: (Uuid, Uuid, String, bool) = sqlx::query_as(
+                    "SELECT original_request_id,delivered_event_id,receipt_sha256,
+                            substring(evidence FOR 1)=decode('00','hex') AND receipt=decode('00','hex')
+                     FROM admin_control_legacy_mappings WHERE dispatch_ref=$1",
+                ).bind(bare).fetch_one(pool).await?;
+                assert_eq!(mapped, (id, event, receipt_hash.clone(), old_payload));
+                let attested: (Uuid, String, bool) = sqlx::query_as(
+                    "SELECT original_request_id,receipt_sha256,substring(evidence FOR 1)=decode('00','hex') AND receipt=decode('00','hex')
+                     FROM admin_control_replay_evidence WHERE history_ref=$1",
+                ).bind(&history).fetch_one(pool).await?;
+                assert_eq!(attested, (id, receipt_hash.clone(), old_payload));
+                let grant: (String, OffsetDateTime, Option<OffsetDateTime>, bool) = sqlx::query_as(
+                    "SELECT history_ref,expires_at,revoked_at,substring(item FOR 1)=decode('00','hex')
+                         AND session_hash=decode(repeat('00',32),'hex')
+                         AND mfa_hash=decode(repeat('00',32),'hex')
+                     FROM admin_control_replay_grants WHERE dispatch_ref=$1",
+                ).bind(replay).fetch_one(pool).await?;
+                assert_eq!(grant, (history, expiry, revoked_at, old_grant));
+                let continuation: bool = sqlx::query_scalar(
+                    "SELECT substring(statement FOR 1)=decode('00','hex') FROM admin_control_ingress_continuations WHERE dispatch_ref=$1",
+                ).bind(replay).fetch_one(pool).await?;
+                assert_eq!(continuation, old_grant);
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        }.await;
+        db.close().await;
         result
     }
 

@@ -161,6 +161,9 @@ impl Mapping {
         registry: &dispatch::Registry,
         now: OffsetDateTime,
     ) -> Result<(), Error> {
+        if retention::compacted(&self.receipt) {
+            return Err(Error::Conflict);
+        }
         let evidence: Evidence =
             serde_json::from_slice(&self.evidence).map_err(|_| Error::Conflict)?;
         let (_, attested) = evidence.validate()?;
@@ -376,7 +379,18 @@ pub(super) async fn reconcile(
     let parsed = Receipt::parse(&evidence.receipt_kind, &receipt)?;
     let mut tx = control.pool.begin().await?;
     recovery::shared_fences(&mut tx).await?;
-    let issuance = recovery::issuance::lookup_bare(&mut tx, env, id, true).await?;
+    let now = recovery::db_now(&mut tx).await?;
+    control.keys.verify(
+        evidence,
+        env,
+        &evidence.signer_key_id,
+        &evidence.signature,
+        attested,
+        now,
+    )?;
+    let issuance =
+        recovery::issuance::lookup_bare_with_route(&mut tx, env, id, true, Some(&evidence.route))
+            .await?;
     let signed = dispatch::exact_bytes(&issuance.request)?;
     let fingerprint = dispatch::fingerprint(&signed);
     let request: store::Request =
@@ -395,15 +409,6 @@ pub(super) async fn reconcile(
         return Err(Error::Conflict);
     }
     let previous = lock_mapping(&mut tx, id).await?;
-    let now = recovery::db_now(&mut tx).await?;
-    control.keys.verify(
-        evidence,
-        env,
-        &evidence.signer_key_id,
-        &evidence.signature,
-        attested,
-        now,
-    )?;
     let evidence_bytes = canonical::encode_wire(evidence).map_err(|_| Error::Invalid)?;
     let reference = if let Some(previous) = previous {
         if previous.environment != env
@@ -699,7 +704,9 @@ pub(super) async fn continue_ingress(
     )
     .await?;
     if let Some(previous) = previous {
-        return if previous == bytes {
+        return if retention::compacted(&previous) {
+            Err(Error::Forbidden)
+        } else if previous == bytes {
             Ok(())
         } else {
             Err(Error::Conflict)
@@ -750,6 +757,9 @@ pub(super) async fn current_ingress_continuation(
     let Some(bytes) = continuation(tx, delivery, publisher, epoch).await? else {
         return Ok(false);
     };
+    if retention::compacted(&bytes) {
+        return Ok(false);
+    }
     let statement: Continuation = serde_json::from_slice(&bytes).map_err(|_| Error::Conflict)?;
     if !statement.binds(delivery, now)
         || statement.publisher_agent_id != publisher
@@ -773,44 +783,42 @@ pub(super) async fn current_ingress_continuation(
     Ok(true)
 }
 
+#[derive(sqlx::FromRow)]
+struct RecoveryEvidence {
+    evidence: Vec<u8>,
+    receipt: Vec<u8>,
+    receipt_sha256: String,
+    signing_event_id: Option<Uuid>,
+}
+
 pub(super) async fn recovery_mapping(
     tx: &mut Transaction<'_, Postgres>,
     delivery: &dispatch::Delivery,
     keys: &recovery::Keys,
     now: OffsetDateTime,
 ) -> Result<(), Error> {
-    let issuance = recovery::issuance::lookup_bare(
-        tx,
-        &delivery.environment,
-        delivery.logical_request_id,
-        true,
-    )
-    .await?;
     let signed_request = retention::live_mapping_payload(delivery, now).ok_or(Error::Conflict)?;
-    if Some(issuance.delivered_event) != delivery.delivered_event_id
-        || issuance.route != delivery.route
-        || issuance.original_agent != delivery.agent_id
-        || issuance.original_epoch != delivery.owner_epoch
-        || dispatch::exact_bytes(&issuance.request)? != signed_request
-    {
-        return Err(Error::Conflict);
-    }
-    let stored: Option<(Vec<u8>, Vec<u8>, String)> = sqlx::query_as(
-        "SELECT evidence,receipt,receipt_sha256 FROM admin_control_legacy_mappings
+    let RecoveryEvidence {
+        evidence,
+        receipt,
+        receipt_sha256,
+        signing_event_id,
+    } = sqlx::query_as(
+        "SELECT evidence,receipt,receipt_sha256,signing_event_id FROM admin_control_legacy_mappings
          WHERE environment=$1 AND dispatch_ref=$2 AND original_request_id=$3
-           AND delivered_event_id=$4 AND recorded_at > $5::timestamptz - interval '720 hours'
-           AND signing_event_id IS NOT DISTINCT FROM $6
-           AND NOT EXISTS (SELECT 1 FROM admin_control_stream_chunks WHERE request_id=$3)",
+           AND delivered_event_id=$4 AND recorded_at > $5::timestamptz - interval '720 hours'",
     )
     .bind(&delivery.environment)
     .bind(delivery.dispatch_ref)
     .bind(delivery.logical_request_id)
-    .bind(issuance.delivered_event)
+    .bind(delivery.delivered_event_id)
     .bind(now)
-    .bind(issuance.signing_event)
     .fetch_optional(&mut **tx)
-    .await?;
-    let (evidence, receipt, hash) = stored.ok_or(Error::Forbidden)?;
+    .await?
+    .ok_or(Error::Forbidden)?;
+    if retention::compacted(&receipt) {
+        return Err(Error::Forbidden);
+    }
     let evidence: Evidence = serde_json::from_slice(&evidence).map_err(|_| Error::Conflict)?;
     let (id, attested) = evidence.validate()?;
     keys.verify(
@@ -828,9 +836,50 @@ pub(super) async fn recovery_mapping(
         || evidence.original_agent_id != delivery.agent_id
         || evidence.original_owner_epoch != delivery.owner_epoch
         || evidence.original_request_fingerprint != delivery.request_fingerprint
-        || hash != evidence.receipt_sha256
-        || hash != dispatch::fingerprint(&receipt)
+        || receipt_sha256 != evidence.receipt_sha256
+        || receipt_sha256 != dispatch::fingerprint(&receipt)
     {
+        return Err(Error::Conflict);
+    }
+    let issuance = recovery::issuance::lookup_bare_with_route(
+        tx,
+        &delivery.environment,
+        delivery.logical_request_id,
+        true,
+        Some(&evidence.route),
+    )
+    .await?;
+    if Some(issuance.delivered_event) != delivery.delivered_event_id
+        || issuance.signing_event != signing_event_id
+        || issuance.route != delivery.route
+        || issuance.original_agent != delivery.agent_id
+        || issuance.original_epoch != delivery.owner_epoch
+        || dispatch::exact_bytes(&issuance.request)? != signed_request
+        || intent_digest(&issuance.request)? != evidence.intent_digest
+    {
+        return Err(Error::Conflict);
+    }
+    // Bare stream rows have no terminal marker. Only the complete ordered bytes
+    // of the attested receipt can corroborate the end of a retained stream.
+    let corroborated: bool = sqlx::query_scalar(
+        "WITH chunks AS (
+             SELECT chunk_index, agent_id, payload,
+                    sum(octet_length(payload)) OVER (ORDER BY chunk_index) AS end_offset
+             FROM admin_control_stream_chunks WHERE request_id=$1
+         )
+         SELECT count(*)=0 OR (
+             count(*)=max(chunk_index)+1 AND max(end_offset)=octet_length($3::bytea)
+             AND bool_and(agent_id=$2 AND octet_length(payload)>0 AND
+                 payload=substring($3 FROM (end_offset-octet_length(payload)+1)::integer
+                                      FOR octet_length(payload)))
+         ) FROM chunks",
+    )
+    .bind(id)
+    .bind(&delivery.agent_id)
+    .bind(&receipt)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !corroborated {
         return Err(Error::Conflict);
     }
     let request = sqlx::query_as("SELECT * FROM admin_control_requests WHERE request_id=$1")
@@ -1040,7 +1089,7 @@ mod tests {
             let legacy = router_with_dispatch(db.pool.clone(), true, vec![binding.clone()],
                 store::Phase2Allowlist::default(), None)?;
             let stream = json!({"agent_id":"agent-a","owner_epoch":10,"request_id":id,
-                "chunks":[{"index":0,"data":"YWJj"}]});
+                "chunks":[{"index":0,"data":encoded}]});
             let first = post_dispatch(legacy.clone(), "stream", stream.clone(), true, None).await;
             assert_eq!(first.status(), StatusCode::OK);
             let legacy_ack = to_bytes(first.into_body(), 1024).await?;
@@ -1085,6 +1134,14 @@ mod tests {
                 assert_eq!(to_bytes(rejected.into_body(), 1024).await?.as_ref(),
                     format!(r#"{{"error":{{"code":"{code}","retryable":false}}}}"#).as_bytes());
             }
+            let complete_stream = {
+                let mut tx = db.pool.begin().await?;
+                let delivery = recovery::lock_dispatch(&mut tx, "staging", 706).await?;
+                let now = recovery::db_now(&mut tx).await?;
+                let outcome = recovery_mapping(&mut tx, &delivery, &recovery::Keys::parse(&registry)?, now).await;
+                tx.commit().await?;
+                outcome
+            };
             let mut legacy_novel = stream.clone();
             legacy_novel["chunks"][0]["index"] = json!(2);
             let reply = post_dispatch(legacy, "stream", legacy_novel, true, None).await;
@@ -1200,6 +1257,91 @@ mod tests {
             }
             disclosure.0.store(false, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(send_continuation(statement).await?.status(), StatusCode::FORBIDDEN);
+            let mut recover_request = json!({
+                "contract":"oteryn.admin-disposition-recovery.v1",
+                "dispatch_ref":"706",
+                "request_fingerprint":fingerprint,
+                "route":route,
+                "disposition_id":Uuid::now_v7(),
+                "body_sha256":dispatch::fingerprint(b"staged frame"),
+                "attested_at":now.format(&Rfc3339)?,
+                "signer_key_id":"fixture-control",
+                "signature":"",
+            });
+            sign(&mut recover_request)?;
+            let incomplete_stream = evidence_post(json!({
+                "kind":"recover_disposition","recovery":recover_request,
+                "publisher_agent_id":"agent-b","publishing_epoch":11,
+            }), true).await?;
+
+            let node_fixture: Value = serde_json::from_str(include_str!(
+                "fixtures/admin-control-v1/vectors/phase-2/node.drain-valid.json"
+            ))?;
+            let node_id = Uuid::now_v7();
+            let mut node_request = node_fixture["request"].clone();
+            node_request["actor"]["admin_id"] = json!(actor);
+            node_request["actor"]["ip_hash"] = signed["actor"]["ip_hash"].clone();
+            node_request["actor"]["session_ref"] = signed["actor"]["session_ref"].clone();
+            node_request["request_id"] = json!(node_id);
+            node_request["admin_operation_id"] = json!(node_id);
+            node_request["nonce"] = json!(URL_SAFE_NO_PAD.encode(node_id.as_bytes()));
+            node_request["signer_key_id"] = json!("fixture-platform");
+            let unsigned = signer::adm_x1_signing_bytes(&node_request)?;
+            let signature = SigningKey::from_bytes(&[0x11; 32]).sign(&unsigned).to_bytes();
+            node_request["signature"] = json!(URL_SAFE_NO_PAD.encode(signature));
+            let params_digest: [u8; 32] = Sha256::digest(b"{}").into();
+            sqlx::query(
+                "INSERT INTO admin_control_requests
+                 (request_id,admin_operation_id,operation,operation_version,kind,target,params,params_digest,
+                  dry_run,risk_class,actor,reason,approvals,issued_at,expires_at,nonce,signer_key_id,
+                  canonical_envelope,signature,status,agent_id,delivered_at)
+                 VALUES ($1,$1,'node.drain',1,'command',$2,$3,$4,false,'R2',$5,$6,'[]',
+                         $7,$8,$9,'fixture-platform',$10,$11,'delivered','agent-a',$7)",
+            ).bind(node_id).bind(&node_request["target"]).bind(&node_request["params"])
+                .bind(params_digest.as_slice())
+                .bind(actor).bind(&node_request["reason"])
+                .bind(recovery::timestamp(node_request["issued_at"].as_str().ok_or(Error::Invalid)?)?)
+                .bind(recovery::timestamp(node_request["expires_at"].as_str().ok_or(Error::Invalid)?)?)
+                .bind(node_id.as_bytes().as_slice()).bind(unsigned).bind(signature.as_slice())
+                .execute(&db.pool).await?;
+            let node_event: Uuid = sqlx::query_scalar(deliver_sql)
+                .bind(node_id.to_string()).bind(node_id).fetch_one(&db.pool).await?;
+            sqlx::query(
+                "INSERT INTO audit_log (action,target,actor,request_id,before,after)
+                 VALUES ('admin.control.phase2.signed',$1,$2,$3,'null','null')",
+            ).bind(node_id.to_string()).bind(actor).bind(node_id).execute(&db.pool).await?;
+            let mut receipt = posts["matching_success"]["body"].clone();
+            receipt["request_id"] = json!(node_id);
+            receipt["admin_operation_id"] = json!(node_id);
+            receipt["effective_revision"] = Value::Null;
+            receipt["completed_at"] = json!("2026-11-05T12:00:10Z");
+            receipt["result"] = node_fixture["result"].clone();
+            receipt["signature"] = json!(URL_SAFE_NO_PAD.encode(result_key
+                .sign(&signer::adm_x1_signing_bytes(&receipt)?).to_bytes()));
+            let receipt = canonical::encode_wire(&receipt)?;
+            let mut node_evidence = upload["evidence"].clone();
+            node_evidence["original_request_id"] = json!(node_id);
+            node_evidence["admin_operation_id"] = json!(node_id);
+            node_evidence["original_request_fingerprint"] = json!(dispatch::fingerprint(&dispatch::exact_bytes(&node_request)?));
+            node_evidence["intent_digest"] = json!(intent_digest(&node_request)?);
+            node_evidence["receipt_kind"] = json!("agent_result");
+            node_evidence["receipt_sha256"] = json!(dispatch::fingerprint(&receipt));
+            let node_upload = |evidence| json!({
+                "kind":"bridge_bare_delivery","delivered_event_id":node_event,
+                "evidence":evidence,"receipt_base64url":URL_SAFE_NO_PAD.encode(&receipt),
+            });
+            let invalid = evidence_post(node_upload(node_evidence.clone()), true).await?;
+            sign(&mut node_evidence)?;
+            let response = evidence_post(node_upload(node_evidence), true).await?;
+            assert_eq!(
+                (complete_stream.is_ok(), incomplete_stream.status(), response.status(), invalid.status()),
+                (true, StatusCode::UNPROCESSABLE_ENTITY, StatusCode::OK, StatusCode::FORBIDDEN),
+            );
+            let mapped: Value = serde_json::from_slice(&to_bytes(response.into_body(), 1024).await?)?;
+            assert_eq!(mapped["route"], route);
+            assert_eq!(mapped["original_agent_id"], "agent-a");
+            assert_eq!(mapped["original_owner_epoch"], 10);
+
             let _: Uuid = sqlx::query_scalar(deliver_sql)
                 .bind(id.to_string()).bind(id).fetch_one(&db.pool).await?;
             assert_eq!(evidence_post(upload, true).await?.status(), StatusCode::NOT_FOUND);

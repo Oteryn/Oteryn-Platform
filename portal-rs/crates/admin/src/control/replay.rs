@@ -307,6 +307,9 @@ pub(super) async fn attest(
     evidence.verify(&keys.1, env, now)?;
     validate_receipt(&keys.1, env, evidence, &work, &receipt, now)?;
     if let Some(saved) = history(&mut tx, env, &hash).await? {
+        if !saved.live(now) {
+            return Err(Error::Missing);
+        }
         return if saved.evidence == exact
             && saved.receipt == receipt
             && saved.original_request_id == id
@@ -361,6 +364,11 @@ async fn history(
 }
 
 impl History {
+    fn live(&self, now: OffsetDateTime) -> bool {
+        (self.recorded_at..self.recorded_at + Duration::days(30)).contains(&now)
+            && !super::retention::compacted(&self.receipt)
+    }
+
     fn evidence(&self, env: &str, hash: &str) -> Result<Evidence, Error> {
         let evidence: Evidence =
             serde_json::from_slice(&self.evidence).map_err(|_| Error::Conflict)?;
@@ -479,6 +487,10 @@ async fn issue(
     let saved = history(&mut tx, env, input.history_ref)
         .await?
         .ok_or(Error::Missing)?;
+    let now = db_now(&mut tx).await?;
+    if !saved.live(now) {
+        return Err(Error::Missing);
+    }
     let evidence = saved.evidence(env, input.history_ref)?;
     let (work, original) = original(&mut tx, env, saved.original_request_id, &evidence).await?;
     let op = operation(&work)?;
@@ -543,7 +555,7 @@ async fn issue(
     let now = db_now(&mut tx).await?;
     let issued_at = now.replace_nanosecond(0).map_err(|_| Error::Invalid)?;
     let request_expiry = issued_at + Duration::seconds(60);
-    if !(saved.recorded_at..saved.recorded_at + Duration::days(30)).contains(&now) {
+    if !saved.live(now) {
         return Err(Error::Missing);
     }
     evidence.verify(&keys.1, env, now)?;
@@ -753,6 +765,9 @@ pub(super) async fn live_bundle_with_expiry(
     let grant: Grant = sqlx::query_as(
         "SELECT * FROM admin_control_replay_grants WHERE environment=$1 AND dispatch_ref=$2 FOR UPDATE",
     ).bind(env).bind(reference).fetch_one(&mut **tx).await?;
+    if super::retention::compacted(&grant.item) {
+        return Ok(None);
+    }
     if principal != grant.principal
         || grant.revoked_at.is_some()
         || delivery.history_ref.as_ref() != Some(&grant.history_ref)
@@ -796,9 +811,7 @@ pub(super) async fn live_bundle_with_expiry(
     let saved = history(tx, env, &grant.history_ref)
         .await?
         .ok_or(Error::Conflict)?;
-    if saved.original_request_id != work.request_id
-        || !(saved.recorded_at..saved.recorded_at + Duration::days(30)).contains(&now)
-    {
+    if saved.original_request_id != work.request_id || !saved.live(now) {
         return Ok(None);
     }
     let evidence = saved.evidence(env, &grant.history_ref)?;
