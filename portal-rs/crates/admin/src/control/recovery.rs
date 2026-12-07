@@ -18,6 +18,9 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+mod authorization;
+pub use authorization::{EvidenceTarget, Refusal, check_consumed, consume, lookup};
+pub(crate) use authorization::{routes, start_retention};
 pub(super) mod issuance;
 use super::bridge;
 use bridge::ReplayDisclosure;
