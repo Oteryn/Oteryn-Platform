@@ -1446,6 +1446,14 @@ async fn poll_during_scheduler_tick(
         schedule.issue, None,
         "scheduler failed to dispatch its recheck"
     );
+    // The subsequent cases exercise the revision-zero channel. Reopen it at
+    // a new generation so the negotiated race above still uses a real fence.
+    sqlx::query(
+        "UPDATE admin_control_admission SET admission_generation=8,activation_confirmed=false
+                 WHERE environment='staging'",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

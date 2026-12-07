@@ -914,6 +914,11 @@ impl Store {
         }
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
+        // Session and RBAC writers must be fenced before a scheduled account is locked.
+        ownership_lock(&mut tx, true).await?;
+        if scope.is_some() {
+            dispatch::ingress_lock(&mut tx, true).await?;
+        }
         let (eligible_schedules, blocked_schedules) = if scope.is_some() {
             super::commands::scheduled::authorize_delivery(&mut tx, &self.pool, agent, epoch, limit)
                 .await?
@@ -929,10 +934,7 @@ impl Store {
             // Immediate commands use the grants verified at admission.
             crate::rbac::lock_mutation_for_read(&mut tx).await?;
         }
-        // Match the scheduler: acquire scheduled account and RBAC locks before ownership.
-        ownership_lock(&mut tx, true).await?;
         let dispatch_state = if let Some((registry, offered)) = negotiation {
-            dispatch::ingress_lock(&mut tx, true).await?;
             let session = dispatch::session(&mut tx, registry, agent, epoch, offered).await?;
             if session.is_some() {
                 dispatch::lock_identities(&mut tx).await?;
@@ -940,7 +942,6 @@ impl Store {
             session.map(|session| session.admission)
         } else {
             if scope.is_some() {
-                dispatch::ingress_lock(&mut tx, true).await?;
                 dispatch::check_bare_admission(&mut tx).await?;
             }
             None
