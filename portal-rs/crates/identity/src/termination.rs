@@ -256,13 +256,23 @@ impl Terminations {
         {
             return Err(Error::InvalidInput);
         }
+        // Verify Argon2 before serializing requests, then bind that proof to
+        // the current credential under the account lock.
+        let password_hash: String = sqlx::query_scalar(
+            "SELECT password_hash FROM accounts WHERE id=$1 AND status='active'",
+        )
+        .bind(account)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(Error::Unavailable)?;
+        verify_password(current_password, password_hash.clone()).await?;
+
         let mut tx = self.pool.begin().await?;
         oteryn_db::mutation_budget(&mut tx).await?;
         let locked = lock(&mut tx, account).await?.ok_or(Error::Unavailable)?;
-        if locked.status != "active" {
+        if locked.status != "active" || locked.password_hash != password_hash {
             return Err(Error::Unavailable);
         }
-        verify_password(current_password, locked.password_hash).await?;
         self.boundary.authorize(&mut tx, account, proof).await?;
         if let Some(pending) = pending(&mut tx, account).await? {
             tx.commit().await?;
@@ -328,9 +338,10 @@ impl Terminations {
         // delivery is an outbox concern outside both account-lock transactions.
         {
             let mut tx = crate::account_sweep::begin(&self.pool).await?;
-            if let Some(locked) = lock(&mut tx, account).await?
-                && let Some(termination) = pending(&mut tx, account).await?
-            {
+            let Some(locked) = lock_for_sweep(&mut tx, account).await? else {
+                return Ok(false);
+            };
+            if let Some(termination) = pending(&mut tx, account).await? {
                 // Status refusals and closed no-ops stay owned by the finalizing transaction.
                 let eligible = matches!(locked.status.as_str(), "active" | "suspended");
                 let due: bool = sqlx::query_scalar("SELECT $1::timestamptz <= now()")
@@ -348,7 +359,7 @@ impl Terminations {
             tx.commit().await?;
         }
         let mut tx = crate::account_sweep::begin(&self.pool).await?;
-        let Some(locked) = lock(&mut tx, account).await? else {
+        let Some(locked) = lock_for_sweep(&mut tx, account).await? else {
             return Ok(false);
         };
         if locked.status == "closed" {
@@ -478,6 +489,21 @@ async fn lock(tx: &mut Transaction<'_, Postgres>, account: AccountId) -> Result<
             .await?,
     )
 }
+
+// Match the sweep's candidate selection: an account owned by another worker
+// or a foreground mutation stays pending for a future sweep.
+async fn lock_for_sweep(
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+) -> Result<Option<Account>> {
+    Ok(
+        sqlx::query_as("SELECT * FROM accounts WHERE id=$1 FOR UPDATE SKIP LOCKED")
+            .bind(account)
+            .fetch_optional(&mut **tx)
+            .await?,
+    )
+}
+
 async fn pending(
     tx: &mut Transaction<'_, Postgres>,
     account: AccountId,

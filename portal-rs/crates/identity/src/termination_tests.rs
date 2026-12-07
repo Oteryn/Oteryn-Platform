@@ -66,6 +66,7 @@ struct BoundaryFixture {
     authorized: AtomicBool,
     blocked: AtomicBool,
     fail_revoke: AtomicBool,
+    finalization_gate: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
 }
 impl Boundary for BoundaryFixture {
     fn authorize<'a>(
@@ -100,9 +101,13 @@ impl Boundary for BoundaryFixture {
         &'a self,
         tx: &'a mut Transaction<'_, Postgres>,
         account: AccountId,
-        _: bool,
+        finalizing: bool,
     ) -> BoundaryFuture<'a> {
         Box::pin(async move {
+            if finalizing && let Some((entered, release)) = &self.finalization_gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
                 .bind(account)
                 .execute(&mut **tx)
@@ -461,13 +466,28 @@ async fn postgres_concurrent_requests_and_workers_are_idempotent() -> TestResult
         return Ok(());
     };
     let account = db.account().await?;
-    let service = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let boundary = Arc::new(BoundaryFixture {
+        finalization_gate: Some(Default::default()),
+        ..BoundaryFixture::default()
+    });
+    let peer = service(&db, Arc::new(BoundaryFixture::default()))?;
+    let service = service(&db, boundary.clone())?;
     let (first, second) = tokio::join!(request(&service, account), request(&service, account));
     let first = first?;
     assert_eq!(first.id, second?.id);
     db.due(first.id).await?;
-    let (first, second) = tokio::join!(service.finalize(account), service.finalize(account));
-    assert_eq!(u8::from(first?) + u8::from(second?), 1);
+    // Prove the peer can reach its decision while the first worker still
+    // owns the account row, independent of scheduling or database speed.
+    let (entered, release) = boundary.finalization_gate.as_ref().ok_or("missing gate")?;
+    let first = service.finalize(account);
+    tokio::pin!(first);
+    tokio::select! {
+        result = &mut first => return Err(format!("finalization ended before the gate: {result:?}").into()),
+        () = entered.notified() => {}
+    }
+    let second = peer.finalize(account).await;
+    release.notify_one();
+    assert_eq!(u8::from(first.await?) + u8::from(second?), 1);
     assert_eq!(events(&db).await?, 2);
     db.close().await
 }
