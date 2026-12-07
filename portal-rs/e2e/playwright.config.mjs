@@ -15,8 +15,8 @@ const browserHome = process.env.PORTAL_E2E_CHROMIUM_HOME;
 // The staging image ships sources without a checkout. An explicit ledger run still requires Git.
 const captureLedger = process.env.TEST_WORKER_INDEX === undefined &&
   (process.env.PORTAL_E2E_LEDGER_HITS !== undefined || fs.existsSync(new URL('../../.git', import.meta.url)));
-const fullMatrix = process.env.E2E_FULL_MATRIX === '1';
-export const fullProjects = ['pl', 'en'].flatMap(locale => [1440, 390].map(width => ({
+const reducedMatrix = process.env.E2E_REDUCED_MATRIX === '1';
+const fullProjects = ['pl', 'en'].flatMap(locale => [1440, 390].map(width => ({
   name: `${locale}-${width}`,
   use: { locale, viewport: { width, height: 900 } },
   metadata: { locale },
@@ -46,7 +46,7 @@ export default defineConfig({
       ...(browserHome && { env: { HOME: browserHome, PATH: process.env.PATH } }),
     },
     trace: 'retain-on-failure', screenshot: 'only-on-failure' },
-  projects: fullMatrix ? fullProjects : fullProjects
+  projects: reducedMatrix ? fullProjects
     .filter(project => project.name !== 'pl-390')
-    .map(project => ({ ...project, grep: smokeFilters[project.name] })),
+    .map(project => ({ ...project, grep: smokeFilters[project.name] })) : fullProjects,
 });

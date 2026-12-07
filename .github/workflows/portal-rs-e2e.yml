@@ -34,7 +34,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
-  E2E_FULL_MATRIX: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '1' || '0' }}
 
 concurrency:
   # An unrelated label notification must never cancel a real PR run.
@@ -85,6 +84,11 @@ jobs:
         with:
           node-version: '22'
 
+      - &enable-reduced-matrix
+        name: Enable the reduced Playwright matrix
+        if: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+        run: echo 'E2E_REDUCED_MATRIX=1' >> "$GITHUB_ENV"
+
       - name: Plan the matrix
         # The config selects the default projects. A manual run may name a subset.
         id: plan
@@ -104,7 +108,7 @@ jobs:
             const shards = Number(process.env.SHARDS);
             if (!Number.isInteger(shards) || shards < 1 || shards > 8) { console.error("shards must be 1-8"); process.exit(1); }
             const include = asked.flatMap(project => {
-              const count = process.env.E2E_FULL_MATRIX === "1" || project === "en-1440" ? shards : 1;
+              const count = process.env.E2E_REDUCED_MATRIX === "1" && project !== "en-1440" ? 1 : shards;
               return Array.from({length: count}, (_, i) => ({project, shard: `${i + 1}/${count}`}));
             });
             console.log(`projects=${asked.join(",")} jobs=${include.length}`);
@@ -219,6 +223,8 @@ jobs:
           done
           tail -n 100 "$RUNNER_TEMP/local.log"
           exit 1
+
+      - *enable-reduced-matrix
 
       - name: Run Playwright
         working-directory: portal-rs/e2e
