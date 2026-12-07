@@ -29,7 +29,8 @@ test('Bazaar reports handle missing projections in each public form', async ({ p
     await form.getByRole('button').click();
     const submitted = await response;
     expect(submitted.status()).toBe(200);
-    expect(submitted.headers()['cache-control']).toBe('private, no-store');
+    // The portal announcements layer sets this header on decorated HTML.
+    expect(submitted.headers()['cache-control']).toBe('no-store, max-age=0');
     await expect(page.getByRole('status')).toHaveText(unavailable);
     await expect(page.locator('main')).toContainText(lastUpdate);
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
