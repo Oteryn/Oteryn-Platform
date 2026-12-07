@@ -1,8 +1,9 @@
 import { defineConfig } from '@playwright/test';
-import shared from '../playwright.config.mjs';
+import shared, { fullProjects } from '../playwright.config.mjs';
 
 export default defineConfig({
   ...shared,
+  projects: fullProjects,
   globalSetup: undefined,
   testDir: '.',
   testMatch: 'matrix.spec.mjs',

@@ -38,6 +38,7 @@ export PORTAL_E2E_LLVM_BINARY="$target_dir/debug/oteryn-portal"
 export PORTAL_E2E_LLVM_PROFILES="$run_dir/profiles"
 export PORTAL_E2E_AUTH_DIRECTORY="$run_dir/auth"
 export PORTAL_E2E_SCRATCH="$run_dir/harness"
+export E2E_FULL_MATRIX=1
 export PLAYWRIGHT_JSON_OUTPUT_FILE="$run_dir/playwright.json"
 export PORTAL_E2E_LEDGER_HITS="$run_dir/ledger-hits"
 export PORTAL_E2E_LEDGER_REPORT_DIR="$run_dir"

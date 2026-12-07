@@ -1,10 +1,9 @@
 name: Portal RS E2E
 
-# Browser qualification of the whole portal (portal-rs/e2e, Playwright) on hosted runners.
-# One job builds the portal binary once; one job per Playwright project then starts the
-# disposable local stack (portal-rs/e2e/local.mjs) against its own PostgreSQL 18.6 and runs
-# the full spec corpus. Ready PRs opt in with heavy-tests; every main push runs the
-# full suite alongside the reusable Rust PostgreSQL and browser jobs.
+# Browser qualification on hosted runners. Ready PRs opt in with heavy-tests.
+# PRs and main pushes run the full corpus in desktop English and smoke tests in
+# mobile English and desktop Polish. Scheduled and manual runs use the full corpus
+# for every selected project.
 # Review/retirement: review when portal-rs-ci.yml gains an equivalent full-corpus browser job
 # or the e2e corpus moves; retire with portal-rs/e2e.
 
@@ -35,6 +34,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
+  E2E_FULL_MATRIX: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '1' || '0' }}
 
 concurrency:
   # An unrelated label notification must never cancel a real PR run.
@@ -86,8 +86,7 @@ jobs:
           node-version: '22'
 
       - name: Plan the matrix
-        # Every project in playwright.config.mjs runs unless a manual run names a subset; an
-        # unknown name fails here instead of silently running nothing.
+        # The config selects the default projects. A manual run may name a subset.
         id: plan
         working-directory: portal-rs/e2e
         env:
@@ -95,7 +94,7 @@ jobs:
           SHARDS: ${{ github.event_name == 'workflow_dispatch' && inputs.shards || '6' }}
         run: |
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci --ignore-scripts --no-audit --no-fund
-          node --test shard-plan.test.mjs
+          node --test shard-plan.test.mjs translation-placeholders.test.mjs
           node --input-type=module -e '
             const {default: config} = await import("./playwright.config.mjs");
             const known = config.projects.map(p => p.name);
@@ -104,8 +103,11 @@ jobs:
             if (!asked.length || unknown.length) { console.error(`unknown or empty projects: ${unknown.join(",")}; known: ${known.join(",")}`); process.exit(1); }
             const shards = Number(process.env.SHARDS);
             if (!Number.isInteger(shards) || shards < 1 || shards > 8) { console.error("shards must be 1-8"); process.exit(1); }
-            const include = asked.flatMap(project => Array.from({length: shards}, (_, i) => ({project, shard: `${i + 1}/${shards}`})));
-            console.log(`projects=${asked.join(",")} shards=${shards} jobs=${include.length}`);
+            const include = asked.flatMap(project => {
+              const count = process.env.E2E_FULL_MATRIX === "1" || project === "en-1440" ? shards : 1;
+              return Array.from({length: count}, (_, i) => ({project, shard: `${i + 1}/${count}`}));
+            });
+            console.log(`projects=${asked.join(",")} jobs=${include.length}`);
             (await import("node:fs")).appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({include})}\n`);
           '
 
