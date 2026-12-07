@@ -2408,7 +2408,7 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
     let mut request: Value = serde_json::from_slice(&own.canonical_envelope).unwrap();
     request["signature"] = json!(URL_SAFE_NO_PAD.encode(&own.signature));
     let exact = canonical::encode_wire(&request).unwrap();
-    assert_eq!(row.signed_request, exact);
+    assert_eq!(row.signed_request.as_deref(), Some(exact.as_slice()));
     assert_eq!(row.logical_request_id, own.request_id);
     assert_eq!(row.delivery_id, own.request_id);
     let event_request: Uuid = sqlx::query_scalar(
@@ -2484,6 +2484,31 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
         .unwrap()
         .unwrap();
     assert_eq!(settled.outcome.as_deref(), Some("ordinary_result"));
+
+    // Age the committed fixture without waiting for the cleanup worker.
+    let mut fixture = db.pool.begin().await.unwrap();
+    sqlx::query("ALTER TABLE admin_control_deliveries DISABLE TRIGGER admin_control_preserve_dispatch_assignment")
+        .execute(&mut *fixture).await.unwrap();
+    sqlx::query("UPDATE admin_control_deliveries SET recorded_at=clock_timestamp()-interval '721 hours' WHERE dispatch_ref=$1")
+        .bind(reference).execute(&mut *fixture).await.unwrap();
+    sqlx::query("ALTER TABLE admin_control_deliveries ENABLE TRIGGER admin_control_preserve_dispatch_assignment")
+        .execute(&mut *fixture).await.unwrap();
+    fixture.commit().await.unwrap();
+    assert_eq!(
+        post_dispatch(
+            app.clone(),
+            "results",
+            receipt.clone(),
+            true,
+            Some((
+                "oteryn-admin-publication",
+                &publication(reference.to_string())
+            )),
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     let result_count: i64 =
         sqlx::query_scalar("SELECT count(*) FROM admin_control_results WHERE request_id=$1")
             .bind(own.request_id)

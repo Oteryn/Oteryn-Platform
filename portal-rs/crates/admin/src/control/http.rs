@@ -686,11 +686,13 @@ async fn authorize_publication(
     {
         return Err(HttpError(StatusCode::FORBIDDEN, "ADM_BAD_SIGNATURE"));
     }
+    let signed_request = super::retention::live_mapping_payload(&row, session.admission.now)
+        .ok_or_else(dispatch_conflict)?;
     let expected = dispatch::signed_request(&request.canonical_envelope, &request.signature)?;
     if proof.route != row.route
         || proof.request_fingerprint != row.request_fingerprint
-        || row.request_fingerprint != dispatch::fingerprint(&row.signed_request)
-        || row.signed_request != dispatch::exact_bytes(&expected)?
+        || row.request_fingerprint != dispatch::fingerprint(signed_request)
+        || signed_request != dispatch::exact_bytes(&expected)?
         || row.delivery_id != result.request_id
         || row.admin_operation_id != result.admin_operation_id
         || request.request_id != result.request_id
@@ -765,6 +767,12 @@ async fn results(
                 .await?;
         if !ctx.binding.allows_target(&request.target.0) {
             return Err(store::Error::Unavailable.into());
+        }
+        if ctx.registry.is_some() {
+            let now = super::retention::db_now(&mut tx).await?;
+            if super::retention::bare_mapping_expired(&mut tx, e.request_id, now).await? {
+                return Err(dispatch_conflict());
+            }
         }
         (request, epoch, None)
     };

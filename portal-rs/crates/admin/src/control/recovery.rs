@@ -249,6 +249,7 @@ struct Grant {
     issued_at: OffsetDateTime,
     expires_at: OffsetDateTime,
     authorization_id: Option<Uuid>,
+    revoked_at: Option<OffsetDateTime>,
 }
 
 async fn grant(
@@ -306,6 +307,9 @@ async fn publisher_grant_is_current(
         return Ok(false);
     }
     let now = db_now(tx).await?;
+    if super::retention::live_mapping_payload(delivery, now).is_none() {
+        return Ok(false);
+    }
     let Some(row) = grant(tx, delivery).await? else {
         return Ok(false);
     };
@@ -313,6 +317,7 @@ async fn publisher_grant_is_current(
         || row.body_sha256 != publisher.body_sha256
         || row.agent_id != publisher.agent_id
         || row.publishing_epoch != publisher.epoch
+        || row.revoked_at.is_some()
         || !(row.issued_at..row.expires_at).contains(&now)
     {
         return Ok(false);
@@ -513,9 +518,12 @@ async fn recover(
     if !owns_route(&mut tx, &delivery, publisher, epoch).await? {
         return Err(Error::Missing);
     }
+    let now = db_now(&mut tx).await?;
+    let signed_request =
+        super::retention::live_mapping_payload(&delivery, now).ok_or(Error::Conflict)?;
     if delivery.route != statement.route
         || delivery.request_fingerprint != statement.request_fingerprint
-        || dispatch::fingerprint(&delivery.signed_request) != delivery.request_fingerprint
+        || dispatch::fingerprint(signed_request) != delivery.request_fingerprint
     {
         return Err(Error::Conflict);
     }
@@ -523,14 +531,13 @@ async fn recover(
         return Err(Error::Forbidden);
     }
     let signed: canonical::Json =
-        serde_json::from_slice(&delivery.signed_request).map_err(|_| Error::Conflict)?;
-    if dispatch::exact_bytes(&signed.0)? != delivery.signed_request
+        serde_json::from_slice(signed_request).map_err(|_| Error::Conflict)?;
+    if dispatch::exact_bytes(&signed.0)? != signed_request
         || signed.0["request_id"] != delivery.delivery_id.to_string()
         || signed.0["admin_operation_id"] != delivery.admin_operation_id.to_string()
     {
         return Err(Error::Conflict);
     }
-    let now = db_now(&mut tx).await?;
     control.keys.verify(
         statement,
         env,
@@ -541,6 +548,16 @@ async fn recover(
     )?;
     let statement_hash =
         dispatch::fingerprint(&canonical::encode_wire(statement).map_err(|_| Error::Invalid)?);
+    if !super::retention::grant_binding_matches(
+        &mut tx,
+        &delivery,
+        disposition_id,
+        &statement.body_sha256,
+    )
+    .await?
+    {
+        return Err(Error::Conflict);
+    }
     let previous = grant(&mut tx, &delivery).await?;
     if let Some(row) = &previous {
         if row.disposition_id != disposition_id || row.body_sha256 != statement.body_sha256 {
@@ -548,13 +565,13 @@ async fn recover(
         }
         if row.agent_id == publisher && row.publishing_epoch == epoch {
             if row.statement_hash == statement_hash && row.authorization_id.is_none() {
-                return if now < row.expires_at {
+                return if row.revoked_at.is_none() && now < row.expires_at {
                     Ok(())
                 } else {
                     Err(Error::Forbidden)
                 };
             }
-            if now < row.expires_at {
+            if row.revoked_at.is_none() && now < row.expires_at {
                 return Err(Error::Forbidden);
             }
         }
@@ -584,7 +601,7 @@ async fn recover(
          ON CONFLICT (environment,dispatch_ref) DO UPDATE SET statement_hash=excluded.statement_hash,
          agent_id=excluded.agent_id,publishing_epoch=excluded.publishing_epoch,
          issued_at=excluded.issued_at,expires_at=excluded.expires_at,authorization_id=excluded.authorization_id,
-         signer_key_id=excluded.signer_key_id,attested_at=excluded.attested_at",
+         signer_key_id=excluded.signer_key_id,attested_at=excluded.attested_at,revoked_at=NULL",
     ).bind(env).bind(reference).bind(disposition_id).bind(&statement.body_sha256)
       .bind(statement_hash).bind(publisher).bind(epoch).bind(now).bind(expires_at)
       .bind(authorization_id).bind(&statement.signer_key_id).bind(attested).execute(&mut *tx).await?;

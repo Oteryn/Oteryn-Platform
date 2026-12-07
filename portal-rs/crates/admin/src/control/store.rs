@@ -1637,10 +1637,9 @@ pub struct ExpiryJob(pub Store);
 impl oteryn_db::outbox::Cleanup for ExpiryJob {
     fn clean(&self) -> oteryn_db::outbox::CleanupFuture<'_> {
         Box::pin(async move {
-            self.0
-                .expire_due()
+            self.0.expire_due().await.map_err(|e| e.to_string())?;
+            super::retention::purge(&self.0.pool)
                 .await
-                .map(|_| ())
                 .map_err(|e| e.to_string())
         })
     }

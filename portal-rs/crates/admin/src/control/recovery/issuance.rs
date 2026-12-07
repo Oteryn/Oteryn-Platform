@@ -112,6 +112,10 @@ pub(super) async fn lookup_bare(
     {
         return Err(Error::Missing);
     }
+    let now = super::super::retention::db_now(tx).await?;
+    if super::super::retention::bare_mapping_expired(tx, id, now).await? {
+        return Err(Error::Missing);
+    }
     Ok(Issuance {
         request,
         original_agent,
