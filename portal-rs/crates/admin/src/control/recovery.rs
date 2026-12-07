@@ -29,6 +29,12 @@ const MAX_BODY: usize = 1024 * 1024;
 pub enum Error {
     #[error("invalid delivery evidence")]
     Invalid,
+    #[error("unqualified delivery operation")]
+    UnknownOperation,
+    #[error("delivery controls disabled")]
+    Disabled,
+    #[error("delivery publisher superseded")]
+    Superseded,
     #[error("delivery evidence exceeds the size limit")]
     Limit,
     #[error("delivery authority denied")]
@@ -51,6 +57,9 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let (status, code) = match self {
             Self::Invalid => (400, "ADM_INVALID_PARAMS"),
+            Self::UnknownOperation => (400, "ADM_UNKNOWN_OPERATION"),
+            Self::Disabled => (404, "ADM_CONTROL_MISSING"),
+            Self::Superseded => (409, "ADM_AGENT_SUPERSEDED"),
             Self::Limit => (413, "ADM_LIMIT_EXCEEDED"),
             Self::Forbidden => (403, "ADM_FORBIDDEN"),
             Self::Missing => (404, "ADM_TARGET_NOT_FOUND"),
@@ -288,6 +297,7 @@ pub(super) async fn owns_route(
 /// Call after taking ownership, ingress, original request and dispatch locks.
 /// An existing acknowledgement also requires a current publisher grant.
 pub async fn current_publisher_grant(
+    pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
     delivery: &dispatch::Delivery,
     publisher: &FramePublisher<'_>,
@@ -299,23 +309,29 @@ pub async fn current_publisher_grant(
     let registry =
         std::env::var("PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON").map_err(|_| Error::Untrusted)?;
     let keys = Keys::parse(&registry).map_err(|_| Error::Untrusted)?;
-    publisher_grant_is_current(tx, delivery, publisher, bare, &keys).await
+    publisher_grant_is_current(pool, tx, delivery, publisher, bare, &keys).await
 }
 
 async fn publisher_grant_is_current(
+    pool: &PgPool,
     tx: &mut Transaction<'_, Postgres>,
     delivery: &dispatch::Delivery,
     publisher: &FramePublisher<'_>,
     bare: Option<&dyn BareAuthorization>,
     keys: &Keys,
 ) -> Result<bool, Error> {
-    if delivery.mode != "execute"
-        || !owns_route(tx, delivery, publisher.agent_id, publisher.epoch).await?
-    {
+    if !owns_route(tx, delivery, publisher.agent_id, publisher.epoch).await? {
         return Ok(false);
     }
     let now = db_now(tx).await?;
     if super::retention::live_mapping_payload(delivery, now).is_none() {
+        return Ok(false);
+    }
+    if delivery.mode == "replay_only"
+        && super::replay::live_bundle_with_expiry(pool, tx, &keys.1, delivery, Some(now))
+            .await?
+            .is_none()
+    {
         return Ok(false);
     }
     let Some(row) = grant(tx, delivery).await? else {
@@ -447,8 +463,8 @@ pub fn router_with_bare_authorization(
     }))
 }
 
-fn disabled_router() -> Router {
-    Router::new().route(PATH, post(|| async { StatusCode::NOT_FOUND }))
+pub(super) fn disabled_router() -> Router {
+    Router::new().route(PATH, post(|| async { Error::Disabled }))
 }
 
 pub(super) fn evidence_router(control: Control) -> Router {
@@ -568,8 +584,35 @@ async fn recover(
     }
     let mut tx = control.pool.begin().await?;
     let delivery = lock_dispatch(&mut tx, env, reference).await?;
-    if !owns_route(&mut tx, &delivery, publisher, epoch).await? {
-        return Err(Error::Missing);
+    let owner = dispatch::route_owner(&mut *tx, env, &delivery.route).await?;
+    let current_successor = owner.as_ref().is_some_and(|owner| {
+        epoch > delivery.owner_epoch && owner.agent_id == publisher && owner.owner_epoch == epoch
+    });
+    if !current_successor {
+        let superseded =
+            owner.is_some_and(|owner| owner.owner_epoch > epoch || owner.agent_id != publisher);
+        if !superseded {
+            return Err(Error::Missing);
+        }
+        let assigned = delivery.agent_id == publisher && delivery.owner_epoch == epoch;
+        let recovery_principal: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM admin_control_publisher_grants
+               WHERE environment=$1 AND dispatch_ref=$2 AND agent_id=$3 AND publishing_epoch=$4
+               UNION ALL
+               SELECT 1 FROM admin_control_ingress_continuations
+               WHERE environment=$1 AND dispatch_ref=$2 AND publisher=$3 AND owner_epoch=$4
+             )",
+        )
+        .bind(env)
+        .bind(reference)
+        .bind(publisher)
+        .bind(epoch)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !assigned && !recovery_principal {
+            return Err(Error::Missing);
+        }
     }
     let now = db_now(&mut tx).await?;
     let signed_request =
@@ -579,9 +622,6 @@ async fn recover(
         || dispatch::fingerprint(signed_request) != delivery.request_fingerprint
     {
         return Err(Error::Conflict);
-    }
-    if delivery.mode != "execute" {
-        return Err(Error::Forbidden);
     }
     let signed: canonical::Json =
         serde_json::from_slice(signed_request).map_err(|_| Error::Conflict)?;
@@ -599,6 +639,9 @@ async fn recover(
         attested,
         now,
     )?;
+    if !current_successor {
+        return Err(Error::Superseded);
+    }
     let statement_hash =
         dispatch::fingerprint(&canonical::encode_wire(statement).map_err(|_| Error::Invalid)?);
     if !super::retention::grant_binding_matches(
@@ -610,6 +653,22 @@ async fn recover(
     .await?
     {
         return Err(Error::Conflict);
+    }
+    let mut expires_at = now + Duration::seconds(300);
+    if delivery.mode == "replay_only" {
+        let Some((_, disclosure_expiry)) = super::replay::live_bundle_with_expiry(
+            &control.pool,
+            &mut tx,
+            &control.keys.1,
+            &delivery,
+            Some(now),
+        )
+        .await?
+        else {
+            tx.commit().await?;
+            return Err(Error::Forbidden);
+        };
+        expires_at = expires_at.min(disclosure_expiry);
     }
     let previous = grant(&mut tx, &delivery).await?;
     if let Some(row) = &previous {
@@ -632,7 +691,6 @@ async fn recover(
     if !fresh(now, attested) {
         return Err(Error::Invalid);
     }
-    let mut expires_at = now + Duration::seconds(300);
     let authorization_id = if delivery.admission_generation.is_none() {
         bridge::recovery_mapping(&mut tx, &delivery, &control.keys, now).await?;
         let authorization = bare

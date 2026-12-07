@@ -206,7 +206,7 @@ fn validate_receipt(
         return Err(Error::Invalid);
     }
     if evidence.receipt_sha256 != dispatch::fingerprint(receipt) {
-        return Err(Error::Conflict);
+        return Err(Error::BadSignature);
     }
     let completed = OffsetDateTime::parse(
         value["completed_at"].as_str().ok_or(Error::Invalid)?,
@@ -376,14 +376,17 @@ impl History {
 }
 
 fn operation(work: &store::Request) -> Result<&'static catalog::GameOperation, Error> {
-    catalog::GAME_OPERATIONS
+    let op = catalog::GAME_OPERATIONS
         .iter()
         .find(|op| op.name == work.operation && op.kind == signer::Kind::Command)
-        .filter(|op| {
-            work.operation_version == catalog::PHASE2_VERSION
-                && result_schema::valid_phase2_params(op.name, &work.params)
+        .filter(|_| {
+            work.operation_version == catalog::PHASE2_VERSION && work.kind == store::Kind::Command
         })
-        .ok_or(Error::Forbidden)
+        .ok_or(Error::UnknownOperation)?;
+    if !result_schema::valid_phase2_params(op.name, &work.params) {
+        return Err(Error::Invalid);
+    }
+    Ok(op)
 }
 
 fn scope(op: &catalog::GameOperation, target: &store::Target) -> Result<Vec<Permission>, Error> {
@@ -435,13 +438,11 @@ fn signing_time(at: OffsetDateTime) -> Result<String, Error> {
         .map_err(|_| Error::Invalid)
 }
 
-/// Input from authenticated Platform session middleware. A different reader
-/// may disclose the result if the original actor supplies current credentials.
+/// Input from the authenticated disclosure session.
 #[derive(Debug)]
 pub struct Authorization<'a> {
     pub history_ref: &'a str,
     pub reader: CheckContext,
-    pub actor: CheckContext,
 }
 
 /// Issue one fresh replay delivery. The returned reference has no execution
@@ -496,16 +497,12 @@ async fn issue(
              AND last_seen_at > clock_timestamp()-interval '30 seconds'
              AND last_seen_at <= clock_timestamp()
              AND ($3::text IS NULL OR $3=ANY(served_worlds))
-             AND ($4::text IS NULL OR $4=ANY(served_nodes))
-             AND advertised_operations @> jsonb_build_array(jsonb_build_object(
-                 'operation',$5::text,'operation_version',$6::integer,'kind','command')))",
+             AND ($4::text IS NULL OR $4=ANY(served_nodes)))",
     )
     .bind(&owner.agent_id)
     .bind(owner.owner_epoch)
     .bind(&work.target.world_id)
     .bind(&work.target.node_id)
-    .bind(&work.operation)
-    .bind(work.operation_version)
     .fetch_one(&mut *tx)
     .await?;
     if !available {
@@ -513,7 +510,7 @@ async fn issue(
     }
     let mut request: signer::RequestEnvelope =
         serde_json::from_value(original).map_err(|_| Error::Conflict)?;
-    if request.actor.admin_id != input.actor.account.to_string()
+    if request.actor.admin_id != work.actor.to_string()
         || request.actor.permission != op.permission
         || request.risk_class < op.minimum
     {
@@ -529,15 +526,11 @@ async fn issue(
     {
         return Err(Error::Forbidden);
     }
-    let mut accounts = vec![input.reader.account, input.actor.account];
-    accounts.extend(approvals.iter().map(|approval| approval.approver));
-    rbac::lock_accounts_and_mutation(&mut tx, &accounts).await?;
+    rbac::lock_accounts_and_mutation(&mut tx, &[input.reader.account]).await?;
     let permissions = scope(op, &work.target.0)?;
     check_reader(pool, &mut tx, input.reader, &permissions).await?;
-    check_reader(pool, &mut tx, input.actor, &permissions).await?;
-    let authorizer = commands::command_authorizer(pool);
     for (approval, signed) in approvals.iter().zip(&request.approvals) {
-        if approval.approver == input.actor.account
+        if approval.approver == work.actor
             || approval.decision != store::Decision::Approved
             || signed.admin_id != approval.approver.to_string()
             || signed.approval_id != approval.approval_id.to_string()
@@ -545,29 +538,11 @@ async fn issue(
         {
             return Err(Error::Conflict);
         }
-        for permission in &permissions {
-            authorizer
-                .check_subject_in(&mut tx, approval.approver, *permission)
-                .await
-                .map_err(authority_error)?;
-        }
     }
-    let commands = commands::Commands::new(
-        pool.clone(),
-        store::Store::new(pool.clone(), store::Config { enabled: true }),
-        None,
-        true,
-    );
-    request.actor = commands::actor_evidence(&commands, work.request_id, &mut tx, input.actor, op)
-        .await
-        .map_err(|_| Error::Forbidden)?;
     dispatch::lock_identities(&mut tx).await?;
     let now = db_now(&mut tx).await?;
     let issued_at = now.replace_nanosecond(0).map_err(|_| Error::Invalid)?;
     let request_expiry = issued_at + Duration::seconds(60);
-    if !store::fresh_phase2_authorization(request.risk_class, &request.actor, &approvals, now) {
-        return Err(Error::Forbidden);
-    }
     if !(saved.recorded_at..saved.recorded_at + Duration::days(30)).contains(&now) {
         return Err(Error::Missing);
     }
@@ -750,6 +725,18 @@ pub(super) async fn live_bundle(
     registry: &dispatch::Registry,
     delivery: &dispatch::Delivery,
 ) -> Result<Option<Vec<u8>>, Error> {
+    Ok(live_bundle_with_expiry(pool, tx, registry, delivery, None)
+        .await?
+        .map(|(item, _)| item))
+}
+
+pub(super) async fn live_bundle_with_expiry(
+    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &dispatch::Registry,
+    delivery: &dispatch::Delivery,
+    checked_at: Option<OffsetDateTime>,
+) -> Result<Option<(Vec<u8>, OffsetDateTime)>, Error> {
     let env = &delivery.environment;
     let reference = delivery.dispatch_ref;
     let work: store::Request =
@@ -796,7 +783,10 @@ pub(super) async fn live_bundle(
         }
         result => result?,
     }
-    let now = db_now(tx).await?;
+    let now = match checked_at {
+        Some(now) => now,
+        None => db_now(tx).await?,
+    };
     if !(grant.issued_at..grant.expires_at).contains(&now) {
         return Ok(None);
     }
@@ -849,7 +839,7 @@ pub(super) async fn live_bundle(
     {
         return Err(Error::Conflict);
     }
-    Ok(Some(grant.item))
+    Ok(Some((grant.item, grant.expires_at)))
 }
 
 async fn frame_recovery_lookup(
@@ -890,6 +880,7 @@ pub(super) async fn pending(
     agent: &str,
     epoch: i64,
     generation: i64,
+    after: i64,
 ) -> Result<Option<i64>, Error> {
     Ok(sqlx::query_scalar(
         "SELECT d.dispatch_ref FROM admin_control_deliveries d
@@ -898,12 +889,14 @@ pub(super) async fn pending(
          WHERE d.environment=$1 AND d.agent_id=$2 AND d.owner_epoch=$3 AND d.admission_generation=$4
            AND d.mode='replay_only' AND d.outcome IS NULL AND g.revoked_at IS NULL
            AND g.expires_at>clock_timestamp() AND o.agent_id=$2 AND o.owner_epoch=$3
+           AND d.dispatch_ref>$5
          ORDER BY d.dispatch_ref LIMIT 1",
     )
     .bind(env)
     .bind(agent)
     .bind(epoch)
     .bind(generation)
+    .bind(after)
     .fetch_optional(&mut **tx)
     .await?)
 }
@@ -917,7 +910,7 @@ mod tests {
         let vectors: Value =
             serde_json::from_str(include_str!("fixtures/replay/wire-704-705.json"))?;
         let now = timestamp("2026-11-05T12:00:10Z")?;
-        let keys = key_registry(now)?;
+        let keys = key_registry(now, false)?;
         for case in ["704", "705"] {
             let vector = &vectors[case];
             let evidence = &vector["frame"]["payload"]["evidence"];
@@ -1017,14 +1010,21 @@ mod tests {
         Ok(())
     }
 
-    fn key_registry(now: OffsetDateTime) -> Result<recovery::Keys, Box<dyn std::error::Error>> {
+    fn key_registry(
+        now: OffsetDateTime,
+        revoked: bool,
+    ) -> Result<recovery::Keys, Box<dyn std::error::Error>> {
         use ed25519_dalek::SigningKey;
         let control = SigningKey::from_bytes(&[0x44; 32]);
         let result = SigningKey::from_bytes(&[0x22; 32]);
+        let secondary = SigningKey::from_bytes(&[0x45; 32]);
         Ok(recovery::Keys::parse(&json!([
             {"environment":"staging","key_id":"fixture-control","purpose":"control_evidence",
              "agent_id":null,"epochs":[],"public_key":URL_SAFE_NO_PAD.encode(control.verifying_key().as_bytes()),
              "not_before":now.unix_timestamp() - 600,"not_after":now.unix_timestamp() + 600,"retired_at":null,"revoked_at":null},
+            {"environment":"staging","key_id":"secondary-control","purpose":"control_evidence",
+             "agent_id":null,"epochs":[],"public_key":URL_SAFE_NO_PAD.encode(secondary.verifying_key().as_bytes()),
+             "not_before":now.unix_timestamp() - 86400,"not_after":now.unix_timestamp() + 600,"retired_at":null,"revoked_at":if revoked { Some(now.unix_timestamp()) } else { None }},
             {"environment":"staging","key_id":"fixture-result","purpose":"result",
              "agent_id":"agent-a","epochs":[10],"public_key":URL_SAFE_NO_PAD.encode(result.verifying_key().as_bytes()),
              "not_before":now.unix_timestamp() - 600,"not_after":now.unix_timestamp() + 600,"retired_at":null,"revoked_at":null},
@@ -1033,6 +1033,15 @@ mod tests {
 
     #[tokio::test]
     async fn gpo0_replay_postgres() -> Result<(), Box<dyn std::error::Error>> {
+        postgres_replay_fixture("704").await
+    }
+
+    #[tokio::test]
+    async fn gpo0_account_ban_replay_postgres() -> Result<(), Box<dyn std::error::Error>> {
+        postgres_replay_fixture("705").await
+    }
+
+    async fn postgres_replay_fixture(vector: &str) -> Result<(), Box<dyn std::error::Error>> {
         let _guard = oteryn_db::test_support::global_lock_guard().await?;
         let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
         let root = PgPool::connect(&url).await?;
@@ -1054,7 +1063,7 @@ mod tests {
             })
             .connect(&url)
             .await?;
-        let result = exercise(&pool).await;
+        let result = exercise(&pool, vector).await;
         pool.close().await;
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&root)
@@ -1070,28 +1079,30 @@ mod tests {
         Ok(())
     }
 
-    async fn exercise(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error::Error>> {
         use crate::control::commands::tests::staff;
         use ed25519_dalek::SigningKey;
         oteryn_db::migrate(pool).await?;
         let vectors: Value =
             serde_json::from_str(include_str!("fixtures/replay/wire-704-705.json"))?;
-        let mut request = vectors["704"]["historical_request"].clone();
-        let mut evidence = vectors["704"]["frame"]["payload"]["evidence"].clone();
-        let fixture_receipt = vectors["704"]["frame"]["payload"]["receipt_base64url"]
+        let mut request = vectors[vector]["historical_request"].clone();
+        let mut evidence = vectors[vector]["frame"]["payload"]["evidence"].clone();
+        let fixture_receipt = vectors[vector]["frame"]["payload"]["receipt_base64url"]
             .as_str()
             .ok_or(Error::Invalid)?;
         let mut receipt: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(fixture_receipt)?)?;
         let actor = staff(pool, 41, true).await?;
         let unscoped = staff(pool, 42, true).await?;
         let approver = staff(pool, 43, true).await?;
+        let reader = staff(pool, 45, true).await?;
         sqlx::query("DELETE FROM account_roles WHERE account_id=$1")
             .bind(unscoped.account)
             .execute(pool)
             .await?;
         sqlx::query(
             "INSERT INTO role_permissions(role_id,permission)
-            SELECT id, unnest(ARRAY['game.world.config','game.world.read','game.ops.read'])
+            SELECT id, unnest(ARRAY['game.world.config','game.world.read','game.ops.read',
+                                     'game.sanction.ban','game.sanction.read'])
             FROM roles WHERE key='game_operator' ON CONFLICT DO NOTHING",
         )
         .execute(pool)
@@ -1099,50 +1110,65 @@ mod tests {
         let now = db_now(&mut pool.begin().await?)
             .await?
             .replace_nanosecond(0)?;
-        let issued = now - Duration::seconds(12);
+        let issued = now
+            - if vector == "704" {
+                Duration::hours(2)
+            } else {
+                Duration::seconds(12)
+            };
         let expiry = issued + Duration::seconds(60);
         let work: Uuid = request["request_id"]
             .as_str()
             .ok_or(Error::Invalid)?
             .parse()?;
-        let world = request["target"]["world_id"]
+        let world = request["target"]["world_id"].as_str().map(str::to_owned);
+        let route = world
+            .as_ref()
+            .map_or_else(|| "global".into(), |world| format!("world/{world}"));
+        let operation = request["operation"]
             .as_str()
             .ok_or(Error::Invalid)?
             .to_owned();
-        let route = format!("world/{world}");
         let approval_id = Uuid::now_v7();
         request["actor"]["admin_id"] = json!(actor.account);
         request["issued_at"] = json!(signing_time(issued)?);
         request["expires_at"] = json!(signing_time(expiry)?);
-        request["approvals"][0] = json!({"admin_id":approver.account,"approved_at":signing_time(issued)?,"approval_id":approval_id});
-        sign(&mut request, 0x11)?;
-        let approval = store::Approval {
-            approval_id,
-            approver: approver.account,
-            approved_at: issued,
-            preview_digest: URL_SAFE_NO_PAD.decode(
-                request["params"]["preview_digest"]
-                    .as_str()
-                    .ok_or(Error::Invalid)?,
-            )?,
-            decision: store::Decision::Approved,
+        let approvals = if world.is_some() {
+            request["approvals"][0] = json!({"admin_id":approver.account,"approved_at":signing_time(issued)?,"approval_id":approval_id});
+            vec![store::Approval {
+                approval_id,
+                approver: approver.account,
+                approved_at: issued,
+                preview_digest: URL_SAFE_NO_PAD.decode(
+                    request["params"]["preview_digest"]
+                        .as_str()
+                        .ok_or(Error::Invalid)?,
+                )?,
+                decision: store::Decision::Approved,
+            }]
+        } else {
+            Vec::new()
         };
+        sign(&mut request, 0x11)?;
         sqlx::query("INSERT INTO admin_control_agents
             (agent_id,build,catalog_digest,advertised_operations,served_worlds,served_nodes,owner_epoch)
-            VALUES ('agent-a','fixture',decode(repeat('00',32),'hex'),$2,ARRAY[$1],'{}',10)")
-            .bind(&world).bind(json!([{"operation":"world.state.set","operation_version":1,"kind":"command"}])).execute(pool).await?;
+            VALUES ('agent-a','fixture',decode(repeat('00',32),'hex'),$2,$1,'{}',10)")
+            .bind(world.clone().into_iter().collect::<Vec<_>>())
+            .bind(json!([{"operation":operation,"operation_version":1,"kind":"command"}])).execute(pool).await?;
         sqlx::query("INSERT INTO admin_control_requests
             (request_id,admin_operation_id,operation,operation_version,kind,target,params,params_digest,dry_run,
              risk_class,actor,reason,approvals,issued_at,expires_at,nonce,signer_key_id,canonical_envelope,signature,
              status,agent_id,delivered_at)
-             VALUES ($1,$1,'world.state.set',1,'command',$2,$3,$4,false,'R3',$5,$6,$7,$8,$9,$10,
+             VALUES ($1,$13,$14,1,'command',$2,$3,$4,false,'R3',$5,$6,$7,$8,$9,$10,
                       'fixture-platform',$11,$12,'delivered','agent-a',$8)")
             .bind(work).bind(&request["target"]).bind(&request["params"])
             .bind(signer::params_digest(&canonical::Json(request["params"].clone()))?.as_slice())
-            .bind(actor.account).bind(&request["reason"]).bind(json!([approval])).bind(issued).bind(expiry)
+            .bind(actor.account).bind(&request["reason"]).bind(json!(approvals)).bind(issued).bind(expiry)
             .bind(URL_SAFE_NO_PAD.decode(request["nonce"].as_str().ok_or(Error::Invalid)?)?)
             .bind(signer::adm_x1_signing_bytes(&request)?)
             .bind(URL_SAFE_NO_PAD.decode(request["signature"].as_str().ok_or(Error::Invalid)?)?)
+            .bind(request["admin_operation_id"].as_str().ok_or(Error::Invalid)?.parse::<Uuid>()?)
+            .bind(operation)
             .execute(pool).await?;
         sqlx::query(r#"INSERT INTO audit_log (action,target,before,after,request_id,actor) VALUES
             ('admin.control.transition',$1,'{"status":"queued"}','{"status":"delivered","owner_epoch":10}',$2,NULL),
@@ -1169,6 +1195,9 @@ mod tests {
         .execute(pool)
         .await?;
         receipt["completed_at"] = json!(signing_time(issued)?);
+        if world.is_none() {
+            sign(&mut receipt, 0x22)?;
+        }
         let receipt = bytes(&receipt)?;
         let wire_receipt = URL_SAFE_NO_PAD.encode(&receipt);
         evidence["attested_at"] = json!(signing_time(now)?);
@@ -1176,7 +1205,7 @@ mod tests {
         evidence["original_request_fingerprint"] = json!(dispatch::fingerprint(&bytes(&request)?));
         evidence["intent_digest"] = json!(effect_command_digest(&request)?);
         sign(&mut evidence, 0x44)?;
-        let keys = key_registry(now)?;
+        let keys = key_registry(now, false)?;
         for field in [
             "receipt_sha256",
             "intent_digest",
@@ -1188,7 +1217,9 @@ mod tests {
             let changed = serde_json::from_value(changed)?;
             assert!(matches!(
                 attest(pool, &keys, "staging", &changed, &wire_receipt).await,
-                Err(Error::Conflict)
+                Err(error) if matches!((field, &error),
+                    ("receipt_sha256", Error::BadSignature) |
+                    ("intent_digest" | "original_request_fingerprint", Error::Conflict))
             ));
         }
         let parsed: Evidence = serde_json::from_value(evidence.clone())?;
@@ -1210,7 +1241,6 @@ mod tests {
         )?)?;
         let make = |reader, history_ref| Authorization {
             reader,
-            actor,
             history_ref,
         };
         let signing = (&ring, "platform-admin-signer-1");
@@ -1227,18 +1257,26 @@ mod tests {
             issue(pool, make(actor, &unknown), signing, &keys).await,
             Err(Error::Missing)
         ));
-        assert!(matches!(
-            issue(pool, make(actor, &hash), signing, &keys).await,
-            Err(Error::Forbidden)
-        ));
-        commands::tests::record_test_totp(pool, actor).await?;
-        let id = issue(pool, make(actor, &hash), signing, &keys).await?;
+        // Contract lines 101 and 111–113 bind disclosure to the current reader.
+        sqlx::query("DELETE FROM web_sessions WHERE account_id=$1 OR account_id=$2")
+            .bind(actor.account)
+            .bind(approver.account)
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "UPDATE admin_control_agents SET advertised_operations='[]' WHERE agent_id='agent-a'",
+        )
+        .execute(pool)
+        .await?;
+        let id = issue(pool, make(reader, &hash), signing, &keys).await?;
         let delivery = dispatch::delivery(pool, "staging", id)
             .await?
             .ok_or(Error::Missing)?;
         let new: Value =
             serde_json::from_slice(delivery.signed_request.as_deref().ok_or(Error::Missing)?)?;
         assert_eq!(new["admin_operation_id"], request["admin_operation_id"]);
+        assert_eq!(new["actor"], request["actor"]);
+        assert_eq!(new["approvals"], request["approvals"]);
         assert_ne!(new["request_id"], request["request_id"]);
         assert_ne!(new["nonce"], request["nonce"]);
         assert_eq!(
@@ -1250,7 +1288,7 @@ mod tests {
         let binding = super::super::control_http::AgentBinding {
             agent_id: "agent-a".into(),
             identity: oteryn_internal_api::guard::Identity::dns_san("agent-a.staging.test")?,
-            allowed_worlds: vec![world],
+            allowed_worlds: world.clone().into_iter().collect(),
             allowed_nodes: Vec::new(),
             result_key: None,
         };
@@ -1294,6 +1332,12 @@ mod tests {
         assert_eq!(item["history"]["evidence"], evidence);
         assert_eq!(item["history"]["receipt_base64url"], wire_receipt);
         assert_eq!(item["history"]["grant"]["history_ref"], hash);
+        if world.is_none() {
+            // Contract line 101 permits disclosure of a historical account-ban outcome.
+            assert_eq!(item["request"]["operation"], "sanction.ban.account");
+            assert_eq!(item["assignment"]["route"], "global");
+            return Ok(());
+        }
         sqlx::query(
             "UPDATE admin_control_deliveries SET outcome='historical_replay' WHERE dispatch_ref=$1",
         )
@@ -1334,22 +1378,66 @@ mod tests {
             .is_none()
         );
         poll.commit().await?;
-        sqlx::query("UPDATE web_sessions SET sudo_until=clock_timestamp() WHERE account_id=$1")
-            .bind(actor.account)
-            .execute(pool)
-            .await?;
         assert!(matches!(
             issue(pool, make(actor, &hash), signing, &keys).await,
             Err(Error::Forbidden)
         ));
-        sqlx::query(
-            "UPDATE web_sessions SET sudo_until=clock_timestamp()+interval '14 minutes'
-             WHERE account_id=$1",
+        // Contract line 116 allows ordinary polling to disclose eligible replay bundles.
+        let mut earlier = evidence.clone();
+        earlier["signer_key_id"] = json!("secondary-control");
+        sign(&mut earlier, 0x45)?;
+        attest(
+            pool,
+            &keys,
+            "staging",
+            &serde_json::from_value(earlier.clone())?,
+            &wire_receipt,
         )
-        .bind(actor.account)
-        .execute(pool)
         .await?;
-        let continuation_ref = issue(pool, make(actor, &hash), signing, &keys).await?;
+        let earlier_hash = dispatch::fingerprint(&bytes(&earlier)?);
+        let earlier_ref = issue(pool, make(reader, &earlier_hash), signing, &keys).await?;
+        let continuation_ref = issue(pool, make(reader, &hash), signing, &keys).await?;
+        assert!(earlier_ref < continuation_ref);
+        {
+            use axum::{
+                body::{Body, to_bytes},
+                http::Request,
+            };
+            use oteryn_internal_api::guard::VerifiedClient;
+            use tower::ServiceExt;
+            let app = super::super::control_http::router_with_dispatch(
+                pool.clone(),
+                true,
+                vec![binding.clone()],
+                store::Phase2Allowlist::default(),
+                Some(std::sync::Arc::new(key_registry(now, true)?.1)),
+            )?;
+            let mut poll = Request::post("/internal/v1/admin-control/channel")
+                .header("content-type", "application/json")
+                .header(dispatch::HEADER, dispatch::CONTRACT)
+                .body(Body::from(
+                    json!({"agent_id":"agent-a","owner_epoch":10,"wait_seconds":0,"limit":1})
+                        .to_string(),
+                ))?;
+            poll.extensions_mut()
+                .insert(VerifiedClient::from_verified_tls13_http11(
+                    binding.identity.clone(),
+                ));
+            poll.extensions_mut().insert(
+                super::super::control_http::VerifiedAgent::from_verified_certificate_cn(
+                    "oteryn-admin-agent/agent-a",
+                )
+                .map_err(|_| Error::Forbidden)?,
+            );
+            let response = app.oneshot(poll).await?;
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let batch: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await?)?;
+            assert_eq!(
+                batch[0]["assignment"]["dispatch_ref"],
+                continuation_ref.to_string()
+            );
+        }
         let continuation_assignment = dispatch::delivery(pool, "staging", continuation_ref)
             .await?
             .ok_or(Error::Missing)?;
@@ -1390,11 +1478,11 @@ mod tests {
             pool: pool.clone(),
             identities: std::sync::Arc::new(oteryn_internal_api::guard::IdentityMap::new(vec![
                 oteryn_internal_api::guard::Binding {
-                    identity,
+                    identity: identity.clone(),
                     group: "staging".into(),
                 },
             ])?),
-            keys: std::sync::Arc::new(key_registry(now)?),
+            keys: std::sync::Arc::new(key_registry(now, false)?),
             disclosure: None,
             bare: None,
         };
@@ -1431,6 +1519,151 @@ mod tests {
         .fetch_one(pool)
         .await?;
         assert_eq!(frame_grants, 0);
+        // Contract lines 123 and 166 require a separate frame-bound grant after staging.
+        let mut frame = vectors[vector]["frame"].clone();
+        frame["dispatch_ref"] = json!(continuation_ref.to_string());
+        frame["request_id"] = json!(continuation_assignment.delivery_id);
+        frame["request_fingerprint"] = json!(continuation_assignment.request_fingerprint);
+        frame["recorded_at"] = json!(signing_time(now)?);
+        frame["payload"] = json!({"evidence":evidence,"receipt_base64url":wire_receipt});
+        let mut recovery = json!({
+            "contract":"oteryn.admin-disposition-recovery.v1",
+            "dispatch_ref":continuation_ref.to_string(),
+            "request_fingerprint":continuation_assignment.request_fingerprint,
+            "route":route,"disposition_id":frame["disposition_id"],
+            "body_sha256":dispatch::fingerprint(&bytes(&frame)?),
+            "attested_at":signing_time(now)?,"signer_key_id":"fixture-control","signature":"",
+        });
+        sign(&mut recovery, 0x44)?;
+        let submit = |router: axum::Router, body: Value| {
+            let identity = identity.clone();
+            async move {
+                use axum::{
+                    body::{Body, to_bytes},
+                    http::Request,
+                };
+                use tower::ServiceExt;
+                let mut request = Request::post("/internal/v1/admin-control/delivery-evidence")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bytes(&body)?))?;
+                request.extensions_mut().insert(
+                    oteryn_internal_api::guard::VerifiedClient::from_verified_tls13_http11(
+                        identity,
+                    ),
+                );
+                let response = router.oneshot(request).await?;
+                let status = response.status();
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 1024).await?)?;
+                Ok::<_, Box<dyn std::error::Error>>((status.as_u16(), body))
+            }
+        };
+        let router = recovery::evidence_router(control);
+        let exchange = json!({"kind":"recover_disposition","recovery":recovery,
+                              "publisher_agent_id":"agent-b","publishing_epoch":11});
+        assert_eq!(
+            submit(router.clone(), exchange.clone()).await?,
+            (200, json!({"status":"recorded"}))
+        );
+        let expiry_matches: bool = sqlx::query_scalar(
+            "SELECT p.expires_at=g.expires_at FROM admin_control_publisher_grants p
+             JOIN admin_control_replay_grants g USING (environment,dispatch_ref) WHERE p.dispatch_ref=$1",
+        ).bind(continuation_ref).fetch_one(pool).await?;
+        assert!(expiry_matches);
+        sqlx::query("DELETE FROM admin_control_ingress_continuations WHERE dispatch_ref=$1")
+            .bind(continuation_ref)
+            .execute(pool)
+            .await?;
+        let mut poll = pool.begin().await?;
+        assert!(
+            lookup(pool, &mut poll, &keys.1, &session, successor_poll())
+                .await?
+                .is_some()
+        );
+        poll.commit().await?;
+        assert_eq!(
+            submit(router.clone(), exchange.clone()).await?,
+            (200, json!({"status":"recorded"}))
+        );
+        sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
+            .bind(reader.account)
+            .execute(pool)
+            .await?;
+        assert_eq!(
+            submit(router.clone(), exchange.clone()).await?,
+            (
+                403,
+                json!({"error":{"code":"ADM_FORBIDDEN","retryable":false}})
+            )
+        );
+        let mut poll = pool.begin().await?;
+        assert!(
+            lookup(pool, &mut poll, &keys.1, &session, successor_poll())
+                .await?
+                .is_none()
+        );
+        poll.commit().await?;
+        sqlx::query("UPDATE admin_control_route_owners SET owner_epoch=12 WHERE route=$1")
+            .bind(&route)
+            .execute(pool)
+            .await?;
+        // Contract lines 213 and 225 require positive evidence of visible supersession.
+        assert_eq!(
+            submit(router.clone(), exchange).await?,
+            (
+                409,
+                json!({"error":{"code":"ADM_AGENT_SUPERSEDED","retryable":false}})
+            )
+        );
+        // Contract line 221 covers an attested receipt body whose hash does not verify.
+        let mut bad_hash = evidence.clone();
+        bad_hash["receipt_sha256"] = json!(dispatch::fingerprint(b"wrong receipt"));
+        sign(&mut bad_hash, 0x44)?;
+        assert_eq!(
+            submit(
+                router.clone(),
+                json!({"kind":"attest_receipt","evidence":bad_hash,
+                                               "receipt_base64url":wire_receipt})
+            )
+            .await?,
+            (
+                403,
+                json!({"error":{"code":"ADM_BAD_SIGNATURE","retryable":false}})
+            )
+        );
+        let mut unqualified = request.clone();
+        unqualified["operation"] = json!("world.unqualified");
+        sign(&mut unqualified, 0x11)?;
+        sqlx::query("UPDATE admin_control_requests SET operation='world.unqualified',canonical_envelope=$2,signature=$3 WHERE request_id=$1")
+            .bind(work).bind(signer::adm_x1_signing_bytes(&unqualified)?)
+            .bind(URL_SAFE_NO_PAD.decode(unqualified["signature"].as_str().ok_or(Error::Invalid)?)?)
+            .execute(pool).await?;
+        let unqualified_bytes = bytes(&unqualified)?;
+        sqlx::query(
+            "INSERT INTO admin_control_deliveries (environment,delivery_id,logical_request_id,admin_operation_id,
+             signed_request,request_fingerprint,mode,route,agent_id,owner_epoch,admission_generation,delivered_event_id)
+             SELECT 'staging',$1,$1,$1,$2,$3,'execute',$4,'agent-a',10,1,id FROM audit_log
+             WHERE request_id=$1 AND action='admin.control.transition'",
+        ).bind(work).bind(&unqualified_bytes).bind(dispatch::fingerprint(&unqualified_bytes))
+            .bind(&route).execute(pool).await?;
+        let mut unqualified_evidence = evidence.clone();
+        unqualified_evidence["original_request_fingerprint"] =
+            json!(dispatch::fingerprint(&bytes(&unqualified)?));
+        unqualified_evidence["intent_digest"] = json!(effect_command_digest(&unqualified)?);
+        sign(&mut unqualified_evidence, 0x44)?;
+        // Contract line 219 covers operations outside the qualified catalogue.
+        assert_eq!(
+            submit(
+                router,
+                json!({"kind":"attest_receipt","evidence":unqualified_evidence,
+                                        "receipt_base64url":wire_receipt})
+            )
+            .await?,
+            (
+                400,
+                json!({"error":{"code":"ADM_UNKNOWN_OPERATION","retryable":false}})
+            )
+        );
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_control_requests")
             .fetch_one(pool)
             .await?;

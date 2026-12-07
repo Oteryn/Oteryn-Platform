@@ -29,19 +29,17 @@ fn gpo0_recovery_reference_and_time_are_canonical() -> Result<(), Error> {
 }
 
 #[tokio::test]
-async fn gpo0_recovery_disabled_matches_existing_dispatcher()
--> Result<(), Box<dyn std::error::Error>> {
+async fn gpo0_recovery_flag_off_uses_contract_errors() -> Result<(), Box<dyn std::error::Error>> {
     use axum::{
         body::{Body, to_bytes},
         http::Request,
     };
     use tower::ServiceExt;
 
-    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
-    let router =
-        super::super::control_http::router(pool, false, Vec::new())?.merge(disabled_router());
+    let pool = PgPool::connect(&std::env::var("PORTAL_TEST_DATABASE_URL")?).await?;
+    let router = super::super::control_http::configured_router(pool)?;
     let mut responses = Vec::new();
-    for endpoint in ["results", "delivery-evidence"] {
+    for endpoint in ["results", "delivery-evidence", "delivery-dispositions"] {
         let response = router
             .clone()
             .oneshot(
@@ -56,7 +54,16 @@ async fn gpo0_recovery_disabled_matches_existing_dispatcher()
         ));
     }
     assert_eq!(responses[0].0, StatusCode::NOT_FOUND);
-    assert_eq!(responses[0], responses[1]);
+    assert!(responses[0].2.is_empty());
+    // Contract lines 213 and 223 require a JSON error on both new routes.
+    for (status, headers, body) in &responses[1..] {
+        assert_eq!(*status, StatusCode::NOT_FOUND);
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(
+            body.as_ref(),
+            br#"{"error":{"code":"ADM_CONTROL_MISSING","retryable":false}}"#
+        );
+    }
     Ok(())
 }
 
@@ -339,17 +346,17 @@ async fn gpo0_recovery_exchange_postgres() -> Result<(), Box<dyn std::error::Err
             epoch: 11,
         };
         let live_keys = keys(now, None, None)?;
-        assert!(publisher_grant_is_current(&mut tx, &delivery, &publisher, None, &live_keys).await?);
+        assert!(publisher_grant_is_current(&pool, &mut tx, &delivery, &publisher, None, &live_keys).await?);
         let changed_hash = dispatch::fingerprint(b"changed");
         publisher.body_sha256 = &changed_hash;
-        assert!(!publisher_grant_is_current(&mut tx, &delivery, &publisher, None, &live_keys).await?);
+        assert!(!publisher_grant_is_current(&pool, &mut tx, &delivery, &publisher, None, &live_keys).await?);
         publisher.body_sha256 = &statement.body_sha256;
         publisher.epoch = 10;
-        assert!(!publisher_grant_is_current(&mut tx, &delivery, &publisher, None, &live_keys).await?);
+        assert!(!publisher_grant_is_current(&pool, &mut tx, &delivery, &publisher, None, &live_keys).await?);
         publisher.epoch = 11;
         let revoked = keys(now, None, Some(now.unix_timestamp()))?;
         assert!(matches!(
-            publisher_grant_is_current(&mut tx, &delivery, &publisher, None, &revoked).await,
+            publisher_grant_is_current(&pool, &mut tx, &delivery, &publisher, None, &revoked).await,
             Err(Error::Untrusted)
         ));
         tx.commit().await?;

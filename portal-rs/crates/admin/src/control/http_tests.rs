@@ -2460,6 +2460,42 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
         );
         URL_SAFE_NO_PAD.encode(canonical::encode_wire(&proof).unwrap())
     };
+    // Contract line 229 treats both storage and audit failures as retryable.
+    for table in ["admin_control_results", "audit_log"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} ADD CONSTRAINT reject_test_write CHECK (false) NOT VALID"
+        )))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let failed = post_dispatch(
+            app.clone(),
+            "results",
+            receipt.clone(),
+            true,
+            Some((
+                "oteryn-admin-publication",
+                &publication(reference.to_string()),
+            )),
+        )
+        .await;
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json_body(failed).await,
+            json!({"error":{"code":"ADM_TARGET_UNAVAILABLE","retryable":true}})
+        );
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {table} DROP CONSTRAINT reject_test_write"
+        )))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let delivery = dispatch::delivery(&db.pool, "staging", reference)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(delivery.outcome.is_none());
+    }
     for (header, expected) in [
         ("invalid".into(), StatusCode::BAD_REQUEST),
         (publication(i64::MAX.to_string()), StatusCode::NOT_FOUND),

@@ -12,7 +12,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use oteryn_internal_api::guard::{self, Binding, Identity, IdentityMap, JsonRule, RoutePolicy};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Acquire, PgPool, Postgres, Transaction};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
@@ -268,16 +268,25 @@ pub(super) fn router_with_dispatch(
             .with_state(context);
         agents.push((binding.agent_id, routes));
     }
+    let dispositions_disabled = registry.is_none() || !enabled;
     let dispatch = Dispatch {
         enabled,
         agents: Arc::new(agents),
     };
-    Ok(Router::new()
+    let router = Router::new()
         .route(
             "/internal/v1/admin-control/{endpoint}",
             post(|| async { StatusCode::NOT_FOUND }),
         )
-        .layer(middleware::from_fn_with_state(dispatch, dispatch_peer)))
+        .layer(middleware::from_fn_with_state(dispatch, dispatch_peer));
+    Ok(if dispositions_disabled {
+        router.route(
+            "/internal/v1/admin-control/delivery-dispositions",
+            post(|| async { super::recovery::Error::Disabled }),
+        )
+    } else {
+        router
+    })
 }
 #[derive(Clone)]
 struct Dispatch {
@@ -516,22 +525,28 @@ async fn channel(
     if let (Some(registry), Some(negotiated)) = (&ctx.registry, &negotiated) {
         let reference = super::replay::lookup_ref(&headers, offered, p.wait_seconds, p.limit)
             .map_err(replay_http_error)?;
-        let pending = match reference {
-            Some(reference) => Some(reference),
-            None => super::replay::pending(
-                &mut tx,
-                &negotiated.admission.environment,
-                &p.agent_id,
-                p.owner_epoch,
-                negotiated.admission.admission_generation,
-            )
-            .await
-            .map_err(replay_http_error)?,
-        };
-        let item = match pending {
-            Some(id) => super::replay::lookup(
+        let mut after = 0;
+        let mut item = None;
+        loop {
+            let pending = match reference {
+                Some(reference) => Some(reference),
+                None => super::replay::pending(
+                    &mut tx,
+                    &negotiated.admission.environment,
+                    &p.agent_id,
+                    p.owner_epoch,
+                    negotiated.admission.admission_generation,
+                    after,
+                )
+                .await
+                .map_err(replay_http_error)?,
+            };
+            let Some(id) = pending else { break };
+            // Release request, dispatch and account locks before inspecting another replay.
+            let mut candidate = tx.begin().await?;
+            item = super::replay::lookup(
                 &ctx.pool,
-                &mut tx,
+                &mut candidate,
                 registry,
                 negotiated,
                 super::replay::Poll {
@@ -542,9 +557,14 @@ async fn channel(
                 },
             )
             .await
-            .map_err(replay_http_error)?,
-            None => None,
-        };
+            .map_err(replay_http_error)?;
+            if item.is_some() || reference.is_some() {
+                candidate.commit().await?;
+                break;
+            }
+            candidate.rollback().await?;
+            after = id;
+        }
         if item.is_some() || reference.is_some() {
             tx.commit().await?;
             return Ok(dispatch_items(item.into_iter()));
@@ -639,6 +659,9 @@ fn replay_http_error(error: super::recovery::Error) -> HttpError {
     use super::recovery::Error;
     match error {
         Error::Invalid => HttpError::invalid(),
+        Error::UnknownOperation => HttpError::unknown_operation(),
+        Error::Disabled => HttpError(StatusCode::NOT_FOUND, "ADM_CONTROL_MISSING"),
+        Error::Superseded => HttpError(StatusCode::CONFLICT, "ADM_AGENT_SUPERSEDED"),
         Error::Limit => HttpError::limit(),
         Error::Forbidden => HttpError::forbidden(),
         Error::Untrusted => HttpError::untrusted_signer(),
@@ -785,6 +808,29 @@ async fn results(
         return Err(HttpError::forbidden());
     }
     let publication = publication(&ctx, &headers)?;
+    let negotiated = publication.is_some()
+        || (ctx.registry.is_some()
+            && headers
+                .get(dispatch::HEADER)
+                .is_some_and(|value| value == dispatch::CONTRACT));
+    record_result(&ctx, headers, e, publication)
+        .await
+        .map_err(|error| {
+            if negotiated && error.0 == StatusCode::SERVICE_UNAVAILABLE && error.1 == "ADM_INTERNAL"
+            {
+                HttpError(StatusCode::SERVICE_UNAVAILABLE, "ADM_TARGET_UNAVAILABLE")
+            } else {
+                error
+            }
+        })
+}
+
+async fn record_result(
+    ctx: &Context,
+    headers: HeaderMap,
+    e: signer::ResultEnvelope,
+    publication: Option<(i64, dispatch::Publication)>,
+) -> Result<Json<Value>, HttpError> {
     let validity = if publication.is_none() {
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let (key, validity) = ctx
@@ -807,7 +853,7 @@ async fn results(
     ingress_lock(&mut tx, true).await?;
     let (request, epoch, delivery) = if let Some((reference, proof)) = &publication {
         let (request, row) =
-            authorize_publication(&mut tx, &ctx, *reference, proof, &e, &payload).await?;
+            authorize_publication(&mut tx, ctx, *reference, proof, &e, &payload).await?;
         (request, row.owner_epoch, Some(row))
     } else {
         lock_request(&mut tx, e.request_id).await?;
@@ -1123,7 +1169,7 @@ pub(super) mod tests;
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
     let enabled = store::Config::from_env().enabled;
     if !enabled {
-        return Ok(router(pool, false, Vec::new())?);
+        return Ok(router(pool, false, Vec::new())?.merge(super::recovery::disabled_router()));
     }
     let bindings = configured_bindings()?;
     let evidence = super::recovery::router(pool.clone(), &bindings)?;
@@ -1136,6 +1182,7 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     )?
     .merge(evidence))
 }
+
 pub(crate) fn configured_bindings() -> Result<Vec<AgentBinding>, Box<dyn std::error::Error>> {
     let config = std::env::var("PORTAL_ADMIN_CONTROL_AGENTS_JSON")?;
     let bindings: Vec<ConfiguredAgent> = serde_json::from_str(&config)?;
