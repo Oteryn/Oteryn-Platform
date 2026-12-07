@@ -5,6 +5,20 @@ use axum::extract::Path;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+pub(super) const RECEIPT_FRESHNESS: time::Duration = time::Duration::minutes(1);
+
+pub(super) fn receipt_fresh(completed: OffsetDateTime, now: OffsetDateTime) -> bool {
+    completed <= now && now - completed < RECEIPT_FRESHNESS
+}
+
+pub(super) fn receipt_remaining_ms(completed: OffsetDateTime, now: OffsetDateTime) -> Option<i64> {
+    if !receipt_fresh(completed, now) {
+        return None;
+    }
+    let remaining = (completed + RECEIPT_FRESHNESS - now).whole_milliseconds();
+    i64::try_from(remaining.max(1)).ok()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Report {
     Analytics(Analytics),
@@ -300,6 +314,8 @@ struct ReportPage {
     continuation: Option<Uuid>,
     last_update: Option<String>,
     table: Option<ResultTable>,
+    log_remaining_ms: Option<i64>,
+    logs: bool,
     alerts: bool,
     price: bool,
 }
@@ -431,6 +447,8 @@ async fn page<P: Permissions>(
         continuation: None,
         last_update: None,
         table: None,
+        log_remaining_ms: None,
+        logs: report == Report::Logs,
         alerts: report == Report::Alerts,
         price: report == Report::Analytics(Analytics::MarketPrice),
     };
@@ -459,6 +477,14 @@ async fn page<P: Permissions>(
                 })
                 .collect();
         }
+        record_console_inventory(
+            &console.pool,
+            actor,
+            "console-report-targets",
+            page.targets.len(),
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
         if !page.targets.is_empty() {
             let session = session.ok_or_else(|| Error::Denied.into_response())?;
             page.csrf = session
@@ -482,8 +508,15 @@ async fn page<P: Permissions>(
                     params,
                     value,
                     completed,
+                    ..
                 }) if report.matches_params(&params) => {
-                    page.apply_result(report, &params, &value, completed);
+                    page.apply_result(
+                        report,
+                        &params,
+                        &value,
+                        completed,
+                        OffsetDateTime::now_utc(),
+                    );
                     if page.table.is_some() {
                         super::record_console_view(
                             &console.pool,
@@ -494,6 +527,9 @@ async fn page<P: Permissions>(
                         )
                         .await
                         .map_err(|_| Error::Unavailable.into_response())?;
+                        if report == Report::Logs {
+                            page.expire_logs(completed, OffsetDateTime::now_utc());
+                        }
                         if report == Report::Alerts
                             && alert_cursor(&value).is_some()
                             && !page.csrf.is_empty()
@@ -514,6 +550,7 @@ pub(super) enum Phase2Result {
     Unavailable,
     Refused,
     Succeeded {
+        owner: Box<control::commands::ReceiptOwner>,
         target: control::Target,
         params: Value,
         value: Value,
@@ -528,6 +565,7 @@ impl ReportPage {
         params: &Value,
         value: &Value,
         completed: OffsetDateTime,
+        now: OffsetDateTime,
     ) {
         if report == Report::Metrics && params["metric"] != value["metric"] {
             self.state = "report-refused";
@@ -540,7 +578,18 @@ impl ReportPage {
                 .filter(|at| *at <= completed),
             _ => Some(completed),
         };
-        self.last_update = updated.and_then(|at| at.format(&Rfc3339).ok());
+        self.last_update =
+            updated.and_then(|at| at.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok());
+        self.table = None;
+        self.log_remaining_ms = None;
+        let Some(updated) = updated else {
+            self.state = "report-freshness-unknown";
+            return;
+        };
+        if !receipt_fresh(updated, now) {
+            self.state = "stale";
+            return;
+        }
         match ResultTable::new(report, value, self.lang) {
             Ok(mut table) => {
                 for key in ["from", "to"] {
@@ -551,19 +600,25 @@ impl ReportPage {
                         table.details.push((field_label(self.lang, key), utc));
                     }
                 }
-                self.state = match updated {
-                    _ if report == Report::Alerts && alert_cursor(value).is_some() => {
-                        "report-value-partial"
-                    }
-                    Some(at) if OffsetDateTime::now_utc() - at < time::Duration::minutes(1) => {
-                        "fresh"
-                    }
-                    Some(_) => "stale",
-                    None => "report-freshness-unknown",
+                self.state = if report == Report::Alerts && alert_cursor(value).is_some() {
+                    "report-value-partial"
+                } else {
+                    "fresh"
                 };
                 self.table = Some(table);
+                if report == Report::Logs {
+                    self.expire_logs(completed, now);
+                }
             }
             Err(_) => self.state = "report-refused",
+        }
+    }
+
+    fn expire_logs(&mut self, completed: OffsetDateTime, now: OffsetDateTime) {
+        self.log_remaining_ms = receipt_remaining_ms(completed, now);
+        if self.log_remaining_ms.is_none() {
+            self.state = "stale";
+            self.table = None;
         }
     }
 }
@@ -597,6 +652,7 @@ async fn submit<P: Permissions>(
             target,
             mut params,
             value,
+            completed,
             ..
         } = console
             .channel
@@ -606,6 +662,9 @@ async fn submit<P: Permissions>(
         else {
             return Err(Error::Unavailable.into_response());
         };
+        if !receipt_fresh(completed, OffsetDateTime::now_utc()) {
+            return Err(Error::Unavailable.into_response());
+        }
         let cursor = alert_cursor(&value).ok_or_else(|| Error::Invalid.into_response())?;
         params["cursor"] = json!(cursor);
         (target, params)

@@ -1806,6 +1806,56 @@
     ]
   },
   {
+    "template": "templates/admin/alert_triage.html",
+    "line": 21,
+    "action": "/console/monitoring/alerts",
+    "method": "POST",
+    "route_pattern": "/console/monitoring/alerts",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "lang",
+      "scope"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/alert_triage.html",
+    "line": 69,
+    "action": "/console/monitoring/alerts/ack",
+    "method": "POST",
+    "route_pattern": "/console/monitoring/alerts/ack",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "alert_id",
+      "lang",
+      "request"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/alert_triage.html",
+    "line": 87,
+    "action": "/console/monitoring/alerts",
+    "method": "POST",
+    "route_pattern": "/console/monitoring/alerts",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "lang",
+      "previous",
+      "scope"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/analytics.html",
     "line": 5,
     "action": "/admin/analytics",
@@ -2225,6 +2275,27 @@
     ]
   },
   {
+    "template": "templates/admin/economy_query_charts.html",
+    "line": 26,
+    "action": "/console/analytics/query-charts",
+    "method": "POST",
+    "route_pattern": "/console/analytics/query-charts",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "item_type_id",
+      "lang",
+      "npc_type_id",
+      "query",
+      "range",
+      "source",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/errors/detail.html",
     "line": 34,
     "action": "/admin/errors/{id}/resolve",
@@ -2343,7 +2414,7 @@
   },
   {
     "template": "templates/admin/game-report.html",
-    "line": 31,
+    "line": 32,
     "action": "/console/reports/{report}",
     "method": "POST",
     "route_pattern": "/console/reports/{report}",
@@ -2361,7 +2432,7 @@
   },
   {
     "template": "templates/admin/game-report.html",
-    "line": 85,
+    "line": 86,
     "action": "/console/reports/{report}",
     "method": "POST",
     "route_pattern": "/console/reports/{report}",
@@ -2767,6 +2838,22 @@
     ]
   },
   {
+    "template": "templates/admin/log_search.html",
+    "line": 22,
+    "action": "/console/monitoring/logs",
+    "method": "POST",
+    "route_pattern": "/console/monitoring/logs",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "lang",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/mail_outbox.html",
     "line": 36,
     "action": "/admin/mail-outbox",
@@ -2881,6 +2968,23 @@
     "fields": [
       "_csrf",
       "current_password"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/node_telemetry.html",
+    "line": 41,
+    "action": "/console/monitoring/nodes",
+    "method": "POST",
+    "route_pattern": "/console/monitoring/nodes",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "lang",
+      "metric",
+      "node"
     ],
     "buttons": [
       null

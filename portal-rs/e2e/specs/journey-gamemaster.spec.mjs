@@ -128,13 +128,16 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
       expect((await page.goto(`/console/dashboard?lang=${lang}`)).status()).toBe(200);
       const nav = page.locator('header nav.op-tabs');
       await expect(nav.locator('a')).toHaveText(lang === 'pl'
-        ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Światy i węzły', 'Polecenia gry', 'Analityka i monitoring', 'Stan katalogów światów']
-        : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Worlds and nodes', 'Game commands', 'Analytics and monitoring', 'World directory status']);
-      const links = nav.locator('a');
-      await expect(links.nth(4)).toHaveAttribute('href', `/${lang}/admin/console/worlds`);
-      await expect(links.nth(5)).toHaveAttribute('href', `/console/commands?lang=${lang}`);
-      await expect(links.nth(6)).toHaveAttribute('href', `/console/reports/gold_supply?lang=${lang}`);
-      await expect(links.last()).toHaveAttribute('href', `/admin/${lang}/world-directories`);
+        ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Dzienniki diagnostyczne', 'Obsługa alertów', 'Wykresy zapytań ekonomicznych', 'Analityka i monitoring', 'Dane dzienne świata', 'Światy i węzły', 'Polecenia gry', 'Stan katalogów światów']
+        : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Diagnostic logs', 'Alert triage', 'Economy query charts', 'Analytics and monitoring', 'World daily', 'Worlds and nodes', 'Game commands', 'World directory status']);
+      for (const [name, href] of [
+        [lang === 'pl' ? 'Światy i węzły' : 'Worlds and nodes', `/${lang}/admin/console/worlds`],
+        [lang === 'pl' ? 'Polecenia gry' : 'Game commands', `/console/commands?lang=${lang}`],
+        [lang === 'pl' ? 'Analityka i monitoring' : 'Analytics and monitoring', `/console/reports/gold_supply?lang=${lang}`],
+        [lang === 'pl' ? 'Stan katalogów światów' : 'World directory status', `/admin/${lang}/world-directories`],
+      ]) {
+        await expect(nav.getByRole('link', { name, exact: true })).toHaveAttribute('href', href);
+      }
       for (const op of operations) {
         await nav.locator(`a[href="/console/${op.path}?lang=${lang}"]`).click();
         const selection = page.locator('main form[method="get"]');

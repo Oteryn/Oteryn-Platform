@@ -616,20 +616,30 @@ impl Store {
         if let Some(owner) = owner
             && request.request_id == input.request_id
         {
-            sqlx::query(
-                "INSERT INTO audit_log(actor,action,target,before,after,request_id)
-                 SELECT $1,'admin.control.phase2.routed',$2,'null',$3,$4
-                 WHERE NOT EXISTS (SELECT 1 FROM audit_log WHERE request_id=$4
-                                   AND action='admin.control.phase2.routed')",
-            )
-            .bind(input.actor)
-            .bind(&owner.agent_id)
-            .bind(serde_json::json!({"owner_epoch": owner.owner_epoch.to_string()}))
-            .bind(request.request_id)
-            .execute(&mut **tx)
-            .await?;
+            Self::bind_phase2_route(tx, &request, &owner.agent_id, owner.owner_epoch).await?;
         }
         Ok(request)
+    }
+
+    pub(crate) async fn bind_phase2_route(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        request: &Request,
+        agent: &str,
+        epoch: i64,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+             SELECT $1,'admin.control.phase2.routed',$2,'null',$3,$4
+             WHERE NOT EXISTS (SELECT 1 FROM audit_log WHERE request_id=$4
+                               AND action='admin.control.phase2.routed')",
+        )
+        .bind(request.actor)
+        .bind(agent)
+        .bind(serde_json::json!({"owner_epoch": epoch.to_string()}))
+        .bind(request.request_id)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
     }
 
     pub async fn enqueue(&self, input: &NewRequest) -> Result<Request, Error> {
@@ -958,6 +968,11 @@ impl Store {
                                     OR newer.served_nodes && other.served_nodes)))
                     )
                 )
+                AND (r.operation<>'ops.alerts.ack' OR NOT EXISTS (
+                    SELECT 1 FROM audit_log routed WHERE routed.request_id=r.request_id
+                      AND routed.action='admin.control.phase2.routed'
+                      AND (routed.target<>a.agent_id OR routed.after->>'owner_epoch'<>a.owner_epoch::text)
+                ))
                 AND ((r.target->>'world_id') IS NULL OR r.target->>'world_id'=ANY(a.served_worlds))
                 AND ((r.target->>'node_id') IS NULL OR r.target->>'node_id'=ANY(a.served_nodes))
                 AND NOT EXISTS (SELECT 1 FROM admin_control_agents other

@@ -206,6 +206,122 @@
   },
   {
     "crate": "admin",
+    "route": "/console/monitoring/nodes",
+    "actor": "game_master_senior",
+    "method": "GET",
+    "status": 200,
+    "reason": "Authorized Game console view",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/console/monitoring/logs",
+    "actor": "game_master_senior",
+    "method": "GET",
+    "status": 200,
+    "reason": "Authorized Game console view",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/console/monitoring/logs.js",
+    "actor": "game_master_senior",
+    "method": "GET",
+    "status": 200,
+    "reason": "Authorized Game console view",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/console/monitoring/alerts",
+    "actor": "game_master_senior",
+    "method": "GET",
+    "status": 200,
+    "reason": "Authorized Game console view",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/console/analytics/query-charts",
+    "actor": "game_master_senior",
+    "method": "GET",
+    "status": 200,
+    "reason": "Authorized Game console view",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/console/worlds/daily",
+    "actor": "game_master_senior",
+    "method": "GET",
+    "status": 503,
+    "reason": "World Daily publication is cold in this profile",
+    "additionalChecks": [
+      {
+        "actor": "staff",
+        "method": "GET",
+        "status": 403,
+        "reason": "Platform-only staff lack the Game read permission"
+      },
+      {
+        "actor": "game_master_senior",
+        "method": "HEAD",
+        "status": 503,
+        "reason": "Authorized HEAD uses the cold World Daily projection status"
+      },
+      {
+        "actor": "staff",
+        "method": "HEAD",
+        "status": 403,
+        "reason": "HEAD requires the Game world read permission"
+      }
+    ]
+  },
+  {
+    "crate": "admin",
+    "route": "/console/monitoring/alerts/ack",
+    "actor": "game_master_senior",
+    "method": "POST",
+    "status": 403,
+    "reason": "Alert acknowledgment requires session-bound CSRF and the Game write grant"
+  },
+  {
+    "crate": "admin",
     "route": "/admin/control/step-up",
     "actor": "staff",
     "method": "GET",

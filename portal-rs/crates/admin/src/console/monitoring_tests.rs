@@ -26,7 +26,7 @@ fn report_i18n_keys_have_parity_and_resolve() -> TestResult {
         resource
             .lines()
             .filter_map(|line| line.split_once(" =").map(|(key, _)| key))
-            .filter(|key| key.starts_with("report-"))
+            .filter(|key| key.starts_with("report-") || key.starts_with("adm3-"))
             .collect()
     }
     let en = keys(include_str!("en.ftl"));
@@ -263,20 +263,70 @@ fn report_alert_cursor_marks_partial_and_uses_post_continuation() -> TestResult 
         continuation: Some(Uuid::now_v7()),
         last_update: None,
         table: None,
+        log_remaining_ms: None,
+        logs: false,
         alerts: true,
         price: false,
     };
     value["next_cursor"] = json!("opaque&cursor");
     let now = OffsetDateTime::now_utc();
-    page.apply_result(report, &fixture["request"]["params"], &value, now);
+    page.apply_result(report, &fixture["request"]["params"], &value, now, now);
     assert_eq!(page.state, "report-value-partial");
     let html = page.render()?;
     assert!(html.contains("name=\"continuation\""));
     assert!(html.contains("method=\"post\""));
     assert!(!html.contains("opaque&cursor"));
     value["next_cursor"] = Value::Null;
-    page.apply_result(report, &fixture["request"]["params"], &value, now);
+    page.apply_result(report, &fixture["request"]["params"], &value, now, now);
     assert_eq!(page.state, "fresh");
+    Ok(())
+}
+
+#[test]
+fn legacy_log_poll_rechecks_server_deadline() -> TestResult {
+    let report = Report::Logs;
+    let fixture = fixture(report, true)?;
+    let mut page = ReportPage {
+        lang: "en",
+        title: "Logs".into(),
+        path: report.path(),
+        nav: vec![],
+        reports: vec![],
+        state: "unavailable",
+        targets: vec![],
+        filters: &[],
+        ranges: &[],
+        csrf: "fixture".into(),
+        poll: Some("/console/reports/logs".into()),
+        continuation: None,
+        last_update: None,
+        table: None,
+        log_remaining_ms: None,
+        logs: true,
+        alerts: false,
+        price: false,
+    };
+    let completed = OffsetDateTime::UNIX_EPOCH;
+    let params = &fixture["request"]["params"];
+    let result = &fixture["result"];
+    let deadline = completed + RECEIPT_FRESHNESS;
+    page.apply_result(
+        report,
+        params,
+        result,
+        completed,
+        deadline - time::Duration::milliseconds(10),
+    );
+    let fresh = page.render()?;
+    assert!(fresh.contains(r#"data-remaining-ms="10""#));
+    assert!(fresh.contains("queue_full"));
+    for now in [deadline, deadline + time::Duration::seconds(1)] {
+        page.apply_result(report, params, result, completed, now);
+        let stale = page.render()?;
+        assert_eq!(page.state, "stale");
+        assert!(!stale.contains("queue_full"));
+        assert!(stale.contains("1970-01-01T00:00:00Z"));
+    }
     Ok(())
 }
 
@@ -393,6 +443,7 @@ async fn postgres_report_unscoped_alert_delivery_view_audit_and_handover() -> Te
         "completed_at":OffsetDateTime::now_utc().format(&Rfc3339)?,
         "agent_id":"worker","agent_build":"test","signature":"",
     }))?;
+    let signed_completion = receipt.completed_at.clone().ok_or("missing completion")?;
     receipt.signature = URL_SAFE_NO_PAD.encode(
         result_key
             .sign(&signer::adm_x1_signing_bytes(&receipt)?)
@@ -439,6 +490,50 @@ async fn postgres_report_unscoped_alert_delivery_view_audit_and_handover() -> Te
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(count, 2);
+
+    let triage = super::super::alert_triage::routes(Console {
+        enabled: true,
+        pool: db.pool.clone(),
+        channel: channel.clone(),
+        permissions: ReportGrants(Permission::GameOpsRead),
+    })
+    .layer(axum::middleware::from_fn_with_state(
+        oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        oteryn_web::session::middleware,
+    ))
+    .layer(Extension(actor));
+    let response = triage
+        .oneshot(Request::get("/console/monitoring/alerts?lang=en").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log
+         WHERE actor=$1 AND action='console.viewed' AND target='adm3-c-alert-scopes'",
+    )
+    .bind(actor.account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(listed, 1);
+
+    let disabled = super::super::alert_triage::routes(Console {
+        enabled: true,
+        pool: db.pool.clone(),
+        channel: StoredChannel::with_phase2_test_config(
+            db.pool.clone(),
+            control::Phase2Allowlist::default(),
+        ),
+        permissions: ReportGrants(Permission::GameOpsRead),
+    })
+    .layer(Extension(actor));
+    let response = disabled
+        .oneshot(Request::get("/console/monitoring/alerts?lang=en").body(Body::empty())?)
+        .await?;
+    let body = to_bytes(response.into_body(), 100_000).await?;
+    let html = std::str::from_utf8(&body)?;
+    assert!(html.contains(">Unavailable<"));
+    assert!(html.contains(&format!(r#"<time datetime="{signed_completion}">"#)));
+    assert!(!html.contains("name=\"previous\""));
+    assert!(!html.contains("<table"));
 
     let node_binding = crate::control_http::AgentBinding {
         agent_id: "node-worker".into(),

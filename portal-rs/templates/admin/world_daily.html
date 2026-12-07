@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.t("adm3-f-title") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<header class="op-panel op-stack">
+  {% let panel_links = nav %}
+  {% let panel_label = self.t("report-console") %}
+  {% let panel_name = "gm" %}
+  {% include "components/panel-navigation.html" %}
+</header>
+<main class="op-panel op-stack">
+  <h1>{{ self.t("adm3-f-title") }}</h1>
+  {% if worlds.len() > 1 %}
+  <nav aria-label="{{ self.t("worlds") }}">
+    <ul>
+      {% for id in worlds %}
+      <li><a href="?lang={{ lang }}&amp;world={{ id }}"{% if self.selected(id) %} aria-current="page"{% endif %}>{{ id }}</a></li>
+      {% endfor %}
+    </ul>
+  </nav>
+  {% endif %}
+  {% if let Some(data) = daily %}
+  <h2>{{ data.world }}</h2>
+  <section class="op-card op-stack">
+    <h3>{{ self.t("adm3-f-current") }}</h3>
+    <dl>
+      <dt>{{ self.t("adm3-f-creature") }}</dt><dd>{{ data.current.creature }}</dd>
+      <dt>{{ self.t("adm3-f-boss") }}</dt><dd>{{ data.current.boss }}</dd>
+      <dt>{{ self.t("adm3-f-interval") }}</dt><dd>{{ self.timestamp(&data.current.from) }} – {{ self.timestamp(&data.current.until) }}</dd>
+    </dl>
+  </section>
+  <section class="op-card op-stack">
+    <h3>{{ self.t("adm3-f-history") }}</h3>
+    <p>{{ self.t("adm3-f-coverage") }} {{ self.timestamp(&data.history_complete_from) }}</p>
+    <ul>
+      {% for boost in data.history %}
+      <li>{{ self.t("adm3-f-creature") }} {{ boost.creature }} · {{ self.t("adm3-f-boss") }} {{ boost.boss }} · {{ self.timestamp(&boost.from) }} – {{ self.timestamp(&boost.until) }}</li>
+      {% else %}
+      <li>{{ self.t("adm3-f-no-history") }}</li>
+      {% endfor %}
+    </ul>
+  </section>
+  <section class="op-card op-stack">
+    <h3>{{ self.t("adm3-f-raids") }}</h3>
+    <ul>
+      {% for raid in data.raids %}
+      <li>
+        <strong>{{ raid.name }}</strong> · {{ self.raid_state(raid.state.as_str()) }}
+        <dl>
+          <dt>{{ self.t("adm3-f-start") }}</dt><dd>{{ self.timestamp(&raid.started_at) }}</dd>
+          <dt>{{ self.t("adm3-f-slot") }}</dt>
+          <dd>{% if let Some(slot) = raid.scheduled_at %}{{ self.timestamp(slot) }}{% else %}{{ self.t("adm3-f-unknown-slot") }}{% endif %}</dd>
+        </dl>
+      </li>
+      {% else %}
+      <li>{{ self.t("adm3-f-no-raids") }}</li>
+      {% endfor %}
+    </ul>
+  </section>
+  {% else %}
+  <section class="op-card op-stack">
+    <p>{{ self.t("adm3-f-unavailable") }}</p>
+    {% if let Some(at) = last_update %}
+    <p>{{ self.t("adm3-f-last-update") }} <time datetime="{{ at }}">{{ at }}</time></p>
+    {% endif %}
+  </section>
+  {% endif %}
+</main>
+</body>
+</html>

@@ -21,15 +21,18 @@ mod remediation;
 mod stored;
 mod typed_command;
 pub use stored::StoredChannel;
+mod alert_triage;
 mod alerts;
 mod analytics;
 mod character_creation;
 mod dashboard;
 mod database;
+mod economy_query_charts;
 pub(crate) mod integrity;
 mod integrity_rules;
 mod monitoring;
 mod nodes;
+mod world_daily;
 mod world_ops;
 mod worlds;
 
@@ -458,13 +461,50 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     Ok(router.route_layer(axum::middleware::from_fn(locale::response_language)))
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
+    let world_daily = world_daily::routes(pool.clone(), enabled);
     let world_ops = world_ops::routes(enabled, pool.clone(), &channel);
     let integrity = integrity::routes(pool.clone(), enabled);
     let commands = commands::routes(enabled, &channel);
     let capabilities = capabilities::routes(enabled, channel.commands(enabled));
     let live_worlds = stored::live_worlds::routes(enabled, pool.clone(), channel.clone());
     let rules = integrity_rules::routes(pool.clone(), enabled);
+    let logs = log_search::routes(Console {
+        enabled,
+        permissions: PgPermissions {
+            pool: pool.clone(),
+            accounts: web::PortalIdentity::configured(pool.clone()),
+        },
+        channel: channel.clone(),
+        pool: pool.clone(),
+    });
+    let alert_triage = alert_triage::routes(Console {
+        enabled,
+        permissions: PgPermissions {
+            pool: pool.clone(),
+            accounts: web::PortalIdentity::configured(pool.clone()),
+        },
+        channel: channel.clone(),
+        pool: pool.clone(),
+    });
     let reports = monitoring::routes(Console {
+        enabled,
+        permissions: PgPermissions {
+            pool: pool.clone(),
+            accounts: web::PortalIdentity::configured(pool.clone()),
+        },
+        channel: channel.clone(),
+        pool: pool.clone(),
+    });
+    let node_telemetry = node_telemetry::routes(Console {
+        enabled,
+        permissions: PgPermissions {
+            pool: pool.clone(),
+            accounts: web::PortalIdentity::configured(pool.clone()),
+        },
+        channel: channel.clone(),
+        pool: pool.clone(),
+    });
+    let query_charts = economy_query_charts::routes(Console {
         enabled,
         permissions: PgPermissions {
             pool: pool.clone(),
@@ -486,7 +526,12 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
     .merge(commands)
     .merge(live_worlds)
     .merge(reports)
+    .merge(node_telemetry)
+    .merge(logs)
+    .merge(alert_triage)
+    .merge(query_charts)
     .merge(capabilities)
+    .merge(world_daily)
     .merge(world_ops)
     .merge(rules)
 }
@@ -499,7 +544,7 @@ pub(crate) fn command_view_test_routes(service: crate::control::commands::Comman
     )
 }
 
-async fn navigation<P: Permissions>(
+async fn section_navigation<P: Permissions>(
     permissions: &P,
     context: CheckContext,
     language: &str,
@@ -519,6 +564,38 @@ async fn navigation<P: Permissions>(
     registry.links(Panel::Gm, language, |_| true)
 }
 
+async fn navigation<P: Permissions>(
+    permissions: &P,
+    context: CheckContext,
+    language: &str,
+) -> Vec<panels::Link> {
+    let mut links = section_navigation(permissions, context, language).await;
+    links.extend(node_telemetry::link(permissions, context, language).await);
+    links.extend(log_search::link(permissions, context, language).await);
+    links.extend(alert_triage::link(permissions, context, language).await);
+    if permissions
+        .check_report(context, economy_query_charts::PERMISSION)
+        .await
+        .is_ok()
+    {
+        links.push(panels::Link {
+            label: text(language, "adm3-d-title"),
+            url: format!("{}?lang={language}", economy_query_charts::PATH),
+        });
+    }
+    if let Some(link) = monitoring::links(permissions, context, language)
+        .await
+        .into_iter()
+        .next()
+    {
+        links.push(panels::Link {
+            label: text(language, "report-navigation"),
+            ..link
+        });
+    }
+    world_daily::with_link(links, permissions, context, language).await
+}
+
 async fn landing<P: Permissions, C: Channel>(
     State(s): State<Arc<Console<P, C>>>,
     Extension(context): Extension<CheckContext>,
@@ -531,20 +608,12 @@ async fn landing<P: Permissions, C: Channel>(
     }
     q.validate()?;
     s.permissions.navigation(context).await?;
-    let links = navigation(
-        &s.permissions,
-        context,
-        lang(&headers, chrome.as_deref(), &q),
-    )
-    .await;
+    let language = lang(&headers, chrome.as_deref(), &q);
+    let links = section_navigation(&s.permissions, context, language).await;
     if links.is_empty()
-        && let Some(report) = monitoring::links(
-            &s.permissions,
-            context,
-            lang(&headers, chrome.as_deref(), &q),
-        )
-        .await
-        .first()
+        && let Some(report) = monitoring::links(&s.permissions, context, language)
+            .await
+            .first()
     {
         return Ok(Redirect::to(&report.url).into_response());
     }
@@ -682,6 +751,26 @@ pub(super) async fn record_console_view(
     .await?;
     Ok(tx.commit().await?)
 }
+async fn record_console_inventory(
+    pool: &PgPool,
+    actor: CheckContext,
+    view: &str,
+    count: usize,
+) -> Result<(), Error> {
+    if count != 0 {
+        record_console_view(
+            pool,
+            actor,
+            Uuid::now_v7(),
+            view,
+            serde_json::json!({ "selector_count": count }),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    }
+    Ok(())
+}
+
 fn connected(view: &AgentView, op: Operation, now: SystemTime) -> bool {
     view.owner_epoch > 0
         && view.current_owner
@@ -980,16 +1069,6 @@ async fn render<P: Permissions, C: Channel>(
             label: text(language, "commands-title"),
         });
     }
-    if let Some(link) = monitoring::links(&s.permissions, context, language)
-        .await
-        .into_iter()
-        .next()
-    {
-        nav.push(panels::Link {
-            label: text(language, "report-navigation"),
-            ..link
-        });
-    }
     if s.permissions
         .check(context, Operation::Worlds)
         .await
@@ -1202,3 +1281,6 @@ async fn submit<P: Permissions, C: Channel>(
 mod tests;
 
 pub mod enforcement;
+
+mod log_search;
+mod node_telemetry;

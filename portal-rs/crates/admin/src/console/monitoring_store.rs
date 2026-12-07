@@ -129,6 +129,19 @@ impl StoredChannel {
         target: control::Target,
         params: Value,
     ) -> Result<Uuid, Error> {
+        self.submit_phase2_with_grants(actor, session, operation, target, params, &[])
+            .await
+    }
+
+    pub(in crate::console) async fn submit_phase2_with_grants(
+        &self,
+        actor: CheckContext,
+        session: &BrowserSession,
+        operation: &str,
+        target: control::Target,
+        params: Value,
+        grants: &[Permission],
+    ) -> Result<Uuid, Error> {
         if !control::commands::panel_operation_supported(operation) {
             return Err(Error::Unavailable);
         }
@@ -161,6 +174,7 @@ impl StoredChannel {
             QuerySpec {
                 operation,
                 permission: definition.permission,
+                grants,
                 target,
                 params,
                 risk,
@@ -225,6 +239,10 @@ impl StoredChannel {
                     return Ok(Phase2Result::Refused);
                 };
                 Ok(Phase2Result::Succeeded {
+                    owner: Box::new(control::commands::ReceiptOwner {
+                        agent_id: owner.agent_id,
+                        owner_epoch: owner.owner_epoch,
+                    }),
                     target: request.target.0,
                     params: request.params,
                     value: receipt.result.0,

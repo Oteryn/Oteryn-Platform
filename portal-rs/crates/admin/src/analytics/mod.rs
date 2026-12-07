@@ -177,7 +177,17 @@ async fn ingest(
     if authority != &s.store.authority {
         return guard::failure(StatusCode::UNAUTHORIZED);
     }
-    match s.store.ingest(message, &raw, now).await {
+    let outcome = s.store.ingest(message, &raw, now).await;
+    if let Some((envelopes, bytes)) = accepted_volume(&outcome, raw.len()) {
+        tracing::info!(
+            target: "admin_analytics_volume",
+            operation,
+            accepted_envelopes = envelopes,
+            accepted_body_bytes = bytes,
+            "admin analytics envelope accepted"
+        );
+    }
+    match outcome {
         Ok("accepted") => (
             [(header::CONTENT_TYPE, "application/json")],
             "{\"contract_version\":1,\"result\":\"accepted\"}",
@@ -201,6 +211,14 @@ async fn ingest(
         Err(_) => guard::failure(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
+// Count accepted deliveries, including idempotent retries, at their actual body size.
+fn accepted_volume(
+    outcome: &Result<&'static str, store::Error>,
+    body_bytes: usize,
+) -> Option<(u64, usize)> {
+    matches!(outcome, Ok("accepted")).then_some((1, body_bytes))
+}
+
 /// Startup status of the purpose-bound ingestion route.
 #[derive(Clone, Copy, Debug)]
 pub struct IngestAvailability(pub(crate) bool);
