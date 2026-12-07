@@ -17,7 +17,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey};
 use oteryn_web::session::BrowserSession;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Acquire, PgPool, Postgres, Transaction};
 use std::{future::Future, sync::Arc};
 use uuid::Uuid;
 
@@ -203,18 +203,23 @@ pub fn configured_router(
     pool: PgPool,
     backend: impl Backend,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    if std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() != Ok("true") {
-        return Ok(Router::new());
-    }
-    router(pool, backend)
+    configured_router_from(pool, backend, &|key| std::env::var(key).ok())
 }
 
-fn router<B: Backend>(pool: PgPool, backend: B) -> Result<Router, Box<dyn std::error::Error>> {
+/// Build the enforcement router using the supplied configuration lookup.
+pub fn configured_router_from(
+    pool: PgPool,
+    backend: impl Backend,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Router, Box<dyn std::error::Error>> {
+    if lookup("OTERYN_ADMIN_CONSOLE").as_deref() != Some("true") {
+        return Ok(Router::new());
+    }
     let state = Arc::new(Browser {
         backend,
         auth: crate::rbac::Authorizer::new(
             pool.clone(),
-            web::PortalIdentity::configured(pool.clone()),
+            web::PortalIdentity::configured_from(pool.clone(), lookup),
         )
         .with_game_flags(GamePermissionFlags {
             enabled: true,
@@ -223,14 +228,14 @@ fn router<B: Backend>(pool: PgPool, backend: B) -> Result<Router, Box<dyn std::e
         pool: pool.clone(),
     });
     let reads = Router::new()
-        .route(PATH, get(dossier::<B>))
+        .route(PATH, get(dossier))
         .with_state(state.clone());
     let writes = Router::new()
-        .route(PATH, post(submit::<B>))
-        .route(STEP_PATH, post(step_up::<B>))
+        .route(PATH, post(submit))
+        .route(STEP_PATH, post(step_up))
         .layer(DefaultBodyLimit::max(4096))
         .with_state(state);
-    web::configured_guard(reads.merge(writes), pool, Permission::Access)
+    web::configured_guard_from(reads.merge(writes), pool, Permission::Access, lookup)
 }
 
 #[derive(Default, Deserialize)]
@@ -574,6 +579,9 @@ async fn submit<B: Backend>(
 
         let mut tx = state.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
+        if !enforcement_step_up::confirmed(&mut tx, &session, actor.account).await? {
+            return Err(Error::StepUp);
+        }
         let candidate = state.backend.candidate_account(&mut tx, character).await?;
         let resources = state.clone();
         crate::rbac::authorize_mutation_with_resources_domain(
@@ -611,10 +619,15 @@ async fn submit<B: Backend>(
             .verifying_key()
             .verify_strict(claim.bytes().as_bytes(), &proof)
             .map_err(|_| Error::Conflict)?;
-        state
+        // A publication timeout aborts the current PostgreSQL transaction
+        // scope. Keep the authorization locks outside the savepoint so we
+        // can still check whether the step-up expired during that wait.
+        let mut submission = tx.begin().await?;
+        crate::rbac::mutation_budget(&mut submission).await?;
+        let result = state
             .backend
             .submit(
-                &mut tx,
+                &mut submission,
                 &target,
                 Decision {
                     actor: actor.account,
@@ -626,11 +639,17 @@ async fn submit<B: Backend>(
                     reason: form.reason,
                 },
             )
-            .await?;
+            .await;
+        match result {
+            Ok(()) => submission.commit().await?,
+            Err(Error::Unavailable) => submission.rollback().await?,
+            Err(error) => return Err(error),
+        }
         state.auth.session_in(&mut tx, actor).await?;
         if !enforcement_step_up::confirmed(&mut tx, &session, actor.account).await? {
             return Err(Error::StepUp);
         }
+        result?;
         tx.commit().await?;
         Ok(Redirect::to(&location(&query.lang, character)))
     }

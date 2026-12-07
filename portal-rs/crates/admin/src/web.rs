@@ -1595,7 +1595,11 @@ async fn page<I: StaffSession, A: AccountStateReader>(
                 enabled: true,
                 deploy: false,
             });
-        for &(_, _, permission, _) in crate::rbac::GM_PANEL_SECTIONS {
+        let console_permissions = crate::rbac::GM_PANEL_SECTIONS
+            .iter()
+            .map(|section| section.2)
+            .chain([Permission::GameAnalyticsRead, Permission::GameOpsLogsRead]);
+        for permission in console_permissions {
             if game_auth.check(context, permission).await.is_ok() {
                 registry.register(
                     true,

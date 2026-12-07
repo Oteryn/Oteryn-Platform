@@ -559,7 +559,7 @@ fn adm_x1_game_golden_envelopes() {
 fn adm_x1_game_phase_2_vectors() {
     use super::super::{
         catalog::{ECONOMY_QUERIES, GAME_OPERATIONS},
-        result_schema::{valid_payload, valid_success},
+        result_schema::{valid_operation_result, valid_payload, valid_success},
     };
     use std::collections::BTreeSet;
 
@@ -622,6 +622,19 @@ fn adm_x1_game_phase_2_vectors() {
             expected,
             "{name}"
         );
+        assert_eq!(
+            valid_operation_result(operation.name, version, &request.params.0, result),
+            expected,
+            "{name}"
+        );
+        if query_id.is_some() {
+            assert!(!valid_operation_result(
+                operation.name,
+                version,
+                &json!({}),
+                result
+            ));
+        }
         let mut changed = result.clone();
         changed["fixture_extra_member"] = json!(true);
         assert!(!valid_success(operation.name, version, &changed), "{name}");

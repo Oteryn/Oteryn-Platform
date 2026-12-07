@@ -5,6 +5,7 @@
 //! Canonicalisation, signing, operation schemas and HTTP belong to later packets.
 pub mod canonical;
 pub mod catalog;
+pub(crate) mod commands;
 #[path = "http.rs"]
 pub mod control_http;
 pub mod controls;

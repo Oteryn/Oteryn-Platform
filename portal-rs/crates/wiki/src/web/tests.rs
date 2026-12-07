@@ -1933,11 +1933,28 @@ async fn wiki_article_footer_follows_published_translation_slug() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_LANGUAGE], saved);
-        assert!(
-            body(response)
-                .await
-                .contains(&format!(r#"<html lang="{saved}""#))
-        );
+        let html = body(response).await;
+        assert!(html.contains(&format!(r#"<html lang="{saved}""#)));
+        assert!(html.contains(&format!(
+            r#"<link rel="canonical" href="/{saved}/wiki/articles/{slug}">"#
+        )));
+    }
+    for (alias, canonical) in [
+        ("/wiki", "/pl/wiki"),
+        (
+            "/wiki/search?q=Guide&page=2",
+            "/pl/wiki/search?q=Guide&#38;page=2",
+        ),
+    ] {
+        for path in [alias.to_owned(), format!("/pl{alias}")] {
+            let response = get(app.clone(), &path).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(
+                body(response)
+                    .await
+                    .contains(&format!(r#"<link rel="canonical" href="{canonical}">"#))
+            );
+        }
     }
     let legacy = |path| {
         Request::get(path)
@@ -2096,5 +2113,25 @@ async fn postgres_staff_refuses_second_published_binding() {
         .status(),
         StatusCode::SEE_OTHER
     );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn postgres_wiki_reserves_fixed_legacy_aliases_for_new_editions() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("disposable PostgreSQL");
+    let repo = db.repo();
+    let actor = db.context();
+    for slug in ["search", "calculators", "places"]
+        .into_iter()
+        .chain(domain::ENTITY_KINDS)
+    {
+        let mut articles = input();
+        articles[0].slug = slug.into();
+        assert!(matches!(
+            repo.create(actor, &articles, None, "Guide").await,
+            Err(Error::Conflict)
+        ));
+    }
     db.close().await;
 }

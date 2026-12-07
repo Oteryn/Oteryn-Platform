@@ -602,3 +602,87 @@ async fn postgres_market_evidence_freshness_binding_and_flags() -> TestResult {
     }
     db.close().await
 }
+
+#[tokio::test]
+async fn postgres_inventory_custom_price_without_public_catalogue_match() -> TestResult {
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let mut conn = db.pool.acquire().await?;
+    for world_enabled in [true, false] {
+        let sources = view::ViewPrices {
+            world_enabled,
+            bazaar_enabled: false,
+            custom: "Player-entered price".into(),
+            npc: String::new(),
+            bazaar: String::new(),
+        };
+        let quote = sources
+            .inventory(
+                &mut conn,
+                Uuid::now_v7(),
+                "item:ruby",
+                "missing-revision",
+                &Selection::Custom { unit_gold: 12 },
+            )
+            .await
+            .ok_or("missing player quote")?;
+        assert_eq!(quote.unit_gold, 12);
+        assert_eq!(quote.provenance, "Player-entered price");
+    }
+    drop(conn);
+    db.close().await
+}
+
+#[test]
+fn qualified_price_provenance() -> TestResult {
+    use time::{Date, Month};
+    let sources = view::ViewPrices {
+        world_enabled: true,
+        bazaar_enabled: true,
+        custom: "Player-entered price".into(),
+        npc: "NPC offer".into(),
+        bazaar: "Settled Bazaar gold sales".into(),
+    };
+    let custom = sources.custom_quote(0).ok_or("missing player quote")?;
+    assert_eq!(custom.unit_gold, 0);
+    assert_eq!(custom.provenance, "Player-entered price");
+
+    let (npc, service, mut item) = fixture();
+    let offer = (
+        "oteryn:npc.a_fluffy_squirrel",
+        "oteryn:service.trade.a_fluffy_squirrel",
+        "capture-commit",
+    );
+    let quote = sources
+        .npc_quote((&npc, &service), &item, Purpose::Loot, offer)
+        .ok_or("missing NPC quote")?;
+    assert_eq!(quote.unit_gold, 10);
+    assert_eq!(
+        quote.provenance,
+        format!("NPC offer · {} · {} · capture-commit", offer.0, offer.1)
+    );
+    item.revision = "different-revision".into();
+    assert!(
+        sources
+            .npc_quote((&npc, &service), &item, Purpose::Loot, offer)
+            .is_none()
+    );
+
+    let cutoff = Date::from_calendar_date(2026, Month::December, 6)?;
+    let quote = sources
+        .bazaar_quote("capture-commit", Some((15, 5, cutoff)))
+        .ok_or("missing Bazaar quote")?;
+    assert_eq!(quote.unit_gold, 15);
+    assert_eq!(
+        quote.provenance,
+        "Settled Bazaar gold sales · capture-commit · 5 · < 2026-12-06 UTC"
+    );
+    assert!(sources.bazaar_quote("capture-commit", None).is_none());
+    assert!(
+        sources
+            .bazaar_quote("capture-commit", Some((15, 4, cutoff)))
+            .is_none()
+    );
+    Ok(())
+}

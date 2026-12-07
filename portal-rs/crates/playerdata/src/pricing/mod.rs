@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub(crate) mod npc;
 #[cfg(test)]
 mod tests;
+pub(crate) mod view;
 
 pub const GOLD_CEILING: i64 = 999_999_999_999;
 
@@ -198,7 +199,7 @@ fn token(value: &str) -> bool {
 fn valid_item(item: &Item) -> bool {
     token(&item.key) && token(&item.revision)
 }
-fn gold(value: i64) -> bool {
+pub(crate) fn gold(value: i64) -> bool {
     (0..=GOLD_CEILING).contains(&value)
 }
 fn validate_selection(selection: &Selection) -> Result<(), Error> {

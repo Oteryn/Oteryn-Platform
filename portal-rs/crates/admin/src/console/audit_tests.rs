@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    console::access::{AccessSnapshot, Flags, PendingBackend, Policy, router},
+    console::access::{AccessSnapshot, Flags, PendingBackend, router},
     rbac::{AccountState, AccountStateReader, AccountStateUnavailable},
     web::{PanelConfig, StaffIdentity, StaffSession},
 };
@@ -81,6 +81,8 @@ impl Backend for BackendFixture {
         assert!(self.game, "Game ledger called without game.audit.read");
         Ok(Some(LedgerSnapshot {
             query_id: self.request,
+            observed_at: "2026-11-25T00:00:00Z".into(),
+            partial: false,
             rows: vec![LedgerRow {
                 request_id: self.request,
                 ledger_id: "verified-ledger-row".into(),
@@ -97,7 +99,10 @@ impl Backend for BackendFixture {
         PendingBackend.access().await
     }
 
-    async fn policy(&self, actor: CheckContext) -> Result<Option<Vec<Policy>>, Error> {
+    async fn policy(
+        &self,
+        actor: CheckContext,
+    ) -> Result<Option<crate::console::access::PolicySnapshot>, Error> {
         PendingBackend.policy(actor).await
     }
 
@@ -364,6 +369,11 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
             usize::from(platform)
         );
         assert_eq!(html.contains("verified-ledger-row"), game);
+        let (_, _) = get(&app, &path).await?;
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='console.audit.viewed' AND target=$2",
+        ).bind(actor).bind(request.to_string()).fetch_one(&pool).await?;
+        assert_eq!(audit_count, if platform { 2 } else { 0 });
         let scope = "Game filters search only the first page returned by Game";
         assert_eq!(html.contains(scope), game);
         if game {
@@ -393,5 +403,96 @@ async fn postgres_platform_audit_diff_and_game_ledger_permissions() -> TestResul
             assert_eq!(all_actors.contains("restricted-binding"), game);
         }
     }
+    cleanup(pool, root, schema).await
+}
+
+#[test]
+fn adm2_ops_history_labels_expiry_without_an_outcome() {
+    let mut event = Event {
+        id: Uuid::now_v7(),
+        request_id: Uuid::now_v7(),
+        admin: String::new(),
+        action: "admin.control.transition".into(),
+        operation: "world.restart".into(),
+        target: Some("world-a".into()),
+        created_at: OffsetDateTime::now_utc(),
+        before: serde_json::json!({"status": "delivered"}),
+        after: serde_json::json!({"status": "expired"}),
+        timed_out_without_result: true,
+    };
+    assert!(event.details("en").contains("Timed out, outcome unknown"));
+    event.timed_out_without_result = false;
+    assert!(!event.details("en").contains("Timed out, outcome unknown"));
+}
+
+#[tokio::test]
+async fn postgres_platform_audit_records_each_view_and_classifies_delivery_timeout() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some((pool, root, schema)) = with_db().await? else {
+        return Ok(());
+    };
+    let (app, actor) = app(
+        &pool,
+        BackendFixture {
+            platform: true,
+            game: false,
+            request: Uuid::now_v7(),
+            binding_alarms: false,
+        },
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO admin_control_agents
+        (agent_id,build,catalog_digest,advertised_operations,served_worlds,served_nodes,owner_epoch)
+        VALUES ('worker','test',decode(repeat('00',32),'hex'),'[]','{}','{}',1)",
+    )
+    .execute(&pool)
+    .await?;
+    for (before, status, sent, unknown) in [
+        ("queued", "expired", false, false),
+        ("delivered", "expired", true, true),
+        ("accepted", "in_progress", true, true),
+    ] {
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO admin_control_requests (request_id, admin_operation_id, operation,
+            operation_version, kind, target, params, params_digest, dry_run, risk_class, actor,
+            reason, approvals, issued_at, expires_at, nonce, signer_key_id, canonical_envelope,
+            signature, status, agent_id, delivered_at)
+          VALUES ($1,$1,'world.restart',1,'command','{}','{}',decode(repeat('00',32),'hex'),
+            false,'R3',$2,'{}','[]',now()-interval '2 minutes',now()-interval '1 minute',
+            decode(repeat('00',16),'hex'),'fixture',decode('00','hex'),decode(repeat('00',64),'hex'),
+            $3,CASE WHEN $4 THEN 'worker' END, CASE WHEN $4 THEN now()-interval '2 minutes' END)")
+            .bind(id).bind(actor).bind(status).bind(sent).execute(&pool).await?;
+        sqlx::query(
+            "INSERT INTO audit_log (action,target,request_id,before,after)
+            VALUES ('admin.control.transition','world-a',$1,jsonb_build_object('status',$2::text),
+             jsonb_build_object('status',$3::text))",
+        )
+        .bind(id)
+        .bind(before)
+        .bind(status)
+        .execute(&pool)
+        .await?;
+        if status == "in_progress" {
+            sqlx::query(
+                "INSERT INTO admin_control_results (request_id,agent_id,status,payload)
+                VALUES ($1,'worker','in_progress','{}')",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await?;
+        }
+        let (code, html) = get(
+            &app,
+            &format!("/admin/console/audit?lang=en&request_id={id}"),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(html.contains("Timed out, outcome unknown"), unknown);
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='console.viewed' AND target='audit.platform'",
+    ).bind(actor).fetch_one(&pool).await?;
+    assert_eq!(count, 3);
     cleanup(pool, root, schema).await
 }

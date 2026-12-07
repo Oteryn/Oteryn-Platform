@@ -426,6 +426,20 @@
       ]
     },
     {
+      "route": "/console/commands/history",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/commands.rs:25"
+      ]
+    },
+    {
       "route": "/denied",
       "crate": "admin",
       "flags": [
@@ -523,6 +537,110 @@
       ],
       "sources": [
         "crates/admin/src/console/mod.rs:488"
+      ]
+    },
+    {
+      "route": "/console/analytics/query-charts",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/economy_query_charts.rs:312"
+      ]
+    },
+    {
+      "route": "/console/monitoring/alerts",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/alert_triage.rs:20"
+      ]
+    },
+    {
+      "route": "/console/monitoring/alerts/ack",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/alert_triage.rs:21"
+      ]
+    },
+    {
+      "route": "/console/monitoring/logs",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/log_search.rs:35"
+      ]
+    },
+    {
+      "route": "/console/monitoring/logs.js",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/log_search.rs:36"
+      ]
+    },
+    {
+      "route": "/console/monitoring/nodes",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET",
+        "POST"
+      ],
+      "sources": [
+        "crates/admin/src/console/node_telemetry.rs:146"
+      ]
+    },
+    {
+      "route": "/console/worlds/daily",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL",
+        "PORTAL_PUBLIC_PROJECTIONS_ENABLED",
+        "PORTAL_WORLD_DAILY_PUBLIC_ENABLED"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/world_daily.rs:119"
       ]
     },
     {

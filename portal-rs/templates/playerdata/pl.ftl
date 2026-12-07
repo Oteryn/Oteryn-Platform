@@ -49,7 +49,7 @@ drops-empty = W tej sesji nie zapisano rzadkich łupów.
 private-link = Link do sesji dostępny dla właściciela
 back = Wróć do polowań
 custom-prices = Źródła cen jednostkowych
-custom-prices-help = Wpisz jeden wybór na wiersz. Na przykład loot item:ruby=100 ustawia własną cenę, loot item:ruby=bazaar korzysta z zakończonych sprzedaży za złoto, a supply item:potion=npc:merchant|service:trade wybiera ofertę NPC. Wybór dotyczy tej wyceny.
+custom-prices-help = Wpisz maksymalnie 40 wyborów, po jednym na wiersz. Na przykład loot item:ruby=100 ustawia własną cenę, loot item:ruby=bazaar korzysta z zakończonych sprzedaży za złoto, a supply item:potion=npc:merchant|service:trade wybiera ofertę NPC. Wybór dotyczy tej wyceny.
 custom-provenance = Wycena gracza
 party-interval = Odcinek drużynowy (sekundy Unix UTC)
 party-slot = Anonimowy numer w drużynie
@@ -62,5 +62,7 @@ operator-source = Skonfigurowane źródło
 operator-peer = Skonfigurowana tożsamość nadawcy
 operator-note = Ta strona pokazuje konfigurację. Wymagania dotyczące włączenia usługi opisuje instrukcja kwalifikacji G-9.
 npc-provenance = Opublikowana oferta NPC
-bazaar-provenance = Mediana sprzedaży za złoto na bazarze (liczba transakcji na końcu)
+bazaar-provenance = Mediana sprzedaży za złoto na bazarze (liczba transakcji · granica UTC)
 operator-party = Skonfigurowana zgoda na zakres danych drużyny
+gold = złota
+missing-price = Brak ceny

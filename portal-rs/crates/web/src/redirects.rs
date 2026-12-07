@@ -1,8 +1,9 @@
 //! Fixed legacy migration routes; unknown paths remain 404.
 use axum::{
     Router,
-    extract::OriginalUri,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::{OriginalUri, Request},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{any, get},
 };
@@ -116,6 +117,49 @@ pub async fn redirect(OriginalUri(uri): OriginalUri, headers: HeaderMap) -> Resp
     }
     StatusCode::NOT_FOUND.into_response()
 }
+/// Canonicalize entity detail aliases after the wiki has checked publication and visibility.
+pub fn with_wiki_entity_aliases(app: Router) -> Router {
+    app.layer(middleware::from_fn(wiki_entity_alias))
+}
+
+async fn wiki_entity_alias(request: Request, next: Next) -> Response {
+    let uri = request.uri();
+    let entity = uri
+        .path()
+        .strip_prefix("/wiki/")
+        .and_then(|tail| tail.split_once('/'))
+        .filter(|(kind, key)| {
+            matches!(*kind, "items" | "creatures") && !key.is_empty() && !key.contains('/')
+        });
+    let Some((kind, key)) =
+        entity.filter(|_| matches!(*request.method(), Method::GET | Method::HEAD))
+    else {
+        return next.run(request).await;
+    };
+    let Ok(key) = percent_encoding::percent_decode_str(key).decode_utf8() else {
+        return next.run(request).await;
+    };
+    let lang = oteryn_ui::preferred_language(request.headers());
+    let mut location = format!("/{lang}/wiki/{kind}/{}", crate::search::segment(&key));
+    append_public_query(uri, &mut location);
+    let mut response = next.run(request).await;
+    if response.status() == StatusCode::OK
+        && let Ok(location) = HeaderValue::from_str(&location)
+    {
+        *response.status_mut() = StatusCode::MOVED_PERMANENTLY;
+        *response.body_mut() = axum::body::Body::empty();
+        let headers = response.headers_mut();
+        headers.remove(header::CONTENT_LENGTH);
+        headers.insert(header::LOCATION, location);
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(
+            header::VARY,
+            HeaderValue::from_static("Accept-Language, Cookie"),
+        );
+    }
+    response
+}
+
 /// Preserve only public legacy pagination and search parameters.
 pub fn append_public_query(uri: &axum::http::Uri, location: &mut String) {
     if let Some(query) = uri.query() {
@@ -167,6 +211,54 @@ mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
+    #[tokio::test]
+    async fn wiki_entity_aliases_preserve_public_route_decisions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let app = with_wiki_entity_aliases(
+            Router::new()
+                .route(
+                    "/wiki/{kind}/{key}",
+                    get(
+                        async |axum::extract::Path((_, key)): axum::extract::Path<(
+                            String,
+                            String,
+                        )>| {
+                            if key == "hidden" {
+                                StatusCode::NOT_FOUND
+                            } else {
+                                StatusCode::OK
+                            }
+                        },
+                    ),
+                )
+                .fallback(redirect),
+        );
+        for (kind, alias, key) in [
+            ("items", "steel%2dsword", "steel-sword"),
+            ("creatures", "forest-dragon", "forest-dragon"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/wiki/{kind}/{alias}?page=2&private=value"))
+                        .header(header::ACCEPT_LANGUAGE, "en")
+                        .body(Body::empty())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!("/en/wiki/{kind}/{key}?page=2")
+            );
+        }
+        let response = app
+            .oneshot(Request::get("/wiki/items/hidden").body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(!response.headers().contains_key(header::LOCATION));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn legacy_character_names_preserve_safe_percent_encoding()
     -> Result<(), Box<dyn std::error::Error>> {

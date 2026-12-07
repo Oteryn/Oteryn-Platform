@@ -62,9 +62,7 @@ async fn seed_sale(
     ).bind(seller).bind(buyer).bind(amount).bind(completed).fetch_one(pool).await
 }
 
-#[tokio::test]
-async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
-    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+async fn history_fixture() -> Result<(PgPool, PgPool, String), Box<dyn std::error::Error>> {
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;
     let root = PgPool::connect(&url).await?;
     let schema = format!("bazaar_history_{}", Uuid::now_v7().simple());
@@ -86,6 +84,13 @@ async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::e
         .connect(&url)
         .await?;
     oteryn_db::migrate(&pool).await?;
+    Ok((root, pool, schema))
+}
+
+#[tokio::test]
+async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = history_fixture().await?;
     let seller = seed_account(&pool).await?;
     let buyer = seed_account(&pool).await?;
     let shopper = seed_account(&pool).await?;
@@ -273,5 +278,97 @@ async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::e
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&root)
         .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn settled_item_quote_counts_fractional_gold_lots_within_utc_consent_window()
+-> Result<(), Box<dyn std::error::Error>> {
+    use time::{Date, Duration};
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (root, pool, schema) = history_fixture().await?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL TIME ZONE 'America/New_York'")
+        .execute(&mut *tx)
+        .await?;
+    let cutoff: Date = sqlx::query_scalar("SELECT (now() AT TIME ZONE 'UTC')::date")
+        .fetch_one(&mut *tx)
+        .await?;
+    let end = cutoff.midnight().assume_utc();
+    let start = end - Duration::days(7);
+    let world = Uuid::now_v7();
+    let mut boundary_listing = None;
+    for completed_at in [
+        start - Duration::microseconds(1),
+        end,
+        end - Duration::microseconds(1),
+        start + Duration::days(1),
+        start + Duration::days(2),
+        start + Duration::days(3),
+        start,
+    ] {
+        // With four qualifying pairs, neither out-of-window lot can supply the fifth.
+        if completed_at == start {
+            assert_eq!(
+                store::settled_item_quote(&mut tx, world, "item:ruby", "rev-1").await?,
+                None
+            );
+        }
+        let listing: Uuid = sqlx::query_scalar(
+            "WITH accounts_seed AS (
+                INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at)
+                SELECT id,id::text||'@example.invalid','test-only','active','en',now()
+                FROM unnest(ARRAY[$1::uuid,$2::uuid]) AS actors(id)
+            ), listing AS (
+                INSERT INTO bazaar_listings(id,owner,kind,form,currency,price,accept_offers,state,ends_at)
+                VALUES(uuidv7(),$1,'item','auction','gold',50,false,'completed',$4)
+                RETURNING id
+            ), asset AS (
+                INSERT INTO bazaar_authority_assets(
+                    listing_id,request_id,world_id,seller_character_id,asset_id,expected_revision,
+                    session_hash,definition_key,definition_revision,quantity,publication_consent,input_binding
+                )
+                SELECT id,uuidv7(),$3,uuidv7(),uuidv7(),1,decode(repeat('00',32),'hex'),
+                       'item:ruby','rev-1',100,true,'fixture'
+                FROM listing
+            ), sale AS (
+                INSERT INTO bazaar_authority_gold_sales(
+                    id,listing_id,buyer,seller,gross_amount,fee_amount,seller_amount,hold_id,hold_revision,completed_at
+                )
+                SELECT uuidv7(),id,$2,$1,50,2,48,uuidv7(),1,$4 FROM listing
+            )
+            INSERT INTO bazaar_history_shares(listing,seller_at,buyer_at)
+            SELECT id,now(),now() FROM listing RETURNING listing",
+        )
+        .bind(Uuid::now_v7())
+        .bind(Uuid::now_v7())
+        .bind(world)
+        .bind(completed_at)
+        .fetch_one(&mut *tx)
+        .await?;
+        if completed_at == start {
+            boundary_listing = Some(listing);
+        }
+    }
+    assert_eq!(
+        store::settled_item_quote(&mut tx, world, "item:ruby", "rev-1").await?,
+        Some((0, 5, cutoff))
+    );
+    assert_eq!(
+        store::settled_item_quote(&mut tx, world, "item:ruby", "rev-2").await?,
+        None
+    );
+    sqlx::query("UPDATE bazaar_history_shares SET buyer_at=NULL WHERE listing=$1")
+        .bind(boundary_listing.ok_or("missing lower-bound settlement")?)
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(
+        store::settled_item_quote(&mut tx, world, "item:ruby", "rev-1").await?,
+        None
+    );
+    tx.rollback().await?;
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
     Ok(())
 }

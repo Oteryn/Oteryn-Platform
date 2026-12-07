@@ -1,4 +1,5 @@
 use super::*;
+use crate::tiles::PublishedMarker;
 use axum::{
     body::{Body, to_bytes},
     http::Request,
@@ -25,6 +26,24 @@ async fn flag_off_hides_route() -> TestResult {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
     Ok(())
+}
+
+struct PublishedWikiNpc;
+
+impl WikiLinks for PublishedWikiNpc {
+    fn visible_keys<'a>(
+        &'a self,
+        kind: &'a str,
+        keys: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = HashSet<String>> + Send + 'a>> {
+        Box::pin(async move {
+            assert_eq!(kind, "npcs");
+            keys.iter()
+                .filter(|key| **key == "catalog-npc")
+                .map(|key| (*key).to_owned())
+                .collect()
+        })
+    }
 }
 
 #[tokio::test]
@@ -153,7 +172,26 @@ async fn postgres_viewer_routes() -> TestResult {
             sha256: format!("{:x}", Sha256::digest(bytes)),
         }],
     };
-    std::fs::write(target.join("manifest.json"), serde_json::to_vec(&m)?)?;
+    let manifest = FloorManifest {
+        tiles: m,
+        published_markers: vec![
+            released_marker("public-npc", 108, None),
+            released_marker("catalog-npc", 110, None),
+            released_marker("hidden-npc", 109, None),
+            released_marker("public-npc", 112, Some("vetoed")),
+            released_marker("public-npc", 113, None),
+            released_marker("public-npc", 114, Some("historical-veto")),
+        ],
+    };
+    for (key, x, publishable) in [("vetoed", 112, true), ("source-private", 113, false)] {
+        let data = serde_json::json!({"declaration":{"npc":"public-npc","cell":{"x":x,"y":200,"floor":7}}});
+        sqlx::query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES ('01900000-0000-7000-8000-000000000001','npc-placements',$1,$2,$3)")
+            .bind(key).bind(data).bind(publishable).execute(&pool).await?;
+    }
+    let world = WorldStore::new(pool.clone(), WorldOptions { enabled: true });
+    world.allow("npc-placements", "vetoed").await?;
+    world.deny("npc-placements", "historical-veto").await?;
+    std::fs::write(target.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
     for lang in ["pl", "en"] {
         let r = app
             .clone()
@@ -176,8 +214,36 @@ async fn postgres_viewer_routes() -> TestResult {
         assert!(body.contains(&translate(lang, "controls")));
         assert!(body.contains(&translate(lang, "position")));
         assert!(body.contains("public-npc"));
+        assert!(body.contains("&#34;entity_key&#34;:&#34;public-npc&#34;,&#34;x&#34;:108"));
+        assert!(!body.contains("&#34;x&#34;:109"));
         assert!(!body.contains("hidden-npc"));
+        assert!(body.contains("&#34;x&#34;:112"));
     }
+    world.deny("npc-placements", "vetoed").await?;
+    for path in ["/en/atlas?q=keeper", "/en/atlas/7/100/200?q=keeper"] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+        assert!(body.contains("&#34;x&#34;:108"));
+        for x in [112, 113, 114] {
+            assert!(!body.contains(&format!("&#34;x&#34;:{x}")), "{path}");
+            assert!(!body.contains(&format!("/7/{x}/200")), "{path}");
+        }
+        assert!(!body.contains("placement_key"));
+    }
+    let wiki: Arc<dyn WikiLinks> = Arc::new(PublishedWikiNpc);
+    let response = app
+        .clone()
+        .layer(Extension(wiki))
+        .oneshot(Request::get("/en/atlas?q=catalog-npc").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = String::from_utf8(to_bytes(response.into_body(), 1_000_000).await?.to_vec())?;
+    assert!(body.contains("&#34;entity_key&#34;:&#34;catalog-npc&#34;,&#34;x&#34;:110"));
+    assert!(!body.contains("hidden-npc"));
     let wiki_enabled = app.clone().layer(Extension(WikiEntityLinks(true)));
     for path in ["/en/atlas", "/pl/atlas/7/100/200"] {
         let response = wiki_enabled
@@ -335,5 +401,80 @@ async fn postgres_viewer_routes() -> TestResult {
         .execute(&admin)
         .await?;
     admin.close().await;
+    Ok(())
+}
+
+fn released_marker(npc: &str, x: u32, key: Option<&str>) -> PublishedMarker {
+    PublishedMarker {
+        marker: NpcMarker {
+            entity_key: npc.into(),
+            x,
+            y: 200,
+            floor: 7,
+        },
+        placement_key: key.map(str::to_owned),
+    }
+}
+
+#[test]
+fn atlas_release_vetoes_keyed_and_legacy_markers_before_search() -> TestResult {
+    // This is the old flattened v1 format, plus the optional placement key.
+    let manifest: FloorManifest = serde_json::from_value(serde_json::json!({
+        "format_version": 1, "world_version": "a".repeat(40), "floor": 7, "tile_size": 256,
+        "bounds": {"min_x": 100, "min_y": 200, "max_x": 356, "max_y": 456},
+        "levels": [{"z": 0, "width": 256, "height": 256, "columns": 1, "rows": 1}],
+        "tiles": [],
+        "published_markers": [
+            {"entity_key": "public-npc", "x": 112, "y": 200, "floor": 7, "placement_key": "denied"},
+            {"entity_key": "public-npc", "x": 113, "y": 200, "floor": 7},
+            {"entity_key": "public-npc", "x": 115, "y": 200, "floor": 7, "placement_key": "approved"}
+        ]
+    }))?;
+    let snapshot = NpcMarkerSnapshot {
+        version_id: Uuid::nil(),
+        public_entities: vec![],
+        placement_vetoes: vec![
+            ("denied".into(), None),
+            (
+                "legacy-denied".into(),
+                Some(serde_json::json!({
+                    "declaration": {"npc": "public-npc", "cell": {"x": 113, "y": 200, "floor": 7}}
+                })),
+            ),
+        ],
+    };
+    let markers = marker_candidates(&[manifest], &snapshot, &HashMap::new());
+    assert_eq!(markers, [released_marker("public-npc", 115, None).marker]);
+    let hits = rank_markers("public-npc", "en", &markers, &HashMap::new());
+    assert_eq!(hits.iter().map(|hit| hit.x).collect::<Vec<_>>(), [115]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn atlas_release_preflight_requires_matching_complete_artifacts() -> TestResult {
+    const VERSION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const LEGACY: &str = include_str!(
+        "../../../test-support/staging-atlas/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/7/manifest.json"
+    );
+    const TILE: &[u8] = include_bytes!(
+        "../../../test-support/staging-atlas/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/7/0/0/0.webp"
+    );
+    let dir = tempfile::tempdir()?;
+    let floor = dir.path().join(VERSION).join("7");
+    let path = floor.join("0/0/0.webp");
+    std::fs::create_dir_all(floor.join("0/0"))?;
+    std::fs::write(floor.join("manifest.json"), LEGACY)?;
+    assert!(!release_available(dir.path(), VERSION).await);
+    std::fs::write(&path, TILE)?;
+    assert!(release_available(dir.path(), VERSION).await);
+    assert!(!release_available(dir.path(), OTHER).await);
+    std::fs::write(&path, b"corrupt")?;
+    assert!(!release_available(dir.path(), VERSION).await);
+    std::fs::write(&path, TILE)?;
+    let mut manifest: Manifest = serde_json::from_str(LEGACY)?;
+    manifest.tiles.clear();
+    std::fs::write(floor.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+    assert!(!release_available(dir.path(), VERSION).await);
     Ok(())
 }

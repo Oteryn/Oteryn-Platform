@@ -4,7 +4,7 @@ use askama::Template;
 use axum::{
     Extension, Form, Router,
     extract::{
-        Path, Query, State,
+        MatchedPath, Path, Query, State,
         rejection::{FormRejection, PathRejection},
     },
     http::{HeaderMap, StatusCode},
@@ -12,6 +12,8 @@ use axum::{
     routing::get,
 };
 use std::sync::Arc;
+
+pub(crate) const CONSOLE_STEP_UP: &str = "/console/commands/step-up";
 
 pub fn router<
     A: Authority,
@@ -59,9 +61,15 @@ fn configured_router_from(
     pool: PgPool,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Router, Box<dyn std::error::Error>> {
-    let enabled = lookup("OTERYN_ADMIN_CONTROL").as_deref() == Some("true");
-    if !enabled || !crate::web::config_from(lookup)?.admin_panel {
+    let legacy = lookup("OTERYN_ADMIN_CONTROL").as_deref() == Some("true");
+    let console = lookup("OTERYN_ADMIN_CONSOLE").as_deref() == Some("true")
+        && lookup("PORTAL_ADMIN_CONTROL_ENABLED").as_deref() == Some("true");
+    if !(legacy || console) || !crate::web::config_from(lookup)?.admin_panel {
         return Ok(Router::new());
+    }
+    let mut routes = if legacy { step_routes() } else { Router::new() };
+    if console {
+        routes = routes.route(CONSOLE_STEP_UP, get(step_page).post(step_submit));
     }
     let mfa = oteryn_identity::mfa::Mfa::configured_from(pool.clone(), lookup)?;
     let s = Arc::new(Controls::new(
@@ -71,14 +79,9 @@ fn configured_router_from(
             mfa: mfa.clone(),
         },
         mfa,
-        enabled,
+        true,
     ));
-    crate::web::configured_guard_from(
-        step_routes().with_state(s),
-        pool,
-        rbac::Permission::Access,
-        lookup,
-    )
+    crate::web::configured_guard_from(routes.with_state(s), pool, rbac::Permission::Access, lookup)
 }
 #[derive(Clone, Copy)]
 struct Locale(&'static str);
@@ -118,13 +121,13 @@ const EN: &str = "step = Confirm with a new TOTP code\ncode = Six-digit authenti
 const PL: &str = "step = Potwierdź nowym kodem TOTP\ncode = Sześciocyfrowy kod z aplikacji uwierzytelniającej\nsubmit = Potwierdź\napproval = Sprawdź podgląd i zatwierdź\nreview = Sprawdź operację, powód i dokładny podgląd. Zatwierdza inny administrator po własnym potwierdzeniu TOTP.\ndigest = Skrót podglądu\noperation = Operacja\nreason = Powód\nback = Administracja\ndone = Potwierdzenie zapisane. Wróć do pierwotnej operacji i wyślij ją ponownie.\ninvalid = Nieprawidłowe dane\ndenied = Odmowa wykonania operacji\nunavailable = Ta operacja jest niedostępna\nlimited = Zbyt wiele prób. Spróbuj ponownie za minutę.\n";
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-panel op-stack\"><h1>{{ title }}</h1>{% if let Some(request_id) = step_request %}<form class=\"op-stack\" method=\"post\" action=\"/admin/control/step-up?request_id={{ request_id }}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><label for=\"code\">{{ code_label }}</label><input class=\"op-input\" id=\"code\" name=\"code\" type=\"text\" size=\"6\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" minlength=\"6\" maxlength=\"6\" required><button class=\"op-button\" type=\"submit\">{{ submit }}</button></form>{% else %}<p>{{ review }}</p><dl><dt>{{ operation_label }}</dt><dd>{{ operation }}</dd><dt>{{ reason_label }}</dt><dd>{{ reason }}</dd><dt>{{ digest_label }}</dt><dd><code>{% for part in digest_parts %}{{ part }}<wbr>{% endfor %}</code></dd></dl><details class=\"op-disclosure\" open><summary>{{ review }}</summary>{% for line in preview_lines %}<p>{{ line }}</p>{% endfor %}</details><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><button class=\"op-button\" type=\"submit\">{{ submit }}</button></form>{% endif %}<p><a href=\"/admin\">{{ back }}</a></p></main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-panel op-stack\"><h1>{{ title }}</h1>{% if let Some(action) = step_action %}<form class=\"op-stack\" method=\"post\" action=\"{{ action }}\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><label for=\"code\">{{ code_label }}</label><input class=\"op-input\" id=\"code\" name=\"code\" type=\"text\" size=\"6\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" minlength=\"6\" maxlength=\"6\" required><button class=\"op-button\" type=\"submit\">{{ submit }}</button></form>{% else %}<p>{{ review }}</p><dl><dt>{{ operation_label }}</dt><dd>{{ operation }}</dd><dt>{{ reason_label }}</dt><dd>{{ reason }}</dd><dt>{{ digest_label }}</dt><dd><code>{% for part in digest_parts %}{{ part }}<wbr>{% endfor %}</code></dd></dl><details class=\"op-disclosure\" open><summary>{{ review }}</summary>{% for line in preview_lines %}<p>{{ line }}</p>{% endfor %}</details><form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><button class=\"op-button\" type=\"submit\">{{ submit }}</button></form>{% endif %}<p><a href=\"/admin\">{{ back }}</a></p></main></body></html>",
     ext = "html"
 )]
 struct Page {
     lang: &'static str,
     title: String,
-    step_request: Option<Uuid>,
+    step_action: Option<String>,
     csrf: String,
     code_label: String,
     submit: String,
@@ -139,15 +142,15 @@ struct Page {
     back: String,
 }
 impl Page {
-    fn new(locale: Locale, csrf: String, step_request: Option<Uuid>) -> Self {
+    fn new(locale: Locale, csrf: String, step_action: Option<String>) -> Self {
         Self {
             lang: locale.0,
-            title: locale.text(if step_request.is_some() {
+            title: locale.text(if step_action.is_some() {
                 "step"
             } else {
                 "approval"
             }),
-            step_request,
+            step_action,
             csrf,
             code_label: locale.text("code"),
             submit: locale.text("submit"),
@@ -166,13 +169,15 @@ impl Page {
 async fn step_page<A: Authority, T: TotpVerifier>(
     State(s): State<Arc<Controls<A, T>>>,
     Extension(session): Extension<BrowserSession>,
+    path: MatchedPath,
     query: Result<Query<StepRequest>, axum::extract::rejection::QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
-    let locale = Locale::from(&headers);
     let Ok(Query(query)) = query else {
-        return refusal(locale, Refusal::InvalidInput);
+        return refusal(Locale::from(&headers), Refusal::InvalidInput);
     };
+    let selected = query.selected_locale();
+    let locale = selected.unwrap_or_else(|| Locale::from(&headers));
     if query.request_id.get_version_num() != 7 {
         return refusal(locale, Refusal::InvalidInput);
     }
@@ -180,7 +185,14 @@ async fn step_page<A: Authority, T: TotpVerifier>(
         return refusal(locale, e);
     }
     match session.csrf_token().await {
-        Ok(csrf) => oteryn_web::render(&Page::new(locale, csrf, Some(query.request_id))),
+        Ok(csrf) => {
+            let mut action = format!("{}?request_id={}", path.as_str(), query.request_id);
+            if let Some(selected) = selected {
+                action.push_str("&lang=");
+                action.push_str(selected.0);
+            }
+            oteryn_web::render(&Page::new(locale, csrf, Some(action)))
+        }
         Err(_) => refusal(locale, Refusal::Unavailable),
     }
 }
@@ -191,6 +203,16 @@ struct Code {
 #[derive(Deserialize)]
 struct StepRequest {
     request_id: Uuid,
+    lang: Option<String>,
+}
+impl StepRequest {
+    fn selected_locale(&self) -> Option<Locale> {
+        match self.lang.as_deref() {
+            Some("en") => Some(Locale("en")),
+            Some("pl") => Some(Locale("pl")),
+            _ => None,
+        }
+    }
 }
 async fn step_submit<A: Authority, T: TotpVerifier>(
     State(s): State<Arc<Controls<A, T>>>,
@@ -199,11 +221,13 @@ async fn step_submit<A: Authority, T: TotpVerifier>(
     headers: HeaderMap,
     form: Result<Form<Code>, FormRejection>,
 ) -> Response {
-    let locale = Locale::from(&headers);
-    let Ok(Form(form)) = form else {
-        return refusal(locale, Refusal::InvalidInput);
-    };
     let Ok(Query(query)) = query else {
+        return refusal(Locale::from(&headers), Refusal::InvalidInput);
+    };
+    let locale = query
+        .selected_locale()
+        .unwrap_or_else(|| Locale::from(&headers));
+    let Ok(Form(form)) = form else {
         return refusal(locale, Refusal::InvalidInput);
     };
     match s
@@ -401,6 +425,48 @@ mod tests {
                 })
                 .is_err()
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_and_console_step_up_routes_use_their_own_flags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        for (legacy, console, transport) in [
+            (false, true, true),
+            (false, false, true),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let app = configured_router_from(pool.clone(), &|key| match key {
+                "OTERYN_ADMIN_CONTROL" => Some(legacy.to_string()),
+                "OTERYN_ADMIN_CONSOLE" => Some(console.to_string()),
+                "PORTAL_ADMIN_CONTROL_ENABLED" => Some(transport.to_string()),
+                "OTERYN_ADMIN_PANEL" => Some("true".into()),
+                "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+                "OTERYN_MFA_KEY" => Some("ab".repeat(32)),
+                _ => None,
+            })?;
+            for (path, enabled) in [
+                ("/admin/control/step-up", legacy),
+                (CONSOLE_STEP_UP, console && transport),
+            ] {
+                let request = Request::get(format!("{path}?request_id={}", Uuid::now_v7()))
+                    .header("host", "staff.test")
+                    .body(Body::empty())?;
+                let expected = if enabled {
+                    StatusCode::SEE_OTHER
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                assert_eq!(
+                    app.clone().oneshot(request).await?.status(),
+                    expected,
+                    "{path}"
+                );
+            }
         }
         Ok(())
     }

@@ -20,11 +20,39 @@ const collectionRoutes = [
 const read = name => JSON.parse(fs.readFileSync(new URL(`../${name}.json`, import.meta.url), 'utf8'));
 const routeKey = route => route.replaceAll('{locale}', '{lang}').replace(/^\/\{code\}/u, '/{lang}')
   .replaceAll('{DISABLE_PATH}', '/mfa/disable');
-const routes = [...new Set(read('inventory').routes.filter(route => route.methods.includes('GET'))
-  .map(({ route }) => routeKey(route)))];
+const adm2GetRoutes = [
+  // The harness signs in with platform_admin and no Game or integrity grants.
+  ['/console/commands', 403],
+  ['/console/commands/history', 403],
+  ['/console/commands/typed', 403],
+  ['/console/commands/step-up', 200, '/console/commands/step-up?request_id={id}'],
+  ['/console/commands/{id}', 404],
+  ['/console/integrity/commands', 403],
+  ['/console/integrity', 403],
+  ['/console/integrity/accounts/{id}', 403],
+  ['/console/integrity/alerts', 403],
+  ['/console/integrity/cases/{id}', 403],
+  ['/console/integrity/rules', 403],
+  ['/console/integrity/rules/{id}', 403],
+  ['/console/integrity/watchlist', 403],
+  ['/console/reports/{report}', 403, '/console/reports/metrics'],
+  ['/admin/console/capabilities', 403],
+  ['/admin/console/world-ops.js', 200],
+  ['/{lang}/admin/console/approvals', 200],
+  ['/{lang}/admin/console/characters/{world_id}/{character_id}', 403, '/{lang}/admin/console/characters/world-a/42'],
+  ['/{lang}/admin/console/worlds', 403],
+  ['/{lang}/admin/console/worlds/{id}/ops', 403, '/{lang}/admin/console/worlds/world-a/ops'],
+];
+const routes = [...new Set([
+  ...read('inventory').routes.filter(route => route.methods.includes('GET')).map(({ route }) => routeKey(route)),
+  ...adm2GetRoutes.map(([route]) => route),
+])];
 const expectations = new Map(read('route-expectations').filter(row => row.method === 'GET')
   .map(row => [routeKey(row.route), row]));
 const missingId = '019a541b-a000-7000-8000-000000000001';
+for (const [route, status, target] of adm2GetRoutes) {
+  expectations.set(route, { actor: 'staff', status, target });
+}
 // These routes are in the refreshed source inventory. The character families
 // use cold or missing projections and the referral/checkout IDs do not exist.
 for (const prefix of ['', '/{lang}']) {

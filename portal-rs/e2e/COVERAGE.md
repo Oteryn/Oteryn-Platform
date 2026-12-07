@@ -31,6 +31,7 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | `/admin/console/access` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/console/approvals` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/admin/console/{title}` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
+| `/console/commands/history` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |
 | `/denied` | admin | OTERYN_ADMIN_CONSOLE | anonymous/player | pending | NOT_RUN |
 | `/invalid` | admin | OTERYN_ADMIN_CONSOLE | anonymous/player | pending | NOT_RUN |
 | `/console` | admin | OTERYN_ADMIN_CONSOLE, OTERYN_ADMIN_PANEL | staff | pending | NOT_RUN |

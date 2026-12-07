@@ -818,3 +818,8 @@ pub struct PendingReport {
 pub async fn pending_reports(db: &mut PgConnection) -> Result<Vec<PendingReport>, Error> {
     Ok(sqlx::query_as("SELECT id,listing_id,category,detail,created_at FROM bazaar_reports WHERE state='pending' ORDER BY created_at,id LIMIT 100").fetch_all(db).await?)
 }
+
+/// Hold the shared moderation gate before locking accounts or listings for handoff.
+pub async fn lock_listing_policy(db: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    crate::locking::listing_gate(db).await
+}

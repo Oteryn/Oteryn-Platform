@@ -117,6 +117,12 @@ for prefix in ['', '/pl','/en']:
     for p in ['/login','/mfa/login','/account/security/email','/register/abuse/challenge','/verify-email/resend']:
         add('public','POST',prefix+p,'account-workflows')
     for m in ['POST','PUT']: add('public',m,prefix+'/password/change','passwords')
+console = (root / 'console.mjs').read_text()
+for name, methods in [('adm3Reads', ('GET', 'HEAD')), ('adm3Writes', ('POST',))]:
+    arms = re.search(rf'const {name} = \[\n(.*?)^\];', console, re.S | re.M)[1]
+    for path in re.findall(r"\['(?:GET|POST)', '(/[^']+)'", arms):
+        for method in methods:
+            add('public', method, path, 'console')
 for p in ['/admin/console/players','/admin/control/step-up']:
     add('public','POST',p,'console')
 for s in ['', '/cancel']:

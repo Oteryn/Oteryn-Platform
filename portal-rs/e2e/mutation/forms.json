@@ -340,7 +340,52 @@
       "fields": [
         "_csrf",
         "grant",
+        "current_password",
         "recovery_key"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/alert_triage.html:21",
+      "ordinal": 1,
+      "action": "/console/monitoring/alerts?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "scope"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/alert_triage.html:69",
+      "ordinal": 1,
+      "action": "/console/monitoring/alerts/ack?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "request",
+        "alert_id"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/alert_triage.html:87",
+      "ordinal": 1,
+      "action": "/console/monitoring/alerts?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "scope",
+        "previous"
       ],
       "submits": [
         {}
@@ -355,6 +400,20 @@
         "_csrf",
         "day",
         "scope"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/character_actions.html:30",
+      "ordinal": 1,
+      "action": "/{{ lang }}/admin/console/characters/{{ world|urlencode_strict }}/{{ character|urlencode_strict }}?operation={{ choice.op }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "destination_kind",
+        "{{ input.name }}"
       ],
       "submits": [
         {}
@@ -412,6 +471,137 @@
       ]
     },
     {
+      "source": "templates/admin/command_receipt.html:50",
+      "ordinal": 1,
+      "action": "/console/commands/{{ id }}/sudo?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "password",
+        "totp"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/command_receipt.html:57",
+      "ordinal": 1,
+      "action": "/console/commands/{{ id }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action",
+        "review_digest",
+        "acknowledge",
+        "binding",
+        "receipt",
+        "confirmation",
+        "code",
+        "reason",
+        "ticket_ref"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "confirm"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/command_receipt.html:74",
+      "ordinal": 1,
+      "action": "/console/commands/{{ id }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "review_digest",
+        "acknowledge",
+        "reviewed_intent",
+        "reviewed_preview",
+        "approve_binding",
+        "reject_binding",
+        "receipt",
+        "confirmation",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "approve"
+        },
+        {
+          "name": "action",
+          "value": "reject"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/command_receipt.html:95",
+      "ordinal": 1,
+      "action": "/console/commands/{{ id }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "cancel"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/commands.html:37",
+      "ordinal": 1,
+      "action": "{{ self.route() }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "operation",
+        "world_id",
+        "node_id",
+        "character_id",
+        "account_ref",
+        "param.{{ field.name }}",
+        "null.{{ field.name }}",
+        "params",
+        "due_at"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ op.name }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/commands_typed.html:17",
+      "ordinal": 1,
+      "action": "/console/commands/typed?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "operation",
+        "world_id",
+        "node_id",
+        "character_id",
+        "account_ref",
+        "param.{{ field.path }}"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ op }}"
+        },
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/downloads.html:21",
       "ordinal": 1,
       "action": "/admin/downloads",
@@ -421,6 +611,25 @@
         "channel",
         "policy",
         "metadata"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/economy_query_charts.html:26",
+      "ordinal": 1,
+      "action": "/console/analytics/query-charts?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "query",
+        "target",
+        "range",
+        "item_type_id",
+        "npc_type_id",
+        "source"
       ],
       "submits": [
         {}
@@ -496,6 +705,37 @@
       ]
     },
     {
+      "source": "templates/admin/game-report.html:32",
+      "ordinal": 1,
+      "action": "{{ path }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "target",
+        "range",
+        "{{ filter }}"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/game-report.html:86",
+      "ordinal": 1,
+      "action": "{{ path }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "target",
+        "continuation"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "templates/admin/incidents.html:102",
       "ordinal": 1,
       "action": "/admin/incidents",
@@ -524,6 +764,295 @@
         "case_id",
         "revision",
         "investigator"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_alerts.html:18",
+      "ordinal": 1,
+      "action": "/console/integrity",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "submission",
+        "alert_id",
+        "lang",
+        "subject",
+        "summary"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_alerts.html:31",
+      "ordinal": 1,
+      "action": "/console/integrity/alerts/{{ alert.id }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_case.html:21",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "submission",
+        "assignee",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "assign"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_case.html:27",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "submission",
+        "kind",
+        "value",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "note"
+        },
+        {
+          "name": "kind",
+          "value": "character"
+        },
+        {
+          "name": "kind",
+          "value": "account"
+        },
+        {
+          "name": "kind",
+          "value": "world"
+        },
+        {
+          "name": "kind",
+          "value": "receipt"
+        },
+        {
+          "name": "kind",
+          "value": "analytics"
+        },
+        {
+          "name": "action",
+          "value": "entry"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_case.html:41",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "submission",
+        "outcome",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "close"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_cases.html:25",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "submission",
+        "subject",
+        "summary"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_rules.html:21",
+      "ordinal": 1,
+      "action": "/console/integrity/rules?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "create_id",
+        "name",
+        "kind",
+        "threshold",
+        "window_days",
+        "world",
+        "shadow_days"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "{{ kind.id() }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_rules.html:45",
+      "ordinal": 1,
+      "action": "/console/integrity/rules/{{ rule.rule_id }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "version",
+        "kind",
+        "name",
+        "threshold",
+        "window_days",
+        "world",
+        "shadow_days"
+      ],
+      "submits": [
+        {
+          "name": "kind",
+          "value": "{{ rule.config.0.kind.id() }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_rules.html:59",
+      "ordinal": 1,
+      "action": "/console/integrity/rules/{{ rule.rule_id }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "version"
+      ],
+      "submits": [
+        {
+          "formaction": "/console/integrity/rules/{{ rule.rule_id }}/promote?lang={{ lang }}"
+        },
+        {
+          "formaction": "/console/integrity/rules/{{ rule.rule_id }}/archive?lang={{ lang }}"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_watchlist.html:5",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "submission",
+        "subject",
+        "reason",
+        "days"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_watchlist.html:21",
+      "ordinal": 1,
+      "action": "/console/integrity/watchlist/{{ row.id }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "submission",
+        "reason",
+        "days",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "renew"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/integrity_watchlist.html:30",
+      "ordinal": 1,
+      "action": "/console/integrity/watchlist/{{ row.id }}?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "submission",
+        "reason",
+        "action"
+      ],
+      "submits": [
+        {
+          "name": "action",
+          "value": "end"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/live_worlds.html:44",
+      "ordinal": 1,
+      "action": "{{ action }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "operation",
+        "next"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ section.op.name() }}"
+        },
+        {},
+        {
+          "name": "next",
+          "value": "{{ source }}"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/live_worlds.html:63",
+      "ordinal": 1,
+      "action": "{{ drain_action }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "{{ field.name }}"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/log_search.html:22",
+      "ordinal": 1,
+      "action": "/console/monitoring/logs?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "target"
       ],
       "submits": [
         {}
@@ -609,6 +1138,21 @@
       "fields": [
         "_csrf",
         "current_password"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/node_telemetry.html:41",
+      "ordinal": 1,
+      "action": "/console/monitoring/nodes?lang={{ lang }}",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "lang",
+        "node",
+        "metric"
       ],
       "submits": [
         {}
@@ -1065,7 +1609,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:31",
+      "source": "templates/admin/world/index.html:32",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1083,7 +1627,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:32",
+      "source": "templates/admin/world/index.html:33",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1101,7 +1645,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:35",
+      "source": "templates/admin/world/index.html:36",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1134,7 +1678,7 @@
       ]
     },
     {
-      "source": "templates/admin/world/index.html:38",
+      "source": "templates/admin/world/index.html:39",
       "ordinal": 1,
       "action": "/admin/world",
       "actionVariants": [],
@@ -1223,6 +1767,41 @@
         {
           "name": "action",
           "value": "{{ draft.action.key() }}"
+        },
+        {}
+      ]
+    },
+    {
+      "source": "templates/admin/world_ops.html:23",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "operation"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "world.get"
+        }
+      ]
+    },
+    {
+      "source": "templates/admin/world_ops.html:31",
+      "ordinal": 1,
+      "action": "",
+      "actionVariants": [],
+      "fields": [
+        "_csrf",
+        "operation",
+        "{{ field.name }}",
+        "announcement"
+      ],
+      "submits": [
+        {
+          "name": "operation",
+          "value": "{{ choice.name }}"
         },
         {}
       ]
@@ -2885,6 +3464,18 @@
       ]
     },
     {
+      "source": "templates/world/import.html:16",
+      "ordinal": 1,
+      "action": "/admin/world/import",
+      "actionVariants": [],
+      "fields": [
+        "_csrf"
+      ],
+      "submits": [
+        {}
+      ]
+    },
+    {
       "source": "crates/admin/src/bazaar.rs:297",
       "ordinal": 1,
       "action": "",
@@ -3120,7 +3711,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/console/templates/page.html:12",
+      "source": "crates/admin/src/console/templates/page.html:13",
       "ordinal": 1,
       "action": "{{ path }}?lang={{ lang }}",
       "actionVariants": [
@@ -3169,7 +3760,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/console/templates/read.html:6",
+      "source": "crates/admin/src/console/templates/read.html:13",
       "ordinal": 1,
       "action": "{{ path }}?lang={{ lang }}",
       "actionVariants": [],
@@ -3183,7 +3774,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/console/templates/read.html:33",
+      "source": "crates/admin/src/console/templates/read.html:45",
       "ordinal": 1,
       "action": "/admin/console/players/retry",
       "actionVariants": [],
@@ -3273,9 +3864,9 @@
       ]
     },
     {
-      "source": "crates/admin/src/control/controls_http.rs:121",
+      "source": "crates/admin/src/control/controls_http.rs:124",
       "ordinal": 1,
-      "action": "/admin/control/step-up?request_id={{ request_id }}",
+      "action": "{{ action }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -3286,7 +3877,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/control/controls_http.rs:121",
+      "source": "crates/admin/src/control/controls_http.rs:124",
       "ordinal": 2,
       "action": "",
       "actionVariants": [],
@@ -3316,7 +3907,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:55",
+      "source": "crates/admin/src/players/page.html:59",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -3334,7 +3925,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:87",
+      "source": "crates/admin/src/players/page.html:91",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -3351,7 +3942,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:101",
+      "source": "crates/admin/src/players/page.html:105",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -3368,7 +3959,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:111",
+      "source": "crates/admin/src/players/page.html:115",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -3385,7 +3976,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:124",
+      "source": "crates/admin/src/players/page.html:128",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -3403,7 +3994,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:125",
+      "source": "crates/admin/src/players/page.html:129",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -3420,7 +4011,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:135",
+      "source": "crates/admin/src/players/page.html:139",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -3438,7 +4029,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:138",
+      "source": "crates/admin/src/players/page.html:142",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -3455,7 +4046,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:139",
+      "source": "crates/admin/src/players/page.html:143",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -3473,7 +4064,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:140",
+      "source": "crates/admin/src/players/page.html:144",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -3491,7 +4082,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/players/page.html:142",
+      "source": "crates/admin/src/players/page.html:146",
       "ordinal": 1,
       "action": "/admin/players/{{ row.id }}",
       "actionVariants": [],
@@ -4136,7 +4727,7 @@
       ]
     },
     {
-      "source": "crates/identity/src/credentials_http.rs:234",
+      "source": "crates/identity/src/credentials_http.rs:235",
       "ordinal": 1,
       "action": "",
       "actionVariants": [],
@@ -4144,7 +4735,8 @@
         "_csrf",
         "current_password",
         "password",
-        "password_confirmation"
+        "password_confirmation",
+        "totp"
       ],
       "submits": [
         {}
@@ -4819,7 +5411,7 @@
       "route": "/{lang}/account/journal/reminders",
       "sources": [
         {
-          "source": "crates/playerdata/src/reminders/push.rs:69",
+          "source": "crates/playerdata/src/reminders/push.rs:74",
           "handler": "revoke"
         }
       ]
@@ -4919,7 +5511,7 @@
       "route": "/account/security/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:170",
+          "source": "crates/identity/src/credentials_http.rs:171",
           "handler": "revoke_native_device"
         }
       ]
@@ -4959,7 +5551,7 @@
       "route": "/account/sudo",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:158",
+          "source": "crates/identity/src/credentials_http.rs:159",
           "handler": "sudo"
         }
       ]
@@ -5099,8 +5691,8 @@
       "route": "/admin/console/enforcement",
       "sources": [
         {
-          "source": "crates/admin/src/console/enforcement/mod.rs:229",
-          "handler": "submit::"
+          "source": "crates/admin/src/console/enforcement/mod.rs:234",
+          "handler": "submit"
         }
       ]
     },
@@ -5109,8 +5701,8 @@
       "route": "/admin/console/enforcement/step-up",
       "sources": [
         {
-          "source": "crates/admin/src/console/enforcement/mod.rs:230",
-          "handler": "step_up::"
+          "source": "crates/admin/src/console/enforcement/mod.rs:235",
+          "handler": "step_up"
         }
       ]
     },
@@ -5119,7 +5711,7 @@
       "route": "/admin/console/players",
       "sources": [
         {
-          "source": "crates/admin/src/console/access.rs:562",
+          "source": "crates/admin/src/console/access.rs:587",
           "handler": "super::players::search::"
         }
       ]
@@ -5129,7 +5721,7 @@
       "route": "/admin/console/players/retry",
       "sources": [
         {
-          "source": "crates/admin/src/console/access.rs:566",
+          "source": "crates/admin/src/console/access.rs:591",
           "handler": "super::players::retry::"
         }
       ]
@@ -5159,7 +5751,7 @@
       "route": "/admin/control/approvals/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/control/controls_http.rs:33",
+          "source": "crates/admin/src/control/controls_http.rs:35",
           "handler": "approval_submit::"
         }
       ]
@@ -5169,7 +5761,7 @@
       "route": "/admin/control/step-up",
       "sources": [
         {
-          "source": "crates/admin/src/control/controls_http.rs:46",
+          "source": "crates/admin/src/control/controls_http.rs:48",
           "handler": "step_submit::"
         }
       ]
@@ -5739,7 +6331,7 @@
       "route": "/admin/world",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:118",
+          "source": "crates/world/src/admin.rs:135",
           "handler": "change::"
         }
       ]
@@ -5789,8 +6381,18 @@
       "route": "/admin/world/catalog/authorize",
       "sources": [
         {
-          "source": "crates/world/src/admin.rs:120",
+          "source": "crates/world/src/admin.rs:152",
           "handler": "authorize_candidate::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/admin/world/import",
+      "sources": [
+        {
+          "source": "crates/world/src/admin.rs:141",
+          "handler": "stage_import::"
         }
       ]
     },
@@ -5856,10 +6458,70 @@
     },
     {
       "method": "POST",
+      "route": "/console/analytics/query-charts",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/economy_query_charts.rs:312",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/commands",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/commands.rs:26",
+          "handler": "preview"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/commands/step-up",
+      "sources": [
+        {
+          "source": "crates/admin/src/control/controls_http.rs:72",
+          "handler": "step_submit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/commands/typed",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/commands/typed.rs:9",
+          "handler": "preview"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/commands/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/commands.rs:31",
+          "handler": "advance"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/commands/{id}/sudo",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/commands.rs:32",
+          "handler": "sudo"
+        }
+      ]
+    },
+    {
+      "method": "POST",
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:478",
+          "source": "crates/admin/src/console/mod.rs:635",
           "handler": "submit::"
         }
       ]
@@ -5869,7 +6531,137 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:490",
+          "source": "crates/admin/src/console/mod.rs:647",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/integrity",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/integrity.rs:39",
+          "handler": "open"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/integrity/alerts/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/integrity_rules.rs:45",
+          "handler": "ack"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/integrity/cases/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/integrity.rs:40",
+          "handler": "change_case"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/integrity/commands",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/commands.rs:27",
+          "handler": "typed_preview"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/integrity/rules",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/integrity_rules.rs:38",
+          "handler": "create"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/integrity/rules/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/integrity_rules.rs:39",
+          "handler": "edit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/integrity/rules/{id}/{action}",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/integrity_rules.rs:40",
+          "handler": "lifecycle"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/integrity/watchlist",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/integrity.rs:41",
+          "handler": "add_watch"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/integrity/watchlist/{id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/integrity.rs:45",
+          "handler": "change_watch"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/monitoring/alerts",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/alert_triage.rs:20",
+          "handler": "list::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/monitoring/alerts/ack",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/alert_triage.rs:21",
+          "handler": "ack::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/monitoring/logs",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/log_search.rs:35",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/monitoring/nodes",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/node_telemetry.rs:146",
           "handler": "submit::"
         }
       ]
@@ -5879,7 +6671,17 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:486",
+          "source": "crates/admin/src/console/mod.rs:643",
+          "handler": "submit::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/console/reports/{report}",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/monitoring.rs:380",
           "handler": "submit::"
         }
       ]
@@ -5889,7 +6691,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:482",
+          "source": "crates/admin/src/console/mod.rs:639",
           "handler": "submit::"
         }
       ]
@@ -6099,7 +6901,7 @@
       "route": "/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:163",
+          "source": "crates/identity/src/credentials_http.rs:164",
           "handler": "change"
         }
       ]
@@ -6183,7 +6985,7 @@
       "route": "/{lang}/account/bazaar/history",
       "sources": [
         {
-          "source": "crates/bazaar/src/history/mod.rs:29",
+          "source": "crates/bazaar/src/history/mod.rs:30",
           "handler": "mutate"
         }
       ]
@@ -6251,7 +7053,7 @@
       "route": "/{lang}/account/characters/new",
       "sources": [
         {
-          "source": "crates/characters/src/create_web/http.rs:97",
+          "source": "crates/characters/src/create_web/http.rs:98",
           "handler": "submit::"
         }
       ]
@@ -6305,7 +7107,7 @@
       "route": "/{lang}/account/hunts/{id}/share",
       "sources": [
         {
-          "source": "crates/playerdata/src/hunts_web.rs:62",
+          "source": "crates/playerdata/src/hunts_web.rs:66",
           "handler": "share"
         }
       ]
@@ -6335,7 +7137,7 @@
       "route": "/{lang}/account/journal/reminders",
       "sources": [
         {
-          "source": "crates/playerdata/src/reminders/push.rs:69",
+          "source": "crates/playerdata/src/reminders/push.rs:74",
           "handler": "subscribe"
         }
       ]
@@ -6345,7 +7147,7 @@
       "route": "/{lang}/account/journal/reports/email",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:473",
+          "source": "crates/playerdata/src/reports/http.rs:478",
           "handler": "preference"
         }
       ]
@@ -6355,7 +7157,7 @@
       "route": "/{lang}/account/journal/reports/notes",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:465",
+          "source": "crates/playerdata/src/reports/http.rs:470",
           "handler": "save_note"
         }
       ]
@@ -6365,7 +7167,7 @@
       "route": "/{lang}/account/journal/reports/weekly-note",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:474",
+          "source": "crates/playerdata/src/reports/http.rs:479",
           "handler": "save_weekly_note"
         }
       ]
@@ -6569,7 +7371,7 @@
       "route": "/{lang}/account/security/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:170",
+          "source": "crates/identity/src/credentials_http.rs:171",
           "handler": "revoke_native_device"
         }
       ]
@@ -6619,8 +7421,48 @@
       "route": "/{lang}/account/sudo",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:158",
+          "source": "crates/identity/src/credentials_http.rs:159",
           "handler": "sudo"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/character_actions.rs:24",
+          "handler": "preview"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/console/worlds",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/live_worlds.rs:30",
+          "handler": "read::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/console/worlds/drain",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/live_worlds.rs:31",
+          "handler": "drain::"
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "route": "/{lang}/admin/console/worlds/{id}/ops",
+      "sources": [
+        {
+          "source": "crates/admin/src/console/world_ops.rs:49",
+          "handler": "submit::"
         }
       ]
     },
@@ -7115,7 +7957,7 @@
       "route": "/{lang}/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:163",
+          "source": "crates/identity/src/credentials_http.rs:164",
           "handler": "change"
         }
       ]
@@ -7471,7 +8313,7 @@
       "route": "/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:163",
+          "source": "crates/identity/src/credentials_http.rs:164",
           "handler": "change"
         }
       ]
@@ -7515,7 +8357,7 @@
       "route": "/{lang}/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:163",
+          "source": "crates/identity/src/credentials_http.rs:164",
           "handler": "change"
         }
       ]

@@ -5,7 +5,7 @@ mod import;
 mod store;
 mod types;
 
-pub use store::WorldStore;
+pub use store::{NpcMarkerSnapshot, WorldStore};
 pub use types::{
     Entity, ImportConfig, ImportIssue, ImportMapping, ImportReport, SchemaScope, VersionStatus,
     WorldError, WorldOptions,

@@ -64,6 +64,14 @@ Browser and API 503 entries cover explicitly unavailable feature surfaces.
 | `OTERYN_ADMIN_CHARTS_EXTENDED_ENABLED` | — | — | Read-only. Enables the extended datasets on the existing staff charts and exports. |
 | `OTERYN_ADMIN_COMMERCE`, `OTERYN_PREMIUM_ENABLED`, `OTERYN_REFUNDS_ENABLED`, `OTERYN_PAYMENTS_ENABLED`, `OTERYN_WALLET_ENABLED` | `G:/admin/commerce` `G:/admin/commerce/wallet` `G:/admin/commerce/reconciliation` `GP:/admin/commerce/reconcile` `P:/admin/commerce/{commerce_action}` `P:/admin/commerce/approvals/{id}` `P:/admin/commerce/cancellations/{id}` `P:/admin/commerce/reconciliation/{id}/resolve` `P:/admin/commerce/reconciliation/{id}/retry-top-up` | commerce.refund requires admin commerce, refunds and configured payments. Payment reconciliation routes require admin commerce and payments. Top-up retries also require wallet. wallet.top_up requires payments and wallet. referrals.process applies premium only when premium is on. | commerce_operations, commerce_refunds, admin_approvals, audit_log, outbox, premium_ledger, premium_audit, premium_authority, wallet_accounts, wallet_adjustments, wallet_entries, wallet_operations, payment_intents, payment_events, payment_reconciliation_runs, payment_reconciliation_discrepancies |
 | `OTERYN_ADMIN_CONSOLE` | `G:/console` `GP:/console/dashboard` `GP:/console/worlds` `GP:/console/nodes` `GP:/console/database` `GP:/admin/console/players` `P:/admin/console/players/retry` `G:/admin/console/audit` `G:/admin/console/access` `G:/admin/console/approvals` | — | admin_approvals, audit_log, admin_control_* |
+| `OTERYN_ADMIN_CONSOLE`, `PORTAL_ADMIN_CONTROL_ENABLED` | `GP:/console/commands` `G:/console/commands/history` `GP:/console/commands/typed` `GP:/console/commands/step-up` `GP:/console/commands/{id}` `P:/console/commands/{id}/sudo` `GP:/console/integrity/commands` `GP:/{lang}/admin/console/characters/world-a/42` | Scheduled command dispatch requires a configured signer. | admin_control_scheduled_commands, admin_control_command_intents, admin_control_requests, admin_control_results, admin_control_step_up_attempts, audit_log |
+| `OTERYN_ADMIN_CONSOLE`, `PORTAL_ADMIN_CONTROL_ENABLED` | `G:/{lang}/admin/console/approvals` `G:/admin/console/capabilities` | — | Phase-2 command inbox and capability readout. Decisions use the existing command receipt POST. |
+| `OTERYN_ADMIN_CONSOLE` and `PORTAL_ADMIN_CONTROL_ENABLED` | `GP:/{lang}/admin/console/worlds/{id}/ops` `G:/admin/console/world-ops.js` | Existing agent command delivery | admin_control_command_intents, admin_control_requests, audit_log |
+| `OTERYN_ADMIN_CONSOLE` + `PORTAL_ADMIN_CONTROL_ENABLED` | `GP:/{lang}/admin/console/worlds` `P:/{lang}/admin/console/worlds/drain` | Node drain also requires `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS` and a live agent capability. | admin_control_*, audit_log |
+| `OTERYN_ADMIN_CONSOLE`, `PORTAL_ADMIN_CONTROL_ENABLED` | `GP:/console/integrity` `GP:/console/integrity/cases/{id}` `G:/console/integrity/accounts/{id}` `GP:/console/integrity/watchlist` `P:/console/integrity/watchlist/{id}` | — | admin_integrity_cases, admin_integrity_case_entries, admin_integrity_watchlist, admin_integrity_mutation_receipts, audit_log |
+| `OTERYN_ADMIN_CONSOLE`, `PORTAL_ADMIN_CONTROL_ENABLED` | `G:/console/integrity/alerts` `P:/console/integrity/alerts/{id}` `GP:/console/integrity/rules` `GP:/console/integrity/rules/{id}` `P:/console/integrity/rules/{id}/promote` `P:/console/integrity/rules/{id}/archive` | integrity.evaluate | admin_integrity_rules, admin_integrity_rule_versions, admin_integrity_evaluations, audit_log |
+| `OTERYN_ADMIN_CONSOLE` | `GP:/console/reports/metrics` `GP:/console/reports/alerts` `GP:/console/reports/logs` `GP:/console/reports/gold_supply` `GP:/console/reports/gold_sources_sinks` `GP:/console/reports/item_supply_by_type` `GP:/console/reports/market_price_series` `GP:/console/reports/market_volume` `GP:/console/reports/npc_trade_flow` `GP:/console/reports/top_wealth` | Query dispatch also requires `PORTAL_ADMIN_CONTROL_ENABLED`, the operation allowlist, and a current agent. | admin_control_requests, audit_log |
+| `OTERYN_ADMIN_CONSOLE` | `GP:/console/analytics/query-charts` `GP:/console/monitoring/alerts` `P:/console/monitoring/alerts/ack` `GP:/console/monitoring/logs` `G:/console/monitoring/logs.js` `GP:/console/monitoring/nodes` `G:/console/worlds/daily` | Query dispatch also requires `PORTAL_ADMIN_CONTROL_ENABLED`, the operation allowlist, and a current agent. Alert acknowledgment uses the existing command workflow. | admin_control_requests, admin_control_command_intents, audit_log |
 | `OTERYN_ADMIN_CONTROL` | `GP:/admin/control/step-up` `~GP:/admin/control/approvals/{id}` | — | The portal serves step-up. Generic approvals require a router with target-specific authority and return 404 on the portal. admin_control_approvals, admin_control_previews, admin_control_requests, admin_control_step_up_attempts, audit_log |
 | `OTERYN_ADMIN_PRIVILEGED_GRANTS` | — | — | Off by default. Enables the independently approved privileged role-grant flow on the existing staff panel. privileged_role_grants, account_roles, audit_log |
 | `OTERYN_ADMIN_PANEL` | `G:/admin` `GP:/admin/roles` `G:/admin/pages` `GP:/admin/pages/rules/{lang}` `GP:/admin/news` `G:/admin/news/create` `G:/admin/news/{id}/edit` `PUD:/admin/news/{id}` `P:/admin/news/{id}/delete` `GP:/admin/events` `G:/admin/events/create` `G:/admin/events/{id}/edit` `PU:/admin/events/{id}` `PU:/admin/events/{id}/status` `GP:/admin/announcements` `G:/admin/announcements/create` `GP:/admin/announcements/{id}/edit` `GP:/admin/media` `G:/admin/media/{id}/content` `G:/admin/media/{id}/thumbnail` `PD:/admin/media/{id}` `P:/admin/media/{id}/delete` `G:/admin/wiki` `G:/admin/wiki/articles/create` `GP:/admin/wiki/articles` `G:/admin/wiki/articles/{id}/edit` `P:/admin/wiki/articles/{id}` `G:/admin/wiki/articles/{id}/revisions` `G:/admin/wiki/articles/{id}/preview/{lang}` `P:/admin/wiki/articles/{id}/revisions/{id}/restore` `P:/admin/wiki/articles/{id}/publish` `G:/admin/moderation/enforcement` `GP:/admin/moderation/enforcement/{id}` `G:/admin/moderation/enforcement/create` `G:/admin/moderation/enforcement/appeals` | — | account_roles, audit_log, pages, editorial_pages, editorial_page_revisions, news, events, announcements, media, media_references, wiki_* and support moderation records |
@@ -235,3 +243,41 @@ HTTPS origin, and the PLN package catalogue are valid. An enabled native
 sandbox keeps precedence in testing and preprod. The Stripe webhook uses
 `Stripe-Signature` on the same path as the sandbox webhook and has its own
 flag and file-based signing secret. See [Stripe setup](payments-stripe.md).
+
+The localized character actions route (`GP:/{lang}/admin/console/characters/{world_id}/{character_id}`) requires both `OTERYN_ADMIN_CONSOLE` and `PORTAL_ADMIN_CONTROL_ENABLED`. Kick, message and teleport also require their exact entry in `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS`, a current world agent advertising the pinned operation, and staff authorization.
+
+### ADM2 command approvals and scheduling
+
+Run the normal SQLx migrator for the command-intent and scheduled-command
+migrations. SQLx records the versions and skips them on later runs.
+
+For an ADM2 rollback, disable `OTERYN_ADMIN_CONSOLE` to stop issuing browser
+decisions and running the scheduler. Disable `PORTAL_ADMIN_CONTROL_ENABLED`
+as well when rolling back the agent channel. Keep the intent, schedule,
+request, receipt and audit rows for reconciliation. Before re-enabling the
+scheduler, review pending schedules and start a new intent where the
+authorization has expired. Confirm the outcome of any previously delivered
+request from its receipt before submitting it again.
+
+### ADM2 integrity cases
+
+Both `PORTAL_ADMIN_CONTROL_ENABLED` and `OTERYN_ADMIN_CONSOLE` must be enabled.
+`admin.integrity.manage` grants case and watchlist access.
+`admin.integrity.sensitive` separately grants audited account login history.
+IP and device values remain masked until an open case names that account.
+The migration adds permission keys without granting either permission.
+
+Integrity rules and their evaluator require both `OTERYN_ADMIN_CONSOLE=true`
+and `PORTAL_ADMIN_CONTROL_ENABLED=true`. Reads require `game.analytics.player`.
+Rule changes and alert acknowledgments additionally require `admin.roles.manage`.
+The worker reads existing analytics receipts and Platform security events.
+The evaluator groups observations into fixed UTC windows. Daily supply and
+market prices use fully covered daily buckets. Wealth uses matching pseudonyms
+and snapshots within one hour of a 24-hour separation, normalized to a daily
+change. New rules can filter Game analytics by world. Existing versions that use
+unsupported dimensions produce a no-data evaluation until edited.
+
+To roll back the integrity rules surface and evaluator, disable either feature flag
+and retain the rules, evaluations, and cases. Re-enable the flags after deploying
+the corrected build. Reapply through the normal SQLx migrator, which tracks applied
+versions. Direct execution of the migration SQL is intended for fresh schemas.

@@ -293,6 +293,10 @@ impl ProviderWebhook {
         if !self.verify(headers, body) {
             return Delivery::Unauthenticated;
         }
+        self.deliver_verified(body).await
+    }
+
+    async fn deliver_verified(&self, body: &[u8]) -> Delivery {
         let Ok(envelope) = serde_json::from_slice::<Envelope>(body) else {
             return Delivery::Invalid;
         };
@@ -507,11 +511,19 @@ async fn receive(State(service): State<Option<Receiver>>, request: Request) -> R
     }
     let (parts, body) = request.into_parts();
     // Include body collection, pool acquisition and the decision in one deadline.
+    let mut authenticated = false;
     let delivery = sqlx::__rt::timeout(HANDLER_DEADLINE, async {
         let body = to_bytes(body, limit).await.ok()?;
+        authenticated = match &service {
+            Receiver::Sandbox(service) => service.verify(&parts.headers, &body),
+            Receiver::Stripe(service) => service.verify(&parts.headers, &body),
+        };
+        if !authenticated {
+            return Some(Delivery::Unauthenticated);
+        }
         Some(match service {
-            Receiver::Sandbox(service) => service.deliver(&parts.headers, &body).await,
-            Receiver::Stripe(service) => service.deliver(&parts.headers, &body).await,
+            Receiver::Sandbox(service) => service.deliver_verified(&body).await,
+            Receiver::Stripe(service) => service.deliver_verified(&body).await,
         })
     })
     .await;
@@ -521,6 +533,11 @@ async fn receive(State(service): State<Option<Receiver>>, request: Request) -> R
         Err(_) => Delivery::Unavailable,
     };
     let mut response = respond(delivery);
+    if authenticated && response.status().is_server_error() {
+        response
+            .extensions_mut()
+            .insert(oteryn_web::observability::OperationFailure::PaymentWebhook);
+    }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
@@ -553,4 +570,73 @@ pub fn configured_router(
         Arc::new(ProviderWebhook::new(pool, coins, signer, settings))
     });
     router(service)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn only_configured_webhook_unavailability_is_classified()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use oteryn_web::observability::OperationFailure;
+
+        let secret = [b'a'; 32];
+        let pool = oteryn_db::lazy_pool("postgres://localhost/unused")?;
+        pool.close().await;
+        let signer = TestProvider::new(&secret)?;
+        let coins = CoinPurchases::new(
+            pool.clone(),
+            crate::coin::CoinSettings {
+                enabled: true,
+                packages: Vec::new(),
+                origin: "https://portal.example".into(),
+                environment: "testing".into(),
+            },
+            signer.clone(),
+            Arc::new(crate::property_tests::Host(pool.clone())),
+        );
+        let receiver = Arc::new(ProviderWebhook::new(
+            pool,
+            Arc::new(coins),
+            signer,
+            WebhookSettings {
+                secrets: vec![secret.to_vec()],
+            },
+        ));
+        let body = br#"{"version":1,"event_id":"fixture","type":"ignored"}"#;
+        let at = now().ok_or("system clock unavailable")?;
+        let signature = sign(&secret, at, body).ok_or("could not sign fixture")?;
+        use http_body_util::BodyExt;
+        let stalled = router(Some(receiver.clone()))
+            .oneshot(Request::post(PATH).body(Body::new(
+                Body::empty().with_trailers(std::future::pending()),
+            ))?)
+            .await?;
+        assert_eq!(stalled.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(stalled.extensions().get::<OperationFailure>().is_none());
+
+        for service in [None, Some(receiver)] {
+            let configured = service.is_some();
+            let response = router(service)
+                .oneshot(
+                    Request::post(PATH)
+                        .header(TIMESTAMP_HEADER, at.to_string())
+                        .header(SIGNATURE_HEADER, &signature)
+                        .body(Body::from(&body[..]))?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                matches!(
+                    response.extensions().get::<OperationFailure>(),
+                    Some(OperationFailure::PaymentWebhook)
+                ),
+                configured,
+            );
+        }
+        Ok(())
+    }
 }

@@ -366,7 +366,7 @@ async fn finish_browser_login(
         .fetch_one(&db.pool).await.unwrap();
     let pair = rcgen::KeyPair::generate().unwrap();
     let public = pair.public_key_raw();
-    let signing = rustls::crypto::ring::sign::any_supported_type(
+    let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(
         &rustls::pki_types::PrivatePkcs8KeyDer::from(pair.serialize_der()).into(),
     )
     .unwrap()

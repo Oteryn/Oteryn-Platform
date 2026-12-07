@@ -84,6 +84,8 @@ impl Filter {
 #[derive(Debug, Clone)]
 pub struct LedgerSnapshot {
     pub query_id: Uuid,
+    pub observed_at: String,
+    pub partial: bool,
     pub rows: Vec<LedgerRow>,
 }
 #[derive(Debug, Clone)]
@@ -128,6 +130,35 @@ struct Event {
     created_at: OffsetDateTime,
     before: Value,
     after: Value,
+    timed_out_without_result: bool,
+}
+
+impl Event {
+    fn details(&self, lang: &str) -> String {
+        let annotation = match self.action.as_str() {
+            _ if self.timed_out_without_result => {
+                format!(" · {}", super::text(lang, "commands-timeout-unknown"))
+            }
+            "rbac.role.granted" | "rbac.role.revoked" => self
+                .after
+                .get("role")
+                .and_then(|role| Field::Role.value(role))
+                .map_or_else(String::new, |role| {
+                    format!(" · {} {role}", tr(lang, "audit-field-role"))
+                }),
+            _ => String::new(),
+        };
+        format!(
+            "{} · {} · {} · {}{}",
+            self.request_id,
+            self.admin,
+            self.operation,
+            self.target
+                .clone()
+                .unwrap_or_else(|| tr(lang, "audit-target-hidden")),
+            annotation,
+        )
+    }
 }
 
 async fn platform_rows(
@@ -141,7 +172,20 @@ async fn platform_rows(
                 action, COALESCE(operation, action) AS operation, ",
     );
     query
-        .push("visible.target, created_at, before, after FROM audit_log CROSS JOIN LATERAL (VALUES (CASE WHEN action = ANY(")
+        .push(
+            "visible.target, created_at, before, after,
+            COALESCE(action='admin.control.transition' AND EXISTS (
+                SELECT 1 FROM admin_control_requests r WHERE r.request_id=audit_log.request_id
+                  AND r.delivered_at IS NOT NULL AND r.expires_at <= statement_timestamp()
+                  AND r.status=after->>'status' AND r.status IN ('expired','accepted','in_progress')
+                  AND (r.status<>'expired' OR before->>'status'='delivered')
+                  AND NOT EXISTS (SELECT 1 FROM admin_control_results result
+                                  WHERE result.request_id=r.request_id
+                                    AND result.status IN ('succeeded','failed','rejected','expired','cancelled'))
+            ), false)
+                AS timed_out_without_result
+            FROM audit_log CROSS JOIN LATERAL (VALUES (CASE WHEN action = ANY(",
+        )
         .push_bind(EDITORIAL_PAGE_ACTIONS)
         .push(") AND NOT (")
         .push(TARGET)
@@ -214,26 +258,7 @@ async fn platform_rows(
         entries: events
             .into_iter()
             .map(|event| Entry {
-                details: format!(
-                    "{} · {} · {} · {}{}",
-                    event.request_id,
-                    event.admin,
-                    event.operation,
-                    event
-                        .target
-                        .clone()
-                        .unwrap_or_else(|| tr(lang, "audit-target-hidden")),
-                    match event.action.as_str() {
-                        "rbac.role.granted" | "rbac.role.revoked" => event
-                            .after
-                            .get("role")
-                            .and_then(|role| Field::Role.value(role))
-                            .map_or_else(String::new, |role| {
-                                format!(" · {} {role}", tr(lang, "audit-field-role"))
-                            }),
-                        _ => String::new(),
-                    }
-                ),
+                details: event.details(lang),
                 changes: changes(
                     lang,
                     &event.action,
@@ -630,6 +655,8 @@ pub(crate) async fn page<B: Backend>(
             .await
             .is_ok();
         page.audit_rows = Some(platform_rows(&state.pool, &filter, lang, binding_alerts).await?);
+        super::record_console_view(&state.pool, actor, Uuid::now_v7(), "audit.platform",
+            serde_json::json!({"binding_alerts": binding_alerts, "source_request_id": filter.request_id})).await.map_err(|_| Error::Unavailable)?;
         page.audit_diff = Some(DiffLabels {
             field: tr(lang, "audit-diff-field"),
             before: tr(lang, "audit-diff-before"),
@@ -656,12 +683,12 @@ pub(crate) async fn page<B: Backend>(
         .await?;
     }
     let ledger_scope = ledger.as_ref().map(|_| tr(lang, "audit-game-page-scope"));
-    page.section(
+    page.game_section(
         "game-source",
-        ledger.map(|snapshot| {
+        ledger.as_ref().map(|snapshot| {
             snapshot
                 .rows
-                .into_iter()
+                .iter()
                 .filter(|r| {
                     filter.request_id.is_none_or(|id| id == r.request_id)
                         && filter.admin.is_none_or(|id| id.to_string() == r.admin)
@@ -689,6 +716,10 @@ pub(crate) async fn page<B: Backend>(
                 })
                 .collect()
         }),
+        None,
+        ledger
+            .as_ref()
+            .map(|snapshot| (snapshot.observed_at.as_str(), snapshot.partial)),
     );
     page.source = tr(
         lang,
@@ -698,6 +729,14 @@ pub(crate) async fn page<B: Backend>(
             "game-source"
         },
     );
+    if platform {
+        let target = filter
+            .request_id
+            .map_or_else(|| "audit".to_owned(), |id| id.to_string());
+        super::commands::view_audit(&state.pool, actor, "console.audit.viewed", &target)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+    }
     page.audit_filter = Some(filter);
     let html = AuditPage { page, ledger_scope }
         .render()

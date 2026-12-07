@@ -37,6 +37,9 @@
       <option value="{{ option.value }}"{% if option.selected %} selected{% endif %}>{{ locale.text(option.label) }}</option>
       {% endfor %}
     </select>
+    <label for="prices">{{ locale.text("items-price-choices") }}</label>
+    <p id="price-help">{{ locale.text("items-price-help") }}</p>
+    <textarea class="op-input" id="prices" name="prices" rows="4" maxlength="4096" aria-describedby="price-help">{{ prices }}</textarea>
     <button class="op-button" type="submit">{{ locale.text("items-submit") }}</button>
   </form>
   {% if empty %}<p>{{ locale.text("items-empty") }}</p>{% endif %}
@@ -50,7 +53,9 @@
           <dt>{{ locale.text("items-quantity") }}</dt><dd>{{ item.quantity }}</dd>
           <dt>{{ locale.text("items-location") }}</dt><dd>{{ item.location }}</dd>
           <dt>{{ locale.text("items-estimate") }}</dt><dd>{{ item.estimate }}</dd>
-          <dt>{{ locale.text("items-source") }}</dt><dd>{{ item.source }}</dd>
+          {% if let Some(source) = item.source %}
+          <dt>{{ locale.text("items-source") }}</dt><dd>{{ source }}</dd>
+          {% endif %}
         </dl>
         {% if item.bazaar %}<a href="/{{ locale.0 }}/bazaar">{{ locale.text("items-bazaar") }}</a>{% endif %}
       </article>
@@ -58,10 +63,10 @@
     {% endfor %}
   </ul>
   {% if let Some(page) = previous %}
-  <a class="op-button" href="?q={{ query|urlencode_strict }}&amp;location={{ location }}&amp;page={{ page }}">{{ locale.text("items-previous") }}</a>
+  <a class="op-button" href="?q={{ query|urlencode_strict }}&amp;location={{ location }}&amp;prices={{ prices|urlencode_strict }}&amp;page={{ page }}">{{ locale.text("items-previous") }}</a>
   {% endif %}
   {% if let Some(page) = next %}
-  <a class="op-button" href="?q={{ query|urlencode_strict }}&amp;location={{ location }}&amp;page={{ page }}">{{ locale.text("items-next") }}</a>
+  <a class="op-button" href="?q={{ query|urlencode_strict }}&amp;location={{ location }}&amp;prices={{ prices|urlencode_strict }}&amp;page={{ page }}">{{ locale.text("items-next") }}</a>
   {% endif %}
 </main>
 </body>

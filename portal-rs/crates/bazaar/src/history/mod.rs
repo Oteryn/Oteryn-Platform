@@ -1,5 +1,6 @@
 //! Browser reads and account preferences for settled Platform sales.
 mod store;
+pub use store::settled_item_quote;
 
 use askama::Template;
 use axum::{

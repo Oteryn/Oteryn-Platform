@@ -78,6 +78,7 @@ impl Channel for Fixture {
                 vec![(op, 1)]
             },
             result: Some(CachedResult {
+                partial: false,
                 owner_epoch: if self.mode == 6 { 2 } else { 1 },
                 request_id: request.unwrap_or_else(Uuid::now_v7),
                 actor: if self.mode == 4 {
@@ -153,13 +154,13 @@ async fn body(response: Response) -> String {
     )
     .unwrap()
 }
-struct Db {
+pub(super) struct Db {
     root: PgPool,
-    pool: PgPool,
+    pub(super) pool: PgPool,
     schema: String,
 }
 impl Db {
-    async fn new() -> Option<Self> {
+    pub(super) async fn new() -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("Skipping PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -206,7 +207,7 @@ impl Db {
             .unwrap();
         actor
     }
-    async fn close(self) {
+    pub(super) async fn close(self) {
         self.pool.close().await;
         sqlx::query(AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
@@ -564,6 +565,13 @@ async fn postgres_binding_alerts_require_the_dedicated_permission() {
     sqlx::query("INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_admin' AND built_in")
         .bind(actor).execute(&db.pool).await.unwrap();
     let page = body(read(true).await).await;
+    let _ = body(read(true).await).await;
+    for target in ["dashboard.binding_alerts", "dashboard.character_creation"] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE actor=$1 AND action='console.viewed' AND target=$2",
+        ).bind(actor).bind(target).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(count, 2);
+    }
     assert!(page.contains("IMMUTABLE_BINDING"));
     assert!(page.contains(&alarm.to_string()));
     assert!(page.contains("binding-fingerprint"));
@@ -586,4 +594,141 @@ async fn postgres_binding_alerts_require_the_dedicated_permission() {
     assert!(!denied.contains(&alarm.to_string()));
     assert!(!denied.contains("Requests awaiting a receipt"));
     db.close().await;
+}
+
+#[tokio::test]
+async fn game_freshness_uses_observed_time_and_marks_partial_or_unavailable() {
+    let actor = Uuid::now_v7();
+    let operation = Operation::Database;
+    let selection = Selection {
+        agent: Some("agent-a".into()),
+        ..Selection::default()
+    };
+    let Ok(mut view) = fixture(0)
+        .read(actor, "agent-a", operation, None, None)
+        .await
+    else {
+        panic!("fixture should return a view");
+    };
+    let Some(result) = view.result.as_mut() else {
+        panic!("fixture should return a result");
+    };
+    result.partial = true;
+    let now = view.last_contact;
+    result.observed_at = now - Duration::from_secs(2);
+    let partial = game_section("en", actor, &selection, operation, Some(view.clone()), now);
+    assert_eq!(partial.state, "Partial");
+    assert_eq!(partial.freshness, locale::seconds_ago("en", 2));
+    assert!(partial.observed_at.is_some());
+    assert_eq!(partial.records.len(), 1);
+
+    view.result = None;
+    let missing = game_section("en", actor, &selection, operation, Some(view), now);
+    assert_eq!(missing.state, "Unavailable");
+    assert_eq!(missing.freshness, "Unavailable");
+    assert!(missing.observed_at.is_none());
+    assert!(missing.records.is_empty());
+}
+
+#[tokio::test]
+async fn postgres_topology_views_append_audit_before_disclosure() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Db::new().await.expect("PostgreSQL required");
+    let actor = db.staff().await;
+    let router = app(db.pool.clone(), actor, fixture(0), true, true);
+    for path in [
+        "/console/worlds?agent=agent-a&lang=en",
+        "/console/worlds?agent=agent-a&lang=en",
+        "/console/nodes?agent=agent-a&target=node-a&lang=en",
+    ] {
+        let response = get(router.clone(), path).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body(response).await.contains("fixture-healthy"));
+    }
+    let viewed: Vec<String> = sqlx::query_scalar(
+        "SELECT target FROM audit_log WHERE actor=$1 AND action='console.topology.viewed' ORDER BY target",
+    )
+    .bind(actor)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(viewed, ["node.get", "world.list", "world.list"]);
+
+    sqlx::query(
+        "ALTER TABLE audit_log ADD CONSTRAINT test_refuse_topology_view
+         CHECK (action <> 'console.topology.viewed') NOT VALID",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let response = get(router, "/console/worlds?agent=agent-a&lang=en").await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!body(response).await.contains("fixture-healthy"));
+    db.close().await;
+}
+
+struct LimitedReportGrant(Permission);
+
+impl Permissions for LimitedReportGrant {
+    async fn navigation(&self, _: CheckContext) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn check(&self, _: CheckContext, _: Operation) -> Result<(), Error> {
+        Err(Error::Denied)
+    }
+
+    async fn check_report(&self, _: CheckContext, permission: Permission) -> Result<(), Error> {
+        if self.0 == permission {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
+    }
+}
+
+#[tokio::test]
+async fn adm3_limited_staff_landing_preserves_adm2_reports() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://unused@localhost/unused")
+        .unwrap();
+    let actor = CheckContext {
+        account: Uuid::now_v7(),
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: None,
+    };
+    for (grant, location) in [
+        (
+            Permission::GameAnalyticsRead,
+            "/console/reports/gold_supply?lang=pl",
+        ),
+        (Permission::GameOpsLogsRead, "/console/reports/logs?lang=pl"),
+    ] {
+        let app = routes(Console {
+            enabled: true,
+            permissions: LimitedReportGrant(grant),
+            channel: fixture(0),
+            pool: pool.clone(),
+        })
+        .layer(Extension(actor));
+        let response = get(app, "/console?lang=pl").await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(response.headers()[header::LOCATION], location);
+    }
+}
+
+#[tokio::test]
+async fn adm3_world_daily_navigation_is_shared_and_permission_gated() {
+    let actor = CheckContext {
+        account: Uuid::now_v7(),
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: None,
+    };
+    let path = "/console/worlds/daily?lang=en";
+    let allowed = navigation(&Grants(true), actor, "en").await;
+    assert_eq!(allowed.iter().filter(|link| link.url == path).count(), 1);
+    let denied = navigation(&Grants(false), actor, "en").await;
+    assert!(!denied.iter().any(|link| link.url == path));
 }

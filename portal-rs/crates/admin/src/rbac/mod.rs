@@ -115,6 +115,17 @@ pub async fn lock_mutation(connection: &mut PgConnection) -> Result<(), sqlx::Er
     lock_accounts_and_mutation(connection, &[]).await
 }
 
+/// Hold role grants stable while a previously authorized worker claims a request.
+pub(crate) async fn lock_mutation_for_read(
+    connection: &mut PgConnection,
+) -> Result<(), sqlx::Error> {
+    mutation_budget(&mut *connection).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(71010)")
+        .execute(connection)
+        .await?;
+    Ok(())
+}
+
 /// Unavailable, missing and conflicting identity state all deny access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountState {

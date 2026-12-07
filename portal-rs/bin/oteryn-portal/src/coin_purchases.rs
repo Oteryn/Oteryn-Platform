@@ -79,7 +79,7 @@ fn checkout_routes(pool: PgPool, service: Option<Arc<CoinPurchases>>) -> Router 
 /// A fresh random signing key; only this process can sign sandbox events.
 fn sandbox_provider() -> Option<TestProvider> {
     let mut key = [0_u8; 32];
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .secure_random
         .fill(&mut key)
         .ok()?;

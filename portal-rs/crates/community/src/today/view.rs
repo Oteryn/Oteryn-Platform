@@ -55,7 +55,9 @@ impl DailyView {
     }
 
     pub(super) fn for_date(mut self, date: time::Date, now: i64) -> Result<Self, Error> {
-        let today = super::selection::day(now).ok_or(Error::Unavailable)?;
+        let today = time::OffsetDateTime::from_unix_timestamp(now)
+            .map_err(|_| Error::Unavailable)?
+            .date();
         let start = date.midnight().assume_utc().unix_timestamp();
         let end = start + 86_400;
         if date > today || end <= self.history_complete_from {
@@ -78,6 +80,43 @@ impl DailyView {
             && now.saturating_add(1) < self.current.until
     }
 }
+/// Staff can display the completeness cut of a qualified generation after it
+/// stops being current. Its daily facts must stay withheld.
+#[allow(dead_code)] // Metadata is consumed by the staff compilation of this reader.
+pub(super) enum Availability {
+    Current(DailyView),
+    Unavailable { last_update: Option<i64> },
+}
+
+impl Availability {
+    pub(super) fn qualify(view: DailyView, now: i64) -> Self {
+        if [
+            view.observed,
+            view.watermark_observed,
+            view.complete_through,
+        ]
+        .into_iter()
+        .any(|at| at > now.saturating_add(1))
+        {
+            return Self::Unavailable { last_update: None };
+        }
+        if view.eligible(now) {
+            Self::Current(view)
+        } else {
+            Self::Unavailable {
+                last_update: Some(view.complete_through),
+            }
+        }
+    }
+
+    fn into_current(self) -> Result<DailyView, Error> {
+        match self {
+            Self::Current(view) => Ok(view),
+            Self::Unavailable { .. } => Err(Error::Unavailable),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Content {
@@ -94,7 +133,8 @@ async fn read_inner(
     lang: &str,
     now: i64,
     serving_clock: impl Fn() -> i64,
-) -> Result<DailyView, Error> {
+    allow_stale_metadata: bool,
+) -> Result<Availability, Error> {
     if !matches!(lang, "pl" | "en") {
         return Err(Error::BadInput);
     }
@@ -113,7 +153,7 @@ async fn read_inner(
     let complete: i64 = row.try_get("complete_through")?;
     let observed: i64 = row.try_get("observed")?;
     let watermark_observed: i64 = row.try_get("watermark_observed")?;
-    if now.saturating_sub(complete).saturating_add(1) > 30
+    if (!allow_stale_metadata && now.saturating_sub(complete).saturating_add(1) > 30)
         || complete > watermark_observed
         || watermark_observed > now.saturating_add(1)
         || observed > complete
@@ -136,12 +176,9 @@ async fn read_inner(
     }
     let d = &content.daily[0];
     d.validate(observed).map_err(|_| Error::Unavailable)?;
-    let (from, until) = (
-        schema::seconds(&d.effective_from)?,
-        schema::seconds(&d.effective_until)?,
-    );
-    // One second of clock uncertainty must fit entirely inside the half-open interval.
-    if now - 1 < from || now.saturating_add(1) >= until {
+    let from = schema::seconds(&d.effective_from)?;
+    let until = schema::seconds(&d.effective_until)?;
+    if now - 1 < from || (!allow_stale_metadata && now.saturating_add(1) >= until) {
         return Err(Error::Unavailable);
     }
     let mut creature_keys = vec![d.creature_key.as_str(), d.boss_key.as_str()];
@@ -159,40 +196,14 @@ async fn read_inner(
         .into_iter()
         .map(|(kind, key, name)| ((kind, key), name))
         .collect();
-    let current = boost(&names, &d.creature_key, &d.boss_key, from, until)?;
-    let mut history = Vec::new();
-    for h in &d.history {
-        history.push(boost(
-            &names,
-            &h.creature_key,
-            &h.boss_key,
-            schema::seconds(&h.effective_from)?,
-            schema::seconds(&h.effective_until)?,
-        )?);
-    }
-    let mut raids = Vec::new();
-    for r in &d.raids {
-        raids.push(Raid {
-            name: name(&names, "Raid", &r.raid_key)?,
-            started_at: schema::seconds(&r.started_at)?,
-            scheduled_at: (r.scheduled_at != "unavailable")
-                .then(|| schema::seconds(&r.scheduled_at))
-                .transpose()?,
-            state: r.state.clone(),
-        });
-    }
-    let result = DailyView {
-        complete_through: complete,
+    let result = resolve_daily(
+        d,
+        &names,
+        row.try_get("name")?,
+        complete,
         watermark_observed,
         observed,
-        world: row.try_get("name")?,
-        current,
-        history_complete_from: schema::seconds(&d.history_complete_from)?,
-        history,
-        raids,
-        raid_history_available: true,
-        selected_date: None,
-    };
+    )?;
     tx.commit().await?;
     // Leave the catalogue snapshot before validating the exact generation. Every
     // publisher takes the exclusive epoch fence, including withdrawals/conflicts.
@@ -227,11 +238,57 @@ async fn read_inner(
         return Err(Error::Unavailable);
     }
     validation.commit().await?;
-    if !result.eligible(serving_clock()) {
-        return Err(Error::Unavailable);
-    }
-    Ok(result)
+    Ok(Availability::qualify(result, serving_clock()))
 }
+
+pub(super) fn resolve_daily(
+    d: &Daily,
+    names: &BTreeMap<(String, String), String>,
+    world: String,
+    complete_through: i64,
+    watermark_observed: i64,
+    observed: i64,
+) -> Result<DailyView, Error> {
+    let (from, until) = (
+        schema::seconds(&d.effective_from)?,
+        schema::seconds(&d.effective_until)?,
+    );
+    let current = boost(names, &d.creature_key, &d.boss_key, from, until)?;
+    let mut history = Vec::new();
+    for h in &d.history {
+        history.push(boost(
+            names,
+            &h.creature_key,
+            &h.boss_key,
+            schema::seconds(&h.effective_from)?,
+            schema::seconds(&h.effective_until)?,
+        )?);
+    }
+    let mut raids = Vec::new();
+    for r in &d.raids {
+        raids.push(Raid {
+            name: name(names, "Raid", &r.raid_key)?,
+            started_at: schema::seconds(&r.started_at)?,
+            scheduled_at: (r.scheduled_at != "unavailable")
+                .then(|| schema::seconds(&r.scheduled_at))
+                .transpose()?,
+            state: r.state.clone(),
+        });
+    }
+    Ok(DailyView {
+        complete_through,
+        watermark_observed,
+        observed,
+        world,
+        current,
+        history_complete_from: schema::seconds(&d.history_complete_from)?,
+        history,
+        raids,
+        raid_history_available: true,
+        selected_date: None,
+    })
+}
+
 fn boost(
     names: &BTreeMap<(String, String), String>,
     creature: &str,
@@ -271,10 +328,11 @@ pub async fn read(
 ) -> Result<DailyView, Error> {
     tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        read_inner(db, config, world, lang, now, || now),
+        read_inner(db, config, world, lang, now, || now, false),
     )
     .await
-    .map_err(|_| Error::Unavailable)?
+    .map_err(|_| Error::Unavailable)??
+    .into_current()
 }
 
 /// Production reads sample the wall clock again after the last database await.
@@ -284,10 +342,40 @@ pub(super) async fn read_current(
     world: Uuid,
     lang: &str,
 ) -> Result<DailyView, Error> {
+    read_at_wall_clock(db, config, world, lang, false)
+        .await?
+        .into_current()
+}
+
+#[allow(dead_code)] // Staff entry point.
+pub(super) async fn read_availability(
+    db: &PgPool,
+    config: &Config,
+    world: Uuid,
+    lang: &str,
+) -> Result<Availability, Error> {
+    read_at_wall_clock(db, config, world, lang, true).await
+}
+
+async fn read_at_wall_clock(
+    db: &PgPool,
+    config: &Config,
+    world: Uuid,
+    lang: &str,
+    allow_stale_metadata: bool,
+) -> Result<Availability, Error> {
     let clock = || time::OffsetDateTime::now_utc().unix_timestamp();
     tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        read_inner(db, config, world, lang, clock(), clock),
+        read_inner(
+            db,
+            config,
+            world,
+            lang,
+            clock(),
+            clock,
+            allow_stale_metadata,
+        ),
     )
     .await
     .map_err(|_| Error::Unavailable)?
@@ -329,7 +417,9 @@ mod tests {
             selected_date: None,
         };
 
-        let today = super::super::selection::day(observed).unwrap();
+        let today = time::OffsetDateTime::from_unix_timestamp(observed)
+            .unwrap()
+            .date();
         let current_day = view.clone().for_date(today, observed).unwrap();
         assert_eq!(current_day.current.from, reset);
         assert_eq!(current_day.history.len(), 1);

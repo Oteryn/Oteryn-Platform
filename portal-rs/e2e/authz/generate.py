@@ -493,6 +493,21 @@ def guard_for(files, file, url, method, permission, permissions):
         return "public", {"kind": "logged-in"}
     if file == "bin/oteryn-portal/src/code_routes.rs" and path == "/shop/codes/redeem":
         return "public", {"kind": "logged-in"}
+    adm3_grants = {
+        "/console/monitoring/nodes": ["GameNodeRead", "GameOpsRead"],
+        "/console/monitoring/logs": ["GameOpsLogsRead"],
+        "/console/monitoring/logs.js": ["GameOpsLogsRead"],
+        "/console/monitoring/alerts": ["GameOpsRead"],
+        "/console/monitoring/alerts/ack": ["GameOpsRead", "GameOpsWrite"],
+        "/console/analytics/query-charts": ["GameAnalyticsRead"],
+        "/console/worlds/daily": ["GameWorldRead"],
+    }
+    if path in adm3_grants and group.startswith("admin/src/console/"):
+        return "public", {
+            "kind": "staff",
+            "all": [permissions[grant] for grant in ["Access", *adm3_grants[path]]],
+        }
+
     if path.startswith(("/admin", "/console/")) or path == "/console":
         if group == "admin/src/analytics/web.rs":
             policy = section(files[file], r'async fn view_permission.*?\{(.*?)\n\}')

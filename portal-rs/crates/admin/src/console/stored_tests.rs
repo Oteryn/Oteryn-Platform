@@ -496,6 +496,7 @@ async fn admission_reuses_reconciled_dossier(
                             QuerySpec {
                                 operation,
                                 permission: "game.player.read",
+                                grants: &[],
                                 target,
                                 params: json!({}),
                                 risk: control::RiskClass::R1,
@@ -1391,7 +1392,8 @@ async fn stored_console_browser_query_verified_result_and_ownership(
                         Some(request.request_id),
                     )
                     .await?;
-                assert!(matches!(foreign.status, QueryStatus::Pending));
+                assert!(matches!(foreign.status, QueryStatus::Unavailable));
+                assert!(foreign.result.is_none());
             }
             for (status, label) in [
                 ("queued", "Query expired"),
@@ -2200,4 +2202,193 @@ async fn game_staff_navigation_and_approval_evidence_respect_permissions()
         .execute(&root)
         .await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn adm2_ops_history_requires_both_flags() -> Result<(), Box<dyn std::error::Error>> {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    for (console, transport) in [(false, false), (false, true), (true, false)] {
+        let channel = StoredChannel {
+            pool: pool.clone(),
+            signer: None,
+            store: control::Store::new(pool.clone(), control::Config { enabled: transport }),
+            bindings: Vec::new(),
+        };
+        let router = super::super::configured_routes(pool.clone(), console, channel);
+        let response = router
+            .oneshot(Request::get(super::super::commands::HISTORY).body(Body::empty())?)
+            .await?;
+        assert!(matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_world_and_command_history_audit_each_view()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let StoredConsoleFixture {
+        root,
+        schema,
+        pool,
+        actor,
+        agent_key,
+        internal,
+        app,
+        cookie,
+        csrf,
+        ..
+    } = stored_console_fixture().await?;
+    let result = async {
+        sqlx::query("INSERT INTO role_permissions(role_id,permission)
+            SELECT id,'game.world.ops' FROM roles WHERE key='platform_admin' ON CONFLICT DO NOTHING")
+            .execute(&pool).await?;
+        let query = app.clone().oneshot(
+            Request::post("/console/worlds")
+                .header("host", "staff.test")
+                .header("origin", "https://staff.test")
+                .header("cookie", &cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!("_csrf={csrf}&agent=agent-a&operation=world.get&target=world-a&lang=en")))?,
+        ).await?;
+        assert_eq!(query.status(), StatusCode::SEE_OTHER);
+        let detail_path = query.headers()["location"].to_str()?.to_string();
+        let request = poll(&internal).await?.into_iter()
+            .find(|request| request.operation == "world.get").ok_or_else(missing)?;
+        answer(&internal, &agent_key, request, json!({
+            "world_id":"world-a","name":"World A","state":"maintenance","channels":[],
+            "ruleset_revision":"1","content_revision":"1","map_revision":"1","policy_revision":"1"
+        })).await?;
+        for _ in 0..2 {
+            assert!(browser_get(&app, &cookie, &detail_path).await?.contains("maintenance"));
+            assert!(browser_get(&app, &cookie, "/en/admin/console/worlds/world-a/ops")
+                .await?.contains("maintenance"));
+            browser_get(&app, &cookie, "/console/commands/history?lang=en").await?;
+        }
+        for action in ["console.world.detail_viewed", "console.world.ops_viewed", "console.command.history_viewed"] {
+            let seen: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE actor=$1 AND action=$2")
+                .bind(actor).bind(action).fetch_one(&pool).await?;
+            assert_eq!(seen, 2, "{action}");
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }.await;
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+    root.close().await;
+    result
+}
+
+#[tokio::test]
+async fn postgres_adm3_node_post_rechecks_grant_after_route_authorization()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct RevokedAfterRouteCheck(PgPermissions<web::PortalIdentity>);
+    impl Permissions for RevokedAfterRouteCheck {
+        async fn check(&self, actor: CheckContext, op: Operation) -> Result<(), Error> {
+            self.0.check(actor, op).await
+        }
+
+        async fn check_report(
+            &self,
+            actor: CheckContext,
+            permission: Permission,
+        ) -> Result<(), Error> {
+            self.0.check_report(actor, permission).await?;
+            if permission == Permission::GameOpsRead {
+                sqlx::query(
+                    "DELETE FROM role_permissions
+                     WHERE role_id=(SELECT id FROM roles WHERE key='platform_admin')
+                       AND permission='game.node.read'",
+                )
+                .execute(&self.0.pool)
+                .await?;
+            }
+            Ok(())
+        }
+    }
+
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let StoredConsoleFixture {
+        root,
+        schema,
+        pool,
+        actor,
+        mut channel,
+        cookie,
+        csrf,
+        ..
+    } = stored_console_fixture().await?;
+    let outcome = async {
+        let operation = super::super::node_telemetry::SERIES;
+        channel.store = channel
+            .store
+            .with_phase2_allowlist(control::Phase2Allowlist::new(vec![operation.into()])?);
+        channel.bindings[0].allowed_nodes.push("node-a".into());
+        channel
+            .store
+            .register_agent(&control::AgentHello {
+                agent_id: "agent-a".into(),
+                build: "test-build".into(),
+                catalog_digest: vec![1; 32],
+                owner_epoch: 2,
+                served_worlds: vec!["world-a".into()],
+                served_nodes: vec!["node-a".into()],
+                advertised_operations: vec![control::AdvertisedOperation {
+                    operation: operation.into(),
+                    operation_version: 1,
+                    kind: control::Kind::Query,
+                }],
+            })
+            .await?;
+        let accounts = web::PortalIdentity::configured(pool.clone());
+        let app = web::guarded(
+            super::super::node_telemetry::routes(Console {
+                enabled: true,
+                pool: pool.clone(),
+                channel,
+                permissions: RevokedAfterRouteCheck(PgPermissions {
+                    pool: pool.clone(),
+                    accounts: web::PortalIdentity::configured(pool.clone()),
+                }),
+            }),
+            pool.clone(),
+            web::PanelConfig {
+                admin_panel: true,
+                host: "staff.test".into(),
+            },
+            Browser(actor),
+            accounts,
+            Permission::Access,
+        );
+        let response = app
+            .oneshot(
+                Request::post("/console/monitoring/nodes?lang=en")
+                    .header("host", "staff.test")
+                    .header("origin", "https://staff.test")
+                    .header("cookie", cookie)
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "_csrf={csrf}&lang=en&node=node-a&metric=cpu_percent"
+                    )))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM admin_control_requests WHERE actor=$1 AND operation=$2",
+        )
+        .bind(actor)
+        .bind(operation)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(count, 0);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }
+    .await;
+    pool.close().await;
+    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+        .execute(&root)
+        .await?;
+    outcome
 }

@@ -3,6 +3,10 @@ use super::journal::{Hunt, Journal, PartySegment};
 use super::store::Repository;
 use super::{Error, Filter, Flags, Pricing, Session, Unpriced, compare, split_party, valuation};
 use super::{prices, v7};
+use crate::pricing::{
+    gold,
+    view::{ViewPrices, parse},
+};
 use askama::Template;
 use axum::{
     Extension, Router,
@@ -337,6 +341,45 @@ fn page(
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
+fn priced_line(lang: &str, name: &str, quantity: i64, quote: Option<super::Quote>) -> String {
+    let estimate = quote
+        .filter(|q| gold(q.unit_gold) && !q.provenance.is_empty())
+        .map_or_else(
+            || text(lang, "missing-price"),
+            |q| {
+                format!(
+                    "{} {} · {}",
+                    i128::from(q.unit_gold) * i128::from(quantity),
+                    text(lang, "gold"),
+                    q.provenance
+                )
+            },
+        );
+    format!("{name}: {quantity} · {estimate}")
+}
+
+#[test]
+fn qualified_price_hunt_marks_missing_provenance() {
+    let quote = |provenance: &str| {
+        Some(super::Quote {
+            unit_gold: 10,
+            provenance: provenance.into(),
+        })
+    };
+    assert_eq!(
+        priced_line("en", "item:ruby", 3, quote("NPC offer")),
+        "item:ruby: 3 · 30 gold · NPC offer"
+    );
+    assert_eq!(
+        priced_line("en", "item:ruby", 3, quote("")),
+        "item:ruby: 3 · Missing price"
+    );
+    assert_eq!(
+        priced_line("en", "item:ruby", 3, None),
+        "item:ruby: 3 · Missing price"
+    );
+}
+
 fn card(lang: &str, hunt: &Hunt, prices: &dyn Pricing, flags: Flags, full: bool) -> Card {
     let session = &hunt.session;
     let mut lines = Vec::new();
@@ -371,7 +414,17 @@ fn card(lang: &str, hunt: &Hunt, prices: &dyn Pricing, flags: Flags, full: bool)
             } else {
                 key.clone()
             };
-            add(label, format!("{name}: {amount}"));
+            let line = if matches!(label, "loot" | "supplies") {
+                priced_line(
+                    lang,
+                    &name,
+                    *amount,
+                    prices.quote_for(key, session.character_id, label == "supplies"),
+                )
+            } else {
+                format!("{name}: {amount}")
+            };
+            add(label, line);
         }
     }
     for (label, rows) in [
@@ -437,7 +490,15 @@ fn card(lang: &str, hunt: &Hunt, prices: &dyn Pricing, flags: Flags, full: bool)
                     format!("{slot} {owner}").trim_end().to_owned(),
                 );
                 for (key, quantity) in loot {
-                    add("loot", format!("{key}: {quantity}"));
+                    add(
+                        "loot",
+                        priced_line(
+                            lang,
+                            key,
+                            *quantity,
+                            prices.quote(key, session.character_id),
+                        ),
+                    );
                 }
             }
             match split_party(party, session.character_id, prices) {
@@ -607,7 +668,7 @@ async fn detail(
         Ok(Query(q)) => q.prices.unwrap_or_default(),
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let quotes = match prices::parse(&raw) {
+    let quotes = match parse(&raw) {
         Ok(quotes) => quotes,
         Err(error) => return status(error).into_response(),
     };
@@ -628,7 +689,9 @@ async fn detail(
                 hunt,
                 &quotes,
                 state.prices.as_ref(),
-                &prices::Labels {
+                &ViewPrices {
+                    world_enabled: oteryn_world::configured_world_enabled(),
+                    bazaar_enabled: std::env::var("OTERYN_BAZAAR_ENABLED").as_deref() == Ok("true"),
                     custom: text(&lang, "custom-provenance"),
                     npc: text(&lang, "npc-provenance"),
                     bazaar: text(&lang, "bazaar-provenance"),

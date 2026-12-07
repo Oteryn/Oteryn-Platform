@@ -579,6 +579,7 @@ const resources = new Map([
   ['/admin/analytics/levels/data', 'application/json'],
   ['/admin/analytics/health/data', 'application/json'],
   ['/admin/analytics/economy/data', 'application/json'],
+  ['/console/monitoring/logs.js', 'text/javascript'],
   ['/api/v1/account/summary', ''],
   ['/api/v1/feed', ''],
   ['/api/v1/game-auth/native-characters', 'application/json'],
@@ -612,8 +613,9 @@ function routeContract(target, inventoryStatus, actor, locale) {
   const route = prefix ? target.slice(prefix.length + 1) : target;
   // The overview links the owned character, but the local stack has no G-10 source evidence.
   const coldOwnerPanel = actor === 'player' && /^\/panel\/(?:items\/[^/]+\/[^/]+|history\/[^/]+\/(?:bank|(?:market|trades)\/[^/]+))$/u.test(route);
-  // Character skills and deaths read Game projections the local stack leaves cold.
-  const coldProjection = coldOwnerPanel || route === '/wiki/creatures' || /^\/characters\/[^/]+\/(?:skills|deaths)$/u.test(route);
+  // These pages read Game projections the browser crawl leaves cold.
+  const coldProjection = coldOwnerPanel || route === '/wiki/creatures' || route === '/console/worlds/daily'
+    || /^\/characters\/[^/]+\/(?:skills|deaths)$/u.test(route);
   const missingFixture = /^\/(?:shop\/test-checkout\/[^/]+|account\/characters\/[^/]+\/(?:achievements|equipment|outfit))$/u.test(route);
   const missingInvite = route === '/staff-invite' || /^\/referrals\/[^/]+$/u.test(route);
   let status = inventoryStatus ?? (coldProjection ? 503 : missingFixture ? 404 : missingInvite ? 403 : 200);
@@ -654,7 +656,7 @@ function routeContract(target, inventoryStatus, actor, locale) {
   }
   if (actor === 'player') {
     if (route === '/atlas/bestiary') status = 503;
-    if (consoleRoute) status = 403;
+    if (consoleRoute) return { status: 403, pathname, document: true };
     if (['/login', '/mfa/login', '/mfa/challenge'].includes(route)) pathname = `/${lang}/`;
     if (route === '/register') pathname = '/account';
     if (route === '/mfa/disable') pathname = `/${lang}/mfa`;

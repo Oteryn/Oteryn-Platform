@@ -55,6 +55,7 @@ pub(super) async fn section(pool: &PgPool, lang: &str) -> Section {
         } else {
             "unavailable"
         }),
+        observed_at: None,
         freshness: t(if stats.is_ok() { "now" } else { "unknown" }),
         revision: String::new(),
         records: vec![DisplayRecord {

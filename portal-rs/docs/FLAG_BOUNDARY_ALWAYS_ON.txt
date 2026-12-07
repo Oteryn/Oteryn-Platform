@@ -124,6 +124,7 @@ public G /register/abuse.js
 public G /register/check-inbox
 public G /robots.txt
 public G /search
+public G /sitemap-wiki.xml
 public G /sitemap.xml
 public G /static/css/support-tickets.css
 public G /static/status/{asset}

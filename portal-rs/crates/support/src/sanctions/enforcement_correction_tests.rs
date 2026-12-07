@@ -15,6 +15,148 @@ async fn postgres_console_revoke_keeps_staff_policy_revision() -> TestResult {
     with_schema(revoke_staff_sanction).await
 }
 
+#[tokio::test]
+async fn postgres_console_step_up_expiry_wins_over_publication_timeout() -> TestResult {
+    with_schema(expire_step_up_during_publication).await
+}
+
+async fn expire_step_up_during_publication(pool: &PgPool) -> TestResult {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use oteryn_admin::console::enforcement::configured_router_from;
+    use tower::ServiceExt;
+
+    let (actor, target, world) = character_fixture(pool, "game_master_senior").await?;
+    sqlx::query(
+        "INSERT INTO pd_ownership_baselines(character_id,account_id,world_id,
+            character_revision,from_projection_revision,to_projection_revision,projection_epoch,
+            recovery_generation,accepted_at) VALUES($1,$2,$3,1,1,1,1,1,now()-interval '1 hour')",
+    )
+    .bind(target.character)
+    .bind(target.account)
+    .bind(world)
+    .execute(pool)
+    .await?;
+    let (proof, cookie) = crate::test_staff::proof_with_cookie(pool, actor).await?;
+    let set_step_up_age = |age: i64| async move {
+        sqlx::query_scalar::<_, i64>(
+            "UPDATE web_sessions SET data=jsonb_set(data,'{admin_control_step_up}',
+                jsonb_build_object('account',account_id,'step_up_at',
+                    floor(extract(epoch FROM clock_timestamp()))::bigint-$2))
+             WHERE id_hash=$1
+             RETURNING (data#>>'{admin_control_step_up,step_up_at}')::bigint+300",
+        )
+        .bind(proof.session_hash.as_slice())
+        .bind(age)
+        .fetch_one(pool)
+        .await
+    };
+    set_step_up_age(0).await?;
+    let app = configured_router_from(
+        pool.clone(),
+        BrowserJournal {
+            profiles: Profiles::parse(Some(r#"["MUTE"]"#))?,
+            exchange_available: true,
+            authority: Some("game".into()),
+        },
+        &|key| match key {
+            "OTERYN_ADMIN_CONSOLE" | "OTERYN_ADMIN_PANEL" | "OTERYN_ACCOUNT_MFA" => {
+                Some("true".into())
+            }
+            "OTERYN_ADMIN_HOST" => Some("staff.test".into()),
+            "OTERYN_MFA_KEY" => Some("07".repeat(32)),
+            _ => None,
+        },
+    )?;
+    let path = format!(
+        "/admin/console/enforcement?lang=en&character={}",
+        target.character
+    );
+    let page = app
+        .clone()
+        .oneshot(
+            Request::get(&path)
+                .header("host", "staff.test")
+                .header("cookie", &cookie)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(page.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
+    let field = |name: &str| {
+        html.split_once(&format!("name=\"{name}\" value=\""))
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(value, _)| value)
+            .ok_or("missing enforcement form field")
+    };
+    let operation: Uuid = field("operation")?.parse()?;
+    let body = serde_urlencoded::to_string([
+        ("_csrf", field("_csrf")?),
+        ("profile", "MUTE"),
+        ("intent", "apply"),
+        ("operation", field("operation")?),
+        ("proof", field("proof")?),
+        ("version", field("version")?),
+        ("minutes", "15"),
+        ("reason", "disruptive_behavior"),
+    ])?;
+    let post = || {
+        Request::post(&path)
+            .header("host", "staff.test")
+            .header("origin", "https://staff.test")
+            .header("cookie", &cookie)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body.clone()))
+    };
+
+    let mut locker = pool.begin().await?;
+    lock_publication(&mut locker).await?;
+    let blocker = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *locker)
+        .await?;
+    // The proof is current at admission and expires before the three-second
+    // mutation lock timeout. Keep the counter locked until the POST returns.
+    let request = post()?;
+    let deadline = set_step_up_age(298).await?;
+    let response =
+        async { Ok::<_, Box<dyn std::error::Error>>(app.clone().oneshot(request).await?) };
+    let waiting = super::enforcement_tests::wait_for_waiter(
+        pool,
+        blocker,
+        "SELECT 1 FROM support_enforcement_counter WHERE singleton FOR UPDATE",
+    );
+    let (response, _) = tokio::try_join!(response, waiting)?;
+    locker.rollback().await?;
+    assert!(database_now(&mut pool.begin().await?).await? >= deadline * 1000);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let html = String::from_utf8(to_bytes(response.into_body(), 128 * 1024).await?.to_vec())?;
+    assert!(html.contains("Confirm with a fresh TOTP code"));
+
+    let mut locker = pool.begin().await?;
+    sqlx::query("SELECT id FROM account_character_feed WHERE id=1 FOR UPDATE")
+        .execute(&mut *locker)
+        .await?;
+    let expired = app.clone().oneshot(post()?).await?;
+    assert_eq!(expired.status(), StatusCode::FORBIDDEN);
+    set_step_up_age(0).await?;
+    let current = app.clone().oneshot(post()?).await?;
+    assert_eq!(current.status(), StatusCode::SERVICE_UNAVAILABLE);
+    locker.rollback().await?;
+
+    let wrote: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM support_enforcement_commands WHERE operation_id=$1)
+             OR EXISTS (SELECT 1 FROM audit_log WHERE request_id=$1)",
+    )
+    .bind(operation)
+    .fetch_one(pool)
+    .await?;
+    assert!(!wrote);
+    assert_eq!(app.oneshot(post()?).await?.status(), StatusCode::SEE_OTHER);
+    Ok(())
+}
+
 async fn with_schema(run: impl AsyncFnOnce(&PgPool) -> TestResult) -> TestResult {
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let url = std::env::var("PORTAL_TEST_DATABASE_URL")?;

@@ -42,7 +42,7 @@ fn verified(account: Uuid) -> CheckContext {
 
 #[test]
 fn permission_catalog_is_stable_unique_and_covered() {
-    assert_eq!(Permission::ALL.len(), 128);
+    assert_eq!(Permission::ALL.len(), 130);
     for role in BuiltInRole::ALL {
         for permission in [
             Permission::AdminAnalyticsView,
@@ -84,6 +84,8 @@ fn permission_catalog_is_stable_unique_and_covered() {
                     | Permission::ComposeOperationalMail
                     | Permission::ReviewOperationalMail
                     | Permission::ReviewCharacterCases
+                    | Permission::AdminIntegrityManage
+                    | Permission::AdminIntegritySensitive
             )
         );
     }

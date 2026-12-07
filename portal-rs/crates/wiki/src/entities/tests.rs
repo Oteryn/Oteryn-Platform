@@ -1468,3 +1468,294 @@ async fn legacy_article_slug_reaches_the_site_fallback_with_or_without_catalogue
     db.close().await;
     Ok(())
 }
+
+#[test]
+fn t42_thumbnail_entity_card_renders_image_or_unavailable() -> Result<(), askama::Error> {
+    let entity = Entity {
+        version_id: Uuid::now_v7(),
+        kind: "Item".into(),
+        key: "lantern".into(),
+        data: json!({"name": "Lantern"}),
+    };
+    let mut page = Listing {
+        lang: "en",
+        filters: Filters::default(),
+        rows: vec![row(&entity, "en")],
+        guides: Vec::new(),
+        version: Some(entity.version_id.to_string()),
+        kinds: vec!["items"],
+        missing_kinds: Vec::new(),
+        partial: false,
+        suffix: String::new(),
+        next: 0,
+        title: "Items".into(),
+        route: "/wiki/items".into(),
+        per_type: true,
+    };
+    let url = "/static/world-sprites/validated-lantern.webp";
+    apply_thumbnails(
+        &mut page.rows,
+        "Item",
+        &HashMap::from([(entity.key, url.into())]),
+    );
+    let present = page.render()?;
+    assert!(present.contains(&format!("<img src=\"{url}\"")));
+    assert!(!present.contains("Thumbnail unavailable."));
+    assert!(!present.contains(&t("en", "unavailable")));
+
+    apply_thumbnails(&mut page.rows, "Item", &HashMap::new());
+    let missing = page.render()?;
+    assert!(missing.contains("Thumbnail unavailable."));
+    assert!(!missing.contains(&t("en", "unavailable")));
+    assert!(!missing.contains("<img"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn t43_wiki_alias_inventory_on_composed_router() -> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    insert_legacy_article(&db.pool, "t43-guide").await?;
+    insert_legacy_article(&db.pool, "creatures").await?;
+    assert_eq!(
+        db.get("/pl/wiki/articles/creatures", true).await.0,
+        StatusCode::OK
+    );
+    db.entity("items", "t43-sword", json!({"name":"Sword"}), true, true)
+        .await;
+    db.entity(
+        "creatures",
+        "t43-dragon",
+        json!({"name":"Dragon"}),
+        true,
+        true,
+    )
+    .await;
+    let app = oteryn_web::redirects::with_wiki_entity_aliases(mount(
+        oteryn_web::router(
+            oteryn_web::AppState {
+                db: db.pool.clone(),
+            },
+            "static",
+        )
+        .merge(crate::web::public_router(db.pool.clone())),
+        EntityState::new(db.pool.clone(), true),
+    ));
+    for (alias, target) in [
+        ("/wiki/t43-guide", "/pl/wiki/articles/t43-guide"),
+        ("/wiki/items/t43-sword", "/pl/wiki/items/t43-sword"),
+        (
+            "/wiki/creatures/t43-dragon",
+            "/pl/wiki/creatures/t43-dragon",
+        ),
+    ] {
+        let mut request = Request::get(alias)
+            .header(header::ACCEPT_LANGUAGE, "pl")
+            .body(Body::empty())?;
+        request.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:12345".parse::<std::net::SocketAddr>()?,
+        ));
+        let response = app.clone().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY, "{alias}");
+        assert_eq!(response.headers()[header::LOCATION], target);
+    }
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn t43_wiki_sitemap_respects_publication_and_visibility()
+-> Result<(), Box<dyn std::error::Error>> {
+    use oteryn_web::seo::EditorialSitemap;
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    insert_legacy_article(&db.pool, "sitemap-guide").await?;
+    insert_legacy_article(&db.pool, "sitemap-draft").await?;
+    sqlx::query(
+        "UPDATE wiki_guides SET status='draft',published_at=NULL
+                 WHERE id=(SELECT guide_id FROM wiki_revisions WHERE slug='sitemap-draft')",
+    )
+    .execute(&db.pool)
+    .await?;
+    db.entity(
+        "items",
+        "visible sword",
+        json!({"name":"Sword"}),
+        true,
+        true,
+    )
+    .await;
+    db.entity(
+        "items",
+        "hidden-sword",
+        json!({"name":"Sword"}),
+        true,
+        false,
+    )
+    .await;
+    db.entity(
+        "creatures",
+        "draft-dragon",
+        json!({"name":"Dragon"}),
+        false,
+        true,
+    )
+    .await;
+    for enabled in [false, true] {
+        let state = EntityState::new(db.pool.clone(), enabled);
+        let Ok(EditorialSitemap::Pages { rows, .. }) = state.sitemap(None).await else {
+            return Err("expected wiki sitemap rows".into());
+        };
+        let paths: Vec<_> = rows
+            .iter()
+            .flat_map(|row| [row.pl.as_deref(), row.en.as_deref()])
+            .flatten()
+            .collect();
+        assert!(paths.contains(&"/pl/wiki/articles/sitemap-guide"));
+        assert_eq!(paths.contains(&"/en/wiki/items/visible%20sword"), enabled);
+        assert_eq!(paths.contains(&"/pl/wiki/items/visible%20sword"), enabled);
+        assert_eq!(paths.contains(&"/en/wiki/creatures"), enabled);
+        assert_eq!(paths.len(), if enabled { 7 } else { 3 });
+    }
+    let fixture = catalog_fixture::supported();
+    let source = fixture_source(&fixture);
+    let publication =
+        oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &source.fence)?;
+    publication.persist_inactive(&db.pool).await?;
+    publication.publish(&db.pool).await?;
+    let mut native = EntityState::new(db.pool.clone(), true);
+    native.catalog = Some(oteryn_world::catalog::CatalogStore::new(
+        db.pool.clone(),
+        Some(source),
+    ));
+    let Ok(EditorialSitemap::Pages { rows, .. }) = native.sitemap(None).await else {
+        return Err("expected native wiki sitemap rows".into());
+    };
+    assert!(
+        rows.iter()
+            .any(|row| row.pl.as_deref() == Some("/pl/wiki/articles/sitemap-guide"))
+    );
+    assert!(
+        rows.iter()
+            .all(|row| row.en.as_deref() != Some("/en/wiki/creatures"))
+    );
+
+    sqlx::query("ALTER TABLE world_active_version RENAME TO unavailable_world_active_version")
+        .execute(&db.pool)
+        .await?;
+    assert!(matches!(
+        EntityState::new(db.pool.clone(), true).sitemap(None).await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    ));
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_wiki_sitemap_landing_pages_follow_route_availability()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    let mut state = EntityState::new(db.pool.clone(), true);
+    sqlx::query("UPDATE world_active_version SET version_id=NULL")
+        .execute(&db.pool)
+        .await?;
+
+    async fn paths(state: &EntityState) -> Result<Vec<String>, StatusCode> {
+        match state.sitemap(Some(1)).await? {
+            oteryn_web::seo::EditorialSitemap::Pages { rows, .. } => Ok(rows
+                .into_iter()
+                .flat_map(|row| [row.pl, row.en])
+                .flatten()
+                .collect()),
+            _ => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+
+    assert!(
+        paths(&state)
+            .await
+            .map_err(|status| status.to_string())?
+            .is_empty()
+    );
+    insert_legacy_article(&db.pool, "sitemap-polish-guide").await?;
+    let cold = paths(&state).await.map_err(|status| status.to_string())?;
+    assert!(cold.contains(&"/pl/wiki".into()));
+    assert!(!cold.contains(&"/en/wiki".into()));
+    assert!(!cold.iter().any(|path| path.ends_with("/creatures")));
+
+    let fixture = catalog_fixture::supported();
+    let source = fixture_source(&fixture);
+    let candidate = oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &source.fence)?;
+    candidate.persist_inactive(&db.pool).await?;
+    candidate.publish(&db.pool).await?;
+    state.catalog = Some(oteryn_world::catalog::CatalogStore::new(
+        db.pool.clone(),
+        Some(source),
+    ));
+    let app = mount(crate::web::public_router(db.pool.clone()), state.clone());
+    let native = paths(&state).await.map_err(|status| status.to_string())?;
+    for locale in ["pl", "en"] {
+        let home = format!("/{locale}/wiki");
+        assert_eq!(Database::get_from(&app, &home).await.0, StatusCode::OK);
+        assert!(native.contains(&home));
+        let creatures = format!("/{locale}/wiki/creatures");
+        assert_eq!(
+            Database::get_from(&app, &creatures).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(!native.contains(&creatures));
+    }
+
+    db.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_wiki_sitemap_surfaces_publication_read_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = Database::open().await.ok_or("PostgreSQL required")?;
+    insert_legacy_article(&db.pool, "sitemap-guide").await?;
+    let fixture = catalog_fixture::supported();
+    let source = fixture_source(&fixture);
+    let candidate = oteryn_world::catalog::verify(&fixture.bytes, &fixture.sidecar, &source.fence)?;
+    candidate.persist_inactive(&db.pool).await?;
+    candidate.publish(&db.pool).await?;
+    let mut state = EntityState::new(db.pool.clone(), true);
+    state.catalog = Some(oteryn_world::catalog::CatalogStore::new(
+        db.pool.clone(),
+        Some(source),
+    ));
+
+    let key = "oteryn:item.training_sword";
+    db.world().allow("Item", key).await?;
+    let sitemap = state
+        .sitemap(None)
+        .await
+        .map_err(|status| status.to_string())?;
+    let oteryn_web::seo::EditorialSitemap::Pages { rows, .. } = sitemap else {
+        return Err("expected wiki sitemap rows".into());
+    };
+    let item = format!("/en/wiki/items/{}", segment(key));
+    assert!(
+        rows.iter()
+            .any(|row| row.en.as_deref() == Some(item.as_str()))
+    );
+
+    // The public catalogue selection uses this table. The sitemap document query
+    // can still read guides and the catalogue publication/version tables.
+    sqlx::query("ALTER TABLE world_catalog_candidates RENAME TO unavailable_candidates")
+        .execute(&db.pool)
+        .await?;
+    let seo = oteryn_web::seo::Seo::new("https://portal.example", true)?;
+    let app = oteryn_web::seo::router_with_wiki(seo, move |page| {
+        let state = state.clone();
+        async move { state.sitemap(page).await }
+    });
+    for url in ["/sitemap.xml", "/sitemap-wiki.xml?page=1"] {
+        let response = app
+            .clone()
+            .oneshot(Request::get(url).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{url}");
+    }
+    db.close().await;
+    Ok(())
+}

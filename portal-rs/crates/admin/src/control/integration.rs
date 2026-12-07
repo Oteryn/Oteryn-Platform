@@ -5,14 +5,15 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 
-const BOUND_STEP_UP: SessionKey<BoundStepUp> = SessionKey::new("admin_control_request_step_up");
+pub(in crate::control) const BOUND_STEP_UP_NAME: &str = "admin_control_request_step_up";
+const BOUND_STEP_UP: SessionKey<BoundStepUp> = SessionKey::new(BOUND_STEP_UP_NAME);
 const GRANT: SessionKey<String> = SessionKey::new(oteryn_identity::mfa::SESSION_GRANT_KEY);
 
 #[derive(Serialize, Deserialize)]
-struct BoundStepUp {
-    request_id: Uuid,
-    step: StepUp,
-    grant: String,
+pub(in crate::control) struct BoundStepUp {
+    pub(in crate::control) request_id: Uuid,
+    pub(in crate::control) step: StepUp,
+    pub(in crate::control) grant: String,
 }
 
 /// Only a stored request identifier is accepted. All policy inputs come from storage.
