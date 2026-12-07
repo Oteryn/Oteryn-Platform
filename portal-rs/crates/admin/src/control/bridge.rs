@@ -312,28 +312,29 @@ pub(super) async fn check_result(
             code,
         )
     };
-    if matches!(
+    let progress = matches!(
         e.status,
         signer::Status::Accepted | signer::Status::InProgress
-    ) {
-        if !result_schema::valid_operation_receipt(request, e, payload, now) {
-            return Err(HttpError::invalid());
-        }
-        return Err(mapped_error("ADM_PRECONDITION_FAILED"));
-    }
-    if mapping.outcome.as_deref() == Some("ordinary_result") {
+    );
+    let ordinary_result = mapping.outcome.as_deref() == Some("ordinary_result");
+    if ordinary_result && !progress {
         let duplicate: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3)",
         )
         .bind(e.request_id).bind(&e.agent_id).bind(payload).fetch_one(&mut *connection).await?;
-        return if duplicate {
-            Ok(true)
-        } else {
-            Err(mapped_error("ADM_IDEMPOTENCY_CONFLICT"))
-        };
+        // An exact retry already passed validation before settlement.
+        if duplicate {
+            return Ok(true);
+        }
     }
     if !result_schema::valid_operation_receipt(request, e, payload, now) {
         return Err(HttpError::invalid());
+    }
+    if progress {
+        return Err(mapped_error("ADM_PRECONDITION_FAILED"));
+    }
+    if ordinary_result {
+        return Err(mapped_error("ADM_IDEMPOTENCY_CONFLICT"));
     }
     if mapping.confirmed || mapping.outcome.is_some() {
         return Err(mapped_error("ADM_PRECONDITION_FAILED"));

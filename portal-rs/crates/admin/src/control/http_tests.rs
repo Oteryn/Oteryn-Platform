@@ -2266,12 +2266,30 @@ async fn delivery_dispatch_epoch_boundary() {
         .status(),
         StatusCode::OK
     );
-    assert_eq!(
-        post(router, "hello", hello_body(9_007_199_254_740_992), true)
+    let legacy_max = 9_007_199_254_740_992;
+    disposition_error(
+        post_dispatch(
+            router.clone(),
+            "hello",
+            hello_body(legacy_max),
+            true,
+            Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+        )
+        .await,
+        400,
+        "ADM_INVALID_PARAMS",
+        false,
+    )
+    .await;
+    let response = post(router, "hello", hello_body(legacy_max), true).await;
+    assert!(!response.headers().contains_key("oteryn-admin-dispatch"));
+    assert_bare_ack(response, r#"{"status":"registered"}"#).await;
+    let registered: i64 =
+        sqlx::query_scalar("SELECT owner_epoch FROM admin_control_agents WHERE agent_id='agent-a'")
+            .fetch_one(&db.pool)
             .await
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
+            .unwrap();
+    assert_eq!(registered, legacy_max);
     db.close().await;
 }
 
@@ -3333,6 +3351,37 @@ async fn disposition_endpoint_prepared_mapping_fences_flag_off_progress() {
 }
 
 #[tokio::test]
+async fn disposition_flag_off_unmapped_stream_retry_survives_request_row_contention() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let app = bare_mapping_router(&db, false, Phase2Allowlist::default());
+    bare_mapping_setup(&db, &app, hello_body(2), "global").await;
+    let request = request();
+    db.store().enqueue(&request).await.unwrap();
+    poll_bare(&app).await;
+    let stream = json!({"agent_id":"agent-a","owner_epoch":2,
+        "request_id":request.request_id,
+        "chunks":[{"index":0,"data":URL_SAFE_NO_PAD.encode(b"original")}]});
+    assert_bare_ack(
+        post(app.clone(), "stream", stream.clone(), true).await,
+        r#"{"status":"stored"}"#,
+    )
+    .await;
+
+    // Hold the same request-row lock as expire_due for the entire retry.
+    let mut expiry = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT request_id FROM admin_control_requests WHERE request_id=$1 FOR UPDATE")
+        .bind(request.request_id)
+        .fetch_one(&mut *expiry)
+        .await
+        .unwrap();
+    let response = post(app, "stream", stream, true).await;
+    expiry.rollback().await.unwrap();
+    assert_bare_ack(response, r#"{"status":"stored"}"#).await;
+    db.close().await;
+}
+
+#[tokio::test]
 async fn disposition_endpoint_prepared_mapping_fences_novel_stream_chunks() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::open().await.expect("PostgreSQL required");
@@ -3394,6 +3443,7 @@ async fn disposition_endpoint_phase2_validation_precedes_mapping_guard() {
     let db = Database::open().await.expect("PostgreSQL required");
     let allowlist = Phase2Allowlist::new(vec!["world.broadcast".into()]).unwrap();
     let app = bare_mapping_router(&db, true, allowlist.clone());
+    let off = bare_mapping_router(&db, false, allowlist.clone());
     let key_id = "platform-admin-signer-1";
     let mut keys = signer::KeyRing::new(true);
     keys.add(
@@ -3464,6 +3514,44 @@ async fn disposition_endpoint_phase2_validation_precedes_mapping_guard() {
             .status,
         Status::Delivered
     );
+    assert_bare_ack(
+        post(off.clone(), "results", valid.clone(), true).await,
+        r#"{"status":"recorded"}"#,
+    )
+    .await;
+    let outcome: String = sqlx::query_scalar(
+        "SELECT outcome FROM admin_control_deliveries WHERE logical_request_id=$1",
+    )
+    .bind(row.request_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(outcome, "ordinary_result");
+    let error = json!({"code":"ADM_INTERNAL","message":"Command failed","retryable":false});
+    for (result, status, code) in [
+        (json!({"unexpected":true}), 400, "ADM_INVALID_PARAMS"),
+        (Value::Null, 409, "ADM_IDEMPOTENCY_CONFLICT"),
+    ] {
+        let failed = signed_result_for(
+            row.request_id,
+            row.admin_operation_id,
+            "failed",
+            result,
+            error.clone(),
+        );
+        disposition_error(
+            post(off.clone(), "results", failed, true).await,
+            status,
+            code,
+            false,
+        )
+        .await;
+    }
+    assert_bare_ack(
+        post(off, "results", valid, true).await,
+        r#"{"status":"recorded"}"#,
+    )
+    .await;
     db.close().await;
 }
 

@@ -388,11 +388,11 @@ fn dispatch_response(body: Value, negotiated: bool) -> Response {
     response
 }
 
-fn check(ctx: &Context, agent: &str, epoch: i64) -> Result<(), HttpError> {
+fn check(ctx: &Context, agent: &str, epoch: i64, offered: bool) -> Result<(), HttpError> {
     if agent != ctx.binding.agent_id {
         return Err(HttpError::forbidden());
     }
-    let max_epoch = if ctx.registry.is_some() {
+    let max_epoch = if offered {
         dispatch::MAX_EPOCH
     } else {
         9_007_199_254_740_992
@@ -474,7 +474,7 @@ async fn hello(
 ) -> Result<Response, HttpError> {
     let h: Hello = body(raw)?;
     let offered = dispatch_offer(&ctx, &headers)?;
-    check(&ctx, &h.agent_id, h.owner_epoch)?;
+    check(&ctx, &h.agent_id, h.owner_epoch, offered)?;
     if !h
         .worlds
         .iter()
@@ -549,7 +549,7 @@ async fn channel(
 ) -> Result<Response, HttpError> {
     let p: Poll = body(raw)?;
     let offered = dispatch_offer(&ctx, &headers)?;
-    check(&ctx, &p.agent_id, p.owner_epoch)?;
+    check(&ctx, &p.agent_id, p.owner_epoch, offered)?;
     if p.wait_seconds > 25 || !(1..=max_batch()).contains(&p.limit) {
         return Err(HttpError::invalid());
     }
@@ -1113,7 +1113,7 @@ async fn stream(
         .extensions_mut()
         .remove::<stream_body::Parsed>()
         .ok_or_else(HttpError::invalid)?;
-    check(&ctx, &p.agent_id, p.owner_epoch)?;
+    check(&ctx, &p.agent_id, p.owner_epoch, false)?;
     if p.chunks.items.is_empty() || p.chunks.overflow {
         return Err(HttpError::limit());
     }
@@ -1140,6 +1140,35 @@ async fn stream(
         return Err(store::Error::Unavailable.into());
     }
     owns_request(&mut tx, &ctx.binding, epoch, p.request_id).await?;
+    if ctx.registry.is_none() {
+        // The original-request advisory lock also fences mapping creation.
+        // An unmapped exact retry needs no row lock or write.
+        let (indices, payloads): (Vec<i32>, Vec<&[u8]>) = chunks
+            .iter()
+            .map(|(index, bytes)| (i32::from(*index), bytes.as_slice()))
+            .unzip();
+        let stored: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS (
+                 SELECT 1 FROM admin_control_legacy_mappings WHERE original_request_id=$1
+             ) AND NOT EXISTS (
+                 SELECT 1 FROM unnest($2::int[], $3::bytea[]) AS incoming(chunk_index,payload)
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM admin_control_stream_chunks c
+                     WHERE c.request_id=$1 AND c.chunk_index=incoming.chunk_index
+                       AND c.payload=incoming.payload
+                 )
+             )",
+        )
+        .bind(p.request_id)
+        .bind(indices)
+        .bind(payloads)
+        .fetch_one(&mut *tx)
+        .await?;
+        if stored {
+            tx.commit().await?;
+            return Ok(Json(json!({"status":"stored"})));
+        }
+    }
     sqlx::query_scalar::<_, Uuid>(
         "SELECT request_id FROM admin_control_requests WHERE request_id=$1 FOR UPDATE",
     )
@@ -1204,7 +1233,7 @@ async fn heartbeat(
     raw: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, HttpError> {
     let p: Heartbeat = body(raw)?;
-    check(&ctx, &p.agent_id, p.owner_epoch)?;
+    check(&ctx, &p.agent_id, p.owner_epoch, false)?;
     valid_clock(&p.clock)?;
     if p.health.as_ref().is_some_and(|h| !h.0.is_object()) {
         return Err(HttpError::invalid());
@@ -1228,7 +1257,7 @@ async fn rollups(
     raw: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, HttpError> {
     let p: Rollup = body(raw)?;
-    check(&ctx, &p.agent_id, p.owner_epoch)?;
+    check(&ctx, &p.agent_id, p.owner_epoch, false)?;
     if p.key.trim().is_empty() || p.key.len() > 256 || !p.payload.0.is_object() {
         return Err(HttpError::invalid());
     }
