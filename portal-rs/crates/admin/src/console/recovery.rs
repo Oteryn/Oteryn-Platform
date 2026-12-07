@@ -97,16 +97,7 @@ async fn authorize(
         .check(NamedPolicy::IdentitySecurityMutation, &[keys])
         .await
         .map_err(|error| error.status())?;
-    let mut tx = state
-        .pool
-        .begin()
-        .await
-        .map_err(Refusal::from)
-        .map_err(status)?;
-    oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
-        .await
-        .map_err(Refusal::from)
-        .map_err(status)?;
+    let mut tx = begin_staff(&state.pool).await.map_err(status)?;
     let target = lock_target(&mut tx, request_id).await.map_err(status)?;
     if form.dispatch_ref != target.delivery.dispatch_ref {
         return Err(StatusCode::FORBIDDEN);
@@ -178,6 +169,7 @@ async fn authorize(
 struct ReplayForm {
     _csrf: String,
     history_ref: String,
+    confirm_actor: Option<bool>,
     password: Option<String>,
     totp: Option<String>,
 }
@@ -213,26 +205,17 @@ async fn authorize_replay(
         .check(NamedPolicy::IdentitySecurityMutation, &[keys])
         .await
         .map_err(|error| error.status())?;
-    let (ring, key) = state
-        .signer
-        .as_ref()
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let reference = replay::authorize_staff(
-        &state.pool,
-        replay::Authorization {
-            history_ref: &form.history_ref,
-            reader: context,
-        },
-        (ring, key),
-        replay::StaffReplay {
-            request_id,
-            password: form.password,
-            totp: form.totp,
-            mfa: mfa.as_ref(),
-        },
-    )
-    .await
-    .map_err(|error| match error {
+    let input = replay::Authorization {
+        history_ref: &form.history_ref,
+        reader: context,
+    };
+    let staff = replay::StaffReplay {
+        request_id,
+        password: form.password,
+        totp: form.totp,
+        mfa: mfa.as_ref(),
+    };
+    let refusal = |error| match error {
         Error::Missing | Error::Disabled => StatusCode::NOT_FOUND,
         Error::Conflict => StatusCode::CONFLICT,
         Error::Invalid | Error::UnknownOperation | Error::Limit => StatusCode::BAD_REQUEST,
@@ -240,7 +223,20 @@ async fn authorize_replay(
             StatusCode::FORBIDDEN
         }
         Error::Storage(_) | Error::Fence(_) => StatusCode::SERVICE_UNAVAILABLE,
-    })?;
+    };
+    if form.confirm_actor == Some(true) {
+        replay::confirm_actor(&state.pool, input, staff)
+            .await
+            .map_err(refusal)?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let (ring, key) = state
+        .signer
+        .as_ref()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let reference = replay::authorize_staff(&state.pool, input, (ring, key), staff)
+        .await
+        .map_err(refusal)?;
     Ok(axum::Json(json!({"dispatch_ref": reference.to_string()})).into_response())
 }
 

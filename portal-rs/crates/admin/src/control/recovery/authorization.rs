@@ -127,6 +127,13 @@ fn enabled() -> Result<(), Refusal> {
     }
 }
 
+async fn begin_staff(pool: &PgPool) -> Result<Transaction<'_, Postgres>, Refusal> {
+    let mut tx = pool.begin().await?;
+    rbac::mutation_budget(&mut tx).await?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+    Ok(tx)
+}
+
 async fn lock_prefix(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,

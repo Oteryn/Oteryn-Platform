@@ -457,6 +457,7 @@ impl<A: AccountStateReader, I: Accounts> Players<A, I> {
         let reason_digest = Sha256::digest(reason.as_bytes());
         self.target(id).await?;
         let mut tx = self.pool.begin().await?;
+        crate::rbac::mutation_budget(&mut tx).await?;
         oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         crate::rbac::authorize_mutation(
             &mut tx,

@@ -578,6 +578,7 @@ async fn channel(
             let Some(id) = pending else { break };
             // Release request, dispatch and account locks before inspecting another replay.
             let mut candidate = tx.begin().await?;
+            crate::rbac::mutation_budget(&mut candidate).await?;
             item = super::replay::lookup(
                 &ctx.pool,
                 &mut candidate,

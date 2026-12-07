@@ -498,6 +498,7 @@ async fn dispatch_exchange(control: &Control, env: &str, bytes: Bytes) -> Result
             }
             let id = original_request_id.parse().map_err(|_| Error::Invalid)?;
             let mut tx = control.pool.begin().await?;
+            crate::rbac::mutation_budget(&mut tx).await?;
             shared_fences(&mut tx).await?;
             let row = issuance::lookup_bare(&mut tx, env, id, false).await?;
             tx.commit().await?;
@@ -570,6 +571,7 @@ async fn recover(
         None
     };
     let mut tx = control.pool.begin().await?;
+    crate::rbac::mutation_budget(&mut tx).await?;
     let delivery = lock_dispatch(&mut tx, env, reference).await?;
     let owner = dispatch::route_owner(&mut *tx, env, &delivery.route).await?;
     let current_successor = owner.as_ref().is_some_and(|owner| {
