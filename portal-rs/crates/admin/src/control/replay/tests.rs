@@ -405,7 +405,18 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     )
     .execute(pool)
     .await?;
-    let id = issue(pool, make(reader, &hash), signing, &keys, None).await?;
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let (reader, staff) = if world.is_some() {
+        assert!(matches!(
+            issue(pool, make(reader, &hash), signing, &keys, None).await,
+            Err(Error::Forbidden)
+        ));
+        let (reader, confirmation) = recovery::fresh_replay_reader(pool, &mfa, work).await?;
+        (reader, Some(confirmation))
+    } else {
+        (reader, None)
+    };
+    let id = issue(pool, make(reader, &hash), signing, &keys, staff).await?;
     let delivery = dispatch::delivery(pool, "staging", id)
         .await?
         .ok_or(Error::Missing)?;
@@ -422,7 +433,17 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     let signed_at = timestamp(new["issued_at"].as_str().ok_or(Error::Invalid)?)?;
     assert!((Duration::ZERO..=Duration::minutes(5)).contains(&(signed_at - signed_step)));
     assert_ne!(new["actor"]["step_up_at"], request["actor"]["step_up_at"]);
-    assert_eq!(new["approvals"], request["approvals"]);
+    if world.is_some() {
+        assert_ne!(new["approvals"], request["approvals"]);
+        assert_eq!(new["approvals"][0]["admin_id"], reader.account.to_string());
+        assert_eq!(new["approvals"][0]["approved_at"], new["issued_at"]);
+        assert_ne!(
+            new["approvals"][0]["approval_id"],
+            request["approvals"][0]["approval_id"]
+        );
+    } else {
+        assert_eq!(new["approvals"], request["approvals"]);
+    }
     assert_ne!(new["request_id"], request["request_id"]);
     assert_ne!(new["nonce"], request["nonce"]);
     assert_eq!(
@@ -542,8 +563,18 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     .await?;
     let earlier_hash = dispatch::fingerprint(&bytes(&earlier)?);
     confirm_history(&earlier_hash).await?;
-    let earlier_ref = issue(pool, make(reader, &earlier_hash), signing, &keys, None).await?;
-    let continuation_ref = issue(pool, make(reader, &hash), signing, &keys, None).await?;
+    let (earlier_reader, earlier_approval) =
+        recovery::fresh_replay_reader(pool, &mfa, work).await?;
+    let earlier_ref = issue(
+        pool,
+        make(earlier_reader, &earlier_hash),
+        signing,
+        &keys,
+        Some(earlier_approval),
+    )
+    .await?;
+    let (reader, approval) = recovery::fresh_replay_reader(pool, &mfa, work).await?;
+    let continuation_ref = issue(pool, make(reader, &hash), signing, &keys, Some(approval)).await?;
     assert!(earlier_ref < continuation_ref);
     {
         use axum::{

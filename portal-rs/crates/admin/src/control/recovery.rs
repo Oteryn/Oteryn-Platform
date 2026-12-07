@@ -871,4 +871,4 @@ pub(super) async fn lock_dispatch(
 mod tests;
 
 #[cfg(test)]
-pub(super) use authorization::authorize_recovery_for_test;
+pub(super) use authorization::{authorize_recovery_for_test, fresh_replay_reader};

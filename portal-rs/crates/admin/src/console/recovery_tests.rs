@@ -164,6 +164,32 @@ async fn dispatch(
     Ok((request_id, reference, fingerprint))
 }
 
+pub(crate) async fn fresh_replay_reader<'a>(
+    pool: &PgPool,
+    mfa: &'a Mfa,
+    request_id: Uuid,
+) -> Result<(rbac::CheckContext, crate::control::replay::StaffReplay<'a>), Box<dyn std::error::Error>>
+{
+    let cookie = Uuid::now_v7().simple().to_string().repeat(2);
+    let csrf = Uuid::now_v7().simple().to_string().repeat(2);
+    let (context, _) = account(pool, mfa, &cookie, &csrf).await?;
+    sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='game_operator'")
+        .bind(context.account)
+        .execute(pool)
+        .await?;
+    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, SECRET.to_vec())?
+        .generate_current()?;
+    Ok((
+        context,
+        crate::control::replay::StaffReplay {
+            request_id,
+            password: Some(PASSWORD.into()),
+            totp: Some(totp),
+            mfa: Some(mfa),
+        },
+    ))
+}
+
 pub(crate) async fn authorize_recovery_for_test(
     pool: &PgPool,
     request_id: Uuid,

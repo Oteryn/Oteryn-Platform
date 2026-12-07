@@ -296,4 +296,4 @@ async fn insert(
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::authorize_recovery_for_test;
+pub(crate) use tests::{authorize_recovery_for_test, fresh_replay_reader};
