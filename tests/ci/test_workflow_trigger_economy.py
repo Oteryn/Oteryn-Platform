@@ -286,7 +286,7 @@ for job in ("rust_heavy", "build"):
     assert "needs: scope" in portal_heavy.split(f"\n  {job}:\n", 1)[1].split("\n\n", 1)[0]
 
 portal_rust_heavy = (WORKFLOW_ROOT / "portal-rs-ci.yml").read_text(encoding="utf-8")
-assert "needs: [test, browser]" in portal_rust_heavy
+assert "needs: [build-tests, test, browser]" in portal_rust_heavy
 assert "workflow_call:" in trigger_prefix(portal_rust_heavy)
 assert "pull_request:" not in trigger_prefix(portal_rust_heavy)
 
