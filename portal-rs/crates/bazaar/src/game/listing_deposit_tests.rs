@@ -467,12 +467,30 @@ async fn authorize_buyer(db: &BrowserFixture) {
         .execute(&db.pool)
         .await
         .unwrap();
-    sqlx::query(
+    issue_buyer_session(db, BUYER_SESSION_TOKEN, true)
+        .await
+        .unwrap();
+}
+
+async fn issue_buyer_session(
+    db: &BrowserFixture,
+    token: &str,
+    sudo: bool,
+) -> Result<[u8; 32], sqlx::Error> {
+    let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
-                                idle_expires_at,absolute_expires_at,sudo_until,authorization_generation)
-         SELECT $1,id,$3,'fixture',now()+interval '1 hour',now()+interval '1 day',now()+interval '15 minutes',native_security_generation FROM accounts WHERE id=$2",
+                                  idle_expires_at,absolute_expires_at,sudo_until,authorization_generation)
+         SELECT $1,id,repeat('c',64),'fixture',now()+interval '1 hour',now()+interval '1 day',
+                CASE WHEN $3 THEN now()+interval '15 minutes' END,native_security_generation
+         FROM accounts WHERE id=$2 RETURNING account_id",
     )
-    .bind(buyer_session_hash().as_slice()).bind(uid("13")).bind("c".repeat(64)).execute(&db.pool).await.unwrap();
+    .bind(hash.as_slice())
+    .bind(uid("13"))
+    .bind(sudo)
+    .fetch_one(&db.pool)
+    .await?;
+    Ok(hash)
 }
 
 async fn pay(db: &BrowserFixture, listing: Uuid) -> Result<(), Error> {
@@ -1427,18 +1445,18 @@ async fn review_winner_sees_applied_reserve() {
     let end = close(&db, listing, 1).await;
     authorize_buyer(&db).await;
     assert_buyer_payment_page(&db, listing, end + time::Duration::hours(72)).await;
-    let html = buyer_auction_html(&db, listing).await;
+    let html = buyer_auction_html(&db, listing, BUYER_SESSION_TOKEN).await;
     assert!(html.contains("Bid reserve applied"));
     assert!(html.contains("<dd>13 Coins</dd>"));
     db.end().await;
 }
 
-async fn buyer_auction_html(db: &BrowserFixture, listing: Uuid) -> String {
+async fn buyer_auction_html(db: &BrowserFixture, listing: Uuid, token: &str) -> String {
     let request = axum::http::Request::builder()
         .uri(format!("/en/bazaar/{listing}"))
         .header(
             axum::http::header::COOKIE,
-            format!("{}={BUYER_SESSION_TOKEN}", oteryn_web::session::COOKIE_NAME),
+            format!("{}={token}", oteryn_web::session::COOKIE_NAME),
         )
         .body(axum::body::Body::empty())
         .unwrap();
@@ -1459,7 +1477,7 @@ async fn review_automatic_payment_shows_excess_reserve_released() {
     coin_bid(&db, listing, uid("13"), 1200).await.unwrap();
     close(&db, listing, 1).await;
     authorize_buyer(&db).await;
-    let html = buyer_auction_html(&db, listing).await;
+    let html = buyer_auction_html(&db, listing, BUYER_SESSION_TOKEN).await;
     assert!(html.contains("Excess bid reserve released"));
     assert!(html.contains("<dd>20 Coins</dd>"));
     assert!(html.contains("<dd>100 Coins</dd>"));
@@ -1760,6 +1778,9 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
         .bind(buyer)
         .execute(&db.pool)
         .await?;
+    // MFA removal invalidates the original session. Sign in for the email proof.
+    let bid_token = "e".repeat(64);
+    let hash = issue_buyer_session(&db, &bid_token, false).await?;
     let bid_context = format!("{listing}:{character}");
     confirm(
         &db.pool,
@@ -1787,9 +1808,7 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     assert_eq!(portfolio(&db, buyer).await, (13, 0));
 
     let other_token = "a".repeat(64);
-    use sha2::{Digest, Sha256};
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,$3,'fixture',now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2")
-        .bind(Sha256::digest(other_token.as_bytes()).to_vec()).bind(buyer).bind("c".repeat(64)).execute(&db.pool).await?;
+    issue_buyer_session(&db, &other_token, false).await?;
     let bid_path = format!("/en/account/bazaar/{listing}/bids");
     let bid_form = format!("request_id={bid}&maximum=121&buyer_character_id={character}");
     let wrong_session = post(&db, &bid_path, &other_token, &bid_form).await?;
@@ -1799,7 +1818,7 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
         Uuid::nil()
     );
     assert_eq!(
-        post(&db, &bid_path, BUYER_SESSION_TOKEN, &invalid_form).await?,
+        post(&db, &bid_path, &bid_token, &invalid_form).await?,
         StatusCode::UNPROCESSABLE_ENTITY
     );
     let (consumed, recorded): (bool, bool) = sqlx::query_as(
@@ -1813,7 +1832,7 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     assert_eq!((consumed, recorded), (false, false));
     assert_eq!(portfolio(&db, buyer).await, (13, 0));
     assert_eq!(
-        post(&db, &bid_path, BUYER_SESSION_TOKEN, &bid_form).await?,
+        post(&db, &bid_path, &bid_token, &bid_form).await?,
         StatusCode::SEE_OTHER
     );
     assert_eq!(
@@ -1844,11 +1863,13 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
         .bind([0u8; 32].as_slice())
         .execute(&db.pool)
         .await?;
+    let sudo_token = "f".repeat(64);
+    let sudo_hash = issue_buyer_session(&db, &sudo_token, true).await?;
     let payment = Uuid::now_v7();
     let status = post(
         &db,
         &format!("/en/account/bazaar/{listing}/control"),
-        BUYER_SESSION_TOKEN,
+        &sudo_token,
         &format!("request_id={payment}&action=pay"),
     )
     .await?;
@@ -1859,7 +1880,7 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
     );
     assert!(
         db.runtime
-            .pay_auction_with_authorization(buyer, hash, listing, payment, true)
+            .pay_auction_with_authorization(buyer, sudo_hash, listing, payment, true)
             .await
             .is_err()
     );
@@ -1868,10 +1889,8 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
         .bind(buyer)
         .execute(&db.pool)
         .await?;
-    sqlx::query("UPDATE web_sessions SET sudo_until=NULL WHERE id_hash=$1")
-        .bind(hash.as_slice())
-        .execute(&db.pool)
-        .await?;
+    let payment_token = "7".repeat(64);
+    let hash = issue_buyer_session(&db, &payment_token, false).await?;
 
     let (reservation, price, remaining): (Uuid, i64, i64) = sqlx::query_as(
         "SELECT reservation,price,price-original_reserve FROM bazaar_auction_payment_windows WHERE listing_id=$1",
@@ -1922,6 +1941,7 @@ async fn postgres_scoped_bid_and_email_winner_payment() -> Result<(), Box<dyn st
         "fresh bid needs the posting session's proof"
     );
     assert_eq!(wrong_session_balance, (13, 0));
+    let hash = buyer_session_hash();
     // A legacy bid can precede a window that opens while scoped payments
     // are enabled. That opening decision must survive a subsequent rollback.
     let (db, listing, _) = tibia_fixture(true, false).await;
@@ -2025,7 +2045,7 @@ async fn review_fully_reserved_auction_retries_or_returns_without_forfeit()
             .await?;
         let character = uid("14");
         let key = Uuid::now_v7();
-        let hash = buyer_session_hash();
+        let hash = issue_buyer_session(&db, &"e".repeat(64), false).await?;
         confirm(
             &db.pool,
             &Binding {
@@ -2166,7 +2186,9 @@ async fn review_rollback_honors_stored_winning_bid_and_payment_proof() {
     close(&db, listing, 1).await;
     assert!(awaiting_payment(&db, listing).await);
     assert_eq!(portfolio(&db, buyer).await, (137, 13));
-    let html = buyer_auction_html(&db, listing).await;
+    let token = "e".repeat(64);
+    let hash = issue_buyer_session(&db, &token, true).await.unwrap();
+    let html = buyer_auction_html(&db, listing, &token).await;
     assert!(html.contains(&format!("/en/shop/authorize-auction/{listing}\"")));
     let request = Uuid::now_v7();
     assert!(
@@ -2184,6 +2206,9 @@ async fn review_rollback_honors_stored_winning_bid_and_payment_proof() {
     sqlx::query("DELETE FROM account_mfa_totp WHERE account_id=$1")
         .bind(buyer)
         .execute(&db.pool)
+        .await
+        .unwrap();
+    let hash = issue_buyer_session(&db, &"f".repeat(64), false)
         .await
         .unwrap();
     let (reservation, price, remaining): (Uuid, i64, i64) = sqlx::query_as(
