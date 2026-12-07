@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.label("capabilities-title") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav class="op-row"><a href="/console?lang={{ lang }}">{{ self.label("dashboard") }}</a>
+    <a href="?lang=pl" lang="pl">Polski</a><a href="?lang=en" lang="en">English</a>
+  </nav>
+  <h1>{{ self.label("capabilities-title") }}</h1>
+  <div class="op-table-wrap">
+    <table class="op-table">
+      <thead><tr>
+        <th scope="col">{{ self.label("capabilities-operation") }}</th>
+        <th scope="col">{{ self.label("capabilities-risk") }}</th>
+        <th scope="col">{{ self.label("capabilities-scope") }}</th>
+        <th scope="col">{{ self.label("capabilities-allowlist") }}</th>
+        <th scope="col">{{ self.label("capabilities-registered") }}</th>
+        <th scope="col">{{ self.label("capabilities-state") }}</th>
+      </tr></thead>
+      <tbody>{% for row in rows %}<tr>
+        <th scope="row">{{ row.operation }}</th>
+        <td>{{ row.risk }}</td>
+        <td>{{ row.scope }}</td>
+        <td>{% if row.allowed %}{{ self.label("capabilities-yes") }}{% else %}{{ self.label("capabilities-no") }}{% endif %}</td>
+        <td>{% if row.registered %}{{ self.label("capabilities-yes") }}{% else %}{{ self.label("capabilities-no") }}{% endif %}</td>
+        <td>{{ self.label(row.state()) }}</td>
+      </tr>{% endfor %}</tbody>
+    </table>
+  </div>
+</main>
+</body>
+</html>

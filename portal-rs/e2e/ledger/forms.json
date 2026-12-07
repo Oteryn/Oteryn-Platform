@@ -548,7 +548,7 @@
   },
   {
     "template": "crates/admin/src/console/templates/page.html",
-    "line": 12,
+    "line": 13,
     "action": "/console/dashboard",
     "method": "POST",
     "route_pattern": "/console/dashboard",
@@ -566,7 +566,7 @@
   },
   {
     "template": "crates/admin/src/console/templates/page.html",
-    "line": 12,
+    "line": 13,
     "action": "/console/database",
     "method": "POST",
     "route_pattern": "/console/database",
@@ -584,7 +584,7 @@
   },
   {
     "template": "crates/admin/src/console/templates/page.html",
-    "line": 12,
+    "line": 13,
     "action": "/console/nodes",
     "method": "POST",
     "route_pattern": "/console/nodes",
@@ -602,7 +602,7 @@
   },
   {
     "template": "crates/admin/src/console/templates/page.html",
-    "line": 12,
+    "line": 13,
     "action": "/console/worlds",
     "method": "POST",
     "route_pattern": "/console/worlds",
@@ -620,7 +620,7 @@
   },
   {
     "template": "crates/admin/src/console/templates/read.html",
-    "line": 6,
+    "line": 13,
     "action": "/admin/console/players",
     "method": "POST",
     "route_pattern": "/admin/console/players",
@@ -636,7 +636,7 @@
   },
   {
     "template": "crates/admin/src/console/templates/read.html",
-    "line": 6,
+    "line": 13,
     "action": "/admin/console/players",
     "method": "GET",
     "route_pattern": "/admin/console/players",
@@ -652,7 +652,7 @@
   },
   {
     "template": "crates/admin/src/console/templates/read.html",
-    "line": 8,
+    "line": 15,
     "action": "/admin/console/audit",
     "method": "GET",
     "route_pattern": "/admin/console/audit",
@@ -670,7 +670,7 @@
   },
   {
     "template": "crates/admin/src/console/templates/read.html",
-    "line": 33,
+    "line": 45,
     "action": "/admin/console/players/retry",
     "method": "POST",
     "route_pattern": "/admin/console/players/retry",
@@ -794,7 +794,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 55,
+    "line": 59,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -814,7 +814,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 87,
+    "line": 91,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -833,7 +833,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 101,
+    "line": 105,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -852,7 +852,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 111,
+    "line": 115,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -871,7 +871,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 124,
+    "line": 128,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -891,7 +891,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 125,
+    "line": 129,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -910,7 +910,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 135,
+    "line": 139,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -930,7 +930,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 138,
+    "line": 142,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -949,7 +949,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 139,
+    "line": 143,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -969,7 +969,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 140,
+    "line": 144,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -989,7 +989,7 @@
   },
   {
     "template": "crates/admin/src/players/page.html",
-    "line": 142,
+    "line": 146,
     "action": "/admin/players/{id}",
     "method": "POST",
     "route_pattern": "/admin/players/{id}",
@@ -1920,6 +1920,22 @@
     ]
   },
   {
+    "template": "templates/admin/character_actions.html",
+    "line": 30,
+    "action": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/characters/{world_id}/{character_id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "destination_kind",
+      "{{ input.name }}"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/character_cases.html",
     "line": 26,
     "action": "/admin/character-cases",
@@ -2018,6 +2034,174 @@
       "release",
       "sequence",
       "unknown"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/command_history.html",
+    "line": 12,
+    "action": "/console/commands/history",
+    "method": "GET",
+    "route_pattern": "/console/commands/history",
+    "crate": "admin",
+    "fields": [
+      "actor",
+      "lang",
+      "operation",
+      "state",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/command_receipt.html",
+    "line": 50,
+    "action": "/console/commands/{id}/sudo",
+    "method": "POST",
+    "route_pattern": "/console/commands/{id}/sudo",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "password",
+      "totp"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/command_receipt.html",
+    "line": 57,
+    "action": "/console/commands/{id}",
+    "method": "POST",
+    "route_pattern": "/console/commands/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "acknowledge",
+      "action",
+      "binding",
+      "code",
+      "confirmation",
+      "reason",
+      "receipt",
+      "review_digest",
+      "ticket_ref"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/command_receipt.html",
+    "line": 74,
+    "action": "/console/commands/{id}",
+    "method": "POST",
+    "route_pattern": "/console/commands/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "acknowledge",
+      "action",
+      "approve_binding",
+      "confirmation",
+      "receipt",
+      "reject_binding",
+      "review_digest",
+      "reviewed_intent",
+      "reviewed_preview"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "approve"
+      },
+      {
+        "name": "action",
+        "value": "reject"
+      }
+    ]
+  },
+  {
+    "template": "templates/admin/command_receipt.html",
+    "line": 95,
+    "action": "/console/commands/{id}",
+    "method": "POST",
+    "route_pattern": "/console/commands/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/commands.html",
+    "line": 37,
+    "action": "/console/commands",
+    "method": "POST",
+    "route_pattern": "/console/commands",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "account_ref",
+      "character_id",
+      "due_at",
+      "node_id",
+      "null.{{ field.name }}",
+      "operation",
+      "param.{{ field.name }}",
+      "params",
+      "world_id"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/commands.html",
+    "line": 37,
+    "action": "/console/integrity/commands",
+    "method": "POST",
+    "route_pattern": "/console/integrity/commands",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "account_ref",
+      "character_id",
+      "due_at",
+      "node_id",
+      "null.{{ field.name }}",
+      "operation",
+      "param.{{ field.name }}",
+      "params",
+      "world_id"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/commands_typed.html",
+    "line": 17,
+    "action": "/console/commands/typed",
+    "method": "POST",
+    "route_pattern": "/console/commands/typed",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "account_ref",
+      "character_id",
+      "node_id",
+      "operation",
+      "param.{{ field.path }}",
+      "world_id"
     ],
     "buttons": [
       null
@@ -2158,6 +2342,41 @@
     ]
   },
   {
+    "template": "templates/admin/game-report.html",
+    "line": 31,
+    "action": "/console/reports/{report}",
+    "method": "POST",
+    "route_pattern": "/console/reports/{report}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "lang",
+      "range",
+      "target",
+      "{{ filter }}"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/game-report.html",
+    "line": 85,
+    "action": "/console/reports/{report}",
+    "method": "POST",
+    "route_pattern": "/console/reports/{report}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "continuation",
+      "lang",
+      "target"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
     "template": "templates/admin/incidents.html",
     "line": 33,
     "action": "/admin/incidents/{id}",
@@ -2233,6 +2452,315 @@
     "crate": "admin",
     "fields": [
       "assign_case_id"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_alerts.html",
+    "line": 18,
+    "action": "/console/integrity",
+    "method": "POST",
+    "route_pattern": "/console/integrity",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "alert_id",
+      "lang",
+      "subject",
+      "submission",
+      "summary"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_alerts.html",
+    "line": 31,
+    "action": "/console/integrity/alerts/{id}",
+    "method": "POST",
+    "route_pattern": "/console/integrity/alerts/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_case.html",
+    "line": 21,
+    "action": "/console/integrity/cases/{id}",
+    "method": "POST",
+    "route_pattern": "/console/integrity/cases/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "assignee",
+      "submission"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "assign"
+      }
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_case.html",
+    "line": 27,
+    "action": "/console/integrity/cases/{id}",
+    "method": "POST",
+    "route_pattern": "/console/integrity/cases/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "kind",
+      "submission",
+      "value"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "entry"
+      }
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_case.html",
+    "line": 41,
+    "action": "/console/integrity/cases/{id}",
+    "method": "POST",
+    "route_pattern": "/console/integrity/cases/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "outcome",
+      "submission"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "close"
+      }
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_cases.html",
+    "line": 5,
+    "action": "/console/integrity",
+    "method": "GET",
+    "route_pattern": "/console/integrity",
+    "crate": "admin",
+    "fields": [
+      "assignee",
+      "lang",
+      "state",
+      "subject"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_cases.html",
+    "line": 25,
+    "action": "/console/integrity",
+    "method": "POST",
+    "route_pattern": "/console/integrity",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "subject",
+      "submission",
+      "summary"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_rules.html",
+    "line": 21,
+    "action": "/console/integrity/rules",
+    "method": "POST",
+    "route_pattern": "/console/integrity/rules",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "create_id",
+      "kind",
+      "name",
+      "shadow_days",
+      "threshold",
+      "window_days",
+      "world"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_rules.html",
+    "line": 45,
+    "action": "/console/integrity/rules/{id}",
+    "method": "POST",
+    "route_pattern": "/console/integrity/rules/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "kind",
+      "name",
+      "shadow_days",
+      "threshold",
+      "version",
+      "window_days",
+      "world"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_rules.html",
+    "line": 59,
+    "action": "/console/integrity/rules/{rule_id}/archive",
+    "method": "POST",
+    "route_pattern": "/console/integrity/rules/{id}/{action}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "version"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_rules.html",
+    "line": 59,
+    "action": "/console/integrity/rules/{rule_id}/promote",
+    "method": "POST",
+    "route_pattern": "/console/integrity/rules/{id}/{action}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "version"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_watchlist.html",
+    "line": 5,
+    "action": "/console/integrity/watchlist",
+    "method": "POST",
+    "route_pattern": "/console/integrity/watchlist",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "days",
+      "reason",
+      "subject",
+      "submission"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_watchlist.html",
+    "line": 21,
+    "action": "/console/integrity/watchlist/{id}",
+    "method": "POST",
+    "route_pattern": "/console/integrity/watchlist/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "days",
+      "reason",
+      "submission"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "renew"
+      }
+    ]
+  },
+  {
+    "template": "templates/admin/integrity_watchlist.html",
+    "line": 30,
+    "action": "/console/integrity/watchlist/{id}",
+    "method": "POST",
+    "route_pattern": "/console/integrity/watchlist/{id}",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "action",
+      "reason",
+      "submission"
+    ],
+    "buttons": [
+      {
+        "name": "action",
+        "value": "end"
+      }
+    ]
+  },
+  {
+    "template": "templates/admin/live_worlds.html",
+    "line": 20,
+    "action": "/{lang}/admin/console/worlds",
+    "method": "GET",
+    "route_pattern": "/{lang}/admin/console/worlds",
+    "crate": "admin",
+    "fields": [
+      "agent",
+      "world"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/live_worlds.html",
+    "line": 44,
+    "action": "/{lang}/admin/console/worlds",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/worlds",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "next",
+      "operation"
+    ],
+    "buttons": [
+      null,
+      {
+        "name": "next",
+        "value": "{{ source }}"
+      }
+    ]
+  },
+  {
+    "template": "templates/admin/live_worlds.html",
+    "line": 63,
+    "action": "/{lang}/admin/console/worlds/drain",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/worlds/drain",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "{{ field.name }}"
     ],
     "buttons": [
       null
@@ -3113,6 +3641,41 @@
       "target",
       "ticket",
       "world"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/admin/world_ops.html",
+    "line": 23,
+    "action": "/{lang}/admin/console/worlds/{id}/ops",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/worlds/{id}/ops",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "operation"
+    ],
+    "buttons": [
+      {
+        "name": "operation",
+        "value": "world.get"
+      }
+    ]
+  },
+  {
+    "template": "templates/admin/world_ops.html",
+    "line": 31,
+    "action": "/{lang}/admin/console/worlds/{id}/ops",
+    "method": "POST",
+    "route_pattern": "/{lang}/admin/console/worlds/{id}/ops",
+    "crate": "admin",
+    "fields": [
+      "_csrf",
+      "announcement",
+      "operation",
+      "{{ field.name }}"
     ],
     "buttons": [
       null

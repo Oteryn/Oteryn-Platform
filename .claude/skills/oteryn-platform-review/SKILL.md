@@ -181,6 +181,11 @@ with the diff and step 3 as the checklist.
   is self-refuted before output; an unsettled one is `P2 (uncertain)`.
   Launched, polled and read from the session's own chat, with model and
   effort set explicitly; never through the PC.
+- **Review burst.** Package PRs are reviewed by parallel read-only Codex
+  Cloud runs on one frozen head (area runs + holistic + astra, at most 10,
+  launched together), deduped by class, fixed in one push, then one delta:
+  `references/review-burst.md`. Every ADM2 (server panel) package uses the
+  mandatory checklist `references/adm-panel-review-checklist.md`.
 - **Read `references/batch-review.md` first.** It covers the holistic run, chunking
   of big diffs, the prompt, the merge, verify and sweep steps, the single
   batch fix and the stop rule. Read it before you start a review or delegate

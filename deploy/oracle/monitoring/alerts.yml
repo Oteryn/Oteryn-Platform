@@ -125,3 +125,29 @@ groups:
         annotations:
           summary: The public CDN probe could not fetch the portal stylesheet.
           runbook_url: https://github.com/Oteryn/Oteryn-Platform/blob/main/docs/operations/INCIDENT_RECOVERY_RUNBOOK.md#alert-and-telemetry-triage
+
+      - alert: PortalAdminControlAgentLost
+        expr: |
+          portal_admin_control_agents_lost_unreported{job="portal"} > 0
+          or (
+            portal_admin_control_agents_lost{job="portal"} > 0
+            unless on (job, instance) (
+              portal_admin_control_agents_lost_unreported{job="portal"}
+              or portal_admin_agent_contact_age_seconds{job="portal"}
+            )
+          )
+        labels:
+          severity: warning
+          service: admin-control
+        annotations:
+          summary: A registered Game admin control agent has lost contact.
+
+      - alert: PortalAdminAgentLost
+        expr: |
+          portal_admin_agent_contact_age_seconds{job="portal"} >= on (job, instance) group_left portal_admin_agent_lost_after_seconds{job="portal"}
+          or portal_admin_agent_contact_age_seconds{job="portal"} < 0
+        labels:
+          severity: warning
+          service: portal
+        annotations:
+          summary: Game admin agent {{ $labels.agent_id }} has lost contact or reported an invalid contact time.

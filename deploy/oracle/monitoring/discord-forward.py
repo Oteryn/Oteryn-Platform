@@ -13,7 +13,7 @@ MAX_MESSAGE = 2000
 DISCORD_HOST = 'discord.com'
 WEBHOOK_URL = re.compile(r'https://discord\.com(/api/webhooks/[0-9]+/[A-Za-z0-9_-]+)')
 DEFAULT_FILE = '/etc/oteryn/alerts/discord-webhook-url'
-SERVICES = ('portal', 'database', 'worker', 'smtp', 'character-commands',
+SERVICES = ('portal', 'database', 'worker', 'smtp', 'admin-control', 'character-commands',
             'native-admission', 'disk', 'payments', 'content', 'cdn')
 
 

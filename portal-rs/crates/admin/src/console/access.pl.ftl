@@ -28,6 +28,7 @@ permission-edit-player-status = Zmień widoczność publicznego statusu
 permission-edit-player-profiles = Zmień widoczność profili postaci
 signers = Identyfikatory kluczy podpisujących i okresy ważności (UTC)
 agents = Połączeni agenci, czasy obserwacji i ogłaszane operacje
+agent-contact = Stan połączenia agentów
 policy = Polityka gry
 personal = Dane osobowe
 masked = E-mail: ukryty · IP: ukryty · Dane płatności: ukryte

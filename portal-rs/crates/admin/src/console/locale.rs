@@ -93,8 +93,8 @@ pub(super) fn seconds_ago(lang: &str, seconds: u64) -> String {
 }
 
 #[derive(serde::Deserialize)]
-struct LocaleQuery {
-    lang: Option<String>,
+pub(super) struct LocaleQuery {
+    pub(super) lang: Option<String>,
 }
 
 #[derive(Template)]

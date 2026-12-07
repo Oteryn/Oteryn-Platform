@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ self.label("commands-title") }} · Oteryn</title>
+  <link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css">
+</head>
+<body class="op-theme">
+<main class="op-panel op-stack">
+  <nav class="op-row"><a href="/admin">{{ self.label("commands-staff") }}</a>
+    <a href="/console/commands/history?lang={{ lang }}">{{ self.label("commands-history") }}</a>
+    {% if worlds_visible %}<a href="/{{ lang }}/admin/console/worlds">{{ self.label("live-worlds-title") }}</a>{% endif %}
+    <a href="/console/commands?lang=pl" lang="pl">Polski</a>
+    <a href="/console/commands?lang=en" lang="en">English</a>
+  </nav>
+  <nav class="op-row">
+    <a href="/{{ lang }}/admin/console/approvals">{{ self.label("commands-inbox-heading") }}</a>
+    {% if show_capabilities %}<a href="/admin/console/capabilities?lang={{ lang }}">{{ self.label("capabilities-title") }}</a>{% endif %}
+  </nav>
+  <a href="/console/commands/typed?lang={{ lang }}">{{ self.label("commands-typed") }}</a>
+  <h1>{{ self.label("commands-title") }}</h1>
+  {% if typed %}
+  <a href="/console/commands?lang={{ lang }}">{{ self.label("commands-json-form") }}</a>
+  {% else %}
+  <a href="/console/integrity/commands?lang={{ lang }}">{{ self.label("commands-typed-form") }}</a>
+  {% endif %}
+  <ul>{% for choice in choices %}
+    {% if let Some(reason) = choice.reason %}
+    <li>{{ choice.name }} · {{ self.label(reason) }} · {{ choice.risk }}</li>
+    {% else %}
+    <li>{% if choice.enabled %}<a href="{{ self.route() }}?lang={{ lang }}&amp;operation={{ choice.name }}">{{ choice.name }}</a>{% else %}{{ choice.name }} · {{ self.label("commands-disabled") }}{% endif %} · {{ choice.risk }}</li>
+    {% endif %}
+  {% endfor %}</ul>
+  {% if let Some(op) = operation %}
+  <section class="op-card op-stack">
+    <h2>{{ op.name }}</h2>
+    <form class="op-stack" method="post" action="{{ self.route() }}?lang={{ lang }}">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <input type="hidden" name="operation" value="{{ op.name }}">
+      <fieldset class="op-stack">
+        <legend>{{ self.label("commands-target") }}</legend>
+        <label>{{ self.label("commands-target-world-id") }} <input class="op-input" name="world_id" maxlength="256"></label>
+        <label>{{ self.label("commands-target-node-id") }} <input class="op-input" name="node_id" maxlength="256"></label>
+        <label>{{ self.label("commands-target-character-id") }} <input class="op-input" name="character_id" maxlength="256"></label>
+        <label>{{ self.label("commands-target-account-ref") }} <input class="op-input" name="account_ref" maxlength="256"></label>
+      </fieldset>
+      {% if typed %}
+      {% for field in fields %}
+        {% if field.kind != "null" %}
+        <label>{{ field.name }}
+        {% if field.kind == "boolean" || !field.options.is_empty() %}
+          <select class="op-input" name="param.{{ field.name }}"{% if field.required %} required{% endif %}>
+            <option value=""></option>
+            {% if field.kind == "boolean" %}<option value="true">{{ self.label("commands-param-true") }}</option><option value="false">{{ self.label("commands-param-false") }}</option>{% endif %}
+            {% for option in field.options %}<option value="{{ option }}">{{ option }}</option>{% endfor %}
+          </select>
+        {% else %}
+          <input class="op-input" name="param.{{ field.name }}"{% if field.kind == "integer" %} type="number" step="1"{% endif %}{% if field.required && !field.accepts_empty %} required{% endif %}>
+        {% endif %}
+        </label>
+        {% if field.nullable %}
+        <label><input type="checkbox" name="null.{{ field.name }}" value="true"> {{ field.name }} · {{ self.label("commands-param-null") }}</label>
+        {% endif %}
+        {% endif %}
+      {% endfor %}
+      {% else %}
+      <label>{{ self.label("commands-params") }} <textarea class="op-input" name="params" maxlength="65536" rows="6" required>{}</textarea></label>
+      {% endif %}
+      <details><summary>{{ self.label("commands-schema") }}</summary><pre>{{ schema }}</pre></details>
+      {% if !typed %}<label>{{ self.label("commands-schedule-time") }} <input class="op-input" name="due_at" maxlength="35" placeholder="YYYY-MM-DDTHH:MM:SSZ"></label>{% endif %}
+      <button class="op-button">{{ self.label("commands-preview") }}</button>
+    </form>
+  </section>
+  {% endif %}
+</main>
+</body>
+</html>

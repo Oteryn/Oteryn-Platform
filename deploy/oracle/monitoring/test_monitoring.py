@@ -326,6 +326,36 @@ class Monitoring(unittest.TestCase):
                     with self.subTest(status=status, invalid_alert=bad):
                         expect_delivery([valid[0], bad, *valid[1:]], [line(item) for item in valid])
 
+    def test_admin_control_agent_lost_fires_and_resolves(self):
+        with TemporaryDirectory() as temporary:
+            case = Path(temporary) / 'agent-lost.yml'
+            case.write_text(f"""rule_files:
+  - {HERE / 'alerts.yml'}
+evaluation_interval: 10s
+tests:
+  - interval: 10s
+    input_series:
+      - series: 'portal_admin_control_agents_lost{{job="portal"}}'
+        values: '0 0 0 1 1 0'
+    alert_rule_test:
+      - eval_time: 20s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts:
+          - exp_labels:
+              job: portal
+              severity: warning
+              service: admin-control
+            exp_annotations:
+              summary: A registered Game admin control agent has lost contact.
+      - eval_time: 50s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+""")
+            subprocess.run(['promtool', EXTENDED_RANGES, 'test', 'rules', case], check=True, capture_output=True)
+
     def test_discord_receiver_validates_input_and_redacts_delivery_failures(self):
         alert = {'status': 'firing', 'labels': {'severity': 'critical', 'service': 'worker',
                                               'instance': 'discard-private-host'},
@@ -491,6 +521,120 @@ class Monitoring(unittest.TestCase):
                        and '[firing / critical] portal — The private portal metrics scrape' in contents())
             self.assertNotIn(METRICS_TOKEN, contents())
             self.assertTrue(all(message['allowed_mentions'] == {'parse': []} for message in sent))
+
+
+class AlertRuleTest(unittest.TestCase):
+    def test_admin_control_agent_lost_falls_back_for_unreported_agents(self):
+        with TemporaryDirectory() as directory:
+            case = Path(directory) / 'agent-lost-mixed.yml'
+            case.write_text(f"""\
+rule_files:
+  - {HERE / 'alerts.yml'}
+evaluation_interval: 10s
+tests:
+  - interval: 10s
+    input_series:
+      - series: 'portal_admin_agent_contact_age_seconds{{job="portal",instance="staff",agent_id="fresh"}}'
+        values: '30+0x3'
+      - series: 'portal_admin_agent_contact_age_seconds{{job="portal",instance="staff",agent_id="stale"}}'
+        values: '40 50 60 70'
+      - series: 'portal_admin_agent_lost_after_seconds{{job="portal",instance="staff"}}'
+        values: '40+0x3'
+      - series: 'portal_admin_control_agents_lost{{job="portal",instance="staff"}}'
+        values: '1 2 2 1'
+      - series: 'portal_admin_control_agents_lost_unreported{{job="portal",instance="staff"}}'
+        values: '0 0 1 0'
+    alert_rule_test:
+      - eval_time: 0s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+      - eval_time: 10s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+      - eval_time: 20s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts:
+          - exp_labels:
+              job: portal
+              instance: staff
+              severity: warning
+              service: admin-control
+            exp_annotations:
+              summary: A registered Game admin control agent has lost contact.
+      - eval_time: 20s
+        alertname: PortalAdminAgentLost
+        exp_alerts:
+          - exp_labels:
+              job: portal
+              instance: staff
+              agent_id: stale
+              severity: warning
+              service: portal
+            exp_annotations:
+              summary: Game admin agent stale has lost contact or reported an invalid contact time.
+      - eval_time: 30s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+""")
+            subprocess.run(['promtool', EXTENDED_RANGES, 'test', 'rules', case], check=True)
+
+    def test_admin_agent_lost_fires_at_configured_threshold_and_resolves_on_contact(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(HERE / 'alerts.yml', root / 'alerts.yml')
+            case = root / 'agent-lost.yml'
+            case.write_text("""\
+rule_files: [alerts.yml]
+evaluation_interval: 10s
+tests:
+  - interval: 10s
+    input_series:
+      - series: 'portal_admin_agent_contact_age_seconds{job="portal",instance="staff",agent_id="world-a"}'
+        values: '0 10 20 30 40 0 -1 0'
+      - series: 'portal_admin_agent_lost_after_seconds{job="portal",instance="staff"}'
+        values: '40+0x7'
+      - series: 'portal_admin_control_agents_lost{job="portal",instance="staff"}'
+        values: '0 0 0 1 1 0 1 0'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+      - eval_time: 40s
+        alertname: PortalAdminControlAgentLost
+        exp_alerts: []
+      - eval_time: 60s
+        alertname: PortalAdminAgentLost
+        exp_alerts:
+          - exp_labels:
+              job: portal
+              instance: staff
+              agent_id: world-a
+              severity: warning
+              service: portal
+            exp_annotations:
+              summary: Game admin agent world-a has lost contact or reported an invalid contact time.
+      - eval_time: 70s
+        alertname: PortalAdminAgentLost
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: PortalAdminAgentLost
+        exp_alerts: []
+      - eval_time: 40s
+        alertname: PortalAdminAgentLost
+        exp_alerts:
+          - exp_labels:
+              job: portal
+              instance: staff
+              agent_id: world-a
+              severity: warning
+              service: portal
+            exp_annotations:
+              summary: Game admin agent world-a has lost contact or reported an invalid contact time.
+      - eval_time: 50s
+        alertname: PortalAdminAgentLost
+        exp_alerts: []
+""")
+            subprocess.run(['promtool', EXTENDED_RANGES, 'test', 'rules', case], cwd=root, check=True)
 
 
 if __name__ == '__main__':

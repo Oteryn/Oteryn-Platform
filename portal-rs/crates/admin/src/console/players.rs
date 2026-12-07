@@ -56,6 +56,14 @@ impl Serialize for Input {
     }
 }
 
+pub(super) fn valid_character_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 impl Input {
     pub fn validate(&self) -> Result<(), Error> {
         language(self.lang.as_deref())?;
@@ -82,12 +90,10 @@ impl Input {
         {
             return Err(Error::BadInput);
         }
-        if let Some(id) = &self.character
-            && (id.is_empty()
-                || id.len() > 80
-                || !id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+        if self
+            .character
+            .as_deref()
+            .is_some_and(|id| !valid_character_id(id))
         {
             return Err(Error::BadInput);
         }
@@ -326,9 +332,24 @@ pub(crate) async fn view<B: Backend>(
         page.source = format!(
             "{} · {} · {}",
             tr(lang, "game-source"),
-            snapshot.observed_at,
+            super::access::game_observation(lang, &snapshot.observed_at, snapshot.has_next_page),
             snapshot.request_id
         );
+        if crate::control::Config::from_env().enabled
+            && std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() == Ok("true")
+            && let Some(rows) = &snapshot.characters
+        {
+            page.character_action_links = rows
+                .iter()
+                .take(100)
+                .map(|row| {
+                    (
+                        format!("{} · {}", row.name, row.world),
+                        super::character_actions::url(lang, &row.world, &row.id),
+                    )
+                })
+                .collect();
+        }
         if !dossier
             && let Some(rows) = &snapshot.characters
             && !rows.is_empty()
@@ -397,7 +418,7 @@ pub(crate) async fn view<B: Backend>(
                 .await?;
                 let next_page = input.next_page(&snapshot, "player.inventory.get")?;
                 let stash = snapshot.stash_balances;
-                page.paged_section(
+                page.game_section(
                     "inventory",
                     snapshot.inventory.map(|rows| {
                         rows.into_iter()
@@ -418,6 +439,7 @@ pub(crate) async fn view<B: Backend>(
                             .collect()
                     }),
                     next_page,
+                    Some((&snapshot.observed_at, snapshot.has_next_page)),
                 );
             }
             Ok(_) => page.section("inventory", None),
@@ -450,15 +472,19 @@ pub(crate) async fn view<B: Backend>(
                 )
                 .await?;
                 let next_page = input.next_page(&snapshot, "sanction.list")?;
-                Some((snapshot.sanctions, next_page))
+                Some((
+                    snapshot.sanctions,
+                    next_page,
+                    Some((snapshot.observed_at, snapshot.has_next_page)),
+                ))
             } else {
                 None
             }
         } else {
             None
         };
-        let (sanctions, next_page) = sanctions.unwrap_or_default();
-        page.paged_section(
+        let (sanctions, next_page, observation) = sanctions.unwrap_or_default();
+        page.game_section(
             "sanctions",
             sanctions.map(|rows| {
                 rows.into_iter()
@@ -489,6 +515,9 @@ pub(crate) async fn view<B: Backend>(
                     .collect()
             }),
             next_page,
+            observation
+                .as_ref()
+                .map(|(timestamp, partial)| (timestamp.as_str(), *partial)),
         );
     } else {
         for title in ["characters", "inventory", "sanctions"] {
@@ -527,7 +556,14 @@ pub(crate) async fn page<B: Backend>(
     input
         .lang
         .get_or_insert_with(|| oteryn_web::negotiate(&headers).code().to_owned());
+    let character = input.character.clone();
     let mut page = view(&scoped, actor, input).await?;
+    if let Some(character) = character {
+        page.watchlisted =
+            super::integrity::watch_badge(&state.pool, actor, &format!("character:{character}"))
+                .await
+                .label(lang);
+    }
     if state
         .check(actor, super::approvals::PERMISSION.as_str())
         .await

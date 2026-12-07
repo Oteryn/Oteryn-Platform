@@ -1,0 +1,32 @@
+{% extends "admin/integrity_layout.html" %}
+{% block title %}{{ crate::console::text(lang, "integrity-title") }}{% endblock %}
+{% block content %}
+<h1>{{ crate::console::text(lang, "integrity-title") }}</h1>
+<form class="op-row" method="get">
+  <input type="hidden" name="lang" value="{{ lang }}">
+  <label>{{ crate::console::text(lang, "integrity-case-state") }} <select name="state">
+    <option value="">{{ crate::console::text(lang, "integrity-case-any-state") }}</option>
+    <option value="open"{% if filters.state.as_deref() == Some("open") %} selected{% endif %}>{{ crate::console::text(lang, "integrity-case-open") }}</option>
+    <option value="closed"{% if filters.state.as_deref() == Some("closed") %} selected{% endif %}>{{ crate::console::text(lang, "integrity-case-closed") }}</option>
+  </select></label>
+  <label>{{ crate::console::text(lang, "integrity-assignee-id") }} <input name="assignee" value="{{ filters.assignee.as_deref().unwrap_or_default() }}"></label>
+  <label>{{ crate::console::text(lang, "integrity-subject") }} <input name="subject" value="{{ filters.subject.as_deref().unwrap_or_default() }}"></label>
+  <button class="op-button">{{ crate::console::text(lang, "commands-history-filter") }}</button>
+</form>
+<ul>
+{% for row in rows %}
+  <li><a href="/console/integrity/cases/{{ row.id }}?lang={{ lang }}">{{ row.subject }} · {{ row.summary }}</a>
+    · {% if row.outcome.is_some() %}{{ crate::console::text(lang, "integrity-case-closed") }}{% else %}{{ crate::console::text(lang, "integrity-case-open") }}{% endif %}
+    {% if let Some(assignee) = row.assignee %} · {{ assignee }}{% endif %}</li>
+{% else %}<li>{{ crate::console::text(lang, "integrity-no-cases") }}</li>{% endfor %}
+</ul>
+{% if let Some(next) = next %}<a rel="next" href="?{{ next }}">{{ crate::console::text(lang, "integrity-older-cases") }}</a>{% endif %}
+<h2>{{ crate::console::text(lang, "integrity-create-case") }}</h2>
+<form class="op-stack" method="post">
+  <input type="hidden" name="_csrf" value="{{ csrf }}">
+  <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
+  <label>{{ crate::console::text(lang, "integrity-case-subject") }} <input name="subject" required maxlength="138"></label>
+  <label>{{ crate::console::text(lang, "integrity-case-summary") }} <textarea name="summary" required maxlength="2000"></textarea></label>
+  <button class="op-button">{{ crate::console::text(lang, "integrity-open-case") }}</button>
+</form>
+{% endblock %}

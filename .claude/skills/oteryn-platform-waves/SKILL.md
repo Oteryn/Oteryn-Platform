@@ -59,6 +59,10 @@ One self-contained packet per unit: `references/delegation.md` has the
 format and the rules for taking results back. Dispatch only as many units
 as you can review and land the same day.
 
+Review bursts and fix rounds also run as parallel Codex Cloud tasks (one
+per area, then one holistic check): `oteryn-platform-review`
+`references/review-burst.md`.
+
 ## 5. Land the wave
 
 1. Review each returned unit (`oteryn-platform-review`) and push it to its
