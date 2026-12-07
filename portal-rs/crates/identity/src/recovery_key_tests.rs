@@ -996,17 +996,60 @@ async fn backup_reset_reissues_a_usable_key_once() -> Result {
     let browser = b"test browser";
     let reissue =
         crate::reset::issue_key_reissue(&db.pool, Enabled(true), backup, &token, browser).await?;
-    let confirm = || {
+    db.session(Some(id)).await?;
+    let confirm = |current| {
         crate::reset::confirm_key_reissue(
             &db.pool,
             Enabled(true),
             &reissue.grant,
             &reissue.recovery_key,
+            current,
             browser,
         )
     };
-    confirm().await?;
-    assert!(matches!(confirm().await, Err(Error::Rejected)));
+    let refused_state = || {
+        sqlx::query_as::<_, (bool, bool)>(
+            "SELECT EXISTS(SELECT FROM account_recovery_keys WHERE account_id=$1),
+                    EXISTS(SELECT FROM web_sessions WHERE account_id=$1)",
+        )
+        .bind(id)
+        .fetch_one(&db.pool)
+    };
+    assert!(matches!(
+        confirm("wrong password").await,
+        Err(Error::Rejected)
+    ));
+    assert_eq!(refused_state().await?, (false, true));
+    sqlx::query("UPDATE accounts SET login_mfa_required=true WHERE id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    // Changing MFA policy revokes existing sessions and advances the generation.
+    db.session(Some(id)).await?;
+    assert!(matches!(confirm(CURRENT).await, Err(Error::Rejected)));
+    assert_eq!(refused_state().await?, (false, true));
+    sqlx::query("UPDATE accounts SET login_mfa_required=false WHERE id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    db.session(Some(id)).await?;
+    let generation: i64 =
+        sqlx::query_scalar("SELECT native_security_generation FROM accounts WHERE id=$1")
+            .bind(id)
+            .fetch_one(&db.pool)
+            .await?;
+
+    confirm(CURRENT).await?;
+    assert!(matches!(confirm(CURRENT).await, Err(Error::Rejected)));
+    let state: (i64, bool) = sqlx::query_as(
+        "SELECT native_security_generation,
+            EXISTS(SELECT FROM web_sessions WHERE account_id=$1)
+         FROM accounts WHERE id=$1",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(state, (generation + 1, false));
     assert_eq!(
         db.keys()
             .recover("owner@example.test", &reissue.recovery_key, NEW, NEW)

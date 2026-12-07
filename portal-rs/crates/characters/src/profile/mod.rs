@@ -406,11 +406,6 @@ impl Service {
         if status.as_deref() != Some("active") {
             return Err(SaveError::Domain(Error::NotFound));
         }
-        if let Some(hash) = conditions.session_hash
-            && !oteryn_db::live_browser_session(&mut tx, account, hash).await?
-        {
-            return Err(SaveError::Domain(Error::NotFound));
-        }
         crate::ownership::shared_issuance_fence(&mut tx)
             .await
             .map_err(|_| SaveError::Domain(Error::Unavailable))?;
@@ -442,6 +437,11 @@ impl Service {
         sqlx::query("INSERT INTO character_profile_events(account_id,event_type) VALUES($1,'character.profile_preferences_updated')").bind(account).execute(&mut *tx).await?;
         if value.is_main_character && !previous.is_main_character {
             sqlx::query("INSERT INTO character_profile_events(account_id,event_type) VALUES($1,'character.main_character_selected')").bind(account).execute(&mut *tx).await?;
+        }
+        if let Some(hash) = conditions.session_hash
+            && !oteryn_db::live_browser_session(&mut tx, account, hash).await?
+        {
+            return Err(SaveError::Domain(Error::NotFound));
         }
         tx.commit().await?;
         Ok(())

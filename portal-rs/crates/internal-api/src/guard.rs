@@ -250,7 +250,8 @@ fn single_header(
         .map(|v| v.to_str().map_err(|_| StatusCode::BAD_REQUEST))
         .transpose()
 }
-fn transport(headers: &HeaderMap, policy: &RoutePolicy) -> Result<(), StatusCode> {
+/// Check HTTP framing and the declared length before polling the request body.
+pub fn transport(headers: &HeaderMap, policy: &RoutePolicy) -> Result<(), StatusCode> {
     if single_header(headers, header::CONTENT_TYPE)? != Some("application/json")
         || headers.contains_key(header::TRANSFER_ENCODING)
         || !matches!(

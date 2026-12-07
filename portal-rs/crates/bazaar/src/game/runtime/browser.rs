@@ -1604,7 +1604,7 @@ async fn set_preference(
     let Some(actor) = session.account_id().await else {
         return failure(&lang, Error::Denied);
     };
-    match apply_preference(&runtime, actor, &lang, input, preference).await {
+    match apply_preference(&runtime, actor, &lang, input, preference, &session).await {
         Ok(url) => (
             [(header::CACHE_CONTROL, "no-store, private")],
             Redirect::to(&url),
@@ -1620,6 +1620,7 @@ async fn apply_preference(
     lang: &str,
     input: DiscoveryQuery,
     preference: Preference,
+    session: &BrowserSession,
 ) -> Result<String, Error> {
     let (mut query, _) = input.criteria()?;
     let url = input.url(lang)?;
@@ -1628,7 +1629,12 @@ async fn apply_preference(
         (action @ (PreferenceAction::Watch | PreferenceAction::Unwatch), Some(id), None) => {
             tokio::time::timeout(
                 Duration::seconds(2).unsigned_abs(),
-                search.watch(actor, id, matches!(action, PreferenceAction::Watch)),
+                search.watch_with_session(
+                    actor,
+                    id,
+                    matches!(action, PreferenceAction::Watch),
+                    Some(session),
+                ),
             )
             .await
             .map_err(|_| Error::Unavailable)?
@@ -1637,13 +1643,13 @@ async fn apply_preference(
         (PreferenceAction::Save, None, Some(name)) => {
             query.page = 0;
             search
-                .save(actor, &name, &query)
+                .save_with_session(actor, &name, &query, Some(session))
                 .await
                 .map_err(core_error)?;
         }
         (PreferenceAction::Delete, None, Some(name)) => {
             search
-                .delete_saved(actor, &name)
+                .delete_saved_with_session(actor, &name, Some(session))
                 .await
                 .map_err(core_error)?;
         }
@@ -1796,7 +1802,10 @@ async fn create(
         input.kind = kind.into();
         input.currency = currency.into();
     }
-    match runtime.create_auction(actor, hash, input, true).await {
+    match runtime
+        .create_auction(actor, hash, input, Some(&session))
+        .await
+    {
         Ok(id) => Redirect::to(&format!("/{lang}/bazaar/{id}")).into_response(),
         Err(Error::DepositQuoteChanged) => {
             sell_form(&runtime, &session, &lang, actor, StatusCode::CONFLICT).await
@@ -1838,7 +1847,9 @@ async fn bid(
     let Some(actor) = session.account_id().await else {
         return failure(&lang, Error::Denied);
     };
-    let session_hash = session.identity_hash().await;
+    let Some(session_hash) = session.identity_hash().await else {
+        return failure(&lang, Error::Denied);
+    };
     match runtime
         .bid_with_session(
             actor,
@@ -1846,7 +1857,7 @@ async fn bid(
             input.maximum,
             input.buyer_character_id,
             input.request_id,
-            session_hash.as_deref(),
+            Some(&session_hash),
         )
         .await
     {
@@ -1959,7 +1970,14 @@ async fn control(
         Err(e) => return failure(&lang, e),
     };
     match runtime
-        .control(actor, hash, id, input.request_id, &input.action)
+        .control_with_session(
+            actor,
+            hash,
+            id,
+            input.request_id,
+            &input.action,
+            Some(&session),
+        )
         .await
     {
         Ok(()) => Redirect::to(&format!("/{lang}/bazaar/{id}")).into_response(),
@@ -2104,7 +2122,7 @@ mod catalogue_tests {
         token: &str,
         csrf: &str,
     ) -> Result<String, sqlx::Error> {
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')")
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,$3,'test',now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2")
             .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(actor).bind(csrf).execute(&db.pool).await?;
         Ok(format!("{}={token}", oteryn_web::session::COOKIE_NAME))
     }

@@ -204,13 +204,13 @@ impl Reports {
         self.available()?;
         let mut tx = self.pool.begin().await?;
         Self::account(&mut tx, owner).await?;
-        if let Some(session) = session
-            && !session.live_in(&mut tx).await?
-        {
-            return Err(Error::Forbidden);
-        }
         let result = self.submit_in(&mut tx, owner, input, None).await;
         if !matches!(result, Err(Error::Storage(_))) {
+            if let Some(session) = session
+                && !session.live_in(&mut tx).await?
+            {
+                return Err(Error::Forbidden);
+            }
             tx.commit().await?;
         }
         result

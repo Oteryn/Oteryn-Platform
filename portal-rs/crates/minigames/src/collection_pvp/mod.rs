@@ -222,6 +222,17 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         Ok(())
     }
     pub async fn challenge(&self, actor: Uuid, opponent: Uuid, deck: Uuid) -> Result<Uuid> {
+        self.challenge_with_session(actor, opponent, deck, None)
+            .await
+    }
+
+    pub(super) async fn challenge_with_session(
+        &self,
+        actor: Uuid,
+        opponent: Uuid,
+        deck: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<Uuid> {
         self.enabled()?;
         if actor == opponent || deck.is_nil() {
             return Err(Error::Invalid);
@@ -234,10 +245,25 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         let id = Uuid::now_v7();
         sqlx::query("INSERT INTO collection_pvp_battles(id,left_account,right_account,left_deck) VALUES($1,$2,$3,$4)")
             .bind(id).bind(actor).bind(opponent).bind(snapshot).execute(&mut *tx).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Refused);
+        }
         tx.commit().await?;
         Ok(id)
     }
     pub async fn accept(&self, actor: Uuid, id: Uuid, deck: Uuid) -> Result<()> {
+        self.accept_with_session(actor, id, deck, None).await
+    }
+
+    pub(super) async fn accept_with_session(
+        &self,
+        actor: Uuid,
+        id: Uuid,
+        deck: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<()> {
         self.enabled()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         let participants: (Uuid, Uuid) = sqlx::query_as(
@@ -269,16 +295,35 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         validate_snapshot(&state)?;
         sqlx::query("UPDATE collection_pvp_battles SET right_deck=$2,state=$3,status='active',revision=revision+1,updated_at=now() WHERE id=$1")
             .bind(id).bind(right).bind(state).execute(&mut *tx).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Refused);
+        }
         tx.commit().await?;
         Ok(())
     }
     pub async fn decline(&self, actor: Uuid, id: Uuid) -> Result<()> {
+        self.decline_with_session(actor, id, None).await
+    }
+
+    pub(super) async fn decline_with_session(
+        &self,
+        actor: Uuid,
+        id: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<()> {
         self.enabled()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         Self::active(&mut tx, actor).await?;
         let changed=sqlx::query("UPDATE collection_pvp_battles SET status='declined',updated_at=now() WHERE id=$1 AND right_account=$2 AND status='pending'")
             .bind(id).bind(actor).execute(&mut *tx).await?.rows_affected();
         if changed != 1 {
+            return Err(Error::Refused);
+        }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
             return Err(Error::Refused);
         }
         tx.commit().await?;
@@ -305,6 +350,18 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
     }
     /// Optimistic revision and row lock prevent duplicate actions and double scoring.
     pub async fn play(&self, actor: Uuid, id: Uuid, revision: i64, action: Value) -> Result<()> {
+        self.play_with_session(actor, id, revision, action, None)
+            .await
+    }
+
+    pub(super) async fn play_with_session(
+        &self,
+        actor: Uuid,
+        id: Uuid,
+        revision: i64,
+        action: Value,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<()> {
         self.enabled()?;
         if revision < 0 || action.to_string().len() > 4096 {
             return Err(Error::Invalid);
@@ -362,6 +419,11 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         if let Some(tournament) = battle.tournament_id {
             sqlx::query("UPDATE collection_pvp_tournaments SET status='completed',updated_at=now() WHERE id=$1 AND status='active' AND NOT EXISTS(SELECT 1 FROM collection_pvp_battles WHERE tournament_id=$1 AND status <> 'completed')")
                 .bind(tournament).execute(&mut *tx).await?;
+        }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Refused);
         }
         tx.commit().await?;
         Ok(())
@@ -433,6 +495,16 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         Ok(rows)
     }
     pub async fn create_tournament(&self, organizer: Uuid, capacity: i32) -> Result<Uuid> {
+        self.create_tournament_with_session(organizer, capacity, None)
+            .await
+    }
+
+    pub(super) async fn create_tournament_with_session(
+        &self,
+        organizer: Uuid,
+        capacity: i32,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<Uuid> {
         self.enabled()?;
         if !(2..=16).contains(&capacity) {
             return Err(Error::Invalid);
@@ -454,11 +526,26 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         .bind(capacity)
         .execute(&mut *tx)
         .await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Refused);
+        }
         tx.commit().await?;
         Ok(id)
     }
     /// Joining constitutes consent to every round-robin fixture with this pinned deck.
     pub async fn join(&self, actor: Uuid, tournament: Uuid, deck: Uuid) -> Result<()> {
+        self.join_with_session(actor, tournament, deck, None).await
+    }
+
+    pub(super) async fn join_with_session(
+        &self,
+        actor: Uuid,
+        tournament: Uuid,
+        deck: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<()> {
         self.enabled()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         Self::active(&mut tx, actor).await?;
@@ -485,10 +572,24 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         if added != 1 {
             return Err(Error::Refused);
         }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Refused);
+        }
         tx.commit().await?;
         Ok(())
     }
     pub async fn start(&self, actor: Uuid, tournament: Uuid) -> Result<()> {
+        self.start_with_session(actor, tournament, None).await
+    }
+
+    pub(super) async fn start_with_session(
+        &self,
+        actor: Uuid,
+        tournament: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<()> {
         self.enabled()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         let owned: bool = sqlx::query_scalar(
@@ -534,11 +635,21 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         .bind(tournament)
         .execute(&mut *tx)
         .await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Refused);
+        }
         tx.commit().await?;
         Ok(())
     }
     /// Close an unfinished tournament whose pinned catalogue is no longer active.
-    async fn cancel_rotated_tournament(&self, actor: Uuid, tournament: Uuid) -> Result<()> {
+    pub(super) async fn cancel_rotated_tournament(
+        &self,
+        actor: Uuid,
+        tournament: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<()> {
         self.enabled()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         Self::active(&mut tx, actor).await?;
@@ -588,11 +699,27 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         .bind(tournament)
         .execute(&mut *tx)
         .await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Refused);
+        }
         tx.commit().await?;
         Ok(())
     }
 
+    #[cfg(test)]
     async fn save_deck(&self, actor: Uuid, name: &str, cards: &[Uuid]) -> Result<()> {
+        self.save_deck_with_session(actor, name, cards, None).await
+    }
+
+    pub(super) async fn save_deck_with_session(
+        &self,
+        actor: Uuid,
+        name: &str,
+        cards: &[Uuid],
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<()> {
         self.enabled()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         Self::active(&mut tx, actor).await?;
@@ -603,11 +730,21 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         self.collection
             .save_deck(&mut tx, actor, name, cards)
             .await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Refused);
+        }
         tx.commit().await?;
         Ok(())
     }
 
-    async fn delete_deck(&self, actor: Uuid, deck: Uuid) -> Result<()> {
+    pub(super) async fn delete_deck(
+        &self,
+        actor: Uuid,
+        deck: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<()> {
         self.enabled()?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         Self::active(&mut tx, actor).await?;
@@ -618,6 +755,11 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
                 .execute(&mut *tx)
                 .await?;
         if changed.rows_affected() != 1 {
+            return Err(Error::Refused);
+        }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
             return Err(Error::Refused);
         }
         tx.commit().await?;
@@ -643,6 +785,19 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
         version: i64,
         price: i64,
         request: Uuid,
+    ) -> Result<()> {
+        self.buy_set_with_session(actor, set, version, price, request, None)
+            .await
+    }
+
+    pub(super) async fn buy_set_with_session(
+        &self,
+        actor: Uuid,
+        set: Uuid,
+        version: i64,
+        price: i64,
+        request: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
     ) -> Result<()> {
         if !self.flags.sets {
             return Err(Error::Unavailable);
@@ -696,6 +851,11 @@ impl<C: Collection, P: SetPayment> Service<C, P> {
             .bind(request).bind(actor).bind(set).bind(version).bind(price).bind(offer.cards).execute(&mut *tx).await?;
         if self.collection.catalogue_required() {
             fixed_sets::store_grants(&mut tx, request).await?;
+        }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Refused);
         }
         tx.commit().await?;
         Ok(())

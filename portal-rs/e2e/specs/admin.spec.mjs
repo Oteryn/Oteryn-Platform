@@ -24,7 +24,8 @@ test('staff bootstrap and mandatory MFA',async({page},info)=>{
  await page.goto(`/${lang}/mfa`);
  await submit(page,'main form[action$="/mfa/enroll"]',{password:staff.password});
  const secret=await page.locator('main .op-prose').innerText();
- const totp=new OTPAuth.TOTP({secret,algorithm:'SHA1',digits:6,period:30});
+ staff.totpSecret = secret.trim();
+ const totp=new OTPAuth.TOTP({secret:staff.totpSecret,algorithm:'SHA1',digits:6,period:30});
  await submit(page,'main form[action$="/mfa/confirm"]',{password:staff.password,code:totp.generate()});
  const recoveryFields=page.locator('main textarea[readonly]');
  await expect(recoveryFields.first()).toBeVisible({timeout:30_000});
@@ -33,7 +34,7 @@ test('staff bootstrap and mandatory MFA',async({page},info)=>{
  await login(page,lang,staff);
  await expect(page).toHaveURL(/mfa\/challenge/);
  await submit(page,'main form[action$="/mfa/challenge"]',{code:codes[0]});
- await confirmStaffPassword(page,lang,staff.password);
+ await confirmStaffPassword(page,lang,staff);
  const response=await page.goto(`/admin?lang=${lang}`);
  expect(response.status()).toBe(200);
  expect(new URL(response.url()).pathname).toBe('/admin');

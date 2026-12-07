@@ -471,6 +471,19 @@ impl<A: Accounts, P> BazaarSearch<A, P> {
     where
         P: WatchProjection,
     {
+        self.watch_with_session(actor, listing, enabled, None).await
+    }
+
+    pub(crate) async fn watch_with_session(
+        &self,
+        actor: Uuid,
+        listing: Uuid,
+        enabled: bool,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<(), Error>
+    where
+        P: WatchProjection,
+    {
         self.enabled()?;
         if listing.is_nil() {
             return Err(Error::InvalidInput);
@@ -535,6 +548,11 @@ impl<A: Accounts, P> BazaarSearch<A, P> {
                 .execute(&mut *tx)
                 .await?;
         }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -542,6 +560,16 @@ impl<A: Accounts, P> BazaarSearch<A, P> {
     /// Names are account-local keys. Saving twice replaces the same named query.
     /// Saved queries contain criteria only; reads always recheck privacy and freshness.
     pub async fn save(&self, actor: Uuid, name: &str, query: &SearchQuery) -> Result<(), Error> {
+        self.save_with_session(actor, name, query, None).await
+    }
+
+    pub(crate) async fn save_with_session(
+        &self,
+        actor: Uuid,
+        name: &str,
+        query: &SearchQuery,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<(), Error> {
         self.enabled()?;
         query.validate()?;
         validate_name(name)?;
@@ -565,6 +593,11 @@ impl<A: Accounts, P> BazaarSearch<A, P> {
         }
         sqlx::query("INSERT INTO bazaar_saved_searches(account,name,query) VALUES($1,$2,$3) ON CONFLICT(account,name) DO UPDATE SET query=EXCLUDED.query,updated_at=clock_timestamp()")
             .bind(actor).bind(name).bind(body).execute(&mut *tx).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -591,6 +624,15 @@ impl<A: Accounts, P> BazaarSearch<A, P> {
     }
 
     pub async fn delete_saved(&self, actor: Uuid, name: &str) -> Result<(), Error> {
+        self.delete_saved_with_session(actor, name, None).await
+    }
+
+    pub(crate) async fn delete_saved_with_session(
+        &self,
+        actor: Uuid,
+        name: &str,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<(), Error> {
         self.enabled()?;
         validate_name(name)?;
         let mut tx = self.pool.begin().await?;
@@ -601,6 +643,11 @@ impl<A: Accounts, P> BazaarSearch<A, P> {
             .bind(name)
             .execute(&mut *tx)
             .await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }

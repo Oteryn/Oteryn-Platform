@@ -466,7 +466,7 @@ async fn postgres_browser_collection_deck_battle_csrf_and_bad_input() {
         State(id): State<Uuid>,
         Extension(session): Extension<BrowserSession>,
     ) -> String {
-        session::rotate(&session, PrivilegeChange::Login(id))
+        session::rotate(&session, PrivilegeChange::AuthorizedLogin(id, 1))
             .await
             .unwrap();
         session.csrf_token().await.unwrap()

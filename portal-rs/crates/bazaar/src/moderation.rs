@@ -219,6 +219,15 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
 
     /// Idempotency is bound to the reporter, listing, category and exact detail.
     pub async fn report(&self, actor: Uuid, input: ReportInput) -> Result<Uuid, Error> {
+        self.report_with_session(actor, input, None).await
+    }
+
+    pub(crate) async fn report_with_session(
+        &self,
+        actor: Uuid,
+        input: ReportInput,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<Uuid, Error> {
         self.enabled()?;
         input.validate()?;
         let mut tx = self.pool.begin().await?;
@@ -245,6 +254,11 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
             .await?;
         sqlx::query("INSERT INTO bazaar_reports(id,listing_id,reporter,category,detail) VALUES($1,$2,$3,$4,$5)")
             .bind(input.id).bind(input.listing).bind(actor).bind(input.category).bind(input.detail).execute(&mut *tx).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(input.id)
     }
@@ -322,6 +336,18 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
         id: Uuid,
         quote: PromotionQuote,
     ) -> Result<(), Error> {
+        self.promote_with_session(actor, listing, id, quote, None)
+            .await
+    }
+
+    pub(crate) async fn promote_with_session(
+        &self,
+        actor: Uuid,
+        listing: Uuid,
+        id: Uuid,
+        quote: PromotionQuote,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<(), Error> {
         self.enabled()?;
         if !self.flags.promotions {
             return Err(Error::Disabled);
@@ -365,6 +391,11 @@ impl<A: Accounts, V: PublicViews, L: PromotionLedger> Moderation<A, V, L> {
         sqlx::query("INSERT INTO bazaar_promotions(id,listing_id,owner,fee_revision,amount) VALUES($1,$2,$3,$4,$5)")
             .bind(id).bind(listing).bind(actor).bind(revision).bind(amount).execute(&mut *tx).await?;
         self.ledger.debit(&mut tx, actor, amount, id).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }

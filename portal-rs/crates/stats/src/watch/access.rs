@@ -132,6 +132,12 @@ pub async fn update(
             None
         }
     };
+    if !oteryn_db::live_browser_session(&mut tx, account, session_hash)
+        .await
+        .map_err(unavailable)?
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     tx.commit().await.map_err(unavailable)?;
     Ok(issued)
 }

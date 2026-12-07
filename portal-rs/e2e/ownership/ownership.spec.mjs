@@ -2,7 +2,7 @@ import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {test, expect} from '../fixtures.mjs';
 import {login, password, pool, submit} from '../helpers.mjs';
-import {action, isolatedAdmin, loginWithRecoveryCode, query} from '../staff-rbac-helpers.mjs';
+import {action, isolatedAdmin, loginWithRecoveryCode, query, sudoFields } from '../staff-rbac-helpers.mjs';
 import {listing, uuid7} from '../game-sim-helpers.mjs';
 import {withAtlasPublication} from '../public-depth-helpers.mjs';
 
@@ -546,7 +546,7 @@ ownership('character service read, schedule, cancel and rename are owner-only', 
   const authority = process.env.OTERYN_CHARACTER_SERVICES_PROJECTION_AUTHORITY;
   expect(Boolean(authority), 'character service fixture authority').toBe(true);
   await view(b.page, `/${lang}/account/sudo`);
-  await submit(b.page, 'main form', {current_password: b.password});
+  await submit(b.page, 'main form', await sudoFields(b));
   const [{sudo}] = await query('SELECT sudo_until>now() AS sudo FROM web_sessions WHERE account_id=$1', [b.id]);
   expect(sudo, 'request reaches ownership with live recent authentication').toBe(true);
   const token = await csrf(b.page, `/${lang}/account/notifications`);
@@ -741,7 +741,8 @@ ownership('native request status and sandbox checkout require the payer', async 
 
 async function enroll(actor, lang, remember = false) {
   const {page} = actor;
-  const {recoveryCodes: [recovery]} = await seed('account-mfa', {accountId: actor.id, password: actor.password});
+  const {recoveryCodes: [recovery], totpSecret} = await seed('account-mfa', {accountId: actor.id, password: actor.password});
+  actor.totpSecret = totpSecret;
   if (remember) {
     await login(page, lang, actor);
     await expect(page).toHaveURL(/mfa\/challenge/);
@@ -811,7 +812,7 @@ ownership('Bazaar promotion refuses checkout while the configured adapters are p
   expect(await query('SELECT id FROM bazaar_fee_revisions WHERE promotion_price=50')).not.toHaveLength(0);
   await enroll(a, lang);
   await view(a.page, `/${lang}/account/sudo`);
-  await submit(a.page, 'main form', {current_password: a.password});
+  await submit(a.page, 'main form', await sudoFields(a));
   const {id} = await listing(a, b, lang);
   const path = `/${lang}/account/bazaar/${id}/promote`;
   const guest = await request.get(path, {maxRedirects: 0});

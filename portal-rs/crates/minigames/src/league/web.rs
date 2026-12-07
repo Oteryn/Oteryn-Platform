@@ -450,7 +450,12 @@ async fn submit<A: Authority>(
     let result = match (session.account_id().await, form) {
         (None, _) => Err(Error::Denied),
         (_, Err(_)) => Err(Error::Invalid),
-        (Some(account), Ok(Form(form))) => state.league.predict(account, form).await,
+        (Some(account), Ok(Form(form))) => {
+            state
+                .league
+                .predict_with_session(account, form, Some(&session))
+                .await
+        }
     };
     let (status, message) = match result {
         Ok(()) => return Redirect::to(&format!("/{lang}/league")).into_response(),

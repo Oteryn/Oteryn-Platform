@@ -231,12 +231,14 @@ async fn save_note(
     Locale::parse(&lang).map_err(status)?;
     let (account, token) = actor(&service, &headers).await?;
     csrf(&token, &form.csrf)?;
+    let hash = Sha256::digest(cookie(&headers).ok_or(StatusCode::FORBIDDEN)?.as_bytes());
     service
-        .save_note(
+        .save_note_with_session(
             account,
             target,
             form.revision.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
             &form.body.replace("\r\n", "\n"),
+            Some(&hash),
         )
         .await
         .map_err(status)?;
@@ -258,16 +260,18 @@ async fn preference(
     let locale = Locale::parse(&lang).map_err(status)?;
     let (account, token) = browser_actor(&service, &headers).await?;
     csrf(&token, &form.csrf)?;
+    let hash = Sha256::digest(cookie(&headers).ok_or(StatusCode::FORBIDDEN)?.as_bytes());
     if form.enabled.as_deref().is_some_and(|v| v != "true") {
         return preference_error(locale);
     }
     let week = form.week.unwrap_or(query.week);
     Week::closed(week, now()?).map_err(status)?;
     service
-        .email_preference(
+        .email_preference_with_session(
             account,
             form.revision.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?,
             form.enabled.is_some(),
+            Some(&hash),
         )
         .await
         .map_err(status)?;
@@ -368,6 +372,7 @@ async fn save_weekly_note(
     let locale = Locale::parse(&lang).map_err(status)?;
     let (account, token) = browser_actor(&service, &headers).await?;
     csrf(&token, &form.csrf)?;
+    let hash = Sha256::digest(cookie(&headers).ok_or(StatusCode::FORBIDDEN)?.as_bytes());
     let clock = now()?;
     let week = Week::closed(query.week, clock).map_err(status)?;
     Action::WeeklyNoteSave
@@ -376,7 +381,7 @@ async fn save_weekly_note(
     let revision = form.revision.ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
     let body = form.body.replace("\r\n", "\n");
     if let Err(error) = service
-        .save_weekly_note(account, week, revision, &body)
+        .save_weekly_note_with_session(account, week, revision, &body, Some(&hash))
         .await
     {
         if error == Error::Invalid {

@@ -37,7 +37,8 @@ test('verified account lifecycle from signup to personal data download', async (
     await page.goto(`/${lang}/mfa`);
     await submit(page, 'main form[action$="/mfa/enroll"]', { password: account.password });
     const secret = (await page.locator('main .op-prose').innerText()).trim();
-    const totp = new TOTP({ secret, algorithm: 'SHA1', digits: 6, period: 30 });
+    account.totpSecret = secret.trim();
+    const totp = new TOTP({ secret: account.totpSecret, algorithm: 'SHA1', digits: 6, period: 30 });
     await submit(page, 'main form[action$="/mfa/confirm"]', { password: account.password, code: totp.generate() });
     const codes = page.locator('main textarea[readonly]');
     await expect(codes).toHaveCount(8);

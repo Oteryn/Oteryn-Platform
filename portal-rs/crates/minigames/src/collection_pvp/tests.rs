@@ -377,7 +377,7 @@ async fn browser_login(
         State(actor): State<Uuid>,
         Extension(session): Extension<BrowserSession>,
     ) -> std::result::Result<String, StatusCode> {
-        session::rotate(&session, PrivilegeChange::Login(actor))
+        session::rotate(&session, PrivilegeChange::AuthorizedLogin(actor, 1))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         session
@@ -664,8 +664,8 @@ async fn postgres_store_wallet_receipt_cannot_buy_a_set()
     use tower::ServiceExt;
     let token = "a".repeat(64);
     let csrf = "b".repeat(64);
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at)
-        VALUES($1,$2,$3,'card set test',now()+interval '1 hour',now()+interval '1 day')")
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation)
+        SELECT $1,id,$3,'card set test',now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2")
         .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(owner).bind(&csrf).execute(&pool).await?;
     oteryn_db::test_support::coin_chargeback_hold(&pool, owner).await?;
     let app = http::router(

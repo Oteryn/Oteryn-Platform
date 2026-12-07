@@ -15,6 +15,7 @@
 <form class="op-stack" method="post" action="/{{ lang }}/reset-password/reissue/confirm">
 <input type="hidden" name="_csrf" value="{{ csrf }}">
 <input type="hidden" name="grant" value="{{ grant }}">
+<div class="op-field"><label for="current-password">{{ self.text("reset-reissue-password") }}</label><input class="op-input" type="password" id="current-password" name="current_password" autocomplete="current-password" maxlength="1024" required></div>
 <div class="op-field"><label for="recovery-key">{{ self.text("reset-reissue-key") }}</label><input class="op-input" id="recovery-key" name="recovery_key" autocomplete="off" maxlength="160" spellcheck="false" required></div>
 <button class="op-button op-button--primary" type="submit">{{ self.text("reset-reissue-confirm") }}</button>
 </form>

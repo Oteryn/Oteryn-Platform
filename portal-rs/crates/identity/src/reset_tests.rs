@@ -806,10 +806,32 @@ async fn r2_claimed_reset_survives_terminal_smtp_failure() -> Result<(), Box<dyn
 }
 
 #[tokio::test]
+async fn backup_reissue_rejects_missing_or_oversized_password_before_db() -> Result<(), sqlx::Error>
+{
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    pool.close().await;
+    let grant = "a".repeat(64);
+    let key = "OTERYN-01234567-89ABCDEF-01234567-89ABCDEF-01234567";
+    for password in ["", &"x".repeat(1025)] {
+        assert!(matches!(
+            confirm_key_reissue(&pool, Enabled(true), &grant, key, password, b"browser").await,
+            Err(Error::InvalidInput)
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn r2_backup_reissue_waits_for_crypto_outside_writer()
 -> Result<(), Box<dyn std::error::Error>> {
     let db = open().await?.ok_or("PostgreSQL required")?;
     let id = account(&db.pool).await?;
+    let current = "original account password";
+    sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+        .bind(id)
+        .bind(password::hash(current)?)
+        .execute(&db.pool)
+        .await?;
     let backup = "backup@example.test";
     let browser = b"expected browser";
     sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
@@ -834,6 +856,7 @@ async fn r2_backup_reissue_waits_for_crypto_outside_writer()
             Enabled(true),
             &grant.grant,
             &grant.recovery_key,
+            current,
             b"other browser"
         )
         .await,
@@ -847,6 +870,7 @@ async fn r2_backup_reissue_waits_for_crypto_outside_writer()
             Enabled(true),
             &grant.grant,
             &grant.recovery_key,
+            current,
             browser,
         )
         .await
@@ -865,6 +889,12 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
 -> Result<(), Box<dyn std::error::Error>> {
     let db = open().await?.ok_or("PostgreSQL required")?;
     let id = account(&db.pool).await?;
+    let current = "original account password";
+    sqlx::query("UPDATE accounts SET password_hash=$2 WHERE id=$1")
+        .bind(id)
+        .bind(password::hash(current)?)
+        .execute(&db.pool)
+        .await?;
     let backup = "backup@example.test";
     let browser = b"owner browser";
     sqlx::query("INSERT INTO account_backup_emails(account_id,email,verified_at) VALUES($1,$2,clock_timestamp())")
@@ -886,6 +916,7 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
             Enabled(true),
             &grant.grant,
             &grant.recovery_key,
+            current,
             b"other browser"
         )
         .await,
@@ -896,6 +927,7 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
         Enabled(true),
         &grant.grant,
         &grant.recovery_key,
+        current,
         browser,
     )
     .await?;
@@ -905,6 +937,7 @@ async fn forgot_password_preserves_live_backup_reissue_grant()
             Enabled(true),
             &grant.grant,
             &grant.recovery_key,
+            current,
             browser
         )
         .await,

@@ -28,12 +28,25 @@ impl Reports {
         .ok_or(Error::Denied)
     }
 
+    #[cfg(test)]
     pub(super) async fn save_weekly_note(
         &self,
         account: Uuid,
         week: Week,
         revision: i64,
         body: &str,
+    ) -> Result<()> {
+        self.save_weekly_note_with_session(account, week, revision, body, None)
+            .await
+    }
+
+    pub(super) async fn save_weekly_note_with_session(
+        &self,
+        account: Uuid,
+        week: Week,
+        revision: i64,
+        body: &str,
+        session_hash: Option<&[u8]>,
     ) -> Result<()> {
         validate_note_body(body)?;
         let mut tx = self.pool.begin().await?;
@@ -58,6 +71,11 @@ impl Reports {
             .bind(body)
             .execute(&mut *tx)
             .await?;
+        }
+        if let Some(hash) = session_hash
+            && !oteryn_db::live_browser_session(&mut tx, account, hash).await?
+        {
+            return Err(Error::Denied);
         }
         tx.commit().await?;
         Ok(())

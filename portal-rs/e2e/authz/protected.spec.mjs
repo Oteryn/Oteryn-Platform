@@ -2,7 +2,7 @@ import { staffLogin } from '../staff-login.mjs';
 import { mirrorHead } from './head.mjs';
 import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
-import { query } from '../staff-rbac-helpers.mjs';
+import { query, sudoFields } from '../staff-rbac-helpers.mjs';
 import { actorDefinitions, csrfPage, openActor, sessionHash as hashSession } from './actors.mjs';
 import { assertRefusalState, database } from './database.mjs';
 import { editorialRoutes, exerciseEditorial } from './editorial.mjs';
@@ -44,7 +44,7 @@ test.describe('protected reads and identity writes', () => {
       const issuer = definition.restricted
         ? (await query("SELECT id FROM accounts WHERE email='bazaar-escrow@local.test'"))[0].id
         : undefined;
-      const { request, account, accountId } = await openActor(info.project.metadata.locale, definition, issuer);
+      const { request, account, accountId, totpSecret } = await openActor(info.project.metadata.locale, definition, issuer);
       try {
         for (const fixture of reads) {
           const target = fixturePath(fixture.target, locale);
@@ -69,7 +69,7 @@ test.describe('protected reads and identity writes', () => {
             }
           });
         }
-        await assertIdentityWrites(request, locale, account);
+        await assertIdentityWrites(request, locale, account && { ...account, totpSecret });
         await assertExport(request, locale, accountId);
         await exerciseEditorial(request, locale, definition, publicRoutes);
       } finally {
@@ -110,7 +110,7 @@ const identityWrites = [
   ...['', '/en', '/pl'].map(prefix => ({
     method: 'POST', path: `${prefix}/account/sudo`, status: 302, refusal: 401,
     source: 'crates/identity/src/credentials_http.rs:323',
-    form: ({ account }) => ({ current_password: account?.password ?? 'unused' }),
+    form: ({ account }) => account ? sudoFields(account) : { current_password: 'unused' },
   })),
 ];
 for (const { method, path } of [...identityWrites, ...editorialRoutes.map(([method, path]) => ({ method, path }))]) {
@@ -132,7 +132,7 @@ async function assertIdentityWrites(request, locale, account) {
         const before = allowed ? null : await db.snapshot(sessionHash);
         const response = await request.fetch(url, {
           method: fixture.method,
-          ...(fixture.json ? { data: fixture.json } : { form: { _csrf: token, ...fixture.form({ account, locale }) } }),
+          ...(fixture.json ? { data: fixture.json } : { form: { _csrf: token, ...await fixture.form({ account, locale }) } }),
           headers: { 'x-csrf-token': token, origin },
           maxRedirects: 0,
         });

@@ -335,18 +335,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     )
     .bind(oteryn_identity::password::hash("test password")?)
     .fetch_one(pool).await?;
-    let mfa = Mfa::new(pool.clone(), [7; 32]);
-    let enrollment = mfa
-        .enroll(account, "test password")
-        .await?
-        .ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?
-        .generate(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
-    let codes = mfa
-        .confirm(account, "test password", &code)
-        .await?
-        .ok_or("confirmation")?;
+    let (totp, codes) = enroll_confirmation_totp(pool, account).await?;
     let grant = sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='platform_admin'")
         .bind(account).execute(pool).await?;
     assert_eq!(grant.rows_affected(), 1);
@@ -431,7 +420,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .await?;
     assert_eq!(admin.status(), StatusCode::OK);
     staff_links_use_public_origin(&app, pool, account, &cookie).await?;
-    let cookie = postgres_staff_sanction_confirmation(&app, pool, account, cookie).await?;
+    let cookie = postgres_staff_sanction_confirmation(&app, pool, account, cookie, &totp).await?;
     let admin = app
         .clone()
         .oneshot(
@@ -505,7 +494,8 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         "/en/",
     )
     .await?;
-    check_native_device_controls(&app, &cookie, &public_cookie, family).await?;
+    let code = fresh_confirmation_code(pool, account, &totp).await?;
+    check_native_device_controls(&app, &cookie, &public_cookie, family, &code).await?;
     let revoked: bool =
         sqlx::query_scalar("SELECT revoked_at IS NOT NULL FROM device_sessions WHERE id=$1")
             .bind(family)
@@ -578,6 +568,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
     assert_eq!(page.status(), StatusCode::OK);
     let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
     let csrf = csrf_token(&html)?;
+    let code = fresh_confirmation_code(pool, account, &totp).await?;
     for (token, password, status, destination) in [
         ("invalid", "test+password", StatusCode::FORBIDDEN, None),
         (csrf, "wrong", StatusCode::FOUND, Some(path)),
@@ -597,7 +588,7 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
                     .header(header::ORIGIN, format!("https://{STAFF}"))
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "_csrf={token}&current_password={password}"
+                        "_csrf={token}&current_password={password}&totp={code}"
                     )))?,
             )
             .await?;
@@ -711,6 +702,7 @@ async fn postgres_staff_sanction_confirmation(
     pool: &PgPool,
     account: uuid::Uuid,
     mut cookie: String,
+    totp: &totp_rs::TOTP,
 ) -> TestResult<String> {
     let (target, report): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
         "WITH subject AS (
@@ -743,6 +735,7 @@ async fn postgres_staff_sanction_confirmation(
             .body(Body::from(body))
     };
     let mut review = None;
+    let mut previous_code = None;
     for lang in ["en", "pl"] {
         let path = "/admin/console/sanctions";
         let detail = match review {
@@ -761,14 +754,26 @@ async fn postgres_staff_sanction_confirmation(
         assert_eq!(page.status(), StatusCode::OK);
         let html = String::from_utf8(to_bytes(page.into_body(), 128 * 1024).await?.to_vec())?;
         let csrf = csrf_token(&html)?;
-        let data = |password| {
-            serde_urlencoded::to_string([("_csrf", csrf), ("current_password", password)])
+        assert!(html.contains("name=\"totp\""));
+        let data = |password, code| {
+            let mut fields = vec![("_csrf", csrf), ("current_password", password)];
+            if let Some(code) = code {
+                fields.push(("totp", code));
+            }
+            serde_urlencoded::to_string(fields)
         };
-        let refused = app
-            .clone()
-            .oneshot(post(&confirmation, &cookie, data("wrong")?)?)
-            .await?;
-        assert_eq!(refused.headers()[header::LOCATION], confirmation);
+        for (password, code) in [
+            ("wrong", None),
+            ("test password", previous_code.as_deref()),
+            ("test password", Some("invalid")),
+        ] {
+            let refused = app
+                .clone()
+                .oneshot(post(&confirmation, &cookie, data(password, code)?)?)
+                .await?;
+            assert_eq!(refused.headers()[header::LOCATION], confirmation);
+            assert!(refused.headers().get(header::SET_COOKIE).is_none());
+        }
         for denied in [
             "/en/account/sudo?return_to=export",
             "/en/account/sudo?return_to=sanction-reviews&review=invalid",
@@ -778,10 +783,16 @@ async fn postgres_staff_sanction_confirmation(
                 StatusCode::NOT_FOUND
             );
         }
+        let code = fresh_confirmation_code(pool, account, totp).await?;
         let confirmed = app
             .clone()
-            .oneshot(post(&confirmation, &cookie, data("test password")?)?)
+            .oneshot(post(
+                &confirmation,
+                &cookie,
+                data("test password", Some(&code))?,
+            )?)
             .await?;
+        previous_code = Some(code);
         assert_eq!(confirmed.status(), StatusCode::FOUND);
         assert_eq!(confirmed.headers()[header::LOCATION], detail);
         let rotated = session_cookie(&confirmed)?;
@@ -819,6 +830,46 @@ async fn postgres_staff_sanction_confirmation(
         }
     }
     Ok(cookie)
+}
+
+async fn enroll_confirmation_totp(
+    pool: &PgPool,
+    account: uuid::Uuid,
+) -> TestResult<(totp_rs::TOTP, Vec<String>)> {
+    let mfa = Mfa::configured(pool.clone())?;
+    let enrollment = mfa
+        .enroll(account, "test password")
+        .await?
+        .ok_or("enrollment")?;
+    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let code = totp.generate(now.saturating_sub(30));
+    let codes = mfa
+        .confirm(account, "test password", &code)
+        .await?
+        .ok_or("confirmation")?;
+    Ok((totp, codes))
+}
+
+async fn fresh_confirmation_code(
+    pool: &PgPool,
+    account: uuid::Uuid,
+    totp: &totp_rs::TOTP,
+) -> TestResult<String> {
+    let last_step: i64 =
+        sqlx::query_scalar("SELECT last_step FROM account_mfa_totp WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(pool)
+            .await?;
+    let next_step = u64::try_from(last_step + 1)?;
+    // TOTP verification accepts an unused step within one step of the clock.
+    let eligible_at = UNIX_EPOCH + std::time::Duration::from_secs(next_step.saturating_sub(1) * 30);
+    if let Ok(wait) = eligible_at.duration_since(SystemTime::now()) {
+        tokio::time::sleep(wait).await;
+    }
+    let current_step = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 30;
+    Ok(totp.generate(next_step.max(current_step.saturating_sub(1)) * 30))
 }
 
 #[test]
@@ -990,14 +1041,13 @@ async fn postgres_staff_game_enforcement_confirmation_and_issuance() -> TestResu
     .bind(account)
     .execute(pool)
     .await?;
+    let (totp, _) = enroll_confirmation_totp(pool, account).await?;
     let grant = random_token()?;
-    let generation: Uuid = sqlx::query_scalar(
-        "INSERT INTO account_mfa_totp(account_id,secret,confirmed)
-         VALUES($1,decode('01','hex'),true) RETURNING generation",
-    )
-    .bind(account)
-    .fetch_one(pool)
-    .await?;
+    let generation: Uuid =
+        sqlx::query_scalar("SELECT generation FROM account_mfa_totp WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(pool)
+            .await?;
     sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at)
                  VALUES($1,$2,$3,$4,'grant',now()+interval '1 hour')")
         .bind(digest(&grant)).bind(account).bind(generation).bind(digest(&password_hash))
@@ -1178,9 +1228,10 @@ async fn postgres_staff_game_enforcement_confirmation_and_issuance() -> TestResu
         .await?;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
+    let code = fresh_confirmation_code(pool, account, &totp).await?;
     let response = app
         .clone()
-        .oneshot(post(&confirm, &cookie, correct)?)
+        .oneshot(post(&confirm, &cookie, format!("{correct}&totp={code}"))?)
         .await?;
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], CREATE);
@@ -1214,17 +1265,26 @@ async fn check_native_device_controls(
     staff_cookie: &str,
     public_cookie: &str,
     family: uuid::Uuid,
+    totp: &str,
 ) -> TestResult {
     let revoke = "/en/mfa/native-devices";
     let sudo = "/en/account/sudo";
     for (host, cookie) in [(STAFF, staff_cookie), (PUBLIC, public_cookie)] {
+        // The public browser has its own source budget.
+        let request = |path: &str| {
+            let mut request = browser_request(path, host);
+            if host == PUBLIC {
+                request = request.extension(ConnectInfo(SocketAddr::from(([192, 0, 2, 2], 1234))));
+            }
+            request
+        };
         let get = |path, cookie: &str| {
-            browser_request(path, host)
+            request(path)
                 .header(header::COOKIE, cookie)
                 .body(Body::empty())
         };
         let post = |path: &str, cookie: &str, data: String| {
-            browser_request(path, host)
+            request(path)
                 .method(Method::POST)
                 .header(header::COOKIE, cookie)
                 .header(header::ORIGIN, format!("https://{host}"))
@@ -1272,7 +1332,7 @@ async fn check_native_device_controls(
                 sudo,
                 cookie,
                 format!(
-                    "_csrf={}&current_password=test+password",
+                    "_csrf={}&current_password=test+password&totp={totp}",
                     csrf_token(&confirmation_html)?
                 ),
             )?)

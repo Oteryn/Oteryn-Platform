@@ -2650,7 +2650,7 @@ impl BrowserFixture {
         use tower::ServiceExt;
         let token = "b".repeat(64);
         let csrf = "c".repeat(64);
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day') ON CONFLICT(id_hash) DO NOTHING")
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,$3,'test',now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2 ON CONFLICT(id_hash) DO NOTHING")
             .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(uid("13")).bind(&csrf).execute(&self.pool).await.unwrap();
         let mut request = axum::http::Request::builder()
             .method("POST")

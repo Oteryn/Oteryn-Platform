@@ -267,6 +267,11 @@ async fn subscribe(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let changed = sqlx::query_scalar::<_, bool>(
         "WITH owner AS (
              SELECT id FROM accounts WHERE id=$2 AND status='active' AND email_verified_at IS NOT NULL
@@ -291,9 +296,9 @@ async fn subscribe(
     .bind(Uuid::now_v7()).bind(owner).bind(subscription.endpoint)
     .bind(subscription.keys.p256dh).bind(subscription.keys.auth).bind(subscription.expires_at_ms)
     .bind(subscription.bazaar)
-    .fetch_one(&state.pool).await;
+    .fetch_one(&mut *tx).await;
     match changed {
-        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(true) => commit_consent_change(tx, &session).await,
         Ok(false) => Err(StatusCode::FORBIDDEN),
         Err(sqlx::Error::Database(error)) if error.is_unique_violation() => {
             Err(StatusCode::FORBIDDEN)
@@ -322,6 +327,11 @@ async fn revoke(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let permitted: bool = sqlx::query_scalar(
         "WITH owner AS (
              SELECT id FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL
@@ -345,14 +355,31 @@ async fn revoke(
     )
     .bind(owner)
     .bind(revocation.endpoint)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if permitted {
-        Ok(StatusCode::NO_CONTENT)
+        commit_consent_change(tx, &session).await
     } else {
         Err(StatusCode::FORBIDDEN)
     }
+}
+
+async fn commit_consent_change(
+    mut tx: Transaction<'_, Postgres>,
+    session: &BrowserSession,
+) -> HttpResult<StatusCode> {
+    if !session
+        .live_in(&mut tx)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn now_ms() -> Result<i64> {

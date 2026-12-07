@@ -107,7 +107,12 @@ pub(super) async fn list(pool: &PgPool, account: Uuid) -> Result<Vec<Goal>, Erro
     Ok(rows)
 }
 
-pub(super) async fn create(pool: &PgPool, account: Uuid, form: NewGoal) -> Result<(), Error> {
+pub(super) async fn create(
+    pool: &PgPool,
+    account: Uuid,
+    form: NewGoal,
+    session: Option<&oteryn_web::session::BrowserSession>,
+) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
     lock_owner(&mut tx, account).await?;
     let (title, date) = form.fields()?;
@@ -155,6 +160,11 @@ pub(super) async fn create(pool: &PgPool, account: Uuid, form: NewGoal) -> Resul
     if inserted.rows_affected() != 1 {
         return Err(Error::Invalid);
     }
+    if let Some(session) = session
+        && !session.live_in(&mut tx).await?
+    {
+        return Err(Error::Denied);
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -164,6 +174,7 @@ pub(super) async fn change(
     account: Uuid,
     goal: Uuid,
     action: Action,
+    session: Option<&oteryn_web::session::BrowserSession>,
 ) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
     lock_owner(&mut tx, account).await?;
@@ -182,6 +193,11 @@ pub(super) async fn change(
         != 1
     {
         return Err(Error::Missing);
+    }
+    if let Some(session) = session
+        && !session.live_in(&mut tx).await?
+    {
+        return Err(Error::Denied);
     }
     tx.commit().await?;
     Ok(())

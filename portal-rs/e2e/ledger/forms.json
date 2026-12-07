@@ -1798,6 +1798,7 @@
     "crate": "identity",
     "fields": [
       "_csrf",
+      "current_password",
       "grant",
       "recovery_key"
     ],
@@ -3155,7 +3156,8 @@
     "crate": "admin",
     "fields": [
       "_csrf",
-      "current_password"
+      "current_password",
+      "totp"
     ],
     "buttons": [
       null
