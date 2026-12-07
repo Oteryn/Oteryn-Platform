@@ -946,9 +946,26 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
         // error so the browser can retry the same revocation.
         if let Some(previous) = &inner.record {
             let previous_hash = hash(&previous.id);
+            let previous_session = previous.session_id;
+            let previous_account = previous.account_id;
+            drop(inner);
+            let mut tx = session.pool.begin().await?;
+            if let Some(account) = previous_account {
+                oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+                sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+                    .bind(account)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            inner = session.inner.lock().await;
+            if !inner.record.as_ref().is_some_and(|current| {
+                current.session_id == previous_session && hash(&current.id) == previous_hash
+            }) {
+                return Err(sqlx::Error::RowNotFound);
+            }
             let deleted = sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
                 .bind(&previous_hash)
-                .execute(&session.pool)
+                .execute(&mut *tx)
                 .await?;
             // A fresh snapshot sees a rotation that committed while DELETE waited.
             if matches!(change, PrivilegeChange::LogoutUnlessRotated)
@@ -957,14 +974,15 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
                 let replaced = sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE session_id=$1 AND id_hash<>$2)",
                 )
-                .bind(previous.session_id)
+                .bind(previous_session)
                 .bind(previous_hash)
-                .fetch_one(&session.pool)
+                .fetch_one(&mut *tx)
                 .await?;
                 if replaced {
                     return Err(sqlx::Error::RowNotFound);
                 }
             }
+            tx.commit().await?;
         }
         inner.record = None;
         inner.cookie = Some(format!(
@@ -997,6 +1015,9 @@ pub async fn rotate(session: &BrowserSession, change: PrivilegeChange) -> Result
     let mut tx = session.pool.begin().await?;
     oteryn_db::mutation_budget(&mut tx).await?;
     let accounts: Vec<Uuid> = previous_account.into_iter().chain(account).collect();
+    if !accounts.is_empty() {
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+    }
     sqlx::query("SELECT id FROM accounts WHERE id=ANY($1) ORDER BY id FOR UPDATE")
         .bind(&accounts)
         .execute(&mut *tx)

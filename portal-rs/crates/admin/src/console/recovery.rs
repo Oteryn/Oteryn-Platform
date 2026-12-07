@@ -104,6 +104,10 @@ async fn authorize(
         .await
         .map_err(Refusal::from)
         .map_err(status)?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
+        .await
+        .map_err(Refusal::from)
+        .map_err(status)?;
     let target = lock_target(&mut tx, request_id).await.map_err(status)?;
     if form.dispatch_ref != target.delivery.dispatch_ref {
         return Err(StatusCode::FORBIDDEN);

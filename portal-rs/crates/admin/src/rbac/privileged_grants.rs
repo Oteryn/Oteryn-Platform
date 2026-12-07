@@ -161,6 +161,7 @@ impl<A: AccountStateReader> Authorizer<A> {
         if context.account == requester || context.account == target {
             return Err(Error::Denied);
         }
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
         super::lock_accounts_and_mutation(&mut tx, &[context.account, requester, target]).await?;
         self.check_grant_manager(&mut tx, context).await?;
         for permission in MANAGE {

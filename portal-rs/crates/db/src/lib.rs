@@ -403,6 +403,7 @@ pub async fn live_browser_session(
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
+pub mod admin_delivery;
 pub mod ingest_budget;
 
 /// The caller holds the RBAC writer fence after locking the affected accounts.

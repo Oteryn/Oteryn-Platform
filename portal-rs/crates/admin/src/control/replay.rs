@@ -859,17 +859,7 @@ pub(super) async fn live_bundle_with_expiry(
     };
     let permissions = scope(operation(&work)?, &work.target.0)?;
     match check_reader(pool, tx, reader, &permissions).await {
-        Err(Error::Forbidden) => {
-            sqlx::query(
-                "UPDATE admin_control_replay_grants SET revoked_at=clock_timestamp()
-                         WHERE environment=$1 AND dispatch_ref=$2 AND revoked_at IS NULL",
-            )
-            .bind(env)
-            .bind(reference)
-            .execute(&mut **tx)
-            .await?;
-            return Ok(None);
-        }
+        Err(Error::Forbidden) => return Ok(None),
         result => result?,
     }
     let now = match checked_at {
