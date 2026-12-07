@@ -475,7 +475,7 @@
   {
     "crate": "bazaar",
     "route": "/{lang}/bazaar/stats",
-    "actor": "anonymous",
+    "actor": "player",
     "method": "GET",
     "status": 200,
     "target": "/{lang}/bazaar/stats?world=019a541b-a000-7000-8000-000000000001",
@@ -484,7 +484,7 @@
   {
     "crate": "bazaar",
     "route": "/{lang}/bazaar/stats/compare",
-    "actor": "anonymous",
+    "actor": "player",
     "method": "GET",
     "status": 200,
     "target": "/{lang}/bazaar/stats/compare?left=019a541b-a000-7000-8000-000000000001&right=019a541b-a000-7000-8000-000000000002",
@@ -493,7 +493,7 @@
   {
     "crate": "bazaar",
     "route": "/{lang}/bazaar/stats/estimate",
-    "actor": "anonymous",
+    "actor": "player",
     "method": "GET",
     "status": 200,
     "target": "/{lang}/bazaar/stats/estimate?listing=019a541b-a000-7000-8000-000000000001",
