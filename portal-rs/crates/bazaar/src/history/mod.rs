@@ -105,6 +105,10 @@ impl<'a> History<'a> {
         text(self.lang, key)
     }
 
+    fn stats_enabled(&self) -> bool {
+        std::env::var(crate::game::runtime::ENABLED).as_deref() == Ok("true")
+    }
+
     fn path(&self) -> String {
         format!(
             "/{}/{}bazaar/history",

@@ -3378,6 +3378,22 @@ async fn character_snapshot_browser_scenario(zero_magic: bool, blessings: &[&str
     ] {
         assert!(body.contains(fact), "missing {fact}");
     }
+    let missing = Uuid::now_v7();
+    let projection = crate::stats::StatsSource::read_characters(&db.runtime, listing, missing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(projection.characters.len(), 1);
+    assert_eq!(projection.characters[0].listing, listing);
+    assert_eq!(projection.characters[0].level, 100);
+    let (status, comparison) = db
+        .get(&format!(
+            "/en/bazaar/stats/compare?left={listing}&right={missing}"
+        ))
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(comparison.contains("Data unavailable"));
+    assert!(comparison.contains("<time datetime="));
     if zero_magic {
         assert!(body.contains("magic: 0"));
     }

@@ -3995,7 +3995,7 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 19,
+    "line": 20,
     "action": "/{lang}/account/bazaar/history",
     "method": "GET",
     "route_pattern": "/{lang}/account/bazaar/history",
@@ -4014,7 +4014,7 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 19,
+    "line": 20,
     "action": "/{lang}/bazaar/history",
     "method": "GET",
     "route_pattern": "/{lang}/bazaar/history",
@@ -4033,7 +4033,7 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 43,
+    "line": 44,
     "action": "/{lang}/account/bazaar/history",
     "method": "POST",
     "route_pattern": "/{lang}/account/bazaar/history",
@@ -4055,7 +4055,7 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 94,
+    "line": 95,
     "action": "/{lang}/account/bazaar/history",
     "method": "GET",
     "route_pattern": "/{lang}/account/bazaar/history",
@@ -4069,7 +4069,7 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 94,
+    "line": 95,
     "action": "/{lang}/bazaar/history",
     "method": "GET",
     "route_pattern": "/{lang}/bazaar/history",
@@ -4083,7 +4083,7 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 126,
+    "line": 127,
     "action": "/{lang}/account/bazaar/history",
     "method": "POST",
     "route_pattern": "/{lang}/account/bazaar/history",
@@ -4099,7 +4099,7 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 168,
+    "line": 169,
     "action": "/{lang}/account/bazaar/history",
     "method": "POST",
     "route_pattern": "/{lang}/account/bazaar/history",
@@ -4115,7 +4115,7 @@
   },
   {
     "template": "templates/bazaar/history.html",
-    "line": 177,
+    "line": 178,
     "action": "/{lang}/account/bazaar/history",
     "method": "POST",
     "route_pattern": "/{lang}/account/bazaar/history",
@@ -4265,6 +4265,52 @@
       "mode",
       "request_id",
       "{{ name }}"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/bazaar/stats.html",
+    "line": 12,
+    "action": "/{lang}/bazaar/stats",
+    "method": "GET",
+    "route_pattern": "/{lang}/bazaar/stats",
+    "crate": "bazaar",
+    "fields": [
+      "attributes",
+      "definition",
+      "revision",
+      "world"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/bazaar/stats.html",
+    "line": 22,
+    "action": "/{lang}/bazaar/stats/estimate",
+    "method": "GET",
+    "route_pattern": "/{lang}/bazaar/stats/estimate",
+    "crate": "bazaar",
+    "fields": [
+      "listing"
+    ],
+    "buttons": [
+      null
+    ]
+  },
+  {
+    "template": "templates/bazaar/stats.html",
+    "line": 28,
+    "action": "/{lang}/bazaar/stats/compare",
+    "method": "GET",
+    "route_pattern": "/{lang}/bazaar/stats/compare",
+    "crate": "bazaar",
+    "fields": [
+      "left",
+      "right"
     ],
     "buttons": [
       null
