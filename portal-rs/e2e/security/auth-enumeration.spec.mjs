@@ -1,5 +1,5 @@
 import { test, expect } from '../fixtures.mjs';
-import { csrfRejected, mailLink, password, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from '../helpers.mjs';
+import { csrfRejected, isolatedClientSourceHeaders, mailLink, password, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from '../helpers.mjs';
 import { query } from '../staff-rbac-helpers.mjs';
 import { emailAddress, postForm, seedAccount } from './auth-fixtures.mjs';
 
@@ -35,19 +35,26 @@ test('registration gives the same confirmation for a new and an existing email',
   const lang = info.project.metadata.locale;
   const account = await seedAccount(lang);
   const newEmail = emailAddress();
-  const confirmation = `/${lang}/register/check-inbox`;
+  const registration = `/${lang}/register`;
+  const confirmation = `${registration}/check-inbox`;
   const messages = [];
   const pass = await seedPasswordRange('signup');
+  // Both signups share a source budget that is independent of the other specs.
+  await page.setExtraHTTPHeaders(isolatedClientSourceHeaders());
   for (const email of [newEmail, account.email]) {
-    expect((await page.goto(`/${lang}/register`)).status()).toBe(200);
+    expect((await page.goto(registration)).status()).toBe(200);
     await page.locator('[name=work_token]').waitFor({ state: 'attached' });
     await selectSignupCharacter(page);
-    const submitted = page.waitForResponse(response => response.request().method() === 'POST' &&
-      response.status() !== 403 && new URL(response.url()).pathname === `/${lang}/register`);
-    await submit(page, 'main form', {
-      email, password: pass, password_confirmation: pass, terms: true, privacy: true,
-    }, { timeout: registrationTimeout });
-    const response = await submitted;
+    const [response] = await Promise.all([
+      page.waitForResponse(response => response.request().isNavigationRequest() &&
+        response.request().method() === 'POST' && new URL(response.url()).pathname === registration),
+      page.waitForResponse(response => response.request().method() === 'POST' &&
+        new URL(response.url()).pathname === `${registration}/abuse/challenge`)
+        .then(response => expect(response.status(), 'registration work challenge').toBe(200)),
+      submit(page, 'main form', {
+        email, password: pass, password_confirmation: pass, terms: true, privacy: true,
+      }, { timeout: registrationTimeout }),
+    ]);
     expect(response.status()).toBe(303);
     expect(response.headers().location).toBe(confirmation);
     await expect(page).toHaveURL(new RegExp(`${confirmation}$`));
