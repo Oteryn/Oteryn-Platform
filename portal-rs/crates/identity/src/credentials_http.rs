@@ -577,16 +577,18 @@ async fn sudo(
         // Recheck at the write boundary in case the pending closure changed.
         closure.authorize(&mut *tx, return_to, id).await?;
     }
-    if !service
-        .verify_sudo(
-            &mut tx,
-            id,
-            input.current_password,
-            password,
-            input.totp.as_deref(),
-        )
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    if credentials::verify_sudo(
+        &service.pool,
+        &mut tx,
+        id,
+        input.current_password,
+        password,
+        input.totp.as_deref(),
+        false,
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .is_none()
     {
         tx.rollback()
             .await

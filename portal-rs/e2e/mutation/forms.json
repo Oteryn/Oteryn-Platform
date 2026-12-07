@@ -1294,7 +1294,8 @@
       "actionVariants": [],
       "fields": [
         "_csrf",
-        "current_password"
+        "current_password",
+        "totp"
       ],
       "submits": [
         {}

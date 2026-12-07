@@ -574,14 +574,18 @@ test('World operator sees qualified daily boosts, history and raids', async ({ p
   }
 });
 
-async function commandStepUp(page, account, detail, lang, connect) {
+async function commandStepUp(page, account, detail, connect) {
   await page.locator('a[href^="/console/commands/step-up?"]').click();
   const code = await freshTotpCode(account, connect);
   const checked = await navigation(page, () => submit(page, 'main form', { code }), 'POST');
   expect(checked.status()).toBe(200);
-  // TOTP step-up clears sudo on rotation. Confirm the new session with fresh proof.
-  await confirmStaffPassword(page, lang, account, connect);
+  // TOTP step-up clears sudo on rotation. Confirm the command receipt with another code.
   expect((await page.goto(detail)).status()).toBe(200);
+  const sudo = 'main form[action*="/sudo?"]';
+  const totp = await freshTotpCode(account, connect);
+  const confirmed = await navigation(page, () => submit(page, sudo, { password: account.password, totp }), 'POST');
+  expect(confirmed.status()).toBe(303);
+  await expect(page).toHaveURL(detail);
 }
 
 test('a two-person scheduled restart is rechecked, delivered and rendered', async ({ page, staffHarness: setup }, info) => {
@@ -619,7 +623,7 @@ test('a two-person scheduled restart is rechecked, delivered and rendered', asyn
     const detail = page.url();
     const id = new URL(detail).pathname.split('/').at(-1);
     await expect(page.locator('main h1')).toHaveText(operation);
-    await commandStepUp(page, requester, detail, lang, setup.connect);
+    await commandStepUp(page, requester, detail, setup.connect);
     await submit(page, 'main form:has(input[name=action][value=confirm])', {
       acknowledge: 'true', confirmation: worldId, code: 'E2E_SCHEDULE', reason: 'Scheduled restart qualification',
     });
@@ -630,7 +634,7 @@ test('a two-person scheduled restart is rechecked, delivered and rendered', asyn
     await expect(page.locator('button[value=approve]')).toHaveCount(0);
 
     expect((await reviewerPage.goto(detail)).status()).toBe(200);
-    await commandStepUp(reviewerPage, reviewer, detail, lang, setup.connect);
+    await commandStepUp(reviewerPage, reviewer, detail, setup.connect);
     const approval = reviewerPage.locator('main form:has(button[name=action][value=approve])');
     await approval.locator('[name=acknowledge]').check();
     await approval.locator('[name=confirmation]').fill(worldId);

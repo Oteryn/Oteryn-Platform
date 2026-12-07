@@ -61,7 +61,7 @@ export async function enrollMfa(page,lang,account){
  account.totpSecret = (await page.locator('main .op-prose').innerText()).trim();
  const totp = new OTPAuth.TOTP({secret: account.totpSecret, algorithm: 'SHA1', digits: 6, period: 30});
  await submit(page,'form[action$="/mfa/confirm"]',{
-   password: account.password, code: totp.generate({timestamp: Date.now() - totp.period * 1000}),
+   password: account.password, code: totp.generate(),
  });
  await expect(page.locator('textarea[readonly]').first()).toBeVisible();
  return page.locator('textarea[readonly]').allTextContents();
@@ -90,7 +90,9 @@ export async function freshTotpCode(account, connect = pool) {
  // Match the server's one-step clock window and its strictly increasing replay counter.
  const wait = (nextStep - 1) * period - Date.now();
  if (wait > 0) await delay(wait);
- return totp.generate({timestamp: Math.max(nextStep, Math.floor(Date.now() / period) - 1) * period});
+ // Allow the CSRF probe, browser form and password check to finish before a step rolls out of the window.
+ const earliestSafeStep = Math.floor((Date.now() + 5_000) / period) - 1;
+ return totp.generate({timestamp: Math.max(nextStep, earliestSafeStep) * period});
 }
 
 export async function sudoFields(account, connect = pool) {

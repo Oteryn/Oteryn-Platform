@@ -142,30 +142,6 @@ impl Credentials {
         tx.commit().await?;
         Ok(Outcome::Changed)
     }
-    /// Verify sudo factors under the account lock held by `authenticated`.
-    /// The caller commits TOTP consumption together with session rotation.
-    pub async fn verify_sudo(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        account: AccountId,
-        current_password: String,
-        password_hash: String,
-        totp: Option<&str>,
-    ) -> Result<bool, sqlx::Error> {
-        if !verify(current_password, password_hash).await? {
-            return Ok(false);
-        }
-        if !mfa::confirmed(&mut **tx, account).await? {
-            return Ok(true);
-        }
-        let Some(code) = totp else {
-            return Ok(false);
-        };
-        mfa::Mfa::configured(self.pool.clone())?
-            .verify_totp_in_connection(tx, account, code)
-            .await
-    }
-
     /// Returns the authenticated account only for a live, recently confirmed session.
     pub async fn require_sudo(
         &self,
@@ -176,6 +152,39 @@ impl Credentials {
         }
         sudo_account(&self.pool, session_hash).await
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SudoProof {
+    Password,
+    PasswordAndTotp,
+}
+
+/// Verify sudo factors under the account lock held by `authenticated`.
+/// Require TOTP for enrolled accounts and for operations that mandate it.
+/// The caller commits TOTP consumption together with session rotation.
+pub async fn verify_sudo(
+    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+    current_password: String,
+    password_hash: String,
+    totp: Option<&str>,
+    require_totp: bool,
+) -> Result<Option<SudoProof>, sqlx::Error> {
+    if !verify(current_password, password_hash).await? {
+        return Ok(None);
+    }
+    if !require_totp && !mfa::confirmed(&mut **tx, account).await? {
+        return Ok(Some(SudoProof::Password));
+    }
+    let Some(code) = totp else {
+        return Ok(None);
+    };
+    let verified = mfa::Mfa::configured(pool.clone())?
+        .verify_totp_in_connection(tx, account, code)
+        .await?;
+    Ok(verified.then_some(SudoProof::PasswordAndTotp))
 }
 
 /// Read current sudo on the same connection as the caller's authorization checks.
