@@ -892,16 +892,15 @@ async fn fresh_confirmation_code(
             .bind(account)
             .fetch_one(pool)
             .await?;
-    let next_step = u64::try_from(last_step + 1)?;
-    // TOTP verification accepts an unused step within one step of the clock.
-    let eligible_at = UNIX_EPOCH + std::time::Duration::from_secs(next_step.saturating_sub(1) * 30);
-    if let Ok(wait) = eligible_at.duration_since(SystemTime::now()) {
-        tokio::time::sleep(wait).await;
+    let period = totp.step();
+    let current = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / period;
+    let step = current.max(u64::try_from(last_step + 1)?);
+    // Enrollment consumes the previous step. Each operator uses at most two
+    // further codes, so the current and forward-skew steps suffice.
+    if step > current + 1 {
+        return Err("staff fixture exhausted its unused TOTP steps".into());
     }
-    let current_step = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 30;
-    Ok(totp
-        .generate(next_step.max(current_step.saturating_sub(1)) * 30)
-        .to_string())
+    Ok(totp.generate(step * period).to_string())
 }
 
 #[test]

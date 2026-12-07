@@ -7,7 +7,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { TOTP } from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { login, logout, mailLink, password, pool, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from '../helpers.mjs';
-import { action, enrollMfa, query, rolePage, seededStaff } from '../staff-rbac-helpers.mjs';
+import { action, enrollMfa, freshTotpCode, query, rolePage, seededStaff } from '../staff-rbac-helpers.mjs';
 import { escapeRegex } from '../regex.mjs';
 import { removeItemRestrictionFixture, uuid7 } from '../game-sim-helpers.mjs';
 import { paidTopup } from '../staff-commerce-helpers.mjs';
@@ -3980,12 +3980,7 @@ test('admin control step-up consumes one TOTP and approval requires an accepted 
       { name: 'wrong type', patch: { code: 'abcdef' } },
       { name: 'one digit below the boundary', patch: { code: '00000' } },
     ] });
-    const available = async () => query(
-      "SELECT last_step < floor(extract(epoch FROM clock_timestamp())/30)::bigint AS ready FROM account_mfa_totp WHERE account_id=$1",
-      [staff.id],
-    );
-    await expect.poll(available, { timeout: 35_000 }).toEqual([{ ready: true }]);
-    const code = totp.generate();
+    const code = await freshTotpCode({ ...staff, totpSecret: totp.secret.base32 });
     const result = page.waitForResponse(response => response.url() === ready.url && response.request().method() === 'POST');
     await submit(page, formSelector, { code });
     expect((await result).status()).toBe(200);

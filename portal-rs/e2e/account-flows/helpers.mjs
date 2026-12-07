@@ -67,15 +67,6 @@ export async function finishChallenge(page, lang, account, code) {
   return expectSignedIn(page, lang, account);
 }
 
-export async function freshTotp(totp, account) {
-  const [{ last_step: lastStep }] = await query(
-    'SELECT last_step FROM account_mfa_totp WHERE account_id=$1 AND confirmed', [account.id],
-  );
-  await expect.poll(() => Math.floor(Date.now() / (totp.period * 1000)), { timeout: 35_000 })
-    .toBeGreaterThan(Number(lastStep));
-  return totp.generate();
-}
-
 export function wrongTotp(totp) {
   const timestamp = Date.now();
   const nearby = new Set([-2, -1, 0, 1, 2].map(offset =>

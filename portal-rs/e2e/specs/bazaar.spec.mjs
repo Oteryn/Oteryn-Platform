@@ -1,4 +1,4 @@
-import {sudoFields} from '../staff-rbac-helpers.mjs';
+import {freshTotpCode,sudoFields} from '../staff-rbac-helpers.mjs';
 import {test,expect} from '../fixtures.mjs';
 import crypto from 'node:crypto';
 import {TOTP,Secret} from 'otpauth';
@@ -11,14 +11,10 @@ async function accountID(email){const db=pool();try{return (await db.query('SELE
 async function enroll(page,lang,account){
  await page.goto(`/${lang}/mfa`);await submit(page,'main form[action$="/mfa/enroll"]',{password:account.password});
  const encoded=(await page.locator('main p.op-prose').innerText()).trim();account.totpSecret=encoded;const totp=new TOTP({secret:Secret.fromBase32(encoded),algorithm:'SHA1',digits:6,period:30});
- // Wait past the exact step used for enrollment so sign-in cannot replay its code.
- const enrollmentTime=Date.now();
- const enrollmentStep=Math.floor(enrollmentTime/30000);
- await submit(page,'main form[action$="/mfa/confirm"]',{password:account.password,code:totp.generate({timestamp:enrollmentTime})});
+ await submit(page,'main form[action$="/mfa/confirm"]',{password:account.password,code:totp.generate()});
  await expect(page.locator('main textarea')).not.toHaveCount(0);
- await expect.poll(()=>Math.floor(Date.now()/30000),{timeout:35000,intervals:[500]}).toBeGreaterThan(enrollmentStep);
  await login(page,lang,account);await expect(page).toHaveURL(/mfa\/challenge/);
- await submit(page,'main form[action$="/mfa/challenge"]',{code:totp.generate()});
+ await submit(page,'main form[action$="/mfa/challenge"]',{code:await freshTotpCode(account)});
  await page.goto(`/${lang}/account/sudo`);await submit(page,'main form',await sudoFields(account));
 }
 test.beforeAll(async({browser},info)=>{

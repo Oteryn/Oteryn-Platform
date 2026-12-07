@@ -5,7 +5,7 @@ import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, mailLink, pool, seedPasswordRange, submit } from '../helpers.mjs';
 import { post, uuid7 } from '../game-sim-helpers.mjs';
 import { follow, localized, newPlayer, signIn, topUp, verifyPlayer, visibleLink } from '../journey-player-helpers.mjs';
-import { sudoFields } from '../staff-rbac-helpers.mjs';
+import { freshTotpCode, sudoFields } from '../staff-rbac-helpers.mjs';
 
 test('a new player goes from discovering Oteryn to managing their account', async ({ page, browser }, info) => {
   test.setTimeout(600_000);
@@ -20,7 +20,6 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
   let opponentCharacter;
   let characterRequest;
   const worldId = '0192a000-0000-7000-8000-000000000012';
-  let lastTotpWindow;
 
   async function confirmPassword() {
     const sudo = path('account/sudo');
@@ -42,11 +41,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
         'Nie udało się potwierdzić kodu. Użyj aktualnego kodu z aplikacji, nieużytego kodu odzyskiwania albo poproś o kod e-mailem.',
         'The code could not be verified. Try a current authenticator code, an unused recovery code, or request a code by email.'));
     }
-    if (!recoveryCode) {
-      await expect.poll(() => Math.floor(Date.now() / 30_000), { timeout: 35_000 }).toBeGreaterThan(lastTotpWindow);
-      lastTotpWindow = Math.floor(Date.now() / 30_000);
-    }
-    await submit(page, form, { code: recoveryCode ?? totp.generate() });
+    await submit(page, form, { code: recoveryCode ?? await freshTotpCode(account) });
     await expect(page).toHaveURL(path(''));
   }
 
@@ -130,7 +125,6 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     const secret = (await main.locator('.op-prose').innerText()).trim();
     account.totpSecret = secret;
     totp = new TOTP({ secret: Secret.fromBase32(secret), algorithm: 'SHA1', digits: 6, period: 30 });
-    lastTotpWindow = Math.floor(Date.now() / 30_000);
     await submit(page, 'main form[action$="/mfa/confirm"]', { password: account.password, code: totp.generate() });
     await expect(main.locator('textarea[readonly]').first()).toBeVisible();
     recoveryCodes = await main.locator('textarea[readonly]').allTextContents();

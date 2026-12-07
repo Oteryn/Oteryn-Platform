@@ -4,9 +4,9 @@ import { TOTP } from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login, logout, mailLink, password, seedPasswordRange, submit } from '../helpers.mjs';
 import { cookie, deviceCookie, expectSession, hash, otherBrowser } from '../security/auth-fixtures.mjs';
-import { query } from '../staff-rbac-helpers.mjs';
+import { freshTotpCode, query } from '../staff-rbac-helpers.mjs';
 import {
-  challenge, enableSudo, expectResetRefused, expectSignedIn, finishChallenge, freshTotp,
+  challenge, enableSudo, expectResetRefused, expectSignedIn, finishChallenge,
   passwordFields, registerAndVerify, requestReset, resetState, route, submitReset,
   waitForAccountLoginBudget, wrongTotp,
 } from './helpers.mjs';
@@ -68,7 +68,7 @@ test('verified account lifecycle from signup to personal data download', async (
     expect(await totpState()).toEqual(before);
     expect((await context.cookies()).some(entry => entry.name === deviceCookie)).toBe(false);
 
-    await submit(page, challenge, { code: await freshTotp(totp, account), remember: true });
+    await submit(page, challenge, { code: await freshTotpCode(account), remember: true });
     const signedInWithMfa = await expectSignedIn(page, lang, account);
     await expectSession(pending);
     const device = await cookie(context, deviceCookie);
