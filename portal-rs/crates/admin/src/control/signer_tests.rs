@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::*;
-use rand_core::OsRng;
+use getrandom::{SysRng, rand_core::UnwrapErr};
 use serde_json::{Value, json};
 
 fn window() -> Validity {
@@ -12,7 +12,7 @@ fn window() -> Validity {
 fn key(n: u32) -> AdminKey {
     AdminKey::new(
         format!("platform-admin-signer-{n}"),
-        SigningKey::generate(&mut OsRng),
+        SigningKey::generate(&mut UnwrapErr(SysRng)),
         window(),
     )
     .unwrap()
@@ -118,11 +118,18 @@ fn refusals_and_bad_input() {
     req = request();
     req.nonce = "bad".into();
     assert!(ring.sign(&mut req, "platform-admin-signer-1", 50).is_err());
-    assert!(AdminKey::new("other-1".into(), SigningKey::generate(&mut OsRng), window()).is_err());
+    assert!(
+        AdminKey::new(
+            "other-1".into(),
+            SigningKey::generate(&mut UnwrapErr(SysRng)),
+            window()
+        )
+        .is_err()
+    );
     assert!(
         AdminKey::new(
             "platform-admin-signer-1".into(),
-            SigningKey::generate(&mut OsRng),
+            SigningKey::generate(&mut UnwrapErr(SysRng)),
             Validity {
                 not_before: 1,
                 not_after: 1
@@ -139,7 +146,7 @@ fn refusals_and_bad_input() {
 }
 #[test]
 fn result_signature_round_trip_and_tampering() {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = SigningKey::generate(&mut UnwrapErr(SysRng));
     let mut result: ResultEnvelope = serde_json::from_value(json!({
         "request_id":uuid::Uuid::now_v7(),"admin_operation_id":uuid::Uuid::now_v7(),
         "status":"succeeded","error":null,"result":{"worlds":[]},"dry_run_preview":null,
@@ -164,7 +171,7 @@ fn result_signature_round_trip_and_tampering() {
     assert!(
         verify_result(
             &result,
-            &SigningKey::generate(&mut OsRng).verifying_key(),
+            &SigningKey::generate(&mut UnwrapErr(SysRng)).verifying_key(),
             window(),
             50
         )
@@ -276,7 +283,7 @@ fn rfc8785_appendix_b_number_vectors() {
 #[test]
 fn key_file_loading() {
     let path = std::env::temp_dir().join(format!("admin-key-test-{}", uuid::Uuid::now_v7()));
-    let generated = SigningKey::generate(&mut OsRng);
+    let generated = SigningKey::generate(&mut UnwrapErr(SysRng));
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     std::fs::OpenOptions::new()
         .write(true)
