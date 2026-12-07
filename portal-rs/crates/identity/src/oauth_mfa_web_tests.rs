@@ -220,11 +220,15 @@ impl Database {
         let id: AccountId = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES($1,$2,'active','en',now()) RETURNING id")
             .bind(email).bind(crate::password::hash(PASSWORD)?).fetch_one(&self.pool).await?;
         let enrollment = mfa.enroll(id, PASSWORD).await?.ok_or("enrollment")?;
-        let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+        let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
-        let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate(now);
+        let code = totp_rs::Builder::new()
+            .with_secret(secret)
+            .build()?
+            .generate(now)
+            .to_string();
         let codes = mfa.confirm(id, PASSWORD, &code).await?.ok_or("confirm")?;
         let required: bool =
             sqlx::query_scalar("SELECT login_mfa_required FROM accounts WHERE id=$1")

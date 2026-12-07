@@ -81,7 +81,9 @@ ed25519-dalek.workspace = true
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
 [dependencies.totp-rs]
-version = "5.7"
+version = "6.0.0"
+default-features = false
+features = ["std"]
 
 
 [dependencies.base64]

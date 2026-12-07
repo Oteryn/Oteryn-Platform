@@ -1451,7 +1451,7 @@ async fn publish_recovery(
 /// Enrols and confirms TOTP MFA for a seeded account through the identity MFA
 /// service, so tests can log in with a second factor. Testing only (see `run_in`).
 async fn account_mfa(settings: &Settings, args: &Args<'_>) -> Result<Value, SeedError> {
-    use totp_rs::{Algorithm, Secret, TOTP};
+    use totp_rs::{Algorithm, Builder, Secret};
     args.only(&["accountId", "password", "totpSecret"])?;
     let id = args
         .uuid("accountId", true)?
@@ -1468,14 +1468,12 @@ async fn account_mfa(settings: &Settings, args: &Args<'_>) -> Result<Value, Seed
     }
     let supplied = args.text("totpSecret")?;
     let enrollment = if let Some(encoded) = supplied {
-        let raw = Secret::Encoded(encoded.to_owned())
-            .to_bytes()
+        let raw = Secret::try_from_base32(encoded)
             .ok()
-            .filter(|raw| {
-                raw.len() == 20 && Secret::Raw(raw.clone()).to_encoded().to_string() == encoded
-            })
+            .filter(|raw| raw.as_bytes().len() == 20 && raw.to_base32() == encoded)
             .ok_or_else(|| bad("totpSecret must be canonical Base32 encoding of 20 bytes"))?;
         let secret = raw
+            .as_bytes()
             .try_into()
             .map_err(|_| bad("invalid totpSecret length"))?;
         mfa.enroll_with_secret(id, password, secret).await?
@@ -1483,10 +1481,15 @@ async fn account_mfa(settings: &Settings, args: &Args<'_>) -> Result<Value, Seed
         mfa.enroll(id, password).await?
     }
     .ok_or_else(|| bad("accountId is not an active verified account with this password"))?;
-    let secret = Secret::Encoded(enrollment.secret.clone())
-        .to_bytes()
+    let secret = Secret::try_from_base32(&enrollment.secret)
         .map_err(|_| SeedError::Unavailable("TOTP secret"))?;
-    let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret)
+    let totp = Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1)
+        .with_step_duration(30)
+        .with_secret(secret)
+        .build()
         .map_err(|_| SeedError::Unavailable("TOTP secret"))?;
     let recovery_codes = confirm_seed_mfa(mfa, id, password, &totp, unix_seconds()?).await?;
     if supplied.is_some() {
@@ -1514,17 +1517,17 @@ async fn confirm_seed_mfa(
     mfa: &Mfa,
     id: Uuid,
     password: &str,
-    totp: &totp_rs::TOTP,
+    totp: &totp_rs::Totp,
     started: u64,
 ) -> Result<Vec<String>, SeedError> {
     // Confirm with the previous step so the current step's code still logs in.
-    let previous_code = |now: u64| totp.generate(now.saturating_sub(totp.step));
+    let previous_code = |now: u64| totp.generate(now.saturating_sub(totp.step())).to_string();
     if let Some(codes) = mfa.confirm(id, password, &previous_code(started)).await? {
         return Ok(codes);
     }
     // The account lock can delay validation until the previous code expires.
     let retry = unix_seconds()?;
-    if retry / totp.step > started / totp.step
+    if retry / totp.step() > started / totp.step()
         && let Some(codes) = mfa.confirm(id, password, &previous_code(retry)).await?
     {
         return Ok(codes);

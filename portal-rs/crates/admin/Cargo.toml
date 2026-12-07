@@ -90,7 +90,9 @@ version = "0.5.3"
 features = ["util"]
 
 [dev-dependencies.totp-rs]
-version = "5.7.2"
+version = "6.0.0"
+default-features = false
+features = ["std"]
 
 [dev-dependencies.oteryn-gameauth]
 workspace = true

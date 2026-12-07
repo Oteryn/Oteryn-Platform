@@ -340,9 +340,12 @@ async fn postgres_staff_host_sign_in_completes_mfa_and_restricts_destinations() 
         .enroll(account, "test password")
         .await?
         .ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?
-        .generate(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let code = totp_rs::Builder::new()
+        .with_secret(secret)
+        .build()?
+        .generate(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+        .to_string();
     let codes = mfa
         .confirm(account, "test password", &code)
         .await?
