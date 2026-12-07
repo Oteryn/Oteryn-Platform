@@ -126,9 +126,17 @@ test('staff account forms enforce input, permission, MFA session and CSRF', asyn
           [target.id],
         );
         expect(pending).toEqual({email: target.email, confirmed: true, waiting: true});
-        // Advance the stored deadline in the disposable database. The real
-        // worker has to apply the verified request and keep the address verified.
-        await query("UPDATE account_email_changes SET apply_after=now()-interval '1 second' WHERE account_id=$1 AND owner_approved_at IS NOT NULL", [target.id]);
+        // Make the change due and queue a sweep in the same statement so the real
+        // worker can apply it without waiting for the next recurring slot.
+        await query(
+          `WITH due AS (
+             UPDATE account_email_changes SET apply_after=now()-interval '1 second'
+             WHERE account_id=$1 AND owner_approved_at IS NOT NULL RETURNING id
+           )
+           INSERT INTO outbox (kind,payload,idempotency_key,run_after)
+           SELECT 'identity.email-change','{}','e2e:apply:' || id::text,'epoch' FROM due`,
+          [target.id],
+        );
         await expect.poll(async () => {
           const [applied] = await query(
             'SELECT email=$2 AND email_verified_at IS NOT NULL AS verified FROM accounts WHERE id=$1',
