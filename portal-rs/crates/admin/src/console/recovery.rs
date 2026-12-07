@@ -18,6 +18,7 @@ const ACTION: &str = "/console/commands/{request_id}/authorize-recovery";
 
 pub(crate) fn routes(state: commands::Commands) -> Router {
     let enabled = dispatch::enabled();
+    crate::control::retention::start_authorization_retention(state.pool.clone());
     let mfa = enabled
         .then(|| Mfa::configured(state.pool.clone()).ok())
         .flatten();

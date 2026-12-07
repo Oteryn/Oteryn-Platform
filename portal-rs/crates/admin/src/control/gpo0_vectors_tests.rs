@@ -817,6 +817,10 @@ async fn flag_off_preserves_bare_channel_bytes() -> TestResult {
         bytes(&json!([request]))?
     );
     assert_eq!(disposition.status(), StatusCode::NOT_FOUND);
-    assert!(to_bytes(disposition.into_body(), 1024).await?.is_empty());
+    assert_eq!(disposition.headers()["content-type"], "application/json");
+    assert_eq!(
+        to_bytes(disposition.into_body(), 1024).await?.as_ref(),
+        br#"{"error":{"code":"ADM_CONTROL_MISSING","retryable":false}}"#
+    );
     Ok(())
 }

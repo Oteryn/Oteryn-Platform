@@ -86,6 +86,25 @@ pub(in crate::control) async fn purge_authorizations(pool: &PgPool) -> Result<u6
     Ok(deleted.rows_affected())
 }
 
+pub(in crate::control) fn start_authorization_retention(pool: PgPool) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            loop {
+                match purge_authorizations(&pool).await {
+                    Ok(count) if count < 1000 => break,
+                    Ok(_) => tokio::task::yield_now().await,
+                    Err(error) => {
+                        tracing::warn!(%error, "recovery authorization retention failed");
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
 async fn lock_fences(tx: &mut Transaction<'_, Postgres>) -> Result<(), store::Error> {
     crate::rbac::mutation_budget(tx).await?;
     store::ownership_lock(tx, true).await?;
