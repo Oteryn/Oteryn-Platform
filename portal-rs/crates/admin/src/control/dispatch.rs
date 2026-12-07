@@ -367,7 +367,7 @@ pub(super) async fn session(
         .ok_or(store::Error::DispatchForbidden)?;
     let (key_id, key, validity) = registry
         .current_result(&state.environment, agent, epoch, state.now.unix_timestamp())
-        .ok_or(store::Error::DispatchForbidden)?;
+        .ok_or(store::Error::ResultSignerUntrusted)?;
     let valid: bool = sqlx::query_scalar(
         "SELECT EXISTS (
            SELECT 1 FROM admin_control_dispatch_sessions s

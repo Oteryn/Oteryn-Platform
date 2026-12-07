@@ -623,14 +623,10 @@ pub(crate) async fn authorize_staff(
     input: Authorization<'_>,
     signer: (&signer::KeyRing, &str),
     staff: StaffReplay<'_>,
+    keys: &recovery::Keys,
+    phase2: &store::Phase2Allowlist,
 ) -> Result<i64, Error> {
-    if !dispatch::enabled() {
-        return Err(Error::Disabled);
-    }
-    let raw =
-        std::env::var("PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON").map_err(|_| Error::Untrusted)?;
-    let keys = recovery::Keys::parse(&raw).map_err(|_| Error::Untrusted)?;
-    issue(pool, input, signer, &keys, Some(staff)).await
+    issue(pool, input, signer, keys, phase2, Some(staff)).await
 }
 
 async fn issue(
@@ -638,6 +634,7 @@ async fn issue(
     input: Authorization<'_>,
     signer: (&signer::KeyRing, &str),
     keys: &recovery::Keys,
+    phase2: &store::Phase2Allowlist,
     mut staff: Option<StaffReplay<'_>>,
 ) -> Result<i64, Error> {
     let staff_request = staff.is_some();
@@ -667,6 +664,12 @@ async fn issue(
     let evidence = saved.evidence(env, input.history_ref)?;
     let (work, original) = original(&mut tx, env, saved.original_request_id, &evidence).await?;
     let op = operation(&work)?;
+    // Historical account-ban outcomes remain disclosable after enforcement
+    // moved to Platform. Other fresh replays follow the current claim gate.
+    let historical_account_ban = op.name == "sanction.ban.account";
+    if !historical_account_ban && phase2.operation(op.name, work.operation_version).is_none() {
+        return Err(Error::Forbidden);
+    }
     let owner = dispatch::route_owner(&mut *tx, env, &evidence.route)
         .await?
         .ok_or(Error::Forbidden)?;
@@ -682,12 +685,17 @@ async fn issue(
              AND last_seen_at > clock_timestamp()-interval '30 seconds'
              AND last_seen_at <= clock_timestamp()
              AND ($3::text IS NULL OR $3=ANY(served_worlds))
-             AND ($4::text IS NULL OR $4=ANY(served_nodes)))",
+             AND ($4::text IS NULL OR $4=ANY(served_nodes))
+             AND ($5 OR advertised_operations @> jsonb_build_array(jsonb_build_object(
+                 'operation',$6::text,'operation_version',$7::int,'kind','command'))))",
     )
     .bind(&owner.agent_id)
     .bind(owner.owner_epoch)
     .bind(&work.target.world_id)
     .bind(&work.target.node_id)
+    .bind(historical_account_ban)
+    .bind(op.name)
+    .bind(work.operation_version)
     .fetch_one(&mut *tx)
     .await?;
     if !available {

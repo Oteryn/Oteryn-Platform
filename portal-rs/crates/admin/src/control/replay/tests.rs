@@ -345,18 +345,20 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         reader,
         history_ref,
     };
-    let signing = (&ring, "platform-admin-signer-1");
+    let ring = std::sync::Arc::new(ring);
+    let signing = (ring.as_ref(), "platform-admin-signer-1");
+    let phase2 = store::Phase2Allowlist::new(vec!["world.state.set".into()])?;
     assert!(matches!(
-        issue(pool, make(unscoped, &hash), signing, &keys, None).await,
+        issue(pool, make(unscoped, &hash), signing, &keys, &phase2, None).await,
         Err(Error::Forbidden)
     ));
     assert!(matches!(
-        issue(pool, make(actor, "bad"), signing, &keys, None).await,
+        issue(pool, make(actor, "bad"), signing, &keys, &phase2, None).await,
         Err(Error::Invalid)
     ));
     let unknown = dispatch::fingerprint(b"unknown");
     assert!(matches!(
-        issue(pool, make(actor, &unknown), signing, &keys, None).await,
+        issue(pool, make(actor, &unknown), signing, &keys, &phase2, None).await,
         Err(Error::Missing)
     ));
     // Contract lines 101 and 111–113 bind disclosure to the current reader.
@@ -366,7 +368,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         .execute(pool)
         .await?;
     assert!(matches!(
-        issue(pool, make(reader, &hash), signing, &keys, None).await,
+        issue(pool, make(reader, &hash), signing, &keys, &phase2, None).await,
         Err(Error::Forbidden)
     ));
     // A new proof from the bound actor refreshes issuance without reviving
@@ -387,8 +389,8 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         let history_ref = history_ref.to_owned();
         async move {
             sqlx::query(
-                "INSERT INTO audit_log(request_id,actor,action,target,before,after)
-                 VALUES($1,$2,$3,$4,'null',$5)",
+                "INSERT INTO audit_log(request_id,actor,action,target,before,after,created_at)
+                 VALUES($1,$2,$3,$4,'null',$5,date_trunc('second',clock_timestamp()))",
             )
             .bind(work)
             .bind(actor.account)
@@ -400,15 +402,59 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         }
     };
     confirm_history(&hash).await?;
-    sqlx::query(
-        "UPDATE admin_control_agents SET advertised_operations='[]' WHERE agent_id='agent-a'",
-    )
-    .execute(pool)
-    .await?;
+    if world.is_some() {
+        let keys = std::sync::Arc::new(key_registry(now, false)?);
+        let console = |phase2| {
+            commands::Commands::new(
+                pool.clone(),
+                store::Store::new(pool.clone(), store::Config { enabled: true })
+                    .with_phase2_allowlist(phase2),
+                Some((ring.clone(), signing.1.into())),
+                true,
+            )
+        };
+        // delivery-dispositions.md:238 requires the same current phase-2
+        // checks as the pinned claim gate, including the owner's advertisement.
+        let removed = recovery::post_fresh_replay(
+            console(store::Phase2Allowlist::default()),
+            keys.clone(),
+            work,
+            &hash,
+        )
+        .await?;
+        sqlx::query(
+            "UPDATE admin_control_agents SET advertised_operations='[]' WHERE agent_id='agent-a'",
+        )
+        .execute(pool)
+        .await?;
+        let unadvertised =
+            recovery::post_fresh_replay(console(phase2.clone()), keys, work, &hash).await?;
+        assert_eq!(
+            [removed, unadvertised],
+            [axum::http::StatusCode::FORBIDDEN; 2]
+        );
+        let deliveries: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM admin_control_deliveries WHERE logical_request_id=$1 AND mode='replay_only'",
+        ).bind(work).fetch_one(pool).await?;
+        assert_eq!(deliveries, 0);
+        sqlx::query(
+            "UPDATE admin_control_agents SET advertised_operations=$1 WHERE agent_id='agent-a'",
+        )
+        .bind(json!([{"operation":"world.state.set","operation_version":1,"kind":"command"}]))
+        .execute(pool)
+        .await?;
+    } else {
+        // The contract permits disclosure of historical account-ban outcomes.
+        sqlx::query(
+            "UPDATE admin_control_agents SET advertised_operations='[]' WHERE agent_id='agent-a'",
+        )
+        .execute(pool)
+        .await?;
+    }
     let mfa = Mfa::new(pool.clone(), [7; 32]);
     let (reader, staff) = if world.is_some() {
         assert!(matches!(
-            issue(pool, make(reader, &hash), signing, &keys, None).await,
+            issue(pool, make(reader, &hash), signing, &keys, &phase2, None).await,
             Err(Error::Forbidden)
         ));
         let (reader, confirmation) = recovery::fresh_replay_reader(pool, &mfa, work).await?;
@@ -416,7 +462,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     } else {
         (reader, None)
     };
-    let id = issue(pool, make(reader, &hash), signing, &keys, staff).await?;
+    let id = issue(pool, make(reader, &hash), signing, &keys, &phase2, staff).await?;
     let delivery = dispatch::delivery(pool, "staging", id)
         .await?
         .ok_or(Error::Missing)?;
@@ -546,7 +592,7 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
     );
     poll.commit().await?;
     assert!(matches!(
-        issue(pool, make(actor, &hash), signing, &keys, None).await,
+        issue(pool, make(actor, &hash), signing, &keys, &phase2, None).await,
         Err(Error::Forbidden)
     ));
     // Contract line 116 allows ordinary polling to disclose eligible replay bundles.
@@ -570,11 +616,20 @@ async fn exercise(pool: &PgPool, vector: &str) -> Result<(), Box<dyn std::error:
         make(earlier_reader, &earlier_hash),
         signing,
         &keys,
+        &phase2,
         Some(earlier_approval),
     )
     .await?;
     let (reader, approval) = recovery::fresh_replay_reader(pool, &mfa, work).await?;
-    let continuation_ref = issue(pool, make(reader, &hash), signing, &keys, Some(approval)).await?;
+    let continuation_ref = issue(
+        pool,
+        make(reader, &hash),
+        signing,
+        &keys,
+        &phase2,
+        Some(approval),
+    )
+    .await?;
     assert!(earlier_ref < continuation_ref);
     {
         use axum::{

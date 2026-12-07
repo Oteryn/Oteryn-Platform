@@ -13,6 +13,7 @@ use oteryn_web::{
     session::{self, BrowserSession},
 };
 use serde::Deserialize;
+use std::sync::Arc;
 
 const ACTION: &str = "/console/commands/{request_id}/authorize-recovery";
 
@@ -29,14 +30,40 @@ fn action_routes(state: commands::Commands, enabled: bool, mfa: Option<Mfa>) -> 
     if !enabled {
         return Router::new();
     }
+    let keys = std::env::var("PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON")
+        .ok()
+        .and_then(|raw| crate::control::recovery::Keys::parse(&raw).ok())
+        .map(Arc::new);
     Router::new()
         .route(ACTION, post(authorize))
+        .layer(DefaultBodyLimit::max(4096))
+        .with_state((state.clone(), mfa.clone()))
+        .merge(replay_routes(state, mfa, keys))
+}
+
+#[derive(Clone)]
+struct ReplayState {
+    commands: commands::Commands,
+    mfa: Option<Mfa>,
+    keys: Option<Arc<crate::control::recovery::Keys>>,
+}
+
+fn replay_routes(
+    state: commands::Commands,
+    mfa: Option<Mfa>,
+    keys: Option<Arc<crate::control::recovery::Keys>>,
+) -> Router {
+    Router::new()
         .route(
             "/console/commands/{request_id}/authorize-replay",
             post(authorize_replay),
         )
         .layer(DefaultBodyLimit::max(4096))
-        .with_state((state, mfa))
+        .with_state(ReplayState {
+            commands: state,
+            mfa,
+            keys,
+        })
 }
 
 #[derive(Deserialize)]
@@ -176,7 +203,11 @@ struct ReplayForm {
 }
 
 async fn authorize_replay(
-    State((state, mfa)): State<(commands::Commands, Option<Mfa>)>,
+    State(ReplayState {
+        commands: state,
+        mfa,
+        keys: registry,
+    }): State<ReplayState>,
     Extension(context): Extension<rbac::CheckContext>,
     csrf: Option<Extension<Verified>>,
     ClientSource(peer): ClientSource,
@@ -235,9 +266,17 @@ async fn authorize_replay(
         .signer
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let reference = replay::authorize_staff(&state.pool, input, (ring, key), staff)
-        .await
-        .map_err(refusal)?;
+    let keys = registry.as_deref().ok_or(StatusCode::FORBIDDEN)?;
+    let reference = replay::authorize_staff(
+        &state.pool,
+        input,
+        (ring, key),
+        staff,
+        keys,
+        state.store.phase2(),
+    )
+    .await
+    .map_err(refusal)?;
     Ok(axum::Json(json!({"dispatch_ref": reference.to_string()})).into_response())
 }
 
@@ -296,4 +335,4 @@ async fn insert(
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::{authorize_recovery_for_test, fresh_replay_reader};
+pub(crate) use tests::{authorize_recovery_for_test, fresh_replay_reader, post_fresh_replay};

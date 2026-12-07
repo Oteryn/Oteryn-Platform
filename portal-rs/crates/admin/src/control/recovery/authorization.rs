@@ -445,4 +445,4 @@ pub(super) async fn check_candidate(
 }
 
 #[cfg(test)]
-pub(crate) use console::{authorize_recovery_for_test, fresh_replay_reader};
+pub(crate) use console::{authorize_recovery_for_test, fresh_replay_reader, post_fresh_replay};

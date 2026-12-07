@@ -128,10 +128,10 @@ struct Key {
     revoked_at: Option<i64>,
 }
 
-pub(super) struct Keys(Vec<Key>, pub(super) dispatch::Registry);
+pub(crate) struct Keys(Vec<Key>, pub(super) dispatch::Registry);
 
 impl Keys {
-    pub(super) fn parse(raw: &str) -> Result<Self, ConfigError> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, ConfigError> {
         // Apply G0-A's complete registry validation before reading the evidence purpose.
         let registry = dispatch::Registry::parse(raw)?;
         serde_json::from_str(raw)
@@ -871,4 +871,6 @@ pub(super) async fn lock_dispatch(
 mod tests;
 
 #[cfg(test)]
-pub(super) use authorization::{authorize_recovery_for_test, fresh_replay_reader};
+pub(super) use authorization::{
+    authorize_recovery_for_test, fresh_replay_reader, post_fresh_replay,
+};

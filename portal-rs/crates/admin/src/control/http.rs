@@ -161,6 +161,7 @@ impl From<store::Error> for HttpError {
                 Self(StatusCode::CONFLICT, "ADM_PRECONDITION_FAILED")
             }
             store::Error::SelfApproval | store::Error::DispatchForbidden => Self::forbidden(),
+            store::Error::ResultSignerUntrusted => Self::untrusted_signer(),
             store::Error::Storage(e) => e.into(),
             store::Error::Audit(_) => Self(StatusCode::SERVICE_UNAVAILABLE, "ADM_INTERNAL"),
         }
@@ -1039,17 +1040,12 @@ async fn record_result(
                 delivery.is_some(),
             )
             .await
-            .map_err(|error| {
-                if delivery.is_some()
-                    && matches!(
-                        error,
-                        store::Error::IllegalTransition | store::Error::Conflict
-                    )
-                {
-                    dispatch_conflict()
-                } else {
-                    error.into()
+            .map_err(|error| match error {
+                store::Error::IllegalTransition if delivery.is_some() => {
+                    HttpError(StatusCode::UNPROCESSABLE_ENTITY, "ADM_PRECONDITION_FAILED")
                 }
+                store::Error::Conflict if delivery.is_some() => dispatch_conflict(),
+                error => error.into(),
             })?;
     }
     if let Some(row) = bare_delivery.as_ref().or(delivery.as_ref())

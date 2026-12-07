@@ -2390,22 +2390,25 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
     let second = Uuid::now_v7().to_string();
     let mut hello = game_hello(2, json!([{"operation":"world.get","version":1}]));
     hello["worlds"] = json!([first, second]);
-    let app = router_with_dispatch(
-        db.pool.clone(),
-        true,
-        vec![AgentBinding {
-            agent_id: "agent-a".into(),
-            identity: Identity::san("urn:test:agent-a").unwrap(),
-            allowed_worlds: vec![first.clone(), second.clone()],
-            allowed_nodes: vec![],
-            result_key: Some(result_key()),
-        }],
-        Phase2Allowlist::default(),
-        Some(Arc::new(
-            dispatch::Registry::parse(&registry_fixture().to_string()).unwrap(),
-        )),
-    )
-    .unwrap();
+    let router = |registry: Value| {
+        router_with_dispatch(
+            db.pool.clone(),
+            true,
+            vec![AgentBinding {
+                agent_id: "agent-a".into(),
+                identity: Identity::san("urn:test:agent-a").unwrap(),
+                allowed_worlds: vec![first.clone(), second.clone()],
+                allowed_nodes: vec![],
+                result_key: Some(result_key()),
+            }],
+            Phase2Allowlist::default(),
+            Some(Arc::new(
+                dispatch::Registry::parse(&registry.to_string()).unwrap(),
+            )),
+        )
+        .unwrap()
+    };
+    let app = router(registry_fixture());
     assert_eq!(
         post_dispatch(
             app.clone(),
@@ -2465,7 +2468,7 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
     assert_eq!(reply.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
 
     let own = request_for_target("world.get", Kind::Query, Some(first.clone()));
-    let other = request_for_target("world.get", Kind::Query, Some(second));
+    let other = request_for_target("world.get", Kind::Query, Some(second.clone()));
     db.store().enqueue(&own).await.unwrap();
     db.store().enqueue(&other).await.unwrap();
     assert_eq!(
@@ -2553,13 +2556,13 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
             .status(),
         StatusCode::FORBIDDEN
     );
-    let publication = |reference: String| {
+    let publication = |reference: String, receipt: &Value| {
         use ed25519_dalek::Signer;
         let mut proof = json!({
             "contract":"oteryn.admin-publication.v1","purpose":"result",
             "dispatch_ref":reference,"route":format!("world/{first}"),
             "request_fingerprint":row.request_fingerprint,
-            "body_sha256":URL_SAFE_NO_PAD.encode(<sha2::Sha256 as sha2::Digest>::digest(canonical::encode_wire(&receipt).unwrap())),
+            "body_sha256":URL_SAFE_NO_PAD.encode(<sha2::Sha256 as sha2::Digest>::digest(canonical::encode_wire(receipt).unwrap())),
             "publisher_agent_id":"agent-a","publishing_epoch":2,"signature":""
         });
         proof["signature"] = json!(
@@ -2571,6 +2574,53 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
         );
         URL_SAFE_NO_PAD.encode(canonical::encode_wire(&proof).unwrap())
     };
+    // delivery-dispositions.md:220 requires an inactive or revoked key to
+    // return ADM_SIGNER_UNTRUSTED even when the negotiated session still exists.
+    let mut readiness = Vec::new();
+    for field in ["not_after", "revoked_at"] {
+        let mut registry = registry_fixture();
+        registry[0][field] = json!(OffsetDateTime::now_utc().unix_timestamp() - 1);
+        let response = post_dispatch(
+            router(registry),
+            "results",
+            receipt.clone(),
+            true,
+            Some((
+                "oteryn-admin-publication",
+                &publication(reference.to_string(), &receipt),
+            )),
+        )
+        .await;
+        readiness.push((response.status(), json_body(response).await));
+    }
+    // delivery-dispositions.md:228 assigns 422 ADM_PRECONDITION_FAILED
+    // to an illegal transition. Delivered cannot jump directly to InProgress.
+    let progress = signed_result(&own, "in_progress", Value::Null, Value::Null);
+    let illegal = post_dispatch(
+        app.clone(),
+        "results",
+        progress.clone(),
+        true,
+        Some((
+            "oteryn-admin-publication",
+            &publication(reference.to_string(), &progress),
+        )),
+    )
+    .await;
+    assert_eq!(illegal.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        (readiness, json_body(illegal).await),
+        (
+            vec![
+                (
+                    StatusCode::FORBIDDEN,
+                    json!({"error":{"code":"ADM_SIGNER_UNTRUSTED","retryable":false}})
+                );
+                2
+            ],
+            json!({"error":{"code":"ADM_PRECONDITION_FAILED","retryable":false}})
+        ),
+    );
     // Contract line 229 treats both storage and audit failures as retryable.
     for table in ["admin_control_results", "audit_log"] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2586,7 +2636,7 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
             true,
             Some((
                 "oteryn-admin-publication",
-                &publication(reference.to_string()),
+                &publication(reference.to_string(), &receipt),
             )),
         )
         .await;
@@ -2609,9 +2659,12 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
     }
     for (header, expected) in [
         ("invalid".into(), StatusCode::BAD_REQUEST),
-        (publication(i64::MAX.to_string()), StatusCode::NOT_FOUND),
-        (publication(reference.to_string()), StatusCode::OK),
-        (publication(reference.to_string()), StatusCode::OK),
+        (
+            publication(i64::MAX.to_string(), &receipt),
+            StatusCode::NOT_FOUND,
+        ),
+        (publication(reference.to_string(), &receipt), StatusCode::OK),
+        (publication(reference.to_string(), &receipt), StatusCode::OK),
     ] {
         assert_eq!(
             post_dispatch(
@@ -2649,7 +2702,7 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
             true,
             Some((
                 "oteryn-admin-publication",
-                &publication(reference.to_string())
+                &publication(reference.to_string(), &receipt)
             )),
         )
         .await

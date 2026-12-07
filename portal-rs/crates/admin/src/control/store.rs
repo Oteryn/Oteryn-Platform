@@ -132,6 +132,8 @@ pub enum Error {
     Unavailable,
     #[error("negotiated delivery authority unavailable")]
     DispatchForbidden,
+    #[error("negotiated result signer is untrusted")]
+    ResultSignerUntrusted,
     #[error("admin control transition refused")]
     IllegalTransition,
     #[error("requester cannot approve their own request")]

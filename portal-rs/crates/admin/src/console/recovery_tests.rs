@@ -190,6 +190,41 @@ pub(crate) async fn fresh_replay_reader<'a>(
     ))
 }
 
+pub(crate) async fn post_fresh_replay(
+    state: commands::Commands,
+    keys: Arc<crate::control::recovery::Keys>,
+    request_id: Uuid,
+    history_ref: &str,
+) -> Result<StatusCode, Box<dyn std::error::Error>> {
+    let pool = state.pool.clone();
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let cookie = Uuid::now_v7().simple().to_string().repeat(2);
+    let csrf = Uuid::now_v7().simple().to_string().repeat(2);
+    let (context, _) = account(&pool, &mfa, &cookie, &csrf).await?;
+    sqlx::query("INSERT INTO account_roles(account_id, role_id) SELECT $1,id FROM roles WHERE key='game_operator'")
+        .bind(context.account)
+        .execute(&pool)
+        .await?;
+    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, SECRET.to_vec())?
+        .generate_current()?;
+    let mut request = request(
+        request_id,
+        &cookie,
+        format!("_csrf={csrf}&history_ref={history_ref}&password={PASSWORD}&totp={totp}"),
+    )?;
+    *request.uri_mut() = format!("/console/commands/{request_id}/authorize-replay").parse()?;
+    let app = replay_routes(state, Some(mfa), Some(keys))
+        .layer(Extension(context))
+        .layer(Extension(ConnectInfo(
+            "192.0.2.19:1180".parse::<SocketAddr>()?,
+        )))
+        .route_layer(middleware::from_fn_with_state(
+            session::SessionLayer::new(pool),
+            session::middleware,
+        ));
+    Ok(app.oneshot(request).await?.status())
+}
+
 pub(crate) async fn authorize_recovery_for_test(
     pool: &PgPool,
     request_id: Uuid,
