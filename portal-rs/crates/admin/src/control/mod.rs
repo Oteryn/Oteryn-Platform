@@ -18,3 +18,6 @@ pub use store::*;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod gpo0_vectors_tests;

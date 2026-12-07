@@ -1,0 +1,29 @@
+{
+  "request_id": "019a5620-0000-7000-8000-000000000001",
+  "admin_operation_id": "019a5620-0000-7000-8000-000000000001",
+  "status": "succeeded",
+  "error": null,
+  "result": {
+    "operations": [
+      {
+        "operation": "admin.policy.get",
+        "min_risk_class": "R0",
+        "allowed_permissions": [
+          "game.ops.read"
+        ],
+        "worlds": [
+          "w-antica"
+        ]
+      }
+    ]
+  },
+  "dry_run_preview": null,
+  "game_ledger_id": "019a5620-0000-7000-8000-000000000002",
+  "audit_event_ids": [],
+  "effective_revision": null,
+  "progress": null,
+  "completed_at": "2026-11-05T12:00:00Z",
+  "agent_id": "test-agent",
+  "agent_build": "test-build",
+  "signature": "F10cPgvlMjo9b96tEwxILKhOzVtbo3ZBBZAyaI98pJe6lQJv0P6v8dcpuwy8W3Pk5jOahlr7_YjGTc-wd9Y0Aw"
+}
