@@ -5,6 +5,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import crypto from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
 import {pool,csrfRejected,submit,register,login,password,waitForLoginBudget} from './helpers.mjs';
 export const unique=()=>`staff_rbac_${crypto.randomBytes(10).toString('hex')}`;
 // admin.spec writes this state; a shard without it signs in a seeded staff account instead.
@@ -79,26 +80,21 @@ export async function expectLoginRedirect(page,path){
 }
 
 export async function freshTotpCode(account, connect = pool) {
- const [{last_step: lastStep}] = await queryWith(connect, `
-   SELECT m.last_step FROM account_mfa_totp m JOIN accounts a ON a.id=m.account_id
-   WHERE a.email=$1 AND m.confirmed
- `, [account.email]);
  const totp = new OTPAuth.TOTP({secret: account.totpSecret, algorithm: 'SHA1', digits: 6, period: 30});
  const period = totp.period * 1000;
- const current = Math.floor(Date.now() / period);
- const next = Math.max(current, Number(lastStep) + 1);
- if (next <= current + 1) return totp.generate({timestamp: next * period});
+ for (;;) {
+   const [{last_step: lastStep}] = await queryWith(connect, `
+     SELECT m.last_step FROM account_mfa_totp m JOIN accounts a ON a.id=m.account_id
+     WHERE a.email=$1 AND m.confirmed
+   `, [account.email]);
+   const now = Date.now();
+   const current = Math.floor(now / period);
+   const next = Math.max(current, Number(lastStep) + 1);
+   if (next <= current + 1) return totp.generate({timestamp: next * period});
 
- // Simulate elapsed time for a new confirmation after exhausting the current window.
- // Callers exercising replay submit the original code without calling this helper.
- const reset = await queryWith(connect, `
-   UPDATE account_mfa_totp m SET last_step=$3
-   FROM accounts a WHERE a.id=m.account_id AND a.email=$1
-     AND m.confirmed AND m.last_step=$2
-   RETURNING m.account_id
- `, [account.email, lastStep, current - 1]);
- expect(reset).toHaveLength(1);
- return totp.generate();
+   // Wait until the next unused step enters the verifier's skew window.
+   await delay((next - 1) * period - now);
+ }
 }
 
 export async function sudoFields(account, connect = pool) {

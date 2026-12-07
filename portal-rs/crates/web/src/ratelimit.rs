@@ -1,6 +1,8 @@
 //! PostgreSQL fixed-window limiter. Routes opt in with `RateLimit<Policy>` and
 //! an `Extension<RateLimiter>`. Identity routes supply `Keys` from verified state.
-//! Login uses an email-only budget alongside its existing email/IP and source budgets.
+//! Login reserves work against the email-only and email/IP budgets before hashing.
+//! A verified password releases the email/IP reservation. The email-only and
+//! source budgets still count all admitted work.
 use crate::Language;
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Request},
@@ -114,6 +116,18 @@ pub struct Keys {
     pub token: Option<String>,
     pub credential: Option<String>,
     pub locale: Option<Language>,
+}
+
+/// A single admitted email/IP charge, tied to its original database window.
+pub struct LoginCharge {
+    hash: Vec<u8>,
+    epoch: f64,
+}
+
+impl std::fmt::Debug for LoginCharge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginCharge").finish_non_exhaustive()
+    }
 }
 impl std::fmt::Debug for Keys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -300,7 +314,57 @@ impl RateLimiter {
             NamedPolicy::CharacterProfileUpdate => NamedPolicy::CharacterProfileUpdateSource,
             _ => return check(self, policy, keys).await,
         };
-        self.check_pair(policy, companion, keys).await
+        self.check_pair(policy, companion, keys).await.map(|_| ())
+    }
+
+    pub async fn reserve_login(&self, keys: &Keys) -> Result<LoginCharge, Denial> {
+        if !self.configuration_valid {
+            return Err(Denial::Unavailable);
+        }
+        let policy = NamedPolicy::IdentityLogin;
+        let hash = keys.hash(policy)?;
+        let epoch = self
+            .check_pair(
+                policy,
+                NamedPolicy::IdentityLoginIdentity,
+                std::slice::from_ref(keys),
+            )
+            .await?;
+        Ok(LoginCharge { hash, epoch })
+    }
+
+    /// Return only this verified password's email/IP slot. A saturated window
+    /// retains its denial marker. The cross-source password-work cap is charged
+    /// even on success and cannot be reset with a known password.
+    pub async fn accept_login_password(&self, charge: LoginCharge) -> Result<(), Denial> {
+        let policy = NamedPolicy::IdentityLogin;
+        sqlx::query(
+            "WITH slot AS MATERIALIZED (
+                 SELECT limiter_name, key_hash, window_start, count
+                 FROM web_rate_limits
+                 WHERE limiter_name=$1 AND key_hash=$2
+                   AND window_start=to_timestamp(floor($3::double precision / $4) * $4)
+                   AND NOT denied
+                 FOR UPDATE
+             ), removed AS (
+                 DELETE FROM web_rate_limits AS limits USING slot
+                 WHERE (limits.limiter_name, limits.key_hash, limits.window_start) =
+                       (slot.limiter_name, slot.key_hash, slot.window_start)
+                   AND slot.count=1
+             )
+             UPDATE web_rate_limits AS limits SET count=slot.count-1 FROM slot
+             WHERE (limits.limiter_name, limits.key_hash, limits.window_start) =
+                   (slot.limiter_name, slot.key_hash, slot.window_start)
+               AND slot.count>1",
+        )
+        .bind(policy.name())
+        .bind(charge.hash)
+        .bind(charge.epoch)
+        .bind(policy.window_seconds())
+        .execute(&self.pool)
+        .await
+        .map_err(|_| self.unavailable(policy))?;
+        Ok(())
     }
 
     async fn check_pair(
@@ -308,7 +372,7 @@ impl RateLimiter {
         primary: NamedPolicy,
         companion: NamedPolicy,
         keys: &[Keys],
-    ) -> Result<(), Denial> {
+    ) -> Result<f64, Denial> {
         let mut primary_hashes = hashes(primary, keys)?;
         let mut companion_hashes = hashes(companion, keys)?;
         // Lock rows in the same order for concurrent batches.
@@ -361,7 +425,8 @@ impl RateLimiter {
                 });
             }
         }
-        tx.commit().await.map_err(failure)
+        tx.commit().await.map_err(failure)?;
+        Ok(epoch)
     }
 
     pub(crate) async fn check_recovery_submission(&self, keys: Keys) -> Result<(), Denial> {

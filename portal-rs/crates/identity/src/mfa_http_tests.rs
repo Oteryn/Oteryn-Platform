@@ -2125,6 +2125,31 @@ async fn oauth_tabs_resume_their_own_authorize_attempt() -> OAuthTestResult {
     Ok(())
 }
 
+// Enrollment is the only earlier TOTP proof in these fixtures. The next
+// accepted step is therefore available within the verifier's forward skew.
+async fn oauth_unused_totp(
+    pool: &sqlx::PgPool,
+    account: uuid::Uuid,
+    totp: &totp_rs::Totp,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let last: i64 =
+        sqlx::query_scalar("SELECT last_step FROM account_mfa_totp WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(pool)
+            .await?;
+    let period = totp.step();
+    let current = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        / period;
+    let step = current.max(u64::try_from(last + 1)?);
+    assert!(
+        step <= current + 1,
+        "OAuth fixture exhausted its unused TOTP steps"
+    );
+    Ok(totp.generate(step * period).to_string())
+}
+
 #[tokio::test]
 async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
     let name = "oauth_signed_in_step_up_returns_to_consent";
@@ -2143,11 +2168,6 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
     mfa.confirm(id, OAUTH_PASSWORD, &code)
         .await?
         .ok_or("confirmation")?;
-    // Isolate the step-up from enrollment's consumption of the same time step.
-    sqlx::query("UPDATE account_mfa_totp SET last_step=-1 WHERE account_id=$1")
-        .bind(id)
-        .execute(&db.pool)
-        .await?;
     let app = configured(oauth_browser(&db), db.pool.clone(), None).await?;
     let fields = oauth_query_for("state-from-step-up")?;
     let target = format!("/oauth/authorize?{fields}");
@@ -2224,6 +2244,7 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
             .await?,
     )
     .await?;
+    let code = oauth_unused_totp(&db.pool, id, &totp).await?;
     for (body, status) in [
         (format!("code={code}"), StatusCode::FORBIDDEN),
         (
@@ -2320,10 +2341,6 @@ async fn oauth_mfa_route_refreshes_grant_and_returns_to_consent() -> OAuthTestRe
     )
     .await?
     .ok_or("confirmation")?;
-    sqlx::query("UPDATE account_mfa_totp SET last_step=-1 WHERE account_id=$1")
-        .bind(account)
-        .execute(&db.pool)
-        .await?;
     let app = configured(oauth_browser(&db), db.pool.clone(), None).await?;
     let fields = oauth_query_for("state-from-legacy-mfa")?;
     let target = format!("/oauth/authorize?{fields}");
@@ -2353,7 +2370,7 @@ async fn oauth_mfa_route_refreshes_grant_and_returns_to_consent() -> OAuthTestRe
     .await?;
     assert_eq!(action, route);
     assert_eq!(csrf, guest_csrf);
-    let code = totp.generate_current().to_string();
+    let code = oauth_unused_totp(&db.pool, account, &totp).await?;
     for (body, status) in [
         (format!("code={code}"), StatusCode::FORBIDDEN),
         (

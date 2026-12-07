@@ -325,10 +325,6 @@ async fn submit(
         return refuse(language, &session, &query).await;
     };
     keys.email = Some(oteryn_identity::accounts::normalize_email(&input.email));
-    if let Err(e) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
-        record_password_submission(&pool, source, None).await?;
-        return Ok(e.response(language, false));
-    }
     if session.account_id().await.is_some() {
         record_password_submission(&pool, source, None).await?;
         if let Some(staff) = &staff {
@@ -336,6 +332,13 @@ async fn submit(
         }
         return signed_in_return(language, &session, target).await;
     }
+    let charge = match limiter.reserve_login(&keys).await {
+        Ok(charge) => charge,
+        Err(error) => {
+            record_password_submission(&pool, source, None).await?;
+            return Ok(error.response(language, false));
+        }
+    };
     let email = input.email.clone();
     let account = login::authenticate_authorized(&pool, input).await;
     record_password_submission(
@@ -346,6 +349,9 @@ async fn submit(
     .await?;
     let account = account.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if let Some(proof) = account {
+        if let Err(error) = limiter.accept_login_password(charge).await {
+            return Ok(error.response(language, false));
+        }
         establish(&pool, language, &session, proof, staff.as_deref(), target).await
     } else {
         record_failure(&pool).await;

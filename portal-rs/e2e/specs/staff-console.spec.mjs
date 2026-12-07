@@ -2,6 +2,7 @@ import { escapeRegex } from '../regex.mjs';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test as base, expect } from '../fixtures.mjs';
 import { password, submit } from '../helpers.mjs';
 import { confirmStaffPassword, freshTotpCode, membership, queryWith } from '../staff-rbac-helpers.mjs';
@@ -604,6 +605,12 @@ test('a two-person scheduled restart is rechecked, delivered and rendered', asyn
       await staffLogin(actorPage, lang, account, setup.connect);
       await confirmStaffPassword(actorPage, lang, account, setup.connect);
     }
+    // Make two unused codes available per actor before the scheduler's deadline starts.
+    const [{ wait_ms: wait }] = await queryWith(setup.connect, `
+      SELECT greatest(0, ((max(last_step)+1)*30-extract(epoch FROM clock_timestamp()))*1000)::float8 AS wait_ms
+      FROM account_mfa_totp WHERE account_id=ANY($1::uuid[])
+    `, [accounts]);
+    if (wait > 0) await delay(wait);
     expect(await agent.hello()).toEqual({ status: 'registered' });
 
     const operation = 'world.restart';
