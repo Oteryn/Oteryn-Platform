@@ -319,6 +319,16 @@ impl Puzzles {
             .ok_or(Error::NotFound)
     }
     pub async fn answer(&self, account: Uuid, id: Uuid, choice: u8) -> Result<Answer, Error> {
+        self.answer_with_session(account, id, choice, None).await
+    }
+
+    pub(super) async fn answer_with_session(
+        &self,
+        account: Uuid,
+        id: Uuid,
+        choice: u8,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<Answer, Error> {
         self.eligible(account).await?;
         let (mut tx, day) = self.read_day().await?;
         let definition: sqlx::types::Json<Definition> = sqlx::query_scalar(
@@ -380,6 +390,11 @@ impl Puzzles {
             if previous != i16::from(choice) {
                 return Err(Error::Conflict);
             }
+            if let Some(session) = session
+                && !session.live_in(&mut tx).await?
+            {
+                return Err(Error::Forbidden);
+            }
             tx.commit().await?;
             return Ok(Answer {
                 choice,
@@ -403,6 +418,11 @@ impl Puzzles {
                 .await?;
         if !still_today {
             return Err(Error::NotFound);
+        }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Forbidden);
         }
         tx.commit().await?;
         Ok(Answer {

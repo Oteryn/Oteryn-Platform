@@ -205,11 +205,6 @@ pub(super) async fn change(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;
-    if let Some(session) = session
-        && !session.live_in(&mut tx).await?
-    {
-        return Err(Error::NotFound);
-    }
     if admission.is_none() && typed.is_none() {
         // Registered N009 decisions can change outside the appeal workflow.
         // Take the publication fence before checking the latest revision.
@@ -246,6 +241,11 @@ pub(super) async fn change(
             },
         )
         .await?;
+    if let Some(session) = session
+        && !session.live_in(&mut tx).await?
+    {
+        return Err(Error::NotFound);
+    }
     tx.commit().await?;
     Ok(())
 }

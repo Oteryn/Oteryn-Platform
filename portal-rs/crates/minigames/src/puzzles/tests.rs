@@ -240,7 +240,7 @@ impl Database {
             State(id): State<Uuid>,
             Extension(session): Extension<BrowserSession>,
         ) -> Result<String, StatusCode> {
-            session::rotate(&session, PrivilegeChange::Login(id))
+            session::rotate(&session, PrivilegeChange::AuthorizedLogin(id, 1))
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             session

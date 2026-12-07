@@ -380,11 +380,11 @@ async fn real_identity_provider_accepts_fresh_request_step_up_and_denies_revoked
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale,email_verified_at) VALUES($1,'real-staff@example.test',$2,'active','en',now())").bind(actor).bind(password::hash("test password")?).execute(&db.pool).await?;
     let mfa = Mfa::new(db.pool.clone(), [7; 32]);
     let enrollment = mfa.enroll(actor, "test password").await?.ok_or("enroll")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let totp = totp_rs::Builder::new().with_secret(secret).build()?;
     let now = u64::try_from(OffsetDateTime::now_utc().unix_timestamp())?;
     let codes = mfa
-        .confirm(actor, "test password", &totp.generate(now))
+        .confirm(actor, "test password", &totp.generate(now).to_string())
         .await?
         .ok_or("confirm")?;
     let challenge = mfa
@@ -406,7 +406,7 @@ async fn real_identity_provider_accepts_fresh_request_step_up_and_denies_revoked
         service.step_up_for_request(&s, id, &codes[1]).await.err(),
         Some(Refusal::InvalidInput)
     );
-    let fresh = totp.generate(now + 30);
+    let fresh = totp.generate(now + 30).to_string();
     service.step_up_for_request(&s, id, &fresh).await?;
     assert_eq!(
         service

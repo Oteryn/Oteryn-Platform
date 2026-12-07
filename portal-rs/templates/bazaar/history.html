@@ -8,6 +8,7 @@
     <a class="op-link" href="/{{ lang }}/bazaar/history">{{ self.text("history-title") }}</a>
     <a class="op-link" href="/{{ lang }}/account/bazaar">{{ self.text("listings") }}</a>
   {% else %}
+    {% if self.stats_enabled() %}<a class="op-link" href="/{{ lang }}/bazaar/stats">{{ self.text("stats-market") }}</a>{% endif %}
     <a class="op-link" href="/{{ lang }}/account/bazaar/history">{{ self.text("own-title") }}</a>
   {% endif %}
 </nav>

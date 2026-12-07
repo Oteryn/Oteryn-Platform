@@ -5,7 +5,7 @@ import path from 'node:path';
 import {TOTP,Secret} from 'otpauth';
 import {expect} from './fixtures.mjs';
 import {register,login,submit,pool,csrfRejected} from './helpers.mjs';
-import {enrollMfa,query,seededStaff,staffState} from './staff-rbac-helpers.mjs';
+import {enrollMfa,query,seededStaff,staffState,sudoFields} from './staff-rbac-helpers.mjs';
 import {uuid7} from './support/bazaar-game.mjs';
 export {uuid7};
 export async function actor(browser,info,{staff=false,mfa=false,funded=false}={}) {
@@ -24,7 +24,7 @@ export async function actor(browser,info,{staff=false,mfa=false,funded=false}={}
    const [recovery]=await enrollMfa(page,lang,account);
    await login(page,lang,account);await expect(page,'seller must complete MFA').toHaveURL(/mfa\/challenge/);
    await submit(page,'main form[action$="/mfa/challenge"]',{code:recovery});
-   await page.goto(`/${lang}/account/sudo`);await submit(page,'main form',{current_password:account.password});
+   await page.goto(`/${lang}/account/sudo`);await submit(page,'main form',await sudoFields(account));
   }
   if(funded){
    await page.goto(`/${lang}/shop/coins`);const operation=await page.locator('main form[action$="/shop/coins"] [name=operation]').inputValue();

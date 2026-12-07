@@ -307,15 +307,22 @@ async fn postgres_operator_contributions_require_staff_guards()
         .bind(digest("fixture-hash"))
         .execute(&pool)
         .await?;
+        let bearer = random_token()?;
+        let csrf = random_token()?;
         sqlx::query(
-            "UPDATE web_sessions s SET data=jsonb_build_object('mfa_grant',$1::text),
-                authorization_generation=a.native_security_generation
-             FROM accounts a WHERE s.id_hash=$2 AND a.id=s.account_id",
+            "INSERT INTO web_sessions(id_hash,account_id,idle_expires_at,absolute_expires_at,
+                                      user_agent_summary,csrf_token,authorization_generation,data)
+             SELECT $1,id,now()+interval '1 hour',now()+interval '1 hour',
+                    'test',$2,native_security_generation,jsonb_build_object('mfa_grant',$4::text)
+             FROM accounts WHERE id=$3",
         )
-        .bind(grant)
         .bind(digest(&bearer))
+        .bind(&csrf)
+        .bind(actor)
+        .bind(grant)
         .execute(&pool)
         .await?;
+        let cookie = format!("{}={bearer}", oteryn_web::session::COOKIE_NAME);
         assert_eq!(
             send(puzzle_path, "staff.example.invalid", &cookie, "").await?,
             StatusCode::FORBIDDEN

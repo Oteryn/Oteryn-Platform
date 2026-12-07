@@ -464,27 +464,49 @@ async fn action<C: Collection, P: SetPayment>(
         charge_action(&s.pool, actor).await?;
         match c.op.as_str() {
             "challenge" => {
-                s.challenge(actor, parse(&c.opponent)?, parse(&c.deck)?)
-                    .await?;
+                s.challenge_with_session(
+                    actor,
+                    parse(&c.opponent)?,
+                    parse(&c.deck)?,
+                    Some(&session),
+                )
+                .await?;
             }
-            "accept" => s.accept(actor, parse(&c.id)?, parse(&c.deck)?).await?,
-            "decline" => s.decline(actor, parse(&c.id)?).await?,
+            "accept" => {
+                s.accept_with_session(actor, parse(&c.id)?, parse(&c.deck)?, Some(&session))
+                    .await?
+            }
+            "decline" => {
+                s.decline_with_session(actor, parse(&c.id)?, Some(&session))
+                    .await?
+            }
             "play" => {
-                s.play(
+                s.play_with_session(
                     actor,
                     parse(&c.id)?,
                     parse(&c.revision)?,
                     serde_json::from_str(c.action.as_deref().ok_or(Error::Invalid)?)
                         .map_err(|_| Error::Invalid)?,
+                    Some(&session),
                 )
                 .await?
             }
             "create" => {
-                s.create_tournament(actor, parse(&c.capacity)?).await?;
+                s.create_tournament_with_session(actor, parse(&c.capacity)?, Some(&session))
+                    .await?;
             }
-            "join" => s.join(actor, parse(&c.id)?, parse(&c.deck)?).await?,
-            "start" => s.start(actor, parse(&c.id)?).await?,
-            "cancel-tournament" => s.cancel_rotated_tournament(actor, parse(&c.id)?).await?,
+            "join" => {
+                s.join_with_session(actor, parse(&c.id)?, parse(&c.deck)?, Some(&session))
+                    .await?
+            }
+            "start" => {
+                s.start_with_session(actor, parse(&c.id)?, Some(&session))
+                    .await?
+            }
+            "cancel-tournament" => {
+                s.cancel_rotated_tournament(actor, parse(&c.id)?, Some(&session))
+                    .await?
+            }
             "save-deck" => {
                 let cards = [c.card1, c.card2, c.card3]
                     .into_iter()
@@ -492,17 +514,23 @@ async fn action<C: Collection, P: SetPayment>(
                     .filter(|value| !value.is_empty())
                     .map(|value| value.parse().map_err(|_| Error::Invalid))
                     .collect::<Result<Vec<_>>>()?;
-                s.save_deck(actor, c.name.as_deref().ok_or(Error::Invalid)?, &cards)
-                    .await?;
+                s.save_deck_with_session(
+                    actor,
+                    c.name.as_deref().ok_or(Error::Invalid)?,
+                    &cards,
+                    Some(&session),
+                )
+                .await?;
             }
-            "delete-deck" => s.delete_deck(actor, parse(&c.id)?).await?,
+            "delete-deck" => s.delete_deck(actor, parse(&c.id)?, Some(&session)).await?,
             "buy" => {
-                s.buy_set(
+                s.buy_set_with_session(
                     actor,
                     parse(&c.id)?,
                     parse(&c.version)?,
                     parse(&c.price)?,
                     parse(&c.request)?,
+                    Some(&session),
                 )
                 .await?
             }

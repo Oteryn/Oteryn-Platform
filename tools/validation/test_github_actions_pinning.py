@@ -22,6 +22,53 @@ class GitHubActionsPinningTests(unittest.TestCase):
                 kind, _ = pinning.classify_uses(value)
                 self.assertEqual(case["expected"], kind)
 
+    def test_same_repo_protected_main_workflow_is_inventoried(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "workflow.yml"
+            for suffix in ("yml", "yaml"):
+                with self.subTest(suffix=suffix):
+                    value = (
+                        "Oteryn/Oteryn-Platform/.github/workflows/"
+                        f"oracle-staging-deploy.{suffix}@refs/heads/main"
+                    )
+                    path.write_text(f"jobs:\n  deploy:\n    uses: {value}\n", encoding="utf-8")
+                    inventory, findings = pinning.scan_files([path], Path(tmp))
+                    self.assertEqual([], findings)
+                    self.assertEqual(
+                        [
+                            {
+                                "path": "workflow.yml",
+                                "line": 3,
+                                "uses": value,
+                                "kind": "same_repo_protected_main",
+                            }
+                        ],
+                        inventory,
+                    )
+
+    def test_protected_main_exception_does_not_accept_other_mutable_refs(self) -> None:
+        repo = "Oteryn/Oteryn-Platform"
+        workflow = ".github/workflows/deploy.yml"
+        for value in (
+            f"Other/Oteryn-Platform/{workflow}@refs/heads/main",
+            f"Oteryn/Other/{workflow}@refs/heads/main",
+            f"oteryn/Oteryn-Platform/{workflow}@refs/heads/main",
+            f"Oteryn/oteryn-platform/{workflow}@refs/heads/main",
+            f"{repo}/{workflow}@main",
+            f"{repo}/{workflow}@refs/heads/dev",
+            f"{repo}/{workflow}@refs/tags/v1",
+            f"{repo}/{workflow}@v1",
+            f"{repo}/workflows/deploy.yml@refs/heads/main",
+            f"{repo}/.github/workflows/nested/deploy.yml@refs/heads/main",
+            f"{repo}/.github/workflows/../deploy.yml@refs/heads/main",
+            f"{repo}/.github/workflows/deploy..candidate.yml@refs/heads/main",
+            f"{repo}/.github/actions/x@refs/heads/main",
+        ):
+            with self.subTest(value=value):
+                kind, error = pinning.classify_uses(value)
+                self.assertEqual("mutable", kind)
+                self.assertIsNotNone(error)
+
     def test_valid_sha_workflow_fixture_passes(self) -> None:
         inventory, findings = pinning.scan_files([FIXTURES / "valid-sha.yml"], ROOT)
         self.assertEqual([], findings)

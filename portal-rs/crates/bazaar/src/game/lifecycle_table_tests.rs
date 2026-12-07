@@ -44,8 +44,9 @@ pub(super) async fn authorize_seller(db: &BrowserFixture) {
         .unwrap();
     sqlx::query(
         "INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,
-                                  idle_expires_at,absolute_expires_at,sudo_until)
-         VALUES($1,$2,$3,'fixture',now()+interval '1 hour',now()+interval '1 day',now()+interval '15 minutes')",
+                                  idle_expires_at,absolute_expires_at,sudo_until,authorization_generation)
+         SELECT $1,id,$3,'fixture',now()+interval '1 hour',now()+interval '1 day',
+                now()+interval '15 minutes',native_security_generation FROM accounts WHERE id=$2",
     )
     .bind([1u8; 32].as_slice())
     .bind(uid("11"))

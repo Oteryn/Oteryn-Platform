@@ -2,7 +2,7 @@ import { test as base, expect } from '../fixtures.mjs';
 import { listing, uuid7 } from '../game-sim-helpers.mjs';
 import { login, mailLink, submit } from '../helpers.mjs';
 import { otherBrowser, seedAccount, seedEntity } from '../security/auth-fixtures.mjs';
-import { action, loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
+import { action, loginWithRecoveryCode, query, sudoFields } from '../staff-rbac-helpers.mjs';
 
 export { action, expect, listing, query, submit };
 export const startPrice = 100; // game-sim-helpers listing form
@@ -51,13 +51,13 @@ export const test = base.extend({
     const contexts = [];
     const signIn = async (screen, account) => {
       if (screen === page) {
-        const { recoveryCodes: [code] } = await seedEntity('account-mfa', {
+        const { recoveryCodes: [code], totpSecret } = await seedEntity('account-mfa', {
           accountId: account.id, password: account.password,
         });
         await loginWithRecoveryCode(screen, lang, account, code);
         await expect(screen).toHaveURL(`/${lang}/`);
         await screen.goto(`/${lang}/account/sudo`);
-        await submit(screen, 'main form', { current_password: account.password });
+        await submit(screen, 'main form', await sudoFields({ ...account, totpSecret }));
         await expect(screen).toHaveURL(`/${lang}/password/change`);
       } else {
         await login(screen, lang, account);

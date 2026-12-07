@@ -1,7 +1,7 @@
 import {createHash, randomBytes, randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {test, expect} from '../fixtures.mjs';
-import {seededMfaAccount, seededLogin, query} from '../staff-rbac-helpers.mjs';
+import {seededMfaAccount, seededLogin, query, sudoFields} from '../staff-rbac-helpers.mjs';
 import {csrfRejected, password, selectSignupCharacter, submit} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
 
@@ -68,9 +68,16 @@ test('staff confirm, close and reopen signup with bilingual reasons and change h
       _csrf: csrf, current_password: password(),
     });
     expect(wrongPassword.status()).toBe(422);
+    const missingTotp = await post(page.request, `${route}/confirm?lang=${lang}`, {
+      _csrf: csrf, current_password: staff.password,
+    });
+    expect(missingTotp.status()).toBe(422);
+    expect((await post(page.request, `${route}?lang=${lang}`, {
+      ...requested, _csrf: csrf, revision: String(revision.revision),
+    })).status()).toBe(403);
 
-    await initialForm.locator('[name=current_password]').fill(staff.password);
-    await initialForm.locator('button[type=submit]').click();
+    await expect(initialForm.locator('[name=totp]')).toHaveAttribute('required', '');
+    await submit(page, `form[action^="${route}/confirm"]`, await sudoFields(staff));
     await expect(page).toHaveURL(new RegExp(`/admin/registration-policy\\?lang=${lang}$`));
     const edit = page.locator(`form[action="${route}?lang=${lang}"]`);
     await expect(edit.locator('select[name=enabled]')).toBeEnabled();

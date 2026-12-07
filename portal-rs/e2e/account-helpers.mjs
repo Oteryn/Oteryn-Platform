@@ -1,3 +1,4 @@
+import {sudoFields} from './staff-rbac-helpers.mjs';
 import { escapeRegex } from './regex.mjs';
 import {randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
@@ -38,7 +39,7 @@ export async function switchPlayer(page, lang, player) {
 
 export async function sudo(page, lang, player) {
   await page.goto(`/${lang}/account/sudo`, {waitUntil: 'domcontentloaded'});
-  await submit(page, 'main form', {current_password: player.password});
+  await submit(page, 'main form', await sudoFields(player));
 }
 
 export async function post(page, target, fields, form = page.locator('main form').first()) {

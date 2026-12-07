@@ -1,6 +1,8 @@
 //! PostgreSQL fixed-window limiter. Routes opt in with `RateLimit<Policy>` and
 //! an `Extension<RateLimiter>`. Identity routes supply `Keys` from verified state.
-//! Login checks both IdentityLogin (normalized email + IP) and IdentityLoginSource.
+//! Login reserves work against the email-only and email/IP budgets before hashing.
+//! A verified password releases the email/IP reservation. The email-only and
+//! source budgets still count all admitted work.
 use crate::Language;
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Request},
@@ -24,6 +26,7 @@ use std::{
 enum Scope {
     Source,
     EmailSource,
+    Email,
     AccountSource,
     Account,
     TokenSource,
@@ -61,6 +64,7 @@ policies! {
     StaffInviteAccept, "staff-invite-accept", 12, 60, AccountSource;
     IdentityRegistration, "identity-registration", 5, 60, Source;
     IdentityLogin, "identity-login", 5, 60, EmailSource;
+    IdentityLoginIdentity, "identity-login-identity", 10, 60, Email;
     IdentityLoginSource, "identity-login-source", 20, 60, Source;
     IdentityPasswordRecovery, "identity-password-recovery", 3, 60, EmailSource;
     IdentityPasswordRecoverySource, "identity-password-recovery-source", 10, 60, Source;
@@ -113,6 +117,18 @@ pub struct Keys {
     pub credential: Option<String>,
     pub locale: Option<Language>,
 }
+
+/// A single admitted email/IP charge, tied to its original database window.
+pub struct LoginCharge {
+    hash: Vec<u8>,
+    epoch: f64,
+}
+
+impl std::fmt::Debug for LoginCharge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginCharge").finish_non_exhaustive()
+    }
+}
 impl std::fmt::Debug for Keys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Keys([redacted])")
@@ -145,7 +161,9 @@ impl Keys {
         }
         part(&mut digest, policy.name());
         match policy.scope() {
-            Scope::EmailSource => part(&mut digest, &required(&self.email)?.trim().to_lowercase()),
+            Scope::Email | Scope::EmailSource => {
+                part(&mut digest, &required(&self.email)?.trim().to_lowercase())
+            }
             Scope::Account | Scope::AccountSource => part(&mut digest, required(&self.account)?),
             Scope::TokenSource => part(&mut digest, required(&self.token)?),
             Scope::Pending | Scope::PendingSource => {
@@ -159,7 +177,7 @@ impl Keys {
         }
         if !matches!(
             policy.scope(),
-            Scope::Pending | Scope::Credential | Scope::Account
+            Scope::Email | Scope::Account | Scope::Pending | Scope::Credential
         ) {
             part(&mut digest, &self.source.to_string());
         }
@@ -290,26 +308,77 @@ impl RateLimiter {
         ) {
             check(self, NamedPolicy::IdentityAnonymousSource, keys).await?;
         }
-        let source = match policy {
+        let companion = match policy {
+            NamedPolicy::IdentityLogin => NamedPolicy::IdentityLoginIdentity,
             NamedPolicy::IdentityDataExport => NamedPolicy::IdentityDataExportSource,
             NamedPolicy::CharacterProfileUpdate => NamedPolicy::CharacterProfileUpdateSource,
             _ => return check(self, policy, keys).await,
         };
-        self.check_pair(policy, source, keys).await
+        self.check_pair(policy, companion, keys).await.map(|_| ())
+    }
+
+    pub async fn reserve_login(&self, keys: &Keys) -> Result<LoginCharge, Denial> {
+        if !self.configuration_valid {
+            return Err(Denial::Unavailable);
+        }
+        let policy = NamedPolicy::IdentityLogin;
+        let hash = keys.hash(policy)?;
+        let epoch = self
+            .check_pair(
+                policy,
+                NamedPolicy::IdentityLoginIdentity,
+                std::slice::from_ref(keys),
+            )
+            .await?;
+        Ok(LoginCharge { hash, epoch })
+    }
+
+    /// Return only this verified password's email/IP slot. A saturated window
+    /// retains its denial marker. The cross-source password-work cap is charged
+    /// even on success and cannot be reset with a known password.
+    pub async fn accept_login_password(&self, charge: LoginCharge) -> Result<(), Denial> {
+        let policy = NamedPolicy::IdentityLogin;
+        sqlx::query(
+            "WITH slot AS MATERIALIZED (
+                 SELECT limiter_name, key_hash, window_start, count
+                 FROM web_rate_limits
+                 WHERE limiter_name=$1 AND key_hash=$2
+                   AND window_start=to_timestamp(floor($3::double precision / $4) * $4)
+                   AND NOT denied
+                 FOR UPDATE
+             ), removed AS (
+                 DELETE FROM web_rate_limits AS limits USING slot
+                 WHERE (limits.limiter_name, limits.key_hash, limits.window_start) =
+                       (slot.limiter_name, slot.key_hash, slot.window_start)
+                   AND slot.count=1
+             )
+             UPDATE web_rate_limits AS limits SET count=slot.count-1 FROM slot
+             WHERE (limits.limiter_name, limits.key_hash, limits.window_start) =
+                   (slot.limiter_name, slot.key_hash, slot.window_start)
+               AND slot.count>1",
+        )
+        .bind(policy.name())
+        .bind(charge.hash)
+        .bind(charge.epoch)
+        .bind(policy.window_seconds())
+        .execute(&self.pool)
+        .await
+        .map_err(|_| self.unavailable(policy))?;
+        Ok(())
     }
 
     async fn check_pair(
         &self,
-        account: NamedPolicy,
-        source: NamedPolicy,
+        primary: NamedPolicy,
+        companion: NamedPolicy,
         keys: &[Keys],
-    ) -> Result<(), Denial> {
-        let mut account_hashes = hashes(account, keys)?;
-        let mut source_hashes = hashes(source, keys)?;
+    ) -> Result<f64, Denial> {
+        let mut primary_hashes = hashes(primary, keys)?;
+        let mut companion_hashes = hashes(companion, keys)?;
         // Lock rows in the same order for concurrent batches.
-        account_hashes.sort_unstable();
-        source_hashes.sort_unstable();
-        let failure = |_| self.unavailable(account);
+        primary_hashes.sort_unstable();
+        companion_hashes.sort_unstable();
+        let failure = |_| self.unavailable(primary);
         let mut tx = self.pool.begin().await.map_err(failure)?;
         // Both budgets use the same database instant, including at rollover.
         let epoch: f64 = sqlx::query_scalar(
@@ -318,13 +387,20 @@ impl RateLimiter {
         .fetch_one(&mut *tx)
         .await
         .map_err(failure)?;
-        for (policy, hashes) in [(account, account_hashes), (source, source_hashes)] {
+        for (policy, hashes) in [(primary, primary_hashes), (companion, companion_hashes)] {
+            let mut login_retry_after = 0;
             for hash in hashes {
                 let (count, retry_after, window_start_epoch) =
                     charge(&mut *tx, policy, &hash, Some(epoch))
                         .await
                         .map_err(|_| self.unavailable(policy))?;
                 if count > policy.limit() {
+                    if policy == NamedPolicy::IdentityLogin {
+                        // Record the saturated email/IP bucket without charging
+                        // the shared per-email budget for an already denied source.
+                        login_retry_after = login_retry_after.max(retry_after);
+                        continue;
+                    }
                     tx.rollback().await.map_err(failure)?;
                     // Refused pairs leave counters unchanged. Record the refusal
                     // on the existing key window after rolling back the charges.
@@ -342,8 +418,15 @@ impl RateLimiter {
                     return Err(Denial::Limited { retry_after });
                 }
             }
+            if login_retry_after > 0 {
+                tx.commit().await.map_err(failure)?;
+                return Err(Denial::Limited {
+                    retry_after: login_retry_after,
+                });
+            }
         }
-        tx.commit().await.map_err(failure)
+        tx.commit().await.map_err(failure)?;
+        Ok(epoch)
     }
 
     pub(crate) async fn check_recovery_submission(&self, keys: Keys) -> Result<(), Denial> {
@@ -644,6 +727,56 @@ mod proxy_configuration_tests {
         for value in ["127.0.0.1,", "192.0.2.0/24", "proxy", "1.2.3.999"] {
             assert!(TrustedProxies::parse(value).is_err());
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod password_work_budget_tests {
+    use super::*;
+
+    #[test]
+    fn password_work_budget_key_is_normalized_and_source_independent() -> Result<(), Denial> {
+        let mut first = Keys::source(IpAddr::from([192, 0, 2, 1]));
+        first.email = Some(" Person@Example.invalid ".into());
+        let mut second = Keys::source(IpAddr::from([192, 0, 2, 2]));
+        second.email = Some("person@example.invalid".into());
+
+        let policy = NamedPolicy::IdentityLoginIdentity;
+        let key = first.hash(policy)?;
+        assert_eq!(key, second.hash(policy)?);
+        assert_ne!(
+            first.hash(NamedPolicy::IdentityLogin)?,
+            second.hash(NamedPolicy::IdentityLogin)?
+        );
+
+        second.email = Some("other@example.invalid".into());
+        assert_ne!(key, second.hash(policy)?);
+        Ok(())
+    }
+
+    #[test]
+    fn password_work_budget_key_refuses_missing_or_blank_identity() {
+        let mut keys = Keys::source(IpAddr::from([192, 0, 2, 1]));
+        let policy = NamedPolicy::IdentityLoginIdentity;
+        assert_eq!(keys.hash(policy), Err(Denial::BadInput));
+
+        keys.email = Some(" ".into());
+        assert_eq!(keys.hash(policy), Err(Denial::BadInput));
+    }
+
+    #[tokio::test]
+    async fn password_work_budget_refuses_when_state_is_unavailable() -> Result<(), sqlx::Error> {
+        let pool = PgPool::connect_lazy("postgres://localhost/unused")?;
+        pool.close().await;
+        let limiter = RateLimiter::new(pool);
+        let mut keys = Keys::source(IpAddr::from([192, 0, 2, 1]));
+        keys.email = Some("person@example.invalid".into());
+
+        assert_eq!(
+            limiter.check(NamedPolicy::IdentityLogin, &[keys]).await,
+            Err(Denial::Unavailable)
+        );
         Ok(())
     }
 }

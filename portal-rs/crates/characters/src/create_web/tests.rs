@@ -183,6 +183,7 @@ struct Session(Arc<Mutex<BrowserContext>>);
 fn app(pool: PgPool, settings: Settings, account: Option<Uuid>) -> (Router, Session) {
     let session = Session(Arc::new(Mutex::new(BrowserContext {
         account_id: account,
+        session_hash: account.map(|account| session_hash(account).to_vec()),
         csrf_token: CSRF.into(),
         flash: None,
     })));
@@ -281,6 +282,7 @@ impl Database {
             .connect(&url)
             .await?;
         for migration in [
+            include_str!("../../../../migrations/20261105144852_t02_web_sessions.sql"),
             include_str!("../../../../migrations/20261105155256_t03_accounts.sql"),
             include_str!(
                 "../../../../migrations/20261105220209_accounts_native_security_generation.sql"
@@ -294,6 +296,9 @@ impl Database {
         ] {
             sqlx::raw_sql(migration).execute(&pool).await?;
         }
+        sqlx::query("ALTER TABLE web_sessions ADD COLUMN authorization_generation bigint")
+            .execute(&pool)
+            .await?;
         Ok(Some(Self {
             pool,
             admin,
@@ -302,7 +307,9 @@ impl Database {
     }
     async fn account(&self, status: &str) -> Result<Uuid, sqlx::Error> {
         let mut conn = self.pool.acquire().await?;
-        insert_account(&mut conn, Uuid::now_v7(), status).await
+        let account = insert_account(&mut conn, Uuid::now_v7(), status).await?;
+        insert_session(&mut conn, account).await?;
+        Ok(account)
     }
     async fn world(&self) -> Result<Uuid, sqlx::Error> {
         let id = Uuid::now_v7();
@@ -332,6 +339,29 @@ async fn insert_account(
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only',$3,'en')").bind(id).bind(format!("{id}@example.invalid")).bind(status).execute(conn).await?;
     Ok(id)
 }
+fn session_hash(account: Uuid) -> [u8; 32] {
+    let mut hash = [0; 32];
+    hash[..16].copy_from_slice(account.as_bytes());
+    hash
+}
+
+async fn insert_session(conn: &mut sqlx::PgConnection, account: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO web_sessions
+            (id_hash, account_id, authorization_generation, csrf_token,
+             user_agent_summary, idle_expires_at, absolute_expires_at)
+         SELECT $1, id, native_security_generation, $2, 'test',
+                clock_timestamp() + interval '1 hour', clock_timestamp() + interval '1 day'
+         FROM accounts WHERE id=$3",
+    )
+    .bind(session_hash(account).as_slice())
+    .bind(CSRF)
+    .bind(account)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 fn input(world: Uuid) -> Submission {
     Submission {
         id: Uuid::now_v7(),
@@ -416,7 +446,13 @@ async fn db_caller_transaction_controls_pending_account_creation_and_replay() ->
         Err(Error::Denied)
     ));
     tx.commit().await?;
-    assert_eq!(service.submit(account, input).await?, operation);
+    insert_session(&mut *db.pool.acquire().await?, account).await?;
+    assert_eq!(
+        service
+            .submit(account, &session_hash(account), input)
+            .await?,
+        operation
+    );
     assert_eq!(service.status(account, operation).await?, Outcome::Pending);
     let counts: (i64, i32) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM character_commands WHERE account_id=$1), requests
@@ -439,9 +475,10 @@ async fn db_success_concurrent_replay_and_changed_intent_conflict() -> TestResul
     let world = db.world().await?;
     let service = Creation::new(db.pool.clone(), settings());
     let input = input(world);
+    let hash = session_hash(account);
     let (a, b) = tokio::join!(
-        service.submit(account, input.clone()),
-        service.submit(account, input.clone())
+        service.submit(account, &hash, input.clone()),
+        service.submit(account, &hash, input.clone())
     );
     let operation = a?;
     assert_eq!(operation, b?);
@@ -451,7 +488,9 @@ async fn db_success_concurrent_replay_and_changed_intent_conflict() -> TestResul
         ..input.clone()
     };
     assert!(matches!(
-        service.submit(account, duplicate).await,
+        service
+            .submit(account, &session_hash(account), duplicate)
+            .await,
         Err(Error::Duplicate)
     ));
     let raw: String = sqlx::query_scalar("SELECT intent_json FROM character_commands WHERE id=$1")
@@ -462,13 +501,23 @@ async fn db_success_concurrent_replay_and_changed_intent_conflict() -> TestResul
     assert!(raw.contains(&account.to_string()));
     sqlx::query("INSERT INTO reserved_names(name,expires_at) VALUES ('aldric stone',now()+interval '6 months')").execute(&db.pool).await?;
     for _ in 0..12 {
-        assert_eq!(service.submit(account, input.clone()).await?, operation);
+        assert_eq!(
+            service
+                .submit(account, &session_hash(account), input.clone())
+                .await?,
+            operation
+        );
     }
     sqlx::query("DELETE FROM world_status WHERE id=$1")
         .bind(world)
         .execute(&db.pool)
         .await?;
-    assert_eq!(service.submit(account, input.clone()).await?, operation);
+    assert_eq!(
+        service
+            .submit(account, &session_hash(account), input.clone())
+            .await?,
+        operation
+    );
     let mut vocation = input.clone();
     vocation.vocation = crate::commands::Vocation::Monk;
     let mut sex = input.clone();
@@ -477,7 +526,9 @@ async fn db_success_concurrent_replay_and_changed_intent_conflict() -> TestResul
     changed.name = "Another Name".into();
     for changed in [changed, vocation, sex] {
         assert!(matches!(
-            service.submit(account, changed).await,
+            service
+                .submit(account, &session_hash(account), changed)
+                .await,
             Err(Error::SubmissionConflict)
         ));
     }
@@ -502,28 +553,39 @@ async fn db_refuses_ineligible_unknown_bad_world_and_reserved_names() -> TestRes
     for status in ["suspended", "closed"] {
         let account = db.account(status).await?;
         assert!(matches!(
-            service.submit(account, input(world)).await,
+            service
+                .submit(account, &session_hash(account), input(world))
+                .await,
             Err(Error::Denied)
         ));
     }
     assert!(matches!(
-        service.submit(Uuid::now_v7(), input(world)).await,
+        service.submit(Uuid::now_v7(), &[0; 32], input(world)).await,
         Err(Error::Denied)
     ));
     let account = db.account("pending_verification").await?;
     assert!(matches!(
-        service.submit(account, input(Uuid::now_v7())).await,
+        service
+            .submit(account, &session_hash(account), input(Uuid::now_v7()))
+            .await,
         Err(Error::Invalid)
     ));
     sqlx::query("INSERT INTO reserved_names(name,expires_at) VALUES ('aldric stone',now()+interval '6 months')").execute(&db.pool).await?;
     assert!(matches!(
-        service.submit(account, input(world)).await,
+        service
+            .submit(account, &session_hash(account), input(world))
+            .await,
         Err(Error::Reserved)
     ));
     sqlx::query("UPDATE reserved_names SET expires_at=now()-interval '1 second'")
         .execute(&db.pool)
         .await?;
-    assert!(service.submit(account, input(world)).await.is_ok());
+    assert!(
+        service
+            .submit(account, &session_hash(account), input(world))
+            .await
+            .is_ok()
+    );
     db.close().await
 }
 #[tokio::test]
@@ -721,7 +783,9 @@ async fn db_receipts_decide_outcome_and_expiry_alone_stays_pending() -> TestResu
     let account = db.account("active").await?;
     let world = db.world().await?;
     let service = Creation::new(db.pool.clone(), settings());
-    let operation = service.submit(account, input(world)).await?;
+    let operation = service
+        .submit(account, &session_hash(account), input(world))
+        .await?;
     sqlx::query("UPDATE character_commands SET created_at=now()-interval '1 day'")
         .execute(&db.pool)
         .await?;
@@ -784,7 +848,9 @@ async fn db_receipts_decide_outcome_and_expiry_alone_stays_pending() -> TestResu
         service.status(other, operation).await,
         Err(Error::NotFound)
     ));
-    let rejected = service.submit(account, input(world)).await?;
+    let rejected = service
+        .submit(account, &session_hash(account), input(world))
+        .await?;
     let receipt = include_str!("../commands/fixtures/rejected-receipt.json").replace(
         "0192a000-0000-7000-8000-000000000001",
         &rejected.to_string(),
@@ -817,7 +883,7 @@ async fn db_create_sheds_held_issuer_lock_and_retains_admission_charge() -> Test
     let submission = input(world);
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        service.submit(account, submission.clone()),
+        service.submit(account, &session_hash(account), submission.clone()),
     )
     .await?;
     assert!(matches!(result, Err(Error::Unavailable)), "{result:?}");
@@ -830,7 +896,9 @@ async fn db_create_sheds_held_issuer_lock_and_retains_admission_charge() -> Test
     .await?;
     assert_eq!(counts, (0, 1));
     blocker.rollback().await?;
-    service.submit(account, submission).await?;
+    service
+        .submit(account, &session_hash(account), submission)
+        .await?;
     db.close().await
 }
 
@@ -861,7 +929,9 @@ async fn db_all_pool_connections_can_submit_concurrently() -> TestResult {
     for account in accounts {
         let service = Creation::new(db.pool.clone(), settings());
         submissions.push(tokio::spawn(async move {
-            service.submit(account, input(world)).await
+            service
+                .submit(account, &session_hash(account), input(world))
+                .await
         }));
     }
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1088,5 +1158,102 @@ async fn suggestion_get_preserves_pending_form() -> TestResult {
         .ok_or("missing saved form")?;
     assert_eq!(serde_json::to_value(actual)?, serde_json::to_value(saved)?);
     assert_eq!(response.status(), StatusCode::OK);
+    db.close().await
+}
+
+#[tokio::test]
+async fn browser_session_bad_submission_is_rejected_before_database_access() -> TestResult {
+    let pool = PgPoolOptions::new().connect_lazy("postgres://localhost/unused")?;
+    let (app, session) = app(pool, settings(), Some(Uuid::now_v7()));
+    let response = app
+        .oneshot(post("123", Uuid::now_v7(), Uuid::now_v7(), CSRF))
+        .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()["location"], "/en/account/characters/new");
+    assert_eq!(
+        session
+            .0
+            .lock()
+            .await
+            .flash
+            .as_ref()
+            .map(|flash| flash.error.as_str()),
+        Some("name-invalid")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn db_browser_session_revoked_during_issuer_wait_rolls_back_creation() -> TestResult {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let Some(db) = Database::new().await? else {
+        return Ok(());
+    };
+    let account = db.account("active").await?;
+    let world = db.world().await?;
+    let submission = Uuid::now_v7();
+    let (app, session) = app(db.pool.clone(), settings(), Some(account));
+
+    let mut blocker = db.admin.begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(22005160000)")
+        .execute(&mut *blocker)
+        .await?;
+    let request = tokio::spawn(app.clone().oneshot(post("Aldric", world, submission, CSRF)));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE application_name=$1 AND $2=ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(&db.schema)
+            .bind(blocker_pid)
+            .fetch_one(&db.admin)
+            .await?;
+            if waiting {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    sqlx::query("DELETE FROM web_sessions WHERE id_hash=$1")
+        .bind(session_hash(account).as_slice())
+        .execute(&db.pool)
+        .await?;
+    blocker.commit().await?;
+    let response = request.await??;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()["location"], "/en/account/characters/new");
+    let flash = session.0.lock().await.flash.clone();
+    assert_eq!(
+        flash.as_ref().map(|flash| flash.error.as_str()),
+        Some("denied")
+    );
+    let counts: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM character_commands WHERE account_id=$1),
+                (SELECT count(*) FROM character_create_web_limits WHERE account_id=$1)",
+    )
+    .bind(account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(counts, (0, 0));
+
+    insert_session(&mut *db.pool.acquire().await?, account).await?;
+    let response = app.oneshot(post("Aldric", world, submission, CSRF)).await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert!(
+        response.headers()["location"]
+            .to_str()?
+            .starts_with("/en/account/characters/requests/")
+    );
+    let commands: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM character_commands WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(commands, 1);
     db.close().await
 }

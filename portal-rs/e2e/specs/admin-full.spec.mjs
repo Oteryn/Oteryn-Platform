@@ -2,7 +2,7 @@ import { staffLogin } from '../staff-login.mjs';
 import * as OTPAuth from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, login, submit, waitForLoginBudget } from '../helpers.mjs';
-import { confirmStaffPassword, loginWithRecoveryCode, query, rolePage } from '../staff-rbac-helpers.mjs';
+import { confirmStaffPassword, freshTotpCode, loginWithRecoveryCode, query, rolePage } from '../staff-rbac-helpers.mjs';
 import { withSoleRoleHolder } from '../staff-fixture-database.mjs';
 import { accountRoles, adminContext, builtInPermissions, expectAuditEntry, permissionCatalog, postAdmin, roleAction, roleAudit, seedAdminAccount, seedAdminMfa } from '../admin-helpers.mjs';
 
@@ -25,17 +25,16 @@ const panelHeading = { pl: 'Panel zespołu', en: 'Staff panel' };
 async function enrollAndSignIn(page, lang, account) {
   await page.goto(`/${lang}/mfa`);
   await submit(page, 'form[action$="/mfa/enroll"]', { password: account.password });
+  account.totpSecret = (await page.locator('main .op-prose').innerText()).trim();
   const totp = new OTPAuth.TOTP({
-    secret: await page.locator('main .op-prose').innerText(), algorithm: 'SHA1', digits: 6, period: 30,
+    secret: account.totpSecret, algorithm: 'SHA1', digits: 6, period: 30,
   });
-  const enrollmentCounter = totp.counter();
   await submit(page, 'form[action$="/mfa/confirm"]', { password: account.password, code: totp.generate() });
   const recovery = page.locator('textarea[readonly]').first();
   await expect(recovery).toBeVisible();
   const code = await recovery.inputValue();
   await loginWithRecoveryCode(page, lang, account, code);
   await expect(page).not.toHaveURL(/mfa\/challenge/);
-  return { totp, enrollmentCounter };
 }
 
 let manager;
@@ -66,9 +65,9 @@ test.beforeEach(async ({ browser }, info) => {
   await login(page, lang, account);
   expect((await page.goto('/admin')).status()).toBe(403);
   await expect(page.getByRole('heading', { name: mfaHeading[lang], exact: true })).toBeVisible();
-  const { totp, enrollmentCounter } = await enrollAndSignIn(page, lang, account);
-  Object.assign(manager, { totp, enrollmentCounter });
-  await confirmStaffPassword(page, lang, account.password);
+  await enrollAndSignIn(page, lang, account);
+  Object.assign(manager, { totpSecret: account.totpSecret });
+  await confirmStaffPassword(page, lang, account);
 });
 
 test.afterAll(async () => {
@@ -690,8 +689,7 @@ test('control step-up validates request binding and consumes a fresh TOTP', asyn
   expect((await postAdmin(staff, `${review}/${request}`, { _csrf: token })).status()).toBe(404);
 
   await staff.goto(scoped);
-  await expect.poll(() => manager.totp.counter(), { timeout: 35_000 }).toBeGreaterThan(manager.enrollmentCounter);
-  const code = manager.totp.generate();
+  const code = await freshTotpCode(manager);
   await staff.getByLabel(codeLabel).fill(code);
   const [success] = await Promise.all([staff.waitForNavigation(), staff.locator('main button').click()]);
   expect(success.status()).toBe(200);
@@ -722,7 +720,7 @@ test('roles pagination follows the cursor and keeps later roles actionable', asy
   );
   try {
     const last = [...records].sort((a, b) => a.id.localeCompare(b.id)).at(-1);
-    await confirmStaffPassword(staff, lang, manager.password);
+    await confirmStaffPassword(staff, lang, manager);
     await staff.goto('/admin/roles');
     await expect(staff.locator(`select[name=role] option[value="${last.id}"]`)).toHaveCount(0);
     const next = staff.getByRole('link', { name: lang === 'pl' ? 'Następna strona' : 'Next page', exact: true });

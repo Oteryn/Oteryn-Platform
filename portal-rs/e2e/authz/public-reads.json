@@ -955,6 +955,27 @@
   },
   {
     "method": "GET",
+    "path": "/{lang}/bazaar/stats",
+    "target": "/{lang}/bazaar/stats?world=019a541b-a000-7000-8000-000000000001",
+    "status": 200,
+    "source": "crates/bazaar/src/stats_http.rs:19"
+  },
+  {
+    "method": "GET",
+    "path": "/{lang}/bazaar/stats/compare",
+    "target": "/{lang}/bazaar/stats/compare?left=019a541b-a000-7000-8000-000000000001&right=019a541b-a000-7000-8000-000000000002",
+    "status": 200,
+    "source": "crates/bazaar/src/stats_http.rs:21"
+  },
+  {
+    "method": "GET",
+    "path": "/{lang}/bazaar/stats/estimate",
+    "target": "/{lang}/bazaar/stats/estimate?listing=019a541b-a000-7000-8000-000000000001",
+    "status": 200,
+    "source": "crates/bazaar/src/stats_http.rs:20"
+  },
+  {
+    "method": "GET",
     "path": "/{lang}/characters",
     "target": "/{lang}/characters",
     "status": 200,

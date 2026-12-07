@@ -1,4 +1,4 @@
-import {confirmStaffPassword} from '../staff-rbac-helpers.mjs';
+import {confirmStaffPassword, sudoFields} from '../staff-rbac-helpers.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -7,7 +7,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { TOTP } from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import { login, logout, mailLink, password, pool, seedPasswordRange, selectSignupCharacter, submit, waitForLoginBudget } from '../helpers.mjs';
-import { action, enrollMfa, query, rolePage, seededStaff } from '../staff-rbac-helpers.mjs';
+import { action, enrollMfa, freshTotpCode, query, rolePage, seededStaff } from '../staff-rbac-helpers.mjs';
 import { escapeRegex } from '../regex.mjs';
 import { removeItemRestrictionFixture, uuid7 } from '../game-sim-helpers.mjs';
 import { paidTopup } from '../staff-commerce-helpers.mjs';
@@ -2436,7 +2436,7 @@ test('staff roles create, edit, grant and revoke only under admin.roles.manage',
   };
   try {
     const manager = await seededPlayer(page, lang, 'security_admin');
-    await confirmStaffPassword(page, lang, manager.password);
+    await confirmStaffPassword(page, lang, manager);
     const target = await open();
     const editor = await open('content_editor');
     const player = await open();
@@ -2585,9 +2585,9 @@ for (const [prefix, changeMethod] of [
         }
         return { form, url };
       };
-      const sudoFields = { current_password: owner.password };
+      const sudoValues = await sudoFields(owner);
       const sudoInput = await verifyRefusals({
-        path: sudo, alias: `${prefixPath}/account/sudo`, method: 'POST', values: sudoFields, baseline: first,
+        path: sudo, alias: `${prefixPath}/account/sudo`, method: 'POST', values: sudoValues, baseline: first,
         samples: [
           { name: 'empty current password', patch: { current_password: '' } },
           { name: 'overlong current password', patch: { current_password: 'x'.repeat(1025) } },
@@ -2596,7 +2596,7 @@ for (const [prefix, changeMethod] of [
         ],
       });
       await useFormMethod(page, sudoInput.form.url, 'POST',
-        () => submit(page, formSelector, sudoFields), sudoInput.url);
+        async () => submit(page, formSelector, await sudoFields(owner)), sudoInput.url);
       await expect(page).toHaveURL(new URL(change, sudoInput.url).href);
       const elevated = await snapshot();
       expect(elevated.events).toEqual(['sudo_confirmed']);
@@ -2817,7 +2817,7 @@ test('account termination queues once and a fresh owner session cancels the pend
     }
     const sudo = async (screen, account) => {
       expect((await screen.goto(`/${lang}/account/sudo`)).status()).toBe(200);
-      await submit(screen, formSelector, { current_password: account.password });
+      await submit(screen, formSelector, await sudoFields(account));
       await expect(screen).toHaveURL(new RegExp(`/${lang}/password/change$`));
       expect((await screen.goto(path)).status()).toBe(200);
     };
@@ -3732,9 +3732,25 @@ for (const prefix of ['locale', 'unprefixed']) {
         }
       };
       let createsCharacter = false;
+      // Keep the first verification job queued so the resend can reuse its bearer.
+      // The resend's own mail is still sent through the real worker.
+      const deliveryHold = `hold_verification_${randomUUID().replaceAll('-', '')}`;
       if (renderedChallenge !== challenge) await page.route(renderedChallenge, rewriteChallenge);
       await page.route(form.url, registration);
       try {
+        await query(`
+          CREATE FUNCTION ${deliveryHold}() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            IF NEW.kind = 'email.verify' AND EXISTS (
+              SELECT 1 FROM accounts WHERE id::text=NEW.payload->>'account_id' AND email='${email}'
+            ) THEN
+              NEW.run_after := 'infinity';
+            END IF;
+            RETURN NEW;
+          END;
+          $$`);
+        await query(`CREATE TRIGGER ${deliveryHold} BEFORE INSERT ON outbox
+          FOR EACH ROW EXECUTE FUNCTION ${deliveryHold}()`);
         const issuance = page.waitForResponse(response =>
           new URL(response.url()).pathname.endsWith('/register/abuse/challenge') && response.request().method() === 'POST'
         );
@@ -3744,6 +3760,7 @@ for (const prefix of ['locale', 'unprefixed']) {
         expect((await issuance).status()).toBe(200);
         await expect(page).toHaveURL(new RegExp(`/${lang}/register/check-inbox$`), { timeout: 270_000 });
       } finally {
+        await query(`DROP FUNCTION IF EXISTS ${deliveryHold}() CASCADE`);
         await page.unroute(form.url, registration);
         await page.unroute(renderedChallenge, rewriteChallenge);
       }
@@ -3963,12 +3980,7 @@ test('admin control step-up consumes one TOTP and approval requires an accepted 
       { name: 'wrong type', patch: { code: 'abcdef' } },
       { name: 'one digit below the boundary', patch: { code: '00000' } },
     ] });
-    const available = async () => query(
-      "SELECT last_step < floor(extract(epoch FROM clock_timestamp())/30)::bigint AS ready FROM account_mfa_totp WHERE account_id=$1",
-      [staff.id],
-    );
-    await expect.poll(available, { timeout: 35_000 }).toEqual([{ ready: true }]);
-    const code = totp.generate();
+    const code = await freshTotpCode({ ...staff, totpSecret: totp.secret.base32 });
     const result = page.waitForResponse(response => response.url() === ready.url && response.request().method() === 'POST');
     await submit(page, formSelector, { code });
     expect((await result).status()).toBe(200);
@@ -5227,7 +5239,7 @@ for (const kind of ['character', 'item']) {
         await signInWithRecoveryCode(screen, lang, account, code);
       }
       expect((await screen.goto(`/${lang}/account/sudo`)).status()).toBe(200);
-      await submit(screen, formSelector, { current_password: account.password });
+      await submit(screen, formSelector, await sudoFields(account));
       await expect(screen).toHaveURL(new RegExp(`/${lang}/password/change$`));
     };
     try {
@@ -5692,7 +5704,7 @@ test('Bazaar coin bid and seller controls apply one hold, one resume and one Gam
     }
     const offer = async () => {
       expect((await page.goto(`/${lang}/account/sudo`)).status()).toBe(200);
-      await submit(page, formSelector, { current_password: seller.password });
+      await submit(page, formSelector, await sudoFields(seller));
       await expect(page).toHaveURL(new RegExp(`/${lang}/password/change$`));
       return createBazaarListing(
         { page, id: seller.id }, { page: buyer.screen, id: buyer.actor.id }, lang, 'item',
@@ -5748,7 +5760,7 @@ test('Bazaar coin bid and seller controls apply one hold, one resume and one Gam
     await signInWithRecoveryCode(page, lang, seller, backups[1]);
     await expect(page).toHaveURL(new RegExp(`/${lang}/$`));
     expect((await page.goto(`/${lang}/account/sudo`)).status()).toBe(200);
-    await submit(page, formSelector, { current_password: seller.password });
+    await submit(page, formSelector, await sudoFields(seller));
     expect((await page.goto(second.url)).status()).toBe(200);
     const control = 'main form[action$="/control"]';
     const controlState = async () => ({
@@ -5841,7 +5853,7 @@ test('Bazaar report admits healthy foreign players while promotion refuses unava
     const unrelated = await open('content_editor');
     const admin = await open('platform_admin');
     await page.goto(`/${lang}/account/sudo`);
-    await submit(page, formSelector, { current_password: seller.password });
+    await submit(page, formSelector, await sudoFields(seller));
     const lot = await createBazaarListing({ page, id: seller.id }, { page: buyer.screen, id: buyer.actor.id }, lang);
     await page.goto(`/${lang}/account/privacy`);
     const sellerToken = (await prepare(page, formSelector)).fields._csrf;
@@ -5964,7 +5976,7 @@ test('a Gold bid reserves exactly one amount in the fake Game bank', async ({ pa
     await expect(page).toHaveURL(new RegExp(`/${lang}/$`));
     const [buyer, editor] = await foreignActors(browser, info.project, lang, contexts, 'content_editor');
     await page.goto(`/${lang}/account/sudo`);
-    await submit(page, formSelector, { current_password: seller.password });
+    await submit(page, formSelector, await sudoFields(seller));
     const lot = await createBazaarListing({ page, id: seller.id }, { page: buyer.screen, id: buyer.account.id }, lang, 'item', 'GOLD');
     await page.goto(`/${lang}/account/privacy`);
     const { fields } = await prepare(page, formSelector);
@@ -6095,7 +6107,7 @@ test('staff Bazaar forms commit review, restriction and compensated invalidation
     const requester = await authorize();
     const reviewer = await authorize();
     await page.goto(`/${lang}/account/sudo`);
-    await submit(page, formSelector, { current_password: seller.password });
+    await submit(page, formSelector, await sudoFields(seller));
     const lot = await createBazaarListing({ page, id: seller.id }, { page: player.screen, id: player.account.id }, lang);
     const panel = `/admin/${lang}/bazaar`;
     const form = action => `main form:has([name=action][value=${action}])`;

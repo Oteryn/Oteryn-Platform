@@ -15,12 +15,12 @@ env:
   PORTAL_TEST_DATABASE_URL: postgres://portal:portal-ci-only@127.0.0.1:5432/portal_test
   # Test shards, balanced on measured test time: `cargo test` runs one test binary at a time, so a
   # shard lasts about as long as the sum of its packages' binaries (merge-group run of 2026-11-22:
-  # bazaar ~490 s, portal ~435 s, admin ~285 s, gateway ~250 s, identity ~235 s, playerdata ~175 s,
+  # bazaar ~490 s, admin ~285 s, gateway ~250 s, identity ~235 s, playerdata ~175 s,
   # community ~170 s, store ~160 s, gameauth ~105 s). Shard 6 is every other workspace package, so
   # a new crate always runs somewhere.
   PORTAL_SHARD_1: oteryn-bazaar oteryn-wallet
-  PORTAL_SHARD_2: oteryn-portal oteryn-content
-  PORTAL_SHARD_3: oteryn-admin oteryn-playerdata
+  PORTAL_SHARD_2: oteryn-portal
+  PORTAL_SHARD_3: oteryn-admin
   PORTAL_SHARD_4: oteryn-gateway oteryn-identity
   PORTAL_SHARD_5: oteryn-community oteryn-store oteryn-gameauth
   # Split out of shard 6 (run of 2026-12-03: payments ~310 s, support ~155 s, wiki ~105 s).
@@ -29,6 +29,15 @@ env:
   # took ~1160 s, ~910 s of it in game::authority_tests. Shard 8 runs exactly those lib tests and
   # shard 1 skips them, so every bazaar and wallet test still runs once.
   PORTAL_SHARD_8_FILTER: game::authority_tests
+  # Shard 3 (admin + playerdata) hit its 30 min limit on a PR and took 29.5 min on main (2026-12-07):
+  # the admin lib binary took ~950-1040 s, so playerdata moved to shard 9 (~584 s total).
+  # Shard 2 took 1155-1768 s on main and was cancelled at 1815 s on a PR (~450 s build).
+  # Shard 9 also takes content (~386 s) from shard 2.
+  PORTAL_SHARD_9: oteryn-playerdata oteryn-content
+  # Shard 10 takes ~2470 summed test-seconds from the portal bin (local PostgreSQL 18.6, 4 threads):
+  # coin_purchases ~507 s, game_routes ~395 s, seed ~363 s, game_login ~351 s, audit_l9_tests ~316 s,
+  # mfa_http ~283 s and reset_http ~254 s. Shard 2 runs the rest of the portal package.
+  PORTAL_SHARD_10_FILTER: 'coin_purchases:: game_routes:: seed:: game_login:: audit_l9_tests:: mfa_http:: reset_http::'
 
 concurrency:
   group: portal-rs-ci-${{ github.event.pull_request.number || github.sha }}
@@ -43,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     defaults:
       run:
         working-directory: portal-rs
@@ -83,13 +92,20 @@ jobs:
             1)
               read -ra packages <<< "$PORTAL_SHARD_1"; args=(); for p in "${packages[@]}"; do args+=(-p "$p"); done
               args+=(-- --skip "$PORTAL_SHARD_8_FILTER") ;;
-            [2-5]|7)
+            2)
+              read -ra filters <<< "$PORTAL_SHARD_10_FILTER"
+              args=(-p "$PORTAL_SHARD_2" --)
+              for filter in "${filters[@]}"; do args+=(--skip "$filter"); done ;;
+            [3-5]|7|9)
               list="PORTAL_SHARD_$SHARD"
               read -ra packages <<< "${!list}"; args=(); for p in "${packages[@]}"; do args+=(-p "$p"); done ;;
             8)
               args=(-p oteryn-bazaar --lib -- "$PORTAL_SHARD_8_FILTER") ;;
+            10)
+              read -ra filters <<< "$PORTAL_SHARD_10_FILTER"
+              args=(-p oteryn-portal --bin oteryn-portal -- "${filters[@]}") ;;
             6)
-              read -ra packages <<< "$PORTAL_SHARD_1 $PORTAL_SHARD_2 $PORTAL_SHARD_3 $PORTAL_SHARD_4 $PORTAL_SHARD_5 $PORTAL_SHARD_7"
+              read -ra packages <<< "$PORTAL_SHARD_1 $PORTAL_SHARD_2 $PORTAL_SHARD_3 $PORTAL_SHARD_4 $PORTAL_SHARD_5 $PORTAL_SHARD_7 $PORTAL_SHARD_9"
               args=(--workspace); for p in "${packages[@]}"; do args+=(--exclude "$p"); done ;;
             *) echo "unknown shard $SHARD" >&2; exit 1 ;;
           esac

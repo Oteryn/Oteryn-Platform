@@ -1,11 +1,11 @@
 import { escapeRegex } from '../regex.mjs';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
-import { TOTP } from 'otpauth';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test as base, expect } from '../fixtures.mjs';
 import { password, submit } from '../helpers.mjs';
-import { confirmStaffPassword, membership, queryWith } from '../staff-rbac-helpers.mjs';
+import { confirmStaffPassword, freshTotpCode, membership, queryWith } from '../staff-rbac-helpers.mjs';
 import { fixtureDatabasePool } from '../local-database.mjs';
 import { trustHarnessCa } from '../trust.mjs';
 import {
@@ -177,7 +177,7 @@ test('staff console forms use the authenticated Admin Agent channel', async ({ p
     );
     expect(granted).toEqual([{account_id: admin.accountId}, {account_id: admin.accountId}]);
     await staffLogin(managerPage, lang, admin, setup.connect);
-    await confirmStaffPassword(managerPage, lang, admin.password);
+    await confirmStaffPassword(managerPage, lang, admin, setup.connect);
     const roles = await queryWith(setup.connect, "SELECT id,key FROM roles WHERE key IN ('game_support','support')");
     await membership(managerPage, actor, roles.find(role => role.key === 'game_support').id, 'grant', setup.connect);
     await membership(managerPage, support.accountId, roles.find(role => role.key === 'support').id, 'grant', setup.connect);
@@ -574,14 +574,18 @@ test('World operator sees qualified daily boosts, history and raids', async ({ p
   }
 });
 
-async function commandStepUp(page, account, detail) {
+async function commandStepUp(page, account, detail, connect) {
   await page.locator('a[href^="/console/commands/step-up?"]').click();
-  const totp = new TOTP({ secret: account.totpSecret });
-  const checked = await navigation(page, () => submit(page, 'main form', { code: totp.generate() }), 'POST');
+  const code = await freshTotpCode(account, connect);
+  const checked = await navigation(page, () => submit(page, 'main form', { code }), 'POST');
   expect(checked.status()).toBe(200);
-  // TOTP step-up clears sudo on rotation. Confirm the password on the new session.
-  await confirmStaffPassword(page, new URL(detail).searchParams.get('lang'), account.password);
+  // TOTP step-up clears sudo on rotation. Confirm the command receipt with another code.
   expect((await page.goto(detail)).status()).toBe(200);
+  const sudo = 'main form[action*="/sudo?"]';
+  const totp = await freshTotpCode(account, connect);
+  const confirmed = await navigation(page, () => submit(page, sudo, { password: account.password, totp }), 'POST');
+  expect(confirmed.status()).toBe(303);
+  await expect(page).toHaveURL(detail);
 }
 
 test('a two-person scheduled restart is rechecked, delivered and rendered', async ({ page, staffHarness: setup }, info) => {
@@ -599,8 +603,14 @@ test('a two-person scheduled restart is rechecked, delivered and rendered', asyn
       WHERE a.id=ANY($1::uuid[]) AND r.key='game_operator'`, [[requester.accountId, reviewer.accountId]]);
     for (const [actorPage, account] of [[page, requester], [reviewerPage, reviewer]]) {
       await staffLogin(actorPage, lang, account, setup.connect);
-      await confirmStaffPassword(actorPage, lang, account.password);
+      await confirmStaffPassword(actorPage, lang, account, setup.connect);
     }
+    // Make two unused codes available per actor before the scheduler's deadline starts.
+    const [{ wait_ms: wait }] = await queryWith(setup.connect, `
+      SELECT greatest(0, ((max(last_step)+1)*30-extract(epoch FROM clock_timestamp()))*1000)::float8 AS wait_ms
+      FROM account_mfa_totp WHERE account_id=ANY($1::uuid[])
+    `, [accounts]);
+    if (wait > 0) await delay(wait);
     expect(await agent.hello()).toEqual({ status: 'registered' });
 
     const operation = 'world.restart';
@@ -613,7 +623,7 @@ test('a two-person scheduled restart is rechecked, delivered and rendered', asyn
     const detail = page.url();
     const id = new URL(detail).pathname.split('/').at(-1);
     await expect(page.locator('main h1')).toHaveText(operation);
-    await commandStepUp(page, requester, detail);
+    await commandStepUp(page, requester, detail, setup.connect);
     await submit(page, 'main form:has(input[name=action][value=confirm])', {
       acknowledge: 'true', confirmation: worldId, code: 'E2E_SCHEDULE', reason: 'Scheduled restart qualification',
     });
@@ -624,7 +634,7 @@ test('a two-person scheduled restart is rechecked, delivered and rendered', asyn
     await expect(page.locator('button[value=approve]')).toHaveCount(0);
 
     expect((await reviewerPage.goto(detail)).status()).toBe(200);
-    await commandStepUp(reviewerPage, reviewer, detail);
+    await commandStepUp(reviewerPage, reviewer, detail, setup.connect);
     const approval = reviewerPage.locator('main form:has(button[name=action][value=approve])');
     await approval.locator('[name=acknowledge]').check();
     await approval.locator('[name=confirmation]').fill(worldId);

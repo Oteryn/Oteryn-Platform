@@ -152,7 +152,7 @@ export async function bootstrapAdmin(browser, info, roles = ['platform_admin']) 
     expect(memberships).toHaveLength(roles.length);
     await login(page, lang, account);
     await completeEnrollment(page, lang, account);
-    await confirmStaffPassword(page, lang, account.password);
+    await confirmStaffPassword(page, lang, account);
     return {page, close};
   } catch (error) {
     await close();

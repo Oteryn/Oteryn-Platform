@@ -490,6 +490,84 @@ async fn retention_waits_for_every_mail_lease_and_prevents_a_new_claim() {
 }
 
 #[tokio::test]
+async fn sent_verification_mail_resolves_recipient_without_bearer() {
+    let Some(_guard) = oteryn_db::test_support::global_lock_guard().await.unwrap() else {
+        return;
+    };
+    let (root, pool, database) = test_database().await;
+    let email = "verify-recipient@example.test";
+    let account: Uuid = sqlx::query_scalar(
+        "INSERT INTO accounts(email,password_hash,locale,status)
+         VALUES($1,'fixture','en','pending_verification') RETURNING id",
+    )
+    .bind(email)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    oteryn_identity::verify::issue(&mut tx, account, "en")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let filters = Filters {
+        kind: "email.verify".into(),
+        ..Filters::default()
+    };
+    let pending = store::list(&pool, &filters, true).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].recipient.as_deref(), Some(email));
+    let jobs = oteryn_db::outbox::claim(&pool, 1, 60).await.unwrap();
+    let job = &jobs[0];
+    assert_eq!(job.id, pending[0].id);
+    assert!(
+        oteryn_db::outbox::finish(&pool, job, None, false)
+            .await
+            .unwrap()
+    );
+
+    let payload: (bool, bool) = sqlx::query_as(
+        "SELECT o.payload ? 'token', EXISTS (
+            SELECT 1 FROM account_email_tokens t
+            WHERE t.account_id=$2 AND encode(t.token_hash, 'hex')=o.payload->>'token_sha256'
+         ) FROM outbox o WHERE o.id=$1",
+    )
+    .bind(job.id)
+    .bind(account)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(payload, (false, true));
+
+    let sent = Filters {
+        kind: "email.verify".into(),
+        state: "sent".into(),
+        ..Filters::default()
+    };
+    let rows = store::list(&pool, &sent, true).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].recipient.as_deref(), Some(email));
+    let matching = Filters {
+        recipient: email.into(),
+        ..sent
+    };
+    let rows = store::list(&pool, &matching, true).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, job.id);
+    let nonmatching = Filters {
+        recipient: "other@example.test".into(),
+        ..matching
+    };
+    assert!(
+        store::list(&pool, &nonmatching, true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop_database(root, pool, database).await;
+}
+
+#[tokio::test]
 async fn retention_erases_account_exists_recipient_after_delivery() {
     let Some(_guard) = oteryn_db::test_support::global_lock_guard().await.unwrap() else {
         return;

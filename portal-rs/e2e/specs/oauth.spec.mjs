@@ -1,11 +1,17 @@
 import {test,expect} from '../fixtures.mjs';
 import crypto from 'node:crypto';
-import {register,login,submit} from '../helpers.mjs';
+import {isolatedClientSourceHeaders,logout,register,submit} from '../helpers.mjs';
 import {assertShell} from '../shell.mjs';
+
+// Password login and OAuth requests share a source quota when the native challenge is off.
+test.use({extraHTTPHeaders:isolatedClientSourceHeaders()});
 
 test('OAuth consent, CSRF, PKCE, single-use code and refresh rotation',async({page},info)=>{
  const lang=info.project.metadata.locale;
- const account=await register(page,lang);await login(page,lang,account);
+ const account=await register(page,lang);
+ await logout(page,lang);
+ await page.goto(`/${lang}/login`);
+ await submit(page,'main form',account);
  const verifier=crypto.randomBytes(32).toString('base64url');
  const redirect='https://localhost:18443/__oauth/callback';
  const state=crypto.randomBytes(24).toString('hex');

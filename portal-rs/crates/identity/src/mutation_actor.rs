@@ -23,6 +23,27 @@ impl MutationActor {
             .bind(self.account).bind(binding).fetch_one(conn).await
     }
 
+    /// Resolve the existing server-side binding and validate it at the commit boundary.
+    pub(crate) async fn live_before_commit(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<bool, sqlx::Error> {
+        let Some(binding) = &self.binding else {
+            return Ok(true);
+        };
+        let hash: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT id_hash FROM web_sessions WHERE account_id=$1 AND csrf_token=$2",
+        )
+        .bind(self.account)
+        .bind(binding)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(hash) = hash else {
+            return Ok(false);
+        };
+        oteryn_db::live_browser_session(conn, self.account, &hash).await
+    }
+
     /// Resolve the current browser identity and credential generation under the account lock.
     pub(crate) async fn ceremony_identity(
         &self,

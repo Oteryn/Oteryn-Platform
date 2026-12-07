@@ -46,8 +46,8 @@ function seedAccount(setup, lang, enroll = true) {
   const account = { email: `gm-console-${randomUUID()}@example.invalid`, password: password() };
   const { accountId } = setup.seed('account', { ...account, locale: lang });
   if (!enroll) return { ...account, accountId };
-  const { recoveryCodes } = setup.seed('account-mfa', { accountId, password: account.password });
-  return { ...account, accountId, code: recoveryCodes[0], nextCode: recoveryCodes[1] };
+  const { recoveryCodes, totpSecret } = setup.seed('account-mfa', { accountId, password: account.password });
+  return { ...account, accountId, totpSecret, code: recoveryCodes[0], nextCode: recoveryCodes[1] };
 }
 
 async function navigate(page, method, trigger) {
@@ -158,7 +158,7 @@ test('GM player reads use signed results from the mTLS Admin Agent', async ({pag
       SELECT $1,id FROM roles WHERE key IN ('platform_admin','game_master_senior') RETURNING account_id`,
     [admin.accountId])).toEqual([{account_id: admin.accountId}, {account_id: admin.accountId}]);
     await loginWithRecoveryCode(managerPage, lang, admin, admin.code);
-    await confirmStaffPassword(managerPage, lang, admin.password);
+    await confirmStaffPassword(managerPage, lang, admin);
     const roles = await query("SELECT id,key FROM roles WHERE key IN ('game_master_senior','support')");
     const seniorRole = roles.find(role => role.key === 'game_master_senior').id;
     const playerReadRole = await role(managerPage, 'admin.access game.player.read');

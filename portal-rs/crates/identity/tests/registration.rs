@@ -791,24 +791,93 @@ async fn verification_preview_preserves_pending_account() -> Result {
 }
 
 #[tokio::test]
-async fn resend_queues_existing_unexpired_link() -> Result {
+async fn resend_replaces_pending_delivery_and_reuses_its_link() -> Result {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let id = create(&db).await?;
     let original = token(&db).await?;
-    sqlx::query("UPDATE account_email_tokens SET created_at=clock_timestamp()-interval '61 seconds',updated_at=clock_timestamp()-interval '61 seconds' WHERE account_id=$1").bind(id).execute(&db.pool).await?;
+    sqlx::query("UPDATE account_email_tokens SET updated_at=clock_timestamp()-interval '61 seconds' WHERE account_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+
     assert!(verify::resend(&db.pool, id).await?);
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM outbox WHERE kind='email.verify' AND payload->>'token'=$1",
+    assert_eq!(token(&db).await?, original);
+    assert!(!verify::resend(&db.pool, id).await?);
+    let deliveries: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT state,payload ? 'token' FROM outbox WHERE kind='email.verify' ORDER BY state",
     )
-    .bind(original)
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        deliveries,
+        [("dead".into(), false), ("pending".into(), true)]
+    );
+    let links: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_email_tokens WHERE account_id=$1 AND used_at IS NULL",
+    )
+    .bind(id)
     .fetch_one(&db.pool)
     .await?;
-    assert_eq!(count, 2, "both deliveries must carry the existing link");
+    assert_eq!(links, 1);
+    assert_eq!(verify::consume(&db.pool, &original).await?, Some(id));
+    db.close().await
+}
+
+#[tokio::test]
+async fn resend_after_delivery_queues_fresh_link_and_preserves_the_original() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = create(&db).await?;
+    let original = token(&db).await?;
+    let jobs = oteryn_db::outbox::claim(&db.pool, 10, 60).await?;
+    let job = jobs
+        .iter()
+        .find(|job| job.kind == "email.verify")
+        .ok_or("missing mail")?;
+    let mut stale = job.clone();
+    stale.attempts += 1;
+    assert!(!oteryn_db::outbox::finish(&db.pool, &stale, None, false).await?);
+    assert_eq!(token(&db).await?, original);
+    assert!(oteryn_db::outbox::finish(&db.pool, job, None, false).await?);
+    let history: (String, bool, String) = sqlx::query_as(
+        "SELECT state,payload ? 'token',payload->>'account_id' FROM outbox WHERE id=$1",
+    )
+    .bind(job.id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(history, ("done".into(), false, id.to_string()));
+
+    sqlx::query("UPDATE account_email_tokens SET created_at=clock_timestamp()-interval '61 seconds',updated_at=clock_timestamp()-interval '61 seconds' WHERE account_id=$1").bind(id).execute(&db.pool).await?;
+    assert!(verify::resend(&db.pool, id).await?);
+    let replacement = token(&db).await?;
+    assert_ne!(replacement, original);
     assert!(!verify::resend(&db.pool, id).await?);
-    assert_eq!(
-        verify::consume(&db.pool, &token(&db).await?).await?,
-        Some(id)
-    );
+    assert!(verify::available(&db.pool, &replacement).await?);
+    assert_eq!(verify::consume(&db.pool, &original).await?, Some(id));
+    assert_eq!(verify::consume(&db.pool, &replacement).await?, None);
+    db.close().await
+}
+
+#[tokio::test]
+async fn verification_token_expiry_cleanup_erases_undelivered_bearer() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = create(&db).await?;
+    let original = token(&db).await?;
+    sqlx::query(
+        "UPDATE account_email_tokens SET expires_at=now()-interval '1 second' WHERE account_id=$1",
+    )
+    .bind(id)
+    .execute(&db.pool)
+    .await?;
+    assert!(!verify::available(&db.pool, &original).await?);
+    sqlx::query("DELETE FROM account_email_tokens WHERE account_id=$1 AND expires_at<=now()")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    let history: (String, bool) =
+        sqlx::query_as("SELECT state,payload ? 'token' FROM outbox WHERE kind='email.verify'")
+            .fetch_one(&db.pool)
+            .await?;
+    assert_eq!(history, ("dead".into(), false));
     db.close().await
 }
 

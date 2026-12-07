@@ -251,7 +251,7 @@ test('role grants cannot delegate an unheld permission', async ({browser}, info)
       : 'Confirm your password from the roles page before granting a role.');
     expect(await query('SELECT 1 FROM account_roles WHERE account_id=$1', [target.id])).toHaveLength(0);
     expect(await query("SELECT 1 FROM audit_log WHERE target=$1 AND action='rbac.role.granted'", [target.id])).toHaveLength(0);
-    await confirmStaffPassword(admin.page, locale, admin.password);
+    await confirmStaffPassword(admin.page, locale, admin.account);
     await rolePage(admin.page, role.id);
     form._csrf = await admin.page.locator(selector).locator('input[name=_csrf]').inputValue();
     const [manager] = await query('INSERT INTO roles(key) VALUES($1) RETURNING id', [unique()]);

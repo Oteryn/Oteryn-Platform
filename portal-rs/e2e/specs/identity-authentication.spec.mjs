@@ -1,7 +1,7 @@
 import * as OTPAuth from 'otpauth';
 import { test, expect } from '../fixtures.mjs';
 import {
-  csrfRejected, logout, mailLink, password, seedPasswordRange, submit, waitForLoginBudget,
+  csrfRejected, isolatedClientSourceHeaders, logout, mailLink, password, seedPasswordRange, submit, waitForLoginBudget,
 } from '../helpers.mjs';
 import {
   clickPost, identityQuery, localized, localizedPage,
@@ -110,19 +110,7 @@ test('password reset validates the form, replaces the password and refuses reuse
 });
 
 test('TOTP, recovery codes, trusted devices and recovery-key MFA reset', async ({ page }, info) => {
-  // The source quota allows five recovery submissions per hour across all projects.
-  // Wait for room for both the successful recovery and the replay before starting.
-  test.setTimeout(4_025_000);
-  const started = Date.now();
-  await expect.poll(async () => {
-    const { rows } = await identityQuery(
-      `SELECT COALESCE(max(count), 0) AS used FROM web_rate_limits
-       WHERE limiter_name = 'identity-recovery-key-use'
-         AND window_start = date_trunc('hour', clock_timestamp())`,
-    );
-    return Number(rows[0].used);
-  }, { timeout: 3_605_000, intervals: [5000] }).toBeLessThanOrEqual(3);
-  test.setTimeout(Date.now() - started + 420_000);
+  test.setTimeout(420_000);
   const locale = info.project.metadata.locale;
   const t = (en, pl) => localized(locale, en, pl);
   const settings = `/${locale}/mfa`;
@@ -187,7 +175,9 @@ test('TOTP, recovery codes, trusted devices and recovery-key MFA reset', async (
   await submit(page, challenge, { code: recovery });
   await expect(page.locator('main [role=alert]')).toHaveText(mfaCodeError(locale));
 
-  await waitForIdentityBudget(['identity-mfa-challenge'], 3);
+  // Sending and redeeming the email code spends two slots in the same MFA
+  // challenge budget. Use another source while keeping the account and challenge.
+  await page.setExtraHTTPHeaders(isolatedClientSourceHeaders());
   const fallbackForm = 'main form[action$="/mfa/email"]';
   await expect(page.locator(fallbackForm).getByRole('button', { name: t(
     'Send a fallback code by email', 'Wyślij kod zapasowy e-mailem',
@@ -196,20 +186,25 @@ test('TOTP, recovery codes, trusted devices and recovery-key MFA reset', async (
   const emailCode = await mailLink(page, account.email, /(?:\r?\n){2}[a-f0-9]{64}(?=\r?\n|$)/);
   await submit(page, challenge, { code: emailCode.trim() });
   await expect(page).toHaveURL(`/${locale}/`);
+  await page.setExtraHTTPHeaders({});
 
   await logout(page, locale);
   const recover = `/${locale}/recovery-key`;
+  // Keep successful recovery and replay on the same client, independent of the shard's hourly quota.
+  const recoverySource = isolatedClientSourceHeaders();
+  await page.setExtraHTTPHeaders(recoverySource);
   await page.goto(recover);
   const reset = { email: account.email, recovery_key: key, password: next, password_confirmation: next };
   await submit(page, 'main form', reset);
   await expect(page).toHaveURL(`/${locale}/login`);
-  await waitForIdentityBudget(['identity-login'], 4);
+  await page.setExtraHTTPHeaders({});
   await signIn(page, locale, { ...account, password: next });
   await expect(page).toHaveURL(`/${locale}/`);
   await page.goto(settings);
   await expect(page.locator(enroll)).toBeVisible();
   await expect(remove).toHaveCount(0);
   await logout(page, locale);
+  await page.setExtraHTTPHeaders(recoverySource);
   await page.goto(recover);
   await submit(page, 'main form', reset);
   await expect(page).toHaveURL(recover);

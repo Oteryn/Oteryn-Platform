@@ -208,11 +208,23 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
     }
     /// Import completed Portal puzzles for this account and challenge. The
     /// browser selects the challenge only; event identities and amounts are stored facts.
+    #[cfg(test)]
     pub(super) async fn sync_puzzles(
         &self,
         account: Uuid,
         season: Uuid,
         challenge: Uuid,
+    ) -> Result<Progress> {
+        self.sync_puzzles_with_session(account, season, challenge, None)
+            .await
+    }
+
+    pub(super) async fn sync_puzzles_with_session(
+        &self,
+        account: Uuid,
+        season: Uuid,
+        challenge: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
     ) -> Result<Progress> {
         self.enabled()?;
         if !valid_id(challenge) {
@@ -271,10 +283,26 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
         )
         .await?;
         progress.xp = earned;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(progress)
     }
     pub async fn buy(&self, account: Uuid, season: Uuid, operation: Uuid) -> Result<Progress> {
+        self.buy_with_session(account, season, operation, None)
+            .await
+    }
+
+    pub(super) async fn buy_with_session(
+        &self,
+        account: Uuid,
+        season: Uuid,
+        operation: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<Progress> {
         self.enabled()?;
         if !self.flags.paid {
             return Err(Error::Disabled);
@@ -319,6 +347,11 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
                 .bind(account).bind(season).bind(operation).execute(&mut *tx).await?;
             progress.paid = true;
         }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(progress)
     }
@@ -328,6 +361,18 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
         season: Uuid,
         reward: Uuid,
         operation: Uuid,
+    ) -> Result<Claim> {
+        self.claim_with_session(account, season, reward, operation, None)
+            .await
+    }
+
+    pub(super) async fn claim_with_session(
+        &self,
+        account: Uuid,
+        season: Uuid,
+        reward: Uuid,
+        operation: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
     ) -> Result<Claim> {
         self.enabled()?;
         if !self.flags.rewards {
@@ -353,6 +398,11 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
         if let Some((owner, claimed_season, claimed_reward, delivery)) = original {
             if (owner, claimed_season, claimed_reward) != (account, season, reward) {
                 return Err(Error::Conflict);
+            }
+            if let Some(session) = session
+                && !session.live_in(&mut tx).await?
+            {
+                return Err(Error::Denied);
             }
             tx.commit().await?;
             return Ok(Claim {
@@ -399,6 +449,11 @@ impl<A: Authority, P: Payment, R: Rewards> Passes<A, P, R> {
         }
         sqlx::query("INSERT INTO pass_claims (id,account_id,season_id,reward_id,delivery_id) VALUES ($1,$2,$3,$4,$5)")
             .bind(operation).bind(account).bind(season).bind(reward).bind(delivery).execute(&mut *tx).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(Claim {
             operation,

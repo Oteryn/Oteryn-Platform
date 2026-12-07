@@ -1,6 +1,8 @@
 password-title = Change password
 sudo-title = Confirm your password
 sudo-refused = Check your current password.
+totp = Authenticator code
+sudo-mfa-refused = Check your current password and enter a fresh authenticator code.
 current = Current password
 new = New password (at least 10 characters)
 confirm = Confirm new password

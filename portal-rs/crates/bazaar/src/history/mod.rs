@@ -105,6 +105,10 @@ impl<'a> History<'a> {
         text(self.lang, key)
     }
 
+    fn stats_enabled(&self) -> bool {
+        std::env::var(crate::game::runtime::ENABLED).as_deref() == Ok("true")
+    }
+
     fn path(&self) -> String {
         format!(
             "/{}/{}bazaar/history",
@@ -386,7 +390,7 @@ async fn mutate(
         Ok(change) => change,
         Err(error) => return failure(&lang, true, error),
     };
-    match store::change(&pool, actor, change).await {
+    match store::change(&pool, actor, change, Some(&session)).await {
         Ok(()) => Redirect::to(&format!(
             "/{lang}/account/bazaar/history{}",
             destination.as_deref().unwrap_or_default()

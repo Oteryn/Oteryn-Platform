@@ -578,6 +578,7 @@ async fn start_reissue(
 struct ReissueConfirmation {
     grant: String,
     recovery_key: String,
+    current_password: String,
 }
 async fn confirm_reissue(
     Extension(state): Extension<RecoveryState>,
@@ -610,6 +611,7 @@ async fn confirm_reissue(
         state.reissue,
         &input.grant,
         &input.recovery_key,
+        &input.current_password,
         &browser,
     )
     .await;

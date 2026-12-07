@@ -320,6 +320,66 @@ async fn postgres_premium_success_replay_refusal_and_bad_input() {
     assert!(!plain);
     h.close().await;
 }
+#[test]
+fn wallet_reversal_unit_requires_approval() {
+    let command = Command::ReverseTransfer;
+    assert!(command.approval());
+    assert_eq!(command.permission(), rbac::Permission::ManageMarketplace);
+    assert!(command.validate(flags()).is_ok());
+    assert!(matches!(
+        command.validate(Flags {
+            wallet: false,
+            ..flags()
+        }),
+        Err(Error::Disabled)
+    ));
+}
+
+#[tokio::test]
+async fn wallet_reversal_unit_rejects_bad_input_before_storage() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgresql://localhost/unused")
+        .unwrap();
+    // A closed pool makes any attempt to access storage fail immediately.
+    pool.close().await;
+    let service = Commerce::new(
+        pool.clone(),
+        Authority(pool.clone()),
+        domain_effects(pool, flags(), None),
+        flags(),
+    );
+    let context = rbac::CheckContext {
+        account: Uuid::now_v7(),
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: None,
+    };
+    let valid = request(Uuid::now_v7(), Command::ReverseTransfer);
+    for invalid in [
+        Request {
+            target: Uuid::nil(),
+            ..valid.clone()
+        },
+        Request {
+            request_id: Uuid::nil(),
+            ..valid.clone()
+        },
+        Request {
+            reason: "  short  ".into(),
+            ..valid.clone()
+        },
+    ] {
+        assert!(matches!(
+            service.submit(context, invalid).await,
+            Err(Error::Invalid)
+        ));
+    }
+    assert!(matches!(
+        service.approve(context, Uuid::nil()).await,
+        Err(Error::Invalid)
+    ));
+}
+
 #[tokio::test]
 async fn postgres_wallet_four_eyes_atomicity_concurrency_and_revocation() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
@@ -5549,6 +5609,67 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
                 );
             }
         }
+        let expected_reason = if route == "reverse-transfer" {
+            let service = h.service();
+            let maker = context(&h.pool, h.actor).await;
+            let checker = context(&h.pool, h.second).await;
+            assert_eq!(h.count("wallet_transfer_reversals").await, 0);
+            assert_eq!(wallet.balance(h.target).await?.available, 74);
+            assert!(matches!(
+                service.approve(maker, request).await,
+                Err(Error::Denied)
+            ));
+            assert!(matches!(
+                service.approve(checker, request).await,
+                Err(Error::Denied)
+            ));
+
+            sqlx::query(
+                "INSERT INTO role_permissions(role_id,permission) VALUES ($1,'marketplace.manage')",
+            )
+            .bind(role)
+            .execute(&h.pool)
+            .await?;
+            sqlx::query("INSERT INTO account_roles(account_id,role_id) VALUES ($1,$2)")
+                .bind(recipient)
+                .bind(role)
+                .execute(&h.pool)
+                .await?;
+            let recipient_context = context(&h.pool, recipient).await;
+            service
+                .authorize(recipient_context, &Command::ReverseTransfer)
+                .await?;
+            assert!(matches!(
+                service.approve(recipient_context, request).await,
+                Err(Error::Denied)
+            ));
+
+            let queue = get_wallet(&limited, &limited_cookie, "/admin/commerce").await;
+            assert_eq!(queue.status(), StatusCode::OK);
+            let queue = String::from_utf8(to_bytes(queue.into_body(), 200000).await?.to_vec())?;
+            assert!(queue.contains(&format!("action=\"/admin/commerce/approvals/{request}\"")));
+            assert!(queue.contains(&format!("value=\"{transfer}\"")));
+
+            let approved = limited
+                .clone()
+                .oneshot(
+                    HttpRequest::post(format!("/admin/commerce/approvals/{request}"))
+                        .header("host", "staff.test")
+                        .header("origin", "https://staff.test")
+                        .header("cookie", &limited_cookie)
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(format!(
+                            "_csrf={limited_csrf}&reason=value_verified"
+                        )))?,
+                )
+                .await?;
+            assert_eq!(approved.status(), StatusCode::SEE_OTHER);
+            assert!(service.approve(checker, request).await?.replayed);
+            assert_eq!(h.count("wallet_transfer_reversals").await, 1);
+            "Staff-approved commerce reversal"
+        } else {
+            "Reviewed wallet request"
+        };
         let audit: Vec<Option<String>> = sqlx::query_scalar(
             "SELECT COALESCE(after->>'reason',after->>'freeze_note') FROM audit_log
              WHERE request_id=$1 AND actor=$2 AND action=$3 AND target=$4",
@@ -5559,7 +5680,7 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
         .bind(target.to_string())
         .fetch_all(&h.pool)
         .await?;
-        assert_eq!(audit, [Some("Reviewed wallet request".into())], "{route}");
+        assert_eq!(audit, [Some(expected_reason.into())], "{route}");
         if matches!(route, "freeze-outgoing" | "lift-recovery-hold") {
             assert!(matches!(
                 wallet
@@ -5636,7 +5757,8 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
     ] {
         assert!(html.contains(&format!("<h3>{action}</h3>")), "{action}");
     }
-    assert_eq!(html.matches(">Reviewed wallet request</dd>").count(), 4);
+    assert_eq!(html.matches(">Reviewed wallet request</dd>").count(), 3);
+    assert!(html.contains(">Staff-approved commerce reversal</dd>"));
     assert!(html.contains(&transfer.to_string()));
 
     let recovery_event = async || -> Result<String, sqlx::Error> {
@@ -5701,7 +5823,7 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
 async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn std::error::Error>>
 {
     use oteryn_identity::{breach, mfa::Mfa, password, recovery_key, reset};
-    use totp_rs::{Algorithm, TOTP};
+    use totp_rs::Builder;
 
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let h = Harness::new().await.ok_or("PostgreSQL required")?;
@@ -5737,11 +5859,15 @@ async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn 
             .await?
             .is_some()
     );
-    let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret.to_vec())?;
+    let totp = Builder::new().with_secret(secret).build()?;
     assert!(
-        mfa.confirm(h.target, original_password, &totp.generate_current()?)
-            .await?
-            .is_some()
+        mfa.confirm(
+            h.target,
+            original_password,
+            &totp.generate_current().to_string()
+        )
+        .await?
+        .is_some()
     );
     ledger
         .transfer(Uuid::now_v7(), h.target, h.second, 1)
@@ -5844,9 +5970,13 @@ async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn 
             .is_some()
     );
     assert!(
-        mfa.confirm(h.target, restored_password, &totp.generate_current()?)
-            .await?
-            .is_some()
+        mfa.confirm(
+            h.target,
+            restored_password,
+            &totp.generate_current().to_string()
+        )
+        .await?
+        .is_some()
     );
     let key = keys.generate(h.target, restored_password).await?;
     keys.confirm(h.target, restored_password, &key).await?;

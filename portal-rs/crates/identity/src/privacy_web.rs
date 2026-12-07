@@ -361,7 +361,7 @@ mod http_tests {
                 .fetch_one(&pool)
                 .await?;
         let csrf = "a".repeat(64);
-        sqlx::query("INSERT INTO web_sessions (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES (sha256($1::text::bytea),$2::text::uuid,$3,'test',now()+interval '1 hour',now()+interval '1 hour')").bind(&token).bind(&id).bind(&csrf).execute(&pool).await?;
+        sqlx::query("INSERT INTO web_sessions (id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT sha256($1::text::bytea),id,$3,'test',now()+interval '1 hour',now()+interval '1 hour',native_security_generation FROM accounts WHERE id=$2::text::uuid").bind(&token).bind(&id).bind(&csrf).execute(&pool).await?;
         let cookie = format!("__Host-oteryn_session={token}");
         let app = oteryn_web::router(oteryn_web::AppState { db: pool.clone() }, "static")
             .merge(router(pool.clone(), true));

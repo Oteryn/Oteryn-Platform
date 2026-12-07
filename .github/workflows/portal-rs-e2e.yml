@@ -146,7 +146,7 @@ jobs:
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      # PR peak across these workflows is 6 Playwright + 9 Rust + 4 CI + 3 validation = 22 hosted jobs.
+      # PR peak across these workflows is 6 Playwright + 10 Rust + 4 CI + 3 validation = 23 hosted jobs.
       max-parallel: 6
       matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
     env:

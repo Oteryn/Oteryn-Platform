@@ -131,7 +131,8 @@ struct Detail {
     can_confirm: bool,
     can_approve: bool,
     needs_sudo: bool,
-    totp_field: bool,
+    sudo_requires_totp: bool,
+    requires_step_up: bool,
     has_fresh_totp: bool,
     confirmation_target: Option<String>,
     decision_digest: Option<String>,
@@ -156,7 +157,7 @@ struct Detail {
 
 impl Detail {
     fn needs_totp(&self) -> bool {
-        (self.can_confirm || self.can_approve) && self.totp_field && !self.has_fresh_totp
+        (self.can_confirm || self.can_approve) && self.requires_step_up && !self.has_fresh_totp
     }
 }
 
@@ -773,8 +774,8 @@ async fn render_detail(
     } else {
         text(lang, "commands-preview")
     };
-    let totp_field = control::commands::requires_approval(op);
-    let (needs_sudo, has_fresh_totp) = if can_confirm || can_approve {
+    let requires_step_up = control::commands::requires_approval(op);
+    let (needs_sudo, sudo_requires_totp, has_fresh_totp) = if can_confirm || can_approve {
         let proof = context.session_proof.ok_or(StatusCode::FORBIDDEN)?;
         let mut connection = state
             .pool
@@ -786,7 +787,7 @@ async fn render_detail(
             AND sudo_until<=clock_timestamp()+interval '15 minutes')")
             .bind(proof.session_hash.as_slice()).bind(context.account).fetch_one(&mut *connection)
             .await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let has_fresh_totp = totp_field
+        let has_fresh_totp = requires_step_up
             && (control::commands::recent_totp(
                 &mut connection,
                 context.account,
@@ -800,9 +801,14 @@ async fn render_detail(
                     .await
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
                     .is_some());
-        (!recent_password, has_fresh_totp)
+        let sudo_requires_totp = !recent_password
+            && (requires_step_up
+                || oteryn_identity::mfa::confirmed(&mut *connection, context.account)
+                    .await
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?);
+        (!recent_password, sudo_requires_totp, has_fresh_totp)
     } else {
-        (false, false)
+        (false, false, false)
     };
     view_audit(
         &state.pool,
@@ -811,8 +817,8 @@ async fn render_detail(
         &id.to_string(),
     )
     .await?;
-    let confirmation_target =
-        (can_confirm && (totp_field || schedule.is_some())).then(|| intent.confirmation_target());
+    let confirmation_target = (can_confirm && (requires_step_up || schedule.is_some()))
+        .then(|| intent.confirmation_target());
     let decision_digest = if confirmation_target.is_some() {
         Some(
             intent
@@ -822,7 +828,8 @@ async fn render_detail(
     } else {
         approval_digest
     };
-    let acknowledgement = ((totp_field || schedule.is_some()) && (can_confirm || can_approve))
+    let acknowledgement = ((requires_step_up || schedule.is_some())
+        && (can_confirm || can_approve))
         .then(|| acknowledgement(&intent, schedule.as_ref(), can_approve))
         .transpose()?;
     let mut response = oteryn_web::render(&Detail {
@@ -839,7 +846,8 @@ async fn render_detail(
         acknowledgement,
         can_approve,
         needs_sudo,
-        totp_field,
+        sudo_requires_totp,
+        requires_step_up,
         has_fresh_totp,
         confirmation_target,
         decision_digest,
@@ -875,7 +883,7 @@ async fn render_detail(
                 !(matches!(error, CommandError::Announcement) && announcement.is_some())
             })
             .map(|error| {
-                if totp_field && !has_fresh_totp && matches!(error, CommandError::Sudo) {
+                if requires_step_up && !has_fresh_totp && matches!(error, CommandError::Sudo) {
                     "commands-totp-confirm"
                 } else {
                     error_key(error)
@@ -1303,36 +1311,31 @@ async fn sudo(
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
-    if account != context.account
-        || !oteryn_identity::credentials::verify(form.password, hash)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-    {
+    if account != context.account {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let code = form
+        .totp
+        .as_deref()
+        .filter(|value| value.len() == 6 && value.bytes().all(|byte| byte.is_ascii_digit()));
+    let requires_totp = control::commands::requires_approval(op);
+    let Some(sudo_proof) = oteryn_identity::credentials::verify_sudo(
+        &state.pool,
+        &mut tx,
+        account,
+        form.password,
+        hash,
+        code,
+        requires_totp,
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    else {
         tx.rollback()
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         return render_detail(state, context, session, id, lang, Some(CommandError::Sudo)).await;
-    }
-    let requires_totp = control::commands::requires_approval(op);
-    if requires_totp {
-        let mfa = oteryn_identity::mfa::Mfa::configured(state.pool.clone())
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let valid = match form.totp {
-            Some(code) if code.len() == 6 && code.bytes().all(|value| value.is_ascii_digit()) => {
-                mfa.verify_totp_in_connection(&mut tx, account, &code)
-                    .await
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            }
-            _ => false,
-        };
-        if !valid {
-            tx.rollback()
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            return render_detail(state, context, session, id, lang, Some(CommandError::Sudo))
-                .await;
-        }
-    }
+    };
     let until = oteryn_identity::credentials::record_sudo_confirmation(&mut tx, account)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -1349,7 +1352,7 @@ async fn sudo(
             action: "console.command.sudo_confirmed",
             target: &id.to_string(),
             before: serde_json::Value::Null,
-            after: serde_json::json!({"totp_verified":requires_totp}),
+            after: serde_json::json!({"totp_verified": sudo_proof == oteryn_identity::credentials::SudoProof::PasswordAndTotp}),
         },
     )
     .await
@@ -1491,7 +1494,7 @@ mod tests {
     fn restart_receipt() -> Detail {
         Detail {
             confirm_target: None,
-            totp_field: true,
+            requires_step_up: true,
             has_fresh_totp: false,
             lang: "en",
             id: Uuid::now_v7(),
@@ -1505,6 +1508,7 @@ mod tests {
             acknowledgement: None,
             can_approve: false,
             needs_sudo: false,
+            sudo_requires_totp: true,
             confirmation_target: None,
             decision_digest: None,
             confirm_token: String::new(),
@@ -1576,6 +1580,20 @@ mod tests {
         assert!(html.contains("name=\"totp\""));
         assert!(!html.contains(crate::controls::http::CONSOLE_STEP_UP));
         assert!(!html.contains("name=\"action\" value=\"approve\""));
+        Ok(())
+    }
+
+    #[test]
+    fn receipt_sudo_requests_the_enrolled_factor_without_command_step_up()
+    -> Result<(), askama::Error> {
+        let mut receipt = restart_receipt();
+        receipt.requires_step_up = false;
+        receipt.can_confirm = true;
+        receipt.needs_sudo = true;
+        let html = receipt.render()?;
+        assert!(html.contains("name=\"password\""));
+        assert!(html.contains("name=\"totp\""));
+        assert!(!html.contains(crate::controls::http::CONSOLE_STEP_UP));
         Ok(())
     }
 

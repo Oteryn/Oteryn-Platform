@@ -37,7 +37,8 @@ export async function seedPlayer(locale, databaseURL) {
 }
 
 export async function seedMfa(player) {
-  const { recoveryCodes } = await seed('account-mfa', { accountId: player.id, password: player.password });
+  const { recoveryCodes, totpSecret } = await seed('account-mfa', { accountId: player.id, password: player.password });
+  player.totpSecret = totpSecret;
   return recoveryCodes[0];
 }
 
