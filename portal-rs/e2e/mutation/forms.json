@@ -814,7 +814,7 @@
       ]
     },
     {
-      "source": "templates/admin/integrity_cases.html:24",
+      "source": "templates/admin/integrity_cases.html:25",
       "ordinal": 1,
       "action": "",
       "actionVariants": [],
@@ -911,7 +911,7 @@
     {
       "source": "templates/admin/integrity_watchlist.html:21",
       "ordinal": 1,
-      "action": "/console/integrity/watchlist/{{ row.id }}",
+      "action": "/console/integrity/watchlist/{{ row.id }}?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -930,7 +930,7 @@
     {
       "source": "templates/admin/integrity_watchlist.html:30",
       "ordinal": 1,
-      "action": "/console/integrity/watchlist/{{ row.id }}",
+      "action": "/console/integrity/watchlist/{{ row.id }}?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -3759,9 +3759,9 @@
       ]
     },
     {
-      "source": "crates/admin/src/control/controls_http.rs:123",
+      "source": "crates/admin/src/control/controls_http.rs:124",
       "ordinal": 1,
-      "action": "/admin/control/step-up?request_id={{ request_id }}",
+      "action": "{{ action }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -3772,7 +3772,7 @@
       ]
     },
     {
-      "source": "crates/admin/src/control/controls_http.rs:123",
+      "source": "crates/admin/src/control/controls_http.rs:124",
       "ordinal": 2,
       "action": "",
       "actionVariants": [],
@@ -5605,7 +5605,7 @@
       "route": "/admin/console/players",
       "sources": [
         {
-          "source": "crates/admin/src/console/access.rs:590",
+          "source": "crates/admin/src/console/access.rs:587",
           "handler": "super::players::search::"
         }
       ]
@@ -5615,7 +5615,7 @@
       "route": "/admin/console/players/retry",
       "sources": [
         {
-          "source": "crates/admin/src/console/access.rs:594",
+          "source": "crates/admin/src/console/access.rs:591",
           "handler": "super::players::retry::"
         }
       ]
@@ -5645,7 +5645,7 @@
       "route": "/admin/control/approvals/{id}",
       "sources": [
         {
-          "source": "crates/admin/src/control/controls_http.rs:33",
+          "source": "crates/admin/src/control/controls_http.rs:35",
           "handler": "approval_submit::"
         }
       ]
@@ -5655,7 +5655,7 @@
       "route": "/admin/control/step-up",
       "sources": [
         {
-          "source": "crates/admin/src/control/controls_http.rs:46",
+          "source": "crates/admin/src/control/controls_http.rs:48",
           "handler": "step_submit::"
         }
       ]
@@ -6352,6 +6352,16 @@
     },
     {
       "method": "POST",
+      "route": "/console/commands/step-up",
+      "sources": [
+        {
+          "source": "crates/admin/src/control/controls_http.rs:72",
+          "handler": "step_submit"
+        }
+      ]
+    },
+    {
+      "method": "POST",
       "route": "/console/commands/typed",
       "sources": [
         {
@@ -6385,7 +6395,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:565",
+          "source": "crates/admin/src/console/mod.rs:566",
           "handler": "submit::"
         }
       ]
@@ -6395,7 +6405,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:577",
+          "source": "crates/admin/src/console/mod.rs:578",
           "handler": "submit::"
         }
       ]
@@ -6495,7 +6505,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:573",
+          "source": "crates/admin/src/console/mod.rs:574",
           "handler": "submit::"
         }
       ]
@@ -6515,7 +6525,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:569",
+          "source": "crates/admin/src/console/mod.rs:570",
           "handler": "submit::"
         }
       ]

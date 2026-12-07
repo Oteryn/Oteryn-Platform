@@ -2061,9 +2061,10 @@ async fn postgres_phase2_alerts_keep_frozen_targets_and_fence_routing() {
     );
     let store = db.store().with_phase2_allowlist(allowlist);
     let mut keys = signer::KeyRing::new(true);
+    let key_id = "platform-admin-signer-3";
     keys.add(
         signer::AdminKey::new(
-            "test-signer".into(),
+            key_id.into(),
             ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
             result_key().1,
         )
@@ -2080,7 +2081,7 @@ async fn postgres_phase2_alerts_keep_frozen_targets_and_fence_routing() {
             serde_json::from_value(vector["request"].clone()).unwrap();
         envelope.actor.admin_id = Uuid::now_v7().to_string();
         let request = store
-            .enqueue_phase2(envelope, vec![], &keys, "test-signer")
+            .enqueue_phase2(envelope, vec![], &keys, key_id)
             .await
             .unwrap();
         let response = post(app.clone(), "channel", game_poll(1, 0), true).await;
@@ -2101,7 +2102,7 @@ async fn postgres_phase2_alerts_keep_frozen_targets_and_fence_routing() {
     envelope.admin_operation_id = envelope.request_id;
     envelope.actor.admin_id = Uuid::now_v7().to_string();
     store
-        .enqueue_phase2(envelope, vec![], &keys, "test-signer")
+        .enqueue_phase2(envelope, vec![], &keys, key_id)
         .await
         .unwrap();
     let mut newer = hello;

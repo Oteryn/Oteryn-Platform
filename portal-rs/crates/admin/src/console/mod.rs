@@ -549,7 +549,8 @@ async fn landing<P: Permissions, C: Channel>(
         return Ok(Redirect::to(&report.url).into_response());
     }
     if links.is_empty() && integrity::visible(&s.pool, context, s.enabled).await {
-        return Ok(Redirect::to("/console/integrity").into_response());
+        let language = lang(&headers, chrome.as_deref(), &q);
+        return Ok(Redirect::to(&format!("/console/integrity?lang={language}")).into_response());
     }
     if links.is_empty() && s.enabled && integrity_rules::visible(&s.pool, context).await {
         return Ok(Redirect::to(integrity_rules::RULES).into_response());
@@ -743,7 +744,7 @@ fn game_section(
     let mut section = Section {
         title: text(language, op.title()),
         source: text(language, "game-source"),
-        freshness: text(language, "unavailable"),
+        freshness: text(language, "unknown"),
         observed_at: None,
         state: text(language, "unavailable"),
         revision: String::new(),
@@ -756,6 +757,7 @@ fn game_section(
         && connected(&view, op, now)
     {
         section.can_query = true;
+        section.freshness = text(language, "unavailable");
         section.state = text(language, view.status.key());
         if matches!(view.status, QueryStatus::Succeeded)
             && let Some(result) = view.result
@@ -962,7 +964,7 @@ async fn render<P: Permissions, C: Channel>(
 
     if integrity::visible(&s.pool, context, s.enabled).await {
         nav.push(panels::Link {
-            url: "/console/integrity".to_owned(),
+            url: format!("/console/integrity?lang={language}"),
             label: text(language, "integrity-title"),
         });
     }

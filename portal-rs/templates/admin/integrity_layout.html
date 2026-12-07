@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="{{ lang }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -10,10 +10,10 @@
 </head>
 <body class="op-theme">
 <main class="op-panel op-stack">
-  <nav class="op-row" aria-label="Integrity">
-    <a href="/console">Console</a>
-    <a href="/console/integrity">Cases</a>
-    <a href="/console/integrity/watchlist">Watchlist</a>
+  <nav class="op-row" aria-label="{{ crate::console::text(lang, "integrity-nav") }}">
+    <a href="/console?lang={{ lang }}">{{ crate::console::text(lang, "integrity-console") }}</a>
+    <a href="/console/integrity?lang={{ lang }}">{{ crate::console::text(lang, "integrity-cases") }}</a>
+    <a href="/console/integrity/watchlist?lang={{ lang }}">{{ crate::console::text(lang, "integrity-watchlist") }}</a>
   </nav>
   {% block content %}{% endblock %}
 </main>

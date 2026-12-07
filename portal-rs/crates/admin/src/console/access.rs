@@ -442,10 +442,7 @@ impl<A: crate::rbac::AccountStateReader + Clone + 'static> Backend for StoredMet
                                 .is_some_and(|channel| channel.has_result_authority(&agent)),
                         lost: contact_lost(agent.last_seen_at, now, threshold),
                         agent_id: agent.agent_id,
-                        observed_at: agent
-                            .last_seen_at
-                            .format(&time::format_description::well_known::Rfc3339)
-                            .unwrap_or_default(),
+                        observed_at: agent.last_seen_at.to_string(),
                         operations: agent
                             .advertised_operations
                             .iter()
@@ -970,12 +967,28 @@ pub(crate) async fn page<B: Backend>(
     page.section("game-effects", None);
     page.section(
         "agents",
+        metadata.agents.as_ref().map(|agents| {
+            agents
+                .iter()
+                .map(|agent| {
+                    format!(
+                        "{} · {} · {}",
+                        agent.agent_id,
+                        agent.observed_at,
+                        agent.operations.join(", ")
+                    )
+                })
+                .collect()
+        }),
+    );
+    page.section(
+        "agent-contact",
         metadata.agents.map(|agents| {
             agents
                 .into_iter()
                 .map(|a| {
                     format!(
-                        "{} · {} · {} {} · {}",
+                        "{} · {}",
                         a.agent_id,
                         super::text(
                             lang,
@@ -984,10 +997,7 @@ pub(crate) async fn page<B: Backend>(
                             } else {
                                 "agent-contact-current"
                             }
-                        ),
-                        super::text(lang, "agent-last-contact"),
-                        a.observed_at,
-                        a.operations.join(", ")
+                        )
                     )
                 })
                 .collect()

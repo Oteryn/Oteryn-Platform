@@ -1,54 +1,54 @@
 {% extends "admin/integrity_layout.html" %}
-{% block title %}Integrity case{% endblock %}
+{% block title %}{{ crate::console::text(lang, "integrity-case-title") }}{% endblock %}
 {% block content %}
 <h1>{{ case.subject }}</h1>
-<p>Case {{ case.id }}</p>
+<p>{{ crate::console::text(lang, "integrity-case") }} {{ case.id }}</p>
 <p>{{ case.summary }}</p>
-{% if let Some(alert) = case.alert_id %}<p lang="{{ lang }}">{{ crate::console::text(lang, "integrity-originating-alert") }} {{ alert }}</p>{% endif %}
-<p>Assignee {% if let Some(assignee) = case.assignee %}{{ assignee }}{% else %}Unassigned{% endif %}</p>
+{% if let Some(alert) = case.alert_id %}<p>{{ crate::console::text(lang, "integrity-originating-alert") }} {{ alert }}</p>{% endif %}
+<p>{{ crate::console::text(lang, "integrity-assignee") }} {% if let Some(assignee) = case.assignee %}{{ assignee }}{% else %}{{ crate::console::text(lang, "integrity-unassigned") }}{% endif %}</p>
 {% if let Some(account) = self.account() %}
-<p><a href="/admin/players/{{ account }}">Platform account and sanctions</a> ·
-<a href="/console/integrity/accounts/{{ account }}">Restricted login history</a></p>
+<p><a href="/admin/players/{{ account }}">{{ crate::console::text(lang, "integrity-platform-account") }}</a> ·
+<a href="/console/integrity/accounts/{{ account }}?lang={{ lang }}">{{ crate::console::text(lang, "integrity-login-history") }}</a></p>
 {% else %}
-<p><a href="/admin/console/sanctions">Game sanction reviews</a> ·
-<a href="/admin/console/enforcement">Game character enforcement</a></p>
+<p><a href="/admin/console/sanctions">{{ crate::console::text(lang, "integrity-game-sanctions") }}</a> ·
+<a href="/admin/console/enforcement">{{ crate::console::text(lang, "integrity-game-enforcement") }}</a></p>
 {% endif %}
 {% if let Some(outcome) = case.outcome %}
-<h2>Closed</h2>
+<h2>{{ crate::console::text(lang, "integrity-case-closed") }}</h2>
 <p>{{ outcome }}</p>
 {% else %}
-<h2>Open</h2>
+<h2>{{ crate::console::text(lang, "integrity-case-open") }}</h2>
 <form class="op-row" method="post">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
-  <label>Assignee UUID <input name="assignee" required></label>
-  <button class="op-button" name="action" value="assign">Assign</button>
+  <label>{{ crate::console::text(lang, "integrity-assignee-id") }} <input name="assignee" required></label>
+  <button class="op-button" name="action" value="assign">{{ crate::console::text(lang, "integrity-assign") }}</button>
 </form>
 <form class="op-stack" method="post">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
-  <label>Entry type <select name="kind">
-    <option value="note">Note</option>
-    <option value="character">Character ID</option>
-    <option value="account">Account UUID</option>
-    <option value="world">World ID</option>
-    <option value="receipt">Command receipt ID</option>
-    <option value="analytics">Analytics query link</option>
+  <label>{{ crate::console::text(lang, "integrity-entry-type") }} <select name="kind">
+    <option value="note">{{ crate::console::text(lang, "integrity-entry-note") }}</option>
+    <option value="character">{{ crate::console::text(lang, "integrity-entry-character") }}</option>
+    <option value="account">{{ crate::console::text(lang, "integrity-entry-account") }}</option>
+    <option value="world">{{ crate::console::text(lang, "integrity-world") }}</option>
+    <option value="receipt">{{ crate::console::text(lang, "integrity-entry-receipt") }}</option>
+    <option value="analytics">{{ crate::console::text(lang, "integrity-entry-analytics") }}</option>
   </select></label>
-  <label>Note, reference or link <textarea name="value" required maxlength="2000"></textarea></label>
-  <button class="op-button" name="action" value="entry">Add entry</button>
+  <label>{{ crate::console::text(lang, "integrity-entry-value") }} <textarea name="value" required maxlength="2000"></textarea></label>
+  <button class="op-button" name="action" value="entry">{{ crate::console::text(lang, "integrity-add-entry") }}</button>
 </form>
 <form class="op-stack" method="post">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
-  <label>Outcome <textarea name="outcome" required maxlength="2000"></textarea></label>
-  <button class="op-button" name="action" value="close">Close case</button>
+  <label>{{ crate::console::text(lang, "integrity-outcome") }} <textarea name="outcome" required maxlength="2000"></textarea></label>
+  <button class="op-button" name="action" value="close">{{ crate::console::text(lang, "integrity-close-case") }}</button>
 </form>
 {% endif %}
-<h2>Notes and evidence</h2>
+<h2>{{ crate::console::text(lang, "integrity-evidence") }}</h2>
 <ul>{% for entry in entries %}
   <li>{{ entry.created_at }} · {{ entry.actor }} ·
-  {% if entry.kind == "note" %}{{ entry.value }}{% else %}<a href="{{ entry.link() }}">{{ entry.kind }} · {{ entry.value }}</a>{% endif %}</li>
-{% else %}<li>No entries</li>{% endfor %}</ul>
-{% if let Some(next) = next %}<a rel="next" href="?before={{ next }}&amp;lang={{ lang }}">Older entries</a>{% endif %}
+  {% if entry.kind == "note" %}{{ entry.value }}{% else %}<a href="{{ entry.link() }}">{{ crate::console::text(lang, entry.label()) }} · {{ entry.value }}</a>{% endif %}</li>
+{% else %}<li>{{ crate::console::text(lang, "integrity-no-entries") }}</li>{% endfor %}</ul>
+{% if let Some(next) = next %}<a rel="next" href="?before={{ next }}&amp;lang={{ lang }}">{{ crate::console::text(lang, "integrity-older-entries") }}</a>{% endif %}
 {% endblock %}

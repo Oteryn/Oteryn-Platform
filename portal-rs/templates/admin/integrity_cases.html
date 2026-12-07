@@ -1,31 +1,32 @@
 {% extends "admin/integrity_layout.html" %}
-{% block title %}Integrity cases{% endblock %}
+{% block title %}{{ crate::console::text(lang, "integrity-title") }}{% endblock %}
 {% block content %}
-<h1>Integrity cases</h1>
+<h1>{{ crate::console::text(lang, "integrity-title") }}</h1>
 <form class="op-row" method="get">
-  <label>State <select name="state">
-    <option value="">Any</option>
-    <option value="open"{% if filters.state.as_deref() == Some("open") %} selected{% endif %}>Open</option>
-    <option value="closed"{% if filters.state.as_deref() == Some("closed") %} selected{% endif %}>Closed</option>
+  <input type="hidden" name="lang" value="{{ lang }}">
+  <label>{{ crate::console::text(lang, "integrity-case-state") }} <select name="state">
+    <option value="">{{ crate::console::text(lang, "integrity-case-any-state") }}</option>
+    <option value="open"{% if filters.state.as_deref() == Some("open") %} selected{% endif %}>{{ crate::console::text(lang, "integrity-case-open") }}</option>
+    <option value="closed"{% if filters.state.as_deref() == Some("closed") %} selected{% endif %}>{{ crate::console::text(lang, "integrity-case-closed") }}</option>
   </select></label>
-  <label>Assignee UUID <input name="assignee" value="{{ filters.assignee.as_deref().unwrap_or_default() }}"></label>
-  <label>Subject <input name="subject" value="{{ filters.subject.as_deref().unwrap_or_default() }}"></label>
-  <button class="op-button">Filter</button>
+  <label>{{ crate::console::text(lang, "integrity-assignee-id") }} <input name="assignee" value="{{ filters.assignee.as_deref().unwrap_or_default() }}"></label>
+  <label>{{ crate::console::text(lang, "integrity-subject") }} <input name="subject" value="{{ filters.subject.as_deref().unwrap_or_default() }}"></label>
+  <button class="op-button">{{ crate::console::text(lang, "commands-history-filter") }}</button>
 </form>
 <ul>
 {% for row in rows %}
-  <li><a href="/console/integrity/cases/{{ row.id }}">{{ row.subject }} · {{ row.summary }}</a>
-    · {% if row.outcome.is_some() %}Closed{% else %}Open{% endif %}
+  <li><a href="/console/integrity/cases/{{ row.id }}?lang={{ lang }}">{{ row.subject }} · {{ row.summary }}</a>
+    · {% if row.outcome.is_some() %}{{ crate::console::text(lang, "integrity-case-closed") }}{% else %}{{ crate::console::text(lang, "integrity-case-open") }}{% endif %}
     {% if let Some(assignee) = row.assignee %} · {{ assignee }}{% endif %}</li>
-{% else %}<li>No matching cases</li>{% endfor %}
+{% else %}<li>{{ crate::console::text(lang, "integrity-no-cases") }}</li>{% endfor %}
 </ul>
-{% if let Some(next) = next %}<a rel="next" href="?{{ next }}">Older cases</a>{% endif %}
-<h2>Open a case</h2>
+{% if let Some(next) = next %}<a rel="next" href="?{{ next }}">{{ crate::console::text(lang, "integrity-older-cases") }}</a>{% endif %}
+<h2>{{ crate::console::text(lang, "integrity-create-case") }}</h2>
 <form class="op-stack" method="post">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
-  <label>Subject (account:UUID or character:ID) <input name="subject" required maxlength="138"></label>
-  <label>Summary <textarea name="summary" required maxlength="2000"></textarea></label>
-  <button class="op-button">Open case</button>
+  <label>{{ crate::console::text(lang, "integrity-case-subject") }} <input name="subject" required maxlength="138"></label>
+  <label>{{ crate::console::text(lang, "integrity-case-summary") }} <textarea name="summary" required maxlength="2000"></textarea></label>
+  <button class="op-button">{{ crate::console::text(lang, "integrity-open-case") }}</button>
 </form>
 {% endblock %}

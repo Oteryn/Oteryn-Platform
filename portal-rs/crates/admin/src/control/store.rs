@@ -1011,14 +1011,17 @@ impl Store {
             eligible.push(request.request_id);
         }
         let delivered: Vec<Request> = sqlx::query_as(
-            "UPDATE admin_control_requests SET status='delivered',agent_id=$2,
-                delivered_at=clock_timestamp(),updated_at=clock_timestamp()
-             WHERE request_id=ANY($1) AND expires_at>clock_timestamp()
-               AND NOT EXISTS (SELECT 1 FROM admin_control_scheduled_commands s
-                   WHERE s.intent_id=admin_control_requests.request_id
-                     AND s.approval_expires_at<=clock_timestamp())
-               AND ($3::bigint IS NULL OR floor(extract(epoch FROM clock_timestamp()))<$3)
-             RETURNING *",
+            "WITH delivered AS (
+                UPDATE admin_control_requests SET status='delivered',agent_id=$2,
+                    delivered_at=clock_timestamp(),updated_at=clock_timestamp()
+                WHERE request_id=ANY($1) AND expires_at>clock_timestamp()
+                  AND NOT EXISTS (SELECT 1 FROM admin_control_scheduled_commands s
+                      WHERE s.intent_id=admin_control_requests.request_id
+                        AND s.approval_expires_at<=clock_timestamp())
+                  AND ($3::bigint IS NULL OR floor(extract(epoch FROM clock_timestamp()))<$3)
+                RETURNING *
+             )
+             SELECT * FROM delivered ORDER BY issued_at,request_id",
         )
         .bind(&eligible)
         .bind(agent)

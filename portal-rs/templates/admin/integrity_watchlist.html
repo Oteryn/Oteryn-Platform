@@ -1,40 +1,40 @@
 {% extends "admin/integrity_layout.html" %}
-{% block title %}Integrity watchlist{% endblock %}
+{% block title %}{{ crate::console::text(lang, "integrity-watchlist-title") }}{% endblock %}
 {% block content %}
-<h1>Watchlist</h1>
+<h1>{{ crate::console::text(lang, "integrity-watchlist") }}</h1>
 <form class="op-stack" method="post">
   <input type="hidden" name="_csrf" value="{{ csrf }}">
   <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
-  <label>Subject (account:UUID or character:ID) <input name="subject" required maxlength="138"></label>
-  <label>Reason <textarea name="reason" required maxlength="2000"></textarea></label>
-  <label>Expires in days <input name="days" type="number" min="1" max="90" required></label>
-  <button class="op-button">Add to watchlist</button>
+  <label>{{ crate::console::text(lang, "integrity-case-subject") }} <input name="subject" required maxlength="138"></label>
+  <label>{{ crate::console::text(lang, "commands-reason") }} <textarea name="reason" required maxlength="2000"></textarea></label>
+  <label>{{ crate::console::text(lang, "integrity-watch-expires-days") }} <input name="days" type="number" min="1" max="90" required></label>
+  <button class="op-button">{{ crate::console::text(lang, "integrity-watch-add") }}</button>
 </form>
-<h2>Entries and history</h2>
+<h2>{{ crate::console::text(lang, "integrity-watch-history") }}</h2>
 {% for row in rows %}
 <section class="op-card op-stack">
   <h3>{{ row.subject }}</h3>
   <p>{{ row.reason }}</p>
-  <p>Expiry {{ row.expires_at }} · {% if row.renewed %}Renewed{% else if row.active %}Active{% else if row.ended_reason.is_some() %}Ended{% else %}Expired{% endif %}</p>
+  <p>{{ crate::console::text(lang, "integrity-watch-expiry") }} {{ row.expires_at }} · {% if row.renewed %}{{ crate::console::text(lang, "integrity-watch-renewed") }}{% else if row.active %}{{ crate::console::text(lang, "integrity-watch-active") }}{% else if row.ended_reason.is_some() %}{{ crate::console::text(lang, "integrity-watch-ended") }}{% else %}{{ crate::console::text(lang, "integrity-watch-expired") }}{% endif %}</p>
   {% if let Some(reason) = row.ended_reason %}<p>{{ reason }}</p>{% endif %}
   {% if !row.renewed && row.ended_reason.is_none() %}
-  <form class="op-row" method="post" action="/console/integrity/watchlist/{{ row.id }}">
+  <form class="op-row" method="post" action="/console/integrity/watchlist/{{ row.id }}?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
-    <label>New reason <input name="reason" maxlength="2000" required></label>
-    <label>Expires in days <input name="days" type="number" min="1" max="90" required></label>
-    <button class="op-button" name="action" value="renew">Renew</button>
+    <label>{{ crate::console::text(lang, "integrity-watch-new-reason") }} <input name="reason" maxlength="2000" required></label>
+    <label>{{ crate::console::text(lang, "integrity-watch-expires-days") }} <input name="days" type="number" min="1" max="90" required></label>
+    <button class="op-button" name="action" value="renew">{{ crate::console::text(lang, "integrity-watch-renew") }}</button>
   </form>
   {% endif %}
   {% if row.active %}
-  <form class="op-row" method="post" action="/console/integrity/watchlist/{{ row.id }}">
+  <form class="op-row" method="post" action="/console/integrity/watchlist/{{ row.id }}?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="submission" value="{{ crate::console::integrity::submission_id() }}">
-    <label>Reason for ending <input name="reason" maxlength="2000" required></label>
-    <button class="op-button" name="action" value="end">End early</button>
+    <label>{{ crate::console::text(lang, "integrity-watch-end-reason") }} <input name="reason" maxlength="2000" required></label>
+    <button class="op-button" name="action" value="end">{{ crate::console::text(lang, "integrity-watch-end") }}</button>
   </form>
   {% endif %}
 </section>
-{% else %}<p>No watchlist entries</p>{% endfor %}
-{% if let Some(next) = next %}<a rel="next" href="?before={{ next }}">Older entries</a>{% endif %}
+{% else %}<p>{{ crate::console::text(lang, "integrity-watch-empty") }}</p>{% endfor %}
+{% if let Some(next) = next %}<a rel="next" href="?before={{ next }}&amp;lang={{ lang }}">{{ crate::console::text(lang, "integrity-older-entries") }}</a>{% endif %}
 {% endblock %}

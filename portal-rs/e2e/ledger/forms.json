@@ -2560,6 +2560,7 @@
     "crate": "admin",
     "fields": [
       "assignee",
+      "lang",
       "state",
       "subject"
     ],
@@ -2569,7 +2570,7 @@
   },
   {
     "template": "templates/admin/integrity_cases.html",
-    "line": 24,
+    "line": 25,
     "action": "/console/integrity",
     "method": "POST",
     "route_pattern": "/console/integrity",

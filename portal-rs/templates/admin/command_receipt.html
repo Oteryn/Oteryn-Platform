@@ -45,7 +45,7 @@
     {% endif %}
   </section>
   {% if self.needs_totp() %}
-  <p><a href="/admin/control/step-up?request_id={{ id }}">{{ self.label("commands-totp") }}</a></p>
+  <p><a href="{{ crate::controls::http::CONSOLE_STEP_UP }}?request_id={{ id }}">{{ self.label("commands-totp") }}</a></p>
   {% else if needs_sudo %}
   <form class="op-card op-stack" method="post" action="/console/commands/{{ id }}/sudo?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
