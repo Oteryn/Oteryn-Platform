@@ -478,9 +478,10 @@ test('Game console selection, refresh and query refusal on all four pages', asyn
     await guestContext.close();
   }
   const titles = polish ? ['Pulpit', 'Światy', 'Węzły i hosty', 'Baza danych'] : ['Dashboard', 'Worlds', 'Nodes and hosts', 'Database'];
+  const reportsLabel = polish ? 'Analityka i monitoring' : 'Analytics and monitoring';
   const navLabels = polish
-    ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Obsługa alertów', 'Analityka i monitoring', 'Dane dzienne świata', 'Światy i węzły', 'Stan katalogów światów']
-    : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Alert triage', 'Analytics and monitoring', 'World daily', 'Worlds and nodes', 'World directory status'];
+    ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Obsługa alertów', reportsLabel, 'Dane dzienne świata', 'Światy i węzły', 'Stan katalogów światów']
+    : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Alert triage', reportsLabel, 'World daily', 'Worlds and nodes', 'World directory status'];
   const key = `console_${manager.id.replaceAll('-', '')}`;
   await staff.goto('/admin/roles');
   await roleAction(staff, 'create', {
@@ -503,9 +504,9 @@ test('Game console selection, refresh and query refusal on all four pages', asyn
     const path = `/console/${section}`;
     const nav = page.locator('header nav.op-tabs');
     await expect(nav.getByRole('link')).toHaveText(navLabels);
-    await expect(nav.getByRole('link', { name: navLabels[5], exact: true }))
+    await expect(nav.getByRole('link', { name: reportsLabel, exact: true }))
       .toHaveAttribute('href', `/console/reports/metrics?lang=${lang}`);
-    await nav.getByRole('link', { name: navLabels[index], exact: true }).click();
+    await nav.locator(`a[href="${path}?lang=${lang}"]`).click();
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
     await expect(page.getByRole('heading', { level: 1 })).toHaveText(titles[index]);
     const skip = page.locator('a[href="#content"]');
