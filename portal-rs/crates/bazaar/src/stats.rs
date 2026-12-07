@@ -1,7 +1,6 @@
 //! Anonymous statistics over approved projections (G-7 revision 2, §§1 and 9).
 //!
-//! T59/T60 are not present in the contract base. `StatsSource` is their narrow read seam;
-//! no production adapter or route is installed. It must read settlement completion,
+//! `StatsSource` is the narrow read seam for aggregation. It must read settlement completion,
 //! current privacy authorization and recovery fences atomically, never raw snapshots or bids.
 //! No game commands, outbox dispatch, money mutations or retained caches are needed here.
 //!
@@ -10,6 +9,10 @@
 //! These are conservative implementation choices, not an accepted public privacy
 //! policy. Production adapters must remain unavailable until that policy (including
 //! permitted cohorts and protection against differencing queries) is approved.
+
+#[path = "stats_http.rs"]
+mod stats_http;
+pub(crate) use stats_http::router;
 
 use crate::{Currency, Error};
 use std::{
@@ -168,6 +171,14 @@ pub struct StatsProjection {
 
 pub trait StatsSource: Send + Sync {
     fn read(&self) -> impl Future<Output = Result<Option<StatsProjection>, Error>> + Send;
+
+    fn read_characters(
+        &self,
+        _left: Uuid,
+        _right: Uuid,
+    ) -> impl Future<Output = Result<Option<StatsProjection>, Error>> + Send {
+        self.read()
+    }
 }
 
 /// Default integration until approved listing adapters and capabilities exist.
@@ -243,56 +254,7 @@ impl<S: StatsSource> BazaarStats<S> {
             return Err(Error::Disabled);
         }
         let projection = self.source.read().await?.ok_or(Error::Denied)?;
-        if projection.observed_at > now
-            || projection.valid_until <= now
-            || projection.valid_until <= projection.observed_at
-            || projection.observations.len() > MAX_ROWS
-            || projection.characters.len() > MAX_ROWS
-        {
-            return Err(Error::Denied);
-        }
-        let mut seen = BTreeSet::new();
-        for row in &projection.observations {
-            row.asset.validate()?;
-            if row.listing.is_nil()
-                || row.world.is_nil()
-                || !seen.insert(row.listing)
-                || row.closed_at > projection.observed_at
-            {
-                return Err(Error::Denied);
-            }
-            match row.outcome {
-                StatsOutcome::Completed {
-                    unit_price,
-                    quantity,
-                } => {
-                    if unit_price <= 0
-                        || quantity == 0
-                        || (row.currency == Currency::Gold
-                            && i128::from(unit_price) * i128::from(quantity) > 999_999_999_999)
-                        || (matches!(row.asset, StatsAsset::Character { .. }) && quantity != 1)
-                    {
-                        return Err(Error::InvalidInput);
-                    }
-                }
-                StatsOutcome::Unsold if !row.auction => return Err(Error::Denied),
-                StatsOutcome::Unsold => {}
-            }
-        }
-        seen.clear();
-        for character in &projection.characters {
-            StatsAsset::Character {
-                vocation: character.vocation,
-                level: character.level,
-            }
-            .validate()?;
-            if character.listing.is_nil()
-                || character.world.is_nil()
-                || !seen.insert(character.listing)
-            {
-                return Err(Error::Denied);
-            }
-        }
+        projection.validate(now)?;
         Ok(projection)
     }
 
@@ -308,15 +270,7 @@ impl<S: StatsSource> BazaarStats<S> {
         }
         query.validate(now)?;
         let projection = self.projection(now).await?;
-        if query.until > projection.observed_at {
-            return Err(Error::Denied);
-        }
-        summarize(
-            projection
-                .observations
-                .iter()
-                .filter(|row| query.matches(row)),
-        )
+        projection.summary(query)
     }
 
     /// Completed character sales grouped by vocation, without account grouping.
@@ -344,20 +298,7 @@ impl<S: StatsSource> BazaarStats<S> {
         }
         .validate(now)?;
         let projection = self.projection(now).await?;
-        if until > projection.observed_at {
-            return Err(Error::Denied);
-        }
-        let mut result = BTreeMap::new();
-        for vocation in 0..=20 {
-            let summary = summarize(projection.observations.iter().filter(|row| {
-                row.world == world && row.currency == currency && row.closed_at >= from && row.closed_at < until
-                    && matches!(row.asset, StatsAsset::Character { vocation: actual, .. } if actual == vocation)
-            }))?;
-            if let Some(summary) = summary {
-                result.insert(vocation, summary);
-            }
-        }
-        Ok(result)
+        projection.vocation_breakdown(world, currency, from, until)
     }
 
     /// Conservative similarity: same world/vocation and level within ten percent.
@@ -372,10 +313,128 @@ impl<S: StatsSource> BazaarStats<S> {
         now: OffsetDateTime,
     ) -> Result<Option<StatsSummary>, Error> {
         let projection = self.projection(now).await?;
-        if until > projection.observed_at {
+        projection.estimate_character(listing, currency, from, until, now)
+    }
+
+    pub async fn compare_characters(
+        &self,
+        left: Uuid,
+        right: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<CharacterComparison, Error> {
+        if !self.flags.enabled {
+            return Err(Error::Disabled);
+        }
+        if left.is_nil() || right.is_nil() || left == right {
+            return Err(Error::InvalidInput);
+        }
+        let projection = self
+            .source
+            .read_characters(left, right)
+            .await?
+            .ok_or(Error::Denied)?;
+        projection.validate(now)?;
+        projection.compare_characters(left, right)
+    }
+}
+
+impl StatsProjection {
+    fn validate(&self, now: OffsetDateTime) -> Result<(), Error> {
+        if self.observed_at > now
+            || self.valid_until <= now
+            || self.valid_until <= self.observed_at
+            || self.observations.len() > MAX_ROWS
+            || self.characters.len() > MAX_ROWS
+        {
             return Err(Error::Denied);
         }
-        let character = projection
+        let mut seen = BTreeSet::new();
+        for row in &self.observations {
+            row.asset.validate()?;
+            if row.listing.is_nil()
+                || row.world.is_nil()
+                || !seen.insert(row.listing)
+                || row.closed_at > self.observed_at
+            {
+                return Err(Error::Denied);
+            }
+            match row.outcome {
+                StatsOutcome::Completed {
+                    unit_price,
+                    quantity,
+                } => {
+                    if unit_price <= 0
+                        || quantity == 0
+                        || (row.currency == Currency::Gold
+                            && i128::from(unit_price) * i128::from(quantity) > 999_999_999_999)
+                        || (matches!(row.asset, StatsAsset::Character { .. }) && quantity != 1)
+                    {
+                        return Err(Error::InvalidInput);
+                    }
+                }
+                StatsOutcome::Unsold if !row.auction => return Err(Error::Denied),
+                StatsOutcome::Unsold => {}
+            }
+        }
+        seen.clear();
+        for character in &self.characters {
+            StatsAsset::Character {
+                vocation: character.vocation,
+                level: character.level,
+            }
+            .validate()?;
+            if character.listing.is_nil()
+                || character.world.is_nil()
+                || !seen.insert(character.listing)
+            {
+                return Err(Error::Denied);
+            }
+        }
+        Ok(())
+    }
+
+    fn summary(&self, query: &StatsQuery) -> Result<Option<StatsSummary>, Error> {
+        if query.until > self.observed_at {
+            return Err(Error::Denied);
+        }
+        summarize(self.observations.iter().filter(|row| query.matches(row)))
+    }
+
+    fn vocation_breakdown(
+        &self,
+        world: Uuid,
+        currency: Currency,
+        from: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> Result<BTreeMap<u8, StatsSummary>, Error> {
+        if until > self.observed_at {
+            return Err(Error::Denied);
+        }
+        let mut result = BTreeMap::new();
+        for vocation in 0..=20 {
+            let summary = summarize(self.observations.iter().filter(|row| {
+                row.world == world && row.currency == currency && row.closed_at >= from && row.closed_at < until
+                    && matches!(row.asset, StatsAsset::Character { vocation: actual, .. } if actual == vocation)
+            }))?;
+            if let Some(summary) = summary {
+                result.insert(vocation, summary);
+            }
+        }
+        Ok(result)
+    }
+
+    fn estimate_character(
+        &self,
+        listing: Uuid,
+        currency: Currency,
+        from: OffsetDateTime,
+        until: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<Option<StatsSummary>, Error> {
+        if until > self.observed_at {
+            return Err(Error::Denied);
+        }
+        let character = self
             .characters
             .iter()
             .find(|c| c.listing == listing)
@@ -391,32 +450,20 @@ impl<S: StatsSource> BazaarStats<S> {
             until,
         };
         query.validate(now)?;
-        summarize(projection.observations.iter().filter(|row| {
+        summarize(self.observations.iter().filter(|row| {
             row.listing != listing && row.world == character.world && row.currency == currency
                 && row.closed_at >= from && row.closed_at < until
                 && matches!(row.asset, StatsAsset::Character { vocation, level } if vocation == character.vocation && u64::from(level.abs_diff(character.level)) * 10 <= u64::from(character.level))
         }))
     }
 
-    pub async fn compare_characters(
-        &self,
-        left: Uuid,
-        right: Uuid,
-        now: OffsetDateTime,
-    ) -> Result<CharacterComparison, Error> {
-        if !self.flags.enabled {
-            return Err(Error::Disabled);
-        }
-        if left.is_nil() || right.is_nil() || left == right {
-            return Err(Error::InvalidInput);
-        }
-        let projection = self.projection(now).await?;
-        let left = projection
+    fn compare_characters(&self, left: Uuid, right: Uuid) -> Result<CharacterComparison, Error> {
+        let left = self
             .characters
             .iter()
             .find(|c| c.listing == left)
             .ok_or(Error::NotFound)?;
-        let right = projection
+        let right = self
             .characters
             .iter()
             .find(|c| c.listing == right)

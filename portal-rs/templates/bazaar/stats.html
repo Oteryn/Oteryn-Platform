@@ -1,0 +1,109 @@
+{% extends "bazaar/layout.html" %}
+{% block title %}{{ self.text(view) }}{% endblock %}
+{% block content %}
+<h1>{{ self.text(view) }}</h1>
+<nav aria-label="{{ self.text("navigation") }}">
+  <a class="op-link" href="/{{ lang }}/bazaar/history">{{ self.text("history-title") }}</a>
+  <a class="op-link" href="/{{ lang }}/bazaar/stats">{{ self.text("stats-market") }}</a>
+  <a class="op-link" href="/{{ lang }}/bazaar/stats/estimate">{{ self.text("stats-estimate") }}</a>
+  <a class="op-link" href="/{{ lang }}/bazaar/stats/compare">{{ self.text("stats-compare") }}</a>
+</nav>
+{% if view == "stats-market" %}
+<form class="op-card op-stack" method="get" action="/{{ lang }}/bazaar/stats">
+  <label>{{ self.text("stats-world") }}<input class="op-input" name="world" maxlength="36" required></label>
+  {% call currency_select() %}{% endcall %}
+  <p>{{ self.text("stats-item-help") }}</p>
+  <label>{{ self.text("stats-definition") }}<input class="op-input" name="definition" maxlength="128"></label>
+  <label>{{ self.text("stats-revision") }}<input class="op-input" name="revision" maxlength="128"></label>
+  <label>{{ self.text("stats-attributes") }}<input class="op-input" name="attributes" minlength="64" maxlength="64"></label>
+  <button class="op-button">{{ self.text("filter") }}</button>
+</form>
+{% elif view == "stats-estimate" %}
+<form class="op-card op-stack" method="get" action="/{{ lang }}/bazaar/stats/estimate">
+  <label>{{ self.text("stats-listing") }}<input class="op-input" name="listing" maxlength="36" required></label>
+  {% call currency_select() %}{% endcall %}
+  <button class="op-button">{{ self.text("stats-estimate") }}</button>
+</form>
+{% else %}
+<form class="op-card op-stack" method="get" action="/{{ lang }}/bazaar/stats/compare">
+  <label>{{ self.text("stats-left") }}<input class="op-input" name="left" maxlength="36" required></label>
+  <label>{{ self.text("stats-right") }}<input class="op-input" name="right" maxlength="36" required></label>
+  <button class="op-button">{{ self.text("stats-compare") }}</button>
+</form>
+{% endif %}
+
+{% if invalid %}
+<p role="alert">{{ self.text("stats-invalid") }}</p>
+{% else %}
+<p>{{ self.text("stats-last-update") }}
+  {% if let Some(timestamp) = updated %}<time datetime="{{ timestamp }}">{{ timestamp }}</time>
+  {% else %}{{ self.text("stats-unknown-time") }}{% endif %}
+</p>
+{% if let Some(result) = summary %}
+  {% if view == "stats-estimate" %}<p>{{ self.text("stats-estimate-help") }}</p>{% endif %}
+  {% call report(result) %}{% endcall %}
+{% elif let Some(result) = comparison %}
+  <dl>
+    <dt>{{ self.text("stats-level-difference") }}</dt><dd>{{ result.level_difference }}</dd>
+    <dt>{{ self.text("stats-same-world") }}</dt><dd>{% call boolean(result.same_world) %}{% endcall %}</dd>
+    <dt>{{ self.text("stats-same-vocation") }}</dt><dd>{% call boolean(result.same_vocation) %}{% endcall %}</dd>
+  </dl>
+  <h2>{{ self.text("stats-skills") }}</h2>
+  {% if let Some(skills) = result.skill_differences %}
+    {% if skills.is_empty() %}
+    <p>{{ self.text("stats-unavailable") }}</p>
+    {% else %}
+    <dl>{% for (skill, difference) in skills %}<dt>{{ self.skill(skill) }}</dt><dd>{{ difference }}</dd>{% endfor %}</dl>
+    {% endif %}
+  {% else %}
+  <p>{{ self.text("stats-unavailable") }}</p>
+  {% endif %}
+{% else %}
+  {% for (vocation, result) in vocations %}
+    <section class="op-card op-stack">
+      <h2>{{ self.text("stats-vocation") }} {{ vocation }}</h2>
+      {% call report(result) %}{% endcall %}
+    </section>
+  {% else %}
+    <p role="status">{{ self.text("stats-unavailable") }}</p>
+  {% endfor %}
+{% endif %}
+{% endif %}
+{% endblock %}
+
+{% macro boolean(value) %}
+{% if value %}{{ self.text("stats-yes") }}{% else %}{{ self.text("stats-no") }}{% endif %}
+{% endmacro %}
+
+{% macro currency_select() %}
+<label>{{ self.text("currency") }}
+  <select class="op-input" name="currency">
+    <option value="gold">{{ self.text("gold") }}</option>
+    <option value="coins"{% if self.currency_label() == "stats-coin-units" %} selected{% endif %}>{{ self.text("coins") }}</option>
+  </select>
+</label>
+{% endmacro %}
+
+{% macro report(result) %}
+<dl>
+  <dt>{% if view == "stats-estimate" %}{{ self.text("stats-estimated-value") }}{% else %}{{ self.text("stats-market-price") }}{% endif %}</dt>
+  <dd>{{ self.price(result.market_price) }} {{ self.text(self.currency_label()) }}</dd>
+  <dt>{{ self.text("stats-completed-sales") }}</dt><dd>{{ result.sales }}</dd>
+  {% if view != "stats-estimate" %}
+  <dt>{{ self.text("stats-turnover") }}</dt><dd>{{ result.turnover }} {{ self.text(self.currency_label()) }}</dd>
+  <dt>{{ self.text("stats-record") }}</dt><dd>{{ result.record_unit_price }} {{ self.text(self.currency_label()) }}</dd>
+  <dt>{{ self.text("stats-auctions") }}</dt>
+  <dd>{% if let Some((successes, total)) = result.auction_success %}{{ successes }} / {{ total }}{% else %}{{ self.text("stats-unavailable") }}{% endif %}</dd>
+  {% endif %}
+</dl>
+{% if view != "stats-estimate" %}
+<h3>{{ self.text("stats-price-history") }}</h3>
+<ul>
+  {% for point in result.history %}
+  <li><time datetime="{{ point.day }}">{{ point.day }}</time> · {{ self.price(point.market_price) }} {{ self.text(self.currency_label()) }} · {{ self.text("stats-completed-sales") }} {{ point.sales }}</li>
+  {% else %}
+  <li>{{ self.text("stats-unavailable") }}</li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endmacro %}

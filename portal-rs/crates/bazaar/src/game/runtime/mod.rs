@@ -18,6 +18,7 @@ use super::{
     Authority, CoinReservations, Command, Error, Outbox, PlatformAccounts, PreparedIntent, Settings,
 };
 use crate::{Accounts, Bazaar, Currency, Flags, Form, Kind, Listing, NewListing, Reservations};
+pub(crate) use config::ENABLED;
 pub use config::{Config, Fence};
 use oteryn_internal_api::canonical::{self, Value};
 use serde::{Deserialize, Serialize};

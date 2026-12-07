@@ -598,3 +598,6 @@ Source scan: `python3 e2e/inventory.py`. `{lang}` expands to pl and en in all fo
 | abuse-reports | `support/reports` | Account | support | False | NOT_RUN |
 | bazaar | `bazaar` | World | bazaar | False | NOT_RUN |
 | account-bazaar | `account/bazaar` | Account | bazaar | False | NOT_RUN |
+| `/{lang}/bazaar/stats` | bazaar | OTERYN_BAZAAR_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/bazaar/stats/estimate` | bazaar | OTERYN_BAZAAR_ENABLED | anonymous/player | pending | NOT_RUN |
+| `/{lang}/bazaar/stats/compare` | bazaar | OTERYN_BAZAAR_ENABLED | anonymous/player | pending | NOT_RUN |

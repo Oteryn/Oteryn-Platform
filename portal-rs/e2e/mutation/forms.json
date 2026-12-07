@@ -1945,7 +1945,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:43",
+      "source": "templates/bazaar/history.html:44",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -1973,7 +1973,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:126",
+      "source": "templates/bazaar/history.html:127",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -1991,7 +1991,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:168",
+      "source": "templates/bazaar/history.html:169",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -2009,7 +2009,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:177",
+      "source": "templates/bazaar/history.html:178",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],

@@ -311,6 +311,10 @@ impl Runtime {
                 sessions,
                 oteryn_web::session::middleware,
             ))
+            .merge(crate::stats::router(
+                self.clone(),
+                crate::stats::StatsFlags { enabled: true },
+            ))
     }
     async fn cards(
         &self,
@@ -1403,6 +1407,101 @@ fn bind_discovery_key(sql: &mut sqlx::QueryBuilder<sqlx::Postgres>, key: Discove
         DiscoveryKey::Timestamp(timestamp) => sql.push_bind(timestamp),
         DiscoveryKey::Number(number) => sql.push_bind(number),
     };
+}
+
+impl crate::stats::StatsSource for Runtime {
+    async fn read(&self) -> Result<Option<crate::stats::StatsProjection>, crate::Error> {
+        // The live listing authority does not authorize public settled-sale cohorts.
+        crate::stats::UnavailableStatsSource.read().await
+    }
+
+    async fn read_characters(
+        &self,
+        left: Uuid,
+        right: Uuid,
+    ) -> Result<Option<crate::stats::StatsProjection>, crate::Error> {
+        use crate::characters::CharacterEvidence;
+        use crate::stats::{StatsCharacter, StatsProjection, StatsSkill};
+
+        let search = self.discovery().map_err(discovery_error)?;
+        let query = SearchQuery::default();
+        let mut tx = search.begin_search(None, &query).await?;
+        let Some((complete_through, _)) = search
+            .projection
+            .watermark(&mut tx)
+            .await
+            .map_err(discovery_error)?
+        else {
+            return Ok(None);
+        };
+        let as_of = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut characters = Vec::with_capacity(2);
+        for id in [left, right] {
+            let rows = search
+                .projection
+                .rows(&mut tx, &query, None, Some(id), None, as_of)
+                .await
+                .map_err(discovery_error)?;
+            let Some(candidate) = rows
+                .first()
+                .filter(|row| row.candidate.row.kind == Kind::Character)
+            else {
+                continue;
+            };
+            let Some(snapshot) = self
+                .authority()
+                .approved(&mut tx, &candidate.candidate.row)
+                .await?
+            else {
+                continue;
+            };
+            let mut skills = std::collections::BTreeMap::new();
+            for skill in snapshot.skills {
+                let key = match skill.key.as_str() {
+                    "fist" => StatsSkill::Fist,
+                    "club" => StatsSkill::Club,
+                    "sword" => StatsSkill::Sword,
+                    "axe" => StatsSkill::Axe,
+                    "distance" => StatsSkill::Distance,
+                    "shielding" => StatsSkill::Shielding,
+                    "fishing" => StatsSkill::Fishing,
+                    "magic" => StatsSkill::Magic,
+                    _ => continue,
+                };
+                skills.insert(
+                    key,
+                    skill.level.try_into().map_err(|_| crate::Error::Denied)?,
+                );
+            }
+            characters.push(StatsCharacter {
+                listing: id,
+                world: snapshot.world.parse().map_err(|_| crate::Error::Denied)?,
+                vocation: snapshot.vocation,
+                level: snapshot
+                    .level
+                    .try_into()
+                    .map_err(|_| crate::Error::Denied)?,
+                skills: Some(skills),
+            });
+        }
+        if !self
+            .authority()
+            .fresh(&mut tx)
+            .await
+            .map_err(discovery_error)?
+        {
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(Some(StatsProjection {
+            observed_at: complete_through,
+            valid_until: complete_through + Duration::seconds(29),
+            observations: Vec::new(),
+            characters,
+        }))
+    }
 }
 
 impl DiscoveryProjection<'_> {
