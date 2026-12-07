@@ -56,9 +56,10 @@ function harness(directory) {
   };
 }
 
-async function seedAccount(setup, lang) {
+async function seedAccount(setup, lang, accounts) {
   const account = { email: `console-${randomUUID()}@example.invalid`, password: password() };
   const { accountId } = await setup.seed('account', { ...account, locale: lang });
+  accounts?.push(accountId);
   const { recoveryCodes, totpSecret } = await setup.seed('account-mfa', { accountId, password: account.password });
   return { ...account, accountId, code: recoveryCodes[0], totpSecret };
 }
@@ -396,71 +397,170 @@ test('staff console forms use the authenticated Admin Agent channel', async ({ p
   }
 });
 
-test('World operator sees qualified daily boosts, history and raids', async ({ page, staffHarness: setup }, info) => {
-  const lang = info.project.metadata.locale;
-  const operator = await seedAccount(setup, lang);
-  await queryWith(setup.connect,
-    "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_viewer'",
-    [operator.accountId]);
-  await staffLogin(page, lang, operator, setup.connect);
-
-  const route = url('/console/worlds/daily', { lang, world: dailyWorldId });
-  expect((await page.goto(route)).status()).toBe(503);
-
-  const contract = readFileSync(new URL('../../../docs/contracts/OTERYN_V2_WORLD_DAILY_FAMILY_CONTRACT_PROPOSAL.md',
-    import.meta.url), 'utf8');
-  const fixture = JSON.parse(contract.split('\n').find(line =>
-    line.startsWith('{"contract_version":2,"operation":"PublishWorldDailyV2"')));
-  expect(fixture.world_id).toBe(dailyWorldId);
-  expect(fixture.source_authority).toBe(dailyAuthority);
+async function fixtureTransaction(setup, run) {
   const db = setup.connect();
   try {
-    const [{ id: version }] = (await db.query(
-      "INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id")).rows;
-    const entries = [
-      ['Creature', 'rat', 'Rat', 'Szczur'],
-      ['Creature', 'ferumbras', 'Ferumbras', 'Ferumbras'],
-      ['Creature', 'dragon', 'Dragon', 'Smok'],
-      ['Creature', 'orshabaal', 'Orshabaal', 'Orshabaal'],
-      ['Raid', 'raid:orc_camp', 'Orc Camp', 'Obóz orków'],
-      ['Raid', 'raid:badger', 'Badger', 'Borsuk'],
-    ];
-    for (const [kind, key, en, pl] of entries) {
-      await db.query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,$2,$3,'{}',true)",
-        [version, kind, key]);
-      await db.query('INSERT INTO world_visibility(kind,key,allowed) VALUES($1,$2,true)', [kind, key]);
-      await db.query('INSERT INTO world_admin_names(kind,key,en,pl) VALUES($1,$2,$3,$4)', [kind, key, en, pl]);
+    const connection = await db.connect();
+    try {
+      await connection.query('BEGIN');
+      const result = await run(connection);
+      await connection.query('COMMIT');
+      return result;
+    } catch (error) {
+      await connection.query('ROLLBACK');
+      throw error;
+    } finally {
+      connection.release();
     }
-    await db.query('UPDATE world_active_version SET version_id=$1', [version]);
-    await db.query("INSERT INTO world_status(id,name) VALUES($1,'Daily Fixture World')", [dailyWorldId]);
-    const [{ observed }] = (await db.query(
-      'SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS observed')).rows;
-    const shift = Number(observed) - Number(fixture.source_observed_at);
-    const timestamps = ['effective_from', 'effective_until', 'history_complete_from', 'started_at', 'scheduled_at'];
-    const content = JSON.stringify({ world_id: dailyWorldId, daily: fixture.daily }, (key, value) =>
-      timestamps.includes(key) && value !== 'unavailable' ? String(Number(value) + shift) : value);
-    await db.query('UPDATE public_projection_state SET highest_epoch=$1', [fixture.projection_epoch]);
-    await db.query(`INSERT INTO today_snapshots(authority,world_id,epoch,revision,observed,content,fingerprint)
-      VALUES($1,$2,$3,$4,$5,$6,sha256(convert_to($6,'UTF8')))`,
-    [dailyAuthority, dailyWorldId, fixture.projection_epoch, fixture.projection_revision, observed, content]);
-    await db.query('INSERT INTO today_watermarks(authority,epoch,complete_through,observed) VALUES($1,$2,$3,$3)',
-      [dailyAuthority, fixture.projection_epoch, observed]);
   } finally {
     await db.end();
   }
+}
 
-  const rendered = await page.goto(route);
-  expect(rendered.status()).toBe(200);
-  expect(rendered.headers()['cache-control']).toBe('no-store, max-age=0');
-  await expect(page.locator('html')).toHaveAttribute('lang', lang);
-  const main = page.locator('main');
-  await expect(main.getByRole('heading', { name: 'Daily Fixture World', exact: true })).toBeVisible();
-  await expect(main.locator('dd').first()).toHaveText(lang === 'pl' ? 'Szczur' : 'Rat');
-  await expect(main.locator('dd').nth(1)).toHaveText('Ferumbras');
-  await expect(main.locator('section').nth(1)).toContainText(lang === 'pl' ? 'Smok' : 'Dragon');
-  await expect(main.locator('section').nth(1)).toContainText('Orshabaal');
-  await expect(main.getByText(lang === 'pl' ? 'Obóz orków' : 'Orc Camp', { exact: true })).toBeVisible();
-  await expect(main.getByText(lang === 'pl' ? 'Borsuk' : 'Badger', { exact: true })).toBeVisible();
+async function cleanStaffFixtures(db, accounts, requests = []) {
+  // Only this disposable fixture transaction may remove its own retained evidence.
+  // PostgreSQL holds these table locks through commit or rollback.
+  await db.query('ALTER TABLE audit_log DISABLE TRIGGER audit_log_analytics_expiry_only');
+  await db.query('ALTER TABLE audit_evidence_records DISABLE TRIGGER audit_evidence_records_append_only');
+  await db.query(`WITH removed AS (
+    DELETE FROM audit_log WHERE actor=ANY($1::uuid[]) OR request_id=ANY($2::uuid[]) RETURNING id
+  )
+    DELETE FROM audit_evidence_records WHERE id IN (SELECT id FROM removed)`, [accounts, requests]);
+  await db.query('ALTER TABLE audit_evidence_records ENABLE TRIGGER audit_evidence_records_append_only');
+  await db.query('ALTER TABLE audit_log ENABLE TRIGGER audit_log_analytics_expiry_only');
+
+  await db.query(`DELETE FROM outbox WHERE kind='notify.email' AND idempotency_key IN (
+    SELECT id::text FROM email_outbox WHERE account_id=ANY($1::uuid[])
+  )`, [accounts]);
+  for (const table of ['account_roles', 'admin_control_step_up_attempts', 'web_sessions',
+    'web_known_devices', 'security_events', 'credential_security_events', 'account_mfa_tokens',
+    'account_recovery_codes', 'account_mfa_totp', 'email_outbox']) {
+    await db.query(`DELETE FROM ${table} WHERE account_id=ANY($1::uuid[])`, [accounts]);
+  }
+  await db.query('DELETE FROM accounts WHERE id=ANY($1::uuid[])', [accounts]);
+}
+
+async function cleanControlRequests(db, accounts) {
+  const { rows } = await db.query('SELECT request_id FROM admin_control_requests WHERE actor=ANY($1::uuid[])', [accounts]);
+  const requests = rows.map(row => row.request_id);
+  if (requests.length) {
+    await db.query('DELETE FROM admin_approvals WHERE request_id=ANY($1::uuid[])', [requests]);
+    await db.query('ALTER TABLE admin_control_results DISABLE TRIGGER admin_control_results_append_only');
+    await db.query('DELETE FROM admin_control_results WHERE request_id=ANY($1::uuid[])', [requests]);
+    await db.query('ALTER TABLE admin_control_results ENABLE TRIGGER admin_control_results_append_only');
+    await db.query('DELETE FROM admin_control_requests WHERE request_id=ANY($1::uuid[])', [requests]);
+  }
+  await cleanStaffFixtures(db, accounts, requests);
+}
+
+async function currentAgent(setup) {
+  const [stored] = await queryWith(setup.connect,
+    'SELECT to_jsonb(a) AS snapshot FROM admin_control_agents a WHERE agent_id=$1', [agentId]);
+  return stored?.snapshot;
+}
+
+async function restoreAgent(db, snapshot) {
+  if (!snapshot) {
+    await db.query('DELETE FROM admin_control_agents WHERE agent_id=$1', [agentId]);
+    return;
+  }
+  await db.query(`UPDATE admin_control_agents a SET
+    (build, catalog_digest, advertised_operations, served_worlds, served_nodes, owner_epoch, last_seen_at, updated_at) =
+    (saved.build, saved.catalog_digest, saved.advertised_operations, saved.served_worlds, saved.served_nodes,
+      saved.owner_epoch, saved.last_seen_at, saved.updated_at)
+    FROM jsonb_populate_record(NULL::admin_control_agents,$1::jsonb) saved WHERE a.agent_id=saved.agent_id`,
+  [JSON.stringify(snapshot)]);
+}
+
+test('World operator sees qualified daily boosts, history and raids', async ({ page, staffHarness: setup }, info) => {
+  const lang = info.project.metadata.locale;
+  const accounts = [];
+  let fixtureState;
+  try {
+    const operator = await seedAccount(setup, lang, accounts);
+    await queryWith(setup.connect,
+      "INSERT INTO account_roles(account_id,role_id) SELECT $1,id FROM roles WHERE key='game_viewer'",
+      [operator.accountId]);
+    await staffLogin(page, lang, operator, setup.connect);
+
+    const route = url('/console/worlds/daily', { lang, world: dailyWorldId });
+    expect((await page.goto(route)).status()).toBe(503);
+
+    const contract = readFileSync(new URL('../../../docs/contracts/OTERYN_V2_WORLD_DAILY_FAMILY_CONTRACT_PROPOSAL.md',
+      import.meta.url), 'utf8');
+    const fixture = JSON.parse(contract.split('\n').find(line =>
+      line.startsWith('{"contract_version":2,"operation":"PublishWorldDailyV2"')));
+    expect(fixture.world_id).toBe(dailyWorldId);
+    expect(fixture.source_authority).toBe(dailyAuthority);
+    fixtureState = await fixtureTransaction(setup, async db => {
+      const [{ version_id: active }] = (await db.query('SELECT version_id FROM world_active_version')).rows;
+      const [{ highest_epoch: epoch }] = (await db.query('SELECT highest_epoch FROM public_projection_state')).rows;
+      const [{ revision, modified_in }] = (await db.query('SELECT revision, modified_in FROM client_directory_epoch')).rows;
+      const [{ id: version }] = (await db.query(
+        "INSERT INTO world_versions(id,source_commit,status) VALUES(uuidv7(),repeat('a',40),'ready') RETURNING id")).rows;
+      const entries = [
+        ['Creature', 'rat', 'Rat', 'Szczur'],
+        ['Creature', 'ferumbras', 'Ferumbras', 'Ferumbras'],
+        ['Creature', 'dragon', 'Dragon', 'Smok'],
+        ['Creature', 'orshabaal', 'Orshabaal', 'Orshabaal'],
+        ['Raid', 'raid:orc_camp', 'Orc Camp', 'Obóz orków'],
+        ['Raid', 'raid:badger', 'Badger', 'Borsuk'],
+      ];
+      for (const [kind, key, en, pl] of entries) {
+        await db.query("INSERT INTO world_entities(version_id,kind,key,data,publishable) VALUES($1,$2,$3,'{}',true)",
+          [version, kind, key]);
+        await db.query('INSERT INTO world_visibility(kind,key,allowed) VALUES($1,$2,true)', [kind, key]);
+        await db.query('INSERT INTO world_admin_names(kind,key,en,pl) VALUES($1,$2,$3,$4)', [kind, key, en, pl]);
+      }
+      await db.query('UPDATE world_active_version SET version_id=$1', [version]);
+      await db.query("INSERT INTO world_status(id,name) VALUES($1,'Daily Fixture World')", [dailyWorldId]);
+      const [{ observed }] = (await db.query(
+        'SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS observed')).rows;
+      const shift = Number(observed) - Number(fixture.source_observed_at);
+      const timestamps = ['effective_from', 'effective_until', 'history_complete_from', 'started_at', 'scheduled_at'];
+      const content = JSON.stringify({ world_id: dailyWorldId, daily: fixture.daily }, (key, value) =>
+        timestamps.includes(key) && value !== 'unavailable' ? String(Number(value) + shift) : value);
+      await db.query('UPDATE public_projection_state SET highest_epoch=$1', [fixture.projection_epoch]);
+      await db.query(`INSERT INTO today_snapshots(authority,world_id,epoch,revision,observed,content,fingerprint)
+        VALUES($1,$2,$3,$4,$5,$6,sha256(convert_to($6,'UTF8')))`,
+      [dailyAuthority, dailyWorldId, fixture.projection_epoch, fixture.projection_revision, observed, content]);
+      await db.query('INSERT INTO today_watermarks(authority,epoch,complete_through,observed) VALUES($1,$2,$3,$3)',
+        [dailyAuthority, fixture.projection_epoch, observed]);
+      return { active, epoch, revision, modified_in, version, entries };
+    });
+
+    const rendered = await page.goto(route);
+    expect(rendered.status()).toBe(200);
+    expect(rendered.headers()['cache-control']).toBe('no-store, max-age=0');
+    await expect(page.locator('html')).toHaveAttribute('lang', lang);
+    const main = page.locator('main');
+    await expect(main.getByRole('heading', { name: 'Daily Fixture World', exact: true })).toBeVisible();
+    await expect(main.locator('dd').first()).toHaveText(lang === 'pl' ? 'Szczur' : 'Rat');
+    await expect(main.locator('dd').nth(1)).toHaveText('Ferumbras');
+    await expect(main.locator('section').nth(1)).toContainText(lang === 'pl' ? 'Smok' : 'Dragon');
+    await expect(main.locator('section').nth(1)).toContainText('Orshabaal');
+    await expect(main.getByText(lang === 'pl' ? 'Obóz orków' : 'Orc Camp', { exact: true })).toBeVisible();
+    await expect(main.getByText(lang === 'pl' ? 'Borsuk' : 'Badger', { exact: true })).toBeVisible();
+  } finally {
+    await fixtureTransaction(setup, async db => {
+      if (fixtureState) {
+        const { active, epoch, revision, modified_in, version, entries } = fixtureState;
+        await db.query('DELETE FROM today_watermarks WHERE authority=$1', [dailyAuthority]);
+        await db.query('DELETE FROM today_snapshots WHERE authority=$1 AND world_id=$2', [dailyAuthority, dailyWorldId]);
+        await db.query('DELETE FROM world_status WHERE id=$1', [dailyWorldId]);
+        await db.query('UPDATE client_directory_epoch SET revision=$1, modified_in=$2 WHERE id=1', [revision, modified_in]);
+        await db.query('UPDATE public_projection_state SET highest_epoch=$1 WHERE id=1', [epoch]);
+        await db.query('UPDATE world_active_version SET version_id=$1 WHERE singleton', [active]);
+        for (const [kind, key] of entries) {
+          await db.query('DELETE FROM world_admin_names WHERE kind=$1 AND key=$2', [kind, key]);
+          await db.query('DELETE FROM world_visibility WHERE kind=$1 AND key=$2', [kind, key]);
+        }
+        await db.query('DELETE FROM world_entities WHERE version_id=$1', [version]);
+        await db.query('DELETE FROM world_versions WHERE id=$1', [version]);
+      }
+      await cleanStaffFixtures(db, accounts);
+    });
+  }
 });
 
 async function commandStepUp(page, account, detail) {
@@ -475,12 +575,14 @@ async function commandStepUp(page, account, detail) {
 
 test('a two-person scheduled restart is rechecked, delivered and rendered', async ({ page, staffHarness: setup }, info) => {
   const lang = info.project.metadata.locale;
+  const snapshot = await currentAgent(setup);
   const agent = adminAgent(setup);
+  const accounts = [];
   const reviewerContext = await page.context().browser().newContext({ baseURL: setup.origin, locale: lang });
   const reviewerPage = await reviewerContext.newPage();
   try {
-    const requester = await seedAccount(setup, lang);
-    const reviewer = await seedAccount(setup, lang);
+    const requester = await seedAccount(setup, lang, accounts);
+    const reviewer = await seedAccount(setup, lang, accounts);
     await queryWith(setup.connect, `INSERT INTO account_roles(account_id,role_id)
       SELECT a.id,r.id FROM accounts a CROSS JOIN roles r
       WHERE a.id=ANY($1::uuid[]) AND r.key='game_operator'`, [[requester.accountId, reviewer.accountId]]);
@@ -555,18 +657,35 @@ test('a two-person scheduled restart is rechecked, delivered and rendered', asyn
     await expect(page.locator('main')).toContainText(restartSaveReceipt);
   } finally {
     agent.close();
-    await reviewerContext.close();
+    try {
+      await reviewerContext.close();
+    } finally {
+      await fixtureTransaction(setup, async db => {
+        // Follow scheduler lock order so teardown can also remove a failed test's pending work.
+        await db.query('SELECT id FROM accounts WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE', [accounts]);
+        await db.query('SELECT id FROM admin_control_command_intents WHERE requester=ANY($1::uuid[]) FOR UPDATE', [accounts]);
+        await db.query(`DELETE FROM admin_control_scheduled_commands WHERE intent_id IN (
+          SELECT id FROM admin_control_command_intents WHERE requester=ANY($1::uuid[])
+        )`, [accounts]);
+        await db.query('DELETE FROM admin_control_command_intents WHERE requester=ANY($1::uuid[])', [accounts]);
+        await cleanControlRequests(db, accounts);
+        await restoreAgent(db, snapshot);
+      });
+    }
   }
 });
 
 test('stored analytics receipts produce a shadow hit and an acknowledgeable alert after promotion', async ({ page, staffHarness: setup }, info) => {
   const lang = info.project.metadata.locale;
-  const actor = await seedAccount(setup, lang);
+  const snapshot = await currentAgent(setup);
+  const accounts = [];
+  const evaluationJobs = [];
   const name = `Wealth increase ${randomUUID()}`;
   const rules = url('/console/integrity/rules', { lang });
   const alerts = url('/console/integrity/alerts', { lang });
   const agent = adminAgent(setup);
   try {
+    const actor = await seedAccount(setup, lang, accounts);
     await queryWith(setup.connect, `INSERT INTO account_roles(account_id,role_id)
       SELECT $1,id FROM roles WHERE key IN ('platform_admin','game_analyst')`, [actor.accountId]);
     await staffLogin(page, lang, actor, setup.connect);
@@ -610,6 +729,7 @@ test('stored analytics receipts produce a shadow hit and an acknowledgeable aler
     async function evaluate(mode) {
       const [{ id }] = await queryWith(setup.connect, `INSERT INTO outbox(kind,payload,idempotency_key)
         VALUES('integrity.evaluate','{}',$1) RETURNING id`, [randomUUID()]);
+      evaluationJobs.push(id);
       await expect.poll(async () => (await queryWith(setup.connect,
         'SELECT state FROM outbox WHERE id=$1', [id]))[0].state).toBe('done');
       const [hit] = await queryWith(setup.connect, `SELECT id,status,hit_count,acknowledged_at
@@ -654,5 +774,17 @@ test('stored analytics receipts produce a shadow hit and an acknowledgeable aler
       WHERE action='console.integrity.alert_acknowledged' AND target=$1`, [active])).toEqual([{ actor: actor.accountId }]);
   } finally {
     agent.close();
+    await fixtureTransaction(setup, async db => {
+      const { rows } = await db.query(`SELECT id FROM admin_integrity_rules WHERE id IN (
+        SELECT rule_id FROM admin_integrity_rule_versions WHERE config->>'name'=$1
+      ) FOR UPDATE`, [name]);
+      const ruleIds = rows.map(row => row.id);
+      await db.query('DELETE FROM admin_integrity_evaluations WHERE rule_id=ANY($1::uuid[])', [ruleIds]);
+      await db.query('DELETE FROM admin_integrity_rule_versions WHERE rule_id=ANY($1::uuid[])', [ruleIds]);
+      await db.query('DELETE FROM admin_integrity_rules WHERE id=ANY($1::uuid[])', [ruleIds]);
+      await db.query('DELETE FROM outbox WHERE id=ANY($1::uuid[])', [evaluationJobs]);
+      await cleanControlRequests(db, accounts);
+      await restoreAgent(db, snapshot);
+    });
   }
 });
