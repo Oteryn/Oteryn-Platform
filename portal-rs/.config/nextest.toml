@@ -1,0 +1,7 @@
+[test-groups]
+public-listener-fixture = { max-threads = 1 }
+
+[[profile.default.overrides]]
+# The libtest mutex cannot serialize listener fixtures across nextest processes.
+filter = 'binary(public_listener_guard)'
+test-group = 'public-listener-fixture'
