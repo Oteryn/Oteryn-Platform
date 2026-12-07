@@ -1,9 +1,9 @@
 //! Agent-initiated control-plane transport. Only verified TLS extensions authenticate peers.
-use crate::control::{canonical, catalog, result_schema, signer, store};
+use crate::control::{canonical, catalog, dispatch, result_schema, signer, store};
 use axum::{
     Json, Router,
     extract::{Request, State},
-    http::StatusCode,
+    http::{HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
@@ -122,6 +122,7 @@ struct Context {
     pool: PgPool,
     store: store::Store,
     binding: AgentBinding,
+    registry: Option<Arc<dispatch::Registry>>,
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 #[derive(Debug)]
@@ -159,7 +160,7 @@ impl From<store::Error> for HttpError {
             store::Error::IllegalTransition => {
                 Self(StatusCode::CONFLICT, "ADM_PRECONDITION_FAILED")
             }
-            store::Error::SelfApproval => Self::forbidden(),
+            store::Error::SelfApproval | store::Error::DispatchForbidden => Self::forbidden(),
             store::Error::Storage(e) => e.into(),
             store::Error::Audit(_) => Self(StatusCode::SERVICE_UNAVAILABLE, "ADM_INTERNAL"),
         }
@@ -169,7 +170,7 @@ impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
         (
             self.0,
-            Json(json!({"error":{"code":self.1,"retryable": self.1 == "ADM_INTERNAL"}})),
+            Json(json!({"error":{"code":self.1,"retryable": matches!(self.1, "ADM_INTERNAL" | "ADM_TARGET_UNAVAILABLE")}})),
         )
             .into_response()
     }
@@ -190,6 +191,16 @@ pub fn router_with_phase2(
     enabled: bool,
     bindings: Vec<AgentBinding>,
     phase2: store::Phase2Allowlist,
+) -> Result<Router, guard::ConfigError> {
+    router_with_dispatch(pool, enabled, bindings, phase2, None)
+}
+
+fn router_with_dispatch(
+    pool: PgPool,
+    enabled: bool,
+    bindings: Vec<AgentBinding>,
+    phase2: store::Phase2Allowlist,
+    registry: Option<Arc<dispatch::Registry>>,
 ) -> Result<Router, guard::ConfigError> {
     let identities = Arc::new(IdentityMap::new(
         bindings
@@ -220,6 +231,7 @@ pub fn router_with_phase2(
             store: store::Store::new(pool.clone(), store::Config { enabled })
                 .with_phase2_allowlist(phase2.clone()),
             binding: binding.clone(),
+            registry: registry.clone(),
             gate: gate.clone(),
         };
         let small = Router::new()
@@ -298,11 +310,34 @@ async fn dispatch_peer(State(state): State<Dispatch>, request: Request, _: Next)
         _ => response,
     }
 }
+fn dispatch_offer(ctx: &Context, headers: &HeaderMap) -> Result<bool, HttpError> {
+    if ctx.registry.is_none() {
+        return Ok(false);
+    }
+    let mut offers = headers.get_all(dispatch::HEADER).iter();
+    match offers.next() {
+        None => Ok(false),
+        Some(value) if value == dispatch::CONTRACT && offers.next().is_none() => Ok(true),
+        Some(_) => Err(HttpError::invalid()),
+    }
+}
+
+fn dispatch_response(body: Value, negotiated: bool) -> Response {
+    let mut response = Json(body).into_response();
+    if negotiated {
+        response.headers_mut().insert(
+            dispatch::HEADER,
+            HeaderValue::from_static(dispatch::CONTRACT),
+        );
+    }
+    response
+}
+
 fn check(ctx: &Context, agent: &str, epoch: i64) -> Result<(), HttpError> {
     if agent != ctx.binding.agent_id {
         return Err(HttpError::forbidden());
     }
-    if !(1..=9_007_199_254_740_992).contains(&epoch) {
+    if !(1..=dispatch::MAX_EPOCH).contains(&epoch) {
         return Err(HttpError::invalid());
     }
     Ok(())
@@ -374,9 +409,11 @@ fn valid_clock(clock: &str) -> Result<(), HttpError> {
 }
 async fn hello(
     State(ctx): State<Context>,
+    headers: HeaderMap,
     raw: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<Value>, HttpError> {
+) -> Result<Response, HttpError> {
     let h: Hello = body(raw)?;
+    let offered = dispatch_offer(&ctx, &headers)?;
     check(&ctx, &h.agent_id, h.owner_epoch)?;
     if !h
         .worlds
@@ -403,14 +440,14 @@ async fn hello(
     // A competing owner at the same or newer epoch makes this hello ambiguous.
     let conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_agents WHERE agent_id<>$1 AND owner_epoch >= $2 AND (served_worlds && $3 OR served_nodes && $4))")
         .bind(&h.agent_id).bind(h.owner_epoch).bind(&h.worlds).bind(&h.nodes).fetch_one(&mut *tx).await?;
-    if conflict {
+    if conflict && !offered {
         return Err(store::Error::Unavailable.into());
     }
     ctx.store
         .register_agent_in(
             &mut tx,
             &store::AgentHello {
-                agent_id: h.agent_id,
+                agent_id: h.agent_id.clone(),
                 build: h.build_revision,
                 catalog_digest: digest,
                 advertised_operations,
@@ -420,8 +457,16 @@ async fn hello(
             },
         )
         .await?;
+    let negotiated = if let Some(registry) = &ctx.registry {
+        dispatch::negotiate(&mut tx, registry, &h.agent_id, h.owner_epoch, offered).await?
+    } else {
+        false
+    };
     tx.commit().await?;
-    Ok(Json(json!({"status":"registered"})))
+    Ok(dispatch_response(
+        json!({"status":"registered"}),
+        negotiated,
+    ))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -438,42 +483,96 @@ const fn max_batch() -> u32 {
 }
 async fn channel(
     State(ctx): State<Context>,
+    headers: HeaderMap,
     raw: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<Value>, HttpError> {
+) -> Result<Response, HttpError> {
     let p: Poll = body(raw)?;
+    let offered = dispatch_offer(&ctx, &headers)?;
     check(&ctx, &p.agent_id, p.owner_epoch)?;
     if p.wait_seconds > 25 || !(1..=max_batch()).contains(&p.limit) {
         return Err(HttpError::invalid());
     }
-    let (_, validity) = ctx
-        .binding
-        .current_result_key(time::OffsetDateTime::now_utc().unix_timestamp())
-        .ok_or_else(HttpError::untrusted_signer)?;
+    let legacy_validity = if offered {
+        None
+    } else {
+        Some(
+            ctx.binding
+                .current_result_key(time::OffsetDateTime::now_utc().unix_timestamp())
+                .ok_or_else(HttpError::untrusted_signer)?
+                .1,
+        )
+    };
     let mut tx = ctx.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
+    if offered {
+        store::ownership_lock(&mut tx, true).await?;
+    }
     ingress_lock(&mut tx, true).await?;
-    session(&mut tx, &ctx.binding, p.owner_epoch).await?;
+    let negotiated = if let Some(registry) = &ctx.registry {
+        dispatch::session(&mut tx, registry, &p.agent_id, p.owner_epoch, offered).await?
+    } else {
+        None
+    };
+    let validity = legacy_validity
+        .or(negotiated.map(|session| session.validity))
+        .ok_or_else(HttpError::untrusted_signer)?;
+    if !offered {
+        session(&mut tx, &ctx.binding, p.owner_epoch).await?;
+    }
     tx.commit().await?;
     ctx.store.heartbeat(&p.agent_id, p.owner_epoch).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(u64::from(p.wait_seconds));
     loop {
-        if !validity.contains(time::OffsetDateTime::now_utc().unix_timestamp()) {
+        if !offered && !validity.contains(time::OffsetDateTime::now_utc().unix_timestamp()) {
             return Err(HttpError::untrusted_signer());
         }
-        let requests = ctx
-            .store
-            .claim_channel(
-                &p.agent_id,
-                p.owner_epoch,
-                p.limit,
-                store::ChannelDelivery {
-                    worlds: &ctx.binding.allowed_worlds,
-                    nodes: &ctx.binding.allowed_nodes,
-                    validity,
-                },
+        let scope = store::ChannelDelivery {
+            worlds: &ctx.binding.allowed_worlds,
+            nodes: &ctx.binding.allowed_nodes,
+            validity,
+        };
+        let (requests, items) = if let Some(registry) = &ctx.registry {
+            ctx.store
+                .claim_dispatch_channel(
+                    &p.agent_id,
+                    p.owner_epoch,
+                    p.limit,
+                    scope,
+                    registry,
+                    offered,
+                )
+                .await?
+        } else {
+            (
+                ctx.store
+                    .claim_channel(&p.agent_id, p.owner_epoch, p.limit, scope)
+                    .await?,
+                Vec::new(),
             )
-            .await?;
-        if !requests.is_empty() || tokio::time::Instant::now() >= deadline {
+        };
+        if offered {
+            if !items.is_empty() || tokio::time::Instant::now() >= deadline {
+                let mut bytes = vec![b'['];
+                for (index, item) in items.into_iter().enumerate() {
+                    if index != 0 {
+                        bytes.push(b',');
+                    }
+                    bytes.extend(item);
+                }
+                bytes.push(b']');
+                return Ok((
+                    [
+                        (
+                            axum::http::header::CONTENT_TYPE.as_str(),
+                            "application/json",
+                        ),
+                        (dispatch::HEADER, dispatch::CONTRACT),
+                    ],
+                    bytes,
+                )
+                    .into_response());
+            }
+        } else if !requests.is_empty() || tokio::time::Instant::now() >= deadline {
             let mut envelopes = Vec::new();
             for r in requests {
                 let mut value: Value = serde_json::from_slice(&r.canonical_envelope)
@@ -485,7 +584,7 @@ async fn channel(
                 );
                 envelopes.push(value);
             }
-            return Ok(Json(Value::Array(envelopes)));
+            return Ok(dispatch_response(Value::Array(envelopes), false));
         }
         tokio::time::sleep_until(
             deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
@@ -493,22 +592,151 @@ async fn channel(
         .await;
     }
 }
+fn publication(
+    ctx: &Context,
+    headers: &HeaderMap,
+) -> Result<Option<(i64, dispatch::Publication)>, HttpError> {
+    if ctx.registry.is_none() {
+        return Ok(None);
+    }
+    let mut values = headers.get_all("oteryn-admin-publication").iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(HttpError::invalid());
+    }
+    if value.len() > 2048 {
+        return Err(HttpError::limit());
+    }
+    dispatch::Publication::parse(value.as_bytes(), "result")
+        .map(Some)
+        .ok_or_else(HttpError::invalid)
+}
+
+fn dispatch_conflict() -> HttpError {
+    HttpError(StatusCode::UNPROCESSABLE_ENTITY, "ADM_IDEMPOTENCY_CONFLICT")
+}
+
+async fn authorize_publication(
+    connection: &mut sqlx::PgConnection,
+    ctx: &Context,
+    reference: i64,
+    proof: &dispatch::Publication,
+    result: &signer::ResultEnvelope,
+    payload: &Value,
+) -> Result<(store::Request, dispatch::Delivery), HttpError> {
+    let hidden = || HttpError(StatusCode::NOT_FOUND, "ADM_TARGET_NOT_FOUND");
+    let state = dispatch::admission(connection).await?.ok_or_else(hidden)?;
+    let candidate = dispatch::delivery(&mut *connection, &state.environment, reference)
+        .await?
+        .filter(|row| row.agent_id == ctx.binding.agent_id)
+        .ok_or_else(hidden)?;
+    dispatch::lock_request(connection, candidate.logical_request_id).await?;
+    let request: store::Request =
+        sqlx::query_as("SELECT * FROM admin_control_requests WHERE request_id=$1 FOR UPDATE")
+            .bind(candidate.logical_request_id)
+            .fetch_one(&mut *connection)
+            .await?;
+    let row = dispatch::lock_delivery(connection, &state.environment, reference)
+        .await?
+        .filter(|row| {
+            row.agent_id == ctx.binding.agent_id && row.logical_request_id == request.request_id
+        })
+        .ok_or_else(hidden)?;
+    if proof.publisher_agent_id != ctx.binding.agent_id
+        || !ctx.binding.allows_target(&request.target.0)
+    {
+        return Err(HttpError::forbidden());
+    }
+    let owner = dispatch::route_owner(&mut *connection, &row.environment, &row.route)
+        .await?
+        .ok_or(HttpError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ADM_TARGET_UNAVAILABLE",
+        ))?;
+    if owner.owner_epoch > row.owner_epoch || owner.agent_id != row.agent_id {
+        return Err(HttpError(StatusCode::CONFLICT, "ADM_AGENT_SUPERSEDED"));
+    }
+    if owner.owner_epoch != row.owner_epoch
+        || proof.publishing_epoch != row.owner_epoch
+        || row.admission_generation != Some(state.admission_generation)
+        || row.mode != "execute"
+    {
+        return Err(HttpError::forbidden());
+    }
+    let registry = ctx.registry.as_deref().ok_or_else(HttpError::forbidden)?;
+    let session = dispatch::session(
+        connection,
+        registry,
+        &row.agent_id,
+        proof.publishing_epoch,
+        true,
+    )
+    .await?
+    .ok_or_else(HttpError::forbidden)?;
+    if !proof.verify(&session.key, payload)
+        || signer::verify_result(
+            result,
+            &session.key,
+            session.validity,
+            session.admission.now.unix_timestamp(),
+        )
+        .is_err()
+    {
+        return Err(HttpError(StatusCode::FORBIDDEN, "ADM_BAD_SIGNATURE"));
+    }
+    let expected = dispatch::signed_request(&request.canonical_envelope, &request.signature)?;
+    if proof.route != row.route
+        || proof.request_fingerprint != row.request_fingerprint
+        || row.request_fingerprint != dispatch::fingerprint(&row.signed_request)
+        || row.signed_request != dispatch::exact_bytes(&expected)?
+        || row.delivery_id != result.request_id
+        || row.admin_operation_id != result.admin_operation_id
+        || request.request_id != result.request_id
+        || request.admin_operation_id != result.admin_operation_id
+    {
+        return Err(dispatch_conflict());
+    }
+    if let Some(node) = &request.target.node_id {
+        let bound: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM admin_control_node_worlds
+              WHERE environment=$1 AND node_id=$2 AND world_id::text=$3)",
+        )
+        .bind(&row.environment)
+        .bind(node)
+        .bind(&request.target.world_id)
+        .fetch_one(connection)
+        .await?;
+        if !bound {
+            return Err(HttpError::forbidden());
+        }
+    }
+    Ok((request, row))
+}
+
 async fn results(
     State(ctx): State<Context>,
+    headers: HeaderMap,
     raw: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, HttpError> {
-    // The bare signed envelope; its epoch is the one its request was delivered under.
     let e: signer::ResultEnvelope = body(raw)?;
     if e.agent_id != ctx.binding.agent_id {
         return Err(HttpError::forbidden());
     }
-    let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let (key, validity) = ctx
-        .binding
-        .current_result_key(now)
-        .ok_or_else(HttpError::untrusted_signer)?;
-    signer::verify_result(&e, &key, validity, now)
-        .map_err(|_| HttpError(StatusCode::FORBIDDEN, "ADM_BAD_SIGNATURE"))?;
+    let publication = publication(&ctx, &headers)?;
+    let validity = if publication.is_none() {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let (key, validity) = ctx
+            .binding
+            .current_result_key(now)
+            .ok_or_else(HttpError::untrusted_signer)?;
+        signer::verify_result(&e, &key, validity, now)
+            .map_err(|_| HttpError(StatusCode::FORBIDDEN, "ADM_BAD_SIGNATURE"))?;
+        Some(validity)
+    } else {
+        None
+    };
     let payload = serde_json::to_value(&e).map_err(|_| HttpError::invalid())?;
     let status = store::Status::from(e.status);
     let _permit = ctx.gate.lock().await;
@@ -517,16 +745,40 @@ async fn results(
     // Control ownership precedes HTTP ownership (crates/admin/src/rbac/README.md).
     store::ownership_lock(&mut tx, true).await?;
     ingress_lock(&mut tx, true).await?;
-    lock_request(&mut tx, e.request_id).await?;
-    let epoch = store::delivery_epoch(&mut tx, &e.agent_id, e.request_id).await?;
-    owns_request(&mut tx, &ctx.binding, epoch, e.request_id).await?;
-    let request: store::Request =
-        sqlx::query_as("SELECT * FROM admin_control_requests WHERE request_id=$1 FOR UPDATE")
-            .bind(e.request_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if !ctx.binding.allows_target(&request.target.0) {
-        return Err(store::Error::Unavailable.into());
+    let (request, epoch, delivery) = if let Some((reference, proof)) = &publication {
+        let (request, row) =
+            authorize_publication(&mut tx, &ctx, *reference, proof, &e, &payload).await?;
+        (request, row.owner_epoch, Some(row))
+    } else {
+        lock_request(&mut tx, e.request_id).await?;
+        if ctx.registry.is_some()
+            && dispatch::negotiated_delivery_exists(&mut tx, e.request_id).await?
+        {
+            return Err(HttpError::forbidden());
+        }
+        let epoch = store::delivery_epoch(&mut tx, &e.agent_id, e.request_id).await?;
+        owns_request(&mut tx, &ctx.binding, epoch, e.request_id).await?;
+        let request: store::Request =
+            sqlx::query_as("SELECT * FROM admin_control_requests WHERE request_id=$1 FOR UPDATE")
+                .bind(e.request_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !ctx.binding.allows_target(&request.target.0) {
+            return Err(store::Error::Unavailable.into());
+        }
+        (request, epoch, None)
+    };
+    if let Some(row) = &delivery
+        && let Some(outcome) = row.outcome.as_deref()
+    {
+        let duplicate: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3)",
+        ).bind(e.request_id).bind(&e.agent_id).bind(&payload).fetch_one(&mut *tx).await?;
+        if outcome == "ordinary_result" && duplicate {
+            tx.commit().await?;
+            return Ok(Json(json!({"status":"recorded"})));
+        }
+        return Err(dispatch_conflict());
     }
     let phase2 = store::phase2_signed(&mut tx, request.request_id).await?;
     if !phase2 && !result_schema::qualified_read(&request) {
@@ -535,7 +787,7 @@ async fn results(
     let now: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *tx)
         .await?;
-    if !validity.contains(now.unix_timestamp()) {
+    if validity.is_some_and(|validity| !validity.contains(now.unix_timestamp())) {
         return Err(HttpError::untrusted_signer());
     }
     if !phase2 && !result_schema::valid_receipt(&request, &e, &payload, now) {
@@ -556,7 +808,7 @@ async fn results(
     let duplicate:bool= !phase2 && sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3)").bind(e.request_id).bind(&e.agent_id).bind(&payload).fetch_one(&mut *tx).await?;
     if !duplicate {
         ctx.store
-            .record_result_in(
+            .record_result_in_mode(
                 &mut tx,
                 &store::NewResult {
                     request_id: e.request_id,
@@ -567,17 +819,43 @@ async fn results(
                     payload,
                 },
                 epoch,
+                delivery.is_some(),
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if delivery.is_some()
+                    && matches!(
+                        error,
+                        store::Error::IllegalTransition | store::Error::Conflict
+                    )
+                {
+                    dispatch_conflict()
+                } else {
+                    error.into()
+                }
+            })?;
+        if let Some(row) = delivery
+            && !matches!(status, store::Status::Accepted | store::Status::InProgress)
+        {
+            let changed = sqlx::query(
+                "UPDATE admin_control_deliveries SET outcome='ordinary_result'
+                 WHERE environment=$1 AND dispatch_ref=$2 AND outcome IS NULL",
+            )
+            .bind(row.environment)
+            .bind(row.dispatch_ref)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if changed != 1 {
+                return Err(dispatch_conflict());
+            }
+        }
     }
     tx.commit().await?;
     Ok(Json(json!({"status":"recorded"})))
 }
 async fn lock_request(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), HttpError> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 17))")
-        .bind(id.to_string())
-        .execute(&mut **tx)
-        .await?;
+    dispatch::lock_request(tx, id).await?;
     Ok(())
 }
 async fn owns_request(
@@ -726,11 +1004,12 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     if !enabled {
         return Ok(router(pool, false, Vec::new())?);
     }
-    Ok(router_with_phase2(
+    Ok(router_with_dispatch(
         pool,
         true,
         configured_bindings()?,
         store::Phase2Allowlist::from_env()?,
+        dispatch::Registry::from_env()?.map(Arc::new),
     )?)
 }
 pub(crate) fn configured_bindings() -> Result<Vec<AgentBinding>, Box<dyn std::error::Error>> {
@@ -810,17 +1089,7 @@ struct ConfiguredKey {
 }
 
 async fn ingress_lock(tx: &mut Transaction<'_, Postgres>, shared: bool) -> Result<(), HttpError> {
-    if shared {
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock_shared(hashtextextended('admin-control-http',0))",
-        )
-        .execute(&mut **tx)
-        .await?;
-    } else {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('admin-control-http',0))")
-            .execute(&mut **tx)
-            .await?;
-    }
+    dispatch::ingress_lock(tx, shared).await?;
     Ok(())
 }
 async fn session(

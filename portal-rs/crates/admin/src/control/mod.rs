@@ -9,6 +9,7 @@ pub(crate) mod commands;
 #[path = "http.rs"]
 pub mod control_http;
 pub mod controls;
+pub mod dispatch;
 pub(crate) mod result_schema;
 pub mod signer;
 pub mod store;

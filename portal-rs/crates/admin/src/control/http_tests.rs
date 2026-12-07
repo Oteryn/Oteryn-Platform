@@ -67,6 +67,10 @@ fn request() -> NewRequest {
 }
 /// A signed request for a catalogued operation; queries reuse the request id.
 fn request_for(operation: &str, kind: Kind) -> NewRequest {
+    request_for_target(operation, kind, None)
+}
+
+fn request_for_target(operation: &str, kind: Kind, world: Option<String>) -> NewRequest {
     let now = OffsetDateTime::now_utc();
     let request_id = Uuid::now_v7();
     let mut input = NewRequest {
@@ -86,7 +90,7 @@ fn request_for(operation: &str, kind: Kind) -> NewRequest {
             },
             _ if catalog::GLOBAL_READS.contains(&operation) => Target::default(),
             _ => Target {
-                world_id: Some("world-a".into()),
+                world_id: world.or_else(|| Some("world-a".into())),
                 ..Target::default()
             },
         },
@@ -202,10 +206,26 @@ pub(in crate::control) async fn post(
     value: Value,
     identity: bool,
 ) -> Response {
+    post_dispatch(app, path, value, identity, None).await
+}
+
+async fn post_dispatch(
+    app: Router,
+    path: &str,
+    value: Value,
+    identity: bool,
+    extra_header: Option<(&str, &str)>,
+) -> Response {
     let mut request = Request::post(format!("/internal/v1/admin-control/{path}"))
         .header("content-type", "application/json")
         .body(Body::from(value.to_string()))
         .unwrap();
+    if let Some((name, value)) = extra_header {
+        request.headers_mut().insert(
+            axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            value.parse().unwrap(),
+        );
+    }
     request
         .extensions_mut()
         .insert(VerifiedAgent::from_verified_certificate_cn("oteryn-admin-agent/agent-a").unwrap());
@@ -2114,5 +2134,399 @@ async fn postgres_phase2_alerts_keep_frozen_targets_and_fence_routing() {
     let response = post(app, "channel", game_poll(2, 0), true).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(json_body(response).await, json!([]));
+    db.close().await;
+}
+
+#[tokio::test]
+async fn delivery_dispatch_epoch_boundary() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let router = app(db.pool.clone(), true);
+    assert_eq!(
+        post(
+            router.clone(),
+            "hello",
+            hello_body(9_007_199_254_740_991),
+            true
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        post(router, "hello", hello_body(9_007_199_254_740_992), true)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    db.close().await;
+}
+
+const DISPATCH_V1: &str = "oteryn.admin-dispatch.v1";
+
+fn registry_fixture() -> Value {
+    json!([
+        {"environment":"staging","key_id":"result-agent-a","purpose":"result",
+         "agent_id":"agent-a","epochs":[2],"public_key":URL_SAFE_NO_PAD.encode(result_key().0.as_bytes()),
+         "not_before":0,"not_after":4102444800_i64,"retired_at":null,"revoked_at":null},
+        {"environment":"staging","key_id":"control-staging","purpose":"control_evidence",
+         "agent_id":null,"epochs":[],"public_key":URL_SAFE_NO_PAD.encode(ed25519_dalek::SigningKey::from_bytes(&[44;32]).verifying_key().as_bytes()),
+         "not_before":0,"not_after":4102444800_i64,"retired_at":null,"revoked_at":null}
+    ])
+}
+
+#[test]
+fn delivery_dispatch_registry_rejects_invalid_configuration() {
+    let valid = registry_fixture();
+    assert!(dispatch::Registry::parse(&valid.to_string()).is_ok());
+    for (field, value) in [
+        ("public_key", json!("invalid")),
+        ("public_key", json!(URL_SAFE_NO_PAD.encode([0; 32]))),
+        ("epochs", json!([2, 2])),
+        ("epochs", json!([9_007_199_254_740_992_i64])),
+        ("environment", json!("production")),
+        ("not_after", json!(0)),
+        ("key_id", json!(".invalid")),
+        ("retired_at", json!(-1)),
+        ("purpose", json!("request")),
+        ("extra", json!(true)),
+    ] {
+        let mut invalid = valid.clone();
+        invalid[0][field] = value;
+        assert!(
+            dispatch::Registry::parse(&invalid.to_string()).is_err(),
+            "{field}"
+        );
+    }
+    let mut conflicting = valid.clone();
+    conflicting.as_array_mut().unwrap().push(valid[0].clone());
+    assert!(dispatch::Registry::parse(&conflicting.to_string()).is_err());
+    conflicting[2]["key_id"] = json!("result-rotated");
+    conflicting[2]["public_key"] = json!(
+        URL_SAFE_NO_PAD.encode(
+            ed25519_dalek::SigningKey::from_bytes(&[33; 32])
+                .verifying_key()
+                .as_bytes()
+        )
+    );
+    assert!(dispatch::Registry::parse(&conflicting.to_string()).is_err());
+    assert!(
+        dispatch::Registry::parse(
+            &valid
+                .to_string()
+                .replace("\"epochs\":[2]", "\"epochs\":[2],\"epochs\":[2]")
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn delivery_dispatch_flag_off_keeps_bare_wire_bytes() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let app = app(db.pool.clone(), true);
+    let hello = post_dispatch(
+        app.clone(),
+        "hello",
+        hello_body(2),
+        true,
+        Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+    )
+    .await;
+    assert_eq!(hello.status(), StatusCode::OK);
+    assert!(!hello.headers().contains_key("oteryn-admin-dispatch"));
+    assert_eq!(
+        to_bytes(hello.into_body(), MIB).await.unwrap(),
+        r#"{"status":"registered"}"#
+    );
+    let r = request();
+    db.store().enqueue(&r).await.unwrap();
+    let mut envelope: Value = serde_json::from_slice(&r.canonical_envelope).unwrap();
+    envelope["signature"] = json!(URL_SAFE_NO_PAD.encode(&r.signature));
+    let poll = post_dispatch(
+        app,
+        "channel",
+        game_poll(2, 0),
+        true,
+        Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+    )
+    .await;
+    assert_eq!(poll.status(), StatusCode::OK);
+    assert!(!poll.headers().contains_key("oteryn-admin-dispatch"));
+    assert_eq!(
+        to_bytes(poll.into_body(), MIB).await.unwrap(),
+        json!([envelope]).to_string()
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_control_deliveries")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let first = Uuid::now_v7().to_string();
+    let second = Uuid::now_v7().to_string();
+    let mut hello = game_hello(2, json!([{"operation":"world.get","version":1}]));
+    hello["worlds"] = json!([first, second]);
+    let app = router_with_dispatch(
+        db.pool.clone(),
+        true,
+        vec![AgentBinding {
+            agent_id: "agent-a".into(),
+            identity: Identity::san("urn:test:agent-a").unwrap(),
+            allowed_worlds: vec![first.clone(), second.clone()],
+            allowed_nodes: vec![],
+            result_key: Some(result_key()),
+        }],
+        Phase2Allowlist::default(),
+        Some(Arc::new(
+            dispatch::Registry::parse(&registry_fixture().to_string()).unwrap(),
+        )),
+    )
+    .unwrap();
+    assert_eq!(
+        post_dispatch(
+            app.clone(),
+            "hello",
+            hello.clone(),
+            false,
+            Some(("oteryn-admin-dispatch", DISPATCH_V1))
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_dispatch(
+            app.clone(),
+            "hello",
+            hello.clone(),
+            true,
+            Some(("oteryn-admin-dispatch", "invalid"))
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_dispatch(
+            app.clone(),
+            "hello",
+            hello.clone(),
+            true,
+            Some(("oteryn-admin-dispatch", DISPATCH_V1))
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    sqlx::query("INSERT INTO admin_control_admission(environment, admission_generation, draining, activation_confirmed)
+        VALUES ('staging', 7, false, true)").execute(&db.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO admin_control_route_owners(environment,route,agent_id,owner_epoch)
+        VALUES ('staging',$1,'agent-a',2), ('staging',$2,'agent-b',2)",
+    )
+    .bind(format!("world/{first}"))
+    .bind(format!("world/{second}"))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let reply = post_dispatch(
+        app.clone(),
+        "hello",
+        hello,
+        true,
+        Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+    )
+    .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+
+    let own = request_for_target("world.get", Kind::Query, Some(first.clone()));
+    let other = request_for_target("world.get", Kind::Query, Some(second));
+    db.store().enqueue(&own).await.unwrap();
+    db.store().enqueue(&other).await.unwrap();
+    assert_eq!(
+        post(app.clone(), "channel", game_poll(2, 0), true)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_dispatch(
+            app.clone(),
+            "channel",
+            game_poll(2, 0),
+            true,
+            Some(("oteryn-admin-dispatch", "invalid"))
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let poll = post_dispatch(
+        app.clone(),
+        "channel",
+        game_poll(2, 0),
+        true,
+        Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+    )
+    .await;
+    assert_eq!(poll.status(), StatusCode::OK);
+    assert_eq!(poll.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+    let poll_bytes = to_bytes(poll.into_body(), MIB).await.unwrap();
+    let batch: Value = serde_json::from_slice(&poll_bytes).unwrap();
+    assert_eq!(canonical::encode_wire(&batch).unwrap(), poll_bytes);
+    assert_eq!(batch.as_array().unwrap().len(), 1);
+    let item = &batch[0];
+    let reference = item["assignment"]["dispatch_ref"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let row = dispatch::delivery(&db.pool, "staging", reference)
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = dispatch::route_owner(&db.pool, "staging", &format!("world/{first}"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.agent_id, "agent-a");
+    assert_eq!(owner.owner_epoch, 2);
+    let mut request: Value = serde_json::from_slice(&own.canonical_envelope).unwrap();
+    request["signature"] = json!(URL_SAFE_NO_PAD.encode(&own.signature));
+    let exact = canonical::encode_wire(&request).unwrap();
+    assert_eq!(row.signed_request, exact);
+    assert_eq!(row.logical_request_id, own.request_id);
+    assert_eq!(row.delivery_id, own.request_id);
+    let event_request: Uuid = sqlx::query_scalar(
+        "SELECT request_id FROM audit_log WHERE id=$1 AND action='admin.control.transition'
+            AND after->>'status'='delivered' AND after->>'owner_epoch'='2'",
+    )
+    .bind(row.delivered_event_id.unwrap())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(event_request, own.request_id);
+    assert_eq!(row.admin_operation_id, own.admin_operation_id);
+    assert_eq!(
+        item,
+        &json!({"assignment":{
+        "contract":DISPATCH_V1,"dispatch_ref":reference.to_string(),
+        "request_fingerprint":URL_SAFE_NO_PAD.encode(<sha2::Sha256 as sha2::Digest>::digest(&exact)),
+        "route":format!("world/{first}"),"agent_id":"agent-a","owner_epoch":2,
+        "admission_generation":7,"mode":"execute","history_ref":null
+    },"request":request,"history":null})
+    );
+    let receipt = signed_result(
+        &own,
+        "rejected",
+        Value::Null,
+        json!({"code":"ADM_TARGET_NOT_FOUND","message":"Target unavailable","retryable":false}),
+    );
+    assert_eq!(
+        post(app.clone(), "results", receipt.clone(), true)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let publication = |reference: String| {
+        use ed25519_dalek::Signer;
+        let mut proof = json!({
+            "contract":"oteryn.admin-publication.v1","purpose":"result",
+            "dispatch_ref":reference,"route":format!("world/{first}"),
+            "request_fingerprint":row.request_fingerprint,
+            "body_sha256":URL_SAFE_NO_PAD.encode(<sha2::Sha256 as sha2::Digest>::digest(canonical::encode_wire(&receipt).unwrap())),
+            "publisher_agent_id":"agent-a","publishing_epoch":2,"signature":""
+        });
+        proof["signature"] = json!(
+            URL_SAFE_NO_PAD.encode(
+                ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+                    .sign(&signer::adm_x1_signing_bytes(&proof).unwrap())
+                    .to_bytes()
+            )
+        );
+        URL_SAFE_NO_PAD.encode(canonical::encode_wire(&proof).unwrap())
+    };
+    for (header, expected) in [
+        ("invalid".into(), StatusCode::BAD_REQUEST),
+        (publication(i64::MAX.to_string()), StatusCode::NOT_FOUND),
+        (publication(reference.to_string()), StatusCode::OK),
+        (publication(reference.to_string()), StatusCode::OK),
+    ] {
+        assert_eq!(
+            post_dispatch(
+                app.clone(),
+                "results",
+                receipt.clone(),
+                true,
+                Some(("oteryn-admin-publication", &header))
+            )
+            .await
+            .status(),
+            expected
+        );
+    }
+    let settled = dispatch::delivery(&db.pool, "staging", reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.outcome.as_deref(), Some("ordinary_result"));
+    let result_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM admin_control_results WHERE request_id=$1")
+            .bind(own.request_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(result_count, 1);
+    assert!(
+        sqlx::query("UPDATE admin_control_deliveries SET agent_id='agent-b' WHERE dispatch_ref=$1")
+            .bind(reference)
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE admin_control_route_owners SET agent_id='agent-b' WHERE route=$1")
+            .bind(format!("world/{first}"))
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE admin_control_admission SET admission_generation=9007199254740992")
+            .execute(&db.pool)
+            .await
+            .is_err()
+    );
+
+    sqlx::query("UPDATE admin_control_admission SET admission_generation=8")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post_dispatch(
+            app,
+            "channel",
+            game_poll(2, 0),
+            true,
+            Some(("oteryn-admin-dispatch", DISPATCH_V1))
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
     db.close().await;
 }

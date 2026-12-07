@@ -247,7 +247,7 @@ impl StoredChannel {
             operation,
             permission,
             grants,
-            target,
+            mut target,
             params,
             risk,
             admission,
@@ -283,6 +283,13 @@ impl StoredChannel {
         control::store::ownership_lock(&mut tx, true)
             .await
             .map_err(|_| Error::Unavailable)?;
+        control::dispatch::bind_node_world(
+            &mut tx,
+            target.node_id.as_deref(),
+            &mut target.world_id,
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
         if !matches!(admission, QueryAdmission::Explicit)
             && !self
                 .store

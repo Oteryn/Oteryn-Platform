@@ -1,4 +1,4 @@
-use super::{catalog, result_schema, signer};
+use super::{catalog, dispatch, result_schema, signer};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -130,6 +130,8 @@ pub enum Error {
     NotFound,
     #[error("agent unavailable, superseded or ownership ambiguous")]
     Unavailable,
+    #[error("negotiated delivery authority unavailable")]
+    DispatchForbidden,
     #[error("admin control transition refused")]
     IllegalTransition,
     #[error("requester cannot approve their own request")]
@@ -536,6 +538,12 @@ impl Store {
         key_id: &str,
         version: i32,
     ) -> Result<Request, Error> {
+        dispatch::bind_node_world(
+            tx,
+            envelope.target.node_id.as_deref(),
+            &mut envelope.target.world_id,
+        )
+        .await?;
         let now: OffsetDateTime =
             sqlx::query_scalar("SELECT date_trunc('second', clock_timestamp())")
                 .fetch_one(&mut **tx)
@@ -667,6 +675,29 @@ impl Store {
         phase2: bool,
     ) -> Result<Request, Error> {
         validate_request(input)?;
+        if dispatch::enabled() {
+            let envelope = dispatch::signed_request(&input.canonical_envelope, &input.signature)?;
+            dispatch::exact_bytes(&envelope)?;
+            if envelope["request_id"] != input.request_id.to_string()
+                || envelope["admin_operation_id"] != input.admin_operation_id.to_string()
+                || !dispatch::canonical_uuid_v7(&input.request_id.to_string())
+                || !dispatch::canonical_uuid_v7(&input.admin_operation_id.to_string())
+                || input
+                    .target
+                    .world_id
+                    .as_deref()
+                    .is_some_and(|id| !dispatch::canonical_uuid_v7(id))
+            {
+                return Err(Error::InvalidInput);
+            }
+            let mut world = input.target.world_id.clone();
+            dispatch::bind_node_world(tx, input.target.node_id.as_deref(), &mut world).await?;
+            if world != input.target.world_id {
+                return Err(Error::InvalidInput);
+            }
+            dispatch::check_logical_identity(tx, input.request_id, input.admin_operation_id)
+                .await?;
+        }
         let inserted: Option<Request> = sqlx::query_as(
             "INSERT INTO admin_control_requests (request_id, admin_operation_id, operation, operation_version,
                 kind, target, params, params_digest, dry_run, risk_class, actor, reason, approvals,
@@ -837,7 +868,10 @@ impl Store {
         epoch: i64,
         limit: u32,
     ) -> Result<Vec<Request>, Error> {
-        self.claim_pending_in_scope(agent, epoch, limit, None).await
+        Ok(self
+            .claim_pending_in_scope(agent, epoch, limit, None, None)
+            .await?
+            .0)
     }
 
     pub(crate) async fn claim_channel(
@@ -847,7 +881,22 @@ impl Store {
         limit: u32,
         scope: ChannelDelivery<'_>,
     ) -> Result<Vec<Request>, Error> {
-        self.claim_pending_in_scope(agent, epoch, limit, Some(scope))
+        Ok(self
+            .claim_pending_in_scope(agent, epoch, limit, Some(scope), None)
+            .await?
+            .0)
+    }
+
+    pub(super) async fn claim_dispatch_channel(
+        &self,
+        agent: &str,
+        epoch: i64,
+        limit: u32,
+        scope: ChannelDelivery<'_>,
+        registry: &dispatch::Registry,
+        offered: bool,
+    ) -> Result<(Vec<Request>, Vec<Vec<u8>>), Error> {
+        self.claim_pending_in_scope(agent, epoch, limit, Some(scope), Some((registry, offered)))
             .await
     }
 
@@ -857,7 +906,8 @@ impl Store {
         epoch: i64,
         limit: u32,
         scope: Option<ChannelDelivery<'_>>,
-    ) -> Result<Vec<Request>, Error> {
+        negotiation: Option<(&dispatch::Registry, bool)>,
+    ) -> Result<(Vec<Request>, Vec<Vec<u8>>), Error> {
         self.enabled()?;
         if !bounded(agent, 128) || epoch <= 0 || !(1..=32).contains(&limit) {
             return Err(Error::InvalidInput);
@@ -879,7 +929,17 @@ impl Store {
             // Immediate commands use the grants verified at admission.
             crate::rbac::lock_mutation_for_read(&mut tx).await?;
         }
-        ownership_lock(&mut tx, true).await?;
+        ownership_lock(&mut tx, negotiation.is_none()).await?;
+        let dispatch_state = if let Some((registry, offered)) = negotiation {
+            dispatch::ingress_lock(&mut tx, true).await?;
+            let session = dispatch::session(&mut tx, registry, agent, epoch, offered).await?;
+            if session.is_some() {
+                dispatch::lock_identities(&mut tx).await?;
+            }
+            session.map(|session| session.admission)
+        } else {
+            None
+        };
         let available: Option<String> = sqlx::query_scalar(
             "SELECT agent_id FROM admin_control_agents
             WHERE agent_id=$1 AND owner_epoch=$2 AND last_seen_at > clock_timestamp()-interval '30 seconds'
@@ -901,8 +961,8 @@ impl Store {
                 AND r.issued_at <= clock_timestamp() AND r.expires_at > clock_timestamp()
                 AND ($6::text[] IS NULL OR (
                     a.served_worlds <@ $7::text[] AND a.served_nodes <@ $8::text[]
-                    AND floor(extract(epoch FROM clock_timestamp())) >= $9::bigint
-                    AND floor(extract(epoch FROM clock_timestamp())) < $10::bigint))
+                    AND ($14::text IS NOT NULL OR (floor(extract(epoch FROM clock_timestamp())) >= $9::bigint
+                    AND floor(extract(epoch FROM clock_timestamp())) < $10::bigint))))
                 AND CASE WHEN EXISTS (
                     SELECT 1 FROM audit_log signed WHERE signed.request_id=r.request_id
                     AND signed.action='admin.control.phase2.signed'
@@ -957,7 +1017,7 @@ impl Store {
                             AND routed.after->>'owner_epoch'=a.owner_epoch::text
                             AND (routed.action='admin.control.phase2.routed'
                                 OR (r.operation='ops.alerts.list' AND routed.action='console.query.admitted')))
-                        AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
+                        AND ($14 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM admin_control_agents other
                             WHERE other.agent_id<>a.agent_id
                               AND other.last_seen_at BETWEEN clock_timestamp()-interval '30 seconds' AND clock_timestamp()
                               AND other.advertised_operations @> jsonb_build_array(jsonb_build_object(
@@ -965,7 +1025,7 @@ impl Store {
                               AND NOT EXISTS (SELECT 1 FROM admin_control_agents newer
                                 WHERE newer.agent_id<>other.agent_id AND newer.owner_epoch>=other.owner_epoch
                                   AND (newer.served_worlds && other.served_worlds
-                                    OR newer.served_nodes && other.served_nodes)))
+                                    OR newer.served_nodes && other.served_nodes))))
                     )
                 )
                 AND (r.operation<>'ops.alerts.ack' OR NOT EXISTS (
@@ -975,14 +1035,28 @@ impl Store {
                 ))
                 AND ((r.target->>'world_id') IS NULL OR r.target->>'world_id'=ANY(a.served_worlds))
                 AND ((r.target->>'node_id') IS NULL OR r.target->>'node_id'=ANY(a.served_nodes))
-                AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
+                AND ($14 IS NOT NULL OR NOT EXISTS (SELECT 1 FROM admin_control_agents other
                     WHERE other.agent_id<>a.agent_id AND other.owner_epoch>=a.owner_epoch
                     AND (r.target->>'world_id'=ANY(other.served_worlds)
                          OR r.target->>'node_id'=ANY(other.served_nodes)
                          OR ($6 IS NOT NULL AND
                              (a.served_worlds && other.served_worlds OR a.served_nodes && other.served_nodes))
                          OR (r.operation='player.search' AND r.target->>'world_id' IS NULL
-                             AND a.served_worlds && other.served_worlds)))
+                             AND a.served_worlds && other.served_worlds))))
+                AND ($14 IS NULL OR EXISTS (
+                    SELECT 1 FROM admin_control_route_owners owner
+                    WHERE owner.environment=$14 AND owner.agent_id=$1 AND owner.owner_epoch=$2
+                      AND (
+                        (owner.route='world/' || (r.target->>'world_id')
+                         AND (r.target->>'node_id' IS NULL OR EXISTS (
+                            SELECT 1 FROM admin_control_node_worlds n
+                            WHERE n.environment=$14 AND n.node_id=r.target->>'node_id'
+                              AND n.world_id::text=r.target->>'world_id')))
+                        OR (owner.route='global' AND r.operation=ANY($4)
+                            AND r.target->>'world_id' IS NULL AND r.target->>'node_id' IS NULL
+                            AND r.target->>'character_id' IS NULL AND r.target->>'account_ref' IS NULL)
+                      )
+                ))
                 ORDER BY r.issued_at,r.request_id LIMIT $3 FOR UPDATE OF r SKIP LOCKED",
         )
         .bind(agent)
@@ -1002,10 +1076,16 @@ impl Store {
         .bind(&self.phase2.0)
         .bind(super::catalog::PHASE2_VERSION)
         .bind(eligible_schedules)
+        .bind(dispatch_state.as_ref().map(|state| &state.environment))
         .fetch_all(&mut *tx)
         .await?;
         let mut eligible = Vec::with_capacity(requests.len());
+        let mut pending = std::collections::HashMap::new();
+        let mut response_bytes = 2;
         for request in requests {
+            if dispatch_state.is_some() {
+                dispatch::lock_request(&mut tx, request.request_id).await?;
+            }
             if !scheduled_delivery_authorized(&mut tx, &request).await? {
                 sqlx::query("UPDATE admin_control_requests SET status='cancelled',updated_at=clock_timestamp() WHERE request_id=$1")
                     .bind(request.request_id).execute(&mut *tx).await?;
@@ -1022,6 +1102,17 @@ impl Store {
                 )
                 .await?;
                 continue;
+            }
+            if let Some(state) = &dispatch_state {
+                let item =
+                    dispatch::PendingDispatch::prepare(&mut tx, state, &request, agent, epoch)
+                        .await?;
+                let size = item.item.len() + usize::from(!pending.is_empty());
+                if response_bytes + size > 1024 * 1024 {
+                    break;
+                }
+                response_bytes += size;
+                pending.insert(request.request_id, item);
             }
             eligible.push(request.request_id);
         }
@@ -1040,12 +1131,18 @@ impl Store {
         )
         .bind(&eligible)
         .bind(agent)
-        .bind(scope.as_ref().map(|scope| scope.validity.not_after))
+        .bind(
+            scope
+                .as_ref()
+                .filter(|_| dispatch_state.is_none())
+                .map(|scope| scope.validity.not_after),
+        )
         .fetch_all(&mut *tx)
         .await?;
         // The delivery epoch binds later results to this delivery session.
+        let mut items = Vec::new();
         for request in &delivered {
-            audit(
+            let delivered_event_id = audit(
                 &mut tx,
                 request.request_id,
                 None,
@@ -1054,9 +1151,21 @@ impl Store {
                 Some(epoch),
             )
             .await?;
+            if let Some(state) = &dispatch_state {
+                let item = pending
+                    .remove(&request.request_id)
+                    .ok_or(Error::DispatchForbidden)?;
+                items.push(
+                    item.insert(&mut tx, state, request, agent, epoch, delivered_event_id)
+                        .await?,
+                );
+            }
+        }
+        if let (Some((registry, true)), Some(_)) = (negotiation, &dispatch_state) {
+            dispatch::session(&mut tx, registry, agent, epoch, true).await?;
         }
         tx.commit().await?;
-        Ok(delivered)
+        Ok((delivered, items))
     }
 
     fn validate_result(&self, input: &NewResult, epoch: i64) -> Result<(), Error> {
@@ -1096,6 +1205,16 @@ impl Store {
         input: &NewResult,
         epoch: i64,
     ) -> Result<ResultRow, Error> {
+        self.record_result_in_mode(tx, input, epoch, false).await
+    }
+
+    pub(super) async fn record_result_in_mode(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        input: &NewResult,
+        epoch: i64,
+        negotiated: bool,
+    ) -> Result<ResultRow, Error> {
         self.validate_result(input, epoch)?;
         ownership_lock(tx, true).await?;
         let request: Request =
@@ -1111,10 +1230,11 @@ impl Store {
             WHERE a.agent_id=$1 AND a.owner_epoch=$2
             AND ($3::text IS NULL OR $3=ANY(a.served_worlds))
             AND ($4::text IS NULL OR $4=ANY(a.served_nodes))
-            AND NOT EXISTS (SELECT 1 FROM admin_control_agents other WHERE other.agent_id<>a.agent_id
+            AND ($5 OR NOT EXISTS (SELECT 1 FROM admin_control_agents other WHERE other.agent_id<>a.agent_id
                 AND other.owner_epoch>=a.owner_epoch
-                AND ($3::text=ANY(other.served_worlds) OR $4::text=ANY(other.served_nodes))))")
+                AND ($3::text=ANY(other.served_worlds) OR $4::text=ANY(other.served_nodes)))))")
             .bind(&input.agent_id).bind(epoch).bind(&request.target.world_id).bind(&request.target.node_id)
+            .bind(negotiated)
             .fetch_one(&mut **tx).await?;
         if !owns {
             return Err(Error::Unavailable);
@@ -1123,7 +1243,8 @@ impl Store {
             .fetch_one(&mut **tx)
             .await?;
         if phase2_signed(tx, request.request_id).await? {
-            if delivery_epoch(tx, &input.agent_id, input.request_id).await? != epoch {
+            if !negotiated && delivery_epoch(tx, &input.agent_id, input.request_id).await? != epoch
+            {
                 return Err(Error::Unavailable);
             }
             let receipt: signer::ResultEnvelope =
@@ -1492,23 +1613,22 @@ async fn audit(
     before: Option<Status>,
     after: Status,
     owner_epoch: Option<i64>,
-) -> Result<(), Error> {
+) -> Result<Uuid, Error> {
     let mut state = serde_json::json!({"status":after.as_str()});
     if let Some(epoch) = owner_epoch {
         state["owner_epoch"] = epoch.into();
     }
-    sqlx::query(
+    Ok(sqlx::query_scalar(
         "INSERT INTO audit_log (actor,action,target,before,after,request_id)
-        VALUES ($1,'admin.control.transition',$2,$3,$4,$5)",
+        VALUES ($1,'admin.control.transition',$2,$3,$4,$5) RETURNING id",
     )
     .bind(actor)
     .bind(id.to_string())
     .bind(serde_json::json!({"status":before.map(Status::as_str)}))
     .bind(state)
     .bind(id)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 /// Expiry has no outbound I/O and is registered only when the feature is enabled.
