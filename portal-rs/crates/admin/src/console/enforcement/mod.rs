@@ -623,6 +623,7 @@ async fn submit<B: Backend>(
         // scope. Keep the authorization locks outside the savepoint so we
         // can still check whether the step-up expired during that wait.
         let mut submission = tx.begin().await?;
+        crate::rbac::mutation_budget(&mut submission).await?;
         let result = state
             .backend
             .submit(
