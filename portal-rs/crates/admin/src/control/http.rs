@@ -1,5 +1,5 @@
 //! Agent-initiated control-plane transport. Only verified TLS extensions authenticate peers.
-use crate::control::{canonical, catalog, dispatch, result_schema, signer, store};
+use crate::control::{canonical, catalog, dispatch, dispositions, result_schema, signer, store};
 use axum::{
     Json, Router,
     extract::{Request, State},
@@ -262,6 +262,11 @@ fn router_with_dispatch(
                         MIB,
                         JsonRule::ValidatedObject(canonical::valid_object),
                     ))
+                    .merge(protect(
+                        Router::new().route(dispositions::PATH, post(post_disposition)),
+                        MIB,
+                        JsonRule::ValidatedObject(canonical::valid_object),
+                    ))
                     .merge(protect(large, 90 * MIB, JsonRule::Object)),
             )
             .layer(axum::extract::DefaultBodyLimit::disable())
@@ -270,6 +275,7 @@ fn router_with_dispatch(
     }
     let dispatch = Dispatch {
         enabled,
+        dispositions_enabled: enabled && registry.is_some(),
         agents: Arc::new(agents),
     };
     Ok(Router::new()
@@ -282,9 +288,14 @@ fn router_with_dispatch(
 #[derive(Clone)]
 struct Dispatch {
     enabled: bool,
+    dispositions_enabled: bool,
     agents: Arc<Vec<(String, Router)>>,
 }
 async fn dispatch_peer(State(state): State<Dispatch>, request: Request, _: Next) -> Response {
+    let disposition = request.uri().path() == dispositions::FULL_PATH;
+    if disposition && !state.dispositions_enabled {
+        return dispositions::Error::Disabled.into_response();
+    }
     if !state.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -300,6 +311,11 @@ async fn dispatch_peer(State(state): State<Dispatch>, request: Request, _: Next)
         Err(e) => match e {},
     };
     match response.status() {
+        StatusCode::SERVICE_UNAVAILABLE
+            if disposition && !response.headers().contains_key("content-type") =>
+        {
+            dispositions::Error::Unavailable.into_response()
+        }
         StatusCode::UNAUTHORIZED => HttpError::forbidden().into_response(),
         StatusCode::BAD_REQUEST if !response.headers().contains_key("content-type") => {
             HttpError::invalid().into_response()
@@ -310,6 +326,21 @@ async fn dispatch_peer(State(state): State<Dispatch>, request: Request, _: Next)
         _ => response,
     }
 }
+async fn post_disposition(
+    State(ctx): State<Context>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<Response, dispositions::Error> {
+    dispositions::post(
+        &ctx.pool,
+        &ctx.binding,
+        ctx.registry.as_deref(),
+        headers,
+        bytes,
+    )
+    .await
+}
+
 fn dispatch_offer(ctx: &Context, headers: &HeaderMap) -> Result<bool, HttpError> {
     if ctx.registry.is_none() {
         return Ok(false);
@@ -457,9 +488,10 @@ async fn hello(
             },
         )
         .await?;
-    let negotiated = if let Some(registry) = &ctx.registry {
-        dispatch::negotiate(&mut tx, registry, &h.agent_id, h.owner_epoch, offered).await?
+    let negotiated = if let Some(registry) = ctx.registry.as_ref().filter(|_| offered) {
+        dispatch::negotiate(&mut tx, registry, &h.agent_id, h.owner_epoch).await?
     } else {
+        dispatch::revoke_negotiation(&mut tx, &h.agent_id).await?;
         false
     };
     tx.commit().await?;
@@ -508,9 +540,10 @@ async fn channel(
         store::ownership_lock(&mut tx, true).await?;
     }
     ingress_lock(&mut tx, true).await?;
-    let negotiated = if let Some(registry) = &ctx.registry {
-        dispatch::session(&mut tx, registry, &p.agent_id, p.owner_epoch, offered).await?
+    let negotiated = if let Some(registry) = ctx.registry.as_ref().filter(|_| offered) {
+        dispatch::session(&mut tx, registry, &p.agent_id, p.owner_epoch, true).await?
     } else {
+        dispatch::check_bare_admission(&mut tx).await?;
         None
     };
     let validity = legacy_validity
@@ -751,11 +784,6 @@ async fn results(
         (request, row.owner_epoch, Some(row))
     } else {
         lock_request(&mut tx, e.request_id).await?;
-        if ctx.registry.is_some()
-            && dispatch::negotiated_delivery_exists(&mut tx, e.request_id).await?
-        {
-            return Err(HttpError::forbidden());
-        }
         let epoch = store::delivery_epoch(&mut tx, &e.agent_id, e.request_id).await?;
         owns_request(&mut tx, &ctx.binding, epoch, e.request_id).await?;
         let request: store::Request =
@@ -779,6 +807,19 @@ async fn results(
             return Ok(Json(json!({"status":"recorded"})));
         }
         return Err(dispatch_conflict());
+    }
+    let bare_delivery = if delivery.is_none() {
+        dispatch::lock_execution_delivery(&mut tx, request.request_id).await?
+    } else {
+        None
+    };
+    if let Some(row) = &bare_delivery
+        && row.admission_generation.is_some()
+    {
+        if row.outcome.is_some() {
+            return Err(store::Error::IllegalTransition.into());
+        }
+        return Err(HttpError::forbidden());
     }
     let phase2 = store::phase2_signed(&mut tx, request.request_id).await?;
     if !phase2 && !result_schema::qualified_read(&request) {
@@ -805,7 +846,28 @@ async fn results(
         tx.commit().await?;
         return Err(HttpError::invalid());
     }
-    let duplicate:bool= !phase2 && sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3)").bind(e.request_id).bind(&e.agent_id).bind(&payload).fetch_one(&mut *tx).await?;
+    let duplicate: bool = if !phase2 || bare_delivery.is_some() {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM admin_control_results
+             WHERE request_id=$1 AND agent_id=$2 AND payload=$3)",
+        )
+        .bind(e.request_id)
+        .bind(&e.agent_id)
+        .bind(&payload)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        false
+    };
+    if let Some(row) = &bare_delivery {
+        if phase2
+            && !store::valid_phase2_receipt(&mut tx, &request, &e, &payload, now, duplicate).await?
+        {
+            return Err(HttpError::invalid());
+        }
+        dispositions::guard_bare_result(&mut tx, row, &request, epoch, status, &payload, duplicate)
+            .await?;
+    }
     if !duplicate {
         ctx.store
             .record_result_in_mode(
@@ -834,21 +896,26 @@ async fn results(
                     error.into()
                 }
             })?;
-        if let Some(row) = delivery
-            && !matches!(status, store::Status::Accepted | store::Status::InProgress)
-        {
-            let changed = sqlx::query(
-                "UPDATE admin_control_deliveries SET outcome='ordinary_result'
-                 WHERE environment=$1 AND dispatch_ref=$2 AND outcome IS NULL",
-            )
-            .bind(row.environment)
-            .bind(row.dispatch_ref)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if changed != 1 {
-                return Err(dispatch_conflict());
-            }
+    }
+    if let Some(row) = bare_delivery.as_ref().or(delivery.as_ref())
+        && row.outcome.is_none()
+        && !matches!(status, store::Status::Accepted | store::Status::InProgress)
+    {
+        let changed = sqlx::query(
+            "UPDATE admin_control_deliveries SET outcome='ordinary_result'
+             WHERE environment=$1 AND dispatch_ref=$2 AND outcome IS NULL",
+        )
+        .bind(&row.environment)
+        .bind(row.dispatch_ref)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if changed != 1 {
+            return Err(if delivery.is_some() {
+                dispatch_conflict()
+            } else {
+                store::Error::Conflict.into()
+            });
         }
     }
     tx.commit().await?;
@@ -917,15 +984,24 @@ async fn stream(
         return Err(store::Error::Unavailable.into());
     }
     owns_request(&mut tx, &ctx.binding, epoch, p.request_id).await?;
+    let fenced_delivery = dispatch::lock_execution_delivery(&mut tx, p.request_id)
+        .await?
+        .is_some_and(|row| row.admission_generation.is_none() || row.outcome.is_some());
+    let mut fenced_chunk = false;
     for (index, bytes) in chunks {
         let existing:Option<Vec<u8>>=sqlx::query_scalar("SELECT payload FROM admin_control_stream_chunks WHERE request_id=$1 AND chunk_index=$2").bind(p.request_id).bind(i32::from(index)).fetch_optional(&mut *tx).await?;
         if let Some(old) = existing {
             if old != bytes {
                 return Err(store::Error::Conflict.into());
             }
+        } else if fenced_delivery {
+            fenced_chunk = true;
         } else {
             sqlx::query("INSERT INTO admin_control_stream_chunks(request_id,chunk_index,agent_id,payload) VALUES($1,$2,$3,$4)").bind(p.request_id).bind(i32::from(index)).bind(&p.agent_id).bind(bytes).execute(&mut *tx).await?;
         }
+    }
+    if fenced_chunk {
+        return Err(store::Error::IllegalTransition.into());
     }
     tx.commit().await?;
     Ok(Json(json!({"status":"stored"})))

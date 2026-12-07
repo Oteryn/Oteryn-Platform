@@ -938,6 +938,10 @@ impl Store {
             }
             session.map(|session| session.admission)
         } else {
+            if scope.is_some() {
+                dispatch::ingress_lock(&mut tx, true).await?;
+                dispatch::check_bare_admission(&mut tx).await?;
+            }
             None
         };
         let available: Option<String> = sqlx::query_scalar(
@@ -1259,27 +1263,9 @@ impl Store {
             let retry = sqlx::query_as("SELECT * FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3")
                 .bind(input.request_id).bind(&input.agent_id).bind(&input.payload)
                 .fetch_optional(&mut **tx).await?;
-            let mut qualification = request.clone();
-            if retry.is_some()
-                && request.status == Status::Succeeded
-                && request.kind == Kind::Command
-                && sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1
-                     AND agent_id=$2 AND status IN ('accepted','in_progress'))",
-                )
-                .bind(input.request_id)
-                .bind(&input.agent_id)
-                .fetch_one(&mut **tx)
+            if !valid_phase2_receipt(tx, &request, &receipt, &input.payload, now, retry.is_some())
                 .await?
             {
-                qualification.status = Status::Accepted;
-            }
-            if !result_schema::valid_operation_receipt(
-                &qualification,
-                &receipt,
-                &input.payload,
-                now,
-            ) {
                 return Err(Error::InvalidInput);
             }
             if let Some(result) = retry {
@@ -1722,6 +1708,40 @@ pub(super) async fn delivery_epoch(
         [epoch] => Ok(*epoch),
         _ => Err(Error::Unavailable),
     }
+}
+
+pub(super) async fn valid_phase2_receipt(
+    connection: &mut sqlx::PgConnection,
+    request: &Request,
+    receipt: &signer::ResultEnvelope,
+    payload: &Value,
+    now: OffsetDateTime,
+    retry: bool,
+) -> Result<bool, sqlx::Error> {
+    if retry
+        && request.status == Status::Succeeded
+        && request.kind == Kind::Command
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1
+             AND agent_id=$2 AND status IN ('accepted','in_progress'))",
+        )
+        .bind(request.request_id)
+        .bind(&receipt.agent_id)
+        .fetch_one(connection)
+        .await?
+    {
+        let mut qualification = request.clone();
+        qualification.status = Status::Accepted;
+        return Ok(result_schema::valid_operation_receipt(
+            &qualification,
+            receipt,
+            payload,
+            now,
+        ));
+    }
+    Ok(result_schema::valid_operation_receipt(
+        request, receipt, payload, now,
+    ))
 }
 
 pub(super) async fn phase2_signed(
