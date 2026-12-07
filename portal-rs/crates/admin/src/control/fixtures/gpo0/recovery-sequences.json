@@ -1,0 +1,241 @@
+{
+  "ack_lost_after_accept": {
+    "dispatch_ref": "704",
+    "disposition_id": "019a5620-0000-7000-8000-000000000064",
+    "frame_sha256": "jzBj70k_ka9_FC1saqkgqwgjFhvJ_LGMuN-IQOY2UXw",
+    "terminal_transitions": 1,
+    "timeline": [
+      "accept_exact_post",
+      "lose_ack",
+      "revalidate_accepted",
+      "retry_exact_post"
+    ],
+    "ordinary_poll_eligible": false,
+    "lookup": {
+      "state": "accepted",
+      "requester": "assigned_claimant",
+      "authorization": "assignment",
+      "expected": "same_bundle_for_ack"
+    },
+    "post_states": [
+      "unsettled",
+      "exact_frame_accepted"
+    ],
+    "post_outcomes": [
+      "settle",
+      "stored_ack"
+    ]
+  },
+  "rollover_between_ingress_and_staging": {
+    "dispatch_ref": "704",
+    "disposition_id": "019a5620-0000-7000-8000-000000000064",
+    "frame_sha256": "jzBj70k_ka9_FC1saqkgqwgjFhvJ_LGMuN-IQOY2UXw",
+    "terminal_transitions": 1,
+    "timeline": [
+      "commit_ingress",
+      "roll_owner",
+      "authorize_ingress_lookup",
+      "revalidate_unstaged",
+      "stage_frame",
+      "authorize_frame_post",
+      "accept_exact_post"
+    ],
+    "assigned_epoch": 10,
+    "publisher_epoch": 11,
+    "disposition_id_at_lookup": null,
+    "lookup": {
+      "state": "ingress_committed_unstaged",
+      "requester": "successor",
+      "authorization": "ingress_continuation",
+      "expected": "same_bundle_for_staging"
+    },
+    "post_authorization": "frame_recovery",
+    "post_states": [
+      "unsettled"
+    ],
+    "post_outcomes": [
+      "settle"
+    ]
+  },
+  "install_failure_after_mapping_commit_then_fallback_retry_settles": {
+    "timeline": [
+      "commit_game_completion",
+      "lose_bare_post",
+      "commit_mapping",
+      "fail_install",
+      "confirm_revision_zero",
+      "reopen_revision_zero",
+      "retry_bare_post",
+      "retry_bare_post"
+    ],
+    "dispatch_ref_before_retry": "706",
+    "dispatch_ref_after_retry": "706",
+    "authority_revision": 0,
+    "fence": "prepared",
+    "post_states": [
+      "unsettled",
+      "matching_bare_terminal"
+    ],
+    "post_outcomes": [
+      "settle_and_link",
+      "stored_ack"
+    ],
+    "terminal_transitions": 1
+  },
+  "prepared_bare_post_requires_attested_receipt": {
+    "dispatch_ref": "706",
+    "original_request_fingerprint": "-I_n414WwTBIh5OENBLjUBRKWolpN5ZDscIe54ylj1M",
+    "original_owner_epoch": 10,
+    "attested_history": {
+      "dispatch_ref": "704",
+      "disposition_id": "019a5620-0000-7000-8000-000000000064",
+      "frame_sha256": "jzBj70k_ka9_FC1saqkgqwgjFhvJ_LGMuN-IQOY2UXw"
+    },
+    "attested_result_sha256": "Kwa1jdT1xdIkc8QjArgiatZ7gvnM1WNn9hRLxyBaBA8",
+    "post_order": [
+      "signed_rejection",
+      "wrong_result_digest",
+      "matching_success"
+    ],
+    "posts": {
+      "signed_rejection": {
+        "body": {
+          "request_id": "019a5620-0000-7000-8000-000000000021",
+          "admin_operation_id": "019a5620-0000-7000-8000-000000000021",
+          "status": "rejected",
+          "error": {
+            "code": "ADM_PRECONDITION_FAILED",
+            "message": "Precondition failed",
+            "retryable": false
+          },
+          "result": null,
+          "dry_run_preview": null,
+          "game_ledger_id": "019a5620-0000-7000-8000-000000000023",
+          "audit_event_ids": [],
+          "effective_revision": null,
+          "progress": null,
+          "completed_at": "2026-11-05T12:00:00Z",
+          "agent_id": "agent-a",
+          "agent_build": "fixture",
+          "signature": "Cv8debdPhJZGXZ-SoF-Ttfoespt744dzIU8NM2Y3pwiHXRk2ke6LEzADlzJ-8TwNzgxUEE83agKjN3LGRYZ_Dw"
+        },
+        "body_sha256": "jYzzoWwiEE0LbBQH-qs2FZaieRelKiIEdomIpNqGEdU",
+        "result_sha256": "dCNOmK_nSY-12vHzasLXiswzlGT5UHA7jAGYkvmCuQs",
+        "receipt_agreement": "mismatch",
+        "decision": "receipt_conflict",
+        "response": {
+          "status": 422,
+          "body": {
+            "error": {
+              "code": "ADM_IDEMPOTENCY_CONFLICT",
+              "retryable": false
+            }
+          }
+        },
+        "terminal_transitions": 0,
+        "settlement_after": "unsettled",
+        "fence_after": "prepared",
+        "dispatch_ref_after": "706",
+        "v1_response": {
+          "status": 409,
+          "body": {
+            "error": {
+              "code": "ADM_IDEMPOTENCY_CONFLICT",
+              "retryable": false
+            }
+          }
+        }
+      },
+      "wrong_result_digest": {
+        "body": {
+          "request_id": "019a5620-0000-7000-8000-000000000021",
+          "admin_operation_id": "019a5620-0000-7000-8000-000000000021",
+          "status": "succeeded",
+          "error": null,
+          "result": {
+            "previous_state": "closed",
+            "state": "maintenance",
+            "sessions_kicked": 0
+          },
+          "dry_run_preview": null,
+          "game_ledger_id": "019a5620-0000-7000-8000-000000000023",
+          "audit_event_ids": [],
+          "effective_revision": "019a5620-0000-7000-8000-000000000021",
+          "progress": null,
+          "completed_at": "2026-11-05T12:00:00Z",
+          "agent_id": "agent-a",
+          "agent_build": "fixture",
+          "signature": "gpoTDHaHqO2ZiFUyCgT11v6g4kAz9hJ61MmiwyFua-VBm7he53_SP9nLx5XiDhdII6xB9bv2vqxNryl2CGzgCQ"
+        },
+        "body_sha256": "jmR_6d1lzktzD-m1rROfPMFoE36emmnQgCleXGdkuUw",
+        "result_sha256": "wen4oZivIKu0x9pwyeYW6dDLWR53jbbThfhuCx0DU-o",
+        "receipt_agreement": "mismatch",
+        "decision": "receipt_conflict",
+        "response": {
+          "status": 422,
+          "body": {
+            "error": {
+              "code": "ADM_IDEMPOTENCY_CONFLICT",
+              "retryable": false
+            }
+          }
+        },
+        "terminal_transitions": 0,
+        "settlement_after": "unsettled",
+        "fence_after": "prepared",
+        "dispatch_ref_after": "706",
+        "v1_response": {
+          "status": 409,
+          "body": {
+            "error": {
+              "code": "ADM_IDEMPOTENCY_CONFLICT",
+              "retryable": false
+            }
+          }
+        }
+      },
+      "matching_success": {
+        "body": {
+          "request_id": "019a5620-0000-7000-8000-000000000021",
+          "admin_operation_id": "019a5620-0000-7000-8000-000000000021",
+          "status": "succeeded",
+          "error": null,
+          "result": {
+            "previous_state": "open",
+            "state": "maintenance",
+            "sessions_kicked": 0
+          },
+          "dry_run_preview": null,
+          "game_ledger_id": "019a5620-0000-7000-8000-000000000023",
+          "audit_event_ids": [],
+          "effective_revision": "019a5620-0000-7000-8000-000000000021",
+          "progress": null,
+          "completed_at": "2026-11-05T12:00:00Z",
+          "agent_id": "agent-a",
+          "agent_build": "fixture",
+          "signature": "x0gA6K4ByLzqah3t1OsDFNXffKoDbZCKg4QQZRn4wfhU6l6bTpk1N9CNurt7IRScCBSIVQgqocBQ7kG_rocFDg"
+        },
+        "body_sha256": "d3UOFfYXoX4xTWEFvYdhzMqSYX7zigeEMXA21W7x37Y",
+        "result_sha256": "Kwa1jdT1xdIkc8QjArgiatZ7gvnM1WNn9hRLxyBaBA8",
+        "receipt_agreement": "matches",
+        "decision": "settle_and_link",
+        "response": {
+          "status": 200,
+          "body": {
+            "status": "recorded"
+          }
+        },
+        "terminal_transitions": 1,
+        "settlement_after": "matching_bare_terminal",
+        "fence_after": "prepared",
+        "dispatch_ref_after": "706",
+        "v1_response": {
+          "status": 200,
+          "body": {
+            "status": "recorded"
+          }
+        }
+      }
+    }
+  }
+}
