@@ -641,6 +641,22 @@ async fn recover(
     {
         return Err(Error::Conflict);
     }
+    let accepted: Option<(Uuid, Vec<u8>, OffsetDateTime)> = sqlx::query_as(
+        "SELECT disposition_id,frame,accepted_at FROM admin_control_dispositions
+         WHERE environment=$1 AND dispatch_ref=$2",
+    )
+    .bind(env)
+    .bind(reference)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((accepted_id, frame, accepted_at)) = accepted
+        && (accepted_id != disposition_id
+            || super::retention::compacted(&frame)
+            || dispatch::fingerprint(&frame) != statement.body_sha256
+            || !super::retention::payload_is_live(accepted_at, now))
+    {
+        return Err(Error::Conflict);
+    }
     let mut expires_at = now + Duration::seconds(300);
     if delivery.mode == "replay_only" {
         let Some((_, disclosure_expiry)) = super::replay::live_bundle_with_expiry(

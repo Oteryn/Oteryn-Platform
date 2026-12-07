@@ -281,6 +281,14 @@ impl Frame {
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct AcceptedDisposition {
+    disposition_id: Uuid,
+    frame: Vec<u8>,
+    acknowledgement: Option<Vec<u8>>,
+    accepted_at: OffsetDateTime,
+}
+
 pub(super) struct Submission<'a> {
     body: Value,
     bytes: &'a [u8],
@@ -363,7 +371,7 @@ impl<'a> Submission<'a> {
         let id = Uuid::parse_str(&self.frame.disposition_id).map_err(|_| Error::Internal)?;
         let ack =
             canonical::encode_wire(&self.frame.ack(self.bytes)).map_err(|_| Error::Internal)?;
-        let existing: Option<(Uuid, Vec<u8>, Option<Vec<u8>>, OffsetDateTime)> = sqlx::query_as(
+        let existing: Option<AcceptedDisposition> = sqlx::query_as(
             "SELECT disposition_id, frame, acknowledgement, accepted_at FROM admin_control_dispositions
              WHERE environment=$1 AND dispatch_ref=$2 FOR UPDATE",
         )
@@ -371,17 +379,17 @@ impl<'a> Submission<'a> {
         .bind(row.dispatch_ref)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some((existing_id, bytes, stored_ack, accepted_at)) = existing {
-            if existing_id != id
-                || bytes != self.bytes
-                || !retention::payload_is_live(accepted_at, now)
+        if let Some(existing) = existing {
+            if existing.disposition_id != id
+                || existing.frame != self.bytes
+                || !retention::payload_is_live(existing.accepted_at, now)
             {
                 return Err(Error::Conflict);
             }
             return if matching_bare_terminal
                 || row.outcome.as_deref() == Some(self.frame.kind.outcome())
             {
-                Ok(stored_ack.unwrap_or(ack))
+                Ok(existing.acknowledgement.unwrap_or(ack))
             } else {
                 Err(Error::Internal)
             };

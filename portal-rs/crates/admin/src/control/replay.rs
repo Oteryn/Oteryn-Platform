@@ -789,15 +789,16 @@ pub(super) async fn lookup(
     if bundle.is_some() && !assigned {
         let now = db_now(tx).await?;
         if !frame_recovery_lookup(tx, registry, &delivery, binding, epoch, now).await?
-            && !super::bridge::current_ingress_continuation(
-                tx,
-                &delivery,
-                &binding.agent_id,
-                epoch,
-                registry,
-                now,
-            )
-            .await?
+            && (delivery.outcome.is_some()
+                || !super::bridge::current_ingress_continuation(
+                    tx,
+                    &delivery,
+                    &binding.agent_id,
+                    epoch,
+                    registry,
+                    now,
+                )
+                .await?)
         {
             return Ok(None);
         }

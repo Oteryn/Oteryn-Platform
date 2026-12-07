@@ -176,6 +176,10 @@ async fn lock_target(
     {
         return Err(Refusal::Forbidden);
     }
+    let now = db_now(tx).await?;
+    if super::super::retention::live_mapping_payload(&delivery, now).is_none() {
+        return Err(Refusal::Forbidden);
+    }
     let target = Target::from_delivery(delivery)?;
     if request.operation != target.operation.name
         || request.operation_version != catalog::PHASE2_VERSION
