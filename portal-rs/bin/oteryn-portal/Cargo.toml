@@ -77,7 +77,7 @@ prost = "0.14"
 tower = { version = "0.5.3", features = ["util"] }
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
 tempfile = "3"
-ed25519-dalek = "2.2.0"
+ed25519-dalek = "3.0.0"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
 [dependencies.totp-rs]

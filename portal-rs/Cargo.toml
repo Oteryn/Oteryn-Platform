@@ -44,7 +44,7 @@ oteryn-hirelings = { path = "crates/hirelings" }
 oteryn-playerdata = { path = "crates/playerdata" }
 oteryn-minigames = { path = "crates/minigames" }
 
-ed25519-dalek = { version = "2.2", features = ["rand_core"] }
+ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 serde_json_canonicalizer = "0.4.1"
 
 # Debug builds (local runs and every CI test shard) optimize the league snapshot validation
