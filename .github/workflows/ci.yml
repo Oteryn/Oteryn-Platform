@@ -171,6 +171,8 @@ jobs:
     needs: classify_changes
     if: ${{ needs.classify_changes.result == 'success' && needs.classify_changes.outputs.ci == 'true' }}
     strategy:
+      fail-fast: false
+      max-parallel: 1
       matrix:
         postgres: ['17', '16']
     runs-on: ubuntu-24.04
@@ -197,6 +199,8 @@ jobs:
     needs: classify_changes
     if: ${{ needs.classify_changes.result == 'success' && needs.classify_changes.outputs.ci == 'false' }}
     strategy:
+      fail-fast: false
+      max-parallel: 1
       matrix:
         postgres: ['17', '16']
     runs-on: ubuntu-24.04
