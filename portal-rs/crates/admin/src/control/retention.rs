@@ -54,14 +54,8 @@ pub(super) async fn db_now(connection: &mut PgConnection) -> Result<OffsetDateTi
 }
 
 /// Run one batch from the existing admin-control expiry worker.
+/// Previously recorded evidence remains subject to retention after rollback.
 pub(super) async fn purge(pool: &PgPool) -> Result<(), store::Error> {
-    purge_if_enabled(pool, dispatch::enabled()).await
-}
-
-async fn purge_if_enabled(pool: &PgPool, enabled: bool) -> Result<(), store::Error> {
-    if !enabled {
-        return Ok(());
-    }
     let mut tx = pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
     lock_fences(&mut tx).await?;

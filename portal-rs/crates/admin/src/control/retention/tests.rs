@@ -1,5 +1,6 @@
 use super::*;
 use crate::control::dispatch;
+use oteryn_db::outbox::Cleanup;
 use oteryn_db::test_support::{create_fixture_schema, drop_fixture_schema};
 use sqlx::postgres::PgPoolOptions;
 use time::{Duration, OffsetDateTime};
@@ -35,10 +36,11 @@ async fn delivery_retention_boundaries_and_tombstones() -> Result<(), Box<dyn st
 }
 
 #[tokio::test]
-async fn sweep_compacts_historical_evidence_and_disclosure()
+async fn expiry_job_compacts_historical_evidence_with_dispositions_disabled()
 -> Result<(), Box<dyn std::error::Error>> {
     use crate::control::control_http::tests::Database;
 
+    assert!(!dispatch::enabled());
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = Database::open()
         .await
@@ -88,6 +90,13 @@ async fn sweep_compacts_historical_evidence_and_disclosure()
                  VALUES ('staging',$1,$2,$3,'evidence','receipt',$4,$5)",
             ).bind(bare).bind(id).bind(event).bind(&receipt_hash).bind(recorded).execute(pool).await?;
             sqlx::query(
+                "INSERT INTO admin_control_publisher_grants
+                 (environment,dispatch_ref,disposition_id,body_sha256,statement_hash,agent_id,
+                  publishing_epoch,issued_at,expires_at,signer_key_id,attested_at,revoked_at)
+                 VALUES ('staging',$1,$2,$3,$3,'original',1,$4-interval '3 minutes',$4,
+                         'evidence-key',$4-interval '3 minutes',$5)",
+            ).bind(bare).bind(id).bind(&hash).bind(expiry).bind(revoked_at).execute(pool).await?;
+            sqlx::query(
                 "INSERT INTO admin_control_replay_evidence
                  VALUES ('staging',$1,$2,$3,'evidence','receipt',$4)",
             ).bind(&history).bind(id).bind(&receipt_hash).bind(recorded).execute(pool).await?;
@@ -107,17 +116,18 @@ async fn sweep_compacts_historical_evidence_and_disclosure()
                 "INSERT INTO admin_control_ingress_continuations
                  VALUES ('staging',$1,'successor',2,'continuation',$2)",
             ).bind(replay).bind(expiry - Duration::seconds(30)).execute(pool).await?;
-            fixtures.push((old_payload, old_payload || old_expiry || revoked, id, event, bare, replay, history, expiry, revoked_at));
+            fixtures.push((old_payload, old_expiry || revoked, id, event, bare, replay, history, expiry, revoked_at));
         }
-        purge_if_enabled(pool, false).await?;
         let full: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM admin_control_replay_grants WHERE substring(item FOR 1) <> decode('00','hex')",
         ).fetch_one(pool).await?;
         assert_eq!(full, 4);
+        let job = store::ExpiryJob(store::Store::new(pool.clone(), store::Config { enabled: true }));
         for _ in 0..2 {
-            purge_if_enabled(pool, true).await?;
+            job.clean().await?;
         }
-        for (old_payload, old_grant, id, event, bare, replay, history, expiry, revoked_at) in fixtures {
+        for (old_payload, old_publisher_grant, id, event, bare, replay, history, expiry, revoked_at) in fixtures {
+            let old_grant = old_payload || old_publisher_grant;
             let mapped: (Uuid, Uuid, String, bool) = sqlx::query_as(
                 "SELECT original_request_id,delivered_event_id,receipt_sha256,
                         substring(evidence FOR 1)=decode('00','hex') AND receipt=decode('00','hex')
@@ -140,6 +150,18 @@ async fn sweep_compacts_historical_evidence_and_disclosure()
                 "SELECT substring(statement FOR 1)=decode('00','hex') FROM admin_control_ingress_continuations WHERE dispatch_ref=$1",
             ).bind(replay).fetch_one(pool).await?;
             assert_eq!(continuation, old_grant);
+            let publisher_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM admin_control_publisher_grants WHERE dispatch_ref=$1)",
+            ).bind(bare).fetch_one(pool).await?;
+            assert_eq!(publisher_exists, !old_publisher_grant);
+            let tombstone: Option<(Uuid, String, OffsetDateTime)> = sqlx::query_as(
+                "SELECT disposition_id,body_sha256,authority_ended_at
+                 FROM admin_control_publisher_grant_tombstones WHERE dispatch_ref=$1",
+            ).bind(bare).fetch_optional(pool).await?;
+            assert_eq!(
+                tombstone,
+                old_publisher_grant.then(|| (id, hash.clone(), revoked_at.unwrap_or(expiry)))
+            );
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     }.await;
@@ -241,8 +263,6 @@ async fn check_retention(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>
     ).fetch_one(pool)
     };
     let before = snapshot().await?;
-    purge_if_enabled(pool, false).await?;
-    assert_eq!(snapshot().await?.as_bytes(), before.as_bytes());
 
     // Eligibility ends before the worker runs, including for headerless bridged results.
     for (reference, id, _) in &ids {
@@ -263,8 +283,14 @@ async fn check_retention(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>
     let mut tx = pool.begin().await?;
     lock_fences(&mut tx).await?;
     purge_at(&mut tx, now).await?;
+    tx.commit().await?;
+    let after = snapshot().await?;
+    assert_ne!(after, before);
+    let mut tx = pool.begin().await?;
+    lock_fences(&mut tx).await?;
     purge_at(&mut tx, now).await?;
     tx.commit().await?;
+    assert_eq!(snapshot().await?, after);
 
     for (reference, id, event) in ids {
         let row = dispatch::delivery(pool, "staging", reference)
