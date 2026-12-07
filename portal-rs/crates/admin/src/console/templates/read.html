@@ -1,8 +1,15 @@
 <!doctype html>
 <html lang="{{ lang }}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{{ title }}</title><link rel="stylesheet" href="/static/css/tokens.css"><link rel="stylesheet" href="/static/css/components.css"></head>
-<body class="op-theme op-stack"><a class="op-skip" href="#main">{{ skip }}</a><header><nav class="op-panel" aria-label="{{ title }}"><ul class="op-tabs"><li><a href="/admin/console/players?lang={{ lang }}">{{ players }}</a></li><li><a href="/admin/console/audit?lang={{ lang }}">{{ audit }}</a></li><li><a href="/admin/console/access?lang={{ lang }}"{% if is_access %} aria-current="page"{% endif %}>{{ access }}</a></li>{% if let Some(label) = invitations %}<li><a href="/admin/staff-invites?lang={{ lang }}">{{ label }}</a></li>{% endif %}{% if let Some(label) = approvals %}<li><a href="/admin/console/approvals?lang={{ lang }}">{{ label }}</a></li>{% endif %}{% if let Some(label) = sanction_reviews %}<li><a href="/admin/console/sanctions?lang={{ lang }}">{{ label }}</a></li>{% endif %}{% if let Some(label) = character_enforcement %}<li><a href="/admin/console/enforcement?lang={{ lang }}">{{ label }}</a></li>{% endif %}{% if !remediation_label.is_empty() %}<li><a href="/admin/console/players?lang={{ lang }}&amp;remediation=overview">{{ remediation_label }}</a></li>{% endif %}</ul></nav>
-<nav class="op-row" aria-label="{{ language_label }}"><a href="{{ path }}?lang=pl" lang="pl" hreflang="pl">Polski</a><a href="{{ path }}?lang=en" lang="en" hreflang="en">English</a></nav></header>
+<body class="op-theme op-stack"><a class="op-skip" href="#main">{{ skip }}</a><header><nav class="op-panel" aria-label="{{ title }}"><ul class="op-tabs"><li><a href="/admin/console/players?lang={{ lang }}">{{ players }}</a></li><li><a href="/admin/console/audit?lang={{ lang }}">{{ audit }}</a></li><li><a href="/admin/console/access?lang={{ lang }}"{% if is_access %} aria-current="page"{% endif %}>{{ access }}</a></li>{% if let Some(label) = invitations %}<li><a href="/admin/staff-invites?lang={{ lang }}">{{ label }}</a></li>{% endif %}{% if let Some(label) = approvals %}<li><a href="{% if language_paths.is_some() %}/{{ lang }}/admin/console/approvals{% else %}/admin/console/approvals?lang={{ lang }}{% endif %}">{{ label }}</a></li>{% endif %}{% if let Some(label) = sanction_reviews %}<li><a href="/admin/console/sanctions?lang={{ lang }}">{{ label }}</a></li>{% endif %}{% if let Some(label) = character_enforcement %}<li><a href="/admin/console/enforcement?lang={{ lang }}">{{ label }}</a></li>{% endif %}{% if !remediation_label.is_empty() %}<li><a href="/admin/console/players?lang={{ lang }}&amp;remediation=overview">{{ remediation_label }}</a></li>{% endif %}</ul></nav>
+{% if let Some(label) = watchlisted %}<p class="op-badge">{{ label }}</p>{% endif %}
+<nav class="op-row" aria-label="{{ language_label }}">{% if let Some((pl, en)) = language_paths %}<a href="{{ pl }}" lang="pl" hreflang="pl">Polski</a><a href="{{ en }}" lang="en" hreflang="en">English</a>{% else %}<a href="{{ path }}?lang=pl" lang="pl" hreflang="pl">Polski</a><a href="{{ path }}?lang=en" lang="en" hreflang="en">English</a>{% endif %}</nav></header>
 <main class="op-panel op-stack" id="main" tabindex="-1"><h1>{{ title }}</h1>{% if let Some(remediation) = remediation %}{% include "admin/remediation.html" %}{% else %}<p>{{ source }}</p>{% endif %}
+{% if let Some(inbox) = command_approvals %}
+<section class="op-stack"><h2>{{ inbox.heading }}</h2>
+{% if inbox.entries.is_empty() %}<p>{{ inbox.empty }}</p>{% else %}
+<ul>{% for (id, label) in inbox.entries %}<li><a href="/console/commands/{{ id }}?lang={{ lang }}">{{ label }}</a></li>{% endfor %}</ul>
+{% endif %}</section>
+{% endif %}
 {% if search %}{% if !csrf.is_empty() %}<form class="op-stack" method="post" action="{{ path }}?lang={{ lang }}"><input type="hidden" name="_csrf" value="{{ csrf }}"><input type="hidden" name="lang" value="{{ lang }}"><label for="q">{{ query_label }}</label><input class="op-input" id="q" name="q" minlength="2" maxlength="64" required><button class="op-button" type="submit">{{ submit }}</button></form>{% endif %}<form class="op-stack" method="get"><input type="hidden" name="lang" value="{{ lang }}"><label for="character">{{ character_label }}</label><input class="op-input" id="character" name="character" maxlength="80" required><label for="world">{{ character_world_label }}</label><input class="op-input" id="world" name="world" maxlength="256"><button class="op-button" type="submit">{{ submit }}</button></form>{% endif %}
 {% if let Some(filter) = audit_filter %}
 <form class="op-stack" method="get">
@@ -27,6 +34,11 @@
 {% endif %}{% endif %}
 </li>{% endfor %}</ul></section>{% endif %}
 {% if !character_links.is_empty() %}<section class="op-stack"><h2>{{ characters_label }}</h2><ul>{% for (label, query) in character_links %}<li>{% if let Some(query) = query %}<a href="{{ path }}?{{ query }}">{{ label }}</a>{% else %}{{ label }}{% endif %}</li>{% endfor %}</ul></section>{% endif %}
+{% if !character_action_links.is_empty() %}
+<section class="op-stack"><h2>{{ character_actions_label }}</h2>
+<ul>{% for (label, url) in character_action_links %}<li><a href="{{ url }}">{{ label }}</a></li>{% endfor %}</ul>
+</section>
+{% endif %}
 {% for retry in retries %}
 <section class="op-stack"><h2>{{ retry.label }}</h2>
 {% if !retry_csrf.is_empty() %}
@@ -41,7 +53,7 @@
 <button class="op-button" type="submit">{{ retry_query }}</button>
 </form>
 {% else %}<p role="status">{{ retry.message }}</p>{% endif %}</section>{% endfor %}
-{% for section in sections %}<section class="op-stack"><h2>{{ section.title }}</h2><ul>{% for line in section.lines %}<li><p>{{ line.text }}</p>
+{% for section in sections %}<section class="op-stack"><h2>{{ section.title }}</h2>{% if let Some(observation) = section.game_observation %}<p>{{ observation }}</p>{% endif %}<ul>{% for line in section.lines %}<li><p>{{ line.text }}</p>
 {% if !line.changes.is_empty() %}{% if let Some(labels) = audit_diff %}
 <div class="op-table-wrap" tabindex="0" role="region" aria-label="{{ labels.field }} · {{ labels.before }} · {{ labels.after }}"><table class="op-table">
 <thead><tr><th scope="col">{{ labels.field }}</th><th scope="col">{{ labels.before }}</th><th scope="col">{{ labels.after }}</th></tr></thead>

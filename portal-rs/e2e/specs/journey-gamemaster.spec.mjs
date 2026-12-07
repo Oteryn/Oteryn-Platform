@@ -128,9 +128,13 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
       expect((await page.goto(`/console/dashboard?lang=${lang}`)).status()).toBe(200);
       const nav = page.locator('header nav.op-tabs');
       await expect(nav.locator('a')).toHaveText(lang === 'pl'
-        ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Stan katalogów światów']
-        : ['Game overview', 'Worlds', 'Nodes', 'Database', 'World directory status']);
-      await expect(nav.locator('a').last()).toHaveAttribute('href', `/admin/${lang}/world-directories`);
+        ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Światy i węzły', 'Polecenia gry', 'Analityka i monitoring', 'Stan katalogów światów']
+        : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Worlds and nodes', 'Game commands', 'Analytics and monitoring', 'World directory status']);
+      const links = nav.locator('a');
+      await expect(links.nth(4)).toHaveAttribute('href', `/${lang}/admin/console/worlds`);
+      await expect(links.nth(5)).toHaveAttribute('href', `/console/commands?lang=${lang}`);
+      await expect(links.nth(6)).toHaveAttribute('href', `/console/reports/gold_supply?lang=${lang}`);
+      await expect(links.last()).toHaveAttribute('href', `/admin/${lang}/world-directories`);
       for (const op of operations) {
         await nav.locator(`a[href="/console/${op.path}?lang=${lang}"]`).click();
         const selection = page.locator('main form[method="get"]');

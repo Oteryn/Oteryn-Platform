@@ -182,6 +182,15 @@ pub fn router(
     enabled: bool,
     bindings: Vec<AgentBinding>,
 ) -> Result<Router, guard::ConfigError> {
+    router_with_phase2(pool, enabled, bindings, store::Phase2Allowlist::default())
+}
+
+pub fn router_with_phase2(
+    pool: PgPool,
+    enabled: bool,
+    bindings: Vec<AgentBinding>,
+    phase2: store::Phase2Allowlist,
+) -> Result<Router, guard::ConfigError> {
     let identities = Arc::new(IdentityMap::new(
         bindings
             .iter()
@@ -208,7 +217,8 @@ pub fn router(
         }
         let context = Context {
             pool: pool.clone(),
-            store: store::Store::new(pool.clone(), store::Config { enabled }),
+            store: store::Store::new(pool.clone(), store::Config { enabled })
+                .with_phase2_allowlist(phase2.clone()),
             binding: binding.clone(),
             gate: gate.clone(),
         };
@@ -329,19 +339,22 @@ struct HelloOperation {
 }
 fn advertised(
     operations: Vec<HelloOperation>,
+    phase2: &store::Phase2Allowlist,
 ) -> Result<Vec<store::AdvertisedOperation>, HttpError> {
     if operations.len() > store::MAX_ADVERTISED_OPERATIONS {
         return Err(HttpError::invalid());
     }
     let mut accepted = Vec::with_capacity(operations.len());
     for op in operations {
-        if catalog::GAME_OPERATIONS
-            .iter()
-            .any(|entry| entry.phase == 2 && entry.name == op.operation)
-        {
-            continue;
-        }
-        let kind = match catalog::advertised_kind(&op.operation, op.version) {
+        let kind = if catalog::phase2_operation(&op.operation).is_some() {
+            let Some(entry) = phase2.operation(&op.operation, op.version) else {
+                continue;
+            };
+            Some(entry.kind)
+        } else {
+            catalog::advertised_kind(&op.operation, op.version)
+        };
+        let kind = match kind {
             Some(signer::Kind::Command) => store::Kind::Command,
             Some(signer::Kind::Query) => store::Kind::Query,
             None => return Err(HttpError::unknown_operation()),
@@ -377,7 +390,7 @@ async fn hello(
         return Err(HttpError::forbidden());
     }
     valid_clock(&h.clock)?;
-    let advertised_operations = advertised(h.operations)?;
+    let advertised_operations = advertised(h.operations, ctx.store.phase2())?;
     let digest = URL_SAFE_NO_PAD
         .decode(&h.catalog_digest)
         .map_err(|_| HttpError::invalid())?;
@@ -449,11 +462,11 @@ async fn channel(
         }
         let requests = ctx
             .store
-            .claim_read_queries(
+            .claim_channel(
                 &p.agent_id,
                 p.owner_epoch,
                 p.limit,
-                store::ReadDelivery {
+                store::ChannelDelivery {
                     worlds: &ctx.binding.allowed_worlds,
                     nodes: &ctx.binding.allowed_nodes,
                     validity,
@@ -505,7 +518,7 @@ async fn results(
     store::ownership_lock(&mut tx, true).await?;
     ingress_lock(&mut tx, true).await?;
     lock_request(&mut tx, e.request_id).await?;
-    let epoch = delivery_epoch(&mut tx, &e.agent_id, e.request_id).await?;
+    let epoch = store::delivery_epoch(&mut tx, &e.agent_id, e.request_id).await?;
     owns_request(&mut tx, &ctx.binding, epoch, e.request_id).await?;
     let request: store::Request =
         sqlx::query_as("SELECT * FROM admin_control_requests WHERE request_id=$1 FOR UPDATE")
@@ -515,7 +528,8 @@ async fn results(
     if !ctx.binding.allows_target(&request.target.0) {
         return Err(store::Error::Unavailable.into());
     }
-    if !result_schema::qualified_read(&request) {
+    let phase2 = store::phase2_signed(&mut tx, request.request_id).await?;
+    if !phase2 && !result_schema::qualified_read(&request) {
         return Err(HttpError::unknown_operation());
     }
     let now: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
@@ -524,10 +538,22 @@ async fn results(
     if !validity.contains(now.unix_timestamp()) {
         return Err(HttpError::untrusted_signer());
     }
-    if !result_schema::valid_receipt(&request, &e, &payload, now) {
+    if !phase2 && !result_schema::valid_receipt(&request, &e, &payload, now) {
         return Err(HttpError::invalid());
     }
-    let duplicate:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3)").bind(e.request_id).bind(&e.agent_id).bind(&payload).fetch_one(&mut *tx).await?;
+    if phase2
+        && request.dry_run
+        && !result_schema::valid_operation_receipt(&request, &e, &payload, now)
+    {
+        return Err(HttpError::invalid());
+    }
+    if phase2
+        && super::commands::refuse_invalid_result(&mut tx, &request, &e, &payload, now).await?
+    {
+        tx.commit().await?;
+        return Err(HttpError::invalid());
+    }
+    let duplicate:bool= !phase2 && sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3)").bind(e.request_id).bind(&e.agent_id).bind(&payload).fetch_one(&mut *tx).await?;
     if !duplicate {
         ctx.store
             .record_result_in(
@@ -546,21 +572,6 @@ async fn results(
     }
     tx.commit().await?;
     Ok(Json(json!({"status":"recorded"})))
-}
-/// The owner epoch recorded when this agent claimed the request. Only that
-/// delivery session may report on it; a later epoch, even of the same agent,
-/// or a request it never claimed is superseded.
-async fn delivery_epoch(
-    tx: &mut Transaction<'_, Postgres>,
-    agent: &str,
-    id: Uuid,
-) -> Result<i64, HttpError> {
-    let epochs: Vec<i64> = sqlx::query_scalar("SELECT (t.after->>'owner_epoch')::bigint FROM admin_control_requests r JOIN audit_log t ON t.request_id=r.request_id AND t.action='admin.control.transition' AND t.after->>'status'='delivered' AND t.after ? 'owner_epoch' WHERE r.request_id=$1 AND r.agent_id=$2 LIMIT 2")
-        .bind(id).bind(agent).fetch_all(&mut **tx).await?;
-    match epochs.as_slice() {
-        [epoch] => Ok(*epoch),
-        _ => Err(store::Error::Unavailable.into()),
-    }
 }
 async fn lock_request(tx: &mut Transaction<'_, Postgres>, id: Uuid) -> Result<(), HttpError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 17))")
@@ -620,9 +631,14 @@ async fn stream(
     }
     let mut tx = ctx.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
+    store::ownership_lock(&mut tx, true).await?;
     ingress_lock(&mut tx, true).await?;
     lock_request(&mut tx, p.request_id).await?;
-    owns_request(&mut tx, &ctx.binding, p.owner_epoch, p.request_id).await?;
+    let epoch = store::delivery_epoch(&mut tx, &p.agent_id, p.request_id).await?;
+    if epoch != p.owner_epoch {
+        return Err(store::Error::Unavailable.into());
+    }
+    owns_request(&mut tx, &ctx.binding, epoch, p.request_id).await?;
     for (index, bytes) in chunks {
         let existing:Option<Vec<u8>>=sqlx::query_scalar("SELECT payload FROM admin_control_stream_chunks WHERE request_id=$1 AND chunk_index=$2").bind(p.request_id).bind(i32::from(index)).fetch_optional(&mut *tx).await?;
         if let Some(old) = existing {
@@ -702,7 +718,7 @@ async fn rollups(
 
 #[cfg(test)]
 #[path = "http_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 /// Startup configuration contains public identities and public verification keys only.
 pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Error>> {
@@ -710,7 +726,12 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     if !enabled {
         return Ok(router(pool, false, Vec::new())?);
     }
-    Ok(router(pool, true, configured_bindings()?)?)
+    Ok(router_with_phase2(
+        pool,
+        true,
+        configured_bindings()?,
+        store::Phase2Allowlist::from_env()?,
+    )?)
 }
 pub(crate) fn configured_bindings() -> Result<Vec<AgentBinding>, Box<dyn std::error::Error>> {
     let config = std::env::var("PORTAL_ADMIN_CONTROL_AGENTS_JSON")?;

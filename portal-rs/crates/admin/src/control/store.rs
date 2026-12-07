@@ -1,6 +1,9 @@
+use super::{catalog, result_schema, signer};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Row, types::time::OffsetDateTime};
+use time::{Duration, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 macro_rules! text_enum {
@@ -79,6 +82,42 @@ impl Config {
     }
 }
 
+/// Explicit opt-in for pinned phase-2 operation names.
+#[derive(Debug, Clone, Default)]
+pub struct Phase2Allowlist(Vec<String>);
+
+impl Phase2Allowlist {
+    pub fn new(operations: Vec<String>) -> Result<Self, Error> {
+        if operations.iter().any(|name| {
+            super::catalog::phase2_operation(name).is_none()
+                || !super::result_schema::has_phase2_schemas(name)
+        }) {
+            return Err(Error::InvalidInput);
+        }
+        Ok(Self(operations))
+    }
+
+    pub fn from_env() -> Result<Self, Error> {
+        match std::env::var("PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS") {
+            Ok(raw) => Self::new(serde_json::from_str(&raw).map_err(|_| Error::InvalidInput)?),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
+            Err(std::env::VarError::NotUnicode(_)) => Err(Error::InvalidInput),
+        }
+    }
+
+    pub(crate) fn operation(
+        &self,
+        name: &str,
+        version: i32,
+    ) -> Option<&'static super::catalog::GameOperation> {
+        if version == super::catalog::PHASE2_VERSION && self.0.iter().any(|op| op == name) {
+            super::catalog::phase2_operation(name)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("admin control is disabled")]
@@ -110,7 +149,7 @@ pub struct Target {
     pub account_ref: Option<String>,
 }
 impl Target {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         [
             &self.world_id,
             &self.node_id,
@@ -152,8 +191,8 @@ pub struct Agent {
     pub connected: bool,
 }
 
-/// Configured result authority and scope for the ratified read transport.
-pub(crate) struct ReadDelivery<'a> {
+/// Configured result authority and scope for the ratified agent channel.
+pub(crate) struct ChannelDelivery<'a> {
     pub worlds: &'a [String],
     pub nodes: &'a [String],
     pub validity: super::signer::Validity,
@@ -253,10 +292,24 @@ pub struct Filter {
 pub struct Store {
     pool: PgPool,
     config: Config,
+    phase2: Phase2Allowlist,
 }
 impl Store {
     pub fn new(pool: PgPool, config: Config) -> Self {
-        Self { pool, config }
+        Self {
+            pool,
+            config,
+            phase2: Phase2Allowlist::default(),
+        }
+    }
+
+    pub fn with_phase2_allowlist(mut self, phase2: Phase2Allowlist) -> Self {
+        self.phase2 = phase2;
+        self
+    }
+
+    pub(crate) fn phase2(&self) -> &Phase2Allowlist {
+        &self.phase2
     }
     pub(crate) fn enabled(&self) -> Result<(), Error> {
         if self.config.enabled {
@@ -363,6 +416,222 @@ impl Store {
         Ok(())
     }
 
+    /// Sign and enqueue an authorized phase-2 intent. The caller supplies the
+    /// authenticated actor and policy evidence. Delivery still checks the
+    /// current agent registration, scope, and existing high-risk evidence gate.
+    pub async fn enqueue_phase2(
+        &self,
+        envelope: signer::RequestEnvelope,
+        approvals: Vec<Approval>,
+        keys: &signer::KeyRing,
+        key_id: &str,
+    ) -> Result<Request, Error> {
+        let version = self.validate_phase2_intent(&envelope, &approvals)?;
+        let mut tx = self.pool.begin().await?;
+        crate::rbac::mutation_budget(&mut tx).await?;
+        let request = self
+            .sign_phase2_in(&mut tx, envelope, approvals, keys, key_id, version)
+            .await?;
+        tx.commit().await?;
+        Ok(request)
+    }
+
+    /// Enqueue inside the caller's admission transaction and mutation budget.
+    pub(crate) async fn enqueue_phase2_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        envelope: signer::RequestEnvelope,
+        approvals: Vec<Approval>,
+        keys: &signer::KeyRing,
+        key_id: &str,
+    ) -> Result<Request, Error> {
+        let version = self.validate_phase2_intent(&envelope, &approvals)?;
+        self.sign_phase2_in(tx, envelope, approvals, keys, key_id, version)
+            .await
+    }
+
+    pub(crate) fn phase2_query(
+        &self,
+        name: &str,
+        version: i32,
+    ) -> Option<&'static catalog::GameOperation> {
+        self.enabled().ok()?;
+        self.phase2
+            .operation(name, version)
+            .filter(|op| op.kind == signer::Kind::Query)
+    }
+
+    pub(crate) fn valid_phase2_query(&self, name: &str, version: i32, params: &Value) -> bool {
+        self.phase2_query(name, version).is_some()
+            && result_schema::valid_phase2_params(name, params)
+    }
+
+    pub(crate) async fn valid_phase2_query_receipt(
+        &self,
+        connection: &mut sqlx::PgConnection,
+        request: &Request,
+        result: &signer::ResultEnvelope,
+        payload: &Value,
+        now: OffsetDateTime,
+    ) -> Result<bool, Error> {
+        Ok(request.kind == Kind::Query
+            && !request.dry_run
+            && self.valid_phase2_query(
+                &request.operation,
+                request.operation_version,
+                &request.params,
+            )
+            && result_schema::valid_operation_receipt(request, result, payload, now)
+            && phase2_signed(connection, request.request_id).await?)
+    }
+
+    fn validate_phase2_intent(
+        &self,
+        envelope: &signer::RequestEnvelope,
+        approvals: &[Approval],
+    ) -> Result<i32, Error> {
+        self.enabled()?;
+        let version = i32::try_from(envelope.operation_version).map_err(|_| Error::InvalidInput)?;
+        let operation = self
+            .phase2
+            .operation(&envelope.operation, version)
+            .ok_or(Error::Disabled)?;
+        let form = result_schema::query_form(operation.name, &envelope.params.0);
+        let minimum = catalog::ECONOMY_QUERIES
+            .iter()
+            .find(|query| Some(query.id) == form)
+            .filter(|_| operation.name == "analytics.query")
+            .map_or(operation.minimum, |query| query.minimum);
+        if envelope.kind != operation.kind
+            || envelope.risk_class < minimum
+            || envelope.actor.permission != operation.permission
+            || !result_schema::valid_phase2_params(operation.name, &envelope.params.0)
+            || (envelope.kind == signer::Kind::Query && envelope.dry_run)
+            || (envelope.kind == signer::Kind::Command && envelope.reason.is_none())
+            || envelope.approvals.len() != approvals.len()
+            || !envelope
+                .approvals
+                .iter()
+                .zip(approvals)
+                .all(|(wire, stored)| {
+                    wire.approval_id == stored.approval_id.to_string()
+                        && wire.admin_id == stored.approver.to_string()
+                        && OffsetDateTime::parse(&wire.approved_at, &Rfc3339).ok()
+                            == Some(stored.approved_at)
+                        && stored.decision == Decision::Approved
+                })
+        {
+            return Err(Error::InvalidInput);
+        }
+
+        Ok(version)
+    }
+
+    async fn sign_phase2_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        mut envelope: signer::RequestEnvelope,
+        approvals: Vec<Approval>,
+        keys: &signer::KeyRing,
+        key_id: &str,
+        version: i32,
+    ) -> Result<Request, Error> {
+        let now: OffsetDateTime =
+            sqlx::query_scalar("SELECT date_trunc('second', clock_timestamp())")
+                .fetch_one(&mut **tx)
+                .await?;
+        if !fresh_phase2_authorization(envelope.risk_class, &envelope.actor, &approvals, now) {
+            return Err(Error::InvalidInput);
+        }
+        let expires_at = now + Duration::seconds(60);
+        envelope.issued_at = now.format(&Rfc3339).map_err(|_| Error::InvalidInput)?;
+        envelope.expires_at = expires_at
+            .format(&Rfc3339)
+            .map_err(|_| Error::InvalidInput)?;
+        let nonce = envelope.request_id.as_bytes().to_vec();
+        envelope.nonce = URL_SAFE_NO_PAD.encode(&nonce);
+        keys.sign(&mut envelope, key_id, now.unix_timestamp())
+            .map_err(|_| Error::InvalidInput)?;
+        let input = NewRequest {
+            params_digest: signer::params_digest(&envelope.params)
+                .map_err(|_| Error::InvalidInput)?
+                .to_vec(),
+            canonical_envelope: signer::adm_x1_signing_bytes(&envelope)
+                .map_err(|_| Error::InvalidInput)?,
+            signature: URL_SAFE_NO_PAD
+                .decode(&envelope.signature)
+                .map_err(|_| Error::InvalidInput)?,
+            request_id: envelope.request_id,
+            admin_operation_id: envelope.admin_operation_id,
+            operation: envelope.operation,
+            operation_version: version,
+            kind: match envelope.kind {
+                signer::Kind::Query => Kind::Query,
+                signer::Kind::Command => Kind::Command,
+            },
+            target: Target {
+                world_id: envelope.target.world_id,
+                node_id: envelope.target.node_id,
+                character_id: envelope.target.character_id,
+                account_ref: envelope.target.account_ref,
+            },
+            params: envelope.params.0,
+            dry_run: envelope.dry_run,
+            risk_class: match envelope.risk_class {
+                signer::RiskClass::R0 => RiskClass::R0,
+                signer::RiskClass::R1 => RiskClass::R1,
+                signer::RiskClass::R2 => RiskClass::R2,
+                signer::RiskClass::R3 => RiskClass::R3,
+                signer::RiskClass::R4 => RiskClass::R4,
+            },
+            actor: envelope
+                .actor
+                .admin_id
+                .parse()
+                .map_err(|_| Error::InvalidInput)?,
+            reason: envelope
+                .reason
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|_| Error::InvalidInput)?
+                .unwrap_or_else(|| serde_json::json!({})),
+            approvals,
+            issued_at: now,
+            expires_at,
+            nonce,
+            signer_key_id: envelope.signer_key_id,
+        };
+        let owner = if catalog::global_alerts(&input.operation, &input.target) {
+            ownership_lock(tx, true).await?;
+            let agents = self.current_channel_agents(&mut **tx).await?;
+            Some(
+                catalog::global_alerts_owner(&agents, &input.operation, input.kind)
+                    .ok_or(Error::Unavailable)?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        let request = self.insert_request(tx, &input, true).await?;
+        if let Some(owner) = owner
+            && request.request_id == input.request_id
+        {
+            sqlx::query(
+                "INSERT INTO audit_log(actor,action,target,before,after,request_id)
+                 SELECT $1,'admin.control.phase2.routed',$2,'null',$3,$4
+                 WHERE NOT EXISTS (SELECT 1 FROM audit_log WHERE request_id=$4
+                                   AND action='admin.control.phase2.routed')",
+            )
+            .bind(input.actor)
+            .bind(&owner.agent_id)
+            .bind(serde_json::json!({"owner_epoch": owner.owner_epoch.to_string()}))
+            .bind(request.request_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(request)
+    }
+
     pub async fn enqueue(&self, input: &NewRequest) -> Result<Request, Error> {
         self.enabled()?;
         validate_request(input)?;
@@ -378,6 +647,15 @@ impl Store {
         input: &NewRequest,
     ) -> Result<Request, Error> {
         self.enabled()?;
+        self.insert_request(tx, input, false).await
+    }
+
+    async fn insert_request(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        input: &NewRequest,
+        phase2: bool,
+    ) -> Result<Request, Error> {
         validate_request(input)?;
         let inserted: Option<Request> = sqlx::query_as(
             "INSERT INTO admin_control_requests (request_id, admin_operation_id, operation, operation_version,
@@ -408,6 +686,19 @@ impl Store {
                 None,
             )
             .await?;
+            // Record admission atomically with the signed request. The channel
+            // requires this event before it can deliver a phase-2 operation.
+            if phase2 {
+                sqlx::query(
+                    "INSERT INTO audit_log (actor,action,target,before,after,request_id)
+                    VALUES ($1,'admin.control.phase2.signed',$2,'null','null',$3)",
+                )
+                .bind(input.actor)
+                .bind(input.request_id.to_string())
+                .bind(input.request_id)
+                .execute(&mut **tx)
+                .await?;
+            }
             request
         } else {
             let existing: Request =
@@ -416,7 +707,8 @@ impl Store {
                     .fetch_optional(&mut **tx)
                     .await?
                     .ok_or(Error::Conflict)?;
-            if existing.params_digest != input.params_digest
+            if (phase2 && !phase2_signed(tx, existing.request_id).await?)
+                || existing.params_digest != input.params_digest
                 || existing.params != input.params
                 || existing.operation != input.operation
                 || existing.operation_version != input.operation_version
@@ -538,12 +830,12 @@ impl Store {
         self.claim_pending_in_scope(agent, epoch, limit, None).await
     }
 
-    pub(crate) async fn claim_read_queries(
+    pub(crate) async fn claim_channel(
         &self,
         agent: &str,
         epoch: i64,
         limit: u32,
-        scope: ReadDelivery<'_>,
+        scope: ChannelDelivery<'_>,
     ) -> Result<Vec<Request>, Error> {
         self.claim_pending_in_scope(agent, epoch, limit, Some(scope))
             .await
@@ -554,7 +846,7 @@ impl Store {
         agent: &str,
         epoch: i64,
         limit: u32,
-        scope: Option<ReadDelivery<'_>>,
+        scope: Option<ChannelDelivery<'_>>,
     ) -> Result<Vec<Request>, Error> {
         self.enabled()?;
         if !bounded(agent, 128) || epoch <= 0 || !(1..=32).contains(&limit) {
@@ -562,6 +854,21 @@ impl Store {
         }
         let mut tx = self.pool.begin().await?;
         crate::rbac::mutation_budget(&mut tx).await?;
+        let (eligible_schedules, blocked_schedules) = if scope.is_some() {
+            super::commands::scheduled::authorize_delivery(&mut tx, &self.pool, agent, epoch, limit)
+                .await?
+        } else {
+            (vec![], vec![])
+        };
+        if scope.is_some()
+            && self.phase2.0.iter().any(|name| {
+                catalog::phase2_operation(name).is_some_and(|op| op.kind == signer::Kind::Command)
+            })
+        {
+            // Keep scheduled grant rechecks serialized with delivery.
+            // Immediate commands use the grants verified at admission.
+            crate::rbac::lock_mutation_for_read(&mut tx).await?;
+        }
         ownership_lock(&mut tx, true).await?;
         let available: Option<String> = sqlx::query_scalar(
             "SELECT agent_id FROM admin_control_agents
@@ -575,17 +882,40 @@ impl Store {
         if available.is_none() {
             return Err(Error::Unavailable);
         }
+        for (id, reason) in blocked_schedules {
+            super::commands::scheduled::block_delivery(&mut tx, id, reason).await?;
+        }
         let requests: Vec<Request> = sqlx::query_as(
-            "WITH pending AS (
-                SELECT r.request_id FROM admin_control_requests r, admin_control_agents a
+            "SELECT r.* FROM admin_control_requests r, admin_control_agents a
                 WHERE a.agent_id=$1 AND a.owner_epoch=$2 AND r.status='queued'
                 AND r.issued_at <= clock_timestamp() AND r.expires_at > clock_timestamp()
                 AND ($6::text[] IS NULL OR (
-                    r.kind='query' AND r.operation_version=1 AND NOT r.dry_run
-                    AND r.operation=ANY($6)
-                    AND a.served_worlds <@ $7::text[] AND a.served_nodes <@ $8::text[]
+                    a.served_worlds <@ $7::text[] AND a.served_nodes <@ $8::text[]
                     AND floor(extract(epoch FROM clock_timestamp())) >= $9::bigint
                     AND floor(extract(epoch FROM clock_timestamp())) < $10::bigint))
+                AND CASE WHEN EXISTS (
+                    SELECT 1 FROM audit_log signed WHERE signed.request_id=r.request_id
+                    AND signed.action='admin.control.phase2.signed'
+                ) THEN $6 IS NOT NULL AND r.operation_version=$12 AND r.operation=ANY($11)
+                  ELSE ($6::text[] IS NULL OR (r.kind='query' AND r.operation_version=1
+                        AND NOT r.dry_run AND r.operation=ANY($6)))
+                  END
+                AND (NOT EXISTS (
+                    SELECT 1 FROM admin_control_scheduled_commands s WHERE s.intent_id=r.request_id
+                ) OR EXISTS (
+                    SELECT 1 FROM admin_control_scheduled_commands s
+                    WHERE s.intent_id=r.request_id AND s.intent_id=ANY($13)
+                      AND s.state='executed' AND s.approval_expires_at>clock_timestamp()))
+                AND ((r.risk_class<>'R3' AND r.operation<>'node.drain') OR r.dry_run OR NOT EXISTS (
+                    SELECT 1 FROM admin_control_command_intents i WHERE i.id=r.request_id
+                ) OR r.request_id=ANY($13) OR EXISTS (
+                    SELECT 1 FROM audit_log checked WHERE checked.request_id=r.request_id
+                    AND checked.action='console.command.preview_dispatched'
+                    AND checked.after->>'agent_id'=a.agent_id
+                    AND checked.after->>'owner_epoch'=a.owner_epoch::text))
+                AND NOT (r.operation LIKE 'sanction.%' AND EXISTS (
+                    SELECT 1 FROM admin_control_command_intents i WHERE i.dispatched=r.request_id
+                ))
                 AND (r.risk_class NOT IN ('R3','R4') OR EXISTS (SELECT 1 FROM audit_log e
                     WHERE e.request_id=r.request_id AND e.action='admin.control.evidence.attached'))
                 AND a.advertised_operations @> jsonb_build_array(jsonb_build_object(
@@ -604,9 +934,28 @@ impl Store {
                          AND admission.action='console.query.admitted' AND admission.target<>a.agent_id))
                     OR (
                         NOT (r.kind='query' AND r.operation=ANY($4))
-                        AND (r.kind<>'query' OR NOT (r.operation=ANY($5))
+                        AND (r.kind<>'query' OR r.operation IN ('node.get', 'node.list') OR NOT (r.operation=ANY($5))
                              OR cardinality(a.served_worlds)>0)
                         AND (r.target->>'world_id' IS NOT NULL OR r.target->>'node_id' IS NOT NULL)
+                    )
+                    OR (
+                        r.operation IN ('ops.alerts.ack','ops.alerts.list')
+                        AND r.target->>'world_id' IS NULL AND r.target->>'node_id' IS NULL
+                        AND r.target->>'character_id' IS NULL AND r.target->>'account_ref' IS NULL
+                        AND EXISTS (SELECT 1 FROM audit_log routed WHERE routed.request_id=r.request_id
+                            AND routed.actor=r.actor AND routed.target=a.agent_id
+                            AND routed.after->>'owner_epoch'=a.owner_epoch::text
+                            AND (routed.action='admin.control.phase2.routed'
+                                OR (r.operation='ops.alerts.list' AND routed.action='console.query.admitted')))
+                        AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
+                            WHERE other.agent_id<>a.agent_id
+                              AND other.last_seen_at BETWEEN clock_timestamp()-interval '30 seconds' AND clock_timestamp()
+                              AND other.advertised_operations @> jsonb_build_array(jsonb_build_object(
+                                'operation',r.operation,'operation_version',r.operation_version,'kind',r.kind))
+                              AND NOT EXISTS (SELECT 1 FROM admin_control_agents newer
+                                WHERE newer.agent_id<>other.agent_id AND newer.owner_epoch>=other.owner_epoch
+                                  AND (newer.served_worlds && other.served_worlds
+                                    OR newer.served_nodes && other.served_nodes)))
                     )
                 )
                 AND ((r.target->>'world_id') IS NULL OR r.target->>'world_id'=ANY(a.served_worlds))
@@ -615,12 +964,11 @@ impl Store {
                     WHERE other.agent_id<>a.agent_id AND other.owner_epoch>=a.owner_epoch
                     AND (r.target->>'world_id'=ANY(other.served_worlds)
                          OR r.target->>'node_id'=ANY(other.served_nodes)
+                         OR ($6 IS NOT NULL AND
+                             (a.served_worlds && other.served_worlds OR a.served_nodes && other.served_nodes))
                          OR (r.operation='player.search' AND r.target->>'world_id' IS NULL
                              AND a.served_worlds && other.served_worlds)))
-                ORDER BY r.issued_at,r.request_id LIMIT $3 FOR UPDATE OF r SKIP LOCKED
-             ) UPDATE admin_control_requests r SET status='delivered',agent_id=$1,
-                 delivered_at=clock_timestamp(),updated_at=clock_timestamp() FROM pending
-                 WHERE r.request_id=pending.request_id RETURNING r.*",
+                ORDER BY r.issued_at,r.request_id LIMIT $3 FOR UPDATE OF r SKIP LOCKED",
         )
         .bind(agent)
         .bind(epoch)
@@ -636,10 +984,52 @@ impl Store {
         .bind(scope.as_ref().map(|scope| scope.nodes))
         .bind(scope.as_ref().map(|scope| scope.validity.not_before))
         .bind(scope.as_ref().map(|scope| scope.validity.not_after))
+        .bind(&self.phase2.0)
+        .bind(super::catalog::PHASE2_VERSION)
+        .bind(eligible_schedules)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut eligible = Vec::with_capacity(requests.len());
+        for request in requests {
+            if !scheduled_delivery_authorized(&mut tx, &request).await? {
+                sqlx::query("UPDATE admin_control_requests SET status='cancelled',updated_at=clock_timestamp() WHERE request_id=$1")
+                    .bind(request.request_id).execute(&mut *tx).await?;
+                sqlx::query("UPDATE admin_control_scheduled_commands
+                    SET state='needs-reconfirmation',issue='commands-schedule-scope' WHERE intent_id=$1")
+                    .bind(request.request_id).execute(&mut *tx).await?;
+                audit(
+                    &mut tx,
+                    request.request_id,
+                    None,
+                    Some(Status::Queued),
+                    Status::Cancelled,
+                    None,
+                )
+                .await?;
+                continue;
+            }
+            eligible.push(request.request_id);
+        }
+        let delivered: Vec<Request> = sqlx::query_as(
+            "WITH delivered AS (
+                UPDATE admin_control_requests SET status='delivered',agent_id=$2,
+                    delivered_at=clock_timestamp(),updated_at=clock_timestamp()
+                WHERE request_id=ANY($1) AND expires_at>clock_timestamp()
+                  AND NOT EXISTS (SELECT 1 FROM admin_control_scheduled_commands s
+                      WHERE s.intent_id=admin_control_requests.request_id
+                        AND s.approval_expires_at<=clock_timestamp())
+                  AND ($3::bigint IS NULL OR floor(extract(epoch FROM clock_timestamp()))<$3)
+                RETURNING *
+             )
+             SELECT * FROM delivered ORDER BY issued_at,request_id",
+        )
+        .bind(&eligible)
+        .bind(agent)
+        .bind(scope.as_ref().map(|scope| scope.validity.not_after))
         .fetch_all(&mut *tx)
         .await?;
         // The delivery epoch binds later results to this delivery session.
-        for request in &requests {
+        for request in &delivered {
             audit(
                 &mut tx,
                 request.request_id,
@@ -651,7 +1041,7 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
-        Ok(requests)
+        Ok(delivered)
     }
 
     fn validate_result(&self, input: &NewResult, epoch: i64) -> Result<(), Error> {
@@ -717,6 +1107,49 @@ impl Store {
         let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut **tx)
             .await?;
+        if phase2_signed(tx, request.request_id).await? {
+            if delivery_epoch(tx, &input.agent_id, input.request_id).await? != epoch {
+                return Err(Error::Unavailable);
+            }
+            let receipt: signer::ResultEnvelope =
+                serde_json::from_value(input.payload.clone()).map_err(|_| Error::InvalidInput)?;
+            if receipt.agent_id != input.agent_id
+                || Status::from(receipt.status) != input.status
+                || receipt.game_ledger_id != input.game_ledger_id
+                || receipt.error.as_ref().map(|error| &error.code) != input.error_code.as_ref()
+            {
+                return Err(Error::InvalidInput);
+            }
+            let retry = sqlx::query_as("SELECT * FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3")
+                .bind(input.request_id).bind(&input.agent_id).bind(&input.payload)
+                .fetch_optional(&mut **tx).await?;
+            let mut qualification = request.clone();
+            if retry.is_some()
+                && request.status == Status::Succeeded
+                && request.kind == Kind::Command
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1
+                     AND agent_id=$2 AND status IN ('accepted','in_progress'))",
+                )
+                .bind(input.request_id)
+                .bind(&input.agent_id)
+                .fetch_one(&mut **tx)
+                .await?
+            {
+                qualification.status = Status::Accepted;
+            }
+            if !result_schema::valid_operation_receipt(
+                &qualification,
+                &receipt,
+                &input.payload,
+                now,
+            ) {
+                return Err(Error::InvalidInput);
+            }
+            if let Some(result) = retry {
+                return Ok(result);
+            }
+        }
         let mut reconcile = (request.status == Status::Expired
             && request.delivered_at.is_some()
             && input.status == Status::Expired)
@@ -870,6 +1303,24 @@ impl Store {
         })
     }
 
+    pub(crate) async fn current_channel_agents<'e>(
+        &self,
+        executor: impl sqlx::PgExecutor<'e>,
+    ) -> Result<Vec<Agent>, Error> {
+        self.enabled()?;
+        Ok(sqlx::query_as(
+            "SELECT a.*, true AS connected FROM admin_control_agents a
+             WHERE a.last_seen_at > clock_timestamp()-interval '30 seconds'
+               AND a.last_seen_at <= clock_timestamp()
+               AND NOT EXISTS (SELECT 1 FROM admin_control_agents b
+                  WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch
+                    AND (a.served_worlds && b.served_worlds OR a.served_nodes && b.served_nodes))
+             ORDER BY a.agent_id",
+        )
+        .fetch_all(executor)
+        .await?)
+    }
+
     pub async fn agents(&self) -> Result<Vec<Agent>, Error> {
         self.agents_in(&self.pool).await
     }
@@ -882,6 +1333,62 @@ impl Store {
         Ok(sqlx::query_as("SELECT *, (last_seen_at>clock_timestamp()-interval '30 seconds' AND last_seen_at<=clock_timestamp()) AS connected
             FROM admin_control_agents ORDER BY agent_id LIMIT 1024").fetch_all(executor).await?)
     }
+}
+
+pub(super) fn fresh_phase2_authorization(
+    risk: signer::RiskClass,
+    actor: &signer::Actor,
+    approvals: &[Approval],
+    now: OffsetDateTime,
+) -> bool {
+    let recent = |at, max_age| at <= now && now - at < max_age;
+    (risk < signer::RiskClass::R3
+        || actor
+            .step_up_at
+            .as_deref()
+            .and_then(|stamp| OffsetDateTime::parse(stamp, &Rfc3339).ok())
+            .is_some_and(|at| recent(at, Duration::minutes(5))))
+        && approvals
+            .iter()
+            .all(|approval| recent(approval.approved_at, Duration::minutes(30)))
+}
+
+async fn scheduled_delivery_authorized(
+    tx: &mut sqlx::PgConnection,
+    request: &Request,
+) -> Result<bool, Error> {
+    if request.kind != Kind::Command || request.dry_run {
+        return Ok(true);
+    }
+    let schedule: Option<Option<Uuid>> = sqlx::query_scalar(
+        "SELECT (approval->>'approver')::uuid FROM admin_control_scheduled_commands WHERE intent_id=$1",
+    ).bind(request.request_id).fetch_optional(&mut *tx).await?;
+    let approver = match schedule {
+        None => return Ok(true),
+        Some(Some(approver)) if approver != request.actor => approver,
+        _ => return Ok(false),
+    };
+    let op = catalog::phase2_operation(&request.operation).ok_or(Error::InvalidInput)?;
+    for account in [request.actor, approver] {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL)",
+        ).bind(account).fetch_one(&mut *tx).await?;
+        if !active {
+            return Ok(false);
+        }
+        for permission in super::commands::required_permissions(op)? {
+            match crate::rbac::Authorizer::<crate::web::PortalIdentity>::check_permission(
+                tx, account, permission,
+            )
+            .await
+            {
+                Ok(()) => (),
+                Err(crate::rbac::Error::Denied) => return Ok(false),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn bounded(s: &str, max: usize) -> bool {
@@ -910,6 +1417,10 @@ fn normalized_reason(reason: &Value) -> Value {
 fn validate_request(input: &NewRequest) -> Result<(), Error> {
     let unscoped_read = input.kind == Kind::Query
         && (super::catalog::GLOBAL_READS.contains(&input.operation.as_str())
+            || (input.operation == "ops.alerts.list"
+                && input.operation_version == 1
+                && input.target.character_id.is_none()
+                && input.target.account_ref.is_none())
             || (input.operation == "player.search"
                 && input.operation_version == 1
                 && input.target.character_id.is_none()
@@ -921,7 +1432,10 @@ fn validate_request(input: &NewRequest) -> Result<(), Error> {
         || input.operation_version <= 0
         || (input.kind == Kind::Query && input.admin_operation_id != input.request_id)
         || !input.target.valid()
-        || (!unscoped_read && input.target.world_id.is_none() && input.target.node_id.is_none())
+        || (!unscoped_read
+            && !catalog::global_alerts(&input.operation, &input.target)
+            && input.target.world_id.is_none()
+            && input.target.node_id.is_none())
         || (input.kind == Kind::Query
             && !super::catalog::valid_read_target(&input.operation, &input.target))
         || !input.params.is_object()
@@ -1058,3 +1572,65 @@ fn completed_before_expiry(request: &Request, input: &NewResult, now: OffsetDate
 #[cfg(test)]
 #[path = "store_late_tests.rs"]
 mod late_tests;
+
+/// The owner epoch recorded when this agent claimed the request. Only that
+/// delivery session may report on it; a later epoch, even of the same agent,
+/// or a request it never claimed is superseded.
+pub(super) async fn delivery_epoch(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    agent: &str,
+    id: Uuid,
+) -> Result<i64, Error> {
+    let epochs: Vec<i64> = sqlx::query_scalar("SELECT (t.after->>'owner_epoch')::bigint FROM admin_control_requests r JOIN audit_log t ON t.request_id=r.request_id AND t.action='admin.control.transition' AND t.after->>'status'='delivered' AND t.after ? 'owner_epoch' WHERE r.request_id=$1 AND r.agent_id=$2 LIMIT 2")
+        .bind(id).bind(agent).fetch_all(&mut **tx).await?;
+    match epochs.as_slice() {
+        [epoch] => Ok(*epoch),
+        _ => Err(Error::Unavailable),
+    }
+}
+
+pub(super) async fn phase2_signed(
+    connection: &mut sqlx::PgConnection,
+    id: Uuid,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM audit_log WHERE request_id=$1 AND action='admin.control.phase2.signed')")
+        .bind(id).fetch_one(connection).await?)
+}
+
+#[cfg(test)]
+#[test]
+fn adm2_phase2_signing_bounds_step_up_and_approval_age() -> Result<(), Box<dyn std::error::Error>> {
+    let now = OffsetDateTime::parse("2026-11-05T12:00:00Z", &Rfc3339)?;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "fixtures/admin-control-v1/vectors/phase-2/world.restart-valid.json"
+    ))?;
+    let mut actor: signer::Actor = serde_json::from_value(fixture["request"]["actor"].clone())?;
+    let mut approval = Approval {
+        approval_id: Uuid::now_v7(),
+        approver: Uuid::now_v7(),
+        approved_at: now,
+        preview_digest: vec![0; 32],
+        decision: Decision::Approved,
+    };
+    actor.step_up_at = Some((now - Duration::seconds(299)).format(&Rfc3339)?);
+    assert!(fresh_phase2_authorization(
+        signer::RiskClass::R3,
+        &actor,
+        std::slice::from_ref(&approval),
+        now,
+    ));
+    assert!(!fresh_phase2_authorization(
+        signer::RiskClass::R3,
+        &actor,
+        &[],
+        now + Duration::seconds(1),
+    ));
+    approval.approved_at = now - Duration::minutes(30);
+    assert!(!fresh_phase2_authorization(
+        signer::RiskClass::R2,
+        &actor,
+        &[approval],
+        now,
+    ));
+    Ok(())
+}

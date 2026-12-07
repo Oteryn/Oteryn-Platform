@@ -1,0 +1,18 @@
+{% extends "admin/integrity_layout.html" %}
+{% block referrer %}no-referrer{% endblock %}
+{% block title %}{{ crate::console::text(lang, "integrity-login-history") }}{% endblock %}
+{% block content %}
+<h1>{{ crate::console::text(lang, "integrity-login-history") }}</h1>
+<p>{{ crate::console::text(lang, "integrity-account") }} <a href="/admin/players/{{ account }}">{{ account }}</a></p>
+{% if let Some(id) = case_id %}
+<p><a href="/console/integrity/cases/{{ id }}?lang={{ lang }}">{{ crate::console::text(lang, "integrity-open-case") }} {{ id }}</a></p>
+{% else %}<p>{{ crate::console::text(lang, "integrity-login-masked-help") }}</p>{% endif %}
+<table>
+<thead><tr><th scope="col">{{ crate::console::text(lang, "integrity-login-time") }}</th><th scope="col">{{ crate::console::text(lang, "integrity-login-ip") }}</th><th scope="col">{{ crate::console::text(lang, "integrity-login-device") }}</th></tr></thead>
+<tbody>
+{% for row in rows %}
+<tr><td>{{ row.created_at }}</td><td>{{ self.display(row.ip.as_deref()) }}</td><td>{{ self.display(row.device.as_deref()) }}</td></tr>
+{% else %}<tr><td colspan="3">{{ crate::console::text(lang, "integrity-no-logins") }}</td></tr>{% endfor %}
+</tbody>
+</table>
+{% endblock %}

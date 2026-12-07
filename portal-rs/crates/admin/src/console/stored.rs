@@ -6,11 +6,16 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+#[path = "monitoring_store.rs"]
+mod monitoring_store;
+
+const PHASE2_RESULT_RETENTION: time::Duration = time::Duration::minutes(15);
+
 #[derive(Debug, Clone)]
 pub struct StoredChannel {
     pool: PgPool,
-    store: control::Store,
-    signer: Option<(Arc<signer::KeyRing>, String)>,
+    pub(super) store: control::Store,
+    pub(super) signer: Option<(Arc<signer::KeyRing>, String)>,
     bindings: Vec<crate::control_http::AgentBinding>,
 }
 struct QuerySpec<'a> {
@@ -22,12 +27,39 @@ struct QuerySpec<'a> {
     admission: QueryAdmission,
 }
 
+fn read_scope(agent: &control::Agent, operation: &str, target: Option<&str>, global: bool) -> bool {
+    let contains = |ids: &[String], id: &str| ids.iter().any(|value| value == id);
+    match operation {
+        "node.get" => target.is_some_and(|id| contains(&agent.served_nodes, id)),
+        "node.list" if target.is_none() => {
+            !agent.served_worlds.is_empty() || !agent.served_nodes.is_empty()
+        }
+        _ => {
+            (global || !agent.served_worlds.is_empty())
+                && target.is_none_or(|id| {
+                    contains(&agent.served_worlds, id) || contains(&agent.served_nodes, id)
+                })
+        }
+    }
+}
+
 enum QueryAdmission {
     Snapshot,
     Retry(Uuid),
     Explicit,
 }
 impl StoredChannel {
+    pub(super) fn commands(&self, enabled: bool) -> control::commands::Commands {
+        control::commands::Commands::new(
+            self.pool.clone(),
+            self.store.clone(),
+            self.signer.clone(),
+            enabled,
+        )
+        .with_agent_bindings(self.bindings.clone())
+        .with_console_admission()
+    }
+
     pub fn configured(pool: PgPool) -> Result<Self, Box<dyn std::error::Error>> {
         let config = control::Config::from_env();
         let bindings = if config.enabled {
@@ -55,13 +87,21 @@ impl StoredChannel {
         } else {
             None
         };
+        let mut store = control::Store::new(pool.clone(), config);
+        if config.enabled {
+            store = store.with_phase2_allowlist(control::Phase2Allowlist::from_env()?);
+        }
         Ok(Self {
-            store: control::Store::new(pool.clone(), config),
+            store,
             pool,
             signer,
             bindings,
         })
     }
+    pub(super) fn phase2_enabled(&self, operation: &str) -> bool {
+        self.store.phase2_query(operation, 1).is_some()
+    }
+
     pub(super) fn agent_binding(
         &self,
         agent: &control::Agent,
@@ -97,18 +137,12 @@ impl StoredChannel {
             .into_iter()
             .filter(|a| {
                 a.connected
-                    && (global || !a.served_worlds.is_empty())
+                    && read_scope(a, operation, target, global)
                     && agent.is_none_or(|id| a.agent_id == id)
                     && a.advertised_operations.iter().any(|op| {
                         op.operation == operation
                             && op.operation_version == 1
                             && op.kind == control::Kind::Query
-                    })
-                    && target.is_none_or(|id| {
-                        a.served_worlds
-                            .iter()
-                            .chain(&a.served_nodes)
-                            .any(|v| v == id)
                     })
             });
         let owner = candidates.next().ok_or(Error::Unavailable)?;
@@ -254,6 +288,25 @@ impl StoredChannel {
         {
             return Err(Error::Unavailable);
         }
+        let phase2 = self.phase2_enabled(operation);
+        let unscoped_alerts =
+            operation == "ops.alerts.list" && target.world_id.is_none() && target.node_id.is_none();
+        if unscoped_alerts {
+            let agents = self
+                .store
+                .current_channel_agents(&mut *tx)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            let mut eligible = agents
+                .iter()
+                .filter(|agent| self.phase2_agent_ready(agent, operation));
+            if eligible.next().is_none_or(|current| {
+                current.agent_id != agent.agent_id || current.owner_epoch != agent.owner_epoch
+            }) || eligible.next().is_some()
+            {
+                return Err(Error::Unavailable);
+            }
+        }
         let agent_bound_search = operation == "player.search" && target.world_id.is_none();
         let owns: bool = sqlx::query_scalar(
             "SELECT EXISTS (
@@ -268,7 +321,8 @@ impl StoredChannel {
                        SELECT 1 FROM admin_control_agents b
                        WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch
                          AND ($3=ANY(b.served_worlds) OR $4=ANY(b.served_nodes)
-                              OR ($6 AND a.served_worlds && b.served_worlds))
+                              OR ($6 AND a.served_worlds && b.served_worlds)
+                              OR ($7 AND (a.served_worlds && b.served_worlds OR a.served_nodes && b.served_nodes)))
                    )
              )",
         )
@@ -278,6 +332,7 @@ impl StoredChannel {
         .bind(&target.node_id)
         .bind(json!([{"operation":operation,"operation_version":1,"kind":"query"}]))
         .bind(agent_bound_search)
+        .bind(phase2)
         .fetch_one(&mut *tx)
         .await?;
         if !owns || !self.has_result_authority(agent) {
@@ -358,8 +413,8 @@ impl StoredChannel {
         .bind(&params)
         .bind(&agent.agent_id)
         .bind(agent.owner_epoch)
-        .bind(control::catalog::GLOBAL_READS.contains(&operation) || agent_bound_search)
-        .bind(agent_bound_search)
+        .bind(control::catalog::GLOBAL_READS.contains(&operation) || agent_bound_search || unscoped_alerts)
+        .bind(agent_bound_search || unscoped_alerts)
         .bind(matches!(admission, QueryAdmission::Snapshot))
         .fetch_optional(&mut *tx)
         .await?;
@@ -411,45 +466,55 @@ impl StoredChannel {
             signer_key_id: key_id.clone(),
             signature: String::new(),
         };
-        ring.sign(&mut envelope, key_id, now.unix_timestamp())
-            .map_err(|_| Error::Unavailable)?;
+        let phase2 = self.phase2_enabled(operation);
+        if !phase2 {
+            ring.sign(&mut envelope, key_id, now.unix_timestamp())
+                .map_err(|_| Error::Unavailable)?;
+        }
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_control_requests WHERE actor=$1 AND kind='query' AND status IN ('queued','delivered','accepted','in_progress') AND expires_at>clock_timestamp()")
             .bind(actor.account).fetch_one(&mut *tx).await?;
         if count >= 4 {
             return Err(Error::Unavailable);
         }
-        self.store
-            .enqueue_in(
-                &mut tx,
-                &control::NewRequest {
-                    request_id,
-                    admin_operation_id: request_id,
-                    operation: operation.into(),
-                    operation_version: 1,
-                    kind: control::Kind::Query,
-                    target,
-                    params,
-                    params_digest: signer::params_digest(&envelope.params)
-                        .map_err(|_| Error::Unavailable)?
-                        .to_vec(),
-                    dry_run: false,
-                    risk_class: risk,
-                    actor: actor.account,
-                    reason: json!({}),
-                    approvals: vec![],
-                    issued_at: now,
-                    expires_at: expires,
-                    nonce: request_id.as_bytes().to_vec(),
-                    signer_key_id: key_id.clone(),
-                    canonical_envelope: signer::adm_x1_signing_bytes(&envelope)
-                        .map_err(|_| Error::Unavailable)?,
-                    signature: URL_SAFE_NO_PAD
-                        .decode(&envelope.signature)
-                        .map_err(|_| Error::Unavailable)?,
-                },
-            )
-            .await
-            .map_err(|_| Error::Unavailable)?;
+        if phase2 {
+            self.store
+                .enqueue_phase2_in(&mut tx, envelope, vec![], ring, key_id)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        } else {
+            self.store
+                .enqueue_in(
+                    &mut tx,
+                    &control::NewRequest {
+                        request_id,
+                        admin_operation_id: request_id,
+                        operation: operation.into(),
+                        operation_version: 1,
+                        kind: control::Kind::Query,
+                        target,
+                        params,
+                        params_digest: signer::params_digest(&envelope.params)
+                            .map_err(|_| Error::Unavailable)?
+                            .to_vec(),
+                        dry_run: false,
+                        risk_class: risk,
+                        actor: actor.account,
+                        reason: json!({}),
+                        approvals: vec![],
+                        issued_at: now,
+                        expires_at: expires,
+                        nonce: request_id.as_bytes().to_vec(),
+                        signer_key_id: key_id.clone(),
+                        canonical_envelope: signer::adm_x1_signing_bytes(&envelope)
+                            .map_err(|_| Error::Unavailable)?,
+                        signature: URL_SAFE_NO_PAD
+                            .decode(&envelope.signature)
+                            .map_err(|_| Error::Unavailable)?,
+                    },
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?;
+        }
         crate::audit::append(
             &mut tx,
             crate::audit::Entry {
@@ -506,12 +571,14 @@ impl StoredChannel {
              WHERE r.actor=$1 AND r.operation=$2 AND r.target=$3
                  AND (r.params=$4 OR ($4::jsonb IS NULL AND $5::uuid IS NOT NULL))
                  AND ($5::uuid IS NULL OR r.request_id=$5) AND r.issued_at<=clock_timestamp()
-                 AND (r.operation<>'player.search' OR r.target->>'world_id' IS NOT NULL
+                 AND (r.operation NOT IN ('player.search','ops.alerts.list')
+                      OR r.target->>'node_id' IS NOT NULL OR r.target->>'world_id' IS NOT NULL
                       OR (a.target=g.agent_id AND a.after->>'owner_epoch'=g.owner_epoch::text))
                  AND NOT EXISTS (SELECT 1 FROM admin_control_agents other
                      WHERE other.agent_id<>g.agent_id AND other.owner_epoch>=g.owner_epoch
                          AND (r.target->>'world_id'=ANY(other.served_worlds)
                              OR r.target->>'node_id'=ANY(other.served_nodes)
+                             OR ($8 AND (g.served_worlds && other.served_worlds OR g.served_nodes && other.served_nodes))
                              OR (r.operation='player.search' AND r.target->>'world_id' IS NULL
                                  AND g.served_worlds && other.served_worlds)))
                  AND ($5::uuid IS NOT NULL OR r.status NOT IN ('succeeded','failed','rejected') OR
@@ -530,6 +597,7 @@ impl StoredChannel {
         .bind(request_id)
         .bind(&agent.agent_id)
         .bind(agent.owner_epoch)
+        .bind(self.phase2_enabled(operation))
         .fetch_optional(&self.pool)
         .await?;
         Ok(request)
@@ -554,7 +622,18 @@ impl StoredChannel {
         request: &control::Request,
     ) -> Result<Option<signer::ResultEnvelope>, Error> {
         let now = OffsetDateTime::now_utc();
-        if request.expires_at <= now || request.agent_id.as_deref() != Some(&agent.agent_id) {
+        let phase2 = self
+            .store
+            .phase2_query(&request.operation, request.operation_version)
+            .is_some();
+        // Successful phase-2 snapshots can still be displayed after the dispatch
+        // deadline. The receipt must have completed before that deadline.
+        let display_until = if phase2 && request.status == control::Status::Succeeded {
+            request.expires_at + PHASE2_RESULT_RETENTION
+        } else {
+            request.expires_at
+        };
+        if display_until <= now || request.agent_id.as_deref() != Some(&agent.agent_id) {
             return Ok(None);
         }
         let rows = self
@@ -582,9 +661,19 @@ impl StoredChannel {
         if result.agent_id != agent.agent_id
             || control::Status::from(result.status) != request.status
             || signer::verify_result(&result, &key, validity, now.unix_timestamp()).is_err()
-            || !control::result_schema::valid_receipt(request, &result, &row.payload, now)
-            || !bounded_json(&result.result.0, 0)
         {
+            return Ok(None);
+        }
+        let valid = if phase2 {
+            self.store
+                .valid_phase2_query_receipt(&mut *connection, request, &result, &row.payload, now)
+                .await
+                .map_err(|_| Error::Unavailable)?
+        } else {
+            control::result_schema::valid_receipt(request, &result, &row.payload, now)
+                && bounded_json(&result.result.0, 0)
+        };
+        if !valid {
             return Ok(None);
         }
         let current_delivery: bool = sqlx::query_scalar(
@@ -600,7 +689,8 @@ impl StoredChannel {
                  AND NOT EXISTS (SELECT 1 FROM admin_control_agents b
                      WHERE b.agent_id<>a.agent_id AND b.owner_epoch>=a.owner_epoch
                          AND ($4=ANY(b.served_worlds) OR $5=ANY(b.served_nodes)
-                             OR ($6 AND a.served_worlds && b.served_worlds)))",
+                             OR ($6 AND a.served_worlds && b.served_worlds)
+                             OR ($7 AND (a.served_worlds && b.served_worlds OR a.served_nodes && b.served_nodes))))",
         )
         .bind(request.request_id)
         .bind(&agent.agent_id)
@@ -608,6 +698,7 @@ impl StoredChannel {
         .bind(&request.target.world_id)
         .bind(&request.target.node_id)
         .bind(request.operation == "player.search" && request.target.world_id.is_none())
+        .bind(phase2)
         .fetch_one(connection)
         .await?;
         if !current_delivery {
@@ -762,7 +853,7 @@ impl StoredChannel {
                     }
                     return Ok(Some((
                         request.request_id,
-                        result.completed_at.unwrap_or_default(),
+                        result.completed_at.ok_or(Error::Unavailable)?,
                         result.result.0,
                     )));
                 }
@@ -839,12 +930,18 @@ impl Channel for StoredChannel {
                 request,
             )
             .await?;
+        let missing_selection = request.is_some() && selected.is_none();
         let (verified, read_error) = match self.verified_result(&owner, selected.as_ref()).await {
             Ok(result) => (result, None),
             Err(Error::Read(error)) => (None, Some(error)),
             Err(error) => return Err(error),
         };
-        let status = selected.as_ref().map_or(QueryStatus::Pending, |request| {
+        let default_status = if missing_selection {
+            QueryStatus::Unavailable
+        } else {
+            QueryStatus::Pending
+        };
+        let status = selected.as_ref().map_or(default_status, |request| {
             use control::Status;
             match request.status {
                 Status::Queued | Status::Delivered | Status::Expired
@@ -871,8 +968,7 @@ impl Channel for StoredChannel {
         });
         let mut view = AgentView {
             owner_epoch: owner.owner_epoch as u64,
-            last_contact: SystemTime::UNIX_EPOCH
-                + Duration::from_secs(owner.last_seen_at.unix_timestamp().max(0) as u64),
+            last_contact: owner.last_seen_at.into(),
             current_owner: true,
             operations: vec![(operation, 1)],
             result: None,
@@ -883,6 +979,11 @@ impl Channel for StoredChannel {
         {
             let records = super::projection::records(operation, &result.result.0)
                 .map_err(|_| Error::Unavailable)?;
+            let observed_at = result
+                .completed_at
+                .as_deref()
+                .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
+                .ok_or(Error::Unavailable)?;
             view.status = QueryStatus::Succeeded;
             view.result = Some(CachedResult {
                 owner_epoch: view.owner_epoch,
@@ -891,8 +992,8 @@ impl Channel for StoredChannel {
                 agent: agent.into(),
                 operation,
                 target: target.map(str::to_owned),
-                observed_at: SystemTime::UNIX_EPOCH
-                    + Duration::from_secs(request.issued_at.unix_timestamp().max(0) as u64),
+                observed_at: observed_at.into(),
+                partial: super::projection::partial(operation, &result.result.0),
                 revision: result.effective_revision.unwrap_or_default(),
                 records,
             });
@@ -934,3 +1035,6 @@ pub(super) struct SnapshotAdmission<'a> {
     pub session: Option<&'a BrowserSession>,
     pub retry: Option<Uuid>,
 }
+
+#[path = "live_worlds.rs"]
+pub(super) mod live_worlds;

@@ -12,14 +12,25 @@ mod locale;
 mod projection;
 mod sanctions;
 pub use remediation::Selection as RemediationSelection;
+mod capabilities;
+mod character_actions;
+mod command_history;
+mod commands;
+pub use integrity_rules::IntegrityEvaluation;
 mod remediation;
 mod stored;
+mod typed_command;
 pub use stored::StoredChannel;
 mod alerts;
+mod analytics;
 mod character_creation;
 mod dashboard;
 mod database;
+pub(crate) mod integrity;
+mod integrity_rules;
+mod monitoring;
 mod nodes;
+mod world_ops;
 mod worlds;
 
 use crate::{
@@ -162,6 +173,14 @@ impl IntoResponse for Error {
 }
 /// Narrow permission interface pending P2A. The permission is always selected by a route.
 pub trait Permissions: Send + Sync + 'static {
+    fn check_report(
+        &self,
+        _context: CheckContext,
+        _permission: Permission,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        std::future::ready(Err(Error::Denied))
+    }
+
     fn navigation(&self, context: CheckContext) -> impl Future<Output = Result<(), Error>> + Send {
         self.check(context, Operation::Overview)
     }
@@ -178,6 +197,27 @@ pub struct PgPermissions<A> {
     pub accounts: A,
 }
 impl<A: AccountStateReader + 'static> Permissions for PgPermissions<A> {
+    async fn check_report(
+        &self,
+        context: CheckContext,
+        permission: Permission,
+    ) -> Result<(), Error> {
+        let auth = rbac::Authorizer::new(
+            self.pool.clone(),
+            web::PortalIdentity::configured(self.pool.clone()),
+        )
+        .with_game_flags(rbac::GamePermissionFlags {
+            enabled: true,
+            deploy: false,
+        });
+        auth.check(context, permission)
+            .await
+            .map_err(|error| match error {
+                rbac::Error::Storage(error) => Error::Storage(error),
+                _ => Error::Denied,
+            })
+    }
+
     async fn navigation(&self, context: CheckContext) -> Result<(), Error> {
         if !context.require_staff_mfa
             || !context.mfa_verified
@@ -308,6 +348,7 @@ pub struct CachedResult {
     pub operation: Operation,
     pub target: Option<String>,
     pub observed_at: SystemTime,
+    pub partial: bool,
     pub revision: String,
     pub records: Vec<Record>,
 }
@@ -407,18 +448,31 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     if !enabled {
         return Ok(Router::new());
     }
-    web::configured_guard(
-        configured_routes(
-            pool.clone(),
-            enabled,
-            StoredChannel::configured(pool.clone())?,
-        ),
-        pool,
+    let channel = StoredChannel::configured(pool.clone())?;
+    let router = web::configured_guard(
+        configured_routes(pool.clone(), enabled, channel.clone()),
+        pool.clone(),
         Permission::Access,
-    )
-    .map(|router| router.route_layer(axum::middleware::from_fn(locale::response_language)))
+    )?;
+    channel.commands(enabled).start_scheduler();
+    Ok(router.route_layer(axum::middleware::from_fn(locale::response_language)))
 }
 pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChannel) -> Router {
+    let world_ops = world_ops::routes(enabled, pool.clone(), &channel);
+    let integrity = integrity::routes(pool.clone(), enabled);
+    let commands = commands::routes(enabled, &channel);
+    let capabilities = capabilities::routes(enabled, channel.commands(enabled));
+    let live_worlds = stored::live_worlds::routes(enabled, pool.clone(), channel.clone());
+    let rules = integrity_rules::routes(pool.clone(), enabled);
+    let reports = monitoring::routes(Console {
+        enabled,
+        permissions: PgPermissions {
+            pool: pool.clone(),
+            accounts: web::PortalIdentity::configured(pool.clone()),
+        },
+        channel: channel.clone(),
+        pool: pool.clone(),
+    });
     routes(Console {
         enabled,
         permissions: PgPermissions {
@@ -428,7 +482,23 @@ pub(super) fn configured_routes(pool: PgPool, enabled: bool, channel: StoredChan
         channel,
         pool,
     })
+    .merge(integrity)
+    .merge(commands)
+    .merge(live_worlds)
+    .merge(reports)
+    .merge(capabilities)
+    .merge(world_ops)
+    .merge(rules)
 }
+#[cfg(test)]
+pub(crate) fn command_view_test_routes(service: crate::control::commands::Commands) -> Router {
+    capabilities::routes(true, service.clone()).merge(
+        Router::new()
+            .route(commands::HISTORY, get(command_history::page))
+            .with_state(service),
+    )
+}
+
 async fn navigation<P: Permissions>(
     permissions: &P,
     context: CheckContext,
@@ -467,6 +537,24 @@ async fn landing<P: Permissions, C: Channel>(
         lang(&headers, chrome.as_deref(), &q),
     )
     .await;
+    if links.is_empty()
+        && let Some(report) = monitoring::links(
+            &s.permissions,
+            context,
+            lang(&headers, chrome.as_deref(), &q),
+        )
+        .await
+        .first()
+    {
+        return Ok(Redirect::to(&report.url).into_response());
+    }
+    if links.is_empty() && integrity::visible(&s.pool, context, s.enabled).await {
+        let language = lang(&headers, chrome.as_deref(), &q);
+        return Ok(Redirect::to(&format!("/console/integrity?lang={language}")).into_response());
+    }
+    if links.is_empty() && s.enabled && integrity_rules::visible(&s.pool, context).await {
+        return Ok(Redirect::to(integrity_rules::RULES).into_response());
+    }
     let first = links.first().ok_or(Error::Denied)?;
     Ok(Redirect::to(&first.url).into_response())
 }
@@ -569,6 +657,31 @@ struct QueryForm {
 pub(crate) fn text(lang: &str, key: &str) -> String {
     locale::message(lang, key, None, false).unwrap_or_default()
 }
+pub(super) async fn record_console_view(
+    pool: &PgPool,
+    actor: CheckContext,
+    request_id: Uuid,
+    view: &str,
+    scope: serde_json::Value,
+) -> Result<(), rbac::Error> {
+    let mut tx = pool.begin().await?;
+    crate::rbac::mutation_budget(&mut tx).await?;
+    crate::audit::append(
+        &mut tx,
+        crate::audit::Entry {
+            context: crate::audit::AuditContext {
+                actor: Some(actor.account),
+                request_id,
+            },
+            action: "console.viewed",
+            target: view,
+            before: serde_json::Value::Null,
+            after: scope,
+        },
+    )
+    .await?;
+    Ok(tx.commit().await?)
+}
 fn connected(view: &AgentView, op: Operation, now: SystemTime) -> bool {
     view.owner_epoch > 0
         && view.current_owner
@@ -582,6 +695,7 @@ struct Section {
     title: String,
     source: String,
     freshness: String,
+    observed_at: Option<String>,
     state: String,
     revision: String,
     records: Vec<DisplayRecord>,
@@ -603,6 +717,7 @@ struct Page {
     sections: Vec<Section>,
     source_label: String,
     freshness_label: String,
+    observed_at_label: String,
     revision_label: String,
     agent_label: String,
     target_label: String,
@@ -616,7 +731,88 @@ struct Page {
     target: String,
     path: String,
     poll: String,
+    world_ops: Option<String>,
 }
+fn game_section(
+    language: &str,
+    actor: Uuid,
+    q: &Selection,
+    op: Operation,
+    view: Option<AgentView>,
+    now: SystemTime,
+) -> Section {
+    let mut section = Section {
+        title: text(language, op.title()),
+        source: text(language, "game-source"),
+        freshness: text(language, "unknown"),
+        observed_at: None,
+        state: text(language, "unavailable"),
+        revision: String::new(),
+        records: vec![],
+        operation: op.name(),
+        can_query: false,
+    };
+    if let Some(agent) = q.agent.as_deref()
+        && let Some(view) = view
+        && connected(&view, op, now)
+    {
+        section.can_query = true;
+        section.freshness = text(language, "unavailable");
+        section.state = text(language, view.status.key());
+        if matches!(view.status, QueryStatus::Succeeded)
+            && let Some(result) = view.result
+            && result.owner_epoch == view.owner_epoch
+            && result.request_id.get_version_num() == 7
+            && result.actor == actor
+            && result.agent == agent
+            && result.operation == op
+            && result.target == q.target
+            && q.request.is_none_or(|id| id == result.request_id)
+            && let Ok(age) = now.duration_since(result.observed_at)
+        {
+            section.freshness = locale::seconds_ago(language, age.as_secs());
+            section.observed_at = time::OffsetDateTime::from(result.observed_at)
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok();
+            section.state = text(
+                language,
+                if result.partial {
+                    "game-result-partial"
+                } else if age < Duration::from_secs(60) {
+                    "fresh"
+                } else {
+                    "stale"
+                },
+            );
+            section.revision = result.revision;
+            section.records = result
+                .records
+                .into_iter()
+                .take(200)
+                .map(|r| DisplayRecord {
+                    name: match r.name {
+                        RecordName::Text(name) => name,
+                        RecordName::Label(key) => text(language, key),
+                    },
+                    fields: r
+                        .fields
+                        .into_iter()
+                        .take(32)
+                        .map(|f| {
+                            let value = match f.value {
+                                FieldValue::Text(value) => value,
+                                FieldValue::Label(key) => text(language, key),
+                            };
+                            (text(language, f.label.key()), value)
+                        })
+                        .collect(),
+                })
+                .collect();
+        }
+    }
+    section
+}
+
 async fn render<P: Permissions, C: Channel>(
     s: Arc<Console<P, C>>,
     context: CheckContext,
@@ -647,70 +843,57 @@ async fn render<P: Permissions, C: Channel>(
     }
     let mut sections = Vec::new();
     for op in operations {
-        let mut section = Section {
-            title: text(language, op.title()),
-            source: text(language, "game-source"),
-            freshness: text(language, "unknown"),
-            state: text(language, "unavailable"),
-            revision: String::new(),
-            records: vec![],
-            operation: op.name(),
-            can_query: false,
-        };
-        if let Some(agent) = &q.agent
-            && let Ok(view) = s
-                .channel
+        let view = if let Some(agent) = &q.agent {
+            s.channel
                 .read(context.account, agent, *op, q.target.as_deref(), q.request)
                 .await
-            && connected(&view, *op, SystemTime::now())
+                .ok()
+        } else {
+            None
+        };
+        let request_id = view
+            .as_ref()
+            .and_then(|view| view.result.as_ref())
+            .map(|result| result.request_id);
+        if view.as_ref().is_some_and(|view| view.result.is_some())
+            && matches!(
+                op,
+                Operation::Worlds | Operation::World | Operation::Nodes | Operation::Node
+            )
         {
-            section.can_query = true;
-            section.state = text(language, view.status.key());
-            if matches!(view.status, QueryStatus::Succeeded)
-                && let Some(result) = view.result
-                && result.owner_epoch == view.owner_epoch
-                && result.request_id.get_version_num() == 7
-                && result.actor == context.account
-                && result.agent == *agent
-                && result.operation == *op
-                && result.target == q.target
-                && q.request.is_none_or(|id| id == result.request_id)
-                && let Ok(age) = SystemTime::now().duration_since(result.observed_at)
-            {
-                section.freshness = locale::seconds_ago(language, age.as_secs());
-                section.state = text(
-                    language,
-                    if age < Duration::from_secs(60) {
-                        "fresh"
-                    } else {
-                        "stale"
-                    },
-                );
-                section.revision = result.revision;
-                section.records = result
-                    .records
-                    .into_iter()
-                    .take(200)
-                    .map(|r| DisplayRecord {
-                        name: match r.name {
-                            RecordName::Text(name) => name,
-                            RecordName::Label(key) => text(language, key),
-                        },
-                        fields: r
-                            .fields
-                            .into_iter()
-                            .take(32)
-                            .map(|f| {
-                                let value = match f.value {
-                                    FieldValue::Text(value) => value,
-                                    FieldValue::Label(key) => text(language, key),
-                                };
-                                (text(language, f.label.key()), value)
-                            })
-                            .collect(),
-                    })
-                    .collect();
-            }
+            commands::audit_view_with_data(
+                &s.pool,
+                context,
+                "console.topology.viewed",
+                op.name(),
+                serde_json::json!({"agent": q.agent, "target": q.target, "request_id": request_id}),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
+        if *op == Operation::World
+            && let Some(result) = view.as_ref().and_then(|view| view.result.as_ref())
+        {
+            commands::view_audit(
+                &s.pool,
+                context,
+                "console.world.detail_viewed",
+                &result.request_id.to_string(),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
+        let section = game_section(language, context.account, &q, *op, view, SystemTime::now());
+        if let (Some(request_id), Some(_)) = (request_id, &section.observed_at) {
+            record_console_view(
+                &s.pool,
+                context,
+                request_id,
+                op.name(),
+                serde_json::json!({"agent": q.agent, "target": q.target}),
+            )
+            .await
+            .map_err(|_| Error::Unavailable)?;
         }
         sections.push(section);
     }
@@ -724,18 +907,89 @@ async fn render<P: Permissions, C: Channel>(
             .await
             .is_ok()
         {
-            sections.push(dashboard::section(&s.pool, language).await);
+            let section = dashboard::section(&s.pool, language).await;
+            if section.state == text(language, "fresh") {
+                record_console_view(
+                    &s.pool,
+                    context,
+                    Uuid::now_v7(),
+                    "dashboard.metrics",
+                    serde_json::Value::Null,
+                )
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            }
+            sections.push(section);
         }
         if auth
             .check(context, Permission::ReadPlayerdataBindingAlerts)
             .await
             .is_ok()
         {
-            sections.push(alerts::section(&s.pool, language).await);
-            sections.push(character_creation::section(&s.pool, language).await);
+            let alarms = alerts::section(&s.pool, language).await;
+            let creation = character_creation::section(&s.pool, language).await;
+            for (view, section) in [
+                ("dashboard.binding_alerts", alarms),
+                ("dashboard.character_creation", creation),
+            ] {
+                if section.state == text(language, "fresh") {
+                    record_console_view(
+                        &s.pool,
+                        context,
+                        Uuid::now_v7(),
+                        view,
+                        serde_json::Value::Null,
+                    )
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                }
+                sections.push(section);
+            }
         }
     }
     let mut nav = navigation(&s.permissions, context, language).await;
+    if crate::control::Config::from_env().enabled
+        && (s
+            .permissions
+            .check(context, Operation::Worlds)
+            .await
+            .is_ok()
+            || s.permissions.check(context, Operation::Nodes).await.is_ok())
+    {
+        nav.push(panels::Link {
+            url: format!("/{language}/admin/console/worlds"),
+            label: text(language, "live-worlds-title"),
+        });
+    }
+
+    if integrity::visible(&s.pool, context, s.enabled).await {
+        nav.push(panels::Link {
+            url: format!("/console/integrity?lang={language}"),
+            label: text(language, "integrity-title"),
+        });
+    }
+    if s.enabled && integrity_rules::visible(&s.pool, context).await {
+        nav.push(panels::Link {
+            url: format!("/console/integrity/rules?lang={language}"),
+            label: text(language, "integrity-rules-title"),
+        });
+    }
+    if commands::visible(&s.pool, context).await {
+        nav.push(panels::Link {
+            url: format!("/console/commands?lang={language}"),
+            label: text(language, "commands-title"),
+        });
+    }
+    if let Some(link) = monitoring::links(&s.permissions, context, language)
+        .await
+        .into_iter()
+        .next()
+    {
+        nav.push(panels::Link {
+            label: text(language, "report-navigation"),
+            ..link
+        });
+    }
     if s.permissions
         .check(context, Operation::Worlds)
         .await
@@ -772,6 +1026,7 @@ async fn render<P: Permissions, C: Channel>(
         sections,
         source_label: text(language, "source"),
         freshness_label: text(language, "freshness"),
+        observed_at_label: text(language, "game-observed-at"),
         revision_label: text(language, "revision"),
         agent_label: text(language, "agent"),
         target_label: text(language, "target"),
@@ -782,11 +1037,50 @@ async fn render<P: Permissions, C: Channel>(
         note: text(language, "note"),
         csrf,
         agent: q.agent.unwrap_or_default(),
+        world_ops: world_ops_label(
+            op,
+            q.target.as_deref(),
+            crate::control::Config::from_env().enabled,
+            language,
+        ),
         target: q.target.unwrap_or_default(),
         path,
         poll,
     }))
 }
+fn world_ops_link(op: Operation, target: Option<&str>, enabled: bool) -> bool {
+    enabled && op == Operation::World && target.is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn adm2_world_detail_links_to_operations() {
+    assert!(world_ops_link(Operation::World, Some("world-a"), true));
+    assert!(!world_ops_link(Operation::Worlds, None, true));
+    assert!(!world_ops_link(Operation::World, Some("world-a"), false));
+}
+
+fn world_ops_label(
+    op: Operation,
+    target: Option<&str>,
+    enabled: bool,
+    language: &str,
+) -> Option<String> {
+    world_ops_link(op, target, enabled).then(|| text(language, "world-ops-title"))
+}
+
+#[test]
+fn adm2_world_detail_exposes_ops_entry_in_both_locales() {
+    for language in ["en", "pl"] {
+        assert_eq!(
+            world_ops_label(Operation::World, Some("alpha"), true, language),
+            Some(text(language, "world-ops-title"))
+        );
+        assert!(world_ops_label(Operation::Worlds, None, true, language).is_none());
+        assert!(world_ops_label(Operation::World, Some("alpha"), false, language).is_none());
+    }
+}
+
 macro_rules! page_handler {
     ($name:ident, $base:expr, $detail:expr) => {
         async fn $name<P: Permissions, C: Channel>(

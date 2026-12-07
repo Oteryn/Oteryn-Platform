@@ -162,7 +162,7 @@ export const builtInPermissions = {
 
 // Catalogued permissions that no built-in role holds by default.
 const unassignedPermissions = `mail.outbox.recipient mail.operational.compose mail.operational.review
-  support.character-cases.review`;
+  admin.integrity.manage admin.integrity.sensitive support.character-cases.review`;
 
 export const permissionCatalog = [...new Set(
   [...Object.values(builtInPermissions), unassignedPermissions].flatMap(value => value.split(/\s+/)),

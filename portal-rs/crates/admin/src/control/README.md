@@ -5,7 +5,7 @@ ADM-01 `oteryn.admin-control.v1`, pinned Game contract commit
 agent requests; it never connects to Game. No operation is emulated.
 The pin includes the Game ADM-G3 read contract. Portal agent transport and
 console query submission require their existing opt-in flags, which default
-to false. Phase-2 entries and the named `analytics.query` forms are contract metadata. See
+to false. Phase-2 transport uses the pinned operation schemas. See
 [fixture provenance](fixtures/admin-control-v1/SOURCE.md).
 
 `PORTAL_ADMIN_CONTROL_ENABLED` defaults to false (all six routes return 404).
@@ -55,14 +55,13 @@ framing ratified by the owner on 2026-11-19
 
 - `hello`: `agent_id`, `build_revision`, `catalog_digest` (32 bytes, unpadded
   base64url), `operations` (`operation`, `version`), `worlds`, `nodes`, positive
-  `owner_epoch`, RFC3339 `clock`. Phase-2 catalog entries are omitted from the
-  registered capabilities. Game advertises the 13 registered read executors at
+  `owner_epoch`, RFC3339 `clock`. Phase-2 entries require the operation allowlist and matching pinned wire version. Game advertises the 13 registered read executors at
   this pin. Each accepted operation's kind comes from the
   trusted catalog (`catalog::advertised_kind`). Other unknown operations or
   versions are refused with 400 `ADM_UNKNOWN_OPERATION`.
 - `channel`: `agent_id`, `owner_epoch`, optional `wait_seconds` (0–25, default 0),
   optional `limit` (1–32, default 32). Returns a JSON array of at most `limit`
-  signed request envelopes for qualified v1 reads. Delivery requires a current
+  signed request envelopes for registered reads and enabled phase-2 requests. Delivery requires a current
   result key and configured scope. It is claimed once and records the owner epoch.
   Expired requests are never returned. Disconnected or ambiguous owners deny.
   `db.status`, `db.migrations.list`, and `admin.policy.get` are global reads
@@ -90,6 +89,28 @@ them for consumption through their respective projections.
 
 Tests use `PORTAL_TEST_DATABASE_URL`; when unset each database test prints a
 skip notice. PostgreSQL tests create isolated schemas and run migrations there.
+
+## Phase-2 transport
+
+Set `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS` to a JSON array of exact catalog
+operation names, for example `["analytics.query","world.broadcast"]`. The
+default is empty. This setting requires the existing transport flag and does
+not change the console flag or Game-side policy. Unknown names fail startup.
+Hello omits disabled phase-2 entries and entries for unsupported versions.
+The pinned phase-2 vectors use wire operation version 1, including
+`analytics.query`. The signed `query_id` selects its named params and result
+schemas.
+
+Trusted callers configure a store with the same allowlist and use
+`Store::enqueue_phase2` with the existing signer. The store signs a 60-second
+request and records its admission in the existing audit log. The caller owns
+staff authorization and supplies the required policy evidence. The existing
+high-risk evidence check applies before delivery. An agent must advertise
+the exact operation, version and kind, hold current ownership of the signed
+target, and have the configured scope. Signed receipts must match the
+delivery epoch. An exact retry returns the existing receipt without a second
+result row or transition. This lane provides transport and storage for later
+console work.
 
 ## Staff-actions v1 catalog (S12-P2A)
 
@@ -151,3 +172,39 @@ operation, parameters, scope, result owner and signature before presentation.
 New result transitions also record the completing owner’s epoch. Only
 bounded, named presentation fields reach templates. Ambiguous targets refuse;
 list operations need an unambiguous served node or world when none was selected.
+
+## Agent connectivity
+
+The Access console and private portal metrics use the persisted Platform
+contact time. Hello and heartbeat refresh it, as do authenticated channel polls
+and rollups. `PORTAL_ADMIN_CONTROL_AGENT_LOST_AFTER_SECONDS` accepts positive
+whole seconds and defaults to 30 when unset or invalid. This threshold is for
+operator visibility. The transport's ownership lease and admission checks
+continue to use their existing rules.
+
+For the Alerts report, an empty signed target is available when exactly one
+connected agent advertises `ops.alerts.list` and has current result authority
+and ownership of its entire registered scope. Platform records the agent and
+owner epoch on admission and delivers the unscoped query only to that session.
+The report resolves continuation cursors from the operator's verified previous
+receipt and preserves the signed target and page limit.
+
+
+### Phase-2 withdrawal
+
+Remove the operation from `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS` and reload
+the Platform configuration to stop new admission and channel delivery for that
+operation. Keep the listener, agent identity and result verification key
+available while previously delivered requests may still report results. Keep
+command intents, schedules, request and result rows, and the audit trail for
+reconciliation. The SQLx migrator tracks applied versions. The ADM2 table
+migrations are forward-only and are applied once by that migrator.
+
+To roll back ADM2 console exposure, disable `OTERYN_ADMIN_CONSOLE`. Disable
+Phase-2 channel delivery by clearing `PORTAL_ADMIN_CONTROL_PHASE2_OPERATIONS`
+before rolling back code that handles those requests. Keep the applied SQLx
+migration records and the admission, receipt, schedule, and integrity history.
+If a later approved data-removal migration is needed, delete cases that reference
+integrity evaluations or clear their `alert_id` before removing the evaluations.
+Remove evaluations before rule versions, and remove schedules before their
+referenced command intents and requests.

@@ -446,6 +446,63 @@ async fn database_metrics(pool: &PgPool) -> String {
     output
 }
 
+/// Operator visibility threshold. Transport ownership keeps its own lease.
+pub fn admin_agent_lost_after_seconds() -> u32 {
+    std::env::var("PORTAL_ADMIN_CONTROL_AGENT_LOST_AFTER_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(30)
+}
+
+async fn write_admin_agent_metrics(
+    tx: &mut Transaction<'_, Postgres>,
+    output: &mut String,
+) -> Result<(), sqlx::Error> {
+    if std::env::var("PORTAL_ADMIN_CONTROL_ENABLED").as_deref() != Ok("true")
+        || std::env::var("OTERYN_ADMIN_CONSOLE").as_deref() != Ok("true")
+    {
+        return Ok(());
+    }
+    let threshold = admin_agent_lost_after_seconds();
+    // Use the same scrape snapshot and timestamp for the aggregate and per-agent signals.
+    let (lost, unreported, ids, ages): (i64, i64, Vec<String>, Vec<f64>) = sqlx::query_as(
+        "WITH reported AS (
+             SELECT agent_id,
+                    extract(epoch FROM statement_timestamp() - last_seen_at)::float8 AS age
+             FROM admin_control_agents WHERE isfinite(last_seen_at)
+             ORDER BY agent_id LIMIT 1024
+         )
+         SELECT count(*), count(*) FILTER (WHERE reported.agent_id IS NULL),
+                ARRAY(SELECT agent_id FROM reported ORDER BY agent_id),
+                ARRAY(SELECT age FROM reported ORDER BY agent_id)
+         FROM admin_control_agents AS agent LEFT JOIN reported USING (agent_id)
+         WHERE agent.last_seen_at <= statement_timestamp() - make_interval(secs => $1)
+            OR agent.last_seen_at > statement_timestamp()",
+    )
+    .bind(f64::from(threshold))
+    .fetch_one(&mut **tx)
+    .await?;
+    let _ = writeln!(
+        output,
+        "# TYPE portal_admin_control_agents_lost gauge\n\
+         portal_admin_control_agents_lost {lost}\n\
+         # TYPE portal_admin_control_agents_lost_unreported gauge\n\
+         portal_admin_control_agents_lost_unreported {unreported}\n\
+         # TYPE portal_admin_agent_contact_age_seconds gauge\n\
+         # TYPE portal_admin_agent_lost_after_seconds gauge\n\
+         portal_admin_agent_lost_after_seconds {threshold}",
+    );
+    for (agent, age) in ids.into_iter().zip(ages) {
+        let _ = writeln!(
+            output,
+            "portal_admin_agent_contact_age_seconds{{agent_id=\"{}\"}} {age}",
+            escape_label(&agent),
+        );
+    }
+    Ok(())
+}
+
 async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
     let mut tx = telemetry_transaction(pool).await?;
     let (pending, running, done, dead, oldest, mail): (i64, i64, i64, i64, f64, i64) =
@@ -463,6 +520,8 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
         )
         .fetch_one(&mut *tx)
         .await?;
+    let mut agents = String::new();
+    write_admin_agent_metrics(&mut tx, &mut agents).await?;
     tx.commit().await?;
 
     let mut output = String::from("# TYPE portal_worker_jobs gauge\n");
@@ -481,6 +540,7 @@ async fn outbox_metrics(pool: &PgPool) -> Result<String, sqlx::Error> {
          # TYPE portal_mail_outbox_backlog gauge\nportal_mail_outbox_backlog {mail}",
         pending + running,
     );
+    output.push_str(&agents);
     Ok(output)
 }
 

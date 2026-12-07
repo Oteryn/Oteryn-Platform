@@ -260,6 +260,16 @@ macro_rules! economy_queries {
     };
 }
 
+/// The phase and wire version are independent. The pinned phase-2 vectors
+/// all use wire version 1.
+pub(crate) const PHASE2_VERSION: i32 = 1;
+
+pub(super) fn phase2_operation(name: &str) -> Option<&'static GameOperation> {
+    GAME_OPERATIONS
+        .iter()
+        .find(|op| op.phase == 2 && op.name == name)
+}
+
 /// Named forms of `analytics.query` from the pinned Game `phase2.rs`.
 pub const ECONOMY_QUERIES: &[EconomyQuery] = economy_queries! {
     "gold_sources_sinks", R0;
@@ -308,6 +318,47 @@ pub const REGISTERED_READS: [&str; 13] = [
 ];
 
 pub const GLOBAL_READS: [&str; 3] = ["admin.policy.get", "db.migrations.list", "db.status"];
+
+pub(crate) fn global_alerts(operation: &str, target: &super::Target) -> bool {
+    matches!(operation, "ops.alerts.ack" | "ops.alerts.list")
+        && target.world_id.is_none()
+        && target.node_id.is_none()
+        && target.character_id.is_none()
+        && target.account_ref.is_none()
+}
+
+pub(super) fn current_channel_owner(agent: &super::Agent, agents: &[super::Agent]) -> bool {
+    agent.connected
+        && !agents.iter().any(|other| {
+            other.agent_id != agent.agent_id
+                && other.owner_epoch >= agent.owner_epoch
+                && (agent
+                    .served_worlds
+                    .iter()
+                    .any(|id| other.served_worlds.contains(id))
+                    || agent
+                        .served_nodes
+                        .iter()
+                        .any(|id| other.served_nodes.contains(id)))
+        })
+}
+
+pub(crate) fn global_alerts_owner<'a>(
+    agents: &'a [super::Agent],
+    operation: &str,
+    kind: super::Kind,
+) -> Option<&'a super::Agent> {
+    let mut matches = agents.iter().filter(|agent| {
+        current_channel_owner(agent, agents)
+            && agent.advertised_operations.iter().any(|entry| {
+                entry.operation == operation
+                    && entry.operation_version == PHASE2_VERSION
+                    && entry.kind == kind
+            })
+    });
+    let owner = matches.next()?;
+    matches.next().is_none().then_some(owner)
+}
 
 /// Target selectors accepted by the pinned Game read contract.
 pub(crate) fn valid_read_target(operation: &str, target: &super::Target) -> bool {

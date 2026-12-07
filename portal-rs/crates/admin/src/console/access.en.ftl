@@ -28,6 +28,7 @@ permission-edit-player-status = Edit public status visibility
 permission-edit-player-profiles = Edit character profile visibility
 signers = Signer key IDs and validity windows (UTC)
 agents = Connected agents, observation times and advertised operations
+agent-contact = Agent connection status
 policy = Game policy
 personal = Personal data
 masked = Email: masked · IP: masked · Payment details: masked

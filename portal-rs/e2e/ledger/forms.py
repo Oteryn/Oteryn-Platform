@@ -60,13 +60,22 @@ ACTIONS = {
     ],
     "templates/admin/analytics_economy.html": [("/admin/analytics/economy",)],
     "templates/admin/analytics_health.html": [("/admin/analytics/health",)],
+    "templates/admin/commands.html": [("/console/commands", "/console/integrity/commands")],
     "templates/admin/events/form.html": [("/admin/events", "/admin/events/{id}"), ()],
+    "templates/admin/game-report.html": [("/console/reports/{report}",)] * 2,
+    "templates/admin/integrity_case.html": [("/console/integrity/cases/{id}",)] * 3,
+    "templates/admin/integrity_cases.html": [("/console/integrity",)] * 2,
+    "templates/admin/integrity_watchlist.html": [("/console/integrity/watchlist",), (), ()],
+    "templates/admin/live_worlds.html": [
+        (), ("/{lang}/admin/console/worlds",), ("/{lang}/admin/console/worlds/drain",),
+    ],
     "templates/admin/pages/edit.html": [("/admin/pages/{slug}/{lang}",)] * 2,
     "templates/admin/pages/index.html": [("/admin/pages",)],
     "templates/admin/wiki/action.html": [
         tuple("/admin/wiki/articles/{id}/" + action
               for action in ("submit-review", "return-draft", "publish", "unpublish", "archive")),
     ],
+    "templates/admin/world_ops.html": [("/{lang}/admin/console/worlds/{id}/ops",)] * 2,
     "templates/badges/selection.html": [("/account/badges",)],
     "templates/bazaar/characters.html": [
         ("/{lang}/account/bazaar/sell",), ("/{lang}/bazaar/{listing}",), (),

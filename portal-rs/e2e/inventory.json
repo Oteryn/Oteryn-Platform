@@ -426,6 +426,20 @@
       ]
     },
     {
+      "route": "/console/commands/history",
+      "crate": "admin",
+      "flags": [
+        "OTERYN_ADMIN_CONSOLE",
+        "OTERYN_ADMIN_PANEL"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/admin/src/console/commands.rs:25"
+      ]
+    },
+    {
       "route": "/denied",
       "crate": "admin",
       "flags": [

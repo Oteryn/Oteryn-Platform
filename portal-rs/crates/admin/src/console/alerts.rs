@@ -6,6 +6,7 @@ pub(super) async fn section(pool: &PgPool, lang: &str) -> Section {
     let mut section = Section {
         title: text(lang, "alerts"),
         source: text(lang, "platform-source"),
+        observed_at: None,
         freshness: text(lang, "unknown"),
         state: text(lang, "unavailable"),
         revision: String::new(),
