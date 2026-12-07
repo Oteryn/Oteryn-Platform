@@ -19,6 +19,8 @@ use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 pub(super) mod issuance;
+use super::bridge;
+use bridge::ReplayDisclosure;
 
 const PATH: &str = "/internal/v1/admin-control/delivery-evidence";
 const MAX_BODY: usize = 1024 * 1024;
@@ -151,7 +153,11 @@ impl Keys {
             .ok_or(Error::Untrusted)
     }
 
-    fn verify<T: Serialize>(
+    pub(super) fn result_keys(&self) -> &dispatch::Registry {
+        &self.1
+    }
+
+    pub(super) fn verify<T: Serialize>(
         &self,
         statement: &T,
         environment: &str,
@@ -267,7 +273,7 @@ async fn grant(
     .await?)
 }
 
-async fn owns_route(
+pub(super) async fn owns_route(
     tx: &mut Transaction<'_, Postgres>,
     delivery: &dispatch::Delivery,
     agent: &str,
@@ -331,6 +337,7 @@ async fn publisher_grant_is_current(
         now,
     )?;
     if let Some(id) = row.authorization_id {
+        bridge::recovery_mapping(tx, delivery, keys, now).await?;
         return match bare {
             Some(authority) => authority.current(tx, delivery, id, now).await,
             None => Ok(false),
@@ -348,6 +355,14 @@ pub(super) async fn db_now(tx: &mut Transaction<'_, Postgres>) -> Result<OffsetD
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Exchange {
+    BridgeBareDelivery {
+        delivered_event_id: String,
+        evidence: bridge::Evidence,
+        receipt_base64url: String,
+    },
+    ContinueIngress {
+        ingress: bridge::Continuation,
+    },
     LookupBareIssuance {
         original_request_id: String,
     },
@@ -366,11 +381,12 @@ enum Exchange {
 }
 
 #[derive(Clone)]
-struct Control {
-    pool: PgPool,
-    identities: Arc<IdentityMap>,
-    keys: Arc<Keys>,
-    bare: Option<Arc<dyn BareAuthorization>>,
+pub(super) struct Control {
+    pub(super) pool: PgPool,
+    pub(super) identities: Arc<IdentityMap>,
+    pub(super) keys: Arc<Keys>,
+    pub(super) disclosure: Option<Arc<dyn ReplayDisclosure>>,
+    pub(super) bare: Option<Arc<dyn BareAuthorization>>,
 }
 
 #[derive(Deserialize)]
@@ -427,6 +443,7 @@ pub fn router_with_bare_authorization(
         identities: Arc::new(IdentityMap::new(bindings)?),
         keys: Arc::new(Keys::parse(&keys)?),
         bare,
+        disclosure: None,
     }))
 }
 
@@ -434,7 +451,7 @@ fn disabled_router() -> Router {
     Router::new().route(PATH, post(|| async { StatusCode::NOT_FOUND }))
 }
 
-fn evidence_router(control: Control) -> Router {
+pub(super) fn evidence_router(control: Control) -> Router {
     Router::new()
         .route(PATH, post(exchange))
         .with_state(control)
@@ -469,6 +486,23 @@ async fn dispatch_exchange(control: &Control, env: &str, bytes: Bytes) -> Result
     }
     let exchange: Exchange = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
     match exchange {
+        Exchange::BridgeBareDelivery {
+            delivered_event_id,
+            evidence,
+            receipt_base64url,
+        } => {
+            return bridge::reconcile(
+                control,
+                env,
+                &delivered_event_id,
+                &evidence,
+                &receipt_base64url,
+            )
+            .await;
+        }
+        Exchange::ContinueIngress { ingress } => {
+            bridge::continue_ingress(control, env, &ingress).await?
+        }
         Exchange::LookupBareIssuance {
             original_request_id,
         } => {
@@ -600,6 +634,7 @@ async fn recover(
     }
     let mut expires_at = now + Duration::seconds(300);
     let authorization_id = if delivery.admission_generation.is_none() {
+        bridge::recovery_mapping(&mut tx, &delivery, &control.keys, now).await?;
         let authorization = bare
             .ok_or(Error::Forbidden)?
             .consume(&mut tx, &delivery, now)
@@ -706,6 +741,8 @@ async fn confirm_install(
               AND NOT EXISTS (SELECT 1 FROM admin_control_deliveries d
                 WHERE d.environment=$1 AND d.logical_request_id=r.request_id
                   AND d.delivery_id=r.request_id AND d.admission_generation IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM admin_control_legacy_mappings m
+                  WHERE m.environment=$1 AND m.original_request_id=r.request_id)
          )",
     )
     .bind(environment)

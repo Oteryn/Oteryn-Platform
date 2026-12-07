@@ -126,9 +126,9 @@ struct Context {
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 #[derive(Debug)]
-pub struct HttpError(StatusCode, &'static str);
+pub struct HttpError(pub(super) StatusCode, pub(super) &'static str);
 impl HttpError {
-    fn invalid() -> Self {
+    pub(super) fn invalid() -> Self {
         Self(StatusCode::BAD_REQUEST, "ADM_INVALID_PARAMS")
     }
     fn forbidden() -> Self {
@@ -195,7 +195,7 @@ pub fn router_with_phase2(
     router_with_dispatch(pool, enabled, bindings, phase2, None)
 }
 
-fn router_with_dispatch(
+pub(super) fn router_with_dispatch(
     pool: PgPool,
     enabled: bool,
     bindings: Vec<AgentBinding>,
@@ -846,6 +846,14 @@ async fn results(
         }
         return Err(dispatch_conflict());
     }
+    let mapping = if ctx.registry.is_some() && delivery.is_none() {
+        super::bridge::lock_mapping(&mut tx, request.request_id).await?
+    } else {
+        None
+    };
+    if let Some(mapping) = &mapping {
+        super::bridge::validate_publisher(&mut tx, mapping, &e.agent_id, epoch).await?;
+    }
     let phase2 = store::phase2_signed(&mut tx, request.request_id).await?;
     if !phase2 && !result_schema::qualified_read(&request) {
         return Err(HttpError::unknown_operation());
@@ -870,6 +878,26 @@ async fn results(
     {
         tx.commit().await?;
         return Err(HttpError::invalid());
+    }
+    if let (Some(mapping), Some(registry)) = (&mapping, ctx.registry.as_deref())
+        && super::bridge::check_result(
+            &mut tx,
+            mapping,
+            &request,
+            &e,
+            &payload,
+            now,
+            (
+                registry,
+                headers
+                    .get(dispatch::HEADER)
+                    .is_some_and(|value| value == dispatch::CONTRACT),
+            ),
+        )
+        .await?
+    {
+        tx.commit().await?;
+        return Ok(Json(json!({"status":"recorded"})));
     }
     let duplicate:bool= !phase2 && sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3)").bind(e.request_id).bind(&e.agent_id).bind(&payload).fetch_one(&mut *tx).await?;
     if !duplicate {
@@ -916,6 +944,9 @@ async fn results(
                 return Err(dispatch_conflict());
             }
         }
+    }
+    if let Some(mapping) = mapping {
+        super::bridge::settle(&mut tx, &mapping.environment, mapping.dispatch_ref).await?;
     }
     tx.commit().await?;
     Ok(Json(json!({"status":"recorded"})))
@@ -983,12 +1014,36 @@ async fn stream(
         return Err(store::Error::Unavailable.into());
     }
     owns_request(&mut tx, &ctx.binding, epoch, p.request_id).await?;
+    let mapping = if ctx.registry.is_some() {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT request_id FROM admin_control_requests WHERE request_id=$1 FOR UPDATE",
+        )
+        .bind(p.request_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        super::bridge::lock_mapping(&mut tx, p.request_id).await?
+    } else {
+        None
+    };
+    if let Some(mapping) = &mapping {
+        super::bridge::validate_publisher(&mut tx, mapping, &p.agent_id, epoch).await?;
+    }
     for (index, bytes) in chunks {
-        let existing:Option<Vec<u8>>=sqlx::query_scalar("SELECT payload FROM admin_control_stream_chunks WHERE request_id=$1 AND chunk_index=$2").bind(p.request_id).bind(i32::from(index)).fetch_optional(&mut *tx).await?;
+        let existing: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT payload FROM admin_control_stream_chunks
+             WHERE request_id=$1 AND chunk_index=$2 AND ($3::text IS NULL OR agent_id=$3)",
+        )
+        .bind(p.request_id)
+        .bind(i32::from(index))
+        .bind(mapping.as_ref().map(|_| p.agent_id.as_str()))
+        .fetch_optional(&mut *tx)
+        .await?;
         if let Some(old) = existing {
             if old != bytes {
                 return Err(store::Error::Conflict.into());
             }
+        } else if mapping.is_some() {
+            return Err(store::Error::IllegalTransition.into());
         } else {
             sqlx::query("INSERT INTO admin_control_stream_chunks(request_id,chunk_index,agent_id,payload) VALUES($1,$2,$3,$4)").bind(p.request_id).bind(i32::from(index)).bind(&p.agent_id).bind(bytes).execute(&mut *tx).await?;
         }

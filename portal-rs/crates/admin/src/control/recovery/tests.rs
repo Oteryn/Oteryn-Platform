@@ -231,6 +231,7 @@ async fn gpo0_recovery_exchange_postgres() -> Result<(), Box<dyn std::error::Err
             }])?),
             keys: Arc::new(keys(now, None, None)?),
             bare: None,
+            disclosure: None,
         });
         let mut statement: RecoveryStatement =
             serde_json::from_str(include_str!("fixtures/recovery-statement.json"))?;

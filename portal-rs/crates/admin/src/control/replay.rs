@@ -19,7 +19,7 @@ fn bytes(value: &impl Serialize) -> Result<Vec<u8>, Error> {
 
 // Oteryn/Oteryn-Game b0dc1d21ab2adcbeca413c89e8349f996c3922c1
 // crates/admin/contracts/src/effect.rs:5-33 defines these two JCS tuples.
-fn effect_command_digest(request: &Value) -> Result<String, Error> {
+pub(super) fn effect_command_digest(request: &Value) -> Result<String, Error> {
     let mut params = request["params"]
         .as_object()
         .cloned()
@@ -181,7 +181,7 @@ async fn original(
     Ok((work, request))
 }
 
-static NODE_SCHEMA: LazyLock<Option<jsonschema::Validator>> = LazyLock::new(|| {
+pub(super) static NODE_SCHEMA: LazyLock<Option<jsonschema::Validator>> = LazyLock::new(|| {
     let schema: Value =
         serde_json::from_str(include_str!("fixtures/replay/node-admin.reply.schema.json")).ok()?;
     jsonschema::validator_for(&schema).ok()
@@ -724,6 +724,39 @@ pub(super) async fn lookup(
     if !binding.allows_target(&work.target.0) {
         return Ok(None);
     }
+    let bundle = live_bundle(pool, tx, registry, &delivery).await?;
+    if bundle.is_some() && !assigned {
+        let now = db_now(tx).await?;
+        if !frame_recovery_lookup(tx, registry, &delivery, binding, epoch, now).await?
+            && !super::bridge::current_ingress_continuation(
+                tx,
+                &delivery,
+                &binding.agent_id,
+                epoch,
+                registry,
+                now,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+    }
+    Ok(bundle)
+}
+
+pub(super) async fn live_bundle(
+    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &dispatch::Registry,
+    delivery: &dispatch::Delivery,
+) -> Result<Option<Vec<u8>>, Error> {
+    let env = &delivery.environment;
+    let reference = delivery.dispatch_ref;
+    let work: store::Request =
+        sqlx::query_as("SELECT * FROM admin_control_requests WHERE request_id=$1")
+            .bind(delivery.logical_request_id)
+            .fetch_one(&mut **tx)
+            .await?;
     let Some(principal) = sqlx::query_scalar::<_, Uuid>(
         "SELECT principal FROM admin_control_replay_grants WHERE environment=$1 AND dispatch_ref=$2",
     ).bind(env).bind(reference).fetch_optional(&mut **tx).await? else {
@@ -767,10 +800,7 @@ pub(super) async fn lookup(
     if !(grant.issued_at..grant.expires_at).contains(&now) {
         return Ok(None);
     }
-    if !assigned && !frame_recovery_lookup(tx, registry, &delivery, binding, epoch, now).await? {
-        return Ok(None);
-    }
-    let Some(signed_request) = super::retention::live_mapping_payload(&delivery, now) else {
+    let Some(signed_request) = super::retention::live_mapping_payload(delivery, now) else {
         return Ok(None);
     };
     let saved = history(tx, env, &grant.history_ref)
@@ -1304,10 +1334,6 @@ mod tests {
             .is_none()
         );
         poll.commit().await?;
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_control_requests")
-            .fetch_one(pool)
-            .await?;
-        assert_eq!(count, 1);
         sqlx::query("UPDATE web_sessions SET sudo_until=clock_timestamp() WHERE account_id=$1")
             .bind(actor.account)
             .execute(pool)
@@ -1316,6 +1342,99 @@ mod tests {
             issue(pool, make(actor, &hash), signing, &keys).await,
             Err(Error::Forbidden)
         ));
+        sqlx::query(
+            "UPDATE web_sessions SET sudo_until=clock_timestamp()+interval '14 minutes'
+             WHERE account_id=$1",
+        )
+        .bind(actor.account)
+        .execute(pool)
+        .await?;
+        let continuation_ref = issue(pool, make(actor, &hash), signing, &keys).await?;
+        let continuation_assignment = dispatch::delivery(pool, "staging", continuation_ref)
+            .await?
+            .ok_or(Error::Missing)?;
+        sqlx::query(
+            "UPDATE admin_control_route_owners SET agent_id='agent-b',owner_epoch=11
+             WHERE environment='staging' AND route=$1",
+        )
+        .bind(&route)
+        .execute(pool)
+        .await?;
+        let mut successor = binding.clone();
+        successor.agent_id = "agent-b".into();
+        let successor_poll = || Poll {
+            binding: &successor,
+            epoch: 11,
+            reference: continuation_ref,
+            exact: true,
+        };
+        let mut poll = pool.begin().await?;
+        assert!(
+            lookup(pool, &mut poll, &keys.1, &session, successor_poll())
+                .await?
+                .is_none()
+        );
+        poll.commit().await?;
+        let mut continuation = json!({
+            "contract":"oteryn.admin-ingress-continuation.v1",
+            "dispatch_ref":continuation_ref.to_string(),
+            "request_fingerprint":continuation_assignment.request_fingerprint,
+            "history_ref":hash, "route":route,
+            "original_agent_id":"agent-a","original_owner_epoch":10,
+            "publisher_agent_id":"agent-b","publishing_epoch":11,"admission_generation":1,
+            "attested_at":signing_time(now)?,"signer_key_id":"fixture-control","signature":"",
+        });
+        sign(&mut continuation, 0x44)?;
+        let identity = oteryn_internal_api::guard::Identity::dns_san("game-control.staging.test")?;
+        let control = recovery::Control {
+            pool: pool.clone(),
+            identities: std::sync::Arc::new(oteryn_internal_api::guard::IdentityMap::new(vec![
+                oteryn_internal_api::guard::Binding {
+                    identity,
+                    group: "staging".into(),
+                },
+            ])?),
+            keys: std::sync::Arc::new(key_registry(now)?),
+            disclosure: None,
+            bare: None,
+        };
+        let statement = serde_json::from_value(continuation)?;
+        super::super::bridge::continue_ingress(&control, "staging", &statement).await?;
+        let mut poll = pool.begin().await?;
+        let staged: Value = serde_json::from_slice(
+            &lookup(pool, &mut poll, &keys.1, &session, successor_poll())
+                .await?
+                .ok_or(Error::Missing)?,
+        )?;
+        assert_eq!(staged["assignment"]["agent_id"], "agent-a");
+        assert_eq!(staged["assignment"]["owner_epoch"], 10);
+        assert_eq!(staged["history"]["evidence"], evidence);
+        assert!(
+            lookup(
+                pool,
+                &mut poll,
+                &keys.1,
+                &session,
+                Poll {
+                    exact: false,
+                    ..successor_poll()
+                },
+            )
+            .await?
+            .is_none()
+        );
+        poll.commit().await?;
+        let frame_grants: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM admin_control_publisher_grants WHERE dispatch_ref=$1",
+        )
+        .bind(continuation_ref)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(frame_grants, 0);
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM admin_control_requests")
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(count, 1);
         Ok(())
     }
 }

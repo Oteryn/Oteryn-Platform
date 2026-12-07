@@ -8,13 +8,13 @@ use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use store::*;
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
-struct Database {
-    pool: PgPool,
+pub(in crate::control) struct Database {
+    pub(in crate::control) pool: PgPool,
     root: PgPool,
     schema: String,
 }
 impl Database {
-    async fn open() -> Option<Self> {
+    pub(in crate::control) async fn open() -> Option<Self> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("skipping admin-control PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return None;
@@ -50,7 +50,7 @@ impl Database {
     fn store(&self) -> Store {
         Store::new(self.pool.clone(), Config { enabled: true })
     }
-    async fn close(self) {
+    pub(in crate::control) async fn close(self) {
         self.pool.close().await;
         sqlx::query(AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
@@ -209,7 +209,7 @@ pub(in crate::control) async fn post(
     post_dispatch(app, path, value, identity, None).await
 }
 
-async fn post_dispatch(
+pub(in crate::control) async fn post_dispatch(
     app: Router,
     path: &str,
     value: Value,

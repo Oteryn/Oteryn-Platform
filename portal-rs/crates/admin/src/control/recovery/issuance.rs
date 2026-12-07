@@ -9,6 +9,8 @@ pub(in crate::control) struct Issuance {
     pub(in crate::control) original_agent: String,
     pub(in crate::control) original_epoch: i64,
     pub(in crate::control) delivered_event: Uuid,
+    pub(in crate::control) signing_event: Option<Uuid>,
+    pub(in crate::control) route: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -80,23 +82,28 @@ pub(in crate::control) async fn lookup_bare(
     {
         return Err(Error::Conflict);
     }
-    if !super::super::result_schema::qualified_read(&work) {
-        let audits: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM audit_log WHERE request_id=$1 AND action='admin.control.phase2.signed'
-               AND actor=$2 AND target=$3 LIMIT 2",
+    let signing_event = if !super::super::result_schema::qualified_read(&work) {
+        let audits: Vec<(Uuid, Option<Uuid>, String)> = sqlx::query_as(
+            "SELECT id, actor, target FROM audit_log
+             WHERE request_id=$1 AND action='admin.control.phase2.signed' LIMIT 2",
         )
         .bind(id)
-        .bind(work.actor)
-        .bind(id.to_string())
         .fetch_all(&mut **tx)
         .await?;
-        if audits.len() != 1
+        let [(audit, actor, target)] = audits.as_slice() else {
+            return Err(Error::Missing);
+        };
+        if *actor != Some(work.actor)
+            || *target != id.to_string()
             || work.operation_version != super::super::catalog::PHASE2_VERSION
             || !super::super::result_schema::has_phase2_schemas(&work.operation)
         {
             return Err(Error::Missing);
         }
-    }
+        Some(*audit)
+    } else {
+        None
+    };
     let route = match (&work.target.0.world_id, &work.target.0.node_id) {
         (Some(world), _) if dispatch::canonical_uuid_v7(world) => format!("world/{world}"),
         (None, None)
@@ -123,5 +130,7 @@ pub(in crate::control) async fn lookup_bare(
         original_agent,
         original_epoch,
         delivered_event: audit.id,
+        signing_event,
+        route,
     })
 }
