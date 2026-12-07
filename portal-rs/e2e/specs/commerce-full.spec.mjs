@@ -54,7 +54,7 @@ async function refusal(response, status, message) {
   expect((await response.text()).includes(message), `localized response contains ${message}`).toBe(true);
 }
 
-test('shop links, unavailable catalogue, and empty or malformed wallet history', async ({ page }, info) => {
+test('shop links, unavailable catalogue, and empty or malformed wallet history', { tag: ['@layout', '@i18n'] }, async ({ page }, info) => {
   const lang = info.project.metadata.locale;
   const l = text[lang];
   await signInPlayer(page, lang);
@@ -95,7 +95,7 @@ test('shop links, unavailable catalogue, and empty or malformed wallet history',
 });
 
 for (const action of ['pay', 'reject', 'cancel']) {
-  test(`test-bank ${action} settles only once and refuses invalid or foreign checkout`, async ({ page, browser }, info) => {
+  test(`test-bank ${action} settles only once and refuses invalid or foreign checkout`, { tag: '@layout' }, async ({ page, browser }, info) => {
     test.setTimeout(180_000);
     const lang = info.project.metadata.locale;
     const l = text[lang];

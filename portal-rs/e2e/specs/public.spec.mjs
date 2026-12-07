@@ -82,13 +82,13 @@ async function sweepPublicLinks(homePage, info, group) {
 }
 
 for (let group = 0; group < publicLinkGroups; group += 1) {
-  test(`public header and footer links: shell, keyboard, accessibility and mobile (group ${group + 1})`, async ({ page }, info) => {
+  test(`public header and footer links: shell, keyboard, accessibility and mobile (group ${group + 1})`, { tag: ['@layout', '@i18n'] }, async ({ page }, info) => {
     test.setTimeout(240_000);
     await sweepPublicLinks(page, info, group);
   });
 }
 
-test('Thais homepage opens the world menu and selects a profession', async ({page}, info) => {
+test('Thais homepage opens the world menu and selects a profession', { tag: ['@layout', '@i18n'] }, async ({page}, info) => {
   const lang = info.project.metadata.locale;
   const failedAssets = [];
   page.on('response', response => {

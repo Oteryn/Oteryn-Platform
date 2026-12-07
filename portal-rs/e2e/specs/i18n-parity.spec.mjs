@@ -1599,7 +1599,7 @@ for (const { actor, group } of crawls) {
   });
 }
 
-test('invalid sign-in submits a localized server error', async ({ page }, info) => {
+test('invalid sign-in submits a localized server error', { tag: '@i18n' }, async ({ page }, info) => {
   const locale = info.project.metadata.locale;
   await login(page, locale, { email: 'i18n-missing@example.invalid', password: 'Invalid local input!' });
   await expect(page).toHaveURL(new RegExp(`/${locale}/login$`, 'u'));

@@ -62,7 +62,7 @@ for(const section of inventory.sections) test(navigationCase(section),async({pag
  }), contentType: 'application/json'});
 });
 
-test('module navigation opens every enabled group by keyboard and touch', async ({page, browser}, info) => {
+test('module navigation opens every enabled group by keyboard and touch', { tag: '@layout' }, async ({page, browser}, info) => {
  const lang = info.project.metadata.locale;
  const url = `/${lang}/news`;
  await page.goto(url);
@@ -106,7 +106,7 @@ test('module navigation opens every enabled group by keyboard and touch', async 
  }
 });
 
-test('module navigation remains usable when the world route disallows scripts', async ({page}, info) => {
+test('module navigation remains usable when the world route disallows scripts', { tag: '@layout' }, async ({page}, info) => {
  const lang = info.project.metadata.locale;
  const response = await page.goto(`/${lang}/worlds`);
  expect(response.headers()['content-security-policy']).toContain("default-src 'none'");
