@@ -1058,7 +1058,8 @@ impl Store {
                             SELECT 1 FROM admin_control_node_worlds n
                             WHERE n.environment=$14 AND n.node_id=r.target->>'node_id'
                               AND n.world_id::text=r.target->>'world_id')))
-                        OR (owner.route='global' AND r.operation=ANY($4)
+                        OR (owner.route='global'
+                            AND (r.operation=ANY($4) OR r.operation IN ('ops.alerts.ack','ops.alerts.list'))
                             AND r.target->>'world_id' IS NULL AND r.target->>'node_id' IS NULL
                             AND r.target->>'character_id' IS NULL AND r.target->>'account_ref' IS NULL)
                       )

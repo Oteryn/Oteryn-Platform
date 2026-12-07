@@ -378,7 +378,12 @@ fn check(ctx: &Context, agent: &str, epoch: i64) -> Result<(), HttpError> {
     if agent != ctx.binding.agent_id {
         return Err(HttpError::forbidden());
     }
-    if !(1..=dispatch::MAX_EPOCH).contains(&epoch) {
+    let max_epoch = if ctx.registry.is_some() {
+        dispatch::MAX_EPOCH
+    } else {
+        9_007_199_254_740_992
+    };
+    if !(1..=max_epoch).contains(&epoch) {
         return Err(HttpError::invalid());
     }
     Ok(())

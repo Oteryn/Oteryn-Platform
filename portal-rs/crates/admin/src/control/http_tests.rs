@@ -2138,12 +2138,123 @@ async fn postgres_phase2_alerts_keep_frozen_targets_and_fence_routing() {
 }
 
 #[tokio::test]
+async fn disposition_dispatch_delivers_global_alerts() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let allowlist =
+        Phase2Allowlist::new(vec!["ops.alerts.ack".into(), "ops.alerts.list".into()]).unwrap();
+    let app = bare_mapping_router(&db, true, allowlist.clone());
+    sqlx::query("INSERT INTO admin_control_admission VALUES ('staging',7,false,true)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging','global','agent-a',2)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let offer = Some(("oteryn-admin-dispatch", DISPATCH_V1));
+    let hello = game_hello(
+        2,
+        json!([
+            {"operation":"ops.alerts.ack","version":1},
+            {"operation":"ops.alerts.list","version":1},
+        ]),
+    );
+    let response = post_dispatch(app.clone(), "hello", hello, true, offer).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+
+    let store = db.store().with_phase2_allowlist(allowlist);
+    let mut keys = signer::KeyRing::new(true);
+    let key_id = "platform-admin-signer-3";
+    keys.add(
+        signer::AdminKey::new(
+            key_id.into(),
+            ed25519_dalek::SigningKey::from_bytes(&[7; 32]),
+            result_key().1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut requests = Vec::new();
+    for fixture in [
+        include_str!("fixtures/admin-control-v1/vectors/phase-2/ops.alerts.ack-valid.json"),
+        include_str!("fixtures/admin-control-v1/vectors/phase-2/ops.alerts.list-valid.json"),
+    ] {
+        let vector: Value = serde_json::from_str(fixture).unwrap();
+        let mut envelope: signer::RequestEnvelope =
+            serde_json::from_value(vector["request"].clone()).unwrap();
+        envelope.actor.admin_id = Uuid::now_v7().to_string();
+        requests.push(
+            store
+                .enqueue_phase2(envelope, vec![], &keys, key_id)
+                .await
+                .unwrap(),
+        );
+    }
+
+    let response = post_dispatch(app, "channel", game_poll(2, 0), true, offer).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+    let batch = json_body(response).await;
+    let items = batch.as_array().unwrap();
+    assert_eq!(items.len(), requests.len());
+    for request in requests {
+        let item = items
+            .iter()
+            .find(|item| item["request"]["request_id"] == json!(request.request_id))
+            .unwrap();
+        assert_eq!(item["request"]["operation"], request.operation);
+        assert_eq!(item["assignment"]["route"], "global");
+        assert_eq!(item["assignment"]["agent_id"], "agent-a");
+        assert_eq!(item["assignment"]["owner_epoch"], 2);
+        let reference = item["assignment"]["dispatch_ref"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let delivery = dispatch::delivery(&db.pool, "staging", reference)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivery.logical_request_id, request.request_id);
+        assert_eq!(delivery.route, "global");
+    }
+    db.close().await;
+}
+
+#[tokio::test]
+async fn delivery_dispatch_flag_off_hello_accepts_legacy_max_epoch() {
+    let _guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open().await.expect("PostgreSQL required");
+    let epoch = 9_007_199_254_740_992;
+    let response = post_dispatch(
+        app(db.pool.clone(), true),
+        "hello",
+        hello_body(epoch),
+        true,
+        Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+    )
+    .await;
+    assert!(!response.headers().contains_key("oteryn-admin-dispatch"));
+    assert_bare_ack(response, r#"{"status":"registered"}"#).await;
+    let registered: i64 =
+        sqlx::query_scalar("SELECT owner_epoch FROM admin_control_agents WHERE agent_id='agent-a'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(registered, epoch);
+    db.close().await;
+}
+
+#[tokio::test]
 async fn delivery_dispatch_epoch_boundary() {
     let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
     let db = Database::open()
         .await
         .expect("PORTAL_TEST_DATABASE_URL required");
-    let router = app(db.pool.clone(), true);
+    let router = bare_mapping_router(&db, true, Phase2Allowlist::default());
     assert_eq!(
         post(
             router.clone(),
