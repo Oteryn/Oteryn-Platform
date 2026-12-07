@@ -197,6 +197,31 @@ The Portal's shared analytics authorization currently admits `game.analytics.rea
 - **Refusals.** Use the Character Authority receipt codes on the native wire. Map Bazaar semantic reasons such as `BAZAAR_ITEM_NOT_TRANSFERABLE`, `BAZAAR_STALE_REVISION`, `BAZAAR_HOLD_CONFLICT` and `BAZAAR_PAYOUT_INVALID` through the accepted version of that receipt. Proposed panel codes include `BAZAAR_CUSTODY_UNCONFIRMED`, `BAZAAR_FUNDING_UNCONFIRMED`, `BAZAAR_DELIVERY_UNCONFIRMED` and `CUSTODY_REPAIR_NOT_AUTHORIZED`. The unconfirmed outcomes preserve the reconciliation requirement. [docs/contracts/OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md:219](OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md#L219-L264)
 - **Extends.** Qualify the [Bazaar custody/hold command and result wire](OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md#L148-L266) and its [replay and funded-saga ordering](OTERYN_V2_BAZAAR_CONTRACT_PROPOSAL.md#L333-L362). Extend the [Character Authority ownership profile](OTERYN_V2_CHARACTER_AUTHORITY_COMMAND_CONTRACT.md#L413-L446) for delegated repair. Portal has typed Character Bazaar listing and bidding handlers. [portal-rs/crates/bazaar/src/characters/http.rs:296](../../portal-rs/crates/bazaar/src/characters/http.rs#L296) · [portal-rs/crates/bazaar/src/characters/http.rs:336](../../portal-rs/crates/bazaar/src/characters/http.rs#L336)
 
+## 2026-12-07 owner decisions
+
+The owner accepted decisions 1, 2 and 3 on 2026-12-07 (“tak, akceptuje 1 2 3”). Game records the decisions in ADM-02 §10 and ADM-03. Acceptance establishes authority and rollout scope. Implementation remains in progress. [Oteryn/Oteryn-Game PR #3841](https://github.com/Oteryn/Oteryn-Game/pull/3841)
+
+Shared controls and operations GPO-0 through GPO-14 are in progress (Game lane group `gpo-0..14b`). Approval for testing, pre-production and staging remains in effect.
+
+### 15. Staff sanction authority (GPO-15)
+
+| Scope and effect | Source of truth and delivery |
+| --- | --- |
+| ACCOUNT ban and unban | Platform owns the ban record and delivers its state to Game through the enforcement stream. |
+| CHARACTER ban and unban, mute, jail and namelock | The Game Enforcement store owns the effect. Game executors apply and revoke the records there. |
+
+The four sanction entry points are panel `staff.*` (GPO-15), ADM `sanction.*`, the enforcement stream, and in-game GM actions. For these effects, each entry point routes writes to the applicable authority above. An account ban initiated in Game goes through Platform and arrives back through the enforcement stream. Login reads only Platform account-ban state delivered by the stream and the Game Enforcement store.
+
+GPO-15 `staff.ban` and `staff.unban` route ACCOUNT scope to Platform and the enforcement stream, and CHARACTER scope to the Game executor. The Game `staff.*` executors are in progress (Game lane `adm-staff`). Keep `staff.*` unadvertised until those executors merge. MUTE and JAIL runtime implementation is in progress (Game lane `adm-mj`).
+
+### ADM-03 host lifecycle
+
+The owner accepted the ADM-03 host lifecycle for testing, pre-production and staging. Production needs a separate owner decision after browser-to-receipt E2E and a security review. Host lifecycle is in progress (Game lane `adm-host`). The world maintenance, drain and restart profile in [§11](#11-world-maintenance-drain-and-restart) retains its own Game operation and receipt requirements.
+
+### Offline emergency actions
+
+Offline emergency actions go through the root CLI `oteryn-game-ops`. There are no `game_admin` SQL procedures. The offline CLI is in progress (Game lane `adm-offline`).
+
 ## Open questions for Game ratification
 
 - **Open question for Game ratification.** Which ADM result schema versions and result-key rotation rules will Game support, and which authenticated evidence will the operation verifier use for current authorization, no-effect decisions and owner changes?
