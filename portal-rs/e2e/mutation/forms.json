@@ -704,7 +704,7 @@
       ]
     },
     {
-      "source": "templates/admin/game-report.html:31",
+      "source": "templates/admin/game-report.html:32",
       "ordinal": 1,
       "action": "{{ path }}?lang={{ lang }}",
       "actionVariants": [],
@@ -720,7 +720,7 @@
       ]
     },
     {
-      "source": "templates/admin/game-report.html:85",
+      "source": "templates/admin/game-report.html:86",
       "ordinal": 1,
       "action": "{{ path }}",
       "actionVariants": [],
@@ -6657,7 +6657,7 @@
       "route": "/console/reports/{report}",
       "sources": [
         {
-          "source": "crates/admin/src/console/monitoring.rs:370",
+          "source": "crates/admin/src/console/monitoring.rs:380",
           "handler": "submit::"
         }
       ]

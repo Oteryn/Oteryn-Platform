@@ -220,7 +220,7 @@ async fn last_update(
     request: Option<Uuid>,
     scope: Option<&Target>,
 ) -> Result<Option<String>, Error> {
-    let received: Option<OffsetDateTime> = sqlx::query_scalar(
+    let completed: Option<String> = sqlx::query_scalar(
         "WITH selected AS (
             SELECT r.target,r.created_at FROM admin_control_requests r
             WHERE r.request_id=$3 AND r.actor=$1 AND r.operation=$2
@@ -228,10 +228,11 @@ async fn last_update(
                 AND EXISTS (SELECT 1 FROM audit_log a WHERE a.request_id=r.request_id
                     AND a.actor=r.actor AND a.action='console.query.admitted')
          )
-         SELECT receipt.received_at
+         SELECT receipt.payload->>'completed_at'
          FROM admin_control_requests previous
          JOIN admin_control_results receipt ON receipt.request_id=previous.request_id
             AND receipt.agent_id=previous.agent_id AND receipt.status='succeeded'
+            AND receipt.payload->>'completed_at' IS NOT NULL
          WHERE previous.actor=$1 AND previous.operation=$2 AND previous.status='succeeded'
             AND previous.kind='query' AND previous.operation_version=1 AND NOT previous.dry_run
             AND ($3::uuid IS NULL OR EXISTS (SELECT 1 FROM selected
@@ -247,7 +248,9 @@ async fn last_update(
     .bind(scope.map(sqlx::types::Json))
     .fetch_optional(pool)
     .await?;
-    Ok(received.and_then(|stamp| stamp.format(&Rfc3339).ok()))
+    Ok(completed
+        .and_then(|stamp| OffsetDateTime::parse(&stamp, &Rfc3339).ok())
+        .and_then(|stamp| stamp.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok()))
 }
 
 async fn latest_request(pool: &PgPool, actor: Uuid) -> Result<Option<Uuid>, sqlx::Error> {

@@ -15,7 +15,7 @@ test('an open diagnostic tail drops its rows and search when the receipt expires
   const status = { textContent: 'Fresh', dataset: { expiredLabel: 'Unavailable' } };
   const verified = { textContent: 'Last update · 2026-11-05T12:00:00Z' };
   const nodes = {
-    'log-result': { dataset: { expiresAt: '1200' }, remove() { removed = true; } },
+    'log-result': { dataset: { remainingMs: '1200' }, remove() { removed = true; } },
     'log-result-state': status,
     'log-search-controls': { hidden: true },
     'log-lines': { rows: [{ cells: [{ textContent: 'queue_full' }] }] },
@@ -28,7 +28,8 @@ test('an open diagnostic tail drops its rows and search when the receipt expires
   };
   const addEventListener = (event, handler) => events.set(event, handler);
   runInNewContext(js, {
-    Date: { now: () => now },
+    Date: { now: () => { throw new Error('wall clock must not be consulted'); } },
+    performance: { now: () => now },
     document: { getElementById: id => nodes[id], addEventListener },
     window: { addEventListener },
     setTimeout: (handler, delay) => timers.push({ handler, delay }),
@@ -45,4 +46,20 @@ test('an open diagnostic tail drops its rows and search when the receipt expires
   assert.equal(removed, true);
   assert.equal(input, undefined);
   assert.equal(verified.textContent, 'Last update · 2026-11-05T12:00:00Z');
+});
+
+
+test('legacy log tables use the same expiry without needing search controls', () => {
+  const status = { textContent: 'Fresh', dataset: { expiredLabel: 'Stale' } };
+  let removed = false;
+  const nodes = {
+    'log-result': { dataset: { remainingMs: '100' }, remove() { removed = true; } },
+    'log-result-state': status,
+  };
+  runInNewContext(js, {
+    performance: { now: () => 100 },
+    document: { getElementById: id => nodes[id] },
+  });
+  assert.equal(removed, true);
+  assert.equal(status.textContent, 'Stale');
 });

@@ -2414,7 +2414,7 @@
   },
   {
     "template": "templates/admin/game-report.html",
-    "line": 31,
+    "line": 32,
     "action": "/console/reports/{report}",
     "method": "POST",
     "route_pattern": "/console/reports/{report}",
@@ -2432,7 +2432,7 @@
   },
   {
     "template": "templates/admin/game-report.html",
-    "line": 85,
+    "line": 86,
     "action": "/console/reports/{report}",
     "method": "POST",
     "route_pattern": "/console/reports/{report}",

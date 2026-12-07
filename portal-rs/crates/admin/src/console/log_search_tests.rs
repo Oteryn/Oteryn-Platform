@@ -23,7 +23,7 @@ fn log_page() -> LogPage {
         state: "unavailable",
         last_update: None,
         rows: None,
-        expires_at: None,
+        remaining_ms: None,
     }
 }
 
@@ -84,14 +84,12 @@ async fn adm3_log_search_stays_within_redacted_result() -> TestResult {
     view.show_result(
         verified_tail(receipt(&valid, now)?, &scope, now),
         Some(now + time::Duration::seconds(1)),
+        now,
     );
     let html = view.render()?;
     assert!(html.contains("<td>queue_full</td>"));
     assert!(html.contains(r#"<time datetime="2026-11-05T12:00:00Z">"#));
-    assert!(html.contains(&format!(
-        r#"data-expires-at="{}""#,
-        (now + RECEIPT_FRESHNESS).unix_timestamp() * 1000
-    )));
+    assert!(html.contains(r#"data-remaining-ms="60000""#));
     assert!(html.contains("<td>oteryn-game-server</td>"));
     assert!(html.contains("node:&#60;scope&#62;"));
     assert!(!html.contains("node:<scope>"));
@@ -108,6 +106,7 @@ async fn adm3_log_search_stays_within_redacted_result() -> TestResult {
     view.show_result(
         verified_tail(receipt(&invalid, now)?, &scope, now),
         Some(now),
+        now,
     );
     let html = view.render()?;
     assert!(!html.contains("unstructured diagnostic"));
@@ -123,7 +122,7 @@ async fn adm3_log_tail_unavailable_shows_last_verified_update() -> TestResult {
     let scope = target("node:node-1")?;
     let mut view = log_page();
     for result in [Phase2Result::Refused, Phase2Result::Unavailable] {
-        view.show_result(verified_tail(result, &scope, now), Some(now));
+        view.show_result(verified_tail(result, &scope, now), Some(now), now);
         let html = view.render()?;
         assert!(html.contains(&format!(
             "role=\"status\">{}</p>",
@@ -133,12 +132,16 @@ async fn adm3_log_tail_unavailable_shows_last_verified_update() -> TestResult {
         assert!(!html.contains("id=\"log-lines\""));
     }
     let stale = now - time::Duration::minutes(1);
-    view.show_result(verified_tail(receipt(&valid, stale)?, &scope, now), None);
+    view.show_result(
+        verified_tail(receipt(&valid, stale)?, &scope, now),
+        None,
+        now,
+    );
     let html = view.render()?;
     assert!(html.contains("<time datetime=\"2026-11-05T11:59:00Z\">"));
     assert!(!html.contains("queue_full"));
 
-    view.show_result(verified_tail(Phase2Result::Refused, &scope, now), None);
+    view.show_result(verified_tail(Phase2Result::Refused, &scope, now), None, now);
     let html = view.render()?;
     assert!(html.contains("Never verified"));
     assert!(!html.contains("<time"));

@@ -405,8 +405,8 @@ async fn page<P: Permissions>(
 
         let now = OffsetDateTime::now_utc();
         let mut series_metric = None;
-        let series_at = if !selection.unavailable
-            && let Some(id) = selection.request
+        let mut series_request = None;
+        if let Some(id) = selection.request
             && console
                 .channel
                 .store
@@ -418,7 +418,13 @@ async fn page<P: Permissions>(
                     request.actor == actor.account
                         && request.operation == SERIES
                         && request.target.0 == node_target(node)
-                }) {
+                })
+        {
+            series_request = Some(id);
+        }
+        let series_at = if !selection.unavailable
+            && let Some(id) = series_request
+        {
             page.poll = Some(selection_url(lang, node, Some(id))?);
             let receipt = console
                 .channel
@@ -464,7 +470,7 @@ async fn page<P: Permissions>(
             now,
         );
         if page.series_updated.is_none()
-            && let Some(id) = selection.request
+            && let Some(id) = series_request
         {
             page.series_updated = last_verified(&console.pool, actor, node, Some(id))
                 .await

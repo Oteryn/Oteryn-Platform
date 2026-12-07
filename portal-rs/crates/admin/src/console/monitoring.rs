@@ -11,6 +11,14 @@ pub(super) fn receipt_fresh(completed: OffsetDateTime, now: OffsetDateTime) -> b
     completed <= now && now - completed < RECEIPT_FRESHNESS
 }
 
+pub(super) fn receipt_remaining_ms(completed: OffsetDateTime, now: OffsetDateTime) -> Option<i64> {
+    if !receipt_fresh(completed, now) {
+        return None;
+    }
+    let remaining = (completed + RECEIPT_FRESHNESS - now).whole_milliseconds();
+    i64::try_from(remaining.max(1)).ok()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Report {
     Analytics(Analytics),
@@ -306,6 +314,8 @@ struct ReportPage {
     continuation: Option<Uuid>,
     last_update: Option<String>,
     table: Option<ResultTable>,
+    log_remaining_ms: Option<i64>,
+    logs: bool,
     alerts: bool,
     price: bool,
 }
@@ -437,6 +447,8 @@ async fn page<P: Permissions>(
         continuation: None,
         last_update: None,
         table: None,
+        log_remaining_ms: None,
+        logs: report == Report::Logs,
         alerts: report == Report::Alerts,
         price: report == Report::Analytics(Analytics::MarketPrice),
     };
@@ -498,7 +510,13 @@ async fn page<P: Permissions>(
                     completed,
                     ..
                 }) if report.matches_params(&params) => {
-                    page.apply_result(report, &params, &value, completed);
+                    page.apply_result(
+                        report,
+                        &params,
+                        &value,
+                        completed,
+                        OffsetDateTime::now_utc(),
+                    );
                     if page.table.is_some() {
                         super::record_console_view(
                             &console.pool,
@@ -509,6 +527,9 @@ async fn page<P: Permissions>(
                         )
                         .await
                         .map_err(|_| Error::Unavailable.into_response())?;
+                        if report == Report::Logs {
+                            page.expire_logs(completed, OffsetDateTime::now_utc());
+                        }
                         if report == Report::Alerts
                             && alert_cursor(&value).is_some()
                             && !page.csrf.is_empty()
@@ -544,6 +565,7 @@ impl ReportPage {
         params: &Value,
         value: &Value,
         completed: OffsetDateTime,
+        now: OffsetDateTime,
     ) {
         if report == Report::Metrics && params["metric"] != value["metric"] {
             self.state = "report-refused";
@@ -559,11 +581,12 @@ impl ReportPage {
         self.last_update =
             updated.and_then(|at| at.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok());
         self.table = None;
+        self.log_remaining_ms = None;
         let Some(updated) = updated else {
             self.state = "report-freshness-unknown";
             return;
         };
-        if !receipt_fresh(updated, OffsetDateTime::now_utc()) {
+        if !receipt_fresh(updated, now) {
             self.state = "stale";
             return;
         }
@@ -583,8 +606,19 @@ impl ReportPage {
                     "fresh"
                 };
                 self.table = Some(table);
+                if report == Report::Logs {
+                    self.expire_logs(completed, now);
+                }
             }
             Err(_) => self.state = "report-refused",
+        }
+    }
+
+    fn expire_logs(&mut self, completed: OffsetDateTime, now: OffsetDateTime) {
+        self.log_remaining_ms = receipt_remaining_ms(completed, now);
+        if self.log_remaining_ms.is_none() {
+            self.state = "stale";
+            self.table = None;
         }
     }
 }

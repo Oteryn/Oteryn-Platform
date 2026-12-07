@@ -2,14 +2,16 @@
 
 const result = document.getElementById('log-result');
 if (result) {
-    const expiresAt = Number(result.dataset.expiresAt);
+    // performance.now() measures elapsed time from navigation start.
+    // Counting transit time as well makes the server's remaining budget conservative.
+    const remainingMs = Number(result.dataset.remainingMs);
     const status = document.getElementById('log-result-state');
     const controls = document.getElementById('log-search-controls');
     const search = document.getElementById('log-search');
     const empty = document.getElementById('log-search-empty');
 
     function expire() {
-        if (Date.now() < expiresAt) return false;
+        if (performance.now() < remainingMs) return false;
         search?.removeEventListener('input', filter);
         result.remove();
         status.textContent = status.dataset.expiredLabel;
@@ -30,7 +32,10 @@ if (result) {
     }
 
     if (!expire()) {
-        setTimeout(expire, expiresAt - Date.now());
+        function tick() {
+            if (!expire()) setTimeout(tick, Math.ceil(remainingMs - performance.now()));
+        }
+        tick();
         window.addEventListener('pageshow', expire);
         document.addEventListener('visibilitychange', expire);
         if (controls) {

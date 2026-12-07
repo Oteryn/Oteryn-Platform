@@ -40,8 +40,8 @@
       <dd>{% match last_update %}{% when Some with (stamp) %}<time datetime="{{ stamp }}">{{ stamp }}</time>{% when None %}{{ self.tr("adm3-b-never") }}{% endmatch %}</dd>
     </dl>
     {% if let Some(url) = poll %}<a class="op-button op-button--secondary" href="{{ url }}">{{ self.tr("poll") }}</a>{% endif %}
-    {% if let (Some(lines), Some(expiry)) = (rows.as_deref(), expires_at) %}
-    <div id="log-result" data-expires-at="{{ expiry }}">
+    {% if let (Some(lines), Some(expiry)) = (rows.as_deref(), remaining_ms) %}
+    <div id="log-result" data-remaining-ms="{{ expiry }}">
       {% if lines.is_empty() %}
         <p>{{ self.tr("report-empty") }}</p>
       {% else %}

@@ -1,6 +1,6 @@
 //! Scoped tails over the signed phase-2 query channel.
 use super::{
-    monitoring::{Phase2Result, RECEIPT_FRESHNESS, receipt_fresh},
+    monitoring::{Phase2Result, receipt_fresh, receipt_remaining_ms},
     *,
 };
 use crate::control::{self, Target};
@@ -174,7 +174,7 @@ struct LogPage {
     state: &'static str,
     last_update: Option<String>,
     rows: Option<Vec<Vec<String>>>,
-    expires_at: Option<i64>,
+    remaining_ms: Option<i64>,
 }
 
 impl LogPage {
@@ -186,17 +186,15 @@ impl LogPage {
         &mut self,
         result: Result<VerifiedTail, &'static str>,
         last: Option<OffsetDateTime>,
+        now: OffsetDateTime,
     ) {
-        self.expires_at = None;
+        self.remaining_ms = None;
         let last = match result {
             Ok(tail) => {
-                self.rows = tail.rows;
+                self.remaining_ms = receipt_remaining_ms(tail.completed, now);
+                self.rows = tail.rows.filter(|_| self.remaining_ms.is_some());
                 if self.rows.is_some() {
                     self.state = "fresh";
-                    self.expires_at = i64::try_from(
-                        (tail.completed + RECEIPT_FRESHNESS).unix_timestamp_nanos() / 1_000_000,
-                    )
-                    .ok();
                     Some(tail.completed)
                 } else {
                     self.state = "unavailable";
@@ -339,7 +337,7 @@ async fn page<P: Permissions>(
         state: "unavailable",
         last_update: None,
         rows: None,
-        expires_at: None,
+        remaining_ms: None,
     };
     let enabled = console.channel.phase2_enabled(OPERATION);
     if enabled && let Ok(targets) = console.channel.phase2_targets(OPERATION).await {
@@ -410,12 +408,16 @@ async fn page<P: Permissions>(
                     .map_err(IntoResponse::into_response)?,
             );
         }
-        view.show_result(result, last);
+        view.show_result(result, last, OffsetDateTime::now_utc());
     } else if let Some((sqlx::types::Json(scope), completed)) = previous
         && let Some((kind, id)) = scoped(&scope)
     {
         view.selected = format!("{kind}:{id}");
-        view.show_result(Err("unavailable"), Some(completed));
+        view.show_result(
+            Err("unavailable"),
+            Some(completed),
+            OffsetDateTime::now_utc(),
+        );
     }
     Ok(oteryn_web::render(&view))
 }

@@ -260,6 +260,12 @@ fn adm3_node_withholds_stale_series_and_current_values() -> Result<(), Box<dyn s
 #[tokio::test]
 async fn postgres_adm3_node_outage_keeps_the_selected_receipt_timestamp()
 -> Result<(), Box<dyn std::error::Error>> {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
     let _guard = oteryn_db::test_support::global_lock_guard().await?;
     let db = crate::console::tests::Db::new()
         .await
@@ -270,7 +276,8 @@ async fn postgres_adm3_node_outage_keeps_the_selected_receipt_timestamp()
     let receipt = OffsetDateTime::parse("2026-11-05T11:59:00Z", &Rfc3339)?;
     let topology = receipt + time::Duration::minutes(5);
     record_observation(&db.pool, actor, selected, node, receipt).await?;
-    record_observation(&db.pool, actor, Uuid::now_v7(), node, topology).await?;
+    let topology_request = Uuid::now_v7();
+    record_observation(&db.pool, actor, topology_request, node, topology).await?;
     assert_eq!(
         last_verified(&db.pool, actor, node, None).await,
         Some(topology)
@@ -296,6 +303,31 @@ async fn postgres_adm3_node_outage_keeps_the_selected_receipt_timestamp()
         .await,
         None
     );
+    let response = routes(Console {
+        enabled: true,
+        permissions: Grants(&[Permission::GameNodeRead, Permission::GameOpsRead]),
+        channel: StoredChannel::with_phase2_test_config(
+            db.pool.clone(),
+            control::Phase2Allowlist::default(),
+        ),
+        pool: db.pool.clone(),
+    })
+    .layer(Extension(actor))
+    .oneshot(
+        Request::get(format!(
+            "{PATH}?lang=en&node={node}&request={topology_request}"
+        ))
+        .body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = String::from_utf8(to_bytes(response.into_body(), 100_000).await?.to_vec())?;
+    let timestamp = topology.format(&Rfc3339)?;
+    assert!(html.contains(&format!(r#"<time datetime="{timestamp}">"#)));
+    let (_, series) = html
+        .split_once(r#"id="samples""#)
+        .ok_or("missing series section")?;
+    assert!(!series.contains(&timestamp));
     db.close().await;
     Ok(())
 }
