@@ -237,7 +237,6 @@ async fn gpo0_recovery_exchange_postgres() -> Result<(), Box<dyn std::error::Err
                 identity: identity.clone(), group: "staging".into()
             }])?),
             keys: Arc::new(keys(now, None, None)?),
-            bare: None,
             disclosure: None,
         });
         let mut statement: RecoveryStatement =
@@ -346,17 +345,17 @@ async fn gpo0_recovery_exchange_postgres() -> Result<(), Box<dyn std::error::Err
             epoch: 11,
         };
         let live_keys = keys(now, None, None)?;
-        assert!(publisher_grant_is_current(&pool, &mut tx, &delivery, &publisher, None, &live_keys).await?);
+        assert!(publisher_grant_is_current(&pool, &mut tx, &delivery, &publisher, &live_keys).await?);
         let changed_hash = dispatch::fingerprint(b"changed");
         publisher.body_sha256 = &changed_hash;
-        assert!(!publisher_grant_is_current(&pool, &mut tx, &delivery, &publisher, None, &live_keys).await?);
+        assert!(!publisher_grant_is_current(&pool, &mut tx, &delivery, &publisher, &live_keys).await?);
         publisher.body_sha256 = &statement.body_sha256;
         publisher.epoch = 10;
-        assert!(!publisher_grant_is_current(&pool, &mut tx, &delivery, &publisher, None, &live_keys).await?);
+        assert!(!publisher_grant_is_current(&pool, &mut tx, &delivery, &publisher, &live_keys).await?);
         publisher.epoch = 11;
         let revoked = keys(now, None, Some(now.unix_timestamp()))?;
         assert!(matches!(
-            publisher_grant_is_current(&pool, &mut tx, &delivery, &publisher, None, &revoked).await,
+            publisher_grant_is_current(&pool, &mut tx, &delivery, &publisher, &revoked).await,
             Err(Error::Untrusted)
         ));
         tx.commit().await?;

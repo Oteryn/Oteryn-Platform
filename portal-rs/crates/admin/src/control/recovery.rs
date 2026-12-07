@@ -14,7 +14,7 @@ use oteryn_internal_api::guard::{Binding, ConfigError, Identity, IdentityMap, Ve
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::sync::Arc;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
@@ -222,30 +222,25 @@ impl RecoveryStatement {
     }
 }
 
-/// Unit D implements this transaction-local handoff. It must lock the account
-/// and authorization, select the sole eligible authorization and consume it.
-/// Returning an error rolls back both consumption and the publisher grant.
-pub trait BareAuthorization: Send + Sync {
-    fn consume<'a, 'db>(
-        &'a self,
-        tx: &'a mut Transaction<'db, Postgres>,
-        delivery: &'a dispatch::Delivery,
-        now: OffsetDateTime,
-    ) -> Pin<Box<dyn Future<Output = Result<ConsumedAuthorization, Error>> + Send + 'a>>;
-
-    fn current<'a, 'db>(
-        &'a self,
-        tx: &'a mut Transaction<'db, Postgres>,
-        delivery: &'a dispatch::Delivery,
-        authorization_id: Uuid,
-        now: OffsetDateTime,
-    ) -> Pin<Box<dyn Future<Output = Result<bool, Error>> + Send + 'a>>;
+impl From<Refusal> for Error {
+    fn from(error: Refusal) -> Self {
+        match error {
+            Refusal::Storage(error) => Self::Storage(error),
+            Refusal::Ownership(error) => Self::Fence(error),
+            Refusal::Authority(_) => Self::Fence(store::Error::Unavailable),
+            Refusal::Disabled => Self::Disabled,
+            Refusal::Invalid => Self::Invalid,
+            Refusal::Forbidden | Refusal::Conflict => Self::Forbidden,
+        }
+    }
 }
 
-#[derive(Debug)]
-pub struct ConsumedAuthorization {
-    pub id: Uuid,
-    pub expires_at: OffsetDateTime,
+fn evidence_target(delivery: &dispatch::Delivery) -> EvidenceTarget<'_> {
+    EvidenceTarget {
+        environment: &delivery.environment,
+        dispatch_ref: delivery.dispatch_ref,
+        request_fingerprint: &delivery.request_fingerprint,
+    }
 }
 
 /// Exact authenticated publisher binding supplied by the disposition acceptor.
@@ -304,7 +299,6 @@ pub async fn current_publisher_grant(
     tx: &mut Transaction<'_, Postgres>,
     delivery: &dispatch::Delivery,
     publisher: &FramePublisher<'_>,
-    bare: Option<&dyn BareAuthorization>,
 ) -> Result<bool, Error> {
     if !dispatch::enabled() {
         return Ok(false);
@@ -312,7 +306,7 @@ pub async fn current_publisher_grant(
     let registry =
         std::env::var("PORTAL_ADMIN_CONTROL_KEY_REGISTRY_JSON").map_err(|_| Error::Untrusted)?;
     let keys = Keys::parse(&registry).map_err(|_| Error::Untrusted)?;
-    publisher_grant_is_current(pool, tx, delivery, publisher, bare, &keys).await
+    publisher_grant_is_current(pool, tx, delivery, publisher, &keys).await
 }
 
 async fn publisher_grant_is_current(
@@ -320,7 +314,6 @@ async fn publisher_grant_is_current(
     tx: &mut Transaction<'_, Postgres>,
     delivery: &dispatch::Delivery,
     publisher: &FramePublisher<'_>,
-    bare: Option<&dyn BareAuthorization>,
     keys: &Keys,
 ) -> Result<bool, Error> {
     if !owns_route(tx, delivery, publisher.agent_id, publisher.epoch).await? {
@@ -357,9 +350,10 @@ async fn publisher_grant_is_current(
     )?;
     if let Some(id) = row.authorization_id {
         bridge::recovery_mapping(tx, delivery, keys, now).await?;
-        return match bare {
-            Some(authority) => authority.current(tx, delivery, id, now).await,
-            None => Ok(false),
+        return match authorization::check_candidate(tx, pool, &evidence_target(delivery), id).await {
+            Ok(_) => Ok(true),
+            Err(Refusal::Forbidden) => Ok(false),
+            Err(err) => Err(err.into()),
         };
     }
     Ok(delivery.admission_generation.is_some())
@@ -405,7 +399,6 @@ pub(super) struct Control {
     pub(super) identities: Arc<IdentityMap>,
     pub(super) keys: Arc<Keys>,
     pub(super) disclosure: Option<Arc<dyn ReplayDisclosure>>,
-    pub(super) bare: Option<Arc<dyn BareAuthorization>>,
 }
 
 #[derive(Deserialize)]
@@ -418,17 +411,6 @@ struct Peer {
 pub(super) fn router(
     pool: PgPool,
     agents: &[super::control_http::AgentBinding],
-) -> Result<Router, ConfigError> {
-    router_with_bare_authorization(pool, agents, None)
-}
-
-/// Compose the evidence route with the transaction-local Unit D authority.
-/// Each entry of `PORTAL_ADMIN_CONTROL_EVIDENCE_PEERS_JSON` binds a dedicated
-/// TLS DNS SAN to one Platform environment.
-pub fn router_with_bare_authorization(
-    pool: PgPool,
-    agents: &[super::control_http::AgentBinding],
-    bare: Option<Arc<dyn BareAuthorization>>,
 ) -> Result<Router, ConfigError> {
     if !dispatch::enabled() {
         return Ok(disabled_router());
@@ -461,7 +443,6 @@ pub fn router_with_bare_authorization(
         pool,
         identities: Arc::new(IdentityMap::new(bindings)?),
         keys: Arc::new(Keys::parse(&keys)?),
-        bare,
         disclosure: None,
     }))
 }
@@ -565,7 +546,6 @@ async fn dispatch_exchange(control: &Control, env: &str, bytes: Bytes) -> Result
                 &recovery,
                 &publisher_agent_id,
                 publishing_epoch,
-                control.bare.as_deref(),
             )
             .await?;
         }
@@ -579,12 +559,26 @@ async fn recover(
     statement: &RecoveryStatement,
     publisher: &str,
     epoch: i64,
-    bare: Option<&dyn BareAuthorization>,
 ) -> Result<(), Error> {
     let (reference, disposition_id, attested) = statement.validate()?;
     if !dispatch::valid_id(publisher) || !(1..=dispatch::MAX_EPOCH).contains(&epoch) {
         return Err(Error::Invalid);
     }
+    let candidate = dispatch::delivery(&control.pool, env, reference)
+        .await?
+        .ok_or(Error::Missing)?;
+    let authorization_candidate = if candidate.admission_generation.is_none() {
+        Some(authorization::lookup_candidate(
+            &control.pool,
+            &EvidenceTarget {
+                environment: env,
+                dispatch_ref: reference,
+                request_fingerprint: &statement.request_fingerprint,
+            },
+        ).await)
+    } else {
+        None
+    };
     let mut tx = control.pool.begin().await?;
     let delivery = lock_dispatch(&mut tx, env, reference).await?;
     let owner = dispatch::route_owner(&mut *tx, env, &delivery.route).await?;
@@ -696,12 +690,15 @@ async fn recover(
     }
     let authorization_id = if delivery.admission_generation.is_none() {
         bridge::recovery_mapping(&mut tx, &delivery, &control.keys, now).await?;
-        let authorization = bare
-            .ok_or(Error::Forbidden)?
-            .consume(&mut tx, &delivery, now)
-            .await?;
-        expires_at = expires_at.min(authorization.expires_at);
-        Some(authorization.id)
+        let id = authorization_candidate.ok_or(Error::Forbidden)??;
+        let expires = authorization::consume_candidate(
+            &mut tx,
+            &control.pool,
+            &evidence_target(&delivery),
+            id,
+        ).await?;
+        expires_at = expires_at.min(expires);
+        Some(id)
     } else {
         None
     };

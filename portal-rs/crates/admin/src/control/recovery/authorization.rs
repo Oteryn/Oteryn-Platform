@@ -262,7 +262,7 @@ pub async fn lookup(pool: &PgPool, evidence: &EvidenceTarget<'_>) -> Result<Uuid
     lookup_candidate(pool, evidence).await
 }
 
-async fn lookup_candidate(pool: &PgPool, evidence: &EvidenceTarget<'_>) -> Result<Uuid, Refusal> {
+pub(super) async fn lookup_candidate(pool: &PgPool, evidence: &EvidenceTarget<'_>) -> Result<Uuid, Refusal> {
     validate_evidence(evidence)?;
     let mut db = pool.acquire().await?;
     let delivery = dispatch::delivery(&mut *db, evidence.environment, evidence.dispatch_ref)
@@ -383,7 +383,7 @@ pub async fn consume(
     consume_candidate(tx, pool, evidence, id).await
 }
 
-async fn consume_candidate(
+pub(super) async fn consume_candidate(
     tx: &mut Transaction<'_, Postgres>,
     pool: &PgPool,
     evidence: &EvidenceTarget<'_>,
@@ -413,7 +413,7 @@ pub async fn check_consumed(
     check_candidate(tx, pool, evidence, id).await
 }
 
-async fn check_candidate(
+pub(super) async fn check_candidate(
     tx: &mut Transaction<'_, Postgres>,
     pool: &PgPool,
     evidence: &EvidenceTarget<'_>,

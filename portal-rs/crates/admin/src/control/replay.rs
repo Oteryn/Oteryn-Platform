@@ -1497,7 +1497,6 @@ mod tests {
             ])?),
             keys: std::sync::Arc::new(key_registry(now, false)?),
             disclosure: None,
-            bare: None,
         };
         let statement = serde_json::from_value(continuation)?;
         super::super::bridge::continue_ingress(&control, "staging", &statement).await?;

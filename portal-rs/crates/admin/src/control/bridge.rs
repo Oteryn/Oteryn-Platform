@@ -1043,7 +1043,6 @@ mod tests {
                     identity:control_peer.clone(), group:"staging".into(),
                 }])?),
                 keys: Arc::new(recovery::Keys::parse(&registry)?),
-                bare:None,
                 disclosure:Some(disclosure.clone()),
             });
             let evidence_post = |body:Value, verified:bool| {
