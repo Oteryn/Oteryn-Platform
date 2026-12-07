@@ -2530,3 +2530,442 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
     );
     db.close().await;
 }
+
+const DISPOSITION_ENDPOINT: &str = "delivery-dispositions";
+
+async fn disposition_post(app: Router, body: Vec<u8>, proof: &str, trusted: bool) -> Response {
+    let mut request = Request::post(format!("/internal/v1/admin-control/{DISPOSITION_ENDPOINT}"))
+        .header("content-type", "application/json")
+        .header("oteryn-admin-publication", proof)
+        .body(Body::from(body))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(VerifiedAgent::from_verified_certificate_cn("oteryn-admin-agent/agent-a").unwrap());
+    request
+        .extensions_mut()
+        .insert(guard::VerifiedClient::from_verified_tls13_http11(
+            Identity::san(if trusted {
+                "urn:test:agent-a"
+            } else {
+                "urn:test:unlisted"
+            })
+            .unwrap(),
+        ));
+    app.oneshot(request).await.unwrap()
+}
+
+async fn disposition_error(response: Response, status: u16, code: &str, retryable: bool) {
+    assert_eq!(response.status().as_u16(), status);
+    assert_eq!(
+        to_bytes(response.into_body(), MIB).await.unwrap(),
+        format!(r#"{{"error":{{"code":"{code}","retryable":{retryable}}}}}"#),
+    );
+}
+
+#[tokio::test]
+async fn disposition_endpoint_flag_off() {
+    let pool = PgPoolOptions::new()
+        .connect_lazy("postgres://localhost/unused")
+        .unwrap();
+    for enabled in [false, true] {
+        disposition_error(
+            disposition_post(
+                app(pool.clone(), enabled),
+                b"invalid".to_vec(),
+                "invalid",
+                false,
+            )
+            .await,
+            404,
+            "ADM_CONTROL_MISSING",
+            false,
+        )
+        .await;
+    }
+}
+
+fn disposition_proof(
+    body: &Value,
+    reference: &str,
+    fingerprint: &str,
+    route: &str,
+    purpose: &str,
+) -> String {
+    use ed25519_dalek::Signer;
+    let mut proof = json!({
+        "contract":"oteryn.admin-publication.v1", "purpose":purpose,
+        "dispatch_ref":reference, "route":route, "request_fingerprint":fingerprint,
+        "body_sha256":dispatch::fingerprint(&canonical::encode_wire(body).unwrap()),
+        "publisher_agent_id":"agent-a", "publishing_epoch":2, "signature":"",
+    });
+    proof["signature"] = json!(
+        URL_SAFE_NO_PAD.encode(
+            ed25519_dalek::SigningKey::from_bytes(&[9; 32])
+                .sign(&signer::adm_x1_signing_bytes(&proof).unwrap())
+                .to_bytes()
+        )
+    );
+    URL_SAFE_NO_PAD.encode(canonical::encode_wire(&proof).unwrap())
+}
+
+#[tokio::test]
+async fn disposition_endpoint_original_acceptance() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let world = Uuid::now_v7().to_string();
+    let route = format!("world/{world}");
+    let app = router_with_dispatch(
+        db.pool.clone(),
+        true,
+        vec![AgentBinding {
+            agent_id: "agent-a".into(),
+            identity: Identity::san("urn:test:agent-a").unwrap(),
+            allowed_worlds: vec![world.clone()],
+            allowed_nodes: vec![],
+            result_key: Some(result_key()),
+        }],
+        Phase2Allowlist::default(),
+        Some(Arc::new(
+            dispatch::Registry::parse(&registry_fixture().to_string()).unwrap(),
+        )),
+    )
+    .unwrap();
+    sqlx::query("INSERT INTO admin_control_admission VALUES ('staging',7,false,true)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging',$1,'agent-a',2)")
+        .bind(&route)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut hello = game_hello(2, json!([{"operation":"world.get","version":1}]));
+    hello["worlds"] = json!([world]);
+    let offer = Some(("oteryn-admin-dispatch", DISPATCH_V1));
+    assert_eq!(
+        post_dispatch(app.clone(), "hello", hello, true, offer)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    for race in [false, true] {
+        let request = request_for_target("world.get", Kind::Query, Some(world.clone()));
+        db.store().enqueue(&request).await.unwrap();
+        let poll = post_dispatch(app.clone(), "channel", game_poll(2, 0), true, offer).await;
+        assert_eq!(poll.status(), StatusCode::OK);
+        let assignment = &json_body(poll).await[0]["assignment"];
+        let reference = assignment["dispatch_ref"].as_str().unwrap();
+        let fingerprint = assignment["request_fingerprint"].as_str().unwrap();
+        let mut frame = json!({
+            "contract":"oteryn.admin-delivery-disposition.v1",
+            "dispatch_ref":reference, "request_fingerprint":fingerprint,
+            "disposition_id": Uuid::now_v7(),
+            "request_id":request.request_id, "admin_operation_id":request.admin_operation_id,
+            "route":route, "kind":"binding_conflict", "recorded_at":"2026-11-05T12:00:10Z",
+            "payload":{"code":"ADM_IDEMPOTENCY_CONFLICT"},
+        });
+        let bytes = canonical::encode_wire(&frame).unwrap();
+        let proof = disposition_proof(&frame, reference, fingerprint, &route, "disposition");
+        let post_frame =
+            |bytes, proof, trusted| disposition_post(app.clone(), bytes, proof, trusted);
+        if race {
+            let receipt = signed_result(
+                &request,
+                "rejected",
+                Value::Null,
+                json!({"code":"ADM_TARGET_NOT_FOUND","message":"Target unavailable","retryable":false}),
+            );
+            let result_proof =
+                disposition_proof(&receipt, reference, fingerprint, &route, "result");
+            let (disposition, result) = tokio::join!(
+                post_frame(bytes, &proof, true),
+                post_dispatch(
+                    app.clone(),
+                    "results",
+                    receipt,
+                    true,
+                    Some(("oteryn-admin-publication", &result_proof))
+                ),
+            );
+            let mut statuses = [disposition.status().as_u16(), result.status().as_u16()];
+            statuses.sort_unstable();
+            assert_eq!(statuses, [200, 422]);
+            let row = dispatch::delivery(&db.pool, "staging", reference.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let results: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM admin_control_results WHERE request_id=$1",
+            )
+            .bind(request.request_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            let dispositions: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM admin_control_dispositions WHERE environment=$1 AND dispatch_ref=$2",
+            )
+            .bind(&row.environment).bind(row.dispatch_ref)
+            .fetch_one(&db.pool).await.unwrap();
+            assert_eq!(dispositions + results, 1);
+            assert_eq!(
+                results,
+                i64::from(row.outcome.as_deref() == Some("ordinary_result"))
+            );
+            continue;
+        }
+
+        disposition_error(
+            post_frame(bytes.clone(), &proof, false).await,
+            403,
+            "ADM_FORBIDDEN",
+            false,
+        )
+        .await;
+        disposition_error(
+            post_frame(bytes.clone(), "invalid", true).await,
+            400,
+            "ADM_INVALID_PARAMS",
+            false,
+        )
+        .await;
+        let oversized_header = "a".repeat(2049);
+        disposition_error(
+            post_frame(bytes.clone(), &oversized_header, true).await,
+            413,
+            "ADM_LIMIT_EXCEEDED",
+            false,
+        )
+        .await;
+        disposition_error(
+            post_frame(vec![b' '; MIB + 1], &proof, true).await,
+            413,
+            "ADM_LIMIT_EXCEEDED",
+            false,
+        )
+        .await;
+        let mut spaced = bytes.clone();
+        spaced.push(b'\n');
+        let duplicate = format!(
+            r#"{{"kind":"binding_conflict",{}"#,
+            std::str::from_utf8(&bytes[1..]).unwrap()
+        );
+        for malformed in [spaced, duplicate.into_bytes(), vec![0xff], b"{}".to_vec()] {
+            disposition_error(
+                post_frame(malformed, &proof, true).await,
+                400,
+                "ADM_INVALID_PARAMS",
+                false,
+            )
+            .await;
+        }
+        let mut foreign = frame.clone();
+        foreign["dispatch_ref"] = json!(i64::MAX.to_string());
+        let unknown_proof = disposition_proof(
+            &foreign,
+            &i64::MAX.to_string(),
+            fingerprint,
+            &route,
+            "disposition",
+        );
+        disposition_error(
+            post_frame(
+                canonical::encode_wire(&foreign).unwrap(),
+                &unknown_proof,
+                true,
+            )
+            .await,
+            404,
+            "ADM_TARGET_NOT_FOUND",
+            false,
+        )
+        .await;
+        let mut mismatch = frame.clone();
+        mismatch["request_id"] = json!(Uuid::now_v7());
+        let mismatched_proof =
+            disposition_proof(&mismatch, reference, fingerprint, &route, "disposition");
+        disposition_error(
+            post_frame(
+                canonical::encode_wire(&mismatch).unwrap(),
+                &mismatched_proof,
+                true,
+            )
+            .await,
+            422,
+            "ADM_IDEMPOTENCY_CONFLICT",
+            false,
+        )
+        .await;
+        let ack = canonical::encode_wire(&json!({
+            "status":"recorded", "dispatch_ref":reference, "disposition_id":frame["disposition_id"],
+            "body_sha256":dispatch::fingerprint(&bytes),
+        }))
+        .unwrap();
+        for _ in 0..2 {
+            let response = post_frame(bytes.clone(), &proof, true).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(to_bytes(response.into_body(), MIB).await.unwrap(), ack);
+        }
+        let persisted: (Vec<u8>, Vec<u8>) = sqlx::query_as(
+            "SELECT frame, publication_proof FROM admin_control_dispositions WHERE disposition_id=$1",
+        )
+        .bind(frame["disposition_id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(persisted, (bytes, URL_SAFE_NO_PAD.decode(&proof).unwrap()));
+        frame["recorded_at"] = json!("2026-11-05T12:00:11Z");
+        let changed = canonical::encode_wire(&frame).unwrap();
+        disposition_error(
+            post_frame(changed.clone(), &proof, true).await,
+            403,
+            "ADM_BAD_SIGNATURE",
+            false,
+        )
+        .await;
+        let changed_proof =
+            disposition_proof(&frame, reference, fingerprint, &route, "disposition");
+        disposition_error(
+            post_frame(changed, &changed_proof, true).await,
+            422,
+            "ADM_IDEMPOTENCY_CONFLICT",
+            false,
+        )
+        .await;
+    }
+    sqlx::query("UPDATE admin_control_route_owners SET owner_epoch=3 WHERE route=$1")
+        .bind(&route)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let reference: i64 =
+        sqlx::query_scalar("SELECT dispatch_ref FROM admin_control_dispositions LIMIT 1")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let bytes: Vec<u8> =
+        sqlx::query_scalar("SELECT frame FROM admin_control_dispositions WHERE dispatch_ref=$1")
+            .bind(reference)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    let frame: Value = serde_json::from_slice(&bytes).unwrap();
+    let proof = disposition_proof(
+        &frame,
+        &reference.to_string(),
+        frame["request_fingerprint"].as_str().unwrap(),
+        &route,
+        "disposition",
+    );
+    disposition_error(
+        disposition_post(app, bytes, &proof, true).await,
+        409,
+        "ADM_AGENT_SUPERSEDED",
+        false,
+    )
+    .await;
+    db.close().await;
+}
+
+#[tokio::test]
+async fn disposition_endpoint_mapped_bare_result_holds_without_receipt_authority() {
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await.unwrap();
+    let db = Database::open()
+        .await
+        .expect("PORTAL_TEST_DATABASE_URL required");
+    let app = router_with_dispatch(
+        db.pool.clone(),
+        true,
+        vec![AgentBinding {
+            agent_id: "agent-a".into(),
+            identity: Identity::san("urn:test:agent-a").unwrap(),
+            allowed_worlds: vec!["world-a".into()],
+            allowed_nodes: vec![],
+            result_key: Some(result_key()),
+        }],
+        Phase2Allowlist::default(),
+        Some(Arc::new(
+            dispatch::Registry::parse(&registry_fixture().to_string()).unwrap(),
+        )),
+    )
+    .unwrap();
+    sqlx::query("INSERT INTO admin_control_admission VALUES ('staging',7,false,false)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO admin_control_route_owners VALUES ('staging','global','agent-a',2)")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post(app.clone(), "hello", hello_body(2), true)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for mapped in [false, true] {
+        let request = request();
+        db.store().enqueue(&request).await.unwrap();
+        assert_eq!(
+            post(app.clone(), "channel", game_poll(2, 0), true)
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        if mapped {
+            let signed =
+                dispatch::signed_request(&request.canonical_envelope, &request.signature).unwrap();
+            let bytes = dispatch::exact_bytes(&signed).unwrap();
+            let inserted = sqlx::query(
+                "INSERT INTO admin_control_deliveries
+                 (environment, delivery_id, logical_request_id, admin_operation_id, signed_request,
+                  request_fingerprint, mode, route, agent_id, owner_epoch, delivered_event_id)
+                 SELECT 'staging',$1,$1,$1,$2,$3,'execute','global','agent-a',2,id
+                 FROM audit_log WHERE request_id=$1 AND action='admin.control.transition'
+                 AND after->>'status'='delivered'",
+            )
+            .bind(request.request_id)
+            .bind(&bytes)
+            .bind(dispatch::fingerprint(&bytes))
+            .execute(&db.pool)
+            .await
+            .unwrap()
+            .rows_affected();
+            assert_eq!(inserted, 1);
+
+            let progress = signed_result(&request, "accepted", Value::Null, Value::Null);
+            disposition_error(
+                post(app.clone(), "results", progress, true).await,
+                409,
+                "ADM_PRECONDITION_FAILED",
+                false,
+            )
+            .await;
+        }
+        let result = signed_result(
+            &request,
+            "rejected",
+            Value::Null,
+            json!({"code":"ADM_TARGET_NOT_FOUND","message":"Target unavailable","retryable":false}),
+        );
+        let response = post(app.clone(), "results", result, true).await;
+        if mapped {
+            disposition_error(response, 503, "ADM_TARGET_UNAVAILABLE", true).await;
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                to_bytes(response.into_body(), MIB).await.unwrap(),
+                r#"{"status":"recorded"}"#
+            );
+        }
+        let recorded: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM admin_control_results WHERE request_id=$1")
+                .bind(request.request_id)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(recorded, i64::from(!mapped));
+    }
+    db.close().await;
+}

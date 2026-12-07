@@ -129,7 +129,7 @@ impl Registry {
         Ok(Self(entries.into_iter().zip(registry).collect()))
     }
 
-    fn current_result(
+    pub(super) fn current_result(
         &self,
         env: &str,
         agent: &str,

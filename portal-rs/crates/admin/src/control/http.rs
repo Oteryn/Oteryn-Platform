@@ -1,5 +1,5 @@
 //! Agent-initiated control-plane transport. Only verified TLS extensions authenticate peers.
-use crate::control::{canonical, catalog, dispatch, result_schema, signer, store};
+use crate::control::{canonical, catalog, dispatch, dispositions, result_schema, signer, store};
 use axum::{
     Json, Router,
     extract::{Request, State},
@@ -262,6 +262,11 @@ fn router_with_dispatch(
                         MIB,
                         JsonRule::ValidatedObject(canonical::valid_object),
                     ))
+                    .merge(protect(
+                        Router::new().route(dispositions::PATH, post(post_disposition)),
+                        MIB,
+                        JsonRule::ValidatedObject(canonical::valid_object),
+                    ))
                     .merge(protect(large, 90 * MIB, JsonRule::Object)),
             )
             .layer(axum::extract::DefaultBodyLimit::disable())
@@ -270,6 +275,7 @@ fn router_with_dispatch(
     }
     let dispatch = Dispatch {
         enabled,
+        dispositions_enabled: enabled && registry.is_some(),
         agents: Arc::new(agents),
     };
     Ok(Router::new()
@@ -282,9 +288,14 @@ fn router_with_dispatch(
 #[derive(Clone)]
 struct Dispatch {
     enabled: bool,
+    dispositions_enabled: bool,
     agents: Arc<Vec<(String, Router)>>,
 }
 async fn dispatch_peer(State(state): State<Dispatch>, request: Request, _: Next) -> Response {
+    let disposition = request.uri().path() == dispositions::FULL_PATH;
+    if disposition && !state.dispositions_enabled {
+        return dispositions::Error::Disabled.into_response();
+    }
     if !state.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -300,6 +311,11 @@ async fn dispatch_peer(State(state): State<Dispatch>, request: Request, _: Next)
         Err(e) => match e {},
     };
     match response.status() {
+        StatusCode::SERVICE_UNAVAILABLE
+            if disposition && !response.headers().contains_key("content-type") =>
+        {
+            dispositions::Error::Unavailable.into_response()
+        }
         StatusCode::UNAUTHORIZED => HttpError::forbidden().into_response(),
         StatusCode::BAD_REQUEST if !response.headers().contains_key("content-type") => {
             HttpError::invalid().into_response()
@@ -310,6 +326,21 @@ async fn dispatch_peer(State(state): State<Dispatch>, request: Request, _: Next)
         _ => response,
     }
 }
+async fn post_disposition(
+    State(ctx): State<Context>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Result<Response, dispositions::Error> {
+    dispositions::post(
+        &ctx.pool,
+        &ctx.binding,
+        ctx.registry.as_deref(),
+        headers,
+        bytes,
+    )
+    .await
+}
+
 fn dispatch_offer(ctx: &Context, headers: &HeaderMap) -> Result<bool, HttpError> {
     if ctx.registry.is_none() {
         return Ok(false);
@@ -804,6 +835,15 @@ async fn results(
     {
         tx.commit().await?;
         return Err(HttpError::invalid());
+    }
+    if ctx.registry.is_some() && delivery.is_none() {
+        dispositions::guard_bare_result(&mut tx, request.request_id, status)
+            .await
+            .map_err(|error| match error {
+                dispositions::Error::Conflict => store::Error::Conflict.into(),
+                dispositions::Error::Precondition => store::Error::IllegalTransition.into(),
+                _ => HttpError(StatusCode::SERVICE_UNAVAILABLE, "ADM_TARGET_UNAVAILABLE"),
+            })?;
     }
     let duplicate:bool= !phase2 && sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_control_results WHERE request_id=$1 AND agent_id=$2 AND payload=$3)").bind(e.request_id).bind(&e.agent_id).bind(&payload).fetch_one(&mut *tx).await?;
     if !duplicate {
