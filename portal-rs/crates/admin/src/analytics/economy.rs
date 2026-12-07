@@ -3,7 +3,7 @@ use super::*;
 
 #[path = "economy_read_store.rs"]
 mod economy_read_store;
-use economy_read_store::{EconomyReadStore, Group, UnavailableReason};
+use economy_read_store::{EconomyCell, EconomyReadStore, Group, UnavailableReason};
 use std::collections::HashMap;
 
 #[derive(Template)]
@@ -63,31 +63,13 @@ impl EconomyPage {
     }
 }
 
-#[derive(Template)]
-#[template(path = "admin/economy_charts.html", config = "src/web_askama.toml")]
-struct EconomyCharts<'a> {
-    page: &'a EconomyPage,
-    charts: Vec<Chart<'a>>,
-}
-
-struct Chart<'a> {
-    group: &'a Group,
-    rows: Vec<ChartRow<'a>>,
-}
-
-struct ChartRow<'a> {
-    key: &'a str,
-    state: &'a str,
-    points: Vec<Point<'a>>,
-}
-
 struct Point<'a> {
     value: &'a str,
     maximum: Option<u128>,
 }
 
-impl<'a> Chart<'a> {
-    fn new(group: &'a Group) -> Self {
+impl EconomyPage {
+    fn chart_rows<'a>(&self, group: &'a Group) -> Vec<(&'a EconomyCell, Vec<Point<'a>>)> {
         let series = |key: &'a str| {
             if group.source == "Platform" {
                 key
@@ -107,41 +89,26 @@ impl<'a> Chart<'a> {
                 }
             }
         }
-        let rows = group
+        group
             .cells
             .iter()
-            .map(|cell| ChartRow {
-                key: &cell.key,
-                state: &cell.state,
-                points: if plotted(&cell.state) {
-                    cell.values
-                        .iter()
-                        .enumerate()
-                        .map(|(index, value)| Point {
-                            value,
-                            maximum: maxima.get(&(series(&cell.key), index)).copied(),
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                },
+            .map(|cell| {
+                let points = cell
+                    .values
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| Point {
+                        value,
+                        maximum: if plotted(&cell.state) && value.parse::<u128>().is_ok() {
+                            maxima.get(&(series(&cell.key), index)).copied()
+                        } else {
+                            None
+                        },
+                    })
+                    .collect();
+                (cell, points)
             })
-            .collect();
-        Self { group, rows }
-    }
-}
-
-impl EconomyPage {
-    fn render_with_charts(&self) -> Result<String, askama::Error> {
-        let mut html = self.render()?;
-        let position = html.rfind("</main>").ok_or(askama::Error::Fmt)?;
-        let charts = EconomyCharts {
-            page: self,
-            charts: self.groups.iter().map(Chart::new).collect(),
-        };
-        // The base template owns the existing, inventoried range selector.
-        html.insert_str(position, &charts.render()?);
-        Ok(html)
+            .collect()
     }
 }
 
@@ -187,7 +154,7 @@ pub(super) async fn read<I: StaffSession, A: AccountStateReader>(
         policy: s.config.privacy.clone(),
         groups,
     };
-    match page.render_with_charts() {
+    match page.render() {
         Ok(html) => Html(html).into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -211,7 +178,7 @@ mod tests {
                 "Wymagana jest zaakceptowana baza ponownej synchronizacji",
             ),
         ] {
-            let html = EconomyPage {
+            let page = EconomyPage {
                 lang,
                 copy: crate::web::translations(lang),
                 world: String::new(),
@@ -232,8 +199,15 @@ mod tests {
                     cut_at: String::new(),
                     cells: vec![],
                 }],
-            }
-            .render()?;
+            };
+            let heading = page.group_label(&page.groups[0], "title");
+            let html = page.render()?;
+            assert_eq!(
+                html.matches(&format!("<h2>{heading}</h2>")).count(),
+                1,
+                "{lang}"
+            );
+            assert_eq!(html.matches(expected).count(), 1, "{lang}");
             assert!(html.contains(expected), "{lang}");
             assert!(!html.contains(other), "{lang}");
             assert!(html.contains(r#"data-state="unavailable""#));

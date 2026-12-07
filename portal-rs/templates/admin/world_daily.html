@@ -8,8 +8,13 @@
   <link rel="stylesheet" href="/static/css/components.css">
 </head>
 <body class="op-theme">
+<header class="op-panel op-stack">
+  {% let panel_links = nav %}
+  {% let panel_label = self.t("report-console") %}
+  {% let panel_name = "gm" %}
+  {% include "components/panel-navigation.html" %}
+</header>
 <main class="op-panel op-stack">
-  <nav><a href="/console/worlds?lang={{ lang }}">{{ self.t("worlds") }}</a></nav>
   <h1>{{ self.t("adm3-f-title") }}</h1>
   {% if worlds.len() > 1 %}
   <nav aria-label="{{ self.t("worlds") }}">

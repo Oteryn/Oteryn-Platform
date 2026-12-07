@@ -1,6 +1,12 @@
 //! Staff alert triage over the signed Game query and command stores.
-use super::{monitoring::Phase2Result, *};
-use crate::control::{self, Target};
+use super::{
+    monitoring::{Phase2Result, RECEIPT_FRESHNESS, receipt_fresh},
+    *,
+};
+use crate::control::{
+    self, Target,
+    commands::{AlertSource, CommandError},
+};
 use oteryn_web::csrf::Verified;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -95,6 +101,9 @@ async fn authorize_ack<P: Permissions>(
 struct SelectionQuery {
     lang: Option<String>,
     request: Option<Uuid>,
+    scope: Option<String>,
+    #[serde(default)]
+    unavailable: bool,
 }
 
 #[derive(Deserialize)]
@@ -178,13 +187,20 @@ impl Feed {
         updated: Option<String>,
         now: OffsetDateTime,
     ) -> Self {
+        let mut updated = updated;
         let (state, list) = match result {
             Ok(Phase2Result::Pending) => ("pending", None),
             Ok(Phase2Result::Refused) => ("report-refused", None),
             Ok(Phase2Result::Succeeded {
                 value, completed, ..
-            }) if fresh(completed, now) => match AlertList::verified(&value) {
-                Ok(list) => ("fresh", Some(list)),
+            }) if receipt_fresh(completed, now) => match AlertList::verified(&value) {
+                Ok(list) => {
+                    updated = completed
+                        .to_offset(time::UtcOffset::UTC)
+                        .format(&Rfc3339)
+                        .ok();
+                    ("fresh", Some(list))
+                }
                 Err(_) => ("report-refused", None),
             },
             _ => ("unavailable", None),
@@ -197,34 +213,39 @@ impl Feed {
     }
 }
 
-fn fresh(completed: OffsetDateTime, now: OffsetDateTime) -> bool {
-    completed <= now && now - completed < time::Duration::minutes(1)
-}
-
 // Receipt intake verifies and commits the success before recording it here.
-// This historical timestamp never supplies rows, cursors or command authority.
-async fn last_update(pool: &PgPool, actor: Uuid, request: Uuid) -> Result<Option<String>, Error> {
+async fn last_update(
+    pool: &PgPool,
+    actor: Uuid,
+    request: Option<Uuid>,
+    scope: Option<&Target>,
+) -> Result<Option<String>, Error> {
     let received: Option<OffsetDateTime> = sqlx::query_scalar(
-        "SELECT max(receipt.received_at)
-         FROM admin_control_requests selected
-         JOIN admin_control_requests previous ON previous.actor=selected.actor
-            AND previous.operation=selected.operation AND previous.target=selected.target
-            AND previous.kind='query' AND previous.operation_version=1 AND NOT previous.dry_run
-            AND previous.created_at<=selected.created_at
+        "WITH selected AS (
+            SELECT r.target,r.created_at FROM admin_control_requests r
+            WHERE r.request_id=$3 AND r.actor=$1 AND r.operation=$2
+                AND r.kind='query' AND r.operation_version=1 AND NOT r.dry_run
+                AND EXISTS (SELECT 1 FROM audit_log a WHERE a.request_id=r.request_id
+                    AND a.actor=r.actor AND a.action='console.query.admitted')
+         )
+         SELECT receipt.received_at
+         FROM admin_control_requests previous
          JOIN admin_control_results receipt ON receipt.request_id=previous.request_id
             AND receipt.agent_id=previous.agent_id AND receipt.status='succeeded'
-         WHERE selected.request_id=$1 AND selected.actor=$2 AND selected.operation=$3
-            AND selected.kind='query' AND selected.operation_version=1 AND NOT selected.dry_run
-            AND previous.status='succeeded'
-            AND EXISTS (SELECT 1 FROM audit_log a WHERE a.request_id=selected.request_id
-                AND a.actor=selected.actor AND a.action='console.query.admitted')
+         WHERE previous.actor=$1 AND previous.operation=$2 AND previous.status='succeeded'
+            AND previous.kind='query' AND previous.operation_version=1 AND NOT previous.dry_run
+            AND ($3::uuid IS NULL OR EXISTS (SELECT 1 FROM selected
+                 WHERE selected.target=previous.target AND previous.created_at<=selected.created_at))
+            AND ($4::jsonb IS NULL OR previous.target=$4)
             AND EXISTS (SELECT 1 FROM audit_log a WHERE a.request_id=previous.request_id
-                AND a.actor=previous.actor AND a.action='console.query.admitted')",
+                AND a.actor=previous.actor AND a.action='console.query.admitted')
+         ORDER BY receipt.received_at DESC LIMIT 1",
     )
-    .bind(request)
     .bind(actor)
     .bind(LIST)
-    .fetch_one(pool)
+    .bind(request)
+    .bind(scope.map(sqlx::types::Json))
+    .fetch_optional(pool)
     .await?;
     Ok(received.and_then(|stamp| stamp.format(&Rfc3339).ok()))
 }
@@ -277,11 +298,20 @@ async fn page<P: Permissions>(
             (key, label)
         })
         .collect();
-    let mut selected = String::new();
+    record_console_inventory(&console.pool, actor, "adm3-c-alert-scopes", scopes.len())
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let scope = query
+        .scope
+        .as_deref()
+        .map(scope)
+        .transpose()
+        .map_err(IntoResponse::into_response)?;
+    let mut selected = scope.as_ref().map(selector).unwrap_or_default();
     let mut can_ack = false;
-    let mut feed = Feed::from_result(Err(Error::Unavailable), None, OffsetDateTime::now_utc());
+    let enabled = console.channel.phase2_enabled(LIST);
     let request = match query.request {
-        None if console.channel.phase2_enabled(LIST) => {
+        None if enabled && !query.unavailable && scope.is_none() => {
             latest_request(&console.pool, actor.account)
                 .await
                 .ok()
@@ -289,35 +319,42 @@ async fn page<P: Permissions>(
         }
         request => request,
     };
-    if let Some(request) = request {
-        let result = console
+    let updated = last_update(&console.pool, actor.account, request, scope.as_ref())
+        .await
+        .ok()
+        .flatten();
+    let mut result = Err(Error::Unavailable);
+    if let Some(request) = request.filter(|_| enabled && !query.unavailable) {
+        result = console
             .channel
             .phase2_result(actor.account, LIST, request)
             .await;
-        let updated = last_update(&console.pool, actor.account, request)
-            .await
-            .ok()
-            .flatten();
-        let now = OffsetDateTime::now_utc();
         if let Ok(Phase2Result::Succeeded {
-            target, completed, ..
+            target,
+            owner,
+            completed,
+            ..
         }) = &result
-            && fresh(*completed, now)
+            && scope.as_ref().is_none_or(|scope| scope == target)
+            && receipt_fresh(*completed, OffsetDateTime::now_utc())
         {
             selected = selector(target);
             let command = console.channel.commands(console.enabled);
             if let Ok(op) = command.operation(ACK)
                 && authorize_ack(&console.permissions, actor, op).await.is_ok()
-                && let Ok(agents) = command.store.agents().await
+                && let Ok(agents) = command.store.current_channel_agents(&console.pool).await
             {
-                can_ack = command.disabled_reason(op, &agents, Some(target)).is_none();
+                can_ack = command.alert_owner_available(op, &agents, target, owner);
             }
             record_console_view(&console.pool, actor, request, "alert-triage", json!(target))
                 .await
                 .map_err(|_| Error::Unavailable.into_response())?;
+        } else if matches!(&result, Ok(Phase2Result::Succeeded { target, .. }) if scope.as_ref().is_some_and(|scope| scope != target))
+        {
+            result = Err(Error::Unavailable);
         }
-        feed = Feed::from_result(result, updated, now);
     }
+    let feed = Feed::from_result(result, updated, OffsetDateTime::now_utc());
     let csrf = if scopes.is_empty() {
         String::new()
     } else {
@@ -338,11 +375,16 @@ async fn page<P: Permissions>(
     }))
 }
 
-fn continuation(target: &Target, result: Phase2Result) -> Result<Value, Error> {
+fn continuation(
+    target: &Target,
+    result: Phase2Result,
+    now: OffsetDateTime,
+) -> Result<Value, Error> {
     let Phase2Result::Succeeded {
         target: previous,
         mut params,
         value,
+        completed,
         ..
     } = result
     else {
@@ -350,6 +392,9 @@ fn continuation(target: &Target, result: Phase2Result) -> Result<Value, Error> {
     };
     if *target != previous {
         return Err(Error::Invalid);
+    }
+    if !receipt_fresh(completed, now) {
+        return Err(Error::Unavailable);
     }
     let cursor = AlertList::verified(&value)?
         .next_cursor
@@ -362,6 +407,25 @@ fn form_lang(lang: Option<&str>) -> &'static str {
     if lang == Some("en") { "en" } else { "pl" }
 }
 
+fn unavailable_redirect(
+    language: &str,
+    request: Option<Uuid>,
+    scope: Option<&str>,
+) -> Result<Response, Response> {
+    let mut query = vec![
+        ("lang", language.to_owned()),
+        ("unavailable", "true".into()),
+    ];
+    if let Some(id) = request {
+        query.push(("request", id.to_string()));
+    }
+    if let Some(scope) = scope {
+        query.push(("scope", scope.to_owned()));
+    }
+    let query = serde_urlencoded::to_string(query).map_err(|_| Error::Invalid.into_response())?;
+    Ok(Redirect::to(&format!("{PATH}?{query}")).into_response())
+}
+
 async fn list<P: Permissions>(
     State(console): State<Arc<Console<P, StoredChannel>>>,
     Extension(actor): Extension<CheckContext>,
@@ -371,27 +435,43 @@ async fn list<P: Permissions>(
 ) -> Result<Response, Response> {
     authorize(&console, actor).await?;
     let target = scope(&form.scope).map_err(IntoResponse::into_response)?;
+    let language = form_lang(form.lang.as_deref());
+    let unavailable = || unavailable_redirect(language, form.previous, Some(&form.scope));
     let params = if let Some(previous) = form.previous {
-        let result = console
+        match console
             .channel
             .phase2_result(actor.account, LIST, previous)
             .await
-            .map_err(IntoResponse::into_response)?;
-        continuation(&target, result).map_err(IntoResponse::into_response)?
+            .and_then(|receipt| continuation(&target, receipt, OffsetDateTime::now_utc()))
+        {
+            Ok(params) => params,
+            Err(Error::Unavailable) => return unavailable(),
+            Err(error) => return Err(error.into_response()),
+        }
     } else {
         json!({"limit": 25})
     };
-    let request = console
+    match console
         .channel
         .submit_phase2(actor, &session, LIST, target, params)
         .await
-        .map_err(IntoResponse::into_response)?;
-    let language = form_lang(form.lang.as_deref());
-    Ok(Redirect::to(&format!("{PATH}?lang={language}&request={request}")).into_response())
+    {
+        Ok(request) => {
+            Ok(Redirect::to(&format!("{PATH}?lang={language}&request={request}")).into_response())
+        }
+        Err(Error::Unavailable) => unavailable(),
+        Err(error) => Err(error.into_response()),
+    }
 }
 
-fn ack_target(result: Phase2Result, alert_id: &str, now: OffsetDateTime) -> Result<Target, Error> {
+fn ack_target(
+    request: Uuid,
+    result: Phase2Result,
+    alert_id: &str,
+    now: OffsetDateTime,
+) -> Result<(Target, AlertSource), Error> {
     let Phase2Result::Succeeded {
+        owner,
         target,
         value,
         completed,
@@ -400,7 +480,7 @@ fn ack_target(result: Phase2Result, alert_id: &str, now: OffsetDateTime) -> Resu
     else {
         return Err(Error::Unavailable);
     };
-    if !fresh(completed, now) {
+    if !receipt_fresh(completed, now) {
         return Err(Error::Unavailable);
     }
     let list = AlertList::verified(&value)?;
@@ -411,7 +491,14 @@ fn ack_target(result: Phase2Result, alert_id: &str, now: OffsetDateTime) -> Resu
     {
         return Err(Error::Invalid);
     }
-    Ok(target)
+    Ok((
+        target,
+        AlertSource {
+            request,
+            owner: *owner,
+            expires_at: completed + RECEIPT_FRESHNESS,
+        },
+    ))
 }
 
 async fn ack<P: Permissions>(
@@ -434,19 +521,36 @@ async fn ack<P: Permissions>(
     authorize_ack(&console.permissions, actor, op)
         .await
         .map_err(IntoResponse::into_response)?;
-    let result = console
+    let language = form_lang(form.lang.as_deref());
+    let unavailable = || unavailable_redirect(language, Some(form.request), None);
+    let (target, source) = match console
         .channel
         .phase2_result(actor.account, LIST, form.request)
         .await
-        .map_err(IntoResponse::into_response)?;
-    let target = ack_target(result, &form.alert_id, OffsetDateTime::now_utc())
-        .map_err(IntoResponse::into_response)?;
-    let params = json!({"alert_id": form.alert_id}).to_string();
-    let language = form_lang(form.lang.as_deref());
-    Ok(match command.preview(actor, ACK, target, &params).await {
-        Ok(id) => commands::receipt_redirect(id, language),
-        Err(error) => commands::preview_error(language, &error),
-    })
+        .and_then(|result| {
+            ack_target(
+                form.request,
+                result,
+                &form.alert_id,
+                OffsetDateTime::now_utc(),
+            )
+        }) {
+        Ok(evidence) => evidence,
+        Err(Error::Unavailable) => return unavailable(),
+        Err(error) => return Err(error.into_response()),
+    };
+    match command
+        .preview_alert(actor, target, &form.alert_id, source)
+        .await
+    {
+        Ok(id) => Ok(commands::receipt_redirect(id, language)),
+        Err(
+            CommandError::Unavailable(_)
+            | CommandError::Expired
+            | CommandError::Store(control::Error::Disabled | control::Error::Unavailable),
+        ) => unavailable(),
+        Err(error) => Ok(commands::preview_error(language, &error)),
+    }
 }
 
 #[cfg(test)]

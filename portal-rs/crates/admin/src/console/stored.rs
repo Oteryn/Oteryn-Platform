@@ -21,10 +21,24 @@ pub struct StoredChannel {
 struct QuerySpec<'a> {
     operation: &'a str,
     permission: &'a str,
+    grants: &'a [Permission],
     target: control::Target,
     params: Value,
     risk: control::RiskClass,
     admission: QueryAdmission,
+}
+
+fn query_permissions(permission: &str, grants: &[Permission]) -> Result<Vec<Permission>, Error> {
+    let mut required = vec![
+        Permission::Access,
+        permission.parse().map_err(|_| Error::Denied)?,
+    ];
+    for &grant in grants {
+        if !required.contains(&grant) {
+            required.push(grant);
+        }
+    }
+    Ok(required)
 }
 
 fn read_scope(agent: &control::Agent, operation: &str, target: Option<&str>, global: bool) -> bool {
@@ -232,6 +246,7 @@ impl StoredChannel {
         let QuerySpec {
             operation,
             permission,
+            grants,
             target,
             params,
             risk,
@@ -258,21 +273,13 @@ impl StoredChannel {
             enabled: true,
             deploy: false,
         });
-        rbac::authorize_mutation(
-            &mut tx,
-            &[actor.account],
-            &auth,
-            actor,
-            &[
-                Permission::Access,
-                permission.parse().map_err(|_| Error::Denied)?,
-            ],
-        )
-        .await
-        .map_err(|error| match error {
-            rbac::Error::Storage(_) => Error::Unavailable,
-            _ => Error::Denied,
-        })?;
+        let required = query_permissions(permission, grants)?;
+        rbac::authorize_mutation(&mut tx, &[actor.account], &auth, actor, &required)
+            .await
+            .map_err(|error| match error {
+                rbac::Error::Storage(_) => Error::Unavailable,
+                _ => Error::Denied,
+            })?;
         control::store::ownership_lock(&mut tx, true)
             .await
             .map_err(|_| Error::Unavailable)?;
@@ -338,16 +345,11 @@ impl StoredChannel {
         if !owns || !self.has_result_authority(agent) {
             return Err(Error::Unavailable);
         }
-        auth.check_in(&mut tx, actor, Permission::Access)
-            .await
-            .map_err(|_| Error::Denied)?;
-        auth.check_in(
-            &mut tx,
-            actor,
-            permission.parse().map_err(|_| Error::Denied)?,
-        )
-        .await
-        .map_err(|_| Error::Denied)?;
+        for &permission in &required {
+            auth.check_in(&mut tx, actor, permission)
+                .await
+                .map_err(|_| Error::Denied)?;
+        }
         let grant = session
             .get_in(
                 &mut tx,
@@ -530,16 +532,11 @@ impl StoredChannel {
         )
         .await
         .map_err(|_| Error::Unavailable)?;
-        auth.check_in(&mut tx, actor, Permission::Access)
-            .await
-            .map_err(|_| Error::Denied)?;
-        auth.check_in(
-            &mut tx,
-            actor,
-            permission.parse().map_err(|_| Error::Denied)?,
-        )
-        .await
-        .map_err(|_| Error::Denied)?;
+        for &permission in &required {
+            auth.check_in(&mut tx, actor, permission)
+                .await
+                .map_err(|_| Error::Denied)?;
+        }
         tx.commit().await?;
         Ok(request_id)
     }
@@ -881,6 +878,7 @@ impl StoredChannel {
                 QuerySpec {
                     operation,
                     permission,
+                    grants: &[],
                     target,
                     params,
                     risk: control::RiskClass::R1,
@@ -1017,6 +1015,7 @@ impl Channel for StoredChannel {
             QuerySpec {
                 operation: operation.name(),
                 permission: operation.permission(),
+                grants: &[],
                 target: scope,
                 params: Self::ops_params(operation),
                 risk: control::RiskClass::R0,
@@ -1038,3 +1037,12 @@ pub(super) struct SnapshotAdmission<'a> {
 
 #[path = "live_worlds.rs"]
 pub(super) mod live_worlds;
+
+#[test]
+fn adm3_node_admission_requires_both_route_permissions() -> Result<(), Error> {
+    let permissions = query_permissions("game.ops.read", &super::node_telemetry::GRANTS)?;
+    assert!(permissions.contains(&Permission::Access));
+    assert!(permissions.contains(&Permission::GameOpsRead));
+    assert!(permissions.contains(&Permission::GameNodeRead));
+    Ok(())
+}

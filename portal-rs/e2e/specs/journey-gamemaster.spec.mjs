@@ -128,8 +128,8 @@ test('senior GM role assignment, MFA, and cold console journey', async ({browser
       expect((await page.goto(`/console/dashboard?lang=${lang}`)).status()).toBe(200);
       const nav = page.locator('header nav.op-tabs');
       await expect(nav.locator('a')).toHaveText(lang === 'pl'
-        ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Stan katalogów światów']
-        : ['Game overview', 'Worlds', 'Nodes', 'Database', 'World directory status']);
+        ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Dzienniki diagnostyczne', 'Obsługa alertów', 'Wykresy zapytań ekonomicznych', 'Analityka i monitoring', 'Dane dzienne świata', 'Stan katalogów światów']
+        : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Diagnostic logs', 'Alert triage', 'Economy query charts', 'Analytics and monitoring', 'World daily', 'World directory status']);
       await expect(nav.locator('a').last()).toHaveAttribute('href', `/admin/${lang}/world-directories`);
       for (const op of operations) {
         await nav.locator(`a[href="/console/${op.path}?lang=${lang}"]`).click();

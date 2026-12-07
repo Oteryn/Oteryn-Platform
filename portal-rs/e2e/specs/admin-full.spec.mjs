@@ -228,11 +228,18 @@ for (const key of [...platformRoles, ...gameRoles]) {
       ['/admin/operations/flags', has('admin.flags.view')],
       ['/admin/operations/health', has('admin.health.view')],
       ['/admin/analytics', viewsAnalytics],
-      ['/console', Object.values(consolePermissions).some(has)],
+      ['/console', Object.values(consolePermissions).some(has) || has('game.analytics.read') || has('game.ops.logs.read')],
     ].filter(([, visible]) => visible).map(([href]) => href).sort();
     expect(await page.locator('main nav[data-panel=admin] a').evaluateAll(nodes =>
       nodes.map(node => node.getAttribute('href')).sort())).toEqual(adminNav);
     await expect(page.locator('main form:not([action$="/logout"]) button')).toHaveCount(managesRoles ? 5 : 0);
+    if (['game_analyst', 'game_security'].includes(key)) {
+      const landing = await page.request.get(`/console?lang=${lang}`, { maxRedirects: 0 });
+      expect(landing.headers().location).toBe(`/console/reports/gold_supply?lang=${lang}`);
+      await page.goto(`/console/analytics/query-charts?lang=${lang}`);
+      await page.locator('header a[href^="/console/reports/gold_supply"]').click();
+      await expect(page.locator('main a[href^="/console/reports/top_wealth"]')).toBeVisible();
+    }
     const canOpenReadConsole = {
       players: has('game.player.read') || has('support.tickets.manage'),
       audit: has('audit.view') || has('game.audit.read'),
@@ -273,9 +280,19 @@ for (const key of [...platformRoles, ...gameRoles]) {
       }
       if (allowed && path.startsWith('/console/')) {
         if (screen) {
-          await expect(page.locator('header nav.op-tabs a')).toHaveCount(
-            Object.values(consolePermissions).filter(has).length + (has('game.world.read') ? 1 : 0),
-          );
+          const tabs = page.locator('header nav.op-tabs a');
+          const extra = [
+            has('game.node.read') && has('game.ops.read'),
+            has('game.ops.logs.read'),
+            has('game.ops.read'),
+            has('game.analytics.read'),
+            has('game.ops.read') || has('game.ops.logs.read') || has('game.analytics.read'),
+            has('game.world.read'),
+            has('game.world.read'),
+          ];
+          await expect(tabs).toHaveCount(Object.values(consolePermissions).filter(has).length + extra.filter(Boolean).length);
+          await expect(tabs.filter({ hasText: lang === 'pl' ? 'Dane dzienne świata' : 'World daily' }))
+            .toHaveCount(has('game.world.read') ? 1 : 0);
           await expect(page.locator('main form[method=post]')).toHaveCount(0);
         }
         expect((await page.request.get(`${path}?agent=disconnected`)).status())
@@ -451,8 +468,9 @@ test('Game console selection, refresh and query refusal on all four pages', asyn
     await guestContext.close();
   }
   const titles = polish ? ['Pulpit', 'Światy', 'Węzły i hosty', 'Baza danych'] : ['Dashboard', 'Worlds', 'Nodes and hosts', 'Database'];
-  const navLabels = polish ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Stan katalogów światów']
-    : ['Game overview', 'Worlds', 'Nodes', 'Database', 'World directory status'];
+  const navLabels = polish
+    ? ['Przegląd gry', 'Światy', 'Węzły', 'Baza danych', 'Telemetria węzłów', 'Obsługa alertów', 'Analityka i monitoring', 'Dane dzienne świata', 'Stan katalogów światów']
+    : ['Game overview', 'Worlds', 'Nodes', 'Database', 'Node telemetry', 'Alert triage', 'Analytics and monitoring', 'World daily', 'World directory status'];
   const key = `console_${manager.id.replaceAll('-', '')}`;
   await staff.goto('/admin/roles');
   await roleAction(staff, 'create', {

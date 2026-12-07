@@ -349,7 +349,7 @@
     {
       "source": "templates/admin/alert_triage.html:21",
       "ordinal": 1,
-      "action": "/console/monitoring/alerts",
+      "action": "/console/monitoring/alerts?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -363,7 +363,7 @@
     {
       "source": "templates/admin/alert_triage.html:69",
       "ordinal": 1,
-      "action": "/console/monitoring/alerts/ack",
+      "action": "/console/monitoring/alerts/ack?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -378,7 +378,7 @@
     {
       "source": "templates/admin/alert_triage.html:87",
       "ordinal": 1,
-      "action": "/console/monitoring/alerts",
+      "action": "/console/monitoring/alerts?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -618,7 +618,7 @@
     {
       "source": "templates/admin/economy_query_charts.html:26",
       "ordinal": 1,
-      "action": "/console/analytics/query-charts",
+      "action": "/console/analytics/query-charts?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -1046,7 +1046,7 @@
     {
       "source": "templates/admin/log_search.html:22",
       "ordinal": 1,
-      "action": "/console/monitoring/logs",
+      "action": "/console/monitoring/logs?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -1145,7 +1145,7 @@
     {
       "source": "templates/admin/node_telemetry.html:41",
       "ordinal": 1,
-      "action": "/console/monitoring/nodes",
+      "action": "/console/monitoring/nodes?lang={{ lang }}",
       "actionVariants": [],
       "fields": [
         "_csrf",
@@ -6437,7 +6437,7 @@
       "route": "/console/analytics/query-charts",
       "sources": [
         {
-          "source": "crates/admin/src/console/economy_query_charts.rs:309",
+          "source": "crates/admin/src/console/economy_query_charts.rs:312",
           "handler": "submit::"
         }
       ]
@@ -6487,7 +6487,7 @@
       "route": "/console/dashboard",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:639",
+          "source": "crates/admin/src/console/mod.rs:634",
           "handler": "submit::"
         }
       ]
@@ -6497,7 +6497,7 @@
       "route": "/console/database",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:651",
+          "source": "crates/admin/src/console/mod.rs:646",
           "handler": "submit::"
         }
       ]
@@ -6597,7 +6597,7 @@
       "route": "/console/monitoring/alerts",
       "sources": [
         {
-          "source": "crates/admin/src/console/alert_triage.rs:14",
+          "source": "crates/admin/src/console/alert_triage.rs:20",
           "handler": "list::"
         }
       ]
@@ -6607,7 +6607,7 @@
       "route": "/console/monitoring/alerts/ack",
       "sources": [
         {
-          "source": "crates/admin/src/console/alert_triage.rs:15",
+          "source": "crates/admin/src/console/alert_triage.rs:21",
           "handler": "ack::"
         }
       ]
@@ -6617,7 +6617,7 @@
       "route": "/console/monitoring/logs",
       "sources": [
         {
-          "source": "crates/admin/src/console/log_search.rs:32",
+          "source": "crates/admin/src/console/log_search.rs:35",
           "handler": "submit::"
         }
       ]
@@ -6627,7 +6627,7 @@
       "route": "/console/monitoring/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/node_telemetry.rs:122",
+          "source": "crates/admin/src/console/node_telemetry.rs:146",
           "handler": "submit::"
         }
       ]
@@ -6637,7 +6637,7 @@
       "route": "/console/nodes",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:647",
+          "source": "crates/admin/src/console/mod.rs:642",
           "handler": "submit::"
         }
       ]
@@ -6647,7 +6647,7 @@
       "route": "/console/reports/{report}",
       "sources": [
         {
-          "source": "crates/admin/src/console/monitoring.rs:364",
+          "source": "crates/admin/src/console/monitoring.rs:370",
           "handler": "submit::"
         }
       ]
@@ -6657,7 +6657,7 @@
       "route": "/console/worlds",
       "sources": [
         {
-          "source": "crates/admin/src/console/mod.rs:643",
+          "source": "crates/admin/src/console/mod.rs:638",
           "handler": "submit::"
         }
       ]

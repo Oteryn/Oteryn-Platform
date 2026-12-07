@@ -39,6 +39,35 @@ class AuthorizationInventory(unittest.TestCase):
         self.assertEqual(routes["POST", "/internal/v2/coins/intents"], {"kind": "mtls"})
         self.assertNotIn(("GET", "/internal/v2/coins/intents"), routes)
 
+    def test_adm3_console_routes_declare_staff_grants_and_implicit_head(self):
+        _, permissions = role_catalog()
+        files = {
+            path: contents for path, contents in sources()
+            if path in {
+                f"crates/admin/src/console/{name}.rs"
+                for name in ("alert_triage", "economy_query_charts", "log_search", "node_telemetry", "world_daily")
+            }
+        }
+        rows = inventory(files, permissions)
+        registrations = {(row["path"], row["method"]): row["registrations"][0] for row in rows}
+        for path, grants in (
+            ("/console/monitoring/nodes", ["game.node.read", "game.ops.read"]),
+            ("/console/monitoring/logs", ["game.ops.logs.read"]),
+            ("/console/monitoring/logs.js", ["game.ops.logs.read"]),
+            ("/console/monitoring/alerts", ["game.ops.read"]),
+            ("/console/analytics/query-charts", ["game.analytics.read"]),
+            ("/console/worlds/daily", ["game.world.read"]),
+        ):
+            for method in ("GET", "HEAD"):
+                row = registrations[path, method]
+                self.assertEqual(row["guard"], {"kind": "staff", "all": ["admin.access", *grants]})
+                if method == "HEAD":
+                    self.assertEqual(row["implicitFrom"], "GET")
+        self.assertEqual(
+            registrations["/console/monitoring/alerts/ack", "POST"]["guard"],
+            {"kind": "staff", "all": ["admin.access", "game.ops.read", "game.ops.write"]},
+        )
+
     def test_listener_and_guard_are_independent(self):
         _, permissions = role_catalog()
         routes = {

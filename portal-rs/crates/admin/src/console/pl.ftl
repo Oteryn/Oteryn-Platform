@@ -474,3 +474,4 @@ adm3-f-raid-cancelled = Anulowany
 adm3-f-no-raids = Brak opublikowanych najazdów w tym okresie.
 adm3-f-unavailable = Dane dzienne świata są niedostępne.
 adm3-f-last-update = Ostatnia aktualizacja
+adm3-a-last-observation = Ostatnia zweryfikowana obserwacja węzła (UTC)

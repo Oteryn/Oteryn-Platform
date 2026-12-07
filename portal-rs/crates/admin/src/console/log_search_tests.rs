@@ -23,11 +23,16 @@ fn log_page() -> LogPage {
         state: "unavailable",
         last_update: None,
         rows: None,
+        expires_at: None,
     }
 }
 
 fn receipt(fixture: &Value, completed: OffsetDateTime) -> Result<Phase2Result, serde_json::Error> {
     Ok(Phase2Result::Succeeded {
+        owner: Box::new(control::commands::ReceiptOwner {
+            agent_id: "node-1".into(),
+            owner_epoch: 1,
+        }),
         target: serde_json::from_value(fixture["request"]["target"].clone())?,
         params: fixture["request"]["params"].clone(),
         value: fixture["result"].clone(),
@@ -76,9 +81,17 @@ async fn adm3_log_search_stays_within_redacted_result() -> TestResult {
     }
     let mut view = log_page();
     view.selected = "node:<scope>".into();
-    view.show_result(verified_tail(receipt(&valid, now)?, &scope, now), None);
+    view.show_result(
+        verified_tail(receipt(&valid, now)?, &scope, now),
+        Some(now + time::Duration::seconds(1)),
+    );
     let html = view.render()?;
     assert!(html.contains("<td>queue_full</td>"));
+    assert!(html.contains(r#"<time datetime="2026-11-05T12:00:00Z">"#));
+    assert!(html.contains(&format!(
+        r#"data-expires-at="{}""#,
+        (now + RECEIPT_FRESHNESS).unix_timestamp() * 1000
+    )));
     assert!(html.contains("<td>oteryn-game-server</td>"));
     assert!(html.contains("node:&#60;scope&#62;"));
     assert!(!html.contains("node:<scope>"));
@@ -166,6 +179,7 @@ impl Permissions for Grants {
 async fn adm3_log_wrong_role_cannot_read_or_submit_tail() -> TestResult {
     let pool =
         sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused@localhost/unused")?;
+    pool.close().await;
     let actor = CheckContext {
         account: Uuid::now_v7(),
         require_staff_mfa: true,
@@ -242,6 +256,23 @@ async fn postgres_log_tail_timestamp_is_actor_and_scope_bound() -> TestResult {
         )
         .await?;
     }
+    let channel = StoredChannel::with_phase2_test_config(
+        db.pool.clone(),
+        control::Phase2Allowlist::default(),
+    );
+    let response = routes(Console {
+        enabled: true,
+        permissions: Grants(Permission::GameOpsLogsRead),
+        pool: db.pool.clone(),
+        channel,
+    })
+    .layer(Extension(actor))
+    .oneshot(Request::get(format!("{PATH}?lang=en")).body(Body::empty())?)
+    .await?;
+    let body = to_bytes(response.into_body(), 32_768).await?;
+    let html = std::str::from_utf8(&body)?;
+    assert!(html.contains(r#"<time datetime="2026-11-05T12:00:00Z">"#));
+    assert!(!html.contains("id=\"log-lines\""));
     for selector in [Some(&scope), None] {
         let (sqlx::types::Json(saved), stamp) = last_verified(&db.pool, actor.account, selector)
             .await?

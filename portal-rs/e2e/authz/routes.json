@@ -10152,6 +10152,58 @@
     },
     {
       "listener": "public",
+      "path": "/console/analytics/query-charts",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/economy_query_charts.rs:312",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.analytics.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/analytics/query-charts",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/economy_query_charts.rs:312",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.analytics.read"
+            ]
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/analytics/query-charts",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/economy_query_charts.rs:312",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.analytics.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
       "path": "/console/dashboard",
       "method": "GET",
       "registrations": [
@@ -10249,6 +10301,218 @@
             "all": [
               "admin.access",
               "game.db.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/monitoring/alerts",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/alert_triage.rs:20",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.ops.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/monitoring/alerts",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/alert_triage.rs:20",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.ops.read"
+            ]
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/monitoring/alerts",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/alert_triage.rs:20",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.ops.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/monitoring/alerts/ack",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/alert_triage.rs:21",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.ops.read",
+              "game.ops.write"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/monitoring/logs",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/log_search.rs:35",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.ops.logs.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/monitoring/logs",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/log_search.rs:35",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.ops.logs.read"
+            ]
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/monitoring/logs",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/log_search.rs:35",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.ops.logs.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/monitoring/logs.js",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/log_search.rs:36",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.ops.logs.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/monitoring/logs.js",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/log_search.rs:36",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.ops.logs.read"
+            ]
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/monitoring/nodes",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/node_telemetry.rs:146",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.node.read",
+              "game.ops.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/monitoring/nodes",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/node_telemetry.rs:146",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.node.read",
+              "game.ops.read"
+            ]
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/monitoring/nodes",
+      "method": "POST",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/node_telemetry.rs:146",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.node.read",
+              "game.ops.read"
             ]
           }
         }
@@ -10355,6 +10619,41 @@
               "game.world.read"
             ]
           }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/worlds/daily",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/world_daily.rs:119",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.world.read"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/console/worlds/daily",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/admin/src/console/world_daily.rs:119",
+          "guard": {
+            "kind": "staff",
+            "all": [
+              "admin.access",
+              "game.world.read"
+            ]
+          },
+          "implicitFrom": "GET"
         }
       ]
     },

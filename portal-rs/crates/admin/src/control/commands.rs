@@ -77,6 +77,28 @@ pub(crate) struct Intent {
     pub rejected_by: Option<Uuid>,
 }
 
+const ALERT_ACK: &str = "ops.alerts.ack";
+const ALERT_LIST: &str = "ops.alerts.list";
+const ALERT_SOURCE: &str = "console.command.alert_source";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReceiptOwner {
+    pub agent_id: String,
+    pub owner_epoch: i64,
+}
+
+impl ReceiptOwner {
+    fn matches(&self, agent: &Agent) -> bool {
+        self.agent_id == agent.agent_id && self.owner_epoch == agent.owner_epoch
+    }
+}
+
+pub(crate) struct AlertSource {
+    pub request: Uuid,
+    pub owner: ReceiptOwner,
+    pub expires_at: OffsetDateTime,
+}
+
 #[derive(Clone)]
 pub(crate) struct Commands {
     pub pool: PgPool,
@@ -318,6 +340,106 @@ impl Commands {
             .await
     }
 
+    pub(crate) fn alert_owner_available(
+        &self,
+        op: &catalog::GameOperation,
+        agents: &[Agent],
+        target: &Target,
+        owner: &ReceiptOwner,
+    ) -> bool {
+        if op.name != ALERT_ACK || self.disabled_reason(op, agents, Some(target)).is_some() {
+            return false;
+        }
+        if catalog::global_alerts(op.name, target) {
+            return catalog::global_alerts_owner(agents, ALERT_LIST, Kind::Query)
+                .is_some_and(|agent| owner.matches(agent))
+                && catalog::global_alerts_owner(agents, op.name, Kind::Command)
+                    .is_some_and(|agent| owner.matches(agent));
+        }
+        agents
+            .iter()
+            .find(|agent| owner.matches(agent))
+            .is_some_and(|agent| {
+                Self::owner_available(
+                    op,
+                    std::slice::from_ref(agent),
+                    Some(target),
+                    self.agent_bindings.as_deref(),
+                )
+            })
+    }
+
+    async fn require_alert_owner(
+        &self,
+        tx: &mut Tx<'_>,
+        op: &catalog::GameOperation,
+        target: &Target,
+        owner: &ReceiptOwner,
+    ) -> Result<(), CommandError> {
+        ownership_lock(tx, true).await?;
+        let agents = self.store.current_channel_agents(&mut **tx).await?;
+        if !self.alert_owner_available(op, &agents, target, owner) {
+            return Err(CommandError::Unavailable("commands-agent-unavailable"));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn preview_alert(
+        &self,
+        context: CheckContext,
+        target: Target,
+        alert_id: &str,
+        source: AlertSource,
+    ) -> Result<Uuid, CommandError> {
+        let op = self.operation(ALERT_ACK)?;
+        let params = parse_params(op, &json!({"alert_id": alert_id}).to_string())?;
+        validate_target(op, &target, &params)?;
+
+        let mut tx = self.pool.begin().await?;
+        rbac::mutation_budget(&mut tx).await?;
+        let mut permissions = required_permissions(op)?;
+        permissions.push(Permission::GameOpsRead);
+        // The actor lock also serializes duplicate submissions of the same form.
+        rbac::authorize_mutation(&mut tx, &[], &self.authorizer(), context, &permissions).await?;
+        self.require_alert_owner(&mut tx, op, &target, &source.owner)
+            .await?;
+        if OffsetDateTime::now_utc() >= source.expires_at {
+            return Err(CommandError::Expired);
+        }
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "SELECT i.id FROM audit_log a
+             JOIN admin_control_command_intents i ON i.id=a.request_id AND i.requester=a.actor
+             WHERE a.actor=$1 AND a.action=$2 AND a.after->>'receipt'=$3
+                 AND i.operation=$4 AND i.params=$5
+             ORDER BY i.created_at, i.id LIMIT 1",
+        )
+        .bind(context.account)
+        .bind(ALERT_SOURCE)
+        .bind(source.request.to_string())
+        .bind(op.name)
+        .bind(&params)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(id) = existing {
+            tx.commit().await?;
+            return Ok(id);
+        }
+
+        let id = self
+            .insert_preview(&mut tx, context, op, &target, &params, None)
+            .await?;
+        command_audit(
+            &mut tx,
+            id,
+            context.account,
+            ALERT_SOURCE,
+            json!({"receipt": source.request, "owner": source.owner}),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
     async fn verified_world_revision(
         &self,
         context: CheckContext,
@@ -479,7 +601,6 @@ impl Commands {
         params: &Value,
         due_at: Option<OffsetDateTime>,
     ) -> Result<Uuid, CommandError> {
-        let id = Uuid::now_v7();
         rbac::authorize_mutation(
             tx,
             &[],
@@ -513,6 +634,20 @@ impl Commands {
         }
         self.require_drain_owner(tx, op, target).await?;
         self.check_live_agent(tx, op, target).await?;
+        self.insert_preview(tx, context, op, target, params, due_at)
+            .await
+    }
+
+    async fn insert_preview(
+        &self,
+        tx: &mut Tx<'_>,
+        context: CheckContext,
+        op: &catalog::GameOperation,
+        target: &Target,
+        params: &Value,
+        due_at: Option<OffsetDateTime>,
+    ) -> Result<Uuid, CommandError> {
+        let id = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO admin_control_command_intents (id,requester,operation,target,params)
             VALUES ($1,$2,$3,$4,$5)",
@@ -875,6 +1010,26 @@ impl Commands {
         validate_target(op, &intent.target.0, &intent.params)?;
         self.require_drain_owner(tx, op, &intent.target.0).await?;
         self.check_live_agent(tx, op, &intent.target.0).await?;
+        let alert_owner: Option<Json<ReceiptOwner>> = if op.name == ALERT_ACK {
+            sqlx::query_scalar(
+                "SELECT after->'owner' FROM audit_log
+                 WHERE request_id=$1 AND actor=$2 AND action=$3",
+            )
+            .bind(intent.id)
+            .bind(intent.requester)
+            .bind(ALERT_SOURCE)
+            .fetch_optional(&mut **tx)
+            .await?
+        } else {
+            None
+        };
+        if let Some(Json(owner)) = &alert_owner {
+            self.authorizer()
+                .check_subject_in(tx, intent.requester, Permission::GameOpsRead)
+                .await?;
+            self.require_alert_owner(tx, op, &intent.target.0, owner)
+                .await?;
+        }
         let Target {
             world_id,
             node_id,
@@ -935,6 +1090,11 @@ impl Commands {
             .await?;
         if request.request_id != id {
             return Err(Error::Conflict.into());
+        }
+        if let Some(Json(owner)) = alert_owner
+            && !catalog::global_alerts(op.name, &intent.target.0)
+        {
+            Store::bind_phase2_route(tx, &request, &owner.agent_id, owner.owner_epoch).await?;
         }
         let evidence = controls::Evidence {
             actor: controls::Actor {

@@ -11,6 +11,7 @@ use tower::ServiceExt;
 const WORLD: &str = "01934f10-7c02-7001-805b-3b1122334401";
 const OTHER_WORLD: &str = "01934f10-7c02-7001-805b-3b1122334402";
 const OBSERVED: i64 = 1_790_003_610;
+const COMPLETE_THROUGH: i64 = 1_790_003_620;
 
 fn config() -> Config {
     Config {
@@ -21,6 +22,14 @@ fn config() -> Config {
 }
 
 fn committed_fixture(resolve_raid: bool) -> Result<DailyView, Error> {
+    committed_fixture_with_watermark(resolve_raid, OBSERVED, OBSERVED)
+}
+
+fn committed_fixture_with_watermark(
+    resolve_raid: bool,
+    complete_through: i64,
+    watermark_observed: i64,
+) -> Result<DailyView, Error> {
     let golden = include_str!(
         "../../../../../docs/contracts/OTERYN_V2_WORLD_DAILY_FAMILY_CONTRACT_PROPOSAL.md"
     )
@@ -52,8 +61,8 @@ fn committed_fixture(resolve_raid: bool) -> Result<DailyView, Error> {
         &snapshot.daily[0],
         &names,
         "Fixture World".to_owned(),
-        OBSERVED,
-        OBSERVED,
+        complete_through,
+        watermark_observed,
         OBSERVED,
     )
 }
@@ -81,6 +90,7 @@ async fn adm3_world_daily_renders_committed_raid_and_boost_fixture() {
             &config,
             config.selection(None),
             Ok(Availability::qualify(daily.clone(), OBSERVED)),
+            vec![],
         )
         .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -109,25 +119,46 @@ async fn adm3_world_daily_renders_committed_raid_and_boost_fixture() {
 #[tokio::test]
 async fn adm3_world_daily_refuses_stale_or_unqualified_content() {
     let config = config();
-    let daily = committed_fixture(true).unwrap();
+    let current = committed_fixture(true).unwrap();
+    let fixture = include_str!(
+        "../../../../../docs/contracts/OTERYN_V2_WORLD_DAILY_FAMILY_CONTRACT_PROPOSAL.md"
+    );
+    let watermark = fixture
+        .lines()
+        .find(|line| {
+            line.contains(
+                r#""family":"world_daily","projection_epoch":"2","complete_through":"1790003620""#,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(watermark).unwrap()["complete_through"],
+        COMPLETE_THROUGH.to_string()
+    );
+    let daily =
+        committed_fixture_with_watermark(true, COMPLETE_THROUGH, COMPLETE_THROUGH + 3).unwrap();
     for (outcome, last_update) in [
         (
-            Ok(Availability::qualify(daily.clone(), OBSERVED + 30)),
+            Ok(Availability::qualify(daily, COMPLETE_THROUGH + 30)),
             true,
         ),
-        (Ok(Availability::qualify(daily, OBSERVED - 2)), false),
+        (Ok(Availability::qualify(current, OBSERVED - 2)), false),
         (
             committed_fixture(false).map(|view| Availability::qualify(view, OBSERVED)),
             false,
         ),
         (Err(Error::Unavailable), false),
     ] {
-        let response = render("en", &config, config.selection(None), outcome).unwrap();
+        let response = render("en", &config, config.selection(None), outcome, vec![]).unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let html = body(response).await;
         assert!(html.contains("World daily data is unavailable."));
         assert_eq!(html.contains("Last update"), last_update);
-        assert_eq!(html.contains(&timestamp(OBSERVED).unwrap()), last_update);
+        assert_eq!(
+            html.contains(&timestamp(COMPLETE_THROUGH).unwrap()),
+            last_update
+        );
+        assert!(!html.contains(&timestamp(OBSERVED).unwrap()));
         for value in [
             "Fixture World",
             "Ferumbras",

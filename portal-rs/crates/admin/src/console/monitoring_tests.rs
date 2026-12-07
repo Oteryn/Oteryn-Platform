@@ -26,7 +26,7 @@ fn report_i18n_keys_have_parity_and_resolve() -> TestResult {
         resource
             .lines()
             .filter_map(|line| line.split_once(" =").map(|(key, _)| key))
-            .filter(|key| key.starts_with("report-"))
+            .filter(|key| key.starts_with("report-") || key.starts_with("adm3-"))
             .collect()
     }
     let en = keys(include_str!("en.ftl"));
@@ -439,6 +439,50 @@ async fn postgres_report_unscoped_alert_delivery_view_audit_and_handover() -> Te
     .fetch_one(&db.pool)
     .await?;
     assert_eq!(count, 2);
+
+    let triage = super::super::alert_triage::routes(Console {
+        enabled: true,
+        pool: db.pool.clone(),
+        channel: channel.clone(),
+        permissions: ReportGrants(Permission::GameOpsRead),
+    })
+    .layer(axum::middleware::from_fn_with_state(
+        oteryn_web::session::SessionLayer::new(db.pool.clone()),
+        oteryn_web::session::middleware,
+    ))
+    .layer(Extension(actor));
+    let response = triage
+        .oneshot(Request::get("/console/monitoring/alerts?lang=en").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let listed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log
+         WHERE actor=$1 AND action='console.viewed' AND target='adm3-c-alert-scopes'",
+    )
+    .bind(actor.account)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(listed, 1);
+
+    let disabled = super::super::alert_triage::routes(Console {
+        enabled: true,
+        pool: db.pool.clone(),
+        channel: StoredChannel::with_phase2_test_config(
+            db.pool.clone(),
+            control::Phase2Allowlist::default(),
+        ),
+        permissions: ReportGrants(Permission::GameOpsRead),
+    })
+    .layer(Extension(actor));
+    let response = disabled
+        .oneshot(Request::get("/console/monitoring/alerts?lang=en").body(Body::empty())?)
+        .await?;
+    let body = to_bytes(response.into_body(), 100_000).await?;
+    let html = std::str::from_utf8(&body)?;
+    assert!(html.contains(">Unavailable<"));
+    assert!(html.contains("<time datetime="));
+    assert!(!html.contains("name=\"continuation\""));
+    assert!(!html.contains("<table"));
 
     let node_binding = crate::control_http::AgentBinding {
         agent_id: "node-worker".into(),

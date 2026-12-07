@@ -23,7 +23,7 @@
     {% endfor %}
   </nav>
   {% if let Some(token) = csrf %}
-  <form class="op-card op-stack" method="post" action="/console/analytics/query-charts">
+  <form class="op-card op-stack" method="post" action="/console/analytics/query-charts?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ token }}">
     <input type="hidden" name="lang" value="{{ lang }}">
     <input type="hidden" name="query" value="{{ query }}">

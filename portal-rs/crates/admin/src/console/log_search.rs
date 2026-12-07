@@ -1,5 +1,8 @@
 //! Scoped tails over the signed phase-2 query channel.
-use super::{monitoring::Phase2Result, *};
+use super::{
+    monitoring::{Phase2Result, RECEIPT_FRESHNESS, receipt_fresh},
+    *,
+};
 use crate::control::{self, Target};
 use axum::extract::DefaultBodyLimit;
 use serde_json::{Value, json};
@@ -171,6 +174,7 @@ struct LogPage {
     state: &'static str,
     last_update: Option<String>,
     rows: Option<Vec<Vec<String>>>,
+    expires_at: Option<i64>,
 }
 
 impl LogPage {
@@ -183,15 +187,21 @@ impl LogPage {
         result: Result<VerifiedTail, &'static str>,
         last: Option<OffsetDateTime>,
     ) {
+        self.expires_at = None;
         let last = match result {
             Ok(tail) => {
-                self.state = if tail.rows.is_some() {
-                    "fresh"
-                } else {
-                    "unavailable"
-                };
                 self.rows = tail.rows;
-                last.max(Some(tail.completed))
+                if self.rows.is_some() {
+                    self.state = "fresh";
+                    self.expires_at = i64::try_from(
+                        (tail.completed + RECEIPT_FRESHNESS).unix_timestamp_nanos() / 1_000_000,
+                    )
+                    .ok();
+                    Some(tail.completed)
+                } else {
+                    self.state = "unavailable";
+                    last.max(Some(tail.completed))
+                }
             }
             Err(state) => {
                 self.state = state;
@@ -199,7 +209,8 @@ impl LogPage {
                 last
             }
         };
-        self.last_update = last.and_then(|at| at.format(&Rfc3339).ok());
+        self.last_update =
+            last.and_then(|at| at.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok());
     }
 
     fn has_selected_target(&self) -> bool {
@@ -242,7 +253,7 @@ fn verified_tail(
     {
         return Err("unavailable");
     }
-    let rows = (now - completed < time::Duration::minutes(1)).then(|| {
+    let rows = receipt_fresh(completed, now).then(|| {
         value["lines"]
             .as_array()
             .into_iter()
@@ -328,6 +339,7 @@ async fn page<P: Permissions>(
         state: "unavailable",
         last_update: None,
         rows: None,
+        expires_at: None,
     };
     let enabled = console.channel.phase2_enabled(OPERATION);
     if enabled && let Ok(targets) = console.channel.phase2_targets(OPERATION).await {
@@ -343,6 +355,14 @@ async fn page<P: Permissions>(
             .collect();
         view.targets.sort_unstable();
         view.targets.dedup();
+        record_console_inventory(
+            &console.pool,
+            actor,
+            "adm3-b-log-targets",
+            view.targets.len(),
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
         if !view.targets.is_empty()
             && let Some(Extension(session)) = session
         {
@@ -358,13 +378,10 @@ async fn page<P: Permissions>(
         .map(target)
         .transpose()
         .map_err(IntoResponse::into_response)?;
-    let previous = if enabled || scope.is_some() {
-        last_verified(&console.pool, actor.account, scope.as_ref())
-            .await
-            .map_err(|_| Error::Unavailable.into_response())?
-    } else {
-        None
-    };
+    let previous = last_verified(&console.pool, actor.account, scope.as_ref())
+        .await
+        .ok()
+        .flatten();
     if let Some(scope) = scope {
         let last = previous.map(|(_, completed)| completed);
         let mut result = Err("unavailable");

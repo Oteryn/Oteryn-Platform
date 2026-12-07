@@ -12,6 +12,10 @@ fn receipt(target: Target, completed: OffsetDateTime) -> Result<Phase2Result, se
         "../control/fixtures/admin-control-v1/vectors/phase-2/ops.alerts.list-valid.json"
     ))?;
     Ok(Phase2Result::Succeeded {
+        owner: Box::new(control::commands::ReceiptOwner {
+            agent_id: "node-1".into(),
+            owner_epoch: 1,
+        }),
         target,
         completed,
         params: vector["request"]["params"].clone(),
@@ -22,24 +26,29 @@ fn receipt(target: Target, completed: OffsetDateTime) -> Result<Phase2Result, se
 #[test]
 fn adm3_alert_cursor_is_bound_to_scope() -> TestResult {
     let world = scope("world:world-1")?;
-    let make_receipt = || {
-        let mut result = receipt(world.clone(), OffsetDateTime::UNIX_EPOCH)?;
+    let now = OffsetDateTime::UNIX_EPOCH + time::Duration::hours(1);
+    let make_receipt = |completed| {
+        let mut result = receipt(world.clone(), completed)?;
         if let Phase2Result::Succeeded { value, .. } = &mut result {
             value["next_cursor"] = json!("opaque-cursor");
         }
         Ok::<_, serde_json::Error>(result)
     };
     assert_eq!(
-        continuation(&world, make_receipt()?)?,
+        continuation(&world, make_receipt(now)?, now)?,
         json!({"limit": 10, "cursor": "opaque-cursor"})
     );
     for changed in ["global", "world:world-2", "node:world-1"] {
         assert!(matches!(
-            continuation(&scope(changed)?, make_receipt()?),
+            continuation(&scope(changed)?, make_receipt(now)?, now),
             Err(Error::Invalid)
         ));
     }
-    assert!(continuation(&world, Phase2Result::Refused).is_err());
+    assert!(continuation(&world, Phase2Result::Refused, now).is_err());
+    assert!(matches!(
+        continuation(&world, make_receipt(now - RECEIPT_FRESHNESS)?, now),
+        Err(Error::Unavailable)
+    ));
     Ok(())
 }
 
@@ -68,9 +77,10 @@ fn actor() -> CheckContext {
     }
 }
 
-fn router(permissions: Grants, actor: CheckContext) -> Result<Router, sqlx::Error> {
+async fn router(permissions: Grants, actor: CheckContext) -> Result<Router, sqlx::Error> {
     let pool =
         sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://unused@localhost/unused")?;
+    pool.close().await;
     let channel =
         StoredChannel::with_phase2_test_config(pool.clone(), control::Phase2Allowlist::default());
     Ok(routes(Console {
@@ -99,7 +109,8 @@ async fn adm3_alert_ack_requires_grant_and_verified_receipt() -> TestResult {
         Err(Error::Denied)
     ));
     authorize_ack(&writer, actor, op).await?;
-    let missing_csrf = router(writer, actor)?
+    let missing_csrf = router(writer, actor)
+        .await?
         .oneshot(
             Request::post(format!("{PATH}/ack"))
                 .header("content-type", "application/x-www-form-urlencoded")
@@ -113,20 +124,22 @@ async fn adm3_alert_ack_requires_grant_and_verified_receipt() -> TestResult {
 
     let now = OffsetDateTime::UNIX_EPOCH;
     let node = scope("node:node-1")?;
+    let request = Uuid::now_v7();
     assert_eq!(
-        ack_target(receipt(node.clone(), now)?, "alert-1", now)?,
+        ack_target(request, receipt(node.clone(), now)?, "alert-1", now)?.0,
         node
     );
     assert!(matches!(
-        ack_target(Phase2Result::Refused, "alert-1", now),
+        ack_target(request, Phase2Result::Refused, "alert-1", now),
         Err(Error::Unavailable)
     ));
     assert!(matches!(
-        ack_target(receipt(node.clone(), now)?, "changed", now),
+        ack_target(request, receipt(node.clone(), now)?, "changed", now),
         Err(Error::Invalid)
     ));
     assert!(matches!(
         ack_target(
+            request,
             receipt(node, now)?,
             "alert-1",
             now + time::Duration::minutes(1)
@@ -197,15 +210,34 @@ async fn adm3_alert_list_outage_preserves_last_update() -> TestResult {
             .updated
             .is_none()
     );
-    let denied = router(Grants(&[Permission::GameAnalyticsRead]), actor())?
+    let denied = router(Grants(&[Permission::GameAnalyticsRead]), actor())
+        .await?
         .oneshot(Request::get(PATH).body(Body::empty())?)
         .await?;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    let initial = router(Grants(&[Permission::GameOpsRead]), actor())?
+    let initial = router(Grants(&[Permission::GameOpsRead]), actor())
+        .await?
         .oneshot(Request::get(format!("{PATH}?lang=en")).body(Body::empty())?)
         .await?;
     assert_eq!(initial.status(), StatusCode::OK);
     let html = to_bytes(initial.into_body(), 128 * 1024).await?;
     assert!(std::str::from_utf8(&html)?.contains(&text("en", "unavailable")));
+    Ok(())
+}
+
+#[test]
+fn adm3_alert_outage_redirects_keep_the_scoped_history_selector() -> TestResult {
+    let request = Uuid::now_v7();
+    let response = match unavailable_redirect("pl", Some(request), Some("node:a&b")) {
+        Ok(response) => response,
+        Err(_) => return Err("outage redirect failed".into()),
+    };
+    let url = response.headers()[axum::http::header::LOCATION].to_str()?;
+    let (_, query) = url.split_once('?').ok_or("missing query string")?;
+    let select: SelectionQuery = serde_urlencoded::from_str(query)?;
+    assert!(select.unavailable);
+    assert_eq!(select.request, Some(request));
+    assert_eq!(select.scope.as_deref(), Some("node:a&b"));
+    assert_eq!(select.lang.as_deref(), Some("pl"));
     Ok(())
 }

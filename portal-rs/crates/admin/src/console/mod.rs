@@ -544,7 +544,7 @@ pub(crate) fn command_view_test_routes(service: crate::control::commands::Comman
     )
 }
 
-async fn navigation<P: Permissions>(
+async fn section_navigation<P: Permissions>(
     permissions: &P,
     context: CheckContext,
     language: &str,
@@ -561,19 +561,39 @@ async fn navigation<P: Permissions>(
             },
         );
     }
+    registry.links(Panel::Gm, language, |_| true)
+}
+
+async fn navigation<P: Permissions>(
+    permissions: &P,
+    context: CheckContext,
+    language: &str,
+) -> Vec<panels::Link> {
+    let mut links = section_navigation(permissions, context, language).await;
+    links.extend(node_telemetry::link(permissions, context, language).await);
+    links.extend(log_search::link(permissions, context, language).await);
+    links.extend(alert_triage::link(permissions, context, language).await);
     if permissions
         .check_report(context, economy_query_charts::PERMISSION)
         .await
         .is_ok()
     {
-        let mut links = registry.links(Panel::Gm, language, |_| true);
         links.push(panels::Link {
             label: text(language, "adm3-d-title"),
             url: format!("{}?lang={language}", economy_query_charts::PATH),
         });
-        return links;
     }
-    registry.links(Panel::Gm, language, |_| true)
+    if let Some(link) = monitoring::links(permissions, context, language)
+        .await
+        .into_iter()
+        .next()
+    {
+        links.push(panels::Link {
+            label: text(language, "report-navigation"),
+            ..link
+        });
+    }
+    world_daily::with_link(links, permissions, context, language).await
 }
 
 async fn landing<P: Permissions, C: Channel>(
@@ -588,37 +608,12 @@ async fn landing<P: Permissions, C: Channel>(
     }
     q.validate()?;
     s.permissions.navigation(context).await?;
-    let links = navigation(
-        &s.permissions,
-        context,
-        lang(&headers, chrome.as_deref(), &q),
-    )
-    .await;
-    let links = world_daily::with_link(
-        links,
-        &s.permissions,
-        context,
-        lang(&headers, chrome.as_deref(), &q),
-    )
-    .await;
+    let language = lang(&headers, chrome.as_deref(), &q);
+    let links = section_navigation(&s.permissions, context, language).await;
     if links.is_empty()
-        && let Some(logs) = log_search::link(
-            &s.permissions,
-            context,
-            lang(&headers, chrome.as_deref(), &q),
-        )
-        .await
-    {
-        return Ok(Redirect::to(&logs.url).into_response());
-    }
-    if links.is_empty()
-        && let Some(report) = monitoring::links(
-            &s.permissions,
-            context,
-            lang(&headers, chrome.as_deref(), &q),
-        )
-        .await
-        .first()
+        && let Some(report) = monitoring::links(&s.permissions, context, language)
+            .await
+            .first()
     {
         return Ok(Redirect::to(&report.url).into_response());
     }
@@ -755,6 +750,26 @@ pub(super) async fn record_console_view(
     .await?;
     Ok(tx.commit().await?)
 }
+async fn record_console_inventory(
+    pool: &PgPool,
+    actor: CheckContext,
+    view: &str,
+    count: usize,
+) -> Result<(), Error> {
+    if count != 0 {
+        record_console_view(
+            pool,
+            actor,
+            Uuid::now_v7(),
+            view,
+            serde_json::json!({ "selector_count": count }),
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    }
+    Ok(())
+}
+
 fn connected(view: &AgentView, op: Operation, now: SystemTime) -> bool {
     view.owner_epoch > 0
         && view.current_owner
@@ -1020,9 +1035,6 @@ async fn render<P: Permissions, C: Channel>(
         }
     }
     let mut nav = navigation(&s.permissions, context, language).await;
-    if let Some(link) = node_telemetry::link(&s.permissions, context, language).await {
-        nav.push(link);
-    }
     if crate::control::Config::from_env().enabled
         && (s
             .permissions
@@ -1055,24 +1067,11 @@ async fn render<P: Permissions, C: Channel>(
             label: text(language, "commands-title"),
         });
     }
-    nav.extend(log_search::link(&s.permissions, context, language).await);
-    nav.extend(alert_triage::link(&s.permissions, context, language).await);
-    if let Some(link) = monitoring::links(&s.permissions, context, language)
-        .await
-        .into_iter()
-        .next()
-    {
-        nav.push(panels::Link {
-            label: text(language, "report-navigation"),
-            ..link
-        });
-    }
     if s.permissions
         .check(context, Operation::Worlds)
         .await
         .is_ok()
     {
-        nav.push(world_daily::link(language));
         nav.push(panels::Link {
             url: format!("/admin/{language}/world-directories"),
             label: text(language, "world-directories"),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::control;
 use axum::{
     body::{Body, to_bytes},
     http::Request,
@@ -241,5 +242,137 @@ async fn adm3_named_economy_charts_require_analytics_role() -> TestResult {
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn adm3_named_chart_redirect_preserves_admission_refusal() -> TestResult {
+    let url = "/console/analytics/query-charts?lang=pl&query=gold_supply";
+    let response = match submission_redirect(url, Err(Error::Unavailable)) {
+        Ok(response) => response,
+        Err(_) => return Err("admission refusal lost the chart redirect".into()),
+    };
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response.headers()[axum::http::header::LOCATION].to_str()?;
+    assert_eq!(location, format!("{url}&unavailable=true"));
+    let (_, query) = location.split_once('?').ok_or("missing selection")?;
+    let selection: ChartSelection = serde_urlencoded::from_str(query)?;
+    assert!(selection.unavailable);
+    assert!(selection.request.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn postgres_adm3_chart_outage_retains_only_the_audited_watermark() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = crate::console::tests::Db::new()
+        .await
+        .ok_or("PostgreSQL required")?;
+    let query = Analytics::GoldSupply;
+    let fixture = fixture(query, true)?;
+    let target: Target = serde_json::from_value(fixture["request"]["target"].clone())?;
+    let params = fixture["request"]["params"].clone();
+    let watermark = fixture["result"]["watermark"]
+        .as_str()
+        .ok_or("fixture watermark")?;
+    let completed = fixture_time();
+    let actor = CheckContext {
+        account: Uuid::now_v7(),
+        require_staff_mfa: true,
+        mfa_verified: true,
+        session_proof: None,
+    };
+    let id = Uuid::now_v7();
+    let store = control::Store::new(db.pool.clone(), control::Config { enabled: true });
+    store
+        .register_agent(&control::AgentHello {
+            agent_id: "former-chart-owner".into(),
+            build: "fixture".into(),
+            catalog_digest: vec![1; 32],
+            owner_epoch: 1,
+            served_worlds: vec![target_world(&target)?],
+            served_nodes: vec![],
+            advertised_operations: vec![control::AdvertisedOperation {
+                operation: OPERATION.into(),
+                operation_version: 1,
+                kind: control::Kind::Query,
+            }],
+        })
+        .await?;
+    // Seed the historical state left by receipt intake and the original chart view.
+    sqlx::query(
+        "INSERT INTO admin_control_requests (
+            request_id,admin_operation_id,operation,operation_version,kind,target,params,
+            params_digest,dry_run,risk_class,actor,reason,approvals,issued_at,expires_at,
+            nonce,signer_key_id,canonical_envelope,signature,status,agent_id,delivered_at)
+         VALUES ($1,$1,$2,1,'query',$3,$4,$5,false,'R0',$6,'{}','[]',$7,$8,$9,
+                 'fixture',$10,$11,'succeeded','former-chart-owner',$7)",
+    )
+    .bind(id)
+    .bind(OPERATION)
+    .bind(sqlx::types::Json(&target))
+    .bind(&params)
+    .bind(vec![0u8; 32])
+    .bind(actor.account)
+    .bind(completed - time::Duration::seconds(30))
+    .bind(completed + time::Duration::seconds(30))
+    .bind(vec![0u8; 16])
+    .bind(vec![0u8; 1])
+    .bind(vec![0u8; 64])
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO admin_control_results (request_id,agent_id,status,payload)
+         VALUES ($1,'former-chart-owner','succeeded',$2)",
+    )
+    .bind(id)
+    .bind(json!({"completed_at": completed.format(&Rfc3339)?, "result": fixture["result"]}))
+    .execute(&db.pool)
+    .await?;
+    record_console_view(&db.pool, actor, id, query.id(), json!(target)).await?;
+
+    sqlx::query(
+        "UPDATE admin_control_agents SET last_seen_at=clock_timestamp()-interval '1 minute'
+         WHERE agent_id='former-chart-owner'",
+    )
+    .execute(&db.pool)
+    .await?;
+    let channel = StoredChannel::with_phase2_test_config(
+        db.pool.clone(),
+        control::Phase2Allowlist::new(vec![OPERATION.into()])?,
+    );
+    for (viewer, query, expected) in [
+        (actor, query, true),
+        (
+            CheckContext {
+                account: Uuid::now_v7(),
+                ..actor
+            },
+            query,
+            false,
+        ),
+        (actor, Analytics::GoldSourcesSinks, false),
+    ] {
+        let response = routes(Console {
+            pool: db.pool.clone(),
+            channel: channel.clone(),
+            enabled: true,
+            permissions: Grant(PERMISSION),
+        })
+        .layer(Extension(viewer))
+        .oneshot(
+            Request::get(format!("{PATH}?lang=en&query={}&request={id}", query.id()))
+                .body(Body::empty())?,
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 128 * 1024).await?;
+        let html = std::str::from_utf8(&body)?;
+        assert_eq!(html.contains(watermark), expected);
+        assert!(html.contains(">Unavailable<"));
+        assert!(!html.contains("<meter "));
+        assert!(!html.contains("9007199254740992"));
+    }
+    db.close().await;
     Ok(())
 }

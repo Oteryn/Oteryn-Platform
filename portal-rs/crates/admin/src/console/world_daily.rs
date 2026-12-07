@@ -146,7 +146,8 @@ async fn page<P: Permissions>(
         Some(world) => view::read_availability(&state.pool, &state.config, world, lang).await,
         None => Err(Error::Unavailable),
     };
-    render(lang, &state.config, world, outcome)
+    let nav = navigation(&state.permissions, context, lang).await;
+    render(lang, &state.config, world, outcome, nav)
 }
 
 #[derive(Template)]
@@ -156,6 +157,7 @@ async fn page<P: Permissions>(
 )]
 struct Page<'a> {
     lang: &'static str,
+    nav: Vec<panels::Link>,
     worlds: &'a BTreeSet<Uuid>,
     world: Option<Uuid>,
     daily: Option<DailyView>,
@@ -192,6 +194,7 @@ fn render(
     config: &Config,
     world: Option<Uuid>,
     outcome: Result<Availability, Error>,
+    nav: Vec<panels::Link>,
 ) -> Result<Response, super::Error> {
     let (status, daily, last_update) = match outcome {
         Ok(Availability::Current(view)) => (StatusCode::OK, Some(view), None),
@@ -204,6 +207,7 @@ fn render(
     };
     let html = Page {
         lang,
+        nav,
         worlds: &config.worlds,
         world,
         daily,

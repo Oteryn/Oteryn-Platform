@@ -262,14 +262,14 @@ fn adm3_economy_chart_preserves_low_n_and_incomplete() -> Result<(), askama::Err
         policy: String::new(),
         groups: vec![circulation, market, store, purchased, stale],
     }
-    .render_with_charts()?;
-    let charts = html.split_once("<details").unwrap().1;
+    .render()?;
+    let charts = html.as_str();
     let row = |key: &str| {
-        let (_, after) = charts.split_once(&format!("<dt>{key}</dt>")).unwrap();
-        after.split_once("</dd>").unwrap().0
+        let (_, after) = charts.split_once(&format!("<td>{key}</td>")).unwrap();
+        after.split_once("</tr>").unwrap().0
     };
     let low_n = row("oteryn:item.tibia.i3725");
-    assert!(low_n.contains("low-n (below five)"));
+    assert_eq!(low_n.matches("low-n (below five)").count(), 1);
     assert!(low_n.contains(r#"max="20600" value="4500""#));
     assert!(row("depot").contains("coverage not yet delivered by Game"));
     assert!(!row("depot").contains("<meter"));

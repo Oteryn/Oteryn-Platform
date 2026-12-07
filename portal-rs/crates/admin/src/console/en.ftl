@@ -472,3 +472,4 @@ adm3-f-raid-cancelled = Cancelled
 adm3-f-no-raids = No published raid occurrences in this interval.
 adm3-f-unavailable = World daily data is unavailable.
 adm3-f-last-update = Last update
+adm3-a-last-observation = Last verified node observation (UTC)

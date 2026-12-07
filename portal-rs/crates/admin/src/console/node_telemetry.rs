@@ -1,11 +1,14 @@
 //! Node resources and samples from the signed Game channel.
-use super::{monitoring::Phase2Result, *};
+use super::{
+    monitoring::{Phase2Result, receipt_fresh},
+    *,
+};
 use crate::control::{self, commands as intents};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const PATH: &str = "/console/monitoring/nodes";
-const SERIES: &str = "ops.metrics.series";
+pub(super) const SERIES: &str = "ops.metrics.series";
 const DRAIN: &str = "node.drain";
 const METRICS: &[&str] = &[
     "tick_time_ms",
@@ -24,6 +27,8 @@ struct NodeSelection {
     lang: Option<String>,
     node: Option<String>,
     request: Option<Uuid>,
+    #[serde(default)]
+    unavailable: bool,
 }
 
 #[derive(Deserialize)]
@@ -52,8 +57,9 @@ struct NodePage {
     state: &'static str,
     metric: Option<String>,
     points: Vec<Point>,
-    fields: Vec<(String, String)>,
+    fields: Vec<ResourceField>,
     updated: Option<String>,
+    series_updated: Option<String>,
 }
 
 impl NodePage {
@@ -67,6 +73,24 @@ impl NodePage {
 
     fn metrics(&self) -> &'static [&'static str] {
         METRICS
+    }
+
+    fn apply_series(
+        &mut self,
+        metric: &str,
+        points: Vec<Point>,
+        completed: OffsetDateTime,
+        now: OffsetDateTime,
+    ) {
+        self.state = series_state(&points, completed, now);
+        self.series_updated = completed
+            .to_offset(time::UtcOffset::UTC)
+            .format(&Rfc3339)
+            .ok();
+        if receipt_fresh(completed, now) {
+            self.metric = Some(metric.to_owned());
+            self.points = points;
+        }
     }
 }
 
@@ -88,18 +112,18 @@ fn series_points(metric: &str, result: &Value) -> Option<Vec<Point>> {
         .map(|point| {
             let at = OffsetDateTime::parse(point["at"].as_str()?, &Rfc3339).ok()?;
             Some(Point {
-                at: at.format(&Rfc3339).ok()?,
-                value: point.get("value")?.as_number().map(ToString::to_string),
+                at: at.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok()?,
+                value: point["value"].as_number().map(ToString::to_string),
             })
         })
         .collect()
 }
 
+pub(super) const GRANTS: [Permission; 2] = [Permission::GameNodeRead, Permission::GameOpsRead];
+
 async fn authorize<P: Permissions>(permissions: &P, actor: CheckContext) -> Result<(), Error> {
     permissions.check(actor, Operation::Node).await?;
-    permissions
-        .check_report(actor, Permission::GameOpsRead)
-        .await
+    permissions.check_report(actor, GRANTS[1]).await
 }
 
 pub(super) async fn link<P: Permissions>(
@@ -169,18 +193,45 @@ async fn drain_link<P: Permissions>(
     topology_url(lang, node, &owner.agent_id)
 }
 
+fn point_time(point: &Point) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(&point.at, &Rfc3339).ok()
+}
+
+fn current_sample(points: &[Point], now: OffsetDateTime) -> Option<(&str, OffsetDateTime)> {
+    let (point, at) = points
+        .iter()
+        .filter_map(|point| Some((point, point_time(point)?)))
+        .max_by_key(|(_, at)| *at)?;
+    receipt_fresh(at, now).then_some((point.value.as_deref()?, at))
+}
+
+fn series_state(points: &[Point], completed: OffsetDateTime, now: OffsetDateTime) -> &'static str {
+    if !receipt_fresh(completed, now) {
+        "stale"
+    } else if points.iter().any(|point| {
+        point.value.is_some() && point_time(point).is_some_and(|at| receipt_fresh(at, now))
+    }) {
+        "fresh"
+    } else if points.iter().any(|point| point.value.is_some()) {
+        "stale"
+    } else {
+        "unavailable"
+    }
+}
+
+type ResourceField = (String, String, Option<String>);
+
 fn resources(
     lang: &str,
     record: Option<&Record>,
     topology_at: Option<OffsetDateTime>,
     last_verified: Option<OffsetDateTime>,
     series: Option<(&str, &[Point], OffsetDateTime)>,
-) -> (Vec<(String, String)>, Option<String>) {
-    let updated = topology_at
-        .into_iter()
-        .chain(series.map(|(_, _, at)| at))
-        .chain(last_verified)
-        .max()
+    now: OffsetDateTime,
+) -> (Vec<ResourceField>, Option<String>) {
+    let updated = last_verified
+        .max(topology_at)
+        .max(series.map(|(_, _, at)| at))
         .and_then(|at| at.format(&Rfc3339).ok());
     let topology_value = |key| {
         record?
@@ -199,23 +250,26 @@ fn resources(
     ]
     .into_iter()
     .map(|(metric, label)| {
-        let value = if let Some((_, points, _)) = series.filter(|(name, _, _)| *name == metric) {
-            points
-                .iter()
-                .max_by_key(|point| OffsetDateTime::parse(&point.at, &Rfc3339).ok())
-                .and_then(|point| point.value.clone())
+        let sample = if let Some((_, points, completed)) =
+            series.filter(|(name, _, _)| *name == metric)
+        {
+            receipt_fresh(completed, now)
+                .then(|| current_sample(points, now))
+                .flatten()
         } else {
-            topology_value(label)
-                .filter(|value| {
+            topology_at
+                .filter(|at| receipt_fresh(*at, now))
+                .zip(topology_value(label).filter(|value| {
                     label != "cpu"
                         || value.parse::<f64>().ok() != Some(0.0)
                         || (topology_value("memory").is_some() && topology_value("build").is_some())
-                })
-                .map(str::to_owned)
+                }))
+                .map(|(at, value)| (value, at))
         };
         (
             text(lang, &format!("report-value-{}", metric.replace('_', "-"))),
-            value.unwrap_or_else(|| text(lang, "unavailable")),
+            sample.map_or_else(|| text(lang, "unavailable"), |(value, _)| value.to_owned()),
+            sample.and_then(|(_, at)| at.format(&Rfc3339).ok()),
         )
     })
     .collect();
@@ -255,6 +309,13 @@ async fn page<P: Permissions>(
         .iter()
         .flat_map(|agent| agent.served_nodes.iter())
         .collect();
+    record_console_inventory(
+        &console.pool,
+        actor,
+        "adm3-a-node-inventory",
+        node_ids.len(),
+    )
+    .await?;
     let nodes = node_ids
         .into_iter()
         .map(|node| {
@@ -268,7 +329,7 @@ async fn page<P: Permissions>(
         lang,
         nav: navigation(&console.permissions, actor, lang).await,
         nodes,
-        node: selection.node,
+        node: selection.node.clone(),
         topology: None,
         drain: None,
         csrf: None,
@@ -278,8 +339,9 @@ async fn page<P: Permissions>(
         points: vec![],
         fields: vec![],
         updated: None,
+        series_updated: None,
     };
-    if let Some(node) = page.node.as_deref() {
+    if let Some(node) = selection.node.as_deref() {
         let live = console
             .channel
             .store
@@ -341,7 +403,10 @@ async fn page<P: Permissions>(
             }
         }
 
-        let series_at = if let Some(id) = selection.request
+        let now = OffsetDateTime::now_utc();
+        let mut series_metric = None;
+        let series_at = if !selection.unavailable
+            && let Some(id) = selection.request
             && console
                 .channel
                 .store
@@ -367,20 +432,13 @@ async fn page<P: Permissions>(
                 params,
                 value,
                 completed,
+                ..
             }) = receipt
                 && let Some((metric, points)) = scoped_series(node, &target, &params, &value)
             {
                 record_observation(&console.pool, actor, id, node, completed).await?;
-                if points.iter().any(|point| point.value.is_some()) {
-                    page.state =
-                        if OffsetDateTime::now_utc() - completed < time::Duration::minutes(1) {
-                            "fresh"
-                        } else {
-                            "stale"
-                        };
-                }
-                page.metric = Some(metric.to_owned());
-                page.points = points;
+                page.apply_series(metric, points, completed, OffsetDateTime::now_utc());
+                series_metric = Some(metric.to_owned());
                 Some(completed)
             } else {
                 None
@@ -392,13 +450,22 @@ async fn page<P: Permissions>(
 
         (page.fields, page.updated) = resources(
             lang,
-            topology.as_ref().and_then(|result| result.records.first()),
+            topology.as_ref().and_then(|result| {
+                result
+                    .records
+                    .iter()
+                    .find(|record| matches!(&record.name, RecordName::Text(id) if id == node))
+            }),
             topology.as_ref().map(|result| result.observed_at.into()),
             last_verified,
             series_at
-                .zip(page.metric.as_deref())
+                .zip(series_metric.as_deref())
                 .map(|(at, metric)| (metric, page.points.as_slice(), at)),
+            now,
         );
+        if page.series_updated.is_none() && (selection.request.is_some() || selection.unavailable) {
+            page.series_updated = last_verified.and_then(|at| at.format(&Rfc3339).ok());
+        }
     }
     Ok(oteryn_web::render(&page))
 }
@@ -477,21 +544,26 @@ async fn submit<P: Permissions>(
         .format(&Rfc3339)
         .map_err(|_| Error::Unavailable)?;
     let to = to.format(&Rfc3339).map_err(|_| Error::Unavailable)?;
-    let request = console
+    let result = console
         .channel
-        .submit_phase2(
+        .submit_phase2_with_grants(
             actor,
             &session,
             SERIES,
             node_target(&form.node),
             json!({"metric": form.metric, "from": from, "to": to, "step_seconds": 60}),
+            &GRANTS,
         )
-        .await?;
-    Ok(Redirect::to(&selection_url(
-        &form.lang,
-        &form.node,
-        Some(request),
-    )?))
+        .await;
+    let url = match result {
+        Ok(request) => selection_url(&form.lang, &form.node, Some(request))?,
+        Err(Error::Unavailable) => format!(
+            "{}&unavailable=true",
+            selection_url(&form.lang, &form.node, None)?
+        ),
+        Err(error) => return Err(error),
+    };
+    Ok(Redirect::to(&url))
 }
 
 #[cfg(test)]

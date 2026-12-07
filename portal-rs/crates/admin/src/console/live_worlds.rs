@@ -609,6 +609,7 @@ async fn read<P: Permissions>(
             QuerySpec {
                 operation: op.name(),
                 permission: op.permission(),
+                grants: &[],
                 target,
                 params,
                 risk: control::RiskClass::R0,

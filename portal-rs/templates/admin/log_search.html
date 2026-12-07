@@ -19,7 +19,7 @@
 <main id="content" tabindex="-1" class="op-panel op-stack">
   <h1>{{ self.tr("adm3-b-title") }}</h1>
   {% if !csrf.is_empty() %}
-  <form class="op-card op-stack" method="post" action="/console/monitoring/logs">
+  <form class="op-card op-stack" method="post" action="/console/monitoring/logs?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="lang" value="{{ lang }}">
     <div class="op-field">
@@ -34,13 +34,14 @@
   {% endif %}
   <section class="op-card op-stack">
     <h2 id="result-heading">{{ self.tr("report-result") }}{% if !selected.is_empty() %} · {{ selected }}{% endif %}</h2>
-    <p role="status">{{ self.tr(state) }}</p>
+    <p id="log-result-state" data-expired-label="{{ self.tr("unavailable") }}" role="status">{{ self.tr(state) }}</p>
     <dl>
       <dt>{{ self.tr("report-last-update") }}</dt>
       <dd>{% match last_update %}{% when Some with (stamp) %}<time datetime="{{ stamp }}">{{ stamp }}</time>{% when None %}{{ self.tr("adm3-b-never") }}{% endmatch %}</dd>
     </dl>
     {% if let Some(url) = poll %}<a class="op-button op-button--secondary" href="{{ url }}">{{ self.tr("poll") }}</a>{% endif %}
-    {% if let Some(lines) = rows %}
+    {% if let (Some(lines), Some(expiry)) = (rows.as_deref(), expires_at) %}
+    <div id="log-result" data-expires-at="{{ expiry }}">
       {% if lines.is_empty() %}
         <p>{{ self.tr("report-empty") }}</p>
       {% else %}
@@ -56,6 +57,7 @@
           </table>
         </div>
       {% endif %}
+    </div>
     {% endif %}
   </section>
 </main>

@@ -5,6 +5,12 @@ use axum::extract::Path;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+pub(super) const RECEIPT_FRESHNESS: time::Duration = time::Duration::minutes(1);
+
+pub(super) fn receipt_fresh(completed: OffsetDateTime, now: OffsetDateTime) -> bool {
+    completed <= now && now - completed < RECEIPT_FRESHNESS
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Report {
     Analytics(Analytics),
@@ -459,6 +465,14 @@ async fn page<P: Permissions>(
                 })
                 .collect();
         }
+        record_console_inventory(
+            &console.pool,
+            actor,
+            "console-report-targets",
+            page.targets.len(),
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
         if !page.targets.is_empty() {
             let session = session.ok_or_else(|| Error::Denied.into_response())?;
             page.csrf = session
@@ -482,6 +496,7 @@ async fn page<P: Permissions>(
                     params,
                     value,
                     completed,
+                    ..
                 }) if report.matches_params(&params) => {
                     page.apply_result(report, &params, &value, completed);
                     if page.table.is_some() {
@@ -514,6 +529,7 @@ pub(super) enum Phase2Result {
     Unavailable,
     Refused,
     Succeeded {
+        owner: Box<control::commands::ReceiptOwner>,
         target: control::Target,
         params: Value,
         value: Value,
@@ -540,7 +556,17 @@ impl ReportPage {
                 .filter(|at| *at <= completed),
             _ => Some(completed),
         };
-        self.last_update = updated.and_then(|at| at.format(&Rfc3339).ok());
+        self.last_update =
+            updated.and_then(|at| at.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok());
+        self.table = None;
+        let Some(updated) = updated else {
+            self.state = "report-freshness-unknown";
+            return;
+        };
+        if !receipt_fresh(updated, OffsetDateTime::now_utc()) {
+            self.state = "stale";
+            return;
+        }
         match ResultTable::new(report, value, self.lang) {
             Ok(mut table) => {
                 for key in ["from", "to"] {
@@ -551,15 +577,10 @@ impl ReportPage {
                         table.details.push((field_label(self.lang, key), utc));
                     }
                 }
-                self.state = match updated {
-                    _ if report == Report::Alerts && alert_cursor(value).is_some() => {
-                        "report-value-partial"
-                    }
-                    Some(at) if OffsetDateTime::now_utc() - at < time::Duration::minutes(1) => {
-                        "fresh"
-                    }
-                    Some(_) => "stale",
-                    None => "report-freshness-unknown",
+                self.state = if report == Report::Alerts && alert_cursor(value).is_some() {
+                    "report-value-partial"
+                } else {
+                    "fresh"
                 };
                 self.table = Some(table);
             }
@@ -597,6 +618,7 @@ async fn submit<P: Permissions>(
             target,
             mut params,
             value,
+            completed,
             ..
         } = console
             .channel
@@ -606,6 +628,9 @@ async fn submit<P: Permissions>(
         else {
             return Err(Error::Unavailable.into_response());
         };
+        if !receipt_fresh(completed, OffsetDateTime::now_utc()) {
+            return Err(Error::Unavailable.into_response());
+        }
         let cursor = alert_cursor(&value).ok_or_else(|| Error::Invalid.into_response())?;
         params["cursor"] = json!(cursor);
         (target, params)

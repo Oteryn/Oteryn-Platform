@@ -18,7 +18,7 @@
 <main id="content" tabindex="-1" class="op-panel op-stack">
   <h1>{{ self.tr("adm3-c-title") }}</h1>
   {% if !csrf.is_empty() %}
-  <form method="post" action="/console/monitoring/alerts" class="op-row">
+  <form method="post" action="/console/monitoring/alerts?lang={{ lang }}" class="op-row">
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <input type="hidden" name="lang" value="{{ lang }}">
     <label for="alert-scope">{{ self.tr("report-target") }}</label>
@@ -66,7 +66,7 @@
                   {% if let Some(stamp) = alert.acknowledged_at %}
                     {{ stamp }}
                   {% else if can_ack && !csrf.is_empty() %}
-                    <form method="post" action="/console/monitoring/alerts/ack">
+                    <form method="post" action="/console/monitoring/alerts/ack?lang={{ lang }}">
                       <input type="hidden" name="_csrf" value="{{ csrf }}">
                       <input type="hidden" name="lang" value="{{ lang }}">
                       <input type="hidden" name="request" value="{{ id }}">
@@ -84,7 +84,7 @@
         </div>
         {% endif %}
         {% if result.next_cursor.is_some() && !csrf.is_empty() %}
-          <form method="post" action="/console/monitoring/alerts">
+          <form method="post" action="/console/monitoring/alerts?lang={{ lang }}">
             <input type="hidden" name="_csrf" value="{{ csrf }}">
             <input type="hidden" name="lang" value="{{ lang }}">
             <input type="hidden" name="scope" value="{{ selected }}">

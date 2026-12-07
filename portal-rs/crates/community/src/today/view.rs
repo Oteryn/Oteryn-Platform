@@ -80,7 +80,7 @@ impl DailyView {
             && now.saturating_add(1) < self.current.until
     }
 }
-/// Staff can display the observation time of a qualified generation after it
+/// Staff can display the completeness cut of a qualified generation after it
 /// stops being current. Its daily facts must stay withheld.
 #[allow(dead_code)] // Metadata is consumed by the staff compilation of this reader.
 pub(super) enum Availability {
@@ -90,7 +90,13 @@ pub(super) enum Availability {
 
 impl Availability {
     pub(super) fn qualify(view: DailyView, now: i64) -> Self {
-        if view.observed > now.saturating_add(1) || view.watermark_observed > now.saturating_add(1)
+        if [
+            view.observed,
+            view.watermark_observed,
+            view.complete_through,
+        ]
+        .into_iter()
+        .any(|at| at > now.saturating_add(1))
         {
             return Self::Unavailable { last_update: None };
         }
@@ -98,7 +104,7 @@ impl Availability {
             Self::Current(view)
         } else {
             Self::Unavailable {
-                last_update: Some(view.observed),
+                last_update: Some(view.complete_through),
             }
         }
     }

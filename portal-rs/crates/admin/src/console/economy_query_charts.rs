@@ -152,7 +152,8 @@ impl Evidence {
         let completeness = value["completeness"].as_str();
         let mut evidence =
             Self {
-                watermark: watermark.and_then(|at| at.format(&Rfc3339).ok()),
+                watermark: watermark
+                    .and_then(|at| at.to_offset(time::UtcOffset::UTC).format(&Rfc3339).ok()),
                 completeness: completeness.map(str::to_owned),
                 revision: value["metric_revision"].as_str().map(str::to_owned),
                 world: target.world_id.clone(),
@@ -192,6 +193,8 @@ struct ChartSelection {
     lang: Option<String>,
     query: Option<String>,
     request: Option<Uuid>,
+    #[serde(default)]
+    unavailable: bool,
 }
 
 #[derive(Deserialize)]
@@ -381,6 +384,14 @@ async fn page<P: Permissions>(
             .collect();
         page.targets.sort_unstable();
         page.targets.dedup();
+        record_console_inventory(
+            &console.pool,
+            actor,
+            "adm3-d-chart-targets",
+            page.targets.len(),
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
         if !page.targets.is_empty()
             && let Some(Extension(session)) = session
         {
@@ -390,7 +401,9 @@ async fn page<P: Permissions>(
                     .await
                     .map_err(|_| Error::Unavailable.into_response())?,
             );
-            page.state = "report-ready";
+            if !selection.unavailable {
+                page.state = "report-ready";
+            }
         }
     }
     if let Some(id) = selection.request.filter(|id| id.get_version_num() == 7) {
@@ -407,6 +420,7 @@ async fn page<P: Permissions>(
                 params,
                 value,
                 completed,
+                ..
             }) => {
                 match Evidence::from_receipt(
                     query,
@@ -417,9 +431,15 @@ async fn page<P: Permissions>(
                     OffsetDateTime::now_utc(),
                 ) {
                     Ok(evidence) => {
-                        record_console_view(&console.pool, actor, id, query.id(), json!(target))
-                            .await
-                            .map_err(|_| Error::Unavailable.into_response())?;
+                        record_console_view(
+                            &console.pool,
+                            actor,
+                            id,
+                            query.id(),
+                            json!({"scope": target, "watermark": evidence.watermark}),
+                        )
+                        .await
+                        .map_err(|_| Error::Unavailable.into_response())?;
                         page.state = if evidence.series.is_some() {
                             "fresh"
                         } else {
@@ -432,8 +452,53 @@ async fn page<P: Permissions>(
             }
             Ok(Phase2Result::Unavailable) | Err(_) => page.state = "unavailable",
         }
+        if page.evidence.watermark.is_none() && page.state == "unavailable" {
+            page.evidence.watermark =
+                saved_watermark(&console.pool, actor.account, query, id).await;
+        }
     }
     Ok(oteryn_web::render(&page))
+}
+
+// A prior audited view can supply its timestamp after live receipt verification is unavailable.
+async fn saved_watermark(pool: &PgPool, actor: Uuid, query: Analytics, id: Uuid) -> Option<String> {
+    let (watermark, completed): (String, String) = sqlx::query_as(
+        "SELECT COALESCE(a.after->>'watermark', result.payload->'result'->>'watermark'), result.payload->>'completed_at'
+         FROM audit_log a
+         JOIN admin_control_requests r ON r.request_id=a.request_id AND r.actor=a.actor
+         JOIN admin_control_results result ON result.request_id=r.request_id AND result.agent_id=r.agent_id
+         WHERE a.actor=$1 AND a.request_id=$2 AND a.action='console.viewed' AND a.target=$3
+            AND r.operation=$4 AND r.params->>'query_id'=$3 AND r.kind='query'
+            AND r.operation_version=1 AND r.status='succeeded' AND NOT r.dry_run
+            AND result.status='succeeded'
+         ORDER BY a.created_at DESC LIMIT 1",
+    )
+    .bind(actor)
+    .bind(id)
+    .bind(query.id())
+    .bind(OPERATION)
+    .fetch_optional(pool)
+    .await
+    .ok()??;
+    let watermark = OffsetDateTime::parse(&watermark, &Rfc3339).ok()?;
+    let completed = OffsetDateTime::parse(&completed, &Rfc3339).ok()?;
+    if watermark > completed || watermark > OffsetDateTime::now_utc() {
+        return None;
+    }
+    watermark
+        .to_offset(time::UtcOffset::UTC)
+        .format(&Rfc3339)
+        .ok()
+}
+
+fn submission_redirect(url: &str, result: Result<Uuid, Error>) -> Result<Response, Response> {
+    match result {
+        Ok(request) => Ok(Redirect::to(&format!("{url}&request={request}")).into_response()),
+        Err(Error::Unavailable) => {
+            Ok(Redirect::to(&format!("{url}&unavailable=true")).into_response())
+        }
+        Err(error) => Err(error.into_response()),
+    }
 }
 
 async fn submit<P: Permissions>(
@@ -448,7 +513,7 @@ async fn submit<P: Permissions>(
     let language = if form.lang == "en" { "en" } else { "pl" };
     let url = format!("{PATH}?lang={language}&query={}", query.id());
     if !console.channel.phase2_enabled(OPERATION) {
-        return Ok(Redirect::to(&url).into_response());
+        return submission_redirect(&url, Err(Error::Unavailable));
     }
     let params = form
         .params(query, OffsetDateTime::now_utc())
@@ -457,15 +522,11 @@ async fn submit<P: Permissions>(
         world_id: Some(form.target),
         ..Target::default()
     };
-    match console
+    let result = console
         .channel
         .submit_phase2(actor, &session, OPERATION, target, params)
-        .await
-    {
-        Ok(request) => Ok(Redirect::to(&format!("{url}&request={request}")).into_response()),
-        Err(Error::Unavailable) => Ok(Redirect::to(&url).into_response()),
-        Err(error) => Err(error.into_response()),
-    }
+        .await;
+    submission_redirect(&url, result)
 }
 
 #[cfg(test)]

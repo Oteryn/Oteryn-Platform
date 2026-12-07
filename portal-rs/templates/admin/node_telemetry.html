@@ -28,8 +28,8 @@
   <section class="op-card op-stack">
     <h2>{{ node_id }} · {{ self.tr("adm3-a-resources") }}</h2>
     <dl>
-      {% for (label, value) in fields %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endfor %}
-      <dt>{{ self.tr("report-last-update") }}</dt>
+      {% for (label, value, observed) in fields %}<dt>{{ label }}</dt><dd>{{ value }}{% if let Some(stamp) = observed %} · <time datetime="{{ stamp }}">{{ stamp }}</time>{% endif %}</dd>{% endfor %}
+      <dt>{{ self.tr("adm3-a-last-observation") }}</dt>
       <dd>{% if let Some(stamp) = updated %}<time datetime="{{ stamp }}">{{ stamp }}</time>{% else %}{{ self.tr("unknown") }}{% endif %}</dd>
     </dl>
     <div class="op-row">
@@ -38,7 +38,7 @@
     </div>
   </section>
   {% if let Some(token) = csrf %}
-  <form class="op-card op-stack" method="post" action="/console/monitoring/nodes">
+  <form class="op-card op-stack" method="post" action="/console/monitoring/nodes?lang={{ lang }}">
     <input type="hidden" name="_csrf" value="{{ token }}">
     <input type="hidden" name="lang" value="{{ lang }}">
     <input type="hidden" name="node" value="{{ node_id }}">
@@ -54,6 +54,9 @@
   <section class="op-card op-stack">
     <h2 id="samples">{{ self.tr("adm3-a-series") }}</h2>
     <p role="status">{{ self.tr(state) }}</p>
+    {% if let Some(stamp) = series_updated %}
+    <p>{{ self.tr("report-last-update") }} · <time datetime="{{ stamp }}">{{ stamp }}</time></p>
+    {% endif %}
     {% if let Some(url) = poll %}<a href="{{ url }}">{{ self.tr("poll") }}</a>{% endif %}
     {% if let Some(name) = metric %}
     <div class="op-table-wrap" role="region" aria-labelledby="samples" tabindex="0">

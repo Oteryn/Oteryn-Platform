@@ -24,7 +24,10 @@ fn adm3_node_series_preserves_null_gaps() -> Result<(), Box<dyn std::error::Erro
             .as_object_mut()
             .ok_or("point was not an object")?
             .remove("value");
-        assert!(series_points(metric, &result).is_none());
+        let omitted = series_points(metric, &result).ok_or("missing series with omitted value")?;
+        assert_eq!(omitted[0].value, points[0].value);
+        assert_eq!(omitted[1].value, points[1].value);
+        assert_eq!(omitted[1].at, points[1].at);
     }
     Ok(())
 }
@@ -45,16 +48,17 @@ fn adm3_node_placeholders_preserve_last_verified_update() -> Result<(), Box<dyn 
         None,
         None,
         Some(("disk_used_bytes", &points, completed)),
+        completed,
     );
-    assert!(fields.iter().all(|(_, value)| *value == unavailable));
+    assert!(fields.iter().all(|(_, value, _)| *value == unavailable));
     assert_eq!(updated.as_deref(), Some("2026-11-05T12:00:01Z"));
 
-    let (fields, updated) = resources("en", None, None, Some(completed), None);
-    assert!(fields.iter().all(|(_, value)| *value == unavailable));
+    let (fields, updated) = resources("en", None, None, Some(completed), None, completed);
+    assert!(fields.iter().all(|(_, value, _)| *value == unavailable));
     assert_eq!(updated.as_deref(), Some("2026-11-05T12:00:01Z"));
 
-    let (fields, updated) = resources("en", None, None, None, None);
-    assert!(fields.iter().all(|(_, value)| *value == unavailable));
+    let (fields, updated) = resources("en", None, None, None, None, completed);
+    assert!(fields.iter().all(|(_, value, _)| *value == unavailable));
     assert!(updated.is_none());
     Ok(())
 }
@@ -198,5 +202,57 @@ async fn adm3_node_get_rejects_wrong_role_before_using_the_channel()
         .await?;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
+    Ok(())
+}
+
+#[test]
+fn adm3_node_withholds_stale_series_and_current_values() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture: Value = serde_json::from_str(FIXTURE)?;
+    let points = series_points("tick_time_ms", &fixture["result"]).ok_or("series")?;
+    let now = OffsetDateTime::parse("2026-11-05T12:00:30Z", &Rfc3339)?;
+    let expired = now - time::Duration::minutes(1);
+    assert_eq!(series_state(&points, expired, now), "stale");
+    assert_eq!(series_state(&points, now, now), "stale");
+    let mut view = NodePage {
+        lang: "en",
+        nav: vec![],
+        nodes: vec![],
+        node: Some("node-1".into()),
+        topology: None,
+        drain: None,
+        csrf: None,
+        poll: None,
+        state: "unavailable",
+        metric: None,
+        points: vec![],
+        fields: vec![],
+        updated: None,
+        series_updated: None,
+    };
+    view.apply_series(
+        "tick_time_ms",
+        series_points("tick_time_ms", &fixture["result"]).ok_or("series")?,
+        expired,
+        now,
+    );
+    let html = view.render()?;
+    assert!(!html.contains("<table"));
+    assert!(!html.contains("12.5"));
+    assert!(html.contains(&expired.format(&Rfc3339)?));
+
+    let mut latest = points;
+    latest[1].value = Some("88".into());
+    let sampled_at = point_time(&latest[1]).ok_or("sample time")?;
+    assert_eq!(current_sample(&latest, now), Some(("88", sampled_at)));
+    let (fields, updated) = resources(
+        "en",
+        None,
+        None,
+        None,
+        Some(("cpu_percent", &latest, expired)),
+        now,
+    );
+    assert_eq!(fields[0].1, text("en", "unavailable"));
+    assert_eq!(updated, Some(expired.format(&Rfc3339)?));
     Ok(())
 }
