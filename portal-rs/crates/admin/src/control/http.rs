@@ -1004,13 +1004,16 @@ pub fn configured_router(pool: PgPool) -> Result<Router, Box<dyn std::error::Err
     if !enabled {
         return Ok(router(pool, false, Vec::new())?);
     }
+    let bindings = configured_bindings()?;
+    let evidence = super::recovery::router(pool.clone(), &bindings)?;
     Ok(router_with_dispatch(
         pool,
         true,
-        configured_bindings()?,
+        bindings,
         store::Phase2Allowlist::from_env()?,
         dispatch::Registry::from_env()?.map(Arc::new),
-    )?)
+    )?
+    .merge(evidence))
 }
 pub(crate) fn configured_bindings() -> Result<Vec<AgentBinding>, Box<dyn std::error::Error>> {
     let config = std::env::var("PORTAL_ADMIN_CONTROL_AGENTS_JSON")?;

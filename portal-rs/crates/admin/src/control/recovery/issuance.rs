@@ -1,0 +1,121 @@
+use super::{Error, dispatch, signer, store};
+use serde_json::Value;
+use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
+
+#[derive(Debug)]
+pub(super) struct Issuance {
+    pub(super) request: Value,
+    pub(super) original_agent: String,
+    pub(super) original_epoch: i64,
+    pub(super) delivered_event: Uuid,
+}
+
+#[derive(sqlx::FromRow)]
+struct DeliveredAudit {
+    id: Uuid,
+    after: Value,
+    before: Value,
+    actor: Option<Uuid>,
+    target: String,
+}
+
+pub(super) async fn lookup_bare(
+    tx: &mut Transaction<'_, Postgres>,
+    env: &str,
+    id: Uuid,
+) -> Result<Issuance, Error> {
+    dispatch::lock_request(tx, id).await?;
+    let work: store::Request =
+        sqlx::query_as("SELECT * FROM admin_control_requests WHERE request_id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(Error::Missing)?;
+    if work.delivered_at.is_none() || dispatch::negotiated_delivery_exists(tx, id).await? {
+        return Err(Error::Missing);
+    }
+    let original_agent = work
+        .agent_id
+        .clone()
+        .filter(|agent| dispatch::valid_id(agent))
+        .ok_or(Error::Missing)?;
+    let delivered: Vec<DeliveredAudit> = sqlx::query_as(
+        "SELECT id, after, before, actor, target FROM audit_log
+         WHERE request_id=$1 AND action='admin.control.transition'
+           AND after->>'status'='delivered' LIMIT 2",
+    )
+    .bind(id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let [audit] = delivered.as_slice() else {
+        return Err(Error::Missing);
+    };
+    if audit.before["status"] != "queued" || audit.actor.is_some() || audit.target != id.to_string()
+    {
+        return Err(Error::Missing);
+    }
+    let original_epoch = audit
+        .after
+        .get("owner_epoch")
+        .and_then(Value::as_i64)
+        .filter(|epoch| (1..=dispatch::MAX_EPOCH).contains(epoch))
+        .ok_or(Error::Missing)?;
+    let request = dispatch::signed_request(&work.canonical_envelope, &work.signature)?;
+    dispatch::exact_bytes(&request)?;
+    let signed: signer::RequestEnvelope =
+        serde_json::from_value(request.clone()).map_err(|_| Error::Conflict)?;
+    if signed.contract != "oteryn.admin-control.v1"
+        || signed.request_id != id
+        || signed.admin_operation_id != work.admin_operation_id
+        || signed.operation != work.operation
+        || i32::try_from(signed.operation_version) != Ok(work.operation_version)
+        || request["kind"] != work.kind.as_str()
+        || signed.params.0 != work.params
+        || signed.dry_run != work.dry_run
+        || request["target"] != serde_json::to_value(&work.target).map_err(|_| Error::Conflict)?
+        || signer::adm_x1_signing_bytes(&request).map_err(|_| Error::Conflict)?
+            != work.canonical_envelope
+    {
+        return Err(Error::Conflict);
+    }
+    if !super::super::result_schema::qualified_read(&work) {
+        let audits: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM audit_log WHERE request_id=$1 AND action='admin.control.phase2.signed'
+               AND actor=$2 AND target=$3 LIMIT 2",
+        )
+        .bind(id)
+        .bind(work.actor)
+        .bind(id.to_string())
+        .fetch_all(&mut **tx)
+        .await?;
+        if audits.len() != 1
+            || work.operation_version != super::super::catalog::PHASE2_VERSION
+            || !super::super::result_schema::has_phase2_schemas(&work.operation)
+        {
+            return Err(Error::Missing);
+        }
+    }
+    let route = match (&work.target.0.world_id, &work.target.0.node_id) {
+        (Some(world), _) if dispatch::canonical_uuid_v7(world) => format!("world/{world}"),
+        (None, None)
+            if super::super::catalog::GLOBAL_READS.contains(&work.operation.as_str())
+                || super::super::catalog::global_alerts(&work.operation, &work.target.0) =>
+        {
+            "global".into()
+        }
+        _ => return Err(Error::Missing),
+    };
+    if dispatch::route_owner(&mut **tx, env, &route)
+        .await?
+        .is_none()
+    {
+        return Err(Error::Missing);
+    }
+    Ok(Issuance {
+        request,
+        original_agent,
+        original_epoch,
+        delivered_event: audit.id,
+    })
+}
