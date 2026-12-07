@@ -2014,7 +2014,7 @@ async fn restore_reopens_inclusive_generation_and_keeps_receipt_history() -> Tes
 
 // Poll PostgreSQL's lock graph until the named statement is blocked by the
 // given transaction. The timeout only bounds a failure.
-async fn wait_for_waiter(pool: &PgPool, blocker: i32, prefix: &str) -> TestResult<i32> {
+pub(super) async fn wait_for_waiter(pool: &PgPool, blocker: i32, prefix: &str) -> TestResult<i32> {
     Ok(tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let pid: Option<i32> = sqlx::query_scalar(
