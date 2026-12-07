@@ -637,8 +637,12 @@ async fn audit02_mfa_challenge_expires_during_account_lock_wait()
         .await?;
     let mfa = crate::mfa::Mfa::new(db.pool.clone(), [7; 32]);
     let enrollment = mfa.enroll(id, "test password").await?.ok_or("enroll")?;
-    let bytes = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, bytes)?.generate_current()?;
+    let bytes = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let code = totp_rs::Builder::new()
+        .with_secret(bytes)
+        .build()?
+        .generate_current()
+        .to_string();
     let codes = mfa
         .confirm(id, "test password", &code)
         .await?

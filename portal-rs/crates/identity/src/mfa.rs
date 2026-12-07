@@ -8,7 +8,7 @@ use aes_gcm::{
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction, types::time::OffsetDateTime};
 use subtle::ConstantTimeEq;
-use totp_rs::{Algorithm, TOTP};
+use totp_rs::{Algorithm, Builder};
 use uuid::Uuid;
 
 /// Whether browser login mounts the MFA challenge used by staff.
@@ -315,9 +315,7 @@ impl Mfa {
             Self::refuse(tx, Some(id)).await?;
             return Ok(None);
         }
-        let encoded = totp_rs::Secret::Raw(secret.to_vec())
-            .to_encoded()
-            .to_string();
+        let encoded = totp_rs::Secret::from(secret).to_base32();
         let encrypted = self.encrypt(id, &secret)?;
         sqlx::query("INSERT INTO account_mfa_totp(account_id,secret) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET secret=$2,last_step=-1,generation=uuidv7(),updated_at=now()").bind(id).bind(encrypted).execute(&mut *tx).await?;
         Self::audit(&mut tx, Some(id), "mfa.enrollment_started").await?;
@@ -335,7 +333,13 @@ impl Mfa {
         if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
             return Ok(None);
         }
-        let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, self.decrypt(id, &state.secret)?)
+        let totp = Builder::new()
+            .with_algorithm(Algorithm::SHA1)
+            .with_digits(6)
+            .with_skew(1)
+            .with_step_duration(30)
+            .with_secret(self.decrypt(id, &state.secret)?)
+            .build()
             .map_err(|_| error())?;
         let current = now / 30;
         for step in [
@@ -345,7 +349,12 @@ impl Mfa {
         ] {
             let step_i = i64::try_from(step).map_err(|_| error())?;
             if step_i > state.last_step
-                && bool::from(totp.generate(step * 30).as_bytes().ct_eq(code.as_bytes()))
+                && bool::from(
+                    totp.generate(step * 30)
+                        .to_string()
+                        .as_bytes()
+                        .ct_eq(code.as_bytes()),
+                )
             {
                 return Ok(Some(step_i));
             }
@@ -467,9 +476,7 @@ impl Mfa {
             ManagementAction::Replace => {
                 let mut secret = vec![0; 20];
                 getrandom::fill(&mut secret).map_err(|_| error())?;
-                let encoded = totp_rs::Secret::Raw(secret.clone())
-                    .to_encoded()
-                    .to_string();
+                let encoded = totp_rs::Secret::from(secret.as_slice()).to_base32();
                 let mut pending = binding.to_vec();
                 pending.extend(self.encrypt(id, &secret)?);
                 sqlx::query("UPDATE account_mfa_totp SET replacement_secret=$2,replacement_expires_at=clock_timestamp()+interval '10 minutes' WHERE account_id=$1")

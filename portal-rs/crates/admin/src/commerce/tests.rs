@@ -5823,7 +5823,7 @@ async fn wallet_actions_require_permission_and_csrf_and_write_audit()
 async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn std::error::Error>>
 {
     use oteryn_identity::{breach, mfa::Mfa, password, recovery_key, reset};
-    use totp_rs::{Algorithm, TOTP};
+    use totp_rs::Builder;
 
     let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
     let h = Harness::new().await.ok_or("PostgreSQL required")?;
@@ -5859,11 +5859,15 @@ async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn 
             .await?
             .is_some()
     );
-    let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret.to_vec())?;
+    let totp = Builder::new().with_secret(secret).build()?;
     assert!(
-        mfa.confirm(h.target, original_password, &totp.generate_current()?)
-            .await?
-            .is_some()
+        mfa.confirm(
+            h.target,
+            original_password,
+            &totp.generate_current().to_string()
+        )
+        .await?
+        .is_some()
     );
     ledger
         .transfer(Uuid::now_v7(), h.target, h.second, 1)
@@ -5966,9 +5970,13 @@ async fn wallet_transfer_uses_completed_recovery_events() -> Result<(), Box<dyn 
             .is_some()
     );
     assert!(
-        mfa.confirm(h.target, restored_password, &totp.generate_current()?)
-            .await?
-            .is_some()
+        mfa.confirm(
+            h.target,
+            restored_password,
+            &totp.generate_current().to_string()
+        )
+        .await?
+        .is_some()
     );
     let key = keys.generate(h.target, restored_password).await?;
     keys.confirm(h.target, restored_password, &key).await?;

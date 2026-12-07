@@ -702,7 +702,7 @@ async fn postgres_staff_sanction_confirmation(
     pool: &PgPool,
     account: uuid::Uuid,
     mut cookie: String,
-    totp: &totp_rs::TOTP,
+    totp: &totp_rs::Totp,
 ) -> TestResult<String> {
     let (target, report): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
         "WITH subject AS (
@@ -835,16 +835,16 @@ async fn postgres_staff_sanction_confirmation(
 async fn enroll_confirmation_totp(
     pool: &PgPool,
     account: uuid::Uuid,
-) -> TestResult<(totp_rs::TOTP, Vec<String>)> {
+) -> TestResult<(totp_rs::Totp, Vec<String>)> {
     let mfa = Mfa::configured(pool.clone())?;
     let enrollment = mfa
         .enroll(account, "test password")
         .await?
         .ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let totp = totp_rs::Builder::new().with_secret(secret).build()?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    let code = totp.generate(now.saturating_sub(30));
+    let code = totp.generate(now.saturating_sub(30)).to_string();
     let codes = mfa
         .confirm(account, "test password", &code)
         .await?
@@ -855,7 +855,7 @@ async fn enroll_confirmation_totp(
 async fn fresh_confirmation_code(
     pool: &PgPool,
     account: uuid::Uuid,
-    totp: &totp_rs::TOTP,
+    totp: &totp_rs::Totp,
 ) -> TestResult<String> {
     let last_step: i64 =
         sqlx::query_scalar("SELECT last_step FROM account_mfa_totp WHERE account_id=$1")
@@ -869,7 +869,9 @@ async fn fresh_confirmation_code(
         tokio::time::sleep(wait).await;
     }
     let current_step = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 30;
-    Ok(totp.generate(next_step.max(current_step.saturating_sub(1)) * 30))
+    Ok(totp
+        .generate(next_step.max(current_step.saturating_sub(1)) * 30)
+        .to_string())
 }
 
 #[test]
