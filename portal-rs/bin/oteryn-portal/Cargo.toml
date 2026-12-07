@@ -81,7 +81,7 @@ ed25519-dalek = "2.2.0"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
 [dependencies.totp-rs]
-version = "5.7"
+version = "6.0"
 
 
 [dependencies.base64]
