@@ -311,6 +311,10 @@ impl Runtime {
                 sessions,
                 oteryn_web::session::middleware,
             ))
+            .merge(crate::stats::router(
+                self.clone(),
+                crate::stats::StatsFlags { enabled: true },
+            ))
     }
     async fn cards(
         &self,
@@ -1405,6 +1409,101 @@ fn bind_discovery_key(sql: &mut sqlx::QueryBuilder<sqlx::Postgres>, key: Discove
     };
 }
 
+impl crate::stats::StatsSource for Runtime {
+    async fn read(&self) -> Result<Option<crate::stats::StatsProjection>, crate::Error> {
+        // The live listing authority does not authorize public settled-sale cohorts.
+        crate::stats::UnavailableStatsSource.read().await
+    }
+
+    async fn read_characters(
+        &self,
+        left: Uuid,
+        right: Uuid,
+    ) -> Result<Option<crate::stats::StatsProjection>, crate::Error> {
+        use crate::characters::CharacterEvidence;
+        use crate::stats::{StatsCharacter, StatsProjection, StatsSkill};
+
+        let search = self.discovery().map_err(discovery_error)?;
+        let query = SearchQuery::default();
+        let mut tx = search.begin_search(None, &query).await?;
+        let Some((complete_through, _)) = search
+            .projection
+            .watermark(&mut tx)
+            .await
+            .map_err(discovery_error)?
+        else {
+            return Ok(None);
+        };
+        let as_of = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut characters = Vec::with_capacity(2);
+        for id in [left, right] {
+            let rows = search
+                .projection
+                .rows(&mut tx, &query, None, Some(id), None, as_of)
+                .await
+                .map_err(discovery_error)?;
+            let Some(candidate) = rows
+                .first()
+                .filter(|row| row.candidate.row.kind == Kind::Character)
+            else {
+                continue;
+            };
+            let Some(snapshot) = self
+                .authority()
+                .approved(&mut tx, &candidate.candidate.row)
+                .await?
+            else {
+                continue;
+            };
+            let mut skills = std::collections::BTreeMap::new();
+            for skill in snapshot.skills {
+                let key = match skill.key.as_str() {
+                    "fist" => StatsSkill::Fist,
+                    "club" => StatsSkill::Club,
+                    "sword" => StatsSkill::Sword,
+                    "axe" => StatsSkill::Axe,
+                    "distance" => StatsSkill::Distance,
+                    "shielding" => StatsSkill::Shielding,
+                    "fishing" => StatsSkill::Fishing,
+                    "magic" => StatsSkill::Magic,
+                    _ => continue,
+                };
+                skills.insert(
+                    key,
+                    skill.level.try_into().map_err(|_| crate::Error::Denied)?,
+                );
+            }
+            characters.push(StatsCharacter {
+                listing: id,
+                world: snapshot.world.parse().map_err(|_| crate::Error::Denied)?,
+                vocation: snapshot.vocation,
+                level: snapshot
+                    .level
+                    .try_into()
+                    .map_err(|_| crate::Error::Denied)?,
+                skills: Some(skills),
+            });
+        }
+        if !self
+            .authority()
+            .fresh(&mut tx)
+            .await
+            .map_err(discovery_error)?
+        {
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(Some(StatsProjection {
+            observed_at: complete_through,
+            valid_until: complete_through + Duration::seconds(29),
+            observations: Vec::new(),
+            characters,
+        }))
+    }
+}
+
 impl DiscoveryProjection<'_> {
     async fn current_candidate(
         &self,
@@ -1604,7 +1703,7 @@ async fn set_preference(
     let Some(actor) = session.account_id().await else {
         return failure(&lang, Error::Denied);
     };
-    match apply_preference(&runtime, actor, &lang, input, preference).await {
+    match apply_preference(&runtime, actor, &lang, input, preference, &session).await {
         Ok(url) => (
             [(header::CACHE_CONTROL, "no-store, private")],
             Redirect::to(&url),
@@ -1620,6 +1719,7 @@ async fn apply_preference(
     lang: &str,
     input: DiscoveryQuery,
     preference: Preference,
+    session: &BrowserSession,
 ) -> Result<String, Error> {
     let (mut query, _) = input.criteria()?;
     let url = input.url(lang)?;
@@ -1628,7 +1728,12 @@ async fn apply_preference(
         (action @ (PreferenceAction::Watch | PreferenceAction::Unwatch), Some(id), None) => {
             tokio::time::timeout(
                 Duration::seconds(2).unsigned_abs(),
-                search.watch(actor, id, matches!(action, PreferenceAction::Watch)),
+                search.watch_with_session(
+                    actor,
+                    id,
+                    matches!(action, PreferenceAction::Watch),
+                    Some(session),
+                ),
             )
             .await
             .map_err(|_| Error::Unavailable)?
@@ -1637,13 +1742,13 @@ async fn apply_preference(
         (PreferenceAction::Save, None, Some(name)) => {
             query.page = 0;
             search
-                .save(actor, &name, &query)
+                .save_with_session(actor, &name, &query, Some(session))
                 .await
                 .map_err(core_error)?;
         }
         (PreferenceAction::Delete, None, Some(name)) => {
             search
-                .delete_saved(actor, &name)
+                .delete_saved_with_session(actor, &name, Some(session))
                 .await
                 .map_err(core_error)?;
         }
@@ -1796,7 +1901,10 @@ async fn create(
         input.kind = kind.into();
         input.currency = currency.into();
     }
-    match runtime.create_auction(actor, hash, input, true).await {
+    match runtime
+        .create_auction(actor, hash, input, Some(&session))
+        .await
+    {
         Ok(id) => Redirect::to(&format!("/{lang}/bazaar/{id}")).into_response(),
         Err(Error::DepositQuoteChanged) => {
             sell_form(&runtime, &session, &lang, actor, StatusCode::CONFLICT).await
@@ -1838,7 +1946,9 @@ async fn bid(
     let Some(actor) = session.account_id().await else {
         return failure(&lang, Error::Denied);
     };
-    let session_hash = session.identity_hash().await;
+    let Some(session_hash) = session.identity_hash().await else {
+        return failure(&lang, Error::Denied);
+    };
     match runtime
         .bid_with_session(
             actor,
@@ -1846,7 +1956,7 @@ async fn bid(
             input.maximum,
             input.buyer_character_id,
             input.request_id,
-            session_hash.as_deref(),
+            Some(&session_hash),
         )
         .await
     {
@@ -1959,7 +2069,14 @@ async fn control(
         Err(e) => return failure(&lang, e),
     };
     match runtime
-        .control(actor, hash, id, input.request_id, &input.action)
+        .control_with_session(
+            actor,
+            hash,
+            id,
+            input.request_id,
+            &input.action,
+            Some(&session),
+        )
         .await
     {
         Ok(()) => Redirect::to(&format!("/{lang}/bazaar/{id}")).into_response(),
@@ -2104,7 +2221,7 @@ mod catalogue_tests {
         token: &str,
         csrf: &str,
     ) -> Result<String, sqlx::Error> {
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day')")
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,$3,'test',now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2")
             .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(actor).bind(csrf).execute(&db.pool).await?;
         Ok(format!("{}={token}", oteryn_web::session::COOKIE_NAME))
     }
@@ -2357,11 +2474,6 @@ mod catalogue_tests {
         let buyer = uid("13");
         let csrf = "b".repeat(64);
         let token = "a".repeat(64);
-        let owner = discovery_cookie(&db, seller, &token, &csrf).await?;
-        let other = discovery_cookie(&db, buyer, &"c".repeat(64), &csrf).await?;
-        sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '10 minutes'")
-            .execute(&db.pool)
-            .await?;
         sqlx::query(
             "INSERT INTO account_mfa_totp(account_id,secret,confirmed)
                      VALUES($1,$2,true) ON CONFLICT(account_id) DO NOTHING",
@@ -2370,6 +2482,11 @@ mod catalogue_tests {
         .bind([0_u8; 32].as_slice())
         .execute(&db.pool)
         .await?;
+        let owner = discovery_cookie(&db, seller, &token, &csrf).await?;
+        let other = discovery_cookie(&db, buyer, &"c".repeat(64), &csrf).await?;
+        sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '10 minutes'")
+            .execute(&db.pool)
+            .await?;
         let path = format!("/en/bazaar/{listing}");
         let app = db.runtime.browser_router();
         let get = || async {

@@ -935,10 +935,13 @@ async fn login(
     };
     let email = oteryn_identity::accounts::normalize_email(&input.email);
     keys.email = Some(email.clone());
-    if let Err(error) = limiter.check(NamedPolicy::IdentityLogin, &[keys]).await {
-        record_password_submission(&pool, source, None).await?;
-        return Ok(error.response(language, false));
-    }
+    let charge = match limiter.reserve_login(&keys).await {
+        Ok(charge) => charge,
+        Err(error) => {
+            record_password_submission(&pool, source, None).await?;
+            return Ok(error.response(language, false));
+        }
+    };
     let challenge = context.mfa.begin_login(&input).await;
     match &challenge {
         Ok(None) if step_up.is_some() => {
@@ -952,6 +955,9 @@ async fn login(
         .map_err(unavailable)?
         .filter(|challenge| step_up.is_none_or(|account| challenge.account == account))
     {
+        if let Err(error) = limiter.accept_login_password(charge).await {
+            return Ok(error.response(language, false));
+        }
         let mut data = serde_json::Map::new();
         if let Some(staff) = &staff {
             if let Some(target) = staff.destination() {
@@ -1017,6 +1023,9 @@ async fn login(
     }
     record_password_submission(&pool, source, refused.then_some(email.as_str())).await?;
     if let Some(authorization) = authorization.map_err(unavailable)? {
+        if let Err(error) = limiter.accept_login_password(charge).await {
+            return Ok(error.response(language, false));
+        }
         let account = authorization.account;
         session
             .set(GRANT, &String::new())

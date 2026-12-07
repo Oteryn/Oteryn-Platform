@@ -1,7 +1,7 @@
 import { escapeRegex } from '../regex.mjs';
 import {createHash, createHmac, randomBytes, randomUUID} from 'node:crypto';
 import {test, expect} from '../fixtures.mjs';
-import {login, logout, mailLink, recoveryKeySourceHeaders, register, seedPasswordRange, submit, waitForLoginBudget} from '../helpers.mjs';
+import {isolatedClientSourceHeaders, login, logout, mailLink, register, seedPasswordRange, submit, waitForLoginBudget} from '../helpers.mjs';
 import {enrollMfa, query} from '../staff-rbac-helpers.mjs';
 import {withAtlasPublication} from '../public-depth-helpers.mjs';
 
@@ -258,7 +258,7 @@ for (const localized of [false, true]) {
       const next = await seedPasswordRange();
       const denied = await page.request.post('/recovery-key', {
         form: {_csrf: anonymousCsrf, email: account.email, recovery_key: key, password: next, password_confirmation: next},
-        headers: {...headers, ...recoveryKeySourceHeaders()}, maxRedirects: 0,
+        headers: {...headers, ...isolatedClientSourceHeaders()}, maxRedirects: 0,
       });
       expect(denied.status()).toBe(302);
       expect(denied.headers().location).toBe(`/${lang}/recovery-key`);

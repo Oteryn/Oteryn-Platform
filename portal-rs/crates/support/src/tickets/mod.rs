@@ -161,7 +161,6 @@ impl Tickets {
         }
         let mut tx = self.pool.begin().await?;
         self.lock_account(&mut tx, account).await?;
-        require_live_owner(session, &mut tx).await?;
         if let Some(ticket) = sqlx::query_as::<_, Ticket>(
             "SELECT * FROM tickets WHERE account_id=$1 AND request_key=$2",
         )
@@ -182,6 +181,7 @@ impl Tickets {
             {
                 return Err(Error::RequestKeyConflict);
             }
+            require_live_owner(session, &mut tx).await?;
             tx.commit().await?;
             return Ok(ticket);
         }
@@ -189,6 +189,7 @@ impl Tickets {
         let ticket: Ticket = sqlx::query_as("INSERT INTO tickets(account_id,request_key,category,subject) VALUES($1,$2,$3,$4) RETURNING *")
             .bind(account).bind(key).bind(category).bind(subject.trim()).fetch_one(&mut *tx).await?;
         Self::message(&mut tx, ticket.id, account, body, false, false).await?;
+        require_live_owner(session, &mut tx).await?;
         tx.commit().await?;
         Ok(ticket)
     }
@@ -276,6 +277,7 @@ impl Tickets {
         if let Some(context) = staff {
             self.check_staff_permissions(&mut tx, context).await?;
         }
+        require_live_owner(session, &mut tx).await?;
         tx.commit().await?;
         Ok(ticket)
     }
@@ -375,8 +377,6 @@ impl Tickets {
         .ok_or(Error::NotFound)?;
         if let Some(context) = staff {
             self.check_staff_permissions(tx, context).await?;
-        } else {
-            require_live_owner(session, tx).await?;
         }
         if !STATUSES.contains(&ticket.status.as_str()) {
             return Err(Error::Denied);
@@ -532,7 +532,6 @@ impl Tickets {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::NotFound)?;
-        require_live_owner(session, &mut tx).await?;
         let messages: Vec<Message> = sqlx::query_as(
             "SELECT * FROM ticket_messages WHERE ticket_id=$1 AND ($2 OR NOT internal) AND ($3::uuid IS NULL OR id>$3) ORDER BY id LIMIT 50",
         )
@@ -560,6 +559,7 @@ impl Tickets {
                     .bind(id).bind(account).bind(boundary).execute(&mut *tx).await?;
             }
         }
+        require_live_owner(session, &mut tx).await?;
         tx.commit().await?;
         Ok((ticket, messages, read_reply))
     }

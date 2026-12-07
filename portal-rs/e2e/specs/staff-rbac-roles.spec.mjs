@@ -8,7 +8,7 @@ test('role grant enables only permitted pages and revocation refuses the next re
   const id=await role(s.page,'admin.access audit.view');
   await page.goto(`/${lang}/`);const ordinaryToken=await page.locator('input[name=_csrf]').first().inputValue();
   expect((await page.request.post('/admin/roles',{form:{_csrf:ordinaryToken,account:account.id,role:id,action:'grant',reason:'role_assignment'},headers:{origin:new URL(page.url()).origin},maxRedirects:0})).status(),'ordinary player cannot grant a role').toBe(403);
-  await confirmStaffPassword(s.page,lang,s.account.password);
+  await confirmStaffPassword(s.page,lang,s.account);
   await membership(s.page,account.id,id,'grant');
   await expectLoginRedirect(page,'/admin/console/audit');
   await loginWithRecoveryCode(page,lang,account,codes[1]);

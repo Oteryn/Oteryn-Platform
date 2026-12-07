@@ -561,7 +561,7 @@ async fn save(
     Form(f): Form<DeckForm>,
 ) -> std::result::Result<Redirect, StatusCode> {
     s.service
-        .save_deck(
+        .save_deck_with_session(
             account(&session).await?,
             Deck {
                 id: f.id.unwrap_or_else(Uuid::now_v7),
@@ -573,6 +573,7 @@ async fn save(
                     .collect(),
             },
             now().map_err(status)?,
+            Some(&session),
         )
         .await
         .map_err(status)?;
@@ -591,7 +592,12 @@ async fn start(
 ) -> std::result::Result<Redirect, StatusCode> {
     let id = s
         .service
-        .start(account(&session).await?, id, now().map_err(status)?)
+        .start_with_session(
+            account(&session).await?,
+            id,
+            now().map_err(status)?,
+            Some(&session),
+        )
         .await
         .map_err(status)?;
     Ok(Redirect::to(&format!("/{lang}/collection/battles/{id}")))
@@ -675,12 +681,13 @@ async fn turn(
     Form(f): Form<TurnForm>,
 ) -> std::result::Result<Redirect, StatusCode> {
     s.service
-        .turn(
+        .turn_with_session(
             account(&session).await?,
             id,
             f.expected,
             f.action,
             now().map_err(status)?,
+            Some(&session),
         )
         .await
         .map_err(status)?;
@@ -718,7 +725,7 @@ async fn forfeit(
     Form(_): Form<StartForm>,
 ) -> std::result::Result<Redirect, StatusCode> {
     s.service
-        .forfeit(account(&session).await?, id)
+        .forfeit_with_session(account(&session).await?, id, Some(&session))
         .await
         .map_err(status)?;
     Ok(Redirect::to(&format!("/{lang}/collection")))
@@ -732,7 +739,7 @@ async fn delete_deck(
 ) -> std::result::Result<Redirect, StatusCode> {
     let character = s
         .service
-        .delete_deck(account(&session).await?, id)
+        .delete_deck_with_session(account(&session).await?, id, Some(&session))
         .await
         .map_err(status)?;
     Ok(Redirect::to(&format!("/{lang}/collection/{character}")))

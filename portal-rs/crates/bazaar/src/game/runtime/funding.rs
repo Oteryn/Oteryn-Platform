@@ -259,17 +259,19 @@ impl Runtime {
         Ok(())
     }
 
-    pub(in crate::game) async fn pay_auction(
+    pub(super) async fn pay_auction(
         &self,
         actor: Uuid,
         hash: [u8; 32],
         id: Uuid,
         request: Uuid,
+        browser: Option<&oteryn_web::session::BrowserSession>,
     ) -> Result<(), Error> {
-        self.pay_auction_with_authorization(actor, hash, id, request, op_auth::enabled())
+        self.pay_auction_with_session(actor, hash, id, request, op_auth::enabled(), browser)
             .await
     }
 
+    #[cfg(test)]
     pub(in crate::game) async fn pay_auction_with_authorization(
         &self,
         actor: Uuid,
@@ -277,6 +279,19 @@ impl Runtime {
         id: Uuid,
         request: Uuid,
         scoped: bool,
+    ) -> Result<(), Error> {
+        self.pay_auction_with_session(actor, hash, id, request, scoped, None)
+            .await
+    }
+
+    async fn pay_auction_with_session(
+        &self,
+        actor: Uuid,
+        hash: [u8; 32],
+        id: Uuid,
+        request: Uuid,
+        scoped: bool,
+        browser: Option<&oteryn_web::session::BrowserSession>,
     ) -> Result<(), Error> {
         self.config.current()?;
         let mut tx = self.pool.begin().await?;
@@ -379,6 +394,11 @@ impl Runtime {
             self.fail_funding(&mut tx, &listing, window.deadline, problem)
                 .await
                 .map_err(core_error)?;
+            if let Some(session) = browser
+                && !session.live_in(&mut tx).await?
+            {
+                return Err(Error::Denied);
+            }
             tx.commit().await?;
             return Err(Error::Unavailable);
         }
@@ -391,6 +411,11 @@ impl Runtime {
              VALUES($1,$2,$3,'pay',$4,$5,$6)",
         ).bind(request).bind(id).bind(actor).bind(window.reservation).bind(window.price).bind(window.deadline)
          .execute(&mut *tx).await?;
+        if let Some(session) = browser
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await.map_err(|e| {
             match e.as_database_error().and_then(|db| db.code()).as_deref() {
                 Some("PBA01") => Error::Denied,

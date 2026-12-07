@@ -1,9 +1,15 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { test, expect } from '../fixtures.mjs';
-import { csrfRejected, password, submit, waitForLoginBudget } from '../helpers.mjs';
+import { csrfRejected, isolatedClientSourceHeaders, password, submit, waitForLoginBudget } from '../helpers.mjs';
 import { clickPost, localized, localizedPage, seedPlayer, signIn, waitForIdentityBudget } from '../identity-helpers.mjs';
 
-test('passkeys refuse anonymous enrollment and wrong passwords, then enroll, sign in and remove', async ({ page }, info) => {
+// Login and passkey requests share a source quota. Give each journey its own
+// source across both the anonymous API probes and browser requests.
+const passkeyTest = test.extend({
+  extraHTTPHeaders: async ({}, use) => use(isolatedClientSourceHeaders()),
+});
+
+passkeyTest('passkeys refuse anonymous enrollment and wrong passwords, then enroll, sign in and remove', async ({ page }, info) => {
   test.setTimeout(240_000);
   const locale = info.project.metadata.locale;
   const t = (en, pl) => localized(locale, en, pl);

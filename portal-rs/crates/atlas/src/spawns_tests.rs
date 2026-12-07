@@ -120,7 +120,7 @@ async fn postgres_spawns_private_markers_and_reports() -> TestResult {
     let csrf = "c".repeat(64);
     for (id, raw) in [(first, &token), (second, &other)] {
         sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only','active','en')").bind(id).bind(format!("{id}@example.invalid")).execute(&pool).await?;
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES ($1,$2,'test',$3,now()+interval '1 hour',now()+interval '1 day')").bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(id).bind(&csrf).execute(&pool).await?;
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,'test',$3,now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2").bind(Sha256::digest(raw.as_bytes()).to_vec()).bind(id).bind(&csrf).execute(&pool).await?;
     }
     assert_eq!(
         call(&app, "GET", "/atlas/private-markers", None, None, "")
@@ -846,7 +846,7 @@ async fn postgres_held_account_lock_sheds_marker_and_report_within_mutation_budg
     let token = "a".repeat(64);
     let csrf = "c".repeat(64);
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,$2,'test-only','active','en')").bind(account).bind(format!("{account}@example.invalid")).execute(&pool).await?;
-    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at) VALUES ($1,$2,'test',$3,now()+interval '1 hour',now()+interval '1 day')").bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind(&csrf).execute(&pool).await?;
+    sqlx::query("INSERT INTO web_sessions(id_hash,account_id,user_agent_summary,csrf_token,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,'test',$3,now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2").bind(Sha256::digest(token.as_bytes()).to_vec()).bind(account).bind(&csrf).execute(&pool).await?;
     let mut holder = pool.begin().await?;
     sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
         .bind(account)

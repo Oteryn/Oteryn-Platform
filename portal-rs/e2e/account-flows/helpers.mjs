@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { expect } from '../fixtures.mjs';
 import { mailLink, seedPasswordRange, submit } from '../helpers.mjs';
 import { cookie, expectSession, hash } from '../security/auth-fixtures.mjs';
-import { query } from '../staff-rbac-helpers.mjs';
+import { query, sudoFields } from '../staff-rbac-helpers.mjs';
 
 export const challenge = 'main form[action$="/mfa/challenge"]';
 export const route = (lang, path) => new RegExp(`/${lang}/${path}$`);
@@ -65,15 +65,6 @@ export async function finishChallenge(page, lang, account, code) {
   await expectSession(await cookie(page.context()), null);
   await submit(page, challenge, { code });
   return expectSignedIn(page, lang, account);
-}
-
-export async function freshTotp(totp, account) {
-  const [{ last_step: lastStep }] = await query(
-    'SELECT last_step FROM account_mfa_totp WHERE account_id=$1 AND confirmed', [account.id],
-  );
-  await expect.poll(() => Math.floor(Date.now() / (totp.period * 1000)), { timeout: 35_000 })
-    .toBeGreaterThan(Number(lastStep));
-  return totp.generate();
 }
 
 export function wrongTotp(totp) {
@@ -148,7 +139,7 @@ export async function createAccountTicket(page, lang, subject, body) {
 
 export async function enableSudo(page, lang, account) {
   await page.goto(`/${lang}/account/sudo`);
-  await submit(page, 'main form', { current_password: account.password });
+  await submit(page, 'main form', await sudoFields(account));
   const [session] = await query(`
     SELECT account_id, sudo_until > clock_timestamp() AS recent FROM web_sessions
     WHERE id_hash=$1

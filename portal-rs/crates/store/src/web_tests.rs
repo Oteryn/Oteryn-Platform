@@ -510,6 +510,42 @@ fn purchase_lookup(key: &str, unit_kinds: &str) -> Option<String> {
     )
 }
 
+async fn seed_checkout_roster(
+    pool: &PgPool,
+    account: Uuid,
+    authority: &str,
+    name: &str,
+) -> Result<(Uuid, Uuid), sqlx::Error> {
+    let character = Uuid::now_v7();
+    let world = Uuid::now_v7();
+    // The snapshot must be covered by this feed watermark even if seeding crosses a second boundary.
+    sqlx::query(
+        "WITH feed AS (
+             UPDATE account_character_feed
+             SET highest_epoch='1',watermark_epoch='1',source_authority=$2,
+                 complete_through=floor(extract(epoch FROM statement_timestamp()))::bigint,
+                 observed_at=floor(extract(epoch FROM statement_timestamp()))::bigint
+             WHERE id=1
+             RETURNING source_authority,highest_epoch,complete_through
+         ), snapshot AS (
+             INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,
+                 projection_revision,source_observed_at,content_digest)
+             SELECT $1,source_authority,highest_epoch,'1',complete_through,decode(repeat('00',32),'hex')
+             FROM feed RETURNING account_id
+         )
+         INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
+         SELECT account_id,$3,$4,$5,'AVAILABLE' FROM snapshot",
+    )
+    .bind(account)
+    .bind(authority)
+    .bind(character)
+    .bind(world)
+    .bind(name)
+    .execute(pool)
+    .await?;
+    Ok((character, world))
+}
+
 #[tokio::test]
 async fn postgres_configured_purchase_flag_controls_offer_form() -> TestResult {
     configured_purchase(CheckoutCase::Flags).await
@@ -566,25 +602,8 @@ async fn configured_purchase(case: CheckoutCase) -> TestResult {
         .await?;
     let (cookie, csrf) = session(&db.pool, buyer).await?;
     let roster_source = "roster-test";
-    let character = Uuid::now_v7();
-    let world = Uuid::now_v7();
-    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority=$1,
-                 complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,
-                 observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1")
-        .bind(roster_source).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,
-                 projection_revision,source_observed_at,content_digest)
-                 VALUES($1,$2,'1','1',floor(extract(epoch FROM clock_timestamp()))::bigint,decode(repeat('00',32),'hex'))")
-        .bind(buyer).bind(roster_source).execute(&db.pool).await?;
-    sqlx::query(
-        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
-                 VALUES($1,$2,$3,'Store Buyer','AVAILABLE')",
-    )
-    .bind(buyer)
-    .bind(character)
-    .bind(world)
-    .execute(&db.pool)
-    .await?;
+    let (character, world) =
+        seed_checkout_roster(&db.pool, buyer, roster_source, "Store Buyer").await?;
 
     let configurations: &[_] = if case == CheckoutCase::Flags {
         &[
@@ -2454,26 +2473,7 @@ async fn postgres_purchase_environment_flags_control_offer_form() -> TestResult 
         .await?;
     let (cookie, _) = session(&db.pool, buyer).await?;
 
-    let roster_source = "shop-roster";
-    let character = Uuid::now_v7();
-    let world = Uuid::now_v7();
-    sqlx::query("UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',source_authority=$1,
-                 complete_through=floor(extract(epoch FROM clock_timestamp()))::bigint,
-                 observed_at=floor(extract(epoch FROM clock_timestamp()))::bigint WHERE id=1")
-        .bind(roster_source).execute(&db.pool).await?;
-    sqlx::query("INSERT INTO account_character_snapshots(account_id,source_authority,projection_epoch,
-                 projection_revision,source_observed_at,content_digest)
-                 VALUES($1,$2,'1','1',floor(extract(epoch FROM clock_timestamp()))::bigint,decode(repeat('00',32),'hex'))")
-        .bind(buyer).bind(roster_source).execute(&db.pool).await?;
-    sqlx::query(
-        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
-                 VALUES($1,$2,$3,'Store Buyer','AVAILABLE')",
-    )
-    .bind(buyer)
-    .bind(character)
-    .bind(world)
-    .execute(&db.pool)
-    .await?;
+    seed_checkout_roster(&db.pool, buyer, "shop-roster", "Store Buyer").await?;
 
     for (disabled, value) in [
         (None, None),
@@ -2529,8 +2529,6 @@ async fn postgres_browser_purchase_rechecks_ownership_after_a_concurrent_transfe
         .await?
         .ok_or("PORTAL_TEST_DATABASE_URL required")?;
     let buyer = Uuid::now_v7();
-    let character = Uuid::now_v7();
-    let world = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
                  VALUES($1,'roster-buyer@example.invalid',now(),'unused-test-hash','active','en')",
@@ -2545,26 +2543,7 @@ async fn postgres_browser_purchase_rechecks_ownership_after_a_concurrent_transfe
     d.wallet
         .adjust(Uuid::now_v7(), buyer, 1000, Uuid::now_v7(), "fixture")
         .await?;
-    sqlx::query(
-        "UPDATE account_character_feed SET highest_epoch='1',watermark_epoch='1',
-         source_authority='shop-roster',complete_through=floor(extract(epoch FROM clock_timestamp())),
-         observed_at=floor(extract(epoch FROM clock_timestamp())) WHERE id=1",
-    ).execute(&db.pool).await?;
-    sqlx::query(
-        "INSERT INTO account_character_snapshots
-         (account_id,projection_epoch,projection_revision,source_authority,source_observed_at,content_digest)
-         SELECT $1,'1','1','shop-roster',complete_through,decode(repeat('00',32),'hex')
-         FROM account_character_feed WHERE id=1",
-    ).bind(buyer).execute(&db.pool).await?;
-    sqlx::query(
-        "INSERT INTO account_characters(account_id,character_id,world_id,name,availability)
-                 VALUES($1,$2,$3,'Aldric','AVAILABLE')",
-    )
-    .bind(buyer)
-    .bind(character)
-    .bind(world)
-    .execute(&db.pool)
-    .await?;
+    let (character, world) = seed_checkout_roster(&db.pool, buyer, "shop-roster", "Aldric").await?;
 
     let app = configured_purchase_router_from_lookup(db.pool.clone(), |key| {
         purchase_lookup(key, r#"["PREMIUM_TIME"]"#)

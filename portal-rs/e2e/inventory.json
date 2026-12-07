@@ -1931,6 +1931,45 @@
       ]
     },
     {
+      "route": "/{lang}/bazaar/stats",
+      "crate": "bazaar",
+      "flags": [
+        "OTERYN_BAZAAR_ENABLED"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/bazaar/src/stats_http.rs:19"
+      ]
+    },
+    {
+      "route": "/{lang}/bazaar/stats/estimate",
+      "crate": "bazaar",
+      "flags": [
+        "OTERYN_BAZAAR_ENABLED"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/bazaar/src/stats_http.rs:20"
+      ]
+    },
+    {
+      "route": "/{lang}/bazaar/stats/compare",
+      "crate": "bazaar",
+      "flags": [
+        "OTERYN_BAZAAR_ENABLED"
+      ],
+      "methods": [
+        "GET"
+      ],
+      "sources": [
+        "crates/bazaar/src/stats_http.rs:21"
+      ]
+    },
+    {
       "route": "/{lang}/account/characters/new",
       "crate": "characters",
       "flags": [],

@@ -1,6 +1,8 @@
 password-title = Zmień hasło
 sudo-title = Potwierdź hasło
 sudo-refused = Sprawdź obecne hasło.
+totp = Kod z aplikacji uwierzytelniającej
+sudo-mfa-refused = Sprawdź obecne hasło i wpisz nowy kod z aplikacji uwierzytelniającej.
 current = Obecne hasło
 new = Nowe hasło (co najmniej 10 znaków)
 confirm = Powtórz nowe hasło

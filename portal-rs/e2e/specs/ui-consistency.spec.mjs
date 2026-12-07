@@ -24,7 +24,7 @@ async function expectTargets(links) {
   }
 }
 
-test('sign-in, registration and verification use the same terms', async ({ page }, info) => {
+test('sign-in, registration and verification use the same terms', { tag: ['@layout', '@i18n'] }, async ({ page }, info) => {
   const { locale: lang } = info.project.metadata;
   const [signIn, createAccount, email] = lang === 'pl'
     ? ['Zaloguj się', 'Utwórz konto', 'Adres e-mail']
@@ -59,7 +59,7 @@ test('sign-in, registration and verification use the same terms', async ({ page 
   await expect(page.getByRole('main').getByLabel(email, { exact: true })).toBeVisible();
 });
 
-test('home uses the page heading scale and matches its title', async ({ page }, info) => {
+test('home uses the page heading scale and matches its title', { tag: ['@layout', '@i18n'] }, async ({ page }, info) => {
   const { locale: lang } = info.project.metadata;
   const title = messages('crates/ui/i18n', lang)['home-link'];
   await page.goto(`/${lang}/`);
@@ -72,7 +72,7 @@ test('home uses the page heading scale and matches its title', async ({ page }, 
 test.describe('home navigation', () => {
   test.use({ hasTouch: true });
 
-  test('switches groups and follows the getting-started link', async ({ page }, info) => {
+  test('switches groups and follows the getting-started link', { tag: ['@layout', '@i18n'] }, async ({ page }, info) => {
     const { locale: lang } = info.project.metadata;
     await page.goto(`/${lang}/`);
 
@@ -104,7 +104,7 @@ test.describe('home navigation', () => {
   });
 });
 
-test('shared footer leads to matching page headings and current links', async ({ page }, info) => {
+test('shared footer leads to matching page headings and current links', { tag: ['@layout', '@i18n'] }, async ({ page }, info) => {
   const { locale: lang } = info.project.metadata;
   await page.goto(`/${lang}/news`);
   const footer = page.locator('footer.foot');
@@ -133,7 +133,7 @@ test('shared footer leads to matching page headings and current links', async ({
   if (mobile(info)) await expectTargets(page.locator('main li > a'));
 });
 
-test('standalone public pages carry one Oteryn title suffix', async ({ page }, info) => {
+test('standalone public pages carry one Oteryn title suffix', { tag: ['@layout', '@i18n'] }, async ({ page }, info) => {
   const { locale: lang } = info.project.metadata;
   for (const path of ['news', 'events', 'help', 'today', 'legal/terms', 'legal/privacy',
     'legal/cookies', 'rules', 'server-information']) {
@@ -143,7 +143,7 @@ test('standalone public pages carry one Oteryn title suffix', async ({ page }, i
   }
 });
 
-test('unavailable rankings identify the category and omit live filtering', async ({ page }, info) => {
+test('unavailable rankings identify the category and omit live filtering', { tag: ['@layout', '@i18n'] }, async ({ page }, info) => {
   const { locale: lang } = info.project.metadata;
   const t = messages('templates/stats/rankings', lang);
   const response = await page.goto(`/${lang}/stats/rankings/yesterday`);
@@ -164,7 +164,7 @@ test('unavailable rankings identify the category and omit live filtering', async
   await expect(main.getByRole('button', { name: t.apply, exact: true })).toBeVisible();
 });
 
-test('delivery and league use their menu labels and suppress empty league sections', async ({ page, request }, info) => {
+test('delivery and league use their menu labels and suppress empty league sections', { tag: ['@layout', '@i18n'] }, async ({ page, request }, info) => {
   const { locale: lang } = info.project.metadata;
   await page.goto(`/${lang}/`);
   await revealNav(page, info);
@@ -205,7 +205,7 @@ test('delivery and league use their menu labels and suppress empty league sectio
   }
 });
 
-test('unavailable Item Bazaar and Shop use shared page presentation', async ({ page }, info) => {
+test('unavailable Item Bazaar and Shop use shared page presentation', { tag: ['@layout', '@i18n'] }, async ({ page }, info) => {
   const { locale: lang } = info.project.metadata;
   const alternate = lang === 'pl' ? 'en' : 'pl';
   const t = messages('crates/bazaar/src/items', lang);

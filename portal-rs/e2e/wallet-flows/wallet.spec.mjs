@@ -4,7 +4,7 @@ import { login, mailLink, seedPasswordRange, submit } from '../helpers.mjs';
 import { otherBrowser, seedAccount, seedEntity } from '../security/auth-fixtures.mjs';
 import { listing } from '../game-sim-helpers.mjs';
 import { seedCoins } from '../admin-wallet/seed.mjs';
-import { loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
+import { loginWithRecoveryCode, query, sudoFields } from '../staff-rbac-helpers.mjs';
 import { coins, entry, ledgerEntry, minorUnits, sandboxTopUp, value, walletBalances as wallet } from './helpers.mjs';
 
 const copy = {
@@ -125,7 +125,7 @@ test('a Bazaar bid moves eligible coins into the wallet reserve', async ({ page,
   const lang = info.project.metadata.locale;
   const bidder = await seedAccount(lang);
   const seller = await seedAccount(lang);
-  const { recoveryCodes: [code] } = await seedEntity('account-mfa', {
+  const { recoveryCodes: [code], totpSecret } = await seedEntity('account-mfa', {
     accountId: seller.id, password: seller.password,
   });
   await seedCoins(bidder, 300);
@@ -135,7 +135,7 @@ test('a Bazaar bid moves eligible coins into the wallet reserve', async ({ page,
     const sellerPage = await sellerContext.newPage();
     await loginWithRecoveryCode(sellerPage, lang, seller, code);
     await sellerPage.goto(`/${lang}/account/sudo`);
-    await submit(sellerPage, 'main form', { current_password: seller.password });
+    await submit(sellerPage, 'main form', await sudoFields({ ...seller, totpSecret }));
     const lot = await listing({ id: seller.id, page: sellerPage }, { id: bidder.id }, lang);
 
     await page.goto(lot.url);

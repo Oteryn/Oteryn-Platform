@@ -1,11 +1,7 @@
 name: Oracle Staging
 run-name: Oracle staging ${{ inputs.source_sha || github.sha }}
 
-# Deploys an exact staging/* (or, by dispatch, codex/*) head to the disposable
-# Oracle staging stack and waits for its Playwright result. It runs only on the
-# dedicated staging runner, which holds one SSH key whose forced command
-# (deploy/oracle/staging-ssh.py) can read staging status/logs or queue a deploy.
-# The production runner and its key are not used.
+# Branch pushes supply a SHA to the deploy workflow on protected main.
 on:
   push:
     branches: ['staging/**']
@@ -21,72 +17,8 @@ on:
         required: false
         default: ''
 
-permissions:
-  contents: read
-
-concurrency:
-  group: oracle-staging
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
   staging:
-    runs-on:
-      group: staging-runners
-      labels: [oteryn-staging]
-    timeout-minutes: 300
-    env:
-      EXPECTED_RUNNER_NAME: oteryn-oracle-staging
-      SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
-      SPEC: ${{ inputs.spec || '' }}
-    steps:
-      - name: Deploy to staging and wait for the result
-        env:
-          ACTUAL_RUNNER_NAME: ${{ runner.name }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$ACTUAL_RUNNER_NAME" = "$EXPECTED_RUNNER_NAME"
-          test "$(id -u)" = 1001
-          test ! -S /var/run/docker.sock
-          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ -z "$SPEC" || "$SPEC" =~ ^specs/[A-Za-z0-9_-][A-Za-z0-9._/-]*\.spec\.mjs$ ]]
-          host() {
-            ssh -F /dev/null -i /home/runner/.ssh/oracle-staging \
-              -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
-              -o UserKnownHostsFile=/home/runner/.ssh/known_hosts \
-              -o ConnectTimeout=10 root@oteryn-deploy-host "$@"
-          }
-          # Exit codes of status/logs: 0 passed, 1 failed, 2 pending.
-          state() {
-            code=0
-            host status "$@" > "$RUNNER_TEMP/status" || code=$?
-            if ((code > 2)); then
-              exit "$code"
-            fi
-          }
-          deadline=$((SECONDS + 4 * 3600))
-          while :; do
-            state
-            [ "$code" != 2 ] && break
-            grep -Fxq 'No staging deployment' "$RUNNER_TEMP/status" && break
-            [ "$SECONDS" -lt "$deadline" ] || { echo 'Another staging deploy is still pending.' >&2; exit 1; }
-            sleep 60
-          done
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            host deploy "$SOURCE_SHA" --deploy-only
-          else
-            host deploy "$SOURCE_SHA" "${SPEC:---full-suite}"
-          fi
-          while :; do
-            state "$SOURCE_SHA"
-            if [ "$code" != 2 ]; then
-              break
-            fi
-            [ "$SECONDS" -lt "$deadline" ] || { echo 'Staging deploy did not finish in time.' >&2; exit 1; }
-            sleep 60
-          done
-          cat "$RUNNER_TEMP/status"
-          logs_code=0
-          host logs "$SOURCE_SHA" || logs_code=$?
-          test "$logs_code" = "$code"
-          exit "$code"
+    uses: Oteryn/Oteryn-Platform/.github/workflows/oracle-staging-deploy.yml@refs/heads/main

@@ -1,7 +1,7 @@
 import { escapeRegex } from '../regex.mjs';
 import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, pool, submit } from '../helpers.mjs';
-import { loginWithRecoveryCode } from '../staff-rbac-helpers.mjs';
+import { loginWithRecoveryCode, sudoFields } from '../staff-rbac-helpers.mjs';
 import { uuid7 } from '../support/bazaar-game.mjs';
 import { postAs, readForm, seedMfa, seedPlayer, signInPlayer } from '../commerce-helpers.mjs';
 
@@ -9,7 +9,7 @@ async function bazaarSeller(page, lang) {
   const seller = await seedPlayer(lang);
   await loginWithRecoveryCode(page, lang, seller, await seedMfa(seller));
   await page.goto(`/${lang}/account/sudo`);
-  await submit(page, 'main form', { current_password: seller.password });
+  await submit(page, 'main form', await sudoFields(seller));
   return seller;
 }
 

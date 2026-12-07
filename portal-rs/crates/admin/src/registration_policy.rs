@@ -12,7 +12,7 @@ use axum::{
 };
 use oteryn_identity::{
     abuse::policy::{self, Policy, StoredPolicy},
-    credentials,
+    credentials, mfa,
 };
 use oteryn_web::{
     Language,
@@ -107,6 +107,7 @@ impl Settings {
 #[derive(Deserialize)]
 pub(super) struct PasswordConfirmation {
     current_password: String,
+    totp: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -191,6 +192,7 @@ struct Page {
     changes: Vec<History>,
     may_manage: bool,
     sudo: bool,
+    requires_totp: bool,
     message: Option<&'static str>,
 }
 
@@ -231,6 +233,7 @@ async fn render(
     } else {
         false
     };
+    let requires_totp = may_manage && !sudo && mfa::confirmed(pool, context.account).await?;
     let mut response = oteryn_web::render(&Page {
         lang,
         csrf: session.csrf_token().await?,
@@ -239,6 +242,7 @@ async fn render(
         changes: changes.into_iter().map(|row| row.display(lang)).collect(),
         may_manage,
         sudo,
+        requires_totp,
         message: notice.map(|(_, key)| key),
     });
     if response.status().is_success()
@@ -311,9 +315,18 @@ pub(super) async fn confirm<I: StaffSession, A: AccountStateReader>(
     if actor != context.account {
         return Err(Error::Denied);
     }
-    let confirmed = credentials::verify(form.current_password, hash).await?;
+    let confirmed = credentials::verify_sudo(
+        &s.pool,
+        &mut tx,
+        actor,
+        form.current_password,
+        hash,
+        form.totp.as_deref(),
+        false,
+    )
+    .await?;
     rbac::authorize_mutation(&mut tx, &[], &authority, context, PERMISSIONS).await?;
-    if !confirmed {
+    if confirmed.is_none() {
         tx.rollback().await?;
         return render(
             &s.pool,

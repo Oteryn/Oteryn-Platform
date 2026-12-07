@@ -398,6 +398,9 @@ async fn add_marker(
     .fetch_one(&mut *tx)
     .await
     .map_err(unavailable)?;
+    if !session.live_in(&mut tx).await.map_err(unavailable)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
     tx.commit().await.map_err(unavailable)?;
     Ok((StatusCode::CREATED, Json(marker)).into_response())
 }
@@ -407,15 +410,20 @@ async fn remove_marker(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
     let account = owner(&pool, &session).await?;
+    let mut tx = lock_annotation_account(&pool, account, None).await?;
     let result = sqlx::query("DELETE FROM atlas_private_markers WHERE id=$1 AND account_id=$2")
         .bind(id)
         .bind(account)
-        .execute(&pool)
+        .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
     if result.rows_affected() != 1 {
         return Err(StatusCode::NOT_FOUND);
     }
+    if !session.live_in(&mut tx).await.map_err(unavailable)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    tx.commit().await.map_err(unavailable)?;
     Ok(StatusCode::NO_CONTENT)
 }
 /// Submit to the local pending map report queue.
@@ -485,6 +493,9 @@ async fn report(
     .execute(&mut *tx)
     .await
     .map_err(unavailable)?;
+    if !session.live_in(&mut tx).await.map_err(unavailable)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
     tx.commit().await.map_err(unavailable)?;
     Ok(StatusCode::CREATED)
 }

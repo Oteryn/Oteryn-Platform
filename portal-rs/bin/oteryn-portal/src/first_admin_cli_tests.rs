@@ -6,7 +6,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use std::time::Duration;
-use totp_rs::{Algorithm, TOTP};
+use totp_rs::Builder;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -63,7 +63,11 @@ impl Database {
             .await?
             .ok_or("test account MFA enrollment failed")?;
         if confirmed {
-            let code = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret.to_vec())?.generate_current()?;
+            let code = Builder::new()
+                .with_secret(secret)
+                .build()?
+                .generate_current()
+                .to_string();
             mfa.confirm(id, &password, &code)
                 .await?
                 .ok_or("test account MFA confirmation failed")?;

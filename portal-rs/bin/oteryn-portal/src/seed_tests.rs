@@ -565,7 +565,7 @@ async fn bootstrap_intent_is_issued_once_and_readable() -> TestResult {
 
 #[tokio::test]
 async fn account_mfa_enrols_once_and_the_secret_logs_in() -> TestResult {
-    use totp_rs::{Algorithm, Secret, TOTP};
+    use totp_rs::{Builder, Secret};
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -597,8 +597,12 @@ async fn account_mfa_enrols_once_and_the_secret_logs_in() -> TestResult {
         .await?;
     assert!(required);
     // The returned secret produces a code the portal accepts at the current step.
-    let secret = Secret::Encoded(out["totpSecret"].as_str().unwrap().to_owned()).to_bytes()?;
-    let code = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+    let secret = Secret::try_from_base32(out["totpSecret"].as_str().unwrap())?;
+    let code = Builder::new()
+        .with_secret(secret)
+        .build()?
+        .generate_current()
+        .to_string();
     assert!(mfa.verify_totp(id, &code).await?);
 
     // The secret exists only at enrolment: a rerun is a conflict, never a re-key.
@@ -608,7 +612,7 @@ async fn account_mfa_enrols_once_and_the_secret_logs_in() -> TestResult {
 
 #[tokio::test]
 async fn staging_seed_provisions_staff_with_supplied_totp_and_an_unverified_player() -> TestResult {
-    use totp_rs::{Algorithm, Secret, TOTP};
+    use totp_rs::{Builder, Secret};
     let Some(db) = Database::new().await? else {
         return Ok(());
     };
@@ -642,7 +646,7 @@ async fn staging_seed_provisions_staff_with_supplied_totp_and_an_unverified_play
     ));
 
     let raw = vec![0xaf; 20];
-    let encoded = Secret::Raw(raw.clone()).to_encoded().to_string();
+    let encoded = Secret::from(raw.as_slice()).to_base32();
     let result = db
         .seed(
             "account-mfa",
@@ -652,7 +656,11 @@ async fn staging_seed_provisions_staff_with_supplied_totp_and_an_unverified_play
         )
         .await?;
     assert_eq!(result, json!({"entity": "account-mfa", "accountId": id}));
-    let code = TOTP::new(Algorithm::SHA1, 6, 1, 30, raw)?.generate_current()?;
+    let code = Builder::new()
+        .with_secret(raw)
+        .build()?
+        .generate_current()
+        .to_string();
     assert!(db.settings().mfa.unwrap().verify_totp(id, &code).await?);
 
     db.twice(

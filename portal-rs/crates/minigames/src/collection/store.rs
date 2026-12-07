@@ -369,6 +369,16 @@ impl Collection {
             .collect()
     }
     pub async fn save_deck(&self, account: Uuid, deck: Deck, now: u64) -> Result<()> {
+        self.save_deck_with_session(account, deck, now, None).await
+    }
+
+    pub(super) async fn save_deck_with_session(
+        &self,
+        account: Uuid,
+        deck: Deck,
+        now: u64,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<()> {
         self.enabled()?;
         valid_deck(&deck.name, &deck.cards)?;
         if deck.id.get_version_num() != 7 {
@@ -404,10 +414,25 @@ impl Collection {
         if changed.rows_affected() != 1 {
             return Err(Error::Denied);
         }
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }
     pub async fn start(&self, account: Uuid, deck_id: Uuid, now: u64) -> Result<Uuid> {
+        self.start_with_session(account, deck_id, now, None).await
+    }
+
+    pub(super) async fn start_with_session(
+        &self,
+        account: Uuid,
+        deck_id: Uuid,
+        now: u64,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<Uuid> {
         self.eligible(account).await?;
         let deck = self
             .decks(account)
@@ -439,6 +464,11 @@ impl Collection {
             return Err(Error::Conflict);
         }
         sqlx::query("INSERT INTO collection_battles(id,account_id,character_id,deck_id,state) VALUES($1,$2,$3,$4,$5)").bind(id).bind(account).bind(deck.character).bind(deck_id).bind(sqlx::types::Json(battle)).execute(&mut *tx).await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(id)
     }
@@ -477,6 +507,19 @@ impl Collection {
         expected: u32,
         action: Action,
         now: u64,
+    ) -> Result<()> {
+        self.turn_with_session(account, id, expected, action, now, None)
+            .await
+    }
+
+    pub(super) async fn turn_with_session(
+        &self,
+        account: Uuid,
+        id: Uuid,
+        expected: u32,
+        action: Action,
+        now: u64,
+        session: Option<&oteryn_web::session::BrowserSession>,
     ) -> Result<()> {
         // Check ownership and freshness before exposing or changing any private state.
         let checked = self.battle(account, id, now).await?;
@@ -519,6 +562,11 @@ impl Collection {
         .bind(sqlx::types::Json(state))
         .execute(&mut *tx)
         .await?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -593,10 +641,24 @@ impl Collection {
     /// Owner-only cleanup remains possible after a source is retired or a
     /// character is transferred. It exposes no history and grants no rewards.
     pub async fn forfeit(&self, account: Uuid, id: Uuid) -> Result<Uuid> {
+        self.forfeit_with_session(account, id, None).await
+    }
+
+    pub(super) async fn forfeit_with_session(
+        &self,
+        account: Uuid,
+        id: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<Uuid> {
         self.eligible(account).await?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         self.lock_account(&mut tx, account).await?;
         let character = sqlx::query_scalar("UPDATE collection_battles SET state=jsonb_set(state,'{outcome}','\"defeat\"'),updated_at=now() WHERE id=$1 AND account_id=$2 AND state->>'outcome'='active' RETURNING character_id").bind(id).bind(account).fetch_optional(&mut *tx).await?.ok_or(Error::Denied)?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(character)
     }
@@ -604,6 +666,15 @@ impl Collection {
 
 impl Collection {
     pub async fn delete_deck(&self, account: Uuid, id: Uuid) -> Result<Uuid> {
+        self.delete_deck_with_session(account, id, None).await
+    }
+
+    pub(super) async fn delete_deck_with_session(
+        &self,
+        account: Uuid,
+        id: Uuid,
+        session: Option<&oteryn_web::session::BrowserSession>,
+    ) -> Result<Uuid> {
         self.eligible(account).await?;
         let mut tx = crate::browser::begin(&self.pool).await?;
         self.lock_account(&mut tx, account).await?;
@@ -615,6 +686,11 @@ impl Collection {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Denied)?;
+        if let Some(session) = session
+            && !session.live_in(&mut tx).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(character)
     }

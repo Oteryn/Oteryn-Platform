@@ -20471,6 +20471,87 @@
     },
     {
       "listener": "public",
+      "path": "/{lang}/bazaar/stats",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/bazaar/src/stats_http.rs:19",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/bazaar/stats",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/bazaar/src/stats_http.rs:19",
+          "guard": {
+            "kind": "anonymous"
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/bazaar/stats/compare",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/bazaar/src/stats_http.rs:21",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/bazaar/stats/compare",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/bazaar/src/stats_http.rs:21",
+          "guard": {
+            "kind": "anonymous"
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/bazaar/stats/estimate",
+      "method": "GET",
+      "registrations": [
+        {
+          "source": "crates/bazaar/src/stats_http.rs:20",
+          "guard": {
+            "kind": "anonymous"
+          }
+        }
+      ]
+    },
+    {
+      "listener": "public",
+      "path": "/{lang}/bazaar/stats/estimate",
+      "method": "HEAD",
+      "registrations": [
+        {
+          "source": "crates/bazaar/src/stats_http.rs:20",
+          "guard": {
+            "kind": "anonymous"
+          },
+          "implicitFrom": "GET"
+        }
+      ]
+    },
+    {
+      "listener": "public",
       "path": "/{lang}/bazaar/{listing}",
       "method": "GET",
       "registrations": [

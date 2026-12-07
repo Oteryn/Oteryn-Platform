@@ -80,7 +80,11 @@ impl Command {
         // premium grant needs four eyes. Revocation only removes value.
         matches!(
             self,
-            Self::Grant { .. } | Self::Adjust { .. } | Self::Refund | Self::RefundCoins { .. }
+            Self::Grant { .. }
+                | Self::Adjust { .. }
+                | Self::ReverseTransfer
+                | Self::Refund
+                | Self::RefundCoins { .. }
         )
     }
     fn validate(&self, flags: Flags) -> Result<(), Error> {
@@ -117,7 +121,7 @@ impl Command {
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub request_id: Uuid,
-    /// Immutable account id, or payment intent id for payment operations.
+    /// Immutable account, payment intent, or wallet transfer ID.
     pub target: Uuid,
     pub reason: String,
     pub command: Command,
@@ -394,14 +398,11 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         let mut tx = self.pool.begin().await?;
         rbac::mutation_budget(&mut tx).await?;
         let approval = approval_target(&mut tx, id).await?;
-        let ApprovalTarget {
-            original,
-            owner,
-            command: saved,
-        } = approval;
+        let mut participants = vec![context.account, approval.original];
+        participants.extend_from_slice(&approval.target_accounts);
         rbac::authorize_mutation_with_resources(
             &mut tx,
-            &[context.account, original, owner],
+            &participants,
             move |connection| {
                 Box::pin(async move {
                     sqlx::query("SELECT id FROM commerce_operations WHERE id=$1 FOR UPDATE")
@@ -413,10 +414,12 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
             },
             &self.auth,
             context,
-            &[rbac::Permission::Access, saved.permission()],
+            &[rbac::Permission::Access, approval.command.permission()],
         )
         .await?;
-        let change = self.approve_locked(&mut tx, context, id, owner).await?;
+        let change = self
+            .approve_locked(&mut tx, context, id, &approval.target_accounts)
+            .await?;
         let replayed = change.is_none();
         if let Some((actor, request, hash, result)) = change {
             record(
@@ -446,7 +449,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         tx: &mut Transaction<'_, Postgres>,
         context: rbac::CheckContext,
         id: Uuid,
-        owner: Uuid,
+        target_accounts: &[Uuid],
     ) -> Result<Option<(Uuid, Request, String, Value)>, Error> {
         let row = sqlx::query("SELECT actor_id,target_id,command,reason_sha256,requires_approval,approved_by,result FROM commerce_operations WHERE id=$1 FOR UPDATE")
             .bind(id).fetch_optional(&mut **tx).await?.ok_or(Error::Invalid)?;
@@ -456,7 +459,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         command.validate(self.flags)?;
         self.authorize_in(tx, context, &command).await?;
         if actor == context.account
-            || owner == context.account
+            || target_accounts.contains(&context.account)
             || !row.try_get::<bool, _>("requires_approval")?
         {
             return Err(Error::Denied);
@@ -590,7 +593,7 @@ enum Submission {
 
 struct ApprovalTarget {
     original: Uuid,
-    owner: Uuid,
+    target_accounts: Vec<Uuid>,
     command: Command,
 }
 
@@ -605,10 +608,17 @@ async fn approval_target(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<Appr
             .await?
             .ok_or(Error::Invalid)?;
     let command = serde_json::from_value(command).map_err(|_| Error::Unavailable)?;
-    let owner = payment_owner(conn, &command, target).await?;
+    let target_accounts = if matches!(command, Command::ReverseTransfer) {
+        let (sender, recipient, _) = oteryn_wallet::transfer_parties_in(conn, target)
+            .await
+            .map_err(wallet_action_error)?;
+        vec![sender, recipient]
+    } else {
+        vec![payment_owner(conn, &command, target).await?]
+    };
     Ok(ApprovalTarget {
         original,
-        owner,
+        target_accounts,
         command,
     })
 }

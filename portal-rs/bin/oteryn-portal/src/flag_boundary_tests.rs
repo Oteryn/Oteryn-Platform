@@ -2177,6 +2177,16 @@ mod flag_boundary {
             disabled_status: None,
         },
         RoutePrerequisites {
+            flags: &["OTERYN_BAZAAR_ENABLED"],
+            paths: &[
+                "/{lang}/bazaar/stats",
+                "/{lang}/bazaar/stats/compare",
+                "/{lang}/bazaar/stats/estimate",
+            ],
+            registration_removed: true,
+            disabled_status: None,
+        },
+        RoutePrerequisites {
             flags: &["OTERYN_SUPPORT_TICKETS"],
             paths: &["/admin/support/tickets", "/{lang}/admin/support/tickets"],
             registration_removed: true,

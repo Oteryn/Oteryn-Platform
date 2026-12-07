@@ -184,7 +184,7 @@ async fn create(
 ) -> Result<Redirect, StatusCode> {
     let locale = Locale::new(lang)?;
     let account = session.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    planner::create(&journal.pool, account, form)
+    planner::create(&journal.pool, account, form, Some(&session))
         .await
         .map_err(planner_status)?;
     Ok(Redirect::to(&locale.url()))
@@ -203,9 +203,15 @@ async fn change(
 ) -> Result<Redirect, StatusCode> {
     let locale = Locale::new(lang)?;
     let account = session.account_id().await.ok_or(StatusCode::FORBIDDEN)?;
-    planner::change(&journal.pool, account, parse_id(&goal)?, form.action)
-        .await
-        .map_err(planner_status)?;
+    planner::change(
+        &journal.pool,
+        account,
+        parse_id(&goal)?,
+        form.action,
+        Some(&session),
+    )
+    .await
+    .map_err(planner_status)?;
     Ok(Redirect::to(&locale.url()))
 }
 

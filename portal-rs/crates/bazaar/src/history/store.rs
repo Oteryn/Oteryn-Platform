@@ -244,7 +244,12 @@ async fn lock_publication(db: &mut PgConnection, sale: Uuid) -> Result<bool, Err
     .is_some())
 }
 
-pub(super) async fn change(pool: &PgPool, actor: Uuid, input: Change) -> Result<(), Error> {
+pub(super) async fn change(
+    pool: &PgPool,
+    actor: Uuid,
+    input: Change,
+    session: Option<&oteryn_web::session::BrowserSession>,
+) -> Result<(), Error> {
     let mut tx = pool.begin().await?;
     authorize(&mut tx, actor, true).await?;
     match input {
@@ -335,6 +340,11 @@ pub(super) async fn change(pool: &PgPool, actor: Uuid, input: Change) -> Result<
         Change::Share { sale } | Change::Unshare { sale } => {
             share(&mut tx, actor, sale, matches!(input, Change::Share { .. })).await?;
         }
+    }
+    if let Some(session) = session
+        && !session.live_in(&mut tx).await?
+    {
+        return Err(Error::Denied);
     }
     tx.commit().await?;
     Ok(())

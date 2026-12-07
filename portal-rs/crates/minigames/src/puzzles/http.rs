@@ -317,7 +317,7 @@ async fn answer(
     let Form(form) = form.map_err(|_| StatusCode::BAD_REQUEST)?;
     state
         .puzzles
-        .answer(account(&session).await?, id, form.choice)
+        .answer_with_session(account(&session).await?, id, form.choice, Some(&session))
         .await
         .map_err(status)?;
     Ok(Redirect::to(&format!("/{lang}/puzzles")).into_response())

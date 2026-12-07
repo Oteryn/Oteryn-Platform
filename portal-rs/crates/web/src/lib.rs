@@ -581,6 +581,7 @@ fn router_with_entry_owners(state: AppState, static_dir: &str, module_entry_page
                 };
                 Ok(BrowserContext {
                     account_id,
+                    session_hash: session.identity_hash().await,
                     csrf_token,
                     flash,
                 })

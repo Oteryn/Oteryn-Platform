@@ -422,6 +422,18 @@ impl Reports {
         revision: i64,
         body: &str,
     ) -> Result<()> {
+        self.save_note_with_session(account, target, revision, body, None)
+            .await
+    }
+
+    pub(super) async fn save_note_with_session(
+        &self,
+        account: Uuid,
+        target: Target,
+        revision: i64,
+        body: &str,
+        session_hash: Option<&[u8]>,
+    ) -> Result<()> {
         self.enabled()?;
         target.validate()?;
         validate_note_body(body)?;
@@ -436,6 +448,11 @@ impl Reports {
         } else {
             sqlx::query("INSERT INTO pd_report_notes(account_id,target_kind,target_id,body,updated_at) VALUES($1,$2,$3,$4,clock_timestamp()) ON CONFLICT(account_id,target_kind,target_id) DO UPDATE SET body=excluded.body,updated_at=excluded.updated_at")
                 .bind(account).bind(target.kind()).bind(target.id).bind(body).execute(&mut *tx).await?;
+        }
+        if let Some(hash) = session_hash
+            && !oteryn_db::live_browser_session(&mut tx, account, hash).await?
+        {
+            return Err(Error::Denied);
         }
         tx.commit().await?;
         Ok(())
@@ -468,6 +485,17 @@ impl Reports {
         revision: i64,
         enabled: bool,
     ) -> Result<()> {
+        self.email_preference_with_session(account, revision, enabled, None)
+            .await
+    }
+
+    pub(super) async fn email_preference_with_session(
+        &self,
+        account: Uuid,
+        revision: i64,
+        enabled: bool,
+        session_hash: Option<&[u8]>,
+    ) -> Result<()> {
         if enabled && !self.flags.email_delivery() {
             return Err(Error::Disabled);
         }
@@ -476,6 +504,11 @@ impl Reports {
         EditScope::Email.advance(&mut tx, account, revision).await?;
         sqlx::query("INSERT INTO pd_report_preferences(account_id,email_enabled) VALUES($1,$2) ON CONFLICT(account_id) DO UPDATE SET email_enabled=$2,revision=pd_report_preferences.revision+1,updated_at=now()")
             .bind(account).bind(enabled).execute(&mut *tx).await?;
+        if let Some(hash) = session_hash
+            && !oteryn_db::live_browser_session(&mut tx, account, hash).await?
+        {
+            return Err(Error::Denied);
+        }
         tx.commit().await?;
         Ok(())
     }

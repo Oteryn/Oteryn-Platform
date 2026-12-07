@@ -14,13 +14,20 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
+
+mod stream_body;
 
 const MIB: usize = 1024 * 1024;
 /// Connection adapter evidence, populated only after certificate verification.
 /// The adapter must pass the certificate subject CN, never an HTTP header.
 #[derive(Debug, Clone)]
-pub struct VerifiedAgent(String);
+pub struct VerifiedAgent {
+    id: String,
+    // The TLS adapter creates one per connection and clones it for requests.
+    stream_slot: Arc<Semaphore>,
+}
 impl VerifiedAgent {
     pub fn from_verified_certificate_cn(cn: &str) -> Result<Self, HttpError> {
         let id = cn
@@ -34,10 +41,13 @@ impl VerifiedAgent {
         {
             return Err(HttpError::forbidden());
         }
-        Ok(Self(id.to_owned()))
+        Ok(Self {
+            id: id.to_owned(),
+            stream_slot: Arc::new(Semaphore::new(1)),
+        })
     }
     pub fn agent_id(&self) -> &str {
-        &self.0
+        &self.id
     }
 }
 /// Agent selection for the internal mTLS adapter (ADR 0047 §1). The verified
@@ -69,7 +79,7 @@ impl AgentIdentities {
     /// `cn` and `verified` must come from a leaf certificate the TLS stack verified.
     pub fn verify(&self, cn: &str, verified: &Identity) -> Option<VerifiedAgent> {
         let agent = VerifiedAgent::from_verified_certificate_cn(cn).ok()?;
-        let mut entries = self.0.iter().filter(|(id, _)| id == &agent.0);
+        let mut entries = self.0.iter().filter(|(id, _)| id == agent.agent_id());
         let (_, identity) = entries.next()?;
         // A duplicate agent id is ambiguous and denied.
         if entries.next().is_some() {
@@ -204,6 +214,9 @@ pub fn router_with_phase2(
         return Err(guard::ConfigError);
     }
     let gate = Arc::new(tokio::sync::Mutex::new(()));
+    // Shared by every configured agent. At most two 90 MiB wire requests
+    // may be in receipt, decoding, or storage at the same time.
+    let stream_slots = Arc::new(Semaphore::new(2));
     let mut agents = Vec::new();
     for binding in bindings {
         if VerifiedAgent::from_verified_certificate_cn(&format!(
@@ -227,20 +240,20 @@ pub fn router_with_phase2(
             .route("/channel", post(channel))
             .route("/rollups", post(rollups))
             .route("/heartbeat", post(heartbeat));
-        let large = Router::new().route("/stream", post(stream));
-        let protect = |r, max, json| {
-            guard::protect(
-                r,
-                identities.clone(),
-                RoutePolicy {
-                    enabled,
-                    group: binding.agent_id.clone(),
-                    max_body_bytes: max,
-                    max_json_depth: 32,
-                    json,
-                },
-            )
+        let policy = |max, json| RoutePolicy {
+            enabled,
+            group: binding.agent_id.clone(),
+            max_body_bytes: max,
+            max_json_depth: 32,
+            json,
         };
+        let protect = |r, max, json| guard::protect(r, identities.clone(), policy(max, json));
+        let large = stream_body::route(
+            Router::new().route("/stream", post(stream)),
+            identities.clone(),
+            policy(90 * MIB, JsonRule::Object),
+            stream_slots.clone(),
+        );
         let routes = Router::new()
             .nest(
                 "/internal/v1/admin-control",
@@ -250,7 +263,7 @@ pub fn router_with_phase2(
                         MIB,
                         JsonRule::ValidatedObject(canonical::valid_object),
                     ))
-                    .merge(protect(large, 90 * MIB, JsonRule::Object)),
+                    .merge(large),
             )
             .layer(axum::extract::DefaultBodyLimit::disable())
             .with_state(context);
@@ -279,7 +292,7 @@ async fn dispatch_peer(State(state): State<Dispatch>, request: Request, _: Next)
     let Some(peer) = request.extensions().get::<VerifiedAgent>() else {
         return HttpError::forbidden().into_response();
     };
-    let Some((_, routes)) = state.agents.iter().find(|(id, _)| id == &peer.0) else {
+    let Some((_, routes)) = state.agents.iter().find(|(id, _)| id == peer.agent_id()) else {
         return HttpError::forbidden().into_response();
     };
     use tower::ServiceExt;
@@ -593,31 +606,20 @@ async fn owns_request(
     }
     Ok(())
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Stream {
-    agent_id: String,
-    owner_epoch: i64,
-    request_id: Uuid,
-    chunks: Vec<Chunk>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Chunk {
-    index: u8,
-    data: String,
-}
 async fn stream(
     State(ctx): State<Context>,
-    raw: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+    mut request: Request,
 ) -> Result<Json<Value>, HttpError> {
-    let p: Stream = body(raw)?;
+    let p = request
+        .extensions_mut()
+        .remove::<stream_body::Parsed>()
+        .ok_or_else(HttpError::invalid)?;
     check(&ctx, &p.agent_id, p.owner_epoch)?;
-    if p.chunks.is_empty() || p.chunks.len() > 64 {
+    if p.chunks.items.is_empty() || p.chunks.overflow {
         return Err(HttpError::limit());
     }
     let mut chunks = Vec::new();
-    for c in p.chunks {
+    for c in p.chunks.items {
         if c.index >= 64 || c.data.len() > MIB.div_ceil(3) * 4 {
             return Err(HttpError::limit());
         }
@@ -776,7 +778,7 @@ pub(crate) fn configured_bindings() -> Result<Vec<AgentBinding>, Box<dyn std::er
                 })
                 .transpose()?;
             Ok(AgentBinding {
-                agent_id: peer.0,
+                agent_id: peer.id,
                 allowed_worlds: b.allowed_worlds,
                 allowed_nodes: b.allowed_nodes,
                 identity,

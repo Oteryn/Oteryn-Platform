@@ -340,6 +340,7 @@
       "fields": [
         "_csrf",
         "grant",
+        "current_password",
         "recovery_key"
       ],
       "submits": [
@@ -1293,7 +1294,8 @@
       "actionVariants": [],
       "fields": [
         "_csrf",
-        "current_password"
+        "current_password",
+        "totp"
       ],
       "submits": [
         {}
@@ -1945,7 +1947,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:43",
+      "source": "templates/bazaar/history.html:44",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -1973,7 +1975,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:126",
+      "source": "templates/bazaar/history.html:127",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -1991,7 +1993,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:168",
+      "source": "templates/bazaar/history.html:169",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -2009,7 +2011,7 @@
       ]
     },
     {
-      "source": "templates/bazaar/history.html:177",
+      "source": "templates/bazaar/history.html:178",
       "ordinal": 1,
       "action": "/{{ lang }}/account/bazaar/history",
       "actionVariants": [],
@@ -4726,7 +4728,7 @@
       ]
     },
     {
-      "source": "crates/identity/src/credentials_http.rs:234",
+      "source": "crates/identity/src/credentials_http.rs:235",
       "ordinal": 1,
       "action": "",
       "actionVariants": [],
@@ -4734,7 +4736,8 @@
         "_csrf",
         "current_password",
         "password",
-        "password_confirmation"
+        "password_confirmation",
+        "totp"
       ],
       "submits": [
         {}
@@ -5509,7 +5512,7 @@
       "route": "/account/security/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:170",
+          "source": "crates/identity/src/credentials_http.rs:171",
           "handler": "revoke_native_device"
         }
       ]
@@ -5549,7 +5552,7 @@
       "route": "/account/sudo",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:158",
+          "source": "crates/identity/src/credentials_http.rs:159",
           "handler": "sudo"
         }
       ]
@@ -6899,7 +6902,7 @@
       "route": "/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:163",
+          "source": "crates/identity/src/credentials_http.rs:164",
           "handler": "change"
         }
       ]
@@ -7051,7 +7054,7 @@
       "route": "/{lang}/account/characters/new",
       "sources": [
         {
-          "source": "crates/characters/src/create_web/http.rs:97",
+          "source": "crates/characters/src/create_web/http.rs:98",
           "handler": "submit::"
         }
       ]
@@ -7145,7 +7148,7 @@
       "route": "/{lang}/account/journal/reports/email",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:473",
+          "source": "crates/playerdata/src/reports/http.rs:478",
           "handler": "preference"
         }
       ]
@@ -7155,7 +7158,7 @@
       "route": "/{lang}/account/journal/reports/notes",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:465",
+          "source": "crates/playerdata/src/reports/http.rs:470",
           "handler": "save_note"
         }
       ]
@@ -7165,7 +7168,7 @@
       "route": "/{lang}/account/journal/reports/weekly-note",
       "sources": [
         {
-          "source": "crates/playerdata/src/reports/http.rs:474",
+          "source": "crates/playerdata/src/reports/http.rs:479",
           "handler": "save_weekly_note"
         }
       ]
@@ -7369,7 +7372,7 @@
       "route": "/{lang}/account/security/native-devices",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:170",
+          "source": "crates/identity/src/credentials_http.rs:171",
           "handler": "revoke_native_device"
         }
       ]
@@ -7419,7 +7422,7 @@
       "route": "/{lang}/account/sudo",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:158",
+          "source": "crates/identity/src/credentials_http.rs:159",
           "handler": "sudo"
         }
       ]
@@ -7955,7 +7958,7 @@
       "route": "/{lang}/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:163",
+          "source": "crates/identity/src/credentials_http.rs:164",
           "handler": "change"
         }
       ]
@@ -8311,7 +8314,7 @@
       "route": "/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:163",
+          "source": "crates/identity/src/credentials_http.rs:164",
           "handler": "change"
         }
       ]
@@ -8355,7 +8358,7 @@
       "route": "/{lang}/password/change",
       "sources": [
         {
-          "source": "crates/identity/src/credentials_http.rs:163",
+          "source": "crates/identity/src/credentials_http.rs:164",
           "handler": "change"
         }
       ]

@@ -104,7 +104,7 @@ impl Privacy {
         .bind(account)
         .fetch_optional(&mut *tx)
         .await?;
-        if revision.is_none() || !actor.live(&mut tx).await? {
+        if revision.is_none() {
             return Ok(SaveOutcome::Refused);
         }
         if expected_revision.is_some() && expected_revision != revision {
@@ -114,6 +114,9 @@ impl Privacy {
         let saved: Preferences = sqlx::query_as("UPDATE accounts SET public_account_association=$2,public_status_visible=$3,locale=$4,privacy_revision=privacy_revision+1,updated_at=now() WHERE id=$1 RETURNING public_account_association,public_status_visible,locale,privacy_revision")
             .bind(account).bind(association).bind(status).bind(locale).fetch_one(&mut *tx).await?;
         record_revision(&mut tx, account, saved.privacy_revision).await?;
+        if !actor.live_before_commit(&mut tx).await? {
+            return Ok(SaveOutcome::Refused);
+        }
         tx.commit().await?;
         Ok(SaveOutcome::Saved(saved))
     }
