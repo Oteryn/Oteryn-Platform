@@ -546,7 +546,9 @@ async fn channel(
     };
     let mut tx = ctx.pool.begin().await?;
     crate::rbac::mutation_budget(&mut tx).await?;
-    store::ownership_lock(&mut tx, true).await?;
+    if offered {
+        store::ownership_lock(&mut tx, true).await?;
+    }
     ingress_lock(&mut tx, true).await?;
     let negotiated = if let Some(registry) = ctx.registry.as_ref().filter(|_| offered) {
         dispatch::session(&mut tx, registry, &p.agent_id, p.owner_epoch, true).await?
