@@ -1196,7 +1196,7 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
             + std::time::Duration::from_secs(1),
     )
     .await;
-    service.tick().await?;
+    poll_during_scheduler_tick(pool, &service, unchanged).await?;
     let expired_schedule = service.schedule(expired).await?.ok_or(Error::NotFound)?;
     assert_eq!(expired_schedule.state, "needs-reconfirmation");
     assert_eq!(
@@ -1375,6 +1375,99 @@ async fn exercise_schedules(pool: &PgPool) -> Result<(), Box<dyn std::error::Err
     .await?;
     assert!(stale_recheck.is_none());
     Ok(())
+}
+
+async fn poll_during_scheduler_tick(
+    pool: &PgPool,
+    service: &Commands,
+    first_due: Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::control_http::{router_with_dispatch, tests::*};
+
+    sqlx::query("INSERT INTO admin_control_admission(environment, admission_generation, draining, activation_confirmed)
+        VALUES ('staging', 7, false, true)").execute(pool).await?;
+    sqlx::query(
+        "INSERT INTO admin_control_route_owners(environment,route,agent_id,owner_epoch)
+        VALUES ('staging','global','agent-a',1)",
+    )
+    .execute(pool)
+    .await?;
+    let mut registry = registry_fixture();
+    registry[0]["epochs"] = json!([1]);
+    let app = router_with_dispatch(
+        pool.clone(),
+        true,
+        vec![test_binding()?],
+        service.store.phase2().clone(),
+        Some(std::sync::Arc::new(
+            crate::control::dispatch::Registry::parse(&registry.to_string())
+                .map_err(|error| format!("{error:?}"))?,
+        )),
+    )
+    .map_err(|error| format!("{error:?}"))?;
+    let offer = Some(("oteryn-admin-dispatch", DISPATCH_V1));
+    let mut hello = game_hello(1, json!([{"operation":"world.restart","version":1}]));
+    hello["build_revision"] = json!("phase2");
+    let response = post_dispatch(app.clone(), "hello", hello, true, offer).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(response.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+
+    sqlx::query("UPDATE admin_control_scheduled_commands SET next_check_at=due_at-interval '1 second' WHERE intent_id=$1")
+        .bind(first_due).execute(pool).await?;
+    // Pause the scheduler after its account and RBAC locks, before ownership.
+    let mut gate = pool.begin().await?;
+    sqlx::query("SELECT id FROM admin_control_command_intents WHERE id=$1 FOR UPDATE")
+        .bind(first_due)
+        .execute(&mut *gate)
+        .await?;
+    let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    let (tick, poll) = tokio::join!(service.tick(), async move {
+        let scheduler_pid = wait_for_blocked_backend(&mut gate, gate_pid).await?;
+        let (response, release) = tokio::join!(
+            post_dispatch(app, "channel", game_poll(1, 0), true, offer),
+            async move {
+                // The channel must reach its RBAC wait while the tick still holds RBAC.
+                wait_for_blocked_backend(&mut gate, scheduler_pid).await?;
+                gate.commit().await?;
+                Ok::<(), Box<dyn std::error::Error>>(())
+            },
+        );
+        release?;
+        Ok::<_, Box<dyn std::error::Error>>(response)
+    });
+    tick?;
+    let poll = poll?;
+    assert_eq!(poll.status(), axum::http::StatusCode::OK);
+    assert_eq!(poll.headers()["oteryn-admin-dispatch"], DISPATCH_V1);
+    let schedule = service.schedule(first_due).await?.ok_or(Error::NotFound)?;
+    assert_eq!(
+        schedule.issue, None,
+        "scheduler failed to dispatch its recheck"
+    );
+    Ok(())
+}
+
+async fn wait_for_blocked_backend(
+    connection: &mut sqlx::PgConnection,
+    blocker: i32,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    Ok(tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Some(pid) = sqlx::query_scalar(
+                "SELECT DISTINCT pid FROM pg_locks WHERE NOT granted AND $1=ANY(pg_blocking_pids(pid))",
+            )
+            .bind(blocker)
+            .fetch_optional(&mut *connection)
+            .await?
+            {
+                return Ok::<_, sqlx::Error>(pid);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await??)
 }
 
 fn test_binding()

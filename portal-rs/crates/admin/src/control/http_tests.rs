@@ -244,7 +244,7 @@ pub(in crate::control) async fn post_dispatch(
 /// Game agent hello framing, transcribed from Oteryn-Game
 /// `crates/admin/agent/src/channel.rs` L120-129 at
 /// 3d4ea6ed913359c2e5aafb7ab6b890a894ff32fa (framing ratified 2026-11-19).
-fn game_hello(epoch: i64, operations: Value) -> Value {
+pub(in crate::control) fn game_hello(epoch: i64, operations: Value) -> Value {
     json!({"agent_id":"agent-a","build_revision":"test-build","catalog_digest":URL_SAFE_NO_PAD.encode([1;32]),"operations":operations,"worlds":["world-a"],"nodes":[],"owner_epoch":epoch,"clock":"2026-11-05T23:00:00Z"})
 }
 fn hello_body(epoch: i64) -> Value {
@@ -254,7 +254,7 @@ fn hello_body(epoch: i64) -> Value {
     )
 }
 /// Game poll framing (`channel.rs` L329 at the same commit).
-fn game_poll(epoch: i64, wait_seconds: u8) -> Value {
+pub(in crate::control) fn game_poll(epoch: i64, wait_seconds: u8) -> Value {
     json!({"agent_id":"agent-a","owner_epoch":epoch,"wait_seconds":wait_seconds,"limit":32})
 }
 /// Game heartbeat framing (`channel.rs` L131 and L322 at the same commit).
@@ -2164,9 +2164,9 @@ async fn delivery_dispatch_epoch_boundary() {
     db.close().await;
 }
 
-const DISPATCH_V1: &str = "oteryn.admin-dispatch.v1";
+pub(in crate::control) const DISPATCH_V1: &str = "oteryn.admin-dispatch.v1";
 
-fn registry_fixture() -> Value {
+pub(in crate::control) fn registry_fixture() -> Value {
     json!([
         {"environment":"staging","key_id":"result-agent-a","purpose":"result",
          "agent_id":"agent-a","epochs":[2],"public_key":URL_SAFE_NO_PAD.encode(result_key().0.as_bytes()),
