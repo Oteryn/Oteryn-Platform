@@ -791,6 +791,39 @@ async fn verification_preview_preserves_pending_account() -> Result {
 }
 
 #[tokio::test]
+async fn resend_replaces_pending_delivery_and_reuses_its_link() -> Result {
+    let db = Database::new().await?.ok_or("PostgreSQL required")?;
+    let id = create(&db).await?;
+    let original = token(&db).await?;
+    sqlx::query("UPDATE account_email_tokens SET updated_at=clock_timestamp()-interval '61 seconds' WHERE account_id=$1")
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+
+    assert!(verify::resend(&db.pool, id).await?);
+    assert_eq!(token(&db).await?, original);
+    assert!(!verify::resend(&db.pool, id).await?);
+    let deliveries: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT state,payload ? 'token' FROM outbox WHERE kind='email.verify' ORDER BY state",
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    assert_eq!(
+        deliveries,
+        [("dead".into(), false), ("pending".into(), true)]
+    );
+    let links: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM account_email_tokens WHERE account_id=$1 AND used_at IS NULL",
+    )
+    .bind(id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(links, 1);
+    assert_eq!(verify::consume(&db.pool, &original).await?, Some(id));
+    db.close().await
+}
+
+#[tokio::test]
 async fn resend_after_delivery_queues_fresh_link_and_preserves_the_original() -> Result {
     let db = Database::new().await?.ok_or("PostgreSQL required")?;
     let id = create(&db).await?;

@@ -5,6 +5,7 @@ import { test, expect } from '../fixtures.mjs';
 import { csrfRejected, mailLink, pool, seedPasswordRange, submit } from '../helpers.mjs';
 import { post, uuid7 } from '../game-sim-helpers.mjs';
 import { follow, localized, newPlayer, signIn, topUp, verifyPlayer, visibleLink } from '../journey-player-helpers.mjs';
+import { sudoFields } from '../staff-rbac-helpers.mjs';
 
 test('a new player goes from discovering Oteryn to managing their account', async ({ page, browser }, info) => {
   test.setTimeout(600_000);
@@ -28,7 +29,8 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     expect(new URL(page.url()).pathname).toBe(sudo);
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Potwierdź hasło', 'Confirm your password'));
-    await submit(page, 'main form', { current_password: account.password });
+    await submit(page, 'main form', await sudoFields(account));
+    await expect(page).not.toHaveURL(sudo);
   }
 
   async function challenge({ invalidFirst = false, recoveryCode } = {}) {
@@ -126,6 +128,7 @@ test('a new player goes from discovering Oteryn to managing their account', asyn
     await expect(main.getByRole('heading', { level: 1 })).toHaveText(t('Bezpieczeństwo konta', 'Account security'));
     await submit(page, 'main form[action$="/mfa/enroll"]', { password: account.password });
     const secret = (await main.locator('.op-prose').innerText()).trim();
+    account.totpSecret = secret;
     totp = new TOTP({ secret: Secret.fromBase32(secret), algorithm: 'SHA1', digits: 6, period: 30 });
     lastTotpWindow = Math.floor(Date.now() / 30_000);
     await submit(page, 'main form[action$="/mfa/confirm"]', { password: account.password, code: totp.generate() });

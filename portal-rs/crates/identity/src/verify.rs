@@ -125,9 +125,51 @@ async fn resend_locked(
     if recent {
         return Ok(false);
     }
-    // Delivery history no longer carries the original bearer. Issue a new
-    // link while letting previously delivered links expire naturally.
-    queue_new_token(&mut tx, id, locale).await?;
+    // A pending delivery still holds the bearer. Reuse it without giving the
+    // account a second valid link. Terminal delivery history erases the bearer.
+    // Lock the token before the delivery, in the same order as expiry cleanup.
+    let active: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT token_hash FROM account_email_tokens
+         WHERE account_id=$1 AND purpose='verify_email' AND used_at IS NULL
+           AND expires_at>clock_timestamp()+interval '1 hour'
+         ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(hash) = active
+        && let Some((job, token)) = sqlx::query_as::<_, (uuid::Uuid, String)>(
+            "SELECT id,payload->>'token' FROM outbox
+             WHERE kind='email.verify' AND payload->>'account_id'=$1 AND state='pending'
+               AND jsonb_typeof(payload)='object' AND payload ? 'token'
+               AND sha256(convert_to(payload->>'token', 'UTF8'))=$2
+             ORDER BY created_at DESC,id DESC LIMIT 1 FOR UPDATE",
+        )
+        .bind(id.to_string())
+        .bind(&hash)
+        .fetch_optional(&mut *tx)
+        .await?
+    {
+        // Replace the pending delivery atomically. The outbox trigger erases
+        // the bearer from the retired job.
+        sqlx::query(
+            "UPDATE outbox SET state='dead', updated_at=clock_timestamp(),
+                    last_error='superseded by verification resend' WHERE id=$1",
+        )
+        .bind(job)
+        .execute(&mut *tx)
+        .await?;
+        enqueue(&mut tx, id, locale, &token).await?;
+        sqlx::query(
+            "UPDATE account_email_tokens SET updated_at=clock_timestamp() WHERE token_hash=$1",
+        )
+        .bind(hash)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        // Preserve previously delivered links until expiry.
+        queue_new_token(&mut tx, id, locale).await?;
+    }
     tx.commit().await?;
     Ok(true)
 }

@@ -463,22 +463,28 @@ async fn postgres_browser_collection_deck_battle_csrf_and_bad_input() {
         return;
     };
     async fn login(
-        State(id): State<Uuid>,
+        State((id, generation)): State<(Uuid, i64)>,
         Extension(session): Extension<BrowserSession>,
     ) -> String {
-        session::rotate(&session, PrivilegeChange::AuthorizedLogin(id, 1))
+        session::rotate(&session, PrivilegeChange::AuthorizedLogin(id, generation))
             .await
             .unwrap();
         session.csrf_token().await.unwrap()
     }
     async fn browser_identity(pool: &sqlx::PgPool, account: Uuid) -> (String, String) {
+        let generation =
+            sqlx::query_scalar("SELECT native_security_generation FROM accounts WHERE id=$1")
+                .bind(account)
+                .fetch_one(pool)
+                .await
+                .unwrap();
         let app = Router::new()
             .route("/test-login", get(login))
             .route_layer(axum::middleware::from_fn_with_state(
                 SessionLayer::new(pool.clone()),
                 session::middleware,
             ))
-            .with_state(account);
+            .with_state((account, generation));
         let response = app
             .oneshot(Request::get("/test-login").body(Body::empty()).unwrap())
             .await

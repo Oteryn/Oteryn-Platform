@@ -3732,9 +3732,25 @@ for (const prefix of ['locale', 'unprefixed']) {
         }
       };
       let createsCharacter = false;
+      // Keep the first verification job queued so the resend can reuse its bearer.
+      // The resend's own mail is still sent through the real worker.
+      const deliveryHold = `hold_verification_${randomUUID().replaceAll('-', '')}`;
       if (renderedChallenge !== challenge) await page.route(renderedChallenge, rewriteChallenge);
       await page.route(form.url, registration);
       try {
+        await query(`
+          CREATE FUNCTION ${deliveryHold}() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            IF NEW.kind = 'email.verify' AND EXISTS (
+              SELECT 1 FROM accounts WHERE id::text=NEW.payload->>'account_id' AND email='${email}'
+            ) THEN
+              NEW.run_after := 'infinity';
+            END IF;
+            RETURN NEW;
+          END;
+          $$`);
+        await query(`CREATE TRIGGER ${deliveryHold} BEFORE INSERT ON outbox
+          FOR EACH ROW EXECUTE FUNCTION ${deliveryHold}()`);
         const issuance = page.waitForResponse(response =>
           new URL(response.url()).pathname.endsWith('/register/abuse/challenge') && response.request().method() === 'POST'
         );
@@ -3744,6 +3760,7 @@ for (const prefix of ['locale', 'unprefixed']) {
         expect((await issuance).status()).toBe(200);
         await expect(page).toHaveURL(new RegExp(`/${lang}/register/check-inbox$`), { timeout: 270_000 });
       } finally {
+        await query(`DROP FUNCTION IF EXISTS ${deliveryHold}() CASCADE`);
         await page.unroute(form.url, registration);
         await page.unroute(renderedChallenge, rewriteChallenge);
       }

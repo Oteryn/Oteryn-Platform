@@ -324,12 +324,19 @@ impl RateLimiter {
         .await
         .map_err(failure)?;
         for (policy, hashes) in [(primary, primary_hashes), (companion, companion_hashes)] {
+            let mut login_retry_after = 0;
             for hash in hashes {
                 let (count, retry_after, window_start_epoch) =
                     charge(&mut *tx, policy, &hash, Some(epoch))
                         .await
                         .map_err(|_| self.unavailable(policy))?;
                 if count > policy.limit() {
+                    if policy == NamedPolicy::IdentityLogin {
+                        // Record the saturated email/IP bucket without charging
+                        // the shared per-email budget for an already denied source.
+                        login_retry_after = login_retry_after.max(retry_after);
+                        continue;
+                    }
                     tx.rollback().await.map_err(failure)?;
                     // Refused pairs leave counters unchanged. Record the refusal
                     // on the existing key window after rolling back the charges.
@@ -346,6 +353,12 @@ impl RateLimiter {
                     .map_err(|_| self.unavailable(policy))?;
                     return Err(Denial::Limited { retry_after });
                 }
+            }
+            if login_retry_after > 0 {
+                tx.commit().await.map_err(failure)?;
+                return Err(Denial::Limited {
+                    retry_after: login_retry_after,
+                });
             }
         }
         tx.commit().await.map_err(failure)
