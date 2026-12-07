@@ -52,6 +52,12 @@ automatically, and the main suite keeps its own Store catalogue and character fe
 
 That is the exact browser command; it runs every project. `--project=pl-390` can be appended for diagnosis. The existing Chromium path can be overridden using `CHROMIUM_PATH`; never run a browser installation command when Chromium is present.
 
+The Portal RS E2E workflow sets `E2E_REDUCED_MATRIX=1` on eligible pull requests
+and main pushes. This runs the full corpus on `en-1440` in six shards, plus one
+shard each for `@layout` on `en-390` and `@i18n` on `pl-1440`. Leave the
+variable unset for full coverage across all four projects, as in local,
+scheduled, and manual runs with `projects=all`.
+
 Start the query-parameter matrix from the same default `node local.mjs` stack.
 The matrix selects its catalog listener and quota database from `env.json` for
 Wiki, Atlas and portal catalog searches. The listener serves the checked-in

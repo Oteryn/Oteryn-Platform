@@ -24,6 +24,7 @@ const gameRefusals={
  'account/game-logins':'accepted ownership and baseline authority is absent',
  'pass':'accepted season source and cosmetic authority is absent',
 };
+const smokeSurfaces = new Set(['/account', 'account/privacy', 'account/sessions', 'account/passkeys/manage']);
 let account, cookies, stateFile;
 test.beforeAll(async({browser},info)=>{
  stateFile=path.join(process.env.PORTAL_E2E_AUTH_DIRECTORY,`${info.project.name}.json`);
@@ -33,7 +34,8 @@ test.beforeAll(async({browser},info)=>{
 });
 test.beforeEach(async({context})=>{await context.addCookies(cookies);});
 test.afterEach(async({context})=>{cookies=await context.cookies();fs.writeFileSync(stateFile,JSON.stringify({account,cookies}),{mode:0o600});});
-for(const [path,label] of surfaces) test(gameRefusals[path]?`${label}: documented game-authority refusal`:`${label}: owner page and CSRF on every rendered mutation`,async({page},info)=>{
+for(const [path,label] of surfaces) test(gameRefusals[path]?`${label}: documented game-authority refusal`:`${label}: owner page and CSRF on every rendered mutation`,
+ smokeSurfaces.has(path) ? {tag: ['@layout', '@i18n']} : {}, async({page},info)=>{
  const lang=info.project.metadata.locale;
 
  const target=path.startsWith('/')?path:`/${lang}/${path}`;

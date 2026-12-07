@@ -4,7 +4,7 @@ import {assertShell} from '../shell.mjs';
 import {confirmStaffPassword,isolatedAdmin,isolatedSeededAdmin,role} from '../staff-rbac-helpers.mjs';
 import * as OTPAuth from 'otpauth';
 
-test('staff bootstrap and mandatory MFA',async({page},info)=>{
+test('staff bootstrap and mandatory MFA',{ tag: '@layout' }, async({page},info)=>{
  test.setTimeout(150_000);
  const lang=info.project.metadata.locale;
  const staff=await register(page,lang);

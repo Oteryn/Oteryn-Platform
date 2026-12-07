@@ -62,3 +62,20 @@ test('formats nested test titles, validates the project and rejects empty shards
   assert.throws(() => planShard('en-1440', 2, 2, report), /No tests assigned/);
   assert.throws(() => planShard('pl-1440', 1, 2, report), /successful Playwright list/);
 });
+
+test('assigns a filtered smoke project to one shard using only the listed tests', () => {
+  const file = 'specs/ui-consistency.spec.mjs';
+  const suite = (file, specs) => ({ file, specs });
+  const spec = (id, title) => ({ id, title, tests: [{ projectName: 'en-390' }] });
+  const report = {
+    config: { projects: [{ name: 'en-390' }] },
+    errors: [],
+    suites: [
+      suite(file, [spec('sign-in', 'sign-in'), spec('navigation', 'navigation')]),
+      suite('specs/account.spec.mjs', []),
+    ],
+  };
+  const plan = planShard('en-390', 1, 1, report);
+  assert.deepEqual(plan.ids, ['navigation', 'sign-in']);
+  assert.deepEqual(plan.selectors, [file]);
+});
