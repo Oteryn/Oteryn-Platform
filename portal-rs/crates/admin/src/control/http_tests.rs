@@ -2489,6 +2489,30 @@ async fn disposition_dispatch_matches_exact_envelope_and_assigned_route() {
         .status(),
         StatusCode::BAD_REQUEST
     );
+    // Bare issuance takes this advisory lock before reading the request row.
+    // A negotiated channel must skip the contended request without an abort.
+    let mut issuance = db.pool.begin().await.unwrap();
+    dispatch::lock_request(&mut issuance, own.request_id)
+        .await
+        .unwrap();
+    let contended = post_dispatch(
+        app.clone(),
+        "channel",
+        game_poll(2, 0),
+        true,
+        Some(("oteryn-admin-dispatch", DISPATCH_V1)),
+    )
+    .await;
+    assert_eq!(contended.status(), StatusCode::OK);
+    assert_eq!(to_bytes(contended.into_body(), MIB).await.unwrap(), "[]");
+    sqlx::query(
+        "SELECT request_id FROM admin_control_requests WHERE request_id=$1 FOR UPDATE NOWAIT",
+    )
+    .bind(own.request_id)
+    .fetch_one(&mut *issuance)
+    .await
+    .unwrap();
+    issuance.commit().await.unwrap();
     let poll = post_dispatch(
         app.clone(),
         "channel",

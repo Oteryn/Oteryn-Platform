@@ -1292,7 +1292,7 @@ async fn sudo(
         .begin()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    rbac::mutation_budget(&mut tx)
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let authority = state.authorizer();

@@ -421,6 +421,16 @@ pub(super) async fn lock_request(
     Ok(())
 }
 
+pub(super) async fn try_lock_request(
+    connection: &mut PgConnection,
+    id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 17))")
+        .bind(id.to_string())
+        .fetch_one(connection)
+        .await
+}
+
 /// Both the logical and transport identity writers hold this fence before checking
 /// the other table. An advisory fence also covers identities that have no row yet.
 pub async fn lock_identities(connection: &mut PgConnection) -> Result<(), sqlx::Error> {

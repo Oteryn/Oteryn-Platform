@@ -7,6 +7,13 @@ pub struct Database {
 }
 impl Database {
     pub async fn open() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        // A session call cannot borrow another connection while authorization holds one.
+        Self::open_with_connections(1).await
+    }
+
+    pub async fn open_with_connections(
+        connections: u32,
+    ) -> Result<Option<Self>, Box<dyn std::error::Error>> {
         let Ok(url) = std::env::var("PORTAL_TEST_DATABASE_URL") else {
             eprintln!("SKIPPED MFA PostgreSQL test: PORTAL_TEST_DATABASE_URL is unset");
             return Ok(None);
@@ -18,8 +25,7 @@ impl Database {
             .await?;
         let path = schema.clone();
         let pool = sqlx::postgres::PgPoolOptions::new()
-            // A session call cannot borrow another connection while authorization holds one.
-            .max_connections(1)
+            .max_connections(connections)
             .acquire_timeout(std::time::Duration::from_secs(5))
             .after_connect(move |conn, _| {
                 let path = path.clone();

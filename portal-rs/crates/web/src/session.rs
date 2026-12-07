@@ -647,6 +647,23 @@ pub async fn rotate_for_mfa(
     if record.account_id.is_some() && record.account_id != step_up {
         return Err(sqlx::Error::RowNotFound);
     }
+    let previous_id = record.id.clone();
+    let previous_account = record.account_id;
+    drop(inner);
+    let mut tx = session.pool.begin().await?;
+    if let Some(account) = previous_account {
+        oteryn_db::admin_delivery::lock_authority_writer(&mut tx).await?;
+        sqlx::query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE")
+            .bind(account)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let mut inner = session.inner.lock().await;
+    let record = inner
+        .record
+        .as_ref()
+        .filter(|record| record.id == previous_id && record.account_id == previous_account)
+        .ok_or(sqlx::Error::RowNotFound)?;
     let id = random_token()?;
     let csrf = random_token()?;
     let changed = sqlx::query(
@@ -665,12 +682,13 @@ pub async fn rotate_for_mfa(
     .bind(hash(&id))
     .bind(&csrf)
     .bind(sqlx::types::Json(data))
-    .bind(record.account_id)
-    .execute(&session.pool)
+    .bind(previous_account)
+    .execute(&mut *tx)
     .await?;
     if changed.rows_affected() != 1 {
         return Err(sqlx::Error::RowNotFound);
     }
+    tx.commit().await?;
     inner.record = Some(Record {
         session_id: record.session_id,
         id: id.clone(),
@@ -722,7 +740,8 @@ impl CommittedRotation {
     }
 }
 
-/// The caller holds the account lock acquired while validating the MFA factor.
+/// The caller acquires the delivery authority writer prefix before the account
+/// lock used to validate the MFA factor.
 /// Install the grant and rotate the exact anonymous challenge on that transaction.
 pub async fn finish_mfa_in(
     session: &BrowserSession,
@@ -788,6 +807,8 @@ pub async fn rotate_in_transaction(
 }
 
 /// Reissue a locked authenticated session and retain its validated session data.
+/// The caller acquires the delivery authority writer prefix before account or
+/// session locks.
 /// A missing sudo deadline clears prior step-up authority.
 pub async fn reissue_in_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,

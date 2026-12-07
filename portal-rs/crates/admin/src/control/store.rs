@@ -963,8 +963,7 @@ impl Store {
         for (id, reason) in blocked_schedules {
             super::commands::scheduled::block_delivery(&mut tx, id, reason).await?;
         }
-        let requests: Vec<Request> = sqlx::query_as(
-            "SELECT r.* FROM admin_control_requests r, admin_control_agents a
+        let select = "SELECT r.* FROM admin_control_requests r, admin_control_agents a
                 WHERE a.agent_id=$1 AND a.owner_epoch=$2 AND r.status='queued'
                 AND r.issued_at <= clock_timestamp() AND r.expires_at > clock_timestamp()
                 AND ($6::text[] IS NULL OR (
@@ -1065,36 +1064,85 @@ impl Store {
                             AND r.target->>'world_id' IS NULL AND r.target->>'node_id' IS NULL
                             AND r.target->>'character_id' IS NULL AND r.target->>'account_ref' IS NULL)
                       )
-                ))
-                ORDER BY r.issued_at,r.request_id LIMIT $3 FOR UPDATE OF r SKIP LOCKED",
-        )
-        .bind(agent)
-        .bind(epoch)
-        .bind(i64::from(limit))
-        .bind(&super::catalog::GLOBAL_READS[..])
-        .bind(&super::catalog::REGISTERED_READS[..])
-        .bind(
-            scope
-                .as_ref()
-                .map(|_| super::catalog::REGISTERED_READS.as_slice()),
-        )
-        .bind(scope.as_ref().map(|scope| scope.worlds))
-        .bind(scope.as_ref().map(|scope| scope.nodes))
-        .bind(scope.as_ref().map(|scope| scope.validity.not_before))
-        .bind(scope.as_ref().map(|scope| scope.validity.not_after))
-        .bind(&self.phase2.0)
-        .bind(super::catalog::PHASE2_VERSION)
-        .bind(eligible_schedules)
-        .bind(dispatch_state.as_ref().map(|state| &state.environment))
-        .fetch_all(&mut *tx)
-        .await?;
+                ))";
+        let order = "ORDER BY r.issued_at,r.request_id LIMIT $3";
+        let discovered = format!(
+            "{select} AND ($15::timestamptz IS NULL OR (r.issued_at,r.request_id)>($15,$16::uuid))
+             {order}"
+        );
+        let request_filter = if dispatch_state.is_some() {
+            "AND r.request_id=$15"
+        } else {
+            ""
+        };
+        let locked = format!("{select} {request_filter} {order} FOR UPDATE OF r SKIP LOCKED");
+        let select_page = |statement| {
+            sqlx::query_as::<_, Request>(sqlx::AssertSqlSafe(statement))
+                .bind(agent)
+                .bind(epoch)
+                .bind(i64::from(limit))
+                .bind(&super::catalog::GLOBAL_READS[..])
+                .bind(&super::catalog::REGISTERED_READS[..])
+                .bind(
+                    scope
+                        .as_ref()
+                        .map(|_| super::catalog::REGISTERED_READS.as_slice()),
+                )
+                .bind(scope.as_ref().map(|scope| scope.worlds))
+                .bind(scope.as_ref().map(|scope| scope.nodes))
+                .bind(scope.as_ref().map(|scope| scope.validity.not_before))
+                .bind(scope.as_ref().map(|scope| scope.validity.not_after))
+                .bind(&self.phase2.0)
+                .bind(super::catalog::PHASE2_VERSION)
+                .bind(&eligible_schedules)
+                .bind(dispatch_state.as_ref().map(|state| &state.environment))
+        };
+        let requests = if dispatch_state.is_some() {
+            // Discover candidates without row locks. Bare issuance and negotiated
+            // delivery both take the request advisory lock before the row lock.
+            let mut claimed = Vec::new();
+            let mut cursor = None;
+            let mut previous_id = None;
+            while claimed.len() < limit as usize {
+                let candidates = select_page(discovered.as_str())
+                    .bind(cursor)
+                    .bind(previous_id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                let Some(last) = candidates.last() else {
+                    break;
+                };
+                cursor = Some(last.issued_at);
+                previous_id = Some(last.request_id);
+                let last_page = candidates.len() < limit as usize;
+                for candidate in candidates {
+                    if !dispatch::try_lock_request(&mut tx, candidate.request_id).await? {
+                        continue;
+                    }
+                    // Recheck eligibility in the row-locking query after acquiring the advisory lock.
+                    let request = select_page(locked.as_str())
+                        .bind(candidate.request_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    if let Some(request) = request {
+                        claimed.push(request);
+                        if claimed.len() == limit as usize {
+                            break;
+                        }
+                    }
+                }
+                if last_page {
+                    break;
+                }
+            }
+            claimed
+        } else {
+            select_page(locked.as_str()).fetch_all(&mut *tx).await?
+        };
         let mut eligible = Vec::with_capacity(requests.len());
         let mut pending = std::collections::HashMap::new();
         let mut response_bytes = 2;
         for request in requests {
-            if dispatch_state.is_some() {
-                dispatch::lock_request(&mut tx, request.request_id).await?;
-            }
             if !scheduled_delivery_authorized(&mut tx, &request).await? {
                 sqlx::query("UPDATE admin_control_requests SET status='cancelled',updated_at=clock_timestamp() WHERE request_id=$1")
                     .bind(request.request_id).execute(&mut *tx).await?;

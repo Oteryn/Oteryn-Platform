@@ -1691,7 +1691,8 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
 -> Result<(), Box<dyn std::error::Error>> {
     use axum::{body::Body, http::Request};
 
-    let db = database::Database::open()
+    let _database_guard = oteryn_db::test_support::global_lock_guard().await?;
+    let db = database::Database::open_with_connections(2)
         .await?
         .ok_or("PostgreSQL required")?;
     let mfa = Mfa::new(db.pool.clone(), [7; 32]);
@@ -1780,10 +1781,53 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     let refused = app.clone().oneshot(password(&csrf, "wrong")?).await?;
     assert_eq!(refused.headers()[header::LOCATION], login);
-    let challenge = app
-        .clone()
-        .oneshot(password(&csrf, "test password")?)
+    // Hold the ingress fence used by replay readers. Rotation must wait here
+    // while the reader is still free to lock the authenticated session.
+    let mut reader = db.pool.begin().await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('admin-control-ownership',0))",
+    )
+    .execute(&mut *reader)
+    .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended('admin-control-http',0))")
+        .execute(&mut *reader)
         .await?;
+    let reader_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *reader)
+        .await?;
+    let mut rotation = Box::pin(app.clone().oneshot(password(&csrf, "test password")?));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                result = &mut rotation => {
+                    let Ok(response) = result;
+                    return Err(sqlx::Error::Protocol(format!(
+                        "step-up finished before ingress was released: {}", response.status()
+                    )));
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+            }
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks waiting JOIN pg_locks held
+                 USING (locktype, database, classid, objid, objsubid)
+                 WHERE held.pid=$1 AND held.granted AND NOT waiting.granted
+                   AND waiting.mode='ExclusiveLock' AND waiting.locktype='advisory')",
+            )
+            .bind(reader_pid)
+            .fetch_one(&mut *reader)
+            .await?;
+            if blocked {
+                break Ok::<_, sqlx::Error>(());
+            }
+        }
+    })
+    .await??;
+    sqlx::query("SELECT session_id FROM web_sessions WHERE account_id=$1 FOR UPDATE NOWAIT")
+        .bind(owner)
+        .fetch_one(&mut *reader)
+        .await?;
+    reader.commit().await?;
+    let challenge = rotation.await?;
     assert_eq!(challenge.headers()[header::LOCATION], "/en/mfa/challenge");
     let staged: (Option<uuid::Uuid>, String, String) =
         sqlx::query_as("SELECT account_id, csrf_token, data->>'oauth_return' FROM web_sessions")

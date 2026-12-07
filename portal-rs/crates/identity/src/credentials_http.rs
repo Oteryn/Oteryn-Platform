@@ -548,6 +548,9 @@ async fn sudo(
         .begin()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let Some((id, password)) = credentials::authenticated(&mut tx, &hash)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?

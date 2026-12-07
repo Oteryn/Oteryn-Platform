@@ -986,6 +986,9 @@ async fn login(
             && let Some(device) = device_cookie(&headers)
         {
             let mut tx = pool.begin().await.map_err(unavailable)?;
+            oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
+                .await
+                .map_err(unavailable)?;
             if let Some(auth) = context
                 .mfa
                 .trust_in(&mut tx, &challenge.token, &device)
@@ -1112,6 +1115,9 @@ async fn challenge(
     let input = form.map(|v| v.0).unwrap_or_default();
     let pool = context.mfa.pool();
     let mut tx = pool.begin().await.map_err(unavailable)?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
+        .await
+        .map_err(unavailable)?;
     let auth = if step_up {
         context
             .mfa
@@ -1471,6 +1477,9 @@ async fn remove_device(
     let mut tx = oteryn_db::transaction::begin_mutation(&context.mfa.pool())
         .await
         .map_err(unavailable)?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
+        .await
+        .map_err(unavailable)?;
     let removed = context
         .mfa
         .remove_device_in_transaction(&mut tx, actor, &input.device)
@@ -1685,6 +1694,9 @@ async fn revoke_native(
         .await
         .ok_or(StatusCode::FORBIDDEN)?;
     let mut tx = context.mfa.pool().begin().await.map_err(unavailable)?;
+    oteryn_db::admin_delivery::lock_authority_writer(&mut tx)
+        .await
+        .map_err(unavailable)?;
     let active: Option<uuid::Uuid> = sqlx::query_scalar("SELECT id FROM accounts WHERE id=$1 AND status='active' AND email_verified_at IS NOT NULL FOR UPDATE")
         .bind(request.id).fetch_optional(&mut *tx).await.map_err(unavailable)?;
     if active.is_none() {
