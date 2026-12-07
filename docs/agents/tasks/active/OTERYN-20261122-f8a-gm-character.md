@@ -74,6 +74,7 @@ head: bab011c1df563ec630fd1db95e09c38c2cf74657
 branch: codex/pkg-2
 pr: 2040
 status: ready
+terminal_pr_policy: archive_pending
 context_routes:
   - admin console
   - browser qualification
@@ -150,7 +151,7 @@ validation:
     result: PASS
     evidence: Both projects passed with the managed harness after URL sanitization and reported zero runner errors.
 blockers: []
-next_action: Coordinator reviews the retained branch evidence for Issue #2002.
+next_action: PR #2040 closed unmerged; archive this record once the coordinator has reviewed the retained branch evidence for Issue #2002.
 ```
 
 ## Source branch closeout
