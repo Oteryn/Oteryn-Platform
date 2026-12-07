@@ -2474,11 +2474,6 @@ mod catalogue_tests {
         let buyer = uid("13");
         let csrf = "b".repeat(64);
         let token = "a".repeat(64);
-        let owner = discovery_cookie(&db, seller, &token, &csrf).await?;
-        let other = discovery_cookie(&db, buyer, &"c".repeat(64), &csrf).await?;
-        sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '10 minutes'")
-            .execute(&db.pool)
-            .await?;
         sqlx::query(
             "INSERT INTO account_mfa_totp(account_id,secret,confirmed)
                      VALUES($1,$2,true) ON CONFLICT(account_id) DO NOTHING",
@@ -2487,6 +2482,11 @@ mod catalogue_tests {
         .bind([0_u8; 32].as_slice())
         .execute(&db.pool)
         .await?;
+        let owner = discovery_cookie(&db, seller, &token, &csrf).await?;
+        let other = discovery_cookie(&db, buyer, &"c".repeat(64), &csrf).await?;
+        sqlx::query("UPDATE web_sessions SET sudo_until=now()+interval '10 minutes'")
+            .execute(&db.pool)
+            .await?;
         let path = format!("/en/bazaar/{listing}");
         let app = db.runtime.browser_router();
         let get = || async {
