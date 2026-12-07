@@ -5111,8 +5111,8 @@
       "route": "/admin/console/enforcement",
       "sources": [
         {
-          "source": "crates/admin/src/console/enforcement/mod.rs:229",
-          "handler": "submit::"
+          "source": "crates/admin/src/console/enforcement/mod.rs:234",
+          "handler": "submit"
         }
       ]
     },
@@ -5121,8 +5121,8 @@
       "route": "/admin/console/enforcement/step-up",
       "sources": [
         {
-          "source": "crates/admin/src/console/enforcement/mod.rs:230",
-          "handler": "step_up::"
+          "source": "crates/admin/src/console/enforcement/mod.rs:235",
+          "handler": "step_up"
         }
       ]
     },
