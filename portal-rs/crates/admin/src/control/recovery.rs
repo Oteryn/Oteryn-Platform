@@ -195,6 +195,38 @@ fn validate_evidence(evidence: &EvidenceTarget<'_>) -> Result<(), Refusal> {
     Ok(())
 }
 
+async fn require_target_access(
+    db: &mut PgConnection,
+    target: &Target,
+    admin: Uuid,
+) -> Result<(), Refusal> {
+    // Command detail also allows open reviews. A dispatched intent is no longer
+    // reviewable, so recovery requires one of its recorded relationships.
+    let related: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM admin_control_command_intents i
+             LEFT JOIN admin_control_scheduled_commands s ON s.intent_id=i.id
+             WHERE i.dispatched=$1 AND i.operation=$2 AND (
+                 i.requester=$3 OR i.approved_by=$3 OR s.approval->>'approver'=$3::uuid::text
+                 OR EXISTS (
+                     SELECT 1 FROM audit_log
+                     WHERE request_id=i.id AND action='console.command.rejected' AND actor=$3
+                 )
+             )
+         )",
+    )
+    .bind(target.delivery.logical_request_id)
+    .bind(target.operation.name)
+    .bind(admin)
+    .fetch_one(db)
+    .await?;
+    if related {
+        Ok(())
+    } else {
+        Err(Refusal::Forbidden)
+    }
+}
+
 async fn live_ids(
     db: &mut PgConnection,
     target: &Target,
@@ -203,7 +235,9 @@ async fn live_ids(
     sqlx::query_scalar(
         "SELECT a.id FROM admin_control_recovery_authorizations a
          JOIN web_sessions s ON s.session_id=a.session_id AND s.account_id=a.admin_id
-         WHERE a.request_id=$1 AND a.dispatch_digest=$2 AND a.capability=$3 AND a.consumed_at IS NULL
+         JOIN accounts admin ON admin.id=s.account_id
+         WHERE s.authorization_generation=admin.native_security_generation
+         AND a.request_id=$1 AND a.dispatch_digest=$2 AND a.capability=$3 AND a.consumed_at IS NULL
          AND a.created_at<=$4 AND a.expires_at>$4
          AND least(s.idle_expires_at,s.absolute_expires_at)>$4 LIMIT 2",
     )
@@ -305,6 +339,7 @@ async fn lock_authorization(
     {
         auth.check_in(tx, context, permission).await?;
     }
+    require_target_access(tx, &target, owner.0).await?;
     let row: Authorization = sqlx::query_as(
         "SELECT admin_id,session_id,created_at,expires_at,consumed_at
          FROM admin_control_recovery_authorizations
@@ -407,22 +442,20 @@ async fn prune(pool: &PgPool) -> Result<u64, sqlx::Error> {
 
 /// Start the bounded retention sweep with the console's other command jobs.
 pub(crate) fn start_retention(pool: PgPool) {
-    if dispatch::enabled() {
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            interval.tick().await;
             loop {
-                interval.tick().await;
-                loop {
-                    match prune(&pool).await {
-                        Ok(count) if count < 1000 => break,
-                        Ok(_) => tokio::task::yield_now().await,
-                        Err(error) => {
-                            tracing::warn!(%error, "recovery authorization retention failed");
-                            break;
-                        }
+                match prune(&pool).await {
+                    Ok(count) if count < 1000 => break,
+                    Ok(_) => tokio::task::yield_now().await,
+                    Err(error) => {
+                        tracing::warn!(%error, "recovery authorization retention failed");
+                        break;
                     }
                 }
             }
-        });
-    }
+        }
+    });
 }

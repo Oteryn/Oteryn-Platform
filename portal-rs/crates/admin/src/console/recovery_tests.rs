@@ -62,7 +62,7 @@ async fn account(
     let password = oteryn_identity::password::hash(PASSWORD)?;
     sqlx::query(
         "INSERT INTO accounts(id,email,email_verified_at,password_hash,status,locale)
-                 VALUES($1,'operator@example.test',now(),$2,'active','en')",
+                 VALUES($1,$1::uuid::text || '@example.test',now(),$2,'active','en')",
     )
     .bind(admin)
     .bind(&password)
@@ -71,9 +71,9 @@ async fn account(
     mfa.enroll_with_secret(admin, PASSWORD, SECRET)
         .await?
         .ok_or("TOTP enrollment")?;
-    let grant = "ops-fixture-session-mfa-grant";
+    let grant = format!("ops-fixture-session-mfa-grant-{admin}");
     let session_hash: [u8; 32] = Sha256::digest(cookie).into();
-    let grant_hash: [u8; 32] = Sha256::digest(grant).into();
+    let grant_hash: [u8; 32] = Sha256::digest(&grant).into();
     sqlx::query(
         "WITH enrollment AS (
              UPDATE account_mfa_totp SET confirmed=true WHERE account_id=$1 RETURNING generation
@@ -132,6 +132,17 @@ async fn dispatch(
                  'expired','alpha','2026-12-07T12:00:01Z')")
         .bind(request_id).bind(operation_id).bind(target).bind(params).bind(admin)
         .bind(reason).bind(unsigned).bind(signature.as_slice()).execute(pool).await?;
+    sqlx::query(
+        "INSERT INTO admin_control_command_intents
+         (id,requester,operation,target,params,reason,requester_evidence,dispatched)
+         SELECT request_id,actor,operation,target,params,reason,
+                convert_from(canonical_envelope,'UTF8')::jsonb->'actor',request_id
+         FROM admin_control_requests
+         WHERE request_id=$1",
+    )
+    .bind(request_id)
+    .execute(pool)
+    .await?;
     let event = sqlx::query_scalar::<_, Uuid>(
         "INSERT INTO audit_log(request_id,action,target,before,after)
          VALUES($1,'admin.control.delivered',$1::text,'null','{\"agent_id\":\"alpha\",\"owner_epoch\":1}') RETURNING id",
@@ -438,5 +449,231 @@ async fn assert_consume_lock_order(
         Ok::<_, Box<dyn std::error::Error>>(())
     };
     tokio::try_join!(consume, check)?;
+    Ok(())
+}
+
+async fn operator(
+    pool: &PgPool,
+    mfa: &Mfa,
+    cookie: &str,
+    csrf: &str,
+) -> Result<(rbac::CheckContext, Uuid, Router), Box<dyn std::error::Error>> {
+    let (context, session_id) = account(pool, mfa, cookie, csrf).await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='game_operator'",
+    )
+    .bind(context.account)
+    .execute(pool)
+    .await?;
+    let app = action_routes(commands(pool.clone())?, true, Some(mfa.clone()))
+        .layer(Extension(context))
+        .layer(Extension(ConnectInfo(
+            "192.0.2.18:1180".parse::<SocketAddr>()?,
+        )))
+        .route_layer(middleware::from_fn_with_state(
+            session::SessionLayer::new(pool.clone()),
+            session::middleware,
+        ));
+    Ok((context, session_id, app))
+}
+
+async fn post_recovery(
+    app: Router,
+    id: Uuid,
+    reference: i64,
+    cookie: &str,
+    csrf: &str,
+) -> Result<StatusCode, Box<dyn std::error::Error>> {
+    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, SECRET.to_vec())?
+        .generate_current()?;
+    let form = format!("_csrf={csrf}&dispatch_ref={reference}&password={PASSWORD}&totp={totp}");
+    Ok(app.oneshot(request(id, cookie, form)?).await?.status())
+}
+
+#[tokio::test]
+async fn gpo0_recovery_refuses_unrelated_operator_at_every_authority_check() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, root, schema) = database().await?;
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let cookie = "ab".repeat(32);
+    let csrf = "cd".repeat(32);
+    let (operator, session_id, app) = operator(&pool, &mfa, &cookie, &csrf).await?;
+    let (id, reference, fingerprint) = dispatch(&pool, Uuid::now_v7()).await?;
+    let evidence = EvidenceTarget {
+        environment: "test",
+        dispatch_ref: reference,
+        request_fingerprint: &fingerprint,
+    };
+    let posted = post_recovery(app, id, reference, &cookie, &csrf).await?;
+    let authorization = Uuid::now_v7();
+    // Model a row issued under the old operation-only policy.
+    sqlx::query("DELETE FROM admin_control_recovery_authorizations WHERE request_id=$1")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO admin_control_recovery_authorizations
+         VALUES($1,$2,$3,$4,'game.world.ops',now(),now()+interval '1 minute',NULL,$5)",
+    )
+    .bind(authorization)
+    .bind(operator.account)
+    .bind(id)
+    .bind(lock_digest(&pool, &evidence).await?)
+    .bind(session_id)
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    let consumed = consume_candidate(&mut tx, &pool, &evidence, authorization).await;
+    tx.rollback().await?;
+    sqlx::query(
+        "UPDATE admin_control_recovery_authorizations SET consumed_at=clock_timestamp() WHERE id=$1",
+    )
+    .bind(authorization)
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    let revalidated = check_candidate(&mut tx, &pool, &evidence, authorization).await;
+    tx.rollback().await?;
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+    assert_eq!(
+        (
+            posted,
+            matches!(consumed, Err(Refusal::Forbidden)),
+            matches!(revalidated, Err(Refusal::Forbidden)),
+        ),
+        (StatusCode::FORBIDDEN, true, true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn gpo0_recovery_replaces_authorization_after_staff_kick() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, root, schema) = database().await?;
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let csrf = "cd".repeat(32);
+    let cookie = "ab".repeat(32);
+    let (original, session_id, app) = operator(&pool, &mfa, &cookie, &csrf).await?;
+    let (id, reference, fingerprint) = dispatch(&pool, original.account).await?;
+    let evidence = EvidenceTarget {
+        environment: "test",
+        dispatch_ref: reference,
+        request_fingerprint: &fingerprint,
+    };
+    assert_eq!(
+        post_recovery(app, id, reference, &cookie, &csrf).await?,
+        StatusCode::NO_CONTENT
+    );
+    let stale = lookup_candidate(&pool, &evidence).await?;
+    let cookie = "ef".repeat(32);
+    let (replacement, _, app) = operator(&pool, &mfa, &cookie, &csrf).await?;
+    sqlx::query(
+        "INSERT INTO account_roles(account_id,role_id)
+         SELECT $1,id FROM roles WHERE key='moderator'",
+    )
+    .bind(replacement.account)
+    .execute(&pool)
+    .await?;
+    let players = crate::players::Players::new(
+        pool.clone(),
+        crate::players::Flags {
+            players: true,
+            game_revocation_export: true,
+            ..Default::default()
+        },
+        web::PortalIdentity::configured(pool.clone()),
+        crate::players::IdentityAccounts {
+            accounts: oteryn_identity::accounts::Accounts { pool: pool.clone() },
+            projection: None,
+        },
+    );
+    players
+        .kick(
+            replacement,
+            original.account,
+            Uuid::now_v7(),
+            "Revoke recovery session",
+        )
+        .await?;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM web_sessions WHERE session_id=$1)"
+        )
+        .bind(session_id)
+        .fetch_one(&pool)
+        .await?
+    );
+    let lookup_after_kick = lookup_candidate(&pool, &evidence).await;
+    sqlx::query("UPDATE admin_control_command_intents SET approved_by=$2 WHERE id=$1")
+        .bind(id)
+        .bind(replacement.account)
+        .execute(&pool)
+        .await?;
+    let posted = post_recovery(app, id, reference, &cookie, &csrf).await?;
+    assert_eq!(
+        (matches!(lookup_after_kick, Err(Refusal::Forbidden)), posted),
+        (true, StatusCode::NO_CONTENT)
+    );
+    let current = lookup_candidate(&pool, &evidence).await?;
+    assert_ne!(current, stale);
+    let mut tx = pool.begin().await?;
+    assert!(matches!(
+        consume_candidate(&mut tx, &pool, &evidence, stale).await,
+        Err(Refusal::Forbidden)
+    ));
+    tx.rollback().await?;
+    let mut tx = pool.begin().await?;
+    consume_candidate(&mut tx, &pool, &evidence, current).await?;
+    tx.commit().await?;
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gpo0_recovery_console_start_purges_expired_authorization_with_flag_off() -> TestResult {
+    let _guard = oteryn_db::test_support::global_lock_guard().await?;
+    let (pool, root, schema) = database().await?;
+    let mfa = Mfa::new(pool.clone(), [7; 32]);
+    let cookie = "ab".repeat(32);
+    let csrf = "cd".repeat(32);
+    let (operator, _, app) = operator(&pool, &mfa, &cookie, &csrf).await?;
+    let (id, reference, _) = dispatch(&pool, operator.account).await?;
+    assert_eq!(
+        post_recovery(app, id, reference, &cookie, &csrf).await?,
+        StatusCode::NO_CONTENT
+    );
+    sqlx::query(
+        "UPDATE admin_control_recovery_authorizations SET created_at=now()-interval '24 hours',
+         expires_at=now()-interval '23 hours 55 minutes' WHERE request_id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await?;
+
+    // Start the actual console recovery routes with the default-off process setting.
+    let app = routes(commands(pool.clone())?);
+    let response = app.oneshot(request(id, &cookie, String::new())?).await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let swept = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let still_present: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM admin_control_recovery_authorizations WHERE request_id=$1)",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+            if !still_present {
+                return Ok::<_, sqlx::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    pool.close().await;
+    oteryn_db::test_support::drop_fixture_schema(&root, &schema).await?;
+    swept??;
     Ok(())
 }

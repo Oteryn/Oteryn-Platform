@@ -113,6 +113,9 @@ async fn authorize(
         .await
         .map_err(Refusal::from)
         .map_err(status)?;
+    require_target_access(&mut tx, &target, context.account)
+        .await
+        .map_err(status)?;
     let rotation = confirm(&mut tx, context, proof, form, mfa)
         .await
         .map_err(status)?;
