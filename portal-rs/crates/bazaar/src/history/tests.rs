@@ -99,7 +99,7 @@ async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::e
     let selection = [listing];
     let pending = seed_sale(&pool, seller, buyer, amount, false).await?;
     assert!(matches!(
-        store::change(&pool, seller, Change::Share { sale: pending }).await,
+        store::change(&pool, seller, Change::Share { sale: pending }, None).await,
         Err(Error::NotFound)
     ));
     let filters = Filters {
@@ -122,11 +122,11 @@ async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::e
             .is_empty()
     );
     assert!(matches!(
-        store::change(&pool, shopper, Change::Share { sale: listing }).await,
+        store::change(&pool, shopper, Change::Share { sale: listing }, None).await,
         Err(Error::NotFound)
     ));
 
-    store::change(&pool, shopper, Change::EnableAlerts).await?;
+    store::change(&pool, shopper, Change::EnableAlerts, None).await?;
     for name in ["Mine", "Also mine"] {
         store::change(
             &pool,
@@ -139,12 +139,13 @@ async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::e
                     ..Default::default()
                 },
             },
+            None,
         )
         .await?;
     }
-    store::change(&pool, seller, Change::Share { sale: listing }).await?;
+    store::change(&pool, seller, Change::Share { sale: listing }, None).await?;
     assert!(store::account(&mut conn, shopper).await?.alerts.is_empty());
-    store::change(&pool, buyer, Change::Share { sale: listing }).await?;
+    store::change(&pool, buyer, Change::Share { sale: listing }, None).await?;
     let account = store::account(&mut conn, shopper).await?;
     let [notice] = account.alerts.as_slice() else {
         return Err("expected one saved-search alert".into());
@@ -152,12 +153,12 @@ async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::e
     assert_ne!(notice.id, listing);
     assert_eq!(notice.amount, amount);
 
-    store::change(&pool, shopper, Change::Watch { sale: notice.id }).await?;
-    store::change(&pool, shopper, Change::Watch { sale: notice.id }).await?;
+    store::change(&pool, shopper, Change::Watch { sale: notice.id }, None).await?;
+    store::change(&pool, shopper, Change::Watch { sale: notice.id }, None).await?;
     assert_eq!(store::account(&mut conn, shopper).await?.watched.len(), 1);
-    store::change(&pool, shopper, Change::Dismiss { sale: notice.id }).await?;
+    store::change(&pool, shopper, Change::Dismiss { sale: notice.id }, None).await?;
     assert!(store::account(&mut conn, shopper).await?.alerts.is_empty());
-    store::change(&pool, seller, Change::Unshare { sale: listing }).await?;
+    store::change(&pool, seller, Change::Unshare { sale: listing }, None).await?;
     assert!(
         store::sales(&mut conn, None, &filters, Some(&[notice.id]), 0)
             .await?
@@ -197,7 +198,8 @@ async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::e
             Change::Save {
                 name: "Over limit".into(),
                 filters: Filters::default()
-            }
+            },
+            None,
         )
         .await,
         Err(Error::Denied)
@@ -212,20 +214,21 @@ async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::e
                     from: "2026-13-10".into(),
                     ..Default::default()
                 }
-            }
+            },
+            None,
         )
         .await,
         Err(Error::InvalidInput)
     ));
     assert!(matches!(
-        store::change(&pool, Uuid::now_v7(), Change::EnableAlerts).await,
+        store::change(&pool, Uuid::now_v7(), Change::EnableAlerts, None).await,
         Err(Error::Denied)
     ));
 
     for value in 1..=5 {
         let id = seed_sale(&pool, seller, buyer, value * 100, true).await?;
-        store::change(&pool, seller, Change::Share { sale: id }).await?;
-        store::change(&pool, buyer, Change::Share { sale: id }).await?;
+        store::change(&pool, seller, Change::Share { sale: id }, None).await?;
+        store::change(&pool, buyer, Change::Share { sale: id }, None).await?;
     }
     let prices = store::prices(&mut conn).await?;
     let reference = prices
@@ -241,7 +244,7 @@ async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::e
             .any(|point| point.month.is_some() && point.median == 300)
     );
 
-    store::change(&pool, seller, Change::Share { sale: listing }).await?;
+    store::change(&pool, seller, Change::Share { sale: listing }, None).await?;
     let account = store::account(&mut conn, shopper).await?;
     let [relisted] = account.alerts.as_slice() else {
         return Err("expected a match for the new publication".into());
@@ -249,8 +252,8 @@ async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::e
     assert_ne!(relisted.id, notice.id);
     for _ in 0..24 {
         let id = seed_sale(&pool, seller, buyer, amount, true).await?;
-        store::change(&pool, seller, Change::Share { sale: id }).await?;
-        store::change(&pool, buyer, Change::Share { sale: id }).await?;
+        store::change(&pool, seller, Change::Share { sale: id }, None).await?;
+        store::change(&pool, buyer, Change::Share { sale: id }, None).await?;
     }
     assert!(
         store::account(&mut conn, shopper)
@@ -259,7 +262,7 @@ async fn participant_history_and_market_lifecycle() -> Result<(), Box<dyn std::e
             .iter()
             .all(|alert| alert.id != relisted.id)
     );
-    store::change(&pool, shopper, Change::Dismiss { sale: relisted.id }).await?;
+    store::change(&pool, shopper, Change::Dismiss { sale: relisted.id }, None).await?;
     assert!(
         sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM bazaar_history_dismissals WHERE account=$1 AND sale=$2)"

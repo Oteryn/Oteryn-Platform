@@ -35,7 +35,7 @@ export async function follow(page, href, status = 200, label) {
 }
 
 export async function signIn(page, account) {
-  await waitForLoginBudget();
+  await waitForLoginBudget(1, undefined, account.email);
   await submit(page, 'main form', { email: account.email, password: account.password });
 }
 

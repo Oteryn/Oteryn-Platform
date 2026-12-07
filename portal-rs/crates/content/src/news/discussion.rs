@@ -210,16 +210,9 @@ async fn write(
         }
     }
 
-    let session: Option<Uuid> = sqlx::query_scalar(
-        "SELECT session_id FROM web_sessions WHERE account_id=$1 AND id_hash=$2
-           AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
-         FOR UPDATE",
-    )
-    .bind(account)
-    .bind(session_hash)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if session.is_none() || !eligible(&mut tx, account).await? {
+    if !eligible(&mut tx, account).await?
+        || !oteryn_db::live_browser_session(&mut tx, account, session_hash).await?
+    {
         return Err(Error::Forbidden);
     }
     tx.commit().await?;

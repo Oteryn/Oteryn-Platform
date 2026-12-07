@@ -252,11 +252,15 @@ async fn browser_flow(
     let mfa = Mfa::new(db.pool.clone(), [7; 32]);
     let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('browser@example.test',$1,'active','en',now()) RETURNING id").bind(oteryn_identity::password::hash("test password")?).fetch_one(&db.pool).await?;
     let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate(now);
+    let code = totp_rs::Builder::new()
+        .with_secret(secret)
+        .build()?
+        .generate(now)
+        .to_string();
     let codes = mfa
         .confirm(id, "test password", &code)
         .await?
@@ -676,11 +680,15 @@ async fn enroll_browser_account(
 ) -> Result<(uuid::Uuid, Vec<String>), Box<dyn std::error::Error>> {
     let id: uuid::Uuid = sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('browser@example.test',$1,'active','en',now()) RETURNING id").bind(oteryn_identity::password::hash("test password")?).fetch_one(&db.pool).await?;
     let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate(now);
+    let code = totp_rs::Builder::new()
+        .with_secret(secret)
+        .build()?
+        .generate(now)
+        .to_string();
     let codes = mfa
         .confirm(id, "test password", &code)
         .await?
@@ -962,11 +970,15 @@ async fn r9_admin_origin_login_reaches_challenge() -> Result<(), Box<dyn std::er
     let mfa = Mfa::new(db.pool.clone(), [7; 32]);
     let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('browser@example.test',$1,'active','en',now()) RETURNING id").bind(oteryn_identity::password::hash("test password")?).fetch_one(&db.pool).await?;
     let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate(now);
+    let code = totp_rs::Builder::new()
+        .with_secret(secret)
+        .build()?
+        .generate(now)
+        .to_string();
     let _codes = mfa
         .confirm(id, "test password", &code)
         .await?
@@ -1103,9 +1115,12 @@ async fn postgres_signed_out_recovery_disables_mfa_without_changing_password()
         .bind(email).bind(&hash).fetch_one(pool).await?;
     let mfa = Mfa::new(pool.clone(), [7; 32]);
     let enrollment = mfa.enroll(id, password).await?.ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let code =
-        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let code = totp_rs::Builder::new()
+        .with_secret(secret)
+        .build()?
+        .generate_current()
+        .to_string();
     mfa.confirm(id, password, &code)
         .await?
         .ok_or("confirmation")?;
@@ -1226,9 +1241,12 @@ async fn postgres_signed_out_recovery_disables_mfa_without_changing_password()
     );
     // Even if MFA is enrolled again, the same proof cannot disable it.
     let enrollment = mfa.enroll(id, password).await?.ok_or("new enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let code =
-        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let code = totp_rs::Builder::new()
+        .with_secret(secret)
+        .build()?
+        .generate_current()
+        .to_string();
     mfa.confirm(id, password, &code)
         .await?
         .ok_or("new confirmation")?;
@@ -1290,11 +1308,15 @@ async fn mfa_login_native_challenge_child() -> Result<(), Box<dyn std::error::Er
     let mfa = Mfa::new(db.pool.clone(), [7; 32]);
     let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO accounts(email,password_hash,status,locale,email_verified_at) VALUES('counted@example.test',$1,'active','en',now()) RETURNING id").bind(oteryn_identity::password::hash("test password")?).fetch_one(&db.pool).await?;
     let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let code = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate(now);
+    let code = totp_rs::Builder::new()
+        .with_secret(secret)
+        .build()?
+        .generate(now)
+        .to_string();
     mfa.confirm(id, "test password", &code)
         .await?
         .ok_or("confirm")?;
@@ -1537,9 +1559,12 @@ async fn enrollment_renders_recovery_codes_after_transactional_session_revocatio
     .fetch_one(&db.pool)
     .await?;
     let enrollment = mfa.enroll(id, "test password").await?.ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let code =
-        totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?.generate_current()?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let code = totp_rs::Builder::new()
+        .with_secret(secret)
+        .build()?
+        .generate_current()
+        .to_string();
     let cookie = "a".repeat(64);
     let csrf = "b".repeat(64);
     sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES(sha256($1::bytea),$2,$3,'test',now()+interval '1 hour',now()+interval '2 hours')")
@@ -1707,12 +1732,12 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
         .enroll(owner, "test password")
         .await?
         .ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let totp = totp_rs::Builder::new().with_secret(secret).build()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    let code = totp.generate(now - 30);
+    let code = totp.generate(now - 30).to_string();
     let codes = mfa
         .confirm(owner, "test password", &code)
         .await?
@@ -1889,7 +1914,7 @@ async fn native_step_up_requires_the_owners_fresh_mfa_and_preserves_checkout()
     assert!(std::str::from_utf8(&html)?.contains("aria-invalid=\"true\""));
     let complete = app
         .clone()
-        .oneshot(submit_code(&totp.generate_current()?)?)
+        .oneshot(submit_code(&totp.generate_current().to_string())?)
         .await?;
     assert_eq!(complete.headers()[header::LOCATION], target);
     assert!(
@@ -2144,6 +2169,31 @@ async fn oauth_tabs_resume_their_own_authorize_attempt() -> OAuthTestResult {
     Ok(())
 }
 
+// Enrollment is the only earlier TOTP proof in these fixtures. The next
+// accepted step is therefore available within the verifier's forward skew.
+async fn oauth_unused_totp(
+    pool: &sqlx::PgPool,
+    account: uuid::Uuid,
+    totp: &totp_rs::Totp,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let last: i64 =
+        sqlx::query_scalar("SELECT last_step FROM account_mfa_totp WHERE account_id=$1")
+            .bind(account)
+            .fetch_one(pool)
+            .await?;
+    let period = totp.step();
+    let current = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        / period;
+    let step = current.max(u64::try_from(last + 1)?);
+    assert!(
+        step <= current + 1,
+        "OAuth fixture exhausted its unused TOTP steps"
+    );
+    Ok(totp.generate(step * period).to_string())
+}
+
 #[tokio::test]
 async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
     let name = "oauth_signed_in_step_up_returns_to_consent";
@@ -2156,17 +2206,12 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
     let id = oauth_account(&db).await?;
     let mfa = Mfa::new(db.pool.clone(), [7; 32]);
     let enrollment = mfa.enroll(id, OAUTH_PASSWORD).await?.ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?;
-    let code = totp.generate_current()?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let totp = totp_rs::Builder::new().with_secret(secret).build()?;
+    let code = totp.generate_current().to_string();
     mfa.confirm(id, OAUTH_PASSWORD, &code)
         .await?
         .ok_or("confirmation")?;
-    // Isolate the step-up from enrollment's consumption of the same time step.
-    sqlx::query("UPDATE account_mfa_totp SET last_step=-1 WHERE account_id=$1")
-        .bind(id)
-        .execute(&db.pool)
-        .await?;
     let app = configured(oauth_browser(&db), db.pool.clone(), None).await?;
     let fields = oauth_query_for("state-from-step-up")?;
     let target = format!("/oauth/authorize?{fields}");
@@ -2243,6 +2288,7 @@ async fn oauth_signed_in_step_up_returns_to_consent() -> OAuthTestResult {
             .await?,
     )
     .await?;
+    let code = oauth_unused_totp(&db.pool, id, &totp).await?;
     for (body, status) in [
         (format!("code={code}"), StatusCode::FORBIDDEN),
         (
@@ -2330,15 +2376,15 @@ async fn oauth_mfa_route_refreshes_grant_and_returns_to_consent() -> OAuthTestRe
         .enroll(account, OAUTH_PASSWORD)
         .await?
         .ok_or("enrollment")?;
-    let secret = totp_rs::Secret::Encoded(enrollment.secret).to_bytes()?;
-    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, secret)?;
-    mfa.confirm(account, OAUTH_PASSWORD, &totp.generate_current()?)
-        .await?
-        .ok_or("confirmation")?;
-    sqlx::query("UPDATE account_mfa_totp SET last_step=-1 WHERE account_id=$1")
-        .bind(account)
-        .execute(&db.pool)
-        .await?;
+    let secret = totp_rs::Secret::try_from_base32(&enrollment.secret)?;
+    let totp = totp_rs::Builder::new().with_secret(secret).build()?;
+    mfa.confirm(
+        account,
+        OAUTH_PASSWORD,
+        &totp.generate_current().to_string(),
+    )
+    .await?
+    .ok_or("confirmation")?;
     let app = configured(oauth_browser(&db), db.pool.clone(), None).await?;
     let fields = oauth_query_for("state-from-legacy-mfa")?;
     let target = format!("/oauth/authorize?{fields}");
@@ -2368,7 +2414,7 @@ async fn oauth_mfa_route_refreshes_grant_and_returns_to_consent() -> OAuthTestRe
     .await?;
     assert_eq!(action, route);
     assert_eq!(csrf, guest_csrf);
-    let code = totp.generate_current()?;
+    let code = oauth_unused_totp(&db.pool, account, &totp).await?;
     for (body, status) in [
         (format!("code={code}"), StatusCode::FORBIDDEN),
         (

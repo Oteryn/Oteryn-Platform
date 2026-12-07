@@ -13,6 +13,7 @@ use oteryn_identity::{
     accounts::Accounts,
     credentials::{self, Credentials, Outcome, PasswordChange},
     export::{EXPORT_REAUTH_QUERY, ExportConfig},
+    mfa,
     native_devices::{self, Device, Revocation},
     navigation::{GAME_ENFORCEMENT_CONFIRMATION, SudoReturn},
 };
@@ -231,7 +232,7 @@ async fn security_landing(Extension(lang): Extension<Language>) -> Redirect {
 
 #[derive(Template)]
 #[template(
-    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-card op-stack\" id=\"main\"><h1>{{ title }}</h1>{% if failed %}<p role=\"alert\">{{ error }}</p>{% endif %}<form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><p><label for=\"current\">{{ current }}</label><br><input class=\"op-input\" id=\"current\" type=\"password\" name=\"current_password\" autocomplete=\"current-password\" maxlength=\"1024\" required></p>{% if change %}<p><label for=\"new\">{{ new }}</label><br><input class=\"op-input\" id=\"new\" type=\"password\" name=\"password\" autocomplete=\"new-password\" minlength=\"10\" maxlength=\"256\" required></p><p><label for=\"confirm\">{{ confirm }}</label><br><input class=\"op-input\" id=\"confirm\" type=\"password\" name=\"password_confirmation\" autocomplete=\"new-password\" required></p>{% endif %}<button class=\"op-button op-button--primary\" type=\"submit\">{{ submit }}</button></form>{% if change %}<p><a href=\"{{ native_devices }}\">{{ native_devices_label }}</a></p>{% endif %}{% if !back.is_empty() %}<p><a href=\"{{ back }}\">{{ back_label }}</a></p>{% endif %}</main></body></html>",
+    source = "<!doctype html><html lang=\"{{ lang }}\"><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{{ title }}</title><link rel=\"stylesheet\" href=\"/static/css/tokens.css\"><link rel=\"stylesheet\" href=\"/static/css/components.css\"></head><body class=\"op-theme\"><main class=\"op-card op-stack\" id=\"main\"><h1>{{ title }}</h1>{% if failed %}<p role=\"alert\">{{ error }}</p>{% endif %}<form class=\"op-stack\" method=\"post\"><input type=\"hidden\" name=\"_csrf\" value=\"{{ csrf }}\"><p><label for=\"current\">{{ current }}</label><br><input class=\"op-input\" id=\"current\" type=\"password\" name=\"current_password\" autocomplete=\"current-password\" maxlength=\"1024\" required></p>{% if change %}<p><label for=\"new\">{{ new }}</label><br><input class=\"op-input\" id=\"new\" type=\"password\" name=\"password\" autocomplete=\"new-password\" minlength=\"10\" maxlength=\"256\" required></p><p><label for=\"confirm\">{{ confirm }}</label><br><input class=\"op-input\" id=\"confirm\" type=\"password\" name=\"password_confirmation\" autocomplete=\"new-password\" required></p>{% endif %}{% if let Some(label) = totp %}<p><label for=\"totp\">{{ label }}</label><br><input class=\"op-input\" id=\"totp\" name=\"totp\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\" required></p>{% endif %}<button class=\"op-button op-button--primary\" type=\"submit\">{{ submit }}</button></form>{% if change %}<p><a href=\"{{ native_devices }}\">{{ native_devices_label }}</a></p>{% endif %}{% if !back.is_empty() %}<p><a href=\"{{ back }}\">{{ back_label }}</a></p>{% endif %}</main></body></html>",
     ext = "html"
 )]
 struct Page {
@@ -243,6 +244,7 @@ struct Page {
     submit: String,
     csrf: String,
     change: bool,
+    totp: Option<String>,
     failed: bool,
     error: String,
     back: String,
@@ -276,6 +278,7 @@ async fn page(
     lang: Language,
     session: BrowserSession,
     change: bool,
+    requires_totp: bool,
     return_to: SudoReturn,
     reference: Option<uuid::Uuid>,
 ) -> Result<Response, StatusCode> {
@@ -306,6 +309,7 @@ async fn page(
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
         change,
+        totp: requires_totp.then(|| text(lang, "totp")),
         failed: session
             .get(FAILED)
             .await
@@ -314,6 +318,7 @@ async fn page(
         error: text(
             lang,
             match (change, breached) {
+                (false, _) if requires_totp => "sudo-mfa-refused",
                 (false, _) => "sudo-refused",
                 (true, true) => "breached",
                 (true, false) => "refused",
@@ -351,7 +356,7 @@ async fn show_password(
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
 ) -> Result<Response, StatusCode> {
-    page(lang, session, true, SudoReturn::default(), None).await
+    page(lang, session, true, false, SudoReturn::default(), None).await
 }
 #[derive(serde::Deserialize)]
 struct SudoQuery {
@@ -380,12 +385,19 @@ impl SudoQuery {
 }
 
 async fn show_sudo(
+    State(service): State<Credentials>,
     Extension(lang): Extension<Language>,
     Extension(session): Extension<BrowserSession>,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, StatusCode> {
     let (return_to, _, before) = sudo_target(&uri)?;
-    page(lang, session, false, return_to, before).await
+    let Some(account) = session.account_id().await else {
+        return Ok(redirect("/login"));
+    };
+    let requires_totp = mfa::confirmed(&service.pool, account)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    page(lang, session, false, requires_totp, return_to, before).await
 }
 
 fn sudo_target(
@@ -451,6 +463,12 @@ struct Input {
     #[serde(default)]
     password_confirmation: String,
 }
+#[derive(serde::Deserialize)]
+struct SudoInput {
+    current_password: String,
+    totp: Option<String>,
+}
+
 async fn check(
     limiter: &RateLimiter,
     session: &BrowserSession,
@@ -528,7 +546,7 @@ async fn sudo(
     (Extension(session), Extension(limiter)): (Extension<BrowserSession>, Extension<RateLimiter>),
     oteryn_web::ratelimit::ClientSource(peer): oteryn_web::ratelimit::ClientSource,
     parts: axum::http::request::Parts,
-    Form(input): Form<Input>,
+    Form(input): Form<SudoInput>,
 ) -> Result<Response, StatusCode> {
     let (return_to, query, reference) = sudo_target(&parts.uri)?;
     if let Err(response) = check(
@@ -562,9 +580,18 @@ async fn sudo(
         // Recheck at the write boundary in case the pending closure changed.
         closure.authorize(&mut *tx, return_to, id).await?;
     }
-    if !credentials::verify(input.current_password, password)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    if credentials::verify_sudo(
+        &service.pool,
+        &mut tx,
+        id,
+        input.current_password,
+        password,
+        input.totp.as_deref(),
+        false,
+    )
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .is_none()
     {
         tx.rollback()
             .await

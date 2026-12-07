@@ -2,8 +2,12 @@
 mod database;
 use super::*;
 fn code(secret: &str, offset: u64) -> Result<String, Box<dyn std::error::Error>> {
-    let bytes = totp_rs::Secret::Encoded(secret.to_owned()).to_bytes()?;
-    Ok(TOTP::new(Algorithm::SHA1, 6, 1, 30, bytes)?.generate(now()? + offset))
+    let bytes = totp_rs::Secret::try_from_base32(secret)?;
+    Ok(Builder::new()
+        .with_secret(bytes)
+        .build()?
+        .generate(now()? + offset)
+        .to_string())
 }
 #[tokio::test]
 async fn encryption_validation_and_replay_window() -> Result<(), Box<dyn std::error::Error>> {
@@ -25,7 +29,11 @@ async fn encryption_validation_and_replay_window() -> Result<(), Box<dyn std::er
         last_step: -1,
         generation: Uuid::now_v7(),
     };
-    let current = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret)?.generate(3000);
+    let current = Builder::new()
+        .with_secret(secret)
+        .build()?
+        .generate(3000)
+        .to_string();
     assert_eq!(mfa.step(id, &state, &current, 3000)?, Some(100));
     state.last_step = 100;
     assert_eq!(mfa.step(id, &state, &current, 3000)?, None);
@@ -439,8 +447,11 @@ async fn postgres_staff_totp_verifier_consumes_only_fresh_totp()
     .bind(id)
     .fetch_one(&db.pool)
     .await?;
-    let old = TOTP::new(Algorithm::SHA1, 6, 1, 30, mfa.decrypt(id, &state.secret)?)?
-        .generate(now()?.saturating_sub(120));
+    let old = Builder::new()
+        .with_secret(mfa.decrypt(id, &state.secret)?)
+        .build()?
+        .generate(now()?.saturating_sub(120))
+        .to_string();
     assert!(!mfa.verify_totp(id, &old).await?);
     sqlx::query("UPDATE accounts SET status='suspended' WHERE id=$1")
         .bind(id)

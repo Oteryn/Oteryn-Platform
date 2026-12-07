@@ -213,7 +213,6 @@ impl Database {
         self.root.close().await;
     }
     async fn staff_session(&self, staff: Uuid) -> (String, String) {
-        let (token, csrf) = self.session(staff).await;
         let password: String = sqlx::query_scalar("SELECT password_hash FROM accounts WHERE id=$1")
             .bind(staff)
             .fetch_one(&self.pool)
@@ -225,8 +224,9 @@ impl Database {
             .bind(staff).bind(vec![1_u8;32]).fetch_one(&self.pool).await.unwrap();
         sqlx::query("INSERT INTO account_mfa_tokens(token_hash,account_id,generation,credential_hash,purpose,expires_at) VALUES($1,$2,$3,$4,'grant',now()+interval '1 hour')")
             .bind(&grant_hash).bind(staff).bind(generation).bind(Sha256::digest(password.as_bytes()).to_vec()).execute(&self.pool).await.unwrap();
-        sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('mfa_grant',$1::text),authorization_generation=(SELECT native_security_generation FROM accounts WHERE id=$2) WHERE account_id=$2")
-            .bind(grant).bind(staff).execute(&self.pool).await.unwrap();
+        let (token, csrf) = self.session(staff).await;
+        sqlx::query("UPDATE web_sessions SET data=jsonb_build_object('mfa_grant',$1::text) WHERE id_hash=$2")
+            .bind(grant).bind(Sha256::digest(token.as_bytes()).to_vec()).execute(&self.pool).await.unwrap();
         (token, csrf)
     }
     async fn session(&self, account: Uuid) -> (String, String) {

@@ -5,7 +5,7 @@ import { test, expect } from '../fixtures.mjs';
 import { listing, uuid7 } from '../game-sim-helpers.mjs';
 import { login, submit } from '../helpers.mjs';
 import { otherBrowser, seedAccount, seedEntity } from '../security/auth-fixtures.mjs';
-import { action, loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
+import { action, loginWithRecoveryCode, query, sudoFields } from '../staff-rbac-helpers.mjs';
 
 const startPrice = 100; // The starting price submitted by the shared listing fixture.
 const maximum = 121;
@@ -39,9 +39,10 @@ const copy = {
 async function player(page, lang, mfa = false) {
   const account = await seedAccount(lang);
   if (mfa) {
-    const { recoveryCodes: [code] } = await seedEntity('account-mfa', {
+    const { recoveryCodes: [code], totpSecret } = await seedEntity('account-mfa', {
       accountId: account.id, password: account.password,
     });
+    account.totpSecret = totpSecret;
     await loginWithRecoveryCode(page, lang, account, code);
   } else {
     await login(page, lang, account);
@@ -52,7 +53,7 @@ async function player(page, lang, mfa = false) {
 
 async function stepUp(player, lang) {
   expect((await player.page.goto(`/${lang}/account/sudo`)).status()).toBe(200);
-  await submit(player.page, 'main form', { current_password: player.password });
+  await submit(player.page, 'main form', await sudoFields(player));
   await expect(player.page).toHaveURL(new RegExp(`/${lang}/password/change$`));
 }
 

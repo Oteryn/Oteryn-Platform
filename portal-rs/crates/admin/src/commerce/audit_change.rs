@@ -59,7 +59,7 @@ pub enum CommerceAudit {
     },
     ValueDecision {
         id: Uuid,
-        account: Uuid,
+        target: Uuid,
         proposer: Uuid,
         change: ValueDecision,
     },
@@ -67,6 +67,11 @@ pub enum CommerceAudit {
 
 #[derive(Debug)]
 pub enum ValueDecision {
+    TransferReversalApproved {
+        ledger: Uuid,
+        reason_sha256: String,
+    },
+    TransferReversalCancelled,
     WalletApproved {
         coins: i64,
         ledger: Uuid,
@@ -202,11 +207,24 @@ impl CommerceAudit {
             ),
             Self::ValueDecision {
                 id,
-                account,
+                target,
                 proposer,
                 change,
             } => {
                 let (action, command, result) = match change {
+                    ValueDecision::TransferReversalApproved {
+                        ledger,
+                        reason_sha256,
+                    } => (
+                        "commerce.approved",
+                        "reverse_transfer",
+                        json!({"operation": ledger, "reason_sha256": reason_sha256}),
+                    ),
+                    ValueDecision::TransferReversalCancelled => (
+                        "commerce.cancelled",
+                        "reverse_transfer",
+                        json!({"status": "cancelled"}),
+                    ),
                     ValueDecision::WalletApproved { coins, ledger } => (
                         "commerce.approved",
                         "adjust",
@@ -234,7 +252,7 @@ impl CommerceAudit {
                 };
                 (
                     action,
-                    account,
+                    target,
                     json!({"pending": true}),
                     json!({"pending": false, "operation": id, "requested_by": proposer,
                            "command": command, "result": result}),

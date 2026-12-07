@@ -177,8 +177,15 @@ pub(crate) async fn fresh_replay_reader<'a>(
         .bind(context.account)
         .execute(pool)
         .await?;
-    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, SECRET.to_vec())?
-        .generate_current()?;
+    let totp = totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1)
+        .with_step_duration(30)
+        .with_secret(SECRET.to_vec())
+        .build()?
+        .generate_current()
+        .to_string();
     Ok((
         context,
         crate::control::replay::StaffReplay {
@@ -205,8 +212,15 @@ pub(crate) async fn post_fresh_replay(
         .bind(context.account)
         .execute(&pool)
         .await?;
-    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, SECRET.to_vec())?
-        .generate_current()?;
+    let totp = totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1)
+        .with_step_duration(30)
+        .with_secret(SECRET.to_vec())
+        .build()?
+        .generate_current()
+        .to_string();
     let mut request = request(
         request_id,
         &cookie,
@@ -260,8 +274,15 @@ pub(crate) async fn authorize_recovery_for_test(
         session::SessionLayer::new(pool.clone()),
         session::middleware,
     ));
-    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, SECRET.to_vec())?
-        .generate_current()?;
+    let totp = totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1)
+        .with_step_duration(30)
+        .with_secret(SECRET.to_vec())
+        .build()?
+        .generate_current()
+        .to_string();
     let response = app
         .oneshot(request(
             request_id,
@@ -298,8 +319,15 @@ async fn gpo0_recovery_browser_and_grant_lifecycle() -> TestResult {
             session::SessionLayer::new(pool.clone()),
             session::middleware,
         ));
-    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, SECRET.to_vec())?
-        .generate_current()?;
+    let totp = totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1)
+        .with_step_duration(30)
+        .with_secret(SECRET.to_vec())
+        .build()?
+        .generate_current()
+        .to_string();
     let form = |token: &str, dispatch_ref: i64, password: &str, totp: &str| {
         format!("_csrf={token}&dispatch_ref={dispatch_ref}&password={password}{totp}")
     };
@@ -600,8 +628,15 @@ async fn post_recovery(
     cookie: &str,
     csrf: &str,
 ) -> Result<StatusCode, Box<dyn std::error::Error>> {
-    let totp = totp_rs::TOTP::new(totp_rs::Algorithm::SHA1, 6, 1, 30, SECRET.to_vec())?
-        .generate_current()?;
+    let totp = totp_rs::Builder::new()
+        .with_algorithm(totp_rs::Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1)
+        .with_step_duration(30)
+        .with_secret(SECRET.to_vec())
+        .build()?
+        .generate_current()
+        .to_string();
     let form = format!("_csrf={csrf}&dispatch_ref={reference}&password={PASSWORD}&totp={totp}");
     Ok(app.oneshot(request(id, cookie, form)?).await?.status())
 }

@@ -145,7 +145,7 @@ test('staff publish content and handle a player’s support, safety and account 
         [adminId, ['moderator', 'game_admin', 'game_support']],
       )).toHaveLength(3);
       await signInWithMfa(admin, lang, root.credentials, true);
-      await confirmStaffPassword(admin, lang, root.credentials.password);
+      await confirmStaffPassword(admin, lang, root.credentials);
       await open(admin, '/admin');
       await expect(admin.locator('main h1')).toHaveText(pl ? 'Panel zespołu' : 'Staff panel');
       const rolesLink = 'main a:is([href="/admin/roles"], [href^="/admin/roles?lang="])';

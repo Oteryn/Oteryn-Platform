@@ -1,5 +1,5 @@
 import {test,expect} from '../fixtures.mjs';
-import {register,login,logout,submit,seedPasswordRange,csrfRejected,recoveryKeySourceHeaders,waitForLoginBudget,pool,exportOptions} from '../helpers.mjs';
+import {register,login,logout,submit,seedPasswordRange,csrfRejected,isolatedClientSourceHeaders,waitForLoginBudget,pool,exportOptions} from '../helpers.mjs';
 import crypto from 'node:crypto';
 
 test('privacy changes persist and account export contains the owning account',async({page},info)=>{
@@ -78,7 +78,7 @@ test('recovery key: one-time reset revokes sessions; regenerate and revoke',asyn
   await logout(page,lang);
   await page.goto(`/${lang}/recovery-key`);
   const next = await seedPasswordRange();
-  await page.setExtraHTTPHeaders(recoveryKeySourceHeaders());
+  await page.setExtraHTTPHeaders(isolatedClientSourceHeaders());
   const recoveryPost = r => r.request().method() === 'POST' && new URL(r.url()).pathname === `/${lang}/recovery-key`;
   const response = page.waitForResponse(recoveryPost);
   await submit(page,'main form',{email:account.email,recovery_key:key,password:next,password_confirmation:next});

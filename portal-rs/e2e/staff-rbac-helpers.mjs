@@ -5,6 +5,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import crypto from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
 import {pool,csrfRejected,submit,register,login,password,waitForLoginBudget} from './helpers.mjs';
 export const unique=()=>`staff_rbac_${crypto.randomBytes(10).toString('hex')}`;
 // admin.spec writes this state; a shard without it signs in a seeded staff account instead.
@@ -57,8 +58,11 @@ export async function queryWith(connect, sql, args = []) {
 export async function enrollMfa(page,lang,account){
  await page.goto(`/${lang}/mfa`);
  await submit(page,'form[action$="/mfa/enroll"]',{password:account.password});
- const totp=new OTPAuth.TOTP({secret:await page.locator('main .op-prose').innerText(),algorithm:'SHA1',digits:6,period:30});
- await submit(page,'form[action$="/mfa/confirm"]',{password:account.password,code:totp.generate()});
+ account.totpSecret = (await page.locator('main .op-prose').innerText()).trim();
+ const totp = new OTPAuth.TOTP({secret: account.totpSecret, algorithm: 'SHA1', digits: 6, period: 30});
+ await submit(page,'form[action$="/mfa/confirm"]',{
+   password: account.password, code: totp.generate(),
+ });
  await expect(page.locator('textarea[readonly]').first()).toBeVisible();
  return page.locator('textarea[readonly]').allTextContents();
 }
@@ -75,9 +79,34 @@ export async function expectLoginRedirect(page,path){
  expect(response.headers().location).toBe(`/login?next=${encodeURIComponent(path)}`);
 }
 
-export async function confirmStaffPassword(page,lang,password){
+export async function freshTotpCode(account, connect = pool) {
+ const totp = new OTPAuth.TOTP({secret: account.totpSecret, algorithm: 'SHA1', digits: 6, period: 30});
+ const period = totp.period * 1000;
+ for (;;) {
+   const [{last_step: lastStep}] = await queryWith(connect, `
+     SELECT m.last_step FROM account_mfa_totp m JOIN accounts a ON a.id=m.account_id
+     WHERE a.email=$1 AND m.confirmed
+   `, [account.email]);
+   const now = Date.now();
+   const current = Math.floor(now / period);
+   const next = Math.max(current, Number(lastStep) + 1);
+   if (next <= current + 1) return totp.generate({timestamp: next * period});
+
+   // Wait until the next unused step enters the verifier's skew window.
+   await delay((next - 1) * period - now);
+ }
+}
+
+export async function sudoFields(account, connect = pool) {
+ const fields = {current_password: account.password};
+ if (account.totpSecret) fields.totp = await freshTotpCode(account, connect);
+ return fields;
+}
+
+export async function confirmStaffPassword(page,lang,account,connect = pool){
+ expect(Boolean(account.totpSecret), 'staff fixture has an enrolled authenticator').toBe(true);
  await page.goto(`/${lang}/account/sudo?return_to=roles`);
- await submit(page,'main form',{current_password:password});
+ await submit(page,'main form',await sudoFields(account, connect));
  await expect(page).toHaveURL(/\/admin\/roles$/);
 }
 
@@ -106,7 +135,7 @@ export async function isolatedStaff(browser,info,roleKey,seededAccount){
   expect(shownCodes.length===codes.length && shownCodes.every((code,index)=>code===codes[index]),
     'recovery codes are displayed in the main content').toBe(true);
   await loginWithRecoveryCode(page,lang,account,codes[0]);
-  await confirmStaffPassword(page,lang,account.password);
+  await confirmStaffPassword(page,lang,account);
   return {context,page,account,password:account.password,codes};
  }catch(error){await context.close();throw error;}
 }
@@ -133,9 +162,9 @@ export async function seededAccount(lang) {
 
 export async function seededMfaAccount(lang) {
  const account = await seededAccount(lang);
- const {recoveryCodes} = await seed('account-mfa', {accountId: account.id, password: account.password});
+ const {recoveryCodes, totpSecret} = await seed('account-mfa', {accountId: account.id, password: account.password});
  expect(recoveryCodes.length, 'MFA seed issued the recovery codes').toBe(8);
- return {...account, recoveryCode: recoveryCodes[0]};
+ return {...account, recoveryCode: recoveryCodes[0], totpSecret};
 }
 
 async function postSessionForm(page, route, fields) {
@@ -167,9 +196,7 @@ export async function seededLogin(page, lang, account) {
 }
 
 export async function seededSudo(page, lang, account) {
- const result = await postSessionForm(page, `/${lang}/account/sudo`, {
-   current_password: account.password,
- });
+ const result = await postSessionForm(page, `/${lang}/account/sudo`, await sudoFields(account));
  expect(result.status()).toBe(302);
  expect(result.headers().location).toBe(`/${lang}/account/security`);
 }

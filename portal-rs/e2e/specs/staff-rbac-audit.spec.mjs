@@ -18,7 +18,7 @@ test('Platform audit shows role changes and keeps them from Game audit staff', a
     expect((await page.goto(auditUrl.pathname + auditUrl.search)).status()).toBe(403);
     const codes = await enrollMfa(page, lang, account);
 
-    await confirmStaffPassword(staff.page, lang, staff.account.password);
+    await confirmStaffPassword(staff.page, lang, staff.account);
     await membership(staff.page, account.id, id, 'grant');
     await audit(staff.page, 'rbac.role.granted', account.id, { lang });
 
@@ -91,7 +91,7 @@ test('Platform audit shows role changes and keeps them from Game audit staff', a
       [staff.account.email],
     )).toHaveLength(1);
     const gameRole = await role(staff.page, 'admin.access game.audit.read');
-    await confirmStaffPassword(staff.page, lang, staff.account.password);
+    await confirmStaffPassword(staff.page, lang, staff.account);
     await membership(staff.page, account.id, gameRole, 'grant');
     await loginWithRecoveryCode(page, lang, account, codes[1]);
     expect((await page.goto(grantUrl.pathname + grantUrl.search)).status()).toBe(200);

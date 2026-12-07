@@ -1,6 +1,6 @@
 import { expect, test } from '../fixtures.mjs';
 import { submit } from '../helpers.mjs';
-import { enrollMfa, loginWithRecoveryCode, query } from '../staff-rbac-helpers.mjs';
+import { enrollMfa, loginWithRecoveryCode, query, sudoFields } from '../staff-rbac-helpers.mjs';
 import { listing } from '../game-sim-helpers.mjs';
 import {
   balance, creditEvidence, expectStatuses, loginSeeded, paymentEvent, postForm, seedAccount, topUp, webhook,
@@ -24,7 +24,7 @@ async function bazaarActor(browser, info, { mfa = false, funded = false } = {}) 
       await expect(recoveryCode).toBeVisible();
       await loginWithRecoveryCode(page, lang, account, await recoveryCode.inputValue());
       expect((await page.goto(`/${lang}/account/sudo`)).status()).toBe(200);
-      await submit(page, 'main form', { current_password: account.password });
+      await submit(page, 'main form', await sudoFields(account));
     }
     if (funded) {
       const intent = await topUp(page, lang);

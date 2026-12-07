@@ -2650,7 +2650,7 @@ impl BrowserFixture {
         use tower::ServiceExt;
         let token = "b".repeat(64);
         let csrf = "c".repeat(64);
-        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at) VALUES($1,$2,$3,'test',now()+interval '1 hour',now()+interval '1 day') ON CONFLICT(id_hash) DO NOTHING")
+        sqlx::query("INSERT INTO web_sessions(id_hash,account_id,csrf_token,user_agent_summary,idle_expires_at,absolute_expires_at,authorization_generation) SELECT $1,id,$3,'test',now()+interval '1 hour',now()+interval '1 day',native_security_generation FROM accounts WHERE id=$2 ON CONFLICT(id_hash) DO NOTHING")
             .bind(Sha256::digest(token.as_bytes()).to_vec()).bind(uid("13")).bind(&csrf).execute(&self.pool).await.unwrap();
         let mut request = axum::http::Request::builder()
             .method("POST")
@@ -3378,6 +3378,22 @@ async fn character_snapshot_browser_scenario(zero_magic: bool, blessings: &[&str
     ] {
         assert!(body.contains(fact), "missing {fact}");
     }
+    let missing = Uuid::now_v7();
+    let projection = crate::stats::StatsSource::read_characters(&db.runtime, listing, missing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(projection.characters.len(), 1);
+    assert_eq!(projection.characters[0].listing, listing);
+    assert_eq!(projection.characters[0].level, 100);
+    let (status, comparison) = db
+        .get(&format!(
+            "/en/bazaar/stats/compare?left={listing}&right={missing}"
+        ))
+        .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(comparison.contains("Data unavailable"));
+    assert!(comparison.contains("<time datetime="));
     if zero_magic {
         assert!(body.contains("magic: 0"));
     }

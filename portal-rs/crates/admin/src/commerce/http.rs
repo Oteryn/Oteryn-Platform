@@ -260,7 +260,9 @@ type DecisionReasons = (&'static [&'static str; 1], &'static [&'static str; 1]);
 fn decision_reasons(command: &Command) -> Option<DecisionReasons> {
     match command {
         Command::Refund | Command::RefundCoins { .. } => Some(REFUND_REASONS),
-        Command::Grant { .. } | Command::Adjust { .. } => Some(VALUE_REASONS),
+        Command::Grant { .. } | Command::Adjust { .. } | Command::ReverseTransfer => {
+            Some(VALUE_REASONS)
+        }
         _ => None,
     }
 }
@@ -273,6 +275,7 @@ struct Pending {
     adjustment_amount: Option<i64>,
     refund_amount: Option<String>,
     can_approve: bool,
+    transfer_target: bool,
     verify_reason: &'static str,
     withdraw_reason: &'static str,
 }
@@ -459,7 +462,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
     };
     let operation_status = qualification.as_ref().map(|_| locale.text("status-title"));
     // Apply permission predicates in SQL before exposing any queue entries.
-    let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind'='adjust' AND $1) OR (command->>'kind' IN ('refund','refund_coins') AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
+    let rows = sqlx::query("SELECT id,target_id,actor_id,command,review FROM commerce_operations WHERE result IS NULL AND ($3::uuid IS NULL OR (created_at,id)>(SELECT created_at,id FROM commerce_operations WHERE id=$3)) AND ((command->>'kind' IN ('adjust','reverse_transfer') AND $1) OR (command->>'kind' IN ('refund','refund_coins') AND $2) OR (command->>'kind'='grant' AND $4)) ORDER BY created_at,id LIMIT 101")
         .bind(actions.iter().any(|a| a.key=="adjust")).bind(actions.iter().any(|a| a.key=="refund")).bind(filter.after).bind(actions.iter().any(|a| a.key=="grant")).fetch_all(&s.pool).await;
     let mut pending = match rows.and_then(|rows| {
         rows.into_iter()
@@ -469,10 +472,10 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     .get("kind")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                let label_key = if kind == "refund_coins" {
-                    "refund-coins"
-                } else {
-                    kind
+                let label_key = match kind {
+                    "refund_coins" => "refund-coins",
+                    "reverse_transfer" => "reverse-transfer",
+                    _ => kind,
                 };
                 let label = if let Some(amount) = command
                     .get("amount")
@@ -497,6 +500,7 @@ async fn page<A: rbac::AccountStateReader, E: Effects>(
                     actor: r.try_get("actor_id")?,
                     command: label,
                     can_approve: r.try_get::<Uuid, _>("actor_id")? != context.account,
+                    transfer_target: kind == "reverse_transfer",
                     verify_reason,
                     withdraw_reason,
 
@@ -767,31 +771,31 @@ async fn decide<A: rbac::AccountStateReader + 'static, E: Effects + 'static>(
             step_up: StepUp::SessionMfa,
         },
         || {
-            Ok((
-                vec![target.original, target.owner],
-                (target.original, target.owner),
-            ))
+            let mut accounts = vec![target.original];
+            accounts.extend_from_slice(&target.target_accounts);
+            Ok((accounts, target))
         },
-        move |conn, (proposer, owner)| {
+        move |conn, target| {
             Box::pin(async move {
                 // Re-arm the outer transaction's deadline before the ledger's
                 // savepoint acquires additional domain locks.
                 let mut tx = conn.begin().await?;
                 rbac::mutation_budget(&mut tx).await?;
+                let proposer = target.original;
                 let audit = if cancel {
                     service
-                        .cancel_locked(&mut tx, context, id, proposer, owner)
+                        .cancel_locked(&mut tx, context, id, proposer, &target.target_accounts)
                         .await
                         .map_err(approval_error)?
                         .map(|request| cancellation_audit(request, proposer))
                         .transpose()?
                 } else {
                     service
-                        .approve_locked(&mut tx, context, id, owner)
+                        .approve_locked(&mut tx, context, id, &target.target_accounts)
                         .await
                         .map_err(approval_error)?
-                        .map(|(proposer, request, _, result)| {
-                            approval_audit(request, proposer, &result)
+                        .map(|(proposer, request, hash, result)| {
+                            approval_audit(request, proposer, &hash, &result)
                         })
                         .transpose()?
                 };
@@ -836,6 +840,7 @@ fn refund_amount(result: &Value) -> Result<Amount, staff_actions::Error> {
 fn approval_audit(
     request: Request,
     proposer: Uuid,
+    reason_hash: &str,
     result: &Value,
 ) -> Result<CommerceAudit, staff_actions::Error> {
     let Request {
@@ -871,6 +876,10 @@ fn approval_audit(
                     .ok_or(staff_actions::Error::Unavailable)?,
             });
         }
+        Command::ReverseTransfer => ValueDecision::TransferReversalApproved {
+            ledger: read_id("operation")?,
+            reason_sha256: reason_hash.to_owned(),
+        },
         Command::Adjust { amount } => ValueDecision::WalletApproved {
             coins: amount,
             ledger: read_id("operation")?,
@@ -887,7 +896,7 @@ fn approval_audit(
     };
     Ok(CommerceAudit::ValueDecision {
         id,
-        account: target,
+        target,
         proposer,
         change,
     })
@@ -915,13 +924,14 @@ fn cancellation_audit(
                 },
             });
         }
+        Command::ReverseTransfer => ValueDecision::TransferReversalCancelled,
         Command::Adjust { amount } => ValueDecision::WalletCancelled { coins: amount },
         Command::Grant { days } => ValueDecision::PremiumCancelled { days },
         _ => return Err(staff_actions::Error::Forbidden),
     };
     Ok(CommerceAudit::ValueDecision {
         id,
-        account: target,
+        target,
         proposer,
         change,
     })
@@ -947,7 +957,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         context: rbac::CheckContext,
         id: Uuid,
         original: Uuid,
-        owner: Uuid,
+        target_accounts: &[Uuid],
     ) -> Result<Option<Request>, Error> {
         let row = sqlx::query("SELECT target_id,command,requires_approval,result,approved_by FROM commerce_operations WHERE id=$1 FOR UPDATE")
             .bind(id).fetch_one(&mut **tx).await?;
@@ -956,7 +966,7 @@ impl<A: rbac::AccountStateReader, E: Effects> Commerce<A, E> {
         command.validate(self.flags)?;
         self.authorize_in(tx, context, &command).await?;
         if original == context.account
-            || owner == context.account
+            || target_accounts.contains(&context.account)
             || !row.try_get::<bool, _>("requires_approval")?
         {
             return Err(Error::Denied);
@@ -1056,6 +1066,7 @@ mod locale_tests {
         let approval = approval_audit(
             request.clone(),
             proposer,
+            "",
             &json!({"amount": 125, "currency": "PLN", "queued": true, "coins": 15}),
         )
         .map_err(|error| format!("native coin approval audit: {error:?}"))?;
@@ -1072,6 +1083,41 @@ mod locale_tests {
         assert_eq!((event, payment), ("commerce.cancelled", payment_id));
         assert_eq!(change["command"], "refund_coins");
         assert_eq!(change["coins"], 15);
+        Ok(())
+    }
+
+    #[test]
+    fn wallet_reversal_unit_supports_both_audited_decisions() -> Result<(), String> {
+        let request = Request {
+            request_id: Uuid::now_v7(),
+            target: Uuid::now_v7(),
+            reason: String::new(),
+            command: Command::ReverseTransfer,
+        };
+        let proposer = Uuid::now_v7();
+        let ledger = Uuid::now_v7();
+        let digest = "a".repeat(64);
+        assert_eq!(decision_reasons(&request.command), Some(VALUE_REASONS));
+        let approval = approval_audit(
+            request.clone(),
+            proposer,
+            &digest,
+            &json!({"operation": ledger}),
+        )
+        .map_err(|error| format!("transfer reversal approval audit: {error:?}"))?;
+        let (event, transfer, _, change) = approval.project();
+        assert_eq!((event, transfer), ("commerce.approved", request.target));
+        assert_eq!(change["command"], "reverse_transfer");
+        assert_eq!(change["result"]["operation"], json!(ledger));
+        assert_eq!(change["result"]["reason_sha256"], digest);
+
+        let transfer_id = request.target;
+        let cancellation = cancellation_audit(request, proposer)
+            .map_err(|error| format!("transfer reversal cancellation audit: {error:?}"))?;
+        let (event, transfer, _, change) = cancellation.project();
+        assert_eq!((event, transfer), ("commerce.cancelled", transfer_id));
+        assert_eq!(change["command"], "reverse_transfer");
+        assert_eq!(change["result"]["status"], "cancelled");
         Ok(())
     }
 

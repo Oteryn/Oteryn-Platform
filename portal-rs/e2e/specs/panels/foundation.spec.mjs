@@ -239,7 +239,7 @@ test('staff confirmation and role creation keep their own credentials boundary',
     expect((await visit(page, `/${lang}/admin/roles/confirm`)).status()).toBe(403);
     const playerCredentials = process.env.OTERYN_ACCOUNT_CREDENTIALS === 'true';
     expect((await visit(staff.page, `/${lang}/password/change`)).status()).toBe(playerCredentials ? 200 : 404);
-    await confirmStaffPassword(staff.page, lang, staff.account.password);
+    await confirmStaffPassword(staff.page, lang, staff.account);
 
     const ordinary = staff.page.locator('form:has(button[value=create])');
     const privileged = staff.page.locator('form:has(button[value=create-grant-role])');

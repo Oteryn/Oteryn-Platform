@@ -8,7 +8,7 @@ import { escapeRegex } from '../regex.mjs';
 import { login, pool, register, seedPasswordRange, submit, waitForColdPublicProfiles, waitForWikiBudget } from '../helpers.mjs';
 import { catalogCommand, importGameCatalog, uuid7 } from '../staff-commerce-helpers.mjs';
 import { actor as bazaarActor, listing, publishFixturePortfolio } from '../game-sim-helpers.mjs';
-import { action, isolatedAdmin, loginWithRecoveryCode, player, query, seedAccount, seededAccount, unique } from '../staff-rbac-helpers.mjs';
+import { action, freshTotpCode, isolatedAdmin, loginWithRecoveryCode, player, query, seedAccount, seededAccount, unique } from '../staff-rbac-helpers.mjs';
 
 const read = (path) => fs.readFileSync(new URL(path, import.meta.url), 'utf8');
 const inventory = JSON.parse(read('../inventory.json'));
@@ -860,20 +860,24 @@ async function refusedForm(page, locale, form, fields, status, message) {
   }
 }
 
-async function assertPasswordRefusal(page, locale, actor) {
-  await submit(page, 'main form', { current_password: 'Incorrect local password!' });
+async function assertPasswordRefusal(page, locale, actor, staffAccount) {
+  const requiresTotp = Boolean(staffAccount);
+  await submit(page, 'main form', {
+    current_password: 'Incorrect local password!',
+    ...(requiresTotp ? { totp: await freshTotpCode(staffAccount) } : {}),
+  });
   await expect(page.locator('main [role=alert]')).toHaveText(
-    catalogText(`crates/identity/src/credentials_${locale}.ftl`, 'sudo-refused'),
+    catalogText(`crates/identity/src/credentials_${locale}.ftl`, requiresTotp ? 'sudo-mfa-refused' : 'sudo-refused'),
   );
   await assertDocument(page, locale, 'password confirmation refusal', actor);
 }
 
-async function serverValidation(page, locale, actor, target, targets) {
+async function serverValidation(page, locale, actor, target, targets, staffAccount) {
   const pathname = new URL(page.url()).pathname;
   const ui = `crates/ui/i18n/${locale}.ftl`;
   if ((actor === 'player' && pathname === `/${locale}/account/sudo`)
       || (actor === 'staff' && pathname === `/${locale}/admin/roles/confirm`)) {
-    await assertPasswordRefusal(page, locale, actor);
+    await assertPasswordRefusal(page, locale, actor, staffAccount);
   }
   if (actor === 'player' && pathname === `/${locale}/account/privacy/delete`) {
     await refusedForm(page, locale, page.locator('main form'), {
@@ -1240,6 +1244,7 @@ async function signInStaff(page, locale) {
   const totp = provisioning.startsWith('otpauth:')
     ? OTPAuth.URI.parse(provisioning)
     : new OTPAuth.TOTP({ secret: provisioning, algorithm: 'SHA1', digits: 6, period: 30 });
+  account.totpSecret = totp.secret.base32;
   await submit(page, 'main form[action$="/mfa/confirm"]', { password: account.password, code: totp.generate() });
   // The confirmation replaces the document. Wait for the recovery-code view
   // before reading it, since a count on the old DOM can return zero.
@@ -1248,6 +1253,7 @@ async function signInStaff(page, locale) {
   await loginWithRecoveryCode(page, locale, account, await recovery.inputValue());
   await expect(page).toHaveURL(new RegExp(`/${locale}/$`, 'u'));
   expect((await page.goto(`/admin?lang=${locale}`)).status()).toBe(200);
+  return account;
 }
 
 test('panel detail forms return localized server validation', async ({ page, browser }, info) => {
@@ -1361,7 +1367,7 @@ for (const { actor, group } of crawls) {
     const source = `2001:db8:${randomBytes(2).toString('hex')}:${randomBytes(2).toString('hex')}::1`;
     await context.setExtraHTTPHeaders({ 'x-forwarded-for': source });
     const ownedCharacterName = `Parity ${uuid7()}`;
-    if (actor === 'staff') await signInStaff(page, locale);
+    const staffAccount = actor === 'staff' ? await signInStaff(page, locale) : undefined;
     let checkout;
     let playerAccount;
     if (actor === 'player') {
@@ -1576,7 +1582,7 @@ for (const { actor, group } of crawls) {
         if (navigation.ok()) {
           await addLinkedPages(page, targets, knownRoutes, locale, actor);
           await nativeValidation(page, documentLocale, checked, uncovered);
-          await serverValidation(page, locale, actor, target, targets);
+          await serverValidation(page, locale, actor, target, targets, staffAccount);
         }
       });
     }
@@ -1593,7 +1599,7 @@ for (const { actor, group } of crawls) {
   });
 }
 
-test('invalid sign-in submits a localized server error', async ({ page }, info) => {
+test('invalid sign-in submits a localized server error', { tag: '@i18n' }, async ({ page }, info) => {
   const locale = info.project.metadata.locale;
   await login(page, locale, { email: 'i18n-missing@example.invalid', password: 'Invalid local input!' });
   await expect(page).toHaveURL(new RegExp(`/${locale}/login$`, 'u'));

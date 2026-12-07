@@ -187,19 +187,6 @@ async fn apply(pool: &PgPool, account: Uuid, session_hash: &[u8]) -> Result<()> 
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::Denied)?;
-    // Recheck the same session after acquiring the account and journal locks.
-    let live: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM web_sessions WHERE id_hash=$1 AND account_id=$2
-         AND idle_expires_at>clock_timestamp() AND absolute_expires_at>clock_timestamp()
-         FOR SHARE",
-    )
-    .bind(session_hash)
-    .bind(account)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if live.is_none() {
-        return Err(Error::Denied);
-    }
     if !opted_out {
         sqlx::query("UPDATE accounts SET journal_opted_out=true WHERE id=$1")
             .bind(account)
@@ -216,6 +203,9 @@ async fn apply(pool: &PgPool, account: Uuid, session_hash: &[u8]) -> Result<()> 
             .bind(account_key)
             .execute(&mut *tx)
             .await?;
+    }
+    if !oteryn_db::live_browser_session(&mut tx, account, session_hash).await? {
+        return Err(Error::Denied);
     }
     tx.commit().await?;
     Ok(())

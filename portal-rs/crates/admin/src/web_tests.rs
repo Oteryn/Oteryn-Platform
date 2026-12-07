@@ -1538,21 +1538,15 @@ async fn portal_identity_lifecycle(pool: &PgPool) {
         .await
         .unwrap()
         .unwrap();
-    let totp = totp_rs::TOTP::new(
-        totp_rs::Algorithm::SHA1,
-        6,
-        1,
-        30,
-        totp_rs::Secret::Encoded(enrollment.secret)
-            .to_bytes()
-            .unwrap(),
-    )
-    .unwrap();
+    let totp = totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(&enrollment.secret).unwrap())
+        .build()
+        .unwrap();
     let codes = mfa
         .confirm(
             account,
             "local staff test passphrase",
-            &totp.generate_current().unwrap(),
+            &totp.generate_current().to_string(),
         )
         .await
         .unwrap()

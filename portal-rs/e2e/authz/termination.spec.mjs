@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
-import { query } from '../staff-rbac-helpers.mjs';
+import { query, sudoFields } from '../staff-rbac-helpers.mjs';
 import { actorDefinitions, csrfPage, openActor, seedBrowserAccount, sessionHash } from './actors.mjs';
 import { assertRefusalState, database } from './database.mjs';
 
@@ -8,10 +8,10 @@ const { routes, roles } = JSON.parse(readFileSync(new URL('./routes.json', impor
 const pattern = '/{lang}/account/privacy/delete';
 const origin = process.env.PORTAL_E2E_ORIGIN || 'https://localhost:18443';
 
-async function sudo(request, locale, password) {
+async function sudo(request, locale, account) {
   const token = await csrfPage(request, `/${locale}/account/sudo`);
   const response = await request.post(`/${locale}/account/sudo`, {
-    form: { current_password: password, _csrf: token },
+    form: { ...await sudoFields(account), _csrf: token },
     headers: { origin, 'x-csrf-token': token }, maxRedirects: 0,
   });
   try {
@@ -31,7 +31,7 @@ test.describe('account termination authorization', () => {
       const issuer = definition.restricted
         ? (await query("SELECT id FROM accounts WHERE email='bazaar-escrow@local.test'"))[0].id
         : undefined;
-      const { request, account, accountId, signInAgain } = await openActor(locale, definition, issuer);
+      const { request, account, accountId, signInAgain, totpSecret } = await openActor(locale, definition, issuer);
       const db = database();
       try {
         if (!anonymous) {
@@ -50,7 +50,7 @@ test.describe('account termination authorization', () => {
           if (suffix && !anonymous) await signInAgain();
           await test.step(`POST ${pattern}${suffix}`, async () => {
             const token = anonymous ? await csrfPage(request, `/${locale}/login`)
-              : await sudo(request, locale, account.password);
+              : await sudo(request, locale, { ...account, totpSecret });
             const hash = await sessionHash(request);
             const before = anonymous ? await db.snapshot(hash) : null;
             const response = await request.post(path + suffix, {

@@ -651,7 +651,7 @@ async fn postgres_browser_session_csrf_purchase_and_claim() -> TestResult {
         State(account): State<Uuid>,
         Extension(session): Extension<BrowserSession>,
     ) -> std::result::Result<String, StatusCode> {
-        session::rotate(&session, PrivilegeChange::Login(account))
+        session::rotate(&session, PrivilegeChange::AuthorizedLogin(account, 1))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         session

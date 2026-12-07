@@ -251,8 +251,8 @@ function loginBuckets(email) {
  });
 }
 
-// The local trusted proxy gives each recovery flow its own hourly source budget.
-export function recoveryKeySourceHeaders() {
+// The local trusted proxy gives independent test clients their own source budgets.
+export function isolatedClientSourceHeaders() {
   const suffix = crypto.randomBytes(10).toString('hex').match(/.{4}/g).join(':');
   return { 'x-forwarded-for': `2001:db8:0:${suffix}` };
 }

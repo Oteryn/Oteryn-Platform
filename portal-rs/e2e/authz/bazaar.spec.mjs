@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
-import { query } from '../staff-rbac-helpers.mjs';
+import { query, sudoFields } from '../staff-rbac-helpers.mjs';
 import { actorDefinitions, csrfPage, openActor, sessionHash } from './actors.mjs';
 import { assertRefusalState, database, rateKey } from './database.mjs';
 
@@ -121,7 +121,7 @@ for (const actor of actors) {
       const token = await csrfPage(buyer.request, buyer.accountId ? `/${locale}/` : `/${locale}/login`);
       const hash = await sessionHash(buyer.request);
       const sudo = await seller.request.post(`/${locale}/account/sudo`, {
-        form: { current_password: seller.account.password },
+        form: await sudoFields({ ...seller.account, totpSecret: seller.totpSecret }),
         headers: { origin: origin.origin, 'x-csrf-token': await csrfPage(seller.request, `/${locale}/`) },
         maxRedirects: 0,
       });

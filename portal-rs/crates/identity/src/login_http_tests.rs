@@ -236,9 +236,10 @@ async fn postgres_browser_login_logout_csrf_and_limits() -> TestResult {
     // The schema's statement clock stays frozen throughout seeding and the
     // HTTP probe, including any password hashing work.
     let policy = NamedPolicy::IdentityLogin;
-    // Each test has its own schema; discard only the earlier email quota.
-    sqlx::query("DELETE FROM web_rate_limits WHERE limiter_name = $1")
-        .bind(policy.name())
+    let email_budgets = [policy.name(), NamedPolicy::IdentityLoginIdentity.name()];
+    // Each test has its own schema; reset both email budgets for the probe.
+    sqlx::query("DELETE FROM web_rate_limits WHERE limiter_name = ANY($1)")
+        .bind(email_budgets.as_slice())
         .execute(&pool)
         .await?;
     let limiter = RateLimiter::new(pool.clone());
@@ -258,7 +259,14 @@ async fn postgres_browser_login_logout_csrf_and_limits() -> TestResult {
         .await?;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(response.headers().contains_key(header::RETRY_AFTER));
-    sqlx::query("DELETE FROM web_rate_limits WHERE limiter_name IN ('identity-login','identity-login-source')").execute(&pool).await?;
+    sqlx::query("DELETE FROM web_rate_limits WHERE limiter_name = ANY($1)")
+        .bind([
+            email_budgets[0],
+            email_budgets[1],
+            NamedPolicy::IdentityLoginSource.name(),
+        ])
+        .execute(&pool)
+        .await?;
     sqlx::query("DELETE FROM web_sessions WHERE account_id=$1")
         .bind(id)
         .execute(&pool)

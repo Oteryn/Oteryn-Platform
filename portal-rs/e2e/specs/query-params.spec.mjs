@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {test, expect} from '../fixtures.mjs';
 import {login, password, pool, submit, waitForWikiBudget} from '../helpers.mjs';
 import {gamePost, listing, publishFixturePortfolio, uuid7} from '../game-sim-helpers.mjs';
-import {loginWithRecoveryCode, query} from '../staff-rbac-helpers.mjs';
+import {loginWithRecoveryCode, query, sudoFields } from '../staff-rbac-helpers.mjs';
 
 const unknown = 'e2e-unknown-query-value';
 const unicode = 'Zażółć gęślą 世界';
@@ -583,10 +583,10 @@ async function partyControl(page, locale) {
 async function bazaarControls(page, locale) {
   const seller = await seedPlayer(locale);
   const buyer = await seedPlayer(locale);
-  const {recoveryCodes: [code]} = await seed('account-mfa', {accountId: seller.id, password: seller.password});
+  const {recoveryCodes: [code], totpSecret} = await seed('account-mfa', {accountId: seller.id, password: seller.password});
   await loginWithRecoveryCode(page, locale, seller, code);
   await page.goto(`/${locale}/account/sudo`);
-  await submit(page, 'main form', {current_password: seller.password});
+  await submit(page, 'main form', await sudoFields({ ...seller, totpSecret }));
   const older = await listing({page, id: seller.id}, buyer, locale);
   const newer = await listing({page, id: seller.id}, buyer, locale);
   const [{before}] = await query(`SELECT (extract(epoch FROM created_at)*1000000000)::numeric(30,0)::text || ':' || id AS before

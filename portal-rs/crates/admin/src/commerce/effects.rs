@@ -185,12 +185,13 @@ impl<
                 Ok(json!({"reviewed_event_keys":reviewed}))
             }
             Command::ReverseTransfer => {
+                // The commerce audit binds the original reason digest to this request ID.
                 let receipt = wallet::reverse_transfer_in(
                     tx,
                     request.request_id,
                     request.target,
                     actor,
-                    &request.reason,
+                    "Staff-approved commerce reversal",
                 )
                 .await
                 .map_err(wallet_action_error)?;

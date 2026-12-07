@@ -1,6 +1,6 @@
 //! Credential changes serialize on the account row. Authentication adapters must apply
 //! CSRF and rate limits before calling this API; no account ID is accepted from a form.
-use crate::{AccountId, password};
+use crate::{AccountId, mfa, password};
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction, types::time::OffsetDateTime};
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -154,6 +154,39 @@ impl Credentials {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SudoProof {
+    Password,
+    PasswordAndTotp,
+}
+
+/// Verify sudo factors under the account lock held by `authenticated`.
+/// Require TOTP for enrolled accounts and for operations that mandate it.
+/// The caller commits TOTP consumption together with session rotation.
+pub async fn verify_sudo(
+    pool: &PgPool,
+    tx: &mut Transaction<'_, Postgres>,
+    account: AccountId,
+    current_password: String,
+    password_hash: String,
+    totp: Option<&str>,
+    require_totp: bool,
+) -> Result<Option<SudoProof>, sqlx::Error> {
+    if !verify(current_password, password_hash).await? {
+        return Ok(None);
+    }
+    if !require_totp && !mfa::confirmed(&mut **tx, account).await? {
+        return Ok(Some(SudoProof::Password));
+    }
+    let Some(code) = totp else {
+        return Ok(None);
+    };
+    let verified = mfa::Mfa::configured(pool.clone())?
+        .verify_totp_in_connection(tx, account, code)
+        .await?;
+    Ok(verified.then_some(SudoProof::PasswordAndTotp))
+}
+
 /// Read current sudo on the same connection as the caller's authorization checks.
 pub async fn sudo_account<'e>(
     db: impl PgExecutor<'e>,
@@ -163,7 +196,7 @@ pub async fn sudo_account<'e>(
             .bind(session_hash).fetch_optional(db).await
 }
 
-/// Record the successful password confirmation inside the session rotation transaction.
+/// Record the successful sudo confirmation inside the session rotation transaction.
 pub async fn record_sudo_confirmation(
     tx: &mut Transaction<'_, Postgres>,
     account: AccountId,

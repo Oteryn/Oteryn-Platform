@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail closed when external GitHub Actions references are not immutable SHAs."""
+"""Validate GitHub Actions references, including the protected-main workflow exception."""
 
 from __future__ import annotations
 
@@ -17,6 +17,9 @@ INLINE_FLOW_USES_RE = re.compile(
 FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 EXTERNAL_TARGET_RE = re.compile(
     r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$"
+)
+SAME_REPO_WORKFLOW_RE = re.compile(
+    r"Oteryn/Oteryn-Platform/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml"
 )
 EXCLUDED_ACTION_DIRS = {".git", "vendor", "node_modules"}
 
@@ -60,6 +63,13 @@ def classify_uses(value: str) -> tuple[str, str | None]:
     target, ref = value.rsplit("@", 1)
     if not target or not ref or not EXTERNAL_TARGET_RE.fullmatch(target):
         return "malformed", "external uses reference must match owner/repo[/path]@ref"
+    # The staging runner group binds the reusable workflow to its protected branch ref.
+    if (
+        ref == "refs/heads/main"
+        and ".." not in target
+        and SAME_REPO_WORKFLOW_RE.fullmatch(target)
+    ):
+        return "same_repo_protected_main", None
     if not FULL_SHA_RE.fullmatch(ref):
         return "mutable", "external uses reference must use a full 40-character commit SHA"
     return "external_sha", None

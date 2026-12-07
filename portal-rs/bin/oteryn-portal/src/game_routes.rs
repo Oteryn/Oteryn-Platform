@@ -1255,6 +1255,7 @@ async fn browser_creation_submissions()
         )
         .await?;
     for migration in [
+        include_str!("../../../migrations/20261105144852_t02_web_sessions.sql"),
         include_str!("../../../migrations/20261105155256_t03_accounts.sql"),
         include_str!("../../../migrations/20261105220209_accounts_native_security_generation.sql"),
         include_str!("../../../migrations/20261105160001_t22_character_commands.sql"),
@@ -1264,6 +1265,9 @@ async fn browser_creation_submissions()
     ] {
         sqlx::raw_sql(migration).execute(&pool).await?;
     }
+    sqlx::query("ALTER TABLE web_sessions ADD COLUMN authorization_generation bigint")
+        .execute(&pool)
+        .await?;
     let account = oteryn_core::new_id();
     let world = oteryn_core::new_id();
     sqlx::query("INSERT INTO accounts(id,email,password_hash,status,locale) VALUES ($1,'create@example.invalid','test-only','active','en')")
@@ -1273,8 +1277,23 @@ async fn browser_creation_submissions()
         .execute(&pool)
         .await?;
     let csrf = "a".repeat(64);
+    let session_hash = [1_u8; 32];
+    sqlx::query(
+        "INSERT INTO web_sessions
+            (id_hash, account_id, authorization_generation, csrf_token, user_agent_summary,
+             idle_expires_at, absolute_expires_at)
+         SELECT $1, id, native_security_generation, $2, 'test',
+                now() + interval '1 hour', now() + interval '1 day'
+         FROM accounts WHERE id=$3",
+    )
+    .bind(session_hash.as_slice())
+    .bind(&csrf)
+    .bind(account)
+    .execute(&pool)
+    .await?;
     let context = BrowserContext {
         account_id: Some(account),
+        session_hash: Some(session_hash.to_vec()),
         csrf_token: csrf.clone(),
         ..BrowserContext::default()
     };
